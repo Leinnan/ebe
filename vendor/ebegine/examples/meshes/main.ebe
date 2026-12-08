@@ -1,0 +1,278 @@
+//! Meshes with materials on the ebegine engine (`ebegine::render`): a ring of crates that are
+//! one mesh drawn many times, a sheet whose shape changes every frame, trees that are flat
+//! pictures turned to the camera, and sparks that add their light. The crates, the ground
+//! and the sheet are shaded by a kind of material written here; everything is drawn with
+//! four samples a pixel into targets the frame graph keeps, and resolved onto the screen.
+//!
+//!   ebegine-meshes                      a window; Escape quits, F toggles fullscreen
+//!   ebegine-meshes --frames 60          draw 60 frames and quit
+//!   ebegine-meshes --still              time stands still: every frame is the same
+//!   ebegine-meshes --headless           no window: draw to a texture
+//!   ebegine-meshes --screenshot a.png   save the third frame
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, Cull, DepthAttachment, Gpu, PassDesc, SamplerDesc, Texture};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::render::{Camera, DrawList, DynamicMesh, FrameGraph, Instance, KindDesc, MaterialDesc, MeshBuilder, QuadBatch, Queue, Renderer, Target, Viewport, unlit_params};
+use ebegine::shader::Library;
+use gfx_core::{Color, Rect};
+
+/// A kind of material: a colour times a texture, lighter where the surface faces a light.
+const SHADED: str = "
+struct Shaded {
+    color: vec4f,
+    // texture coordinates are scaled by xy
+    uv: vec4f,
+    // the direction to the light, and in w how much light there is without it
+    light: vec4f,
+}
+@group(2) @binding(0) var<uniform> shaded: Shaded;
+@group(2) @binding(1) var shaded_image: texture_2d<f32>;
+@group(2) @binding(2) var shaded_sampler: sampler;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let texel = textureSample(shaded_image, shaded_sampler, in.uv * shaded.uv.xy);
+    let facing = max(dot(in.normal, normalize(shaded.light.xyz)), 0.0);
+    s.color = in.color.rgb * shaded.color.rgb * texel.rgb * (shaded.light.w + (1.0 - shaded.light.w) * facing);
+    return s;
+}
+";
+
+const CRATES: usize = 24;
+const TREES: usize = 8;
+const SPARKS: usize = 60;
+
+/// The values of a `Shaded`: a colour in linear light and how often the texture repeats.
+fn shaded(color: Vec4, repeats: f32) -> [f32; 12] {
+    [color.x, color.y, color.z, color.w, repeats, repeats, 0.0, 0.0, 0.4, 0.8, 0.3, 0.35]
+}
+
+/// A checkerboard of 8 by 8 squares, 64 texels across, as sRGB bytes.
+fn checker(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let light = (x / 8 + y / 8) % 2 == 0;
+            texels.extend_from_slice(if light { [240u8, 240, 235, 255].as_slice() } else { [150u8, 150, 150, 255].as_slice() });
+        }
+    }
+    gpu.texture_from_rgba("checker", 64, 64, texels.as_slice(), true, true)
+}
+
+/// A tree: a green triangle on a brown trunk, and nothing around them.
+fn tree(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(32 * 48 * 4);
+    for y in 0..48 {
+        for x in 0..32 {
+            let from_middle = if x < 16 { 15 - x } else { x - 16 };
+            if y < 38 && from_middle * 38 <= y * 15 {
+                texels.extend_from_slice([40u8, 130 + (y as u8), 60, 255].as_slice());
+            } else if y >= 38 && from_middle < 3 {
+                texels.extend_from_slice([110u8, 80, 50, 255].as_slice());
+            } else {
+                texels.extend_from_slice([40u8, 130, 60, 0].as_slice());
+            }
+        }
+    }
+    gpu.texture_from_rgba("tree", 32, 48, texels.as_slice(), true, false)
+}
+
+/// A soft round dot: white, less of it towards its edge.
+fn dot(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32 {
+        for x in 0..32 {
+            let (dx, dy) = ((x as f32 - 15.5) / 16.0, (y as f32 - 15.5) / 16.0);
+            let inside = (1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            texels.extend_from_slice([255u8, 255, 255, (inside * inside * 255.0) as u8].as_slice());
+        }
+    }
+    gpu.texture_from_rgba("dot", 32, 32, texels.as_slice(), true, false)
+}
+
+/// A colour of the rainbow in linear light, `turn` from 0 to 1 around it.
+fn rainbow(turn: f32) -> Vec4 {
+    let part = |shift: f32| -> f32 { (0.5 + 0.5 * ((turn + shift) * 2.0 * f32::PI).cos()).powf(2.2) };
+    Vec4::new(0.15 + 0.85 * part(0.0), 0.15 + 0.85 * part(0.33), 0.15 + 0.85 * part(0.67), 1.0)
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine meshes", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+
+    let mut library = Library::new();
+    library.add("shaded", SHADED);
+    let mut renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    let shaded_kind = renderer.kind(app.gpu(), &mut library, &KindDesc::new("shaded").with(48, 1)).map_err(|e| String::from(e.message()))?;
+
+    let (checker, tree, dot) = (checker(app.gpu()), tree(app.gpu()), dot(app.gpu()));
+    let repeating = app.gpu().sampler(&SamplerDesc { anisotropy: 8, ..SamplerDesc::repeat() });
+    let smooth = app.gpu().sampler(&SamplerDesc::linear());
+    let crisp = app.gpu().sampler(&SamplerDesc::nearest());
+
+    let ground = renderer.material(app.gpu(), &MaterialDesc::new(shaded_kind).with_params(gpu::bytes_of(shaded(Vec4::new(0.35, 0.5, 0.4, 1.0), 6.0).as_slice())).with_texture(0, checker.view(), &repeating));
+    let wood = renderer.material(app.gpu(), &MaterialDesc::new(shaded_kind).with_params(gpu::bytes_of(shaded(Vec4::ONE, 1.0).as_slice())).with_texture(0, checker.view(), &repeating));
+    let cloth = renderer.material(app.gpu(), &MaterialDesc::new(shaded_kind).with_params(gpu::bytes_of(shaded(Vec4::new(0.2, 0.45, 0.9, 1.0), 1.0).as_slice())).with_cull(Cull::None));
+    let leaves = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::ONE).as_slice())).with_texture(0, tree.view(), &crisp).with_queue(Queue::Masked).with_cull(Cull::None));
+    let light = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::ONE).as_slice())).with_texture(0, dot.view(), &smooth).with_queue(Queue::Additive).with_cull(Cull::None));
+
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(14.0, 14.0));
+    let floor = builder.build(app.gpu(), "floor");
+    builder.clear();
+    builder.cuboid(Vec3::ZERO, Vec3::new(0.7, 0.7, 0.7));
+    let crate_mesh = builder.build(app.gpu(), "crate");
+    let mut sheet = DynamicMesh::new(app.gpu(), "sheet", 25 * 25, 24 * 24 * 2);
+    let mut trees = QuadBatch::new("trees");
+    let mut sparks = QuadBatch::new("sparks");
+
+    let mut graph = FrameGraph::new();
+    let mut list = DrawList::new();
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        let time = if options.still { 1.0 } else { frame.time as f32 };
+
+        // the camera circles the middle
+        let eye = Vec3::new(9.0 * (time * 0.2).sin(), 4.5, 9.0 * (time * 0.2).cos());
+        let camera = Camera::perspective(0.8).looking_at(eye, Vec3::new(0.0, 0.6, 0.0), Vec3::Y).with_range(0.1, 100.0);
+        let view = camera.seen_in(Viewport::new(frame.width(), frame.height()));
+
+        list.clear();
+        list.draw(&floor, &ground, Mat4::IDENTITY);
+
+        // the crates: one mesh, one material, an instance each
+        let mut crates: Vec<Instance> = Vec::with_capacity(CRATES);
+        for i in 0..CRATES {
+            let turn = i as f32 / CRATES as f32;
+            let angle = turn * 2.0 * f32::PI;
+            let at = Vec3::new(4.5 * angle.cos(), 0.6 + 0.25 * (time * 2.0 + angle * 3.0).sin(), 4.5 * angle.sin());
+            crates.push(Instance::new(Mat4::from_translation(at) * Mat4::from_rotation_y(time + angle)).with_tint(rainbow(turn)));
+        }
+        list.draw_instances(&crate_mesh, &wood, crates.as_slice());
+
+        // the sheet: its shape is worked out again and sent again
+        builder.clear();
+        builder.grid(Vec2::new(4.0, 4.0), 24, 24, |x: f32, z: f32| -> f32 { 0.3 * (x * 2.0 + time * 1.5).sin() * (z * 2.0 + time).cos() });
+        sheet.update(app.gpu(), &builder);
+        list.draw(sheet.mesh(), &cloth, Mat4::from_translation(Vec3::new(0.0, 0.9, 0.0)));
+
+        // the trees stand upright and turn to the camera; the sparks face it squarely
+        trees.clear();
+        for i in 0..TREES {
+            let angle = (i as f32 + 0.5) / TREES as f32 * 2.0 * f32::PI;
+            trees.billboard_upright(&view, Vec3::new(3.0 * angle.cos(), 0.75, 3.0 * angle.sin()), Vec2::new(1.0, 1.5), Rect::new(0.0, 0.0, 1.0, 1.0), Color::white());
+        }
+        trees.upload(app.gpu());
+        sparks.clear();
+        for i in 0..SPARKS {
+            let turn = i as f32 / SPARKS as f32;
+            let angle = turn * 2.0 * f32::PI * 3.0 + time * 0.8;
+            let at = Vec3::new((1.0 + 2.0 * turn) * angle.cos(), 1.6 + 2.2 * turn, (1.0 + 2.0 * turn) * angle.sin());
+            sparks.billboard(&view, at, Vec2::new(0.35, 0.35), angle, Rect::new(0.0, 0.0, 1.0, 1.0), Color::rgb(255, 200 - (turn * 120.0) as u8, 90));
+        }
+        sparks.upload(app.gpu());
+        match trees.mesh() {
+            Some(mesh) => list.draw(mesh, &leaves, Mat4::IDENTITY),
+            None => {}
+        }
+        match sparks.mesh() {
+            Some(mesh) => list.draw(mesh, &light, Mat4::IDENTITY),
+            None => {}
+        }
+
+        // four samples a pixel, resolved onto the screen as the pass ends
+        graph.begin();
+        renderer.begin(app.gpu(), time);
+        let scene = graph.multisampled(app.gpu(), "scene", frame.width(), frame.height(), app.format(), 4);
+        let depth = graph.depth(app.gpu(), "scene depth", frame.width(), frame.height(), 4);
+        {
+            let sky = ColorAttachment::resolved(scene.view(), frame.view(), Vec4::new(0.02, 0.03, 0.06, 1.0));
+            let mut pass = graph.pass(frame.encoder(), "scene", &PassDesc::with_depth([sky].as_slice(), DepthAttachment::clear(depth.view())));
+            renderer.draw(app.gpu(), &pass, Target::of(scene.view(), Some(depth.view())), &view, &list);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+
+        drawn += 1;
+        if drawn == 2 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 3 {
+            let stats = renderer.stats();
+            let mut wrong = app.gpu().error_count() as usize;
+            for error in renderer.take_errors().iter() {
+                eprintln("ebegine-meshes: {}", error);
+                wrong += 1;
+            }
+            println("drawing {}x{}, {} errors", width, height, wrong);
+            println("{} meshes in {} draws, {} left out", stats.instances, stats.draws, stats.culled);
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the sky, a tree and the sheet in the middle
+                let (sky, leaf, middle) = (image.get(20, 20), image.get(240, 380), image.get(400, 330));
+                println("sky {} {} {}, tree {} {} {}, sheet {} {} {}", sky.r, sky.g, sky.b, leaf.r, leaf.g, leaf.b, middle.r, middle.g, middle.b);
+            }
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-meshes: {}", why),
+    }
+    println("done");
+}

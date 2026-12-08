@@ -18,9 +18,17 @@ pub(super) struct Piece<'cx> {
     stack_alignment: Option<u64>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ScalarAttr {
+    /// Non-zero byte size guaranteed dereferenceable at this `&T` / `&mut T` parameter.
+    pub deref_bytes: u64,
+    /// Value is always well-defined (Ebe scalar primitives).
+    pub noundef: bool,
+}
+
 pub(super) enum Pass<'cx> {
     Skip,
-    Scalar(BasicTypeEnum<'cx>, Option<&'static str>),
+    Scalar(BasicTypeEnum<'cx>, Option<&'static str>, ScalarAttr),
     Direct(Vec<Piece<'cx>>),
     Indirect(Layout, Indirect),
 }
@@ -44,7 +52,7 @@ impl<'cx> Signature<'cx> {
     pub fn return_type(&self, cx: &'cx Context) -> Option<BasicTypeEnum<'cx>> {
         match &self.ret {
             Pass::Skip | Pass::Indirect(..) => None,
-            Pass::Scalar(ty, _) => Some(*ty),
+            Pass::Scalar(ty, _, _) => Some(*ty),
             Pass::Direct(pieces) => Some(if let [piece] = pieces.as_slice() {
                 piece.ty
             } else {
@@ -63,7 +71,7 @@ impl<'cx> Signature<'cx> {
         for pass in &self.params {
             match pass {
                 Pass::Skip => {}
-                Pass::Scalar(ty, _) => params.push((*ty).into()),
+                Pass::Scalar(ty, _, _) => params.push((*ty).into()),
                 Pass::Direct(pieces) => params.extend(
                     pieces
                         .iter()
@@ -82,11 +90,56 @@ impl<'cx> Signature<'cx> {
     pub fn attributes(&self, cx: &'cx Context, wasm: bool, mut add: impl FnMut(AttributeLoc, Attribute)) {
         let mut index = 0;
         let mut apply = |pass: &Pass<'cx>, loc| match pass {
-            Pass::Scalar(_, Some(extension)) => {
-                add(
-                    loc,
-                    cx.create_enum_attribute(Attribute::get_named_enum_kind_id(extension), 0),
-                );
+            Pass::Scalar(_, extension, attr) => {
+                if let Some(extension) = extension {
+                    add(
+                        loc,
+                        cx.create_enum_attribute(Attribute::get_named_enum_kind_id(extension), 0),
+                    );
+                }
+                if attr.noundef {
+                    add(
+                        loc,
+                        cx.create_enum_attribute(Attribute::get_named_enum_kind_id("noundef"), 0),
+                    );
+                }
+                if attr.deref_bytes > 0 {
+                    add(
+                        loc,
+                        cx.create_enum_attribute(Attribute::get_named_enum_kind_id("nonnull"), 0),
+                    );
+                    add(
+                        loc,
+                        cx.create_enum_attribute(
+                            Attribute::get_named_enum_kind_id("dereferenceable"),
+                            attr.deref_bytes,
+                        ),
+                    );
+                }
+            }
+            Pass::Indirect(layout, Indirect::Ebe) => {
+                if layout.size > 0 {
+                    add(
+                        loc,
+                        cx.create_enum_attribute(Attribute::get_named_enum_kind_id("nonnull"), 0),
+                    );
+                    add(
+                        loc,
+                        cx.create_enum_attribute(
+                            Attribute::get_named_enum_kind_id("dereferenceable"),
+                            layout.size,
+                        ),
+                    );
+                    if layout.align > 1 {
+                        add(
+                            loc,
+                            cx.create_enum_attribute(
+                                Attribute::get_named_enum_kind_id("align"),
+                                layout.align,
+                            ),
+                        );
+                    }
+                }
             }
             Pass::Indirect(layout, kind @ (Indirect::Sret | Indirect::ByVal)) => {
                 let (name, alignment) = match kind {
@@ -109,6 +162,25 @@ impl<'cx> Signature<'cx> {
                     loc,
                     cx.create_enum_attribute(Attribute::get_named_enum_kind_id("align"), alignment),
                 );
+                if matches!(kind, Indirect::Sret) {
+                    add(
+                        loc,
+                        cx.create_enum_attribute(Attribute::get_named_enum_kind_id("noalias"), 0),
+                    );
+                    add(
+                        loc,
+                        cx.create_enum_attribute(Attribute::get_named_enum_kind_id("nonnull"), 0),
+                    );
+                    if layout.size > 0 {
+                        add(
+                            loc,
+                            cx.create_enum_attribute(
+                                Attribute::get_named_enum_kind_id("dereferenceable"),
+                                layout.size,
+                            ),
+                        );
+                    }
+                }
             }
             Pass::Direct(pieces) if matches!(loc, AttributeLoc::Param(_)) => {
                 for (offset, piece) in pieces.iter().enumerate() {
@@ -145,7 +217,7 @@ impl<'cx> Signature<'cx> {
 }
 
 impl<'cx> Unit<'cx, '_> {
-    fn scalar_pass(&self, ty: &Ty) -> Option<Pass<'cx>> {
+    fn scalar_pass(&mut self, ty: &Ty, ebe_attrs: bool) -> Option<Pass<'cx>> {
         let scalar = self.scalar_type(ty)?;
         let extension = match (self.c_target, ty) {
             (CTarget::Aarch64, _) => None,
@@ -162,11 +234,26 @@ impl<'cx> Unit<'cx, '_> {
         } else {
             scalar
         };
-        Some(Pass::Scalar(abi_ty, extension))
+        let attr = if ebe_attrs {
+            match ty {
+                Ty::Ref(inner, _) => ScalarAttr {
+                    deref_bytes: self.layouts.of(inner).size,
+                    noundef: true,
+                },
+                Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char => ScalarAttr {
+                    deref_bytes: 0,
+                    noundef: true,
+                },
+                _ => ScalarAttr::default(),
+            }
+        } else {
+            ScalarAttr::default()
+        };
+        Some(Pass::Scalar(abi_ty, extension, attr))
     }
 
     fn ebe_pass(&mut self, ty: &Ty) -> Pass<'cx> {
-        if let Some(scalar) = self.scalar_pass(ty) {
+        if let Some(scalar) = self.scalar_pass(ty, true) {
             return scalar;
         }
         let layout = self.layouts.of(ty);
@@ -234,7 +321,7 @@ impl<'cx> Unit<'cx, '_> {
                 .zip(sig.args)
                 .map(|(ty, arg)| match arg {
                     ArgAbi::Skip => Pass::Skip,
-                    ArgAbi::Scalar(_) => self.scalar_pass(ty).unwrap(),
+                    ArgAbi::Scalar(_) => self.scalar_pass(ty, false).unwrap(),
                     ArgAbi::Direct { pieces, .. } => self.sysv_pieces(pieces),
                     ArgAbi::StackCopy(_) => Pass::Indirect(self.layouts.of(ty), Indirect::ByVal),
                     // Windows: a pointer to a copy the caller makes, not `byval`.
@@ -243,7 +330,7 @@ impl<'cx> Unit<'cx, '_> {
                 .collect();
             let ret = match sig.ret {
                 RetAbi::Void => Pass::Skip,
-                RetAbi::Scalar(_) => self.scalar_pass(ret).unwrap(),
+                RetAbi::Scalar(_) => self.scalar_pass(ret, false).unwrap(),
                 RetAbi::Direct(pieces) => self.sysv_pieces(pieces),
                 RetAbi::Sret => Pass::Indirect(self.layouts.of(ret), Indirect::Sret),
             };
@@ -286,10 +373,10 @@ impl<'cx> Unit<'cx, '_> {
     /// WebAssembly's C ABI, as clang has it: a struct of a single scalar (however deeply
     /// nested) travels as that scalar; any other struct as a pointer to a copy the caller
     /// makes, and comes back through a pointer the caller passes.
-    fn wasm_pass(&self, ty: &Ty, c: &CTy, ret: bool) -> Pass<'cx> {
+    fn wasm_pass(&mut self, ty: &Ty, c: &CTy, ret: bool) -> Pass<'cx> {
         let flat = match c {
             CTy::Void => return Pass::Skip,
-            CTy::Int(_) | CTy::Float(_) => return self.scalar_pass(ty).unwrap(),
+            CTy::Int(_) | CTy::Float(_) => return self.scalar_pass(ty, false).unwrap(),
             CTy::Struct(flat) => flat,
         };
         if let [(0, leaf)] = flat.leaves.as_slice()
@@ -306,10 +393,10 @@ impl<'cx> Unit<'cx, '_> {
         Pass::Indirect(layout, if ret { Indirect::Sret } else { Indirect::ByVal })
     }
 
-    fn arm_pass(&self, ty: &Ty, c: &CTy, ret: bool) -> Pass<'cx> {
+    fn arm_pass(&mut self, ty: &Ty, c: &CTy, ret: bool) -> Pass<'cx> {
         let flat = match c {
             CTy::Void => return Pass::Skip,
-            CTy::Int(_) | CTy::Float(_) => return self.scalar_pass(ty).unwrap(),
+            CTy::Int(_) | CTy::Float(_) => return self.scalar_pass(ty, false).unwrap(),
             CTy::Struct(flat) => flat,
         };
         let cx = self.cx;

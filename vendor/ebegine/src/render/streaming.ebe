@@ -1,0 +1,555 @@
+//! Textures kept at the levels their drawings need, under a budget of memory, on every
+//! tier: a [StreamedTexture] starts with its small levels alone, and each frame
+//! [Renderer::begin] gives the ones drawn large the next level they lack, a level at a
+//! time, and takes from those no longer drawn large what they no longer need. The levels
+//! of a KTX2 file are transcoded on threads of their own; the materials that read a texture
+//! read it again once it changes ([Renderer::streamed_material]).
+
+use core::Ordering;
+use core::math3d::Vec4;
+use core::sync::Arc;
+use core::thread::{Pool, Task};
+use basisu;
+use basisu::Ktx2;
+use ebegine::assets::{format_of_vk, ktx2_target};
+use ebegine::gpu::{BindGroup, Buffer, Encoder, Format, Gpu, Sampler, Texture, TextureDesc};
+use ebegine::gpu;
+
+/// A texture of a renderer's whose levels come and go as its drawings need them
+/// ([Renderer::stream_texture]).
+#[copy]
+pub struct StreamedTexture {
+    id: u64,
+}
+
+impl StreamedTexture {
+    /// A number no other streamed texture of the renderer has.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// Where the levels of a [StreamedTexture] come from.
+pub enum TextureSource {
+    /// The bytes of a KTX2 file of one picture and all its levels. Basis data is
+    /// transcoded to what the GPU reads a level at a time, when that level is wanted, on
+    /// threads of their own.
+    Ktx2 { bytes: Vec<u8>, srgb: bool },
+    /// Four bytes a texel, rows from the top: the smaller levels are made at once, on the
+    /// CPU, and kept, the GPU being given each when it is wanted.
+    Rgba { width: u32, height: u32, rgba: Vec<u8>, srgb: bool },
+    /// Every level already made, the full size first, of `format`.
+    Levels { width: u32, height: u32, format: Format, levels: Vec<Vec<u8>> },
+}
+
+/// How a renderer keeps its streamed textures ([Renderer::set_streaming]).
+#[copy]
+pub struct StreamSettings {
+    /// How many bytes the streamed textures may take on the GPU together. Their smallest
+    /// levels are always kept, so a budget smaller than those is gone past.
+    pub budget: u64,
+    /// The size each way of the largest level a texture always has: its levels of that
+    /// size and smaller are loaded when it is made and never let go.
+    pub tail: u32,
+    /// How many levels are being made on threads at once.
+    pub loads: u32,
+    /// How many frames a texture is kept at a level after it was last drawn so large.
+    pub forget: u64,
+}
+
+impl StreamSettings {
+    /// 256 MiB, levels of 64 texels and smaller always kept, two levels made at once, and
+    /// what is not seen for a second at sixty frames given back.
+    pub fn new() -> StreamSettings {
+        StreamSettings { budget: 256 * 1024 * 1024, tail: 64, loads: 2, forget: 60 }
+    }
+
+    /// The same, with a budget of `bytes`.
+    pub fn with_budget(self, bytes: u64) -> StreamSettings {
+        StreamSettings { budget: bytes, ..self }
+    }
+
+    /// The same, always keeping the levels of `texels` each way and smaller.
+    pub fn with_tail(self, texels: u32) -> StreamSettings {
+        StreamSettings { tail: texels.max(1), ..self }
+    }
+}
+
+/// What the streamed textures take and do ([Renderer::stream_stats]).
+#[copy]
+pub struct StreamStats {
+    /// How many there are.
+    pub textures: u32,
+    /// How many bytes their levels on the GPU take.
+    pub resident: u64,
+    /// How many bytes they may take.
+    pub budget: u64,
+    /// How many levels are being made on threads.
+    pub loading: u32,
+    /// How many times a texture was given a level, since the renderer was made.
+    pub grown: u32,
+    /// How many times a texture let levels go.
+    pub shrunk: u32,
+}
+
+// where the levels of a stream come from
+enum StreamLevels {
+    Ktx2 { bytes: Arc<Vec<u8>>, target: basisu::Target, basis: bool },
+    Made(Vec<Vec<u8>>),
+}
+
+// a streamed texture: the whole of it, and of that what the GPU has
+struct Stream {
+    id: u64,
+    label: String,
+    width: u32,
+    height: u32,
+    mips: u32,
+    format: Format,
+    levels: StreamLevels,
+    texture: Texture,
+    // the largest level the GPU has, of all of them: the texture's first
+    first: u32,
+    // the largest level always kept
+    tail: u32,
+    // the largest level drawings asked for since the frame began, `mips` for none, and the
+    // frame they last asked
+    wanted: u32,
+    seen: u64,
+    loading: Option<Task<Result<Vec<u8>, String>>>,
+    failed: bool,
+}
+
+// a material that reads streamed textures: what it was made of, and in which of its slots
+// each is read
+struct StreamedMaterial {
+    desc: MaterialDesc,
+    params: Option<Buffer>,
+    slots: Vec<(usize, u64, Sampler)>,
+}
+
+// what keeps a renderer's streamed textures
+struct Streamer {
+    streams: Vec<Stream>,
+    places: Map<u64, usize>,
+    materials: Map<u64, StreamedMaterial>,
+    // the groups of the materials that read them, as their textures are now
+    groups: Map<u64, BindGroup>,
+    settings: StreamSettings,
+    pool: Option<Pool>,
+    grown: u32,
+    shrunk: u32,
+    next: u64,
+}
+
+impl Streamer {
+    fn new() -> Streamer {
+        Streamer { streams: Vec::new(), places: Map::new(), materials: Map::new(), groups: Map::new(), settings: StreamSettings::new(), pool: None, grown: 0, shrunk: 0, next: 1 }
+    }
+
+    // how many bytes the levels the GPU has take
+    fn resident(&self) -> u64 {
+        let mut sum = 0u64;
+        for stream in self.streams.iter() {
+            sum += bytes_from(stream, stream.first);
+        }
+        sum
+    }
+}
+
+// the bytes of the level `level` of a texture of `format`, `width` by `height` at full size
+fn level_bytes(format: Format, width: u32, height: u32, level: u32) -> u64 {
+    let (block_width, block_height, bytes) = format.block();
+    let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+    ((w + block_width - 1) / block_width) as u64 * ((h + block_height - 1) / block_height) as u64 * bytes as u64
+}
+
+// the bytes of a stream's levels from `first` on
+fn bytes_from(stream: &Stream, first: u32) -> u64 {
+    let mut sum = 0u64;
+    for level in first..stream.mips {
+        sum += level_bytes(stream.format, stream.width, stream.height, level);
+    }
+    sum
+}
+
+// the largest level of a picture that is at most `tail` each way
+fn tail_of(width: u32, height: u32, mips: u32, tail: u32) -> u32 {
+    let mut level = 0;
+    while level + 1 < mips && ((width >> level).max(1) > tail || (height >> level).max(1) > tail) {
+        level += 1;
+    }
+    level
+}
+
+// the levels of four bytes a texel, the full size first, each the average of the four texels
+// above it
+fn levels_of_rgba(width: u32, height: u32, rgba: [u8]) -> Vec<Vec<u8>> {
+    let mut levels: Vec<Vec<u8>> = Vec::new();
+    levels.push(rgba.to_vec());
+    let (mut w, mut h) = (width, height);
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next: Vec<u8> = Vec::with_capacity((nw * nh * 4) as usize);
+        {
+            let above = &levels[levels.len() - 1];
+            for y in 0..nh {
+                for x in 0..nw {
+                    let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
+                    let (x1, y1) = ((x * 2 + 1).min(w - 1), (y * 2 + 1).min(h - 1));
+                    for c in 0..4u32 {
+                        let at = |px: u32, py: u32| above[((py * w + px) * 4 + c) as usize] as u32;
+                        next.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
+                    }
+                }
+            }
+        }
+        levels.push(next);
+        w = nw;
+        h = nh;
+    }
+    levels
+}
+
+// the texels of the level `level` of a KTX2 file, as the GPU reads them
+fn ktx2_level(bytes: [u8], target: basisu::Target, basis: bool, level: u32) -> Result<Vec<u8>, String> {
+    let file = Ktx2::parse(bytes)?;
+    if basis { file.transcode(level, 0, 0, target) } else { file.image(level, 0, 0) }
+}
+
+// the texels of a stream's level `level`
+fn level_now(levels: &StreamLevels, level: u32) -> Result<Vec<u8>, String> {
+    match levels {
+        StreamLevels::Ktx2 { bytes, target, basis } => ktx2_level(bytes.as_slice(), *target, *basis, level),
+        StreamLevels::Made(made) => Ok(made[level as usize].clone()),
+    }
+}
+
+// a texture of a stream's levels from `first` on, its texels not yet written
+fn stream_texture_from(gpu: &Gpu, stream: &Stream, first: u32) -> Texture {
+    let (w, h) = ((stream.width >> first).max(1), (stream.height >> first).max(1));
+    gpu.texture(&TextureDesc { label: stream.label.as_str(), mips: stream.mips - first, readable: true, ..TextureDesc::new(w, h, stream.format) })
+}
+
+// whether threads make the levels of KTX2 files
+#[cfg(not(arch = "wasm32"))]
+fn streams_on_threads() -> bool {
+    true
+}
+
+#[cfg(arch = "wasm32")]
+fn streams_on_threads() -> bool {
+    false
+}
+
+impl Renderer {
+    /// Makes a texture whose levels come from `source` as the drawings that read it need
+    /// them: only those of [StreamSettings::tail] texels and smaller at first, and the rest
+    /// once a material that reads it ([Renderer::streamed_material]) is drawn large enough
+    /// to show them, while the budget allows. A KTX2 file is of one picture: neither an
+    /// array, nor a cube, nor slices.
+    pub fn stream_texture(&mut self, gpu: &Gpu, label: str, source: TextureSource) -> Result<StreamedTexture, String> {
+        let (width, height, mips, texel_format, levels) = match source {
+            TextureSource::Ktx2 { bytes, srgb } => {
+                // parsed here first, which readies the transcoder for the threads
+                let file = Ktx2::parse(bytes.as_slice())?;
+                if file.depth > 1 || file.layers > 1 || file.faces > 1 {
+                    return Err(format("{}: only a KTX2 texture of one picture is streamed", label));
+                }
+                let (target, stored_as) = if file.is_basis() {
+                    ktx2_target(&gpu.caps(), file.width, file.height, srgb)
+                } else {
+                    let Some(stored) = format_of_vk(file.vk_format, srgb) else { return Err(format("{}: KTX2 of Vulkan format {} is not read", label, file.vk_format)) };
+                    (basisu::Target::Rgba32, stored)
+                };
+                let basis = file.is_basis();
+                (file.width, file.height, file.levels.max(1), stored_as, StreamLevels::Ktx2 { bytes: Arc::new(bytes), target, basis })
+            }
+            TextureSource::Rgba { width, height, rgba, srgb } => {
+                if rgba.len() < (width * height * 4) as usize {
+                    return Err(format("{}: {} bytes are too few for {}x{} texels", label, rgba.len(), width, height));
+                }
+                let made = levels_of_rgba(width, height, rgba.as_slice());
+                (width, height, made.len() as u32, if srgb { Format::Rgba8Srgb } else { Format::Rgba8 }, StreamLevels::Made(made))
+            }
+            TextureSource::Levels { width, height, format: given, levels } => {
+                if levels.len() == 0 {
+                    return Err(format("{}: a texture has at least one level", label));
+                }
+                for level in 0..levels.len() {
+                    if (levels[level].len() as u64) < level_bytes(given, width, height, level as u32) {
+                        return Err(format("{}: level {} is too small", label, level));
+                    }
+                }
+                (width, height, levels.len() as u32, given, StreamLevels::Made(levels))
+            }
+        };
+        let tail = tail_of(width, height, mips, self.streamer.settings.tail);
+        let id = self.streamer.next;
+        self.streamer.next += 1;
+        let blank = gpu.texture(&TextureDesc::new(1, 1, Format::Rgba8));
+        let mut stream = Stream { id, label: String::from(label), width, height, mips, format: texel_format, levels, texture: blank, first: tail, tail, wanted: mips, seen: 0, loading: None, failed: false };
+        stream.texture = stream_texture_from(gpu, &stream, tail);
+        for level in tail..mips {
+            let texels = level_now(&stream.levels, level)?;
+            gpu.write_texture(&stream.texture, 0, level - tail, texels.as_slice());
+        }
+        self.streamer.places.insert(id, self.streamer.streams.len());
+        self.streamer.streams.push(stream);
+        Ok(StreamedTexture { id })
+    }
+
+    /// Makes a material of `desc` that reads streamed textures: each of `streamed` is a
+    /// slot of the kind's, the texture read there, and its sampler. Whenever one of them
+    /// gains or loses levels the material reads it as it is then, the same [Material] and
+    /// its copies too.
+    pub fn streamed_material(&mut self, gpu: &Gpu, desc: &MaterialDesc, streamed: [(usize, StreamedTexture, Sampler)]) -> Material {
+        let mut slots: Vec<(usize, u64, Sampler)> = Vec::new();
+        for (slot, texture, sampler) in streamed.iter() {
+            slots.push((*slot, texture.id, sampler.clone()));
+        }
+        let now = self.desc_with_streams(desc, slots.as_slice());
+        let material = self.material(gpu, &now);
+        self.streamer.materials.insert(material.id, StreamedMaterial { desc: desc.clone(), params: material.params.clone(), slots });
+        material
+    }
+
+    // `desc` with the streamed textures of `slots` as they are now
+    fn desc_with_streams(&self, desc: &MaterialDesc, slots: [(usize, u64, Sampler)]) -> MaterialDesc {
+        let mut now = desc.clone();
+        for (slot, id, sampler) in slots.iter() {
+            match self.streamer.places.get(id) {
+                Some(place) => now = now.with_texture(*slot, self.streamer.streams[*place].texture.view(), sampler),
+                None => {}
+            }
+        }
+        now
+    }
+
+    /// Sets how streamed textures are kept: their budget of memory, the levels each always
+    /// has (for textures made from now on), how many levels are made at once, and how soon
+    /// what is not seen is given back.
+    pub fn set_streaming(&mut self, settings: StreamSettings) {
+        self.streamer.settings = StreamSettings { loads: settings.loads.max(1), tail: settings.tail.max(1), ..settings };
+    }
+
+    /// The largest level of `texture` the GPU has: 0 for the full size.
+    pub fn streamed_level(&self, texture: StreamedTexture) -> u32 {
+        match self.streamer.places.get(&texture.id) {
+            Some(place) => self.streamer.streams[*place].first,
+            None => 0,
+        }
+    }
+
+    /// What the streamed textures take and do.
+    pub fn stream_stats(&self) -> StreamStats {
+        let mut loading = 0u32;
+        for stream in self.streamer.streams.iter() {
+            if stream.loading.is_some() {
+                loading += 1;
+            }
+        }
+        StreamStats { textures: self.streamer.streams.len() as u32, resident: self.streamer.resident(), budget: self.streamer.settings.budget, loading, grown: self.streamer.grown, shrunk: self.streamer.shrunk }
+    }
+
+    // the group a material is bound with: as its streamed textures are now, if it reads any
+    fn streamed_group(&self, material: u64) -> Option<&BindGroup> {
+        self.streamer.groups.get(&material)
+    }
+
+    // what levels the streamed textures that `view` sees of `list` need: for each drawing,
+    // as if its texture covered it once, the level whose texels are about as large as the
+    // pixels the drawing is seen over
+    fn want_levels(&mut self, view: &View, list: &DrawList) {
+        if self.streamer.materials.len() == 0 {
+            return;
+        }
+        let (scale, height, frame) = (view.clip_from_view.y_axis.y.abs(), view.viewport.height as f32, self.frame);
+        for item in list.items.iter() {
+            let material = &list.materials[item.material];
+            let Some(streamed) = self.streamer.materials.get(&material.id) else { continue };
+            let bounds = list.meshes[item.mesh].bounds();
+            // the most pixels any of its drawings covers across
+            let mut most = 0.0f32;
+            for instance in item.first..item.first + item.count {
+                let around = bounds.transformed(list.instances[instance].world);
+                if !view.frustum.intersects_aabb(around) {
+                    continue;
+                }
+                let across = around.half_size().length() * 2.0;
+                let center = around.center();
+                let clip = view.clip_from_world * Vec4::new(center.x, center.y, center.z, 1.0);
+                // the camera within reach of it sees it at its fullest
+                let pixels = if clip.w <= across * 0.5 { f32::INFINITY } else { across * scale / clip.w * height * 0.5 };
+                most = most.max(pixels);
+            }
+            if most <= 0.0 {
+                continue;
+            }
+            for (_, id, _) in streamed.slots.iter() {
+                let Some(place) = self.streamer.places.get(id) else { continue };
+                let stream = &mut self.streamer.streams[*place];
+                let size = stream.width.max(stream.height) as f32;
+                let level = if most >= size { 0 } else { (size / most.max(1.0)).log2().floor().max(0.0) as u32 };
+                stream.wanted = stream.wanted.min(level.min(stream.mips - 1));
+                stream.seen = frame;
+            }
+        }
+    }
+
+    // at the start of a frame: the levels made since the frame before given to their
+    // textures, what is no longer needed let go, and the next levels wanted begun
+    fn update_streams(&mut self, gpu: &Gpu) {
+        if self.streamer.streams.len() == 0 {
+            return;
+        }
+        let (frame, settings) = (self.frame, self.streamer.settings);
+        // what each wants, from what the frame before drew: its tail once it has not been
+        // seen for a while
+        let mut desired: Vec<u32> = Vec::with_capacity(self.streamer.streams.len());
+        for stream in self.streamer.streams.iter_mut() {
+            let want = if stream.seen + settings.forget < frame { stream.tail } else { stream.wanted.min(stream.tail) };
+            desired.push(want);
+            stream.wanted = stream.mips;
+        }
+        let encoder = gpu.encoder("streaming");
+        let mut changed: Vec<u64> = Vec::new();
+        // the levels made on threads that are done
+        for index in 0..self.streamer.streams.len() {
+            let done = match &self.streamer.streams[index].loading {
+                Some(task) => task.is_done(),
+                None => false,
+            };
+            if !done {
+                continue;
+            }
+            let Some(task) = self.streamer.streams[index].loading.take() else { continue };
+            match task.wait() {
+                Ok(texels) => {
+                    self.grow(gpu, &encoder, index, texels.as_slice());
+                    changed.push(self.streamer.streams[index].id);
+                }
+                Err(error) => {
+                    let stream = &mut self.streamer.streams[index];
+                    stream.failed = true;
+                    self.errors.push(format("{}: {}", stream.label, error));
+                }
+            }
+        }
+        // what is not seen any more, or seen smaller than it is kept
+        let over = self.streamer.resident() > settings.budget;
+        for index in 0..self.streamer.streams.len() {
+            let stream = &self.streamer.streams[index];
+            if desired[index] > stream.first && stream.loading.is_none() && (over || stream.seen + settings.forget < frame) {
+                self.shrink(gpu, &encoder, index, desired[index]);
+                changed.push(self.streamer.streams[index].id);
+            }
+        }
+        // the next level of those that want more, those that lack the most first
+        let mut asking: Vec<(u32, usize)> = Vec::new();
+        let mut loading = 0u32;
+        for index in 0..self.streamer.streams.len() {
+            let stream = &self.streamer.streams[index];
+            if stream.loading.is_some() {
+                loading += 1;
+            } else if desired[index] < stream.first && !stream.failed {
+                asking.push((stream.first - desired[index], index));
+            }
+        }
+        asking.sort_by(|a, b| if a.0 > b.0 { Ordering::Less } else if a.0 < b.0 { Ordering::Greater } else { Ordering::Equal });
+        let mut resident = self.streamer.resident();
+        for (_, index) in asking.iter() {
+            if loading >= settings.loads {
+                break;
+            }
+            let stream = &self.streamer.streams[*index];
+            let level = stream.first - 1;
+            let bytes = level_bytes(stream.format, stream.width, stream.height, level);
+            if resident + bytes > settings.budget {
+                continue;
+            }
+            resident += bytes;
+            let on_thread = match &stream.levels {
+                StreamLevels::Ktx2 { .. } => streams_on_threads(),
+                StreamLevels::Made(_) => false,
+            };
+            if on_thread {
+                let StreamLevels::Ktx2 { bytes, target, basis } = &stream.levels else { continue };
+                let (shared, target, basis) = (bytes.clone(), *target, *basis);
+                if self.streamer.pool.is_none() {
+                    self.streamer.pool = Some(Pool::new(settings.loads as usize));
+                }
+                let Some(pool) = &self.streamer.pool else { continue };
+                let task = pool.submit(|| ktx2_level(shared.as_slice(), target, basis, level));
+                self.streamer.streams[*index].loading = Some(task);
+                loading += 1;
+            } else {
+                match level_now(&stream.levels, level) {
+                    Ok(texels) => {
+                        self.grow(gpu, &encoder, *index, texels.as_slice());
+                        changed.push(self.streamer.streams[*index].id);
+                    }
+                    Err(error) => {
+                        let label = stream.label.clone();
+                        self.streamer.streams[*index].failed = true;
+                        self.errors.push(format("{}: {}", label, error));
+                    }
+                }
+            }
+        }
+        gpu.submit(encoder);
+        // the materials that read what changed read it as it is now
+        if changed.len() > 0 {
+            let mut groups: Vec<(u64, Option<BindGroup>)> = Vec::new();
+            for (material, streamed) in self.streamer.materials.iter() {
+                let mut reads = false;
+                for (_, id, _) in streamed.slots.iter() {
+                    if changed.contains(id) {
+                        reads = true;
+                    }
+                }
+                if reads {
+                    let now = self.desc_with_streams(&streamed.desc, streamed.slots.as_slice());
+                    let (group, _) = self.material_group(gpu, &now, &streamed.params);
+                    groups.push((*material, group));
+                }
+            }
+            for (material, group) in groups.into_iter() {
+                match group {
+                    Some(group) => {
+                        self.streamer.groups.insert(material, group);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    // gives the stream `index` its next larger level, whose texels are `texels`
+    fn grow(&mut self, gpu: &Gpu, encoder: &Encoder, index: usize, texels: [u8]) {
+        let stream = &self.streamer.streams[index];
+        let first = stream.first - 1;
+        let bigger = stream_texture_from(gpu, stream, first);
+        for level in 0..stream.mips - stream.first {
+            encoder.copy_texture_level(&stream.texture, 0, level, &bigger, 0, level + 1);
+        }
+        gpu.write_texture(&bigger, 0, 0, texels);
+        let stream = &mut self.streamer.streams[index];
+        stream.texture = bigger;
+        stream.first = first;
+        self.streamer.grown += 1;
+    }
+
+    // lets the stream `index` keep only its levels from `first` on
+    fn shrink(&mut self, gpu: &Gpu, encoder: &Encoder, index: usize, first: u32) {
+        let stream = &self.streamer.streams[index];
+        let smaller = stream_texture_from(gpu, stream, first);
+        for level in 0..stream.mips - first {
+            encoder.copy_texture_level(&stream.texture, 0, level + first - stream.first, &smaller, 0, level);
+        }
+        let stream = &mut self.streamer.streams[index];
+        stream.texture = smaller;
+        stream.first = first;
+        self.streamer.shrunk += 1;
+    }
+}

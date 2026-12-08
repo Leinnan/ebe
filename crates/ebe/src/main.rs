@@ -1,8 +1,7 @@
 //! The `ebe` command line.
 //!
-//! Every command except `new` and `dump-cst` is a thin client of the per-workspace daemon,
-//! which owns the compiler state and the redb cache. `ebe lsp` is the same kind of client: it
-//! only forwards the editor's language-server traffic to the daemon.
+//! Compiler commands use a workspace daemon for their target and features. `ebe lsp` forwards
+//! the editor's language-server traffic to the selected configuration's daemon.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -10,13 +9,19 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use ebe_engine::{Backend, Bins, BuildOptions, BuildProfile, runner};
+use ebe_engine::{Backend, Bins, BuildOptions, Progress, runner};
 use ebe_daemon::client;
+use ebe_daemon::configuration::{self, Configuration};
 use ebe_daemon::proto::{Request, Response, WireDiagnostic};
 
+mod device;
 mod doc;
 mod doctest;
+mod doctor;
+mod inspect;
 mod pkg;
+mod progress;
+mod templates;
 mod watch;
 mod web;
 
@@ -31,7 +36,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct Cli {
     #[command(subcommand)]
     command: Command,
-    /// Use only git dependencies fetched before; fail when one is missing
+    /// Use only Git sources already cached by Ebe
     #[arg(long, global = true)]
     offline: bool,
     /// Fail when `ebe.lock` would have to change
@@ -43,39 +48,41 @@ struct Cli {
 enum Command {
     /// Create a new project in a directory of the given name
     New {
+        /// The project name and the directory to create
         name: String,
-        /// Make a library, with a function and a test of it, instead of a program
-        #[arg(long)]
-        lib: bool,
+        #[command(flatten)]
+        template: templates::TemplateArgs,
     },
     /// Make the current directory a project
     Init {
-        /// Make a library instead of a program
-        #[arg(long)]
-        lib: bool,
+        #[command(flatten)]
+        template: templates::TemplateArgs,
         /// The package's name; the directory's when not given
         #[arg(long)]
         name: Option<String>,
     },
     /// Declare a dependency on the package in a directory or a git repository, and fetch it
     Add {
-        /// A directory, or the address of a git repository
+        /// A directory, the address of a git repository, or a vendor package's name with `--vendor`
         source: String,
-        /// What the dependency is imported as; the package's own name when not given
+        /// The expected package name, inferred from its manifest when omitted
         #[arg(long)]
         name: Option<String>,
         /// A branch of the repository
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["tag", "rev"])]
         branch: Option<String>,
         /// A tag of the repository
-        #[arg(long)]
+        #[arg(long, conflicts_with = "rev")]
         tag: Option<String>,
-        /// A commit of the repository
+        /// A full or abbreviated commit ID
         #[arg(long)]
         rev: Option<String>,
         /// The directory inside the repository that holds the package
         #[arg(long)]
         dir: Option<String>,
+        /// Take the package named SOURCE from those that come with the compiler
+        #[arg(long, conflicts_with_all = ["branch", "tag", "rev", "dir"])]
+        vendor: bool,
     },
     /// Move git dependencies on to what their branch or tag names now, in `ebe.lock`
     Update {
@@ -92,17 +99,49 @@ enum Command {
         /// How to show the diagnostics: for people, or as a JSON object on each line
         #[arg(long, value_enum, default_value = "pretty", alias = "message-format")]
         format: MessageFormat,
+        /// Check the code another machine gets, as `ebe build --target` would build it:
+        /// `wasm32-emscripten`, `ios`, `ios-sim` or `android`. Nothing of that machine's
+        /// tools is needed.
+        #[arg(long)]
+        target: Option<String>,
+        /// Check the core library and its tests instead of the project
+        #[arg(long, hide = true)]
+        core: bool,
     },
     /// Compile and link the project
     Build(BuildArgs),
     /// Build, then lay the programs out as the system installs them, with the icon and
-    /// metadata of `[metadata]`: an application on macOS, a tree with desktop entries on
-    /// Linux, a directory on Windows; in `.ebe/bundle/`
-    Bundle(BuildArgs),
+    /// metadata of `[metadata]`: an application on macOS, a tree with desktop entries and an
+    /// AppDir (or AppImage) on Linux, a directory and its zip on Windows, an app for
+    /// `--target ios` (signed for a device) and `ios-sim`, a package for `--target android`;
+    /// in `.ebe/bundle/`
+    Bundle {
+        #[command(flatten)]
+        build: BuildArgs,
+        /// With `--target ios` or `android`: write an Xcode or a Gradle project around the
+        /// programs instead, in `ios/` or `android/` of the project or in the directory
+        /// given; its build runs `ebe` for the program and adds what the store asks for
+        #[arg(long, value_name = "DIR", num_args = 0..=1)]
+        export_project: Option<Option<PathBuf>>,
+        /// What an exported project's build asks for: only the program and its resources,
+        /// laid out in this directory
+        #[arg(long, value_name = "DIR", hide = true, conflicts_with = "export_project")]
+        project_parts: Option<PathBuf>,
+    },
     /// Build and run the project
     Run {
         #[command(flatten)]
         build: BuildArgs,
+        /// With `--target`, the device to run on, by its name or identifier: a simulator,
+        /// an iPhone, or an Android device's serial. Without it the one that is running
+        /// or connected is used
+        #[arg(long, value_name = "NAME")]
+        device: Option<String>,
+        /// Record a runtime call trace to `.ebe/traces/<program>.ebetrace` for `ebe inspect`
+        #[arg(long)]
+        trace: bool,
+        #[command(flatten)]
+        trace_options: TraceOptions,
         /// Arguments passed to the program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -173,12 +212,37 @@ enum Command {
         #[arg(long, num_args = 1.., value_name = "DOCS_JSON", requires = "out", conflicts_with_all = ["serve", "core", "deps", "libraries"])]
         merge: Vec<PathBuf>,
     },
+    /// Inspect code architecture, call graphs, semantic diffs, MIR flows, dataflow slices, and runtime traces
+    Inspect(inspect::InspectArgs),
     /// Fetch the git dependencies that are not fetched yet, as `ebe.lock` pins them
     Fetch,
     /// Remove everything the compiler generated for this project (`.ebe/`)
     Clean,
+    /// The machine-wide cache that every project shares (`$EBE_CACHE_DIR`, else
+    /// `$EBE_HOME/cache`): C and Rust archives, the front end's results and object code
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+    /// Check which tools builds use are installed (C compiler, linker, pkg-config, git,
+    /// cargo, Emscripten, ...) and say what is missing for which kind of project
+    Doctor {
+        /// How to report: a line per check, or one JSON object
+        #[arg(long, value_enum, default_value = "pretty")]
+        format: MessageFormat,
+        /// Check also what building and running for this target takes: `ios`, `ios-sim`
+        /// or `android`
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
+    },
     /// Language server over stdio (started by editors)
-    Lsp,
+    #[command(args_conflicts_with_subcommands = true)]
+    Lsp {
+        #[command(flatten)]
+        pin: LspPin,
+        #[command(subcommand)]
+        command: Option<LspCommand>,
+    },
     /// Print a script that completes `ebe` commands in a shell
     Completions {
         /// The shell: bash, zsh, fish, elvish or powershell
@@ -200,19 +264,30 @@ enum CliBackend {
     Llvm,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliTargetCpu {
+    Generic,
+    Native,
+}
+
 #[derive(Args)]
 struct BuildArgs {
-    /// Select the release build profile
+    /// Select the release build profile: `--profile release`
     #[arg(long)]
     release: bool,
+    /// Build with this profile: `dev` (the default), `release`, or one `[profile.<name>]` of
+    /// ebe.toml declares
+    #[arg(long, value_name = "NAME", conflicts_with = "release")]
+    profile: Option<String>,
     /// Select the code generation backend
     #[arg(long, value_enum, default_value = "cranelift")]
     backend: CliBackend,
     /// Print how long each stage of the compiler took
     #[arg(long)]
     timings: bool,
-    /// Build for another machine: `wasm32-emscripten` makes a page for the browser (with the
-    /// LLVM backend and the Emscripten SDK)
+    /// Build for another machine, with the LLVM backend: `wasm32-emscripten` makes a page for
+    /// the browser (with the Emscripten SDK), `ios` and `ios-sim` build for an iPhone and for
+    /// the simulator (with Xcode), `android` for an Android phone (with the Android NDK)
     #[arg(long)]
     target: Option<String>,
     /// How to show the diagnostics: for people, or as a JSON object on each line
@@ -221,10 +296,30 @@ struct BuildArgs {
     /// Only the program of this name, of those `[bin]` in ebe.toml declares
     #[arg(long)]
     bin: Option<String>,
+    /// Only the package's example of this name: `examples/<name>.ebe` or `examples/<name>/`
+    #[arg(long, value_name = "NAME", conflicts_with = "bin")]
+    example: Option<String>,
+    /// Every example of the package, instead of its programs
+    #[arg(long, conflicts_with_all = ["bin", "example"])]
+    examples: bool,
     /// Make a hot build, whose functions a patch can replace while it runs: with `watch`,
     /// edits inside functions go into the running program without restarting it
     #[arg(long)]
     hot: bool,
+    /// Turn on these features of `[features]` in ebe.toml: `name`, or `dependency/name` for a
+    /// dependency's; separated by commas or spaces
+    #[arg(long, value_name = "FEATURES")]
+    features: Vec<String>,
+    /// Leave the project's `default` features off
+    #[arg(long)]
+    no_default_features: bool,
+    /// Target CPU tuning for the LLVM backend: `generic` (portable baseline) or `native`
+    /// (this machine's CPU and instruction set extensions)
+    #[arg(long, value_enum)]
+    target_cpu: Option<CliTargetCpu>,
+    /// Whole-program LLVM link-time optimisation across all modules of the program
+    #[arg(long)]
+    lto: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -236,35 +331,60 @@ enum MessageFormat {
 }
 
 impl BuildArgs {
-    /// The programs to build: the one `--bin` names, or else `otherwise`.
+    /// The programs to build: the one `--bin` or `--example` names, the examples with
+    /// `--examples`, or else `otherwise`.
     fn bins(&self, otherwise: Bins) -> Bins {
+        if self.examples {
+            return Bins::Examples;
+        }
+        if let Some(example) = &self.example {
+            return Bins::Example(example.clone());
+        }
         self.bin.clone().map_or(otherwise, Bins::Named)
     }
 
-    /// The target asked for, now set for this process; `true` when it is not the host.
-    fn select_target(&self) -> Result<bool, String> {
-        let Some(name) = &self.target else { return Ok(false) };
-        let target = ebe_sema::target::Target::parse(name)
-            .ok_or_else(|| format!("unknown target `{name}`; the targets are `host` and `wasm32-emscripten`"))?;
-        ebe_sema::target::set(target)?;
-        Ok(!target.is_host())
+    /// Where the program runs: an example of a directory in its directory, so that its
+    /// `assets/` are found as it names them; anything else where `ebe` was started.
+    fn run_directory(&self, root: &Path) -> Option<PathBuf> {
+        let name = self.example.as_deref()?;
+        let manifest = ebe_engine::read_manifest(root).ok();
+        let package = manifest.as_ref().and_then(|m| m.example.get(name)).map(|e| e.package_path()).filter(|p| !p.is_empty());
+        let dir = package.as_deref().map_or(name, |p| p.split('/').next().unwrap_or(p));
+        Some(root.join("examples").join(dir)).filter(|d| d.is_dir())
+    }
+
+    fn configuration(&self, root: &Path) -> Result<Configuration, String> {
+        let config = Configuration::parse(self.target.as_deref(), &self.features, self.no_default_features)?;
+        config.apply()?;
+        config.apply_minimum(root)?;
+        Ok(config)
     }
 }
 
-impl From<BuildArgs> for BuildOptions {
-    fn from(args: BuildArgs) -> Self {
-        let other_target = args.target.as_deref().is_some_and(|t| t != "host");
-        Self {
-            backend: match args.backend {
+impl BuildArgs {
+    /// The options of the build these arguments ask for, of the project at `root`.
+    fn options(&self, root: &Path) -> Result<BuildOptions, String> {
+        let other_target =
+            self.target.as_deref().and_then(ebe_sema::target::Target::parse).is_some_and(|t| !t.is_host());
+        let (profile, custom_profile) = ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
+        Ok(BuildOptions {
+            backend: match self.backend {
                 // only LLVM generates code for another machine
                 _ if other_target => Backend::Llvm,
                 CliBackend::Cranelift => Backend::Cranelift,
                 CliBackend::Llvm => Backend::Llvm,
             },
-            profile: if args.release { BuildProfile::Release } else { BuildProfile::Dev },
-            hot: args.hot,
+            profile,
+            custom_profile,
+            instrument: ebe_engine::Instrument::None,
+            hot: self.hot,
             standalone: false,
-        }
+            cpu: match self.target_cpu {
+                Some(CliTargetCpu::Native) => ebe_engine::TargetCpu::Native,
+                Some(CliTargetCpu::Generic) | None => ebe_engine::TargetCpu::Generic,
+            },
+            lto: if self.lto { ebe_engine::Lto::Full } else { ebe_engine::Lto::None },
+        })
     }
 }
 
@@ -274,6 +394,16 @@ enum TestFormat {
     Pretty,
     /// JSON lines, one object per event, for editors and other tools
     Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliLeaks {
+    /// The test fails
+    Fail,
+    /// The test passes, with a warning and the report of what it leaked
+    Warn,
+    /// Leaks are not looked for
+    Off,
 }
 
 #[derive(Args)]
@@ -299,9 +429,19 @@ struct TestArgs {
     /// `--format json`), for a debugger, instead of running them
     #[arg(long)]
     no_run: bool,
-    /// Run the examples in the project's doc comments instead of its tests
-    #[arg(long, conflicts_with = "core")]
+    /// Run only the examples in the project's doc comments, which run after its tests
+    /// otherwise (with `--core`, those of the core library)
+    #[arg(long)]
     doc: bool,
+    /// Count which lines of the project's own code the tests run: a table of each file, and
+    /// `.ebe/coverage/lcov.info`
+    #[arg(long, conflicts_with_all = ["core", "doc"])]
+    coverage: bool,
+    /// Record a runtime call trace of the tests to `.ebe/traces/tests.ebetrace`
+    #[arg(long, conflicts_with_all = ["core", "doc", "coverage"])]
+    trace: bool,
+    #[command(flatten)]
+    trace_options: TraceOptions,
     /// How many tests run at the same time (default: one per core)
     #[arg(short = 'j', long, value_name = "N")]
     jobs: Option<usize>,
@@ -317,28 +457,70 @@ struct TestArgs {
     /// Let tests rewrite the golden files they compare their results with
     #[arg(long)]
     update: bool,
-    /// Select the release build profile
+    /// What a passing test that leaves memory allocated, with nothing referring to it, comes
+    /// to (development builds on macOS and Linux)
+    #[arg(long, value_enum, default_value = "fail")]
+    leaks: CliLeaks,
+    /// Select the release build profile: `--profile release`
     #[arg(long)]
     release: bool,
+    /// Build the tests with this profile: `dev` (the default), `release`, or one
+    /// `[profile.<name>]` of ebe.toml declares
+    #[arg(long, value_name = "NAME", conflicts_with = "release")]
+    profile: Option<String>,
     /// Select the code generation backend
     #[arg(long, value_enum, default_value = "cranelift")]
     backend: CliBackend,
     /// Run the tests of the core library instead of the project's (for work on the compiler)
     #[arg(long)]
     core: bool,
+    /// Build the tests for another machine and run them there: `ios-sim` runs them in the
+    /// iOS simulator (with the LLVM backend and Xcode)
+    #[arg(long)]
+    target: Option<String>,
+    /// Turn on these features of `[features]` in ebe.toml: `name`, or `dependency/name` for a
+    /// dependency's; separated by commas or spaces
+    #[arg(long, value_name = "FEATURES")]
+    features: Vec<String>,
+    /// Leave the project's `default` features off
+    #[arg(long)]
+    no_default_features: bool,
+    /// Target CPU tuning for the LLVM backend: `generic` (portable baseline) or `native`
+    /// (this machine's CPU and instruction set extensions)
+    #[arg(long, value_enum)]
+    target_cpu: Option<CliTargetCpu>,
+    /// Whole-program LLVM link-time optimisation across all modules of the program
+    #[arg(long)]
+    lto: bool,
 }
 
 impl TestArgs {
-    fn build_options(&self) -> BuildOptions {
-        BuildOptions {
+    fn build_options(&self, root: &Path) -> Result<BuildOptions, String> {
+        let (profile, custom_profile) = ebe_engine::profile::select(root, self.profile.as_deref(), self.release)?;
+        Ok(BuildOptions {
             backend: match self.backend {
+                // only LLVM generates code for another machine
+                _ if !ebe_sema::target::current().is_host() => Backend::Llvm,
                 CliBackend::Cranelift => Backend::Cranelift,
                 CliBackend::Llvm => Backend::Llvm,
             },
-            profile: if self.release { BuildProfile::Release } else { BuildProfile::Dev },
+            profile,
+            custom_profile,
+            instrument: if self.coverage {
+                ebe_engine::Instrument::Coverage
+            } else if self.trace {
+                ebe_engine::Instrument::Trace
+            } else {
+                ebe_engine::Instrument::None
+            },
             hot: false,
             standalone: false,
-        }
+            cpu: match self.target_cpu {
+                Some(CliTargetCpu::Native) => ebe_engine::TargetCpu::Native,
+                Some(CliTargetCpu::Generic) | None => ebe_engine::TargetCpu::Generic,
+            },
+            lto: if self.lto { ebe_engine::Lto::Full } else { ebe_engine::Lto::None },
+        })
     }
 
     fn run_options(&self) -> runner::RunOptions {
@@ -356,8 +538,295 @@ impl TestArgs {
             jobs: self.jobs.unwrap_or(0),
             timeout: (self.timeout > 0).then(|| std::time::Duration::from_secs(self.timeout)),
             update: self.update,
+            leaks: match self.leaks {
+                CliLeaks::Fail => runner::Leaks::Fail,
+                CliLeaks::Warn => runner::Leaks::Warn,
+                CliLeaks::Off => runner::Leaks::Off,
+            },
+            launcher: None,
+            coverage: None,
+            trace: None,
+            trace_env: Vec::new(),
         }
     }
+
+    /// Whether the package's examples are built after its tests, and those that say what
+    /// they print run: a plain run of a package that has examples.
+    fn runs_examples_too(&self, root: &Path) -> bool {
+        let examples = root.join(ebe_sema::scope::EXAMPLES);
+        if self.doc || self.core || self.coverage || self.trace || self.no_run || self.ignored || self.list || !examples.is_dir() {
+            return false;
+        }
+        if self.filters.is_empty() {
+            return true;
+        }
+        // their names, `examples::<name>`, as the filters see them
+        let mut names: Vec<String> = std::fs::read_dir(&examples)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter_map(|path| path.file_stem().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        names.extend(ebe_engine::read_manifest(root).map(|m| m.example.into_keys().collect::<Vec<_>>()).unwrap_or_default());
+        names.iter().map(|n| format!("examples::{n}")).any(|name| {
+            self.filters.iter().any(|f| if self.exact { name == *f } else { name.contains(f.as_str()) })
+        })
+    }
+
+    /// Whether the examples of the project's doc comments run after its tests: a plain run of
+    /// the project's tests, when it has examples to build and the filters can pick one.
+    fn runs_doc_examples_too(&self, root: &Path) -> bool {
+        if self.doc || self.core || self.coverage || self.trace || self.no_run || self.ignored {
+            return false;
+        }
+        doctest::examples(root).iter().filter(|e| !e.ignore).any(|e| {
+            let function = doctest::test_function(e);
+            self.filters.is_empty()
+                || self.filters.iter().any(|f| {
+                    if self.exact { f.rsplit("::").next() == Some(function.as_str()) } else { function.contains(f.as_str()) }
+                })
+        })
+    }
+}
+
+/// Build every example of the package, and run those whose main file ends in an `// Output:`
+/// comment, comparing what they print with it. `false` when one did not build or failed.
+fn run_examples(root: &Path, test: &TestArgs, options: BuildOptions, config: &Configuration) -> Result<bool, String> {
+    let response = request_configured_shown(root, config, &Request::Build { options, bins: Bins::Examples, trace_exclude: Vec::new() })?;
+    if report(root, &response) > 0 {
+        return Ok(false);
+    }
+    let manifest = ebe_engine::read_manifest(root)?;
+    let examples = root.join(ebe_sema::scope::EXAMPLES);
+    let mut programs = Vec::new();
+    for (name, program) in &response.outputs {
+        let Some(name) = name.strip_prefix("examples/") else { continue };
+        // the file with its `main`: the example's file, or the main package's in its directory
+        let package = manifest.example.get(name).map(|e| e.package_path()).filter(|p| !p.is_empty()).unwrap_or_else(|| name.to_string());
+        let single = examples.join(format!("{package}.ebe"));
+        let (text, dir) = if single.is_file() {
+            (std::fs::read_to_string(&single).unwrap_or_default(), root.to_path_buf())
+        } else {
+            let dir = examples.join(&package);
+            let text = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|e| e == "ebe"))
+                .filter_map(|path| std::fs::read_to_string(path).ok())
+                .find(|text| text.contains("fn main("))
+                .unwrap_or_default();
+            let top = package.split('/').next().unwrap_or(&package);
+            (text, examples.join(top))
+        };
+        if let (_, Some(expected)) = ebe_doc_model::examples::split_output(&text) {
+            programs.push(runner::ProgramRun { name: format!("examples::{name}"), program: program.clone(), dir, expected_output: expected });
+        }
+    }
+    if programs.is_empty() {
+        return Ok(true);
+    }
+    let run = test.run_options();
+    let stdout = std::io::stdout();
+    let summary = match test.format {
+        TestFormat::Pretty => {
+            println!("\nThe examples:");
+            let mut reporter = runner::Pretty::new(stdout.lock(), stdout.is_terminal(), test.show_output);
+            runner::run_programs(&programs, &run, &mut reporter)
+        }
+        TestFormat::Json => {
+            let mut reporter = runner::JsonLines::new(stdout.lock());
+            runner::run_programs(&programs, &run, &mut reporter)
+        }
+    };
+    Ok(summary.success())
+}
+
+/// How a recording made with `--trace` is limited.
+#[derive(Args, Clone, Default)]
+struct TraceOptions {
+    /// With `--trace`: stop recording when the trace reaches this size, such as `500M` or `2G`
+    /// (`0` for no limit)
+    #[arg(long, value_name = "SIZE", default_value = "1G", requires = "trace", value_parser = parse_size)]
+    trace_limit: u64,
+    /// With `--trace`: start the recording paused, for the program to resume with
+    /// `core::trace_resume()`
+    #[arg(long, requires = "trace")]
+    trace_paused: bool,
+    /// With `--trace`: leave functions out of the trace, by `package::function` or `function`,
+    /// where `*` matches anything (repeatable)
+    #[arg(long, value_name = "PATTERN", requires = "trace")]
+    trace_exclude: Vec<String>,
+}
+
+impl TraceOptions {
+    /// What the recorder is told besides the file.
+    fn env(&self) -> Vec<(String, String)> {
+        let mut env = vec![("EBE_TRACE_MAX_BYTES".to_string(), self.trace_limit.to_string())];
+        if self.trace_paused {
+            env.push(("EBE_TRACE_PAUSED".into(), "1".into()));
+        }
+        env
+    }
+}
+
+/// A size in bytes: a number with an optional `K`, `M` or `G` (powers of 1024).
+fn parse_size(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let (digits, scale) = match t.char_indices().find(|(_, c)| !c.is_ascii_digit() && *c != '.') {
+        None => (t, 1u64),
+        Some((at, _)) => {
+            let unit = t[at..].trim().to_ascii_uppercase();
+            let scale = match unit.trim_end_matches("IB").trim_end_matches('B') {
+                "" => 1,
+                "K" => 1 << 10,
+                "M" => 1 << 20,
+                "G" => 1 << 30,
+                _ => return Err(format!("`{text}` is not a size: use bytes, or a number with K, M or G")),
+            };
+            (&t[..at], scale)
+        }
+    };
+    let value: f64 = digits.parse().map_err(|_| format!("`{text}` is not a size: use bytes, or a number with K, M or G"))?;
+    Ok((value * scale as f64) as u64)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1} KiB", b as f64 / 1024.0),
+        b => format!("{b} B"),
+    }
+}
+
+fn human_duration(ns: u64) -> String {
+    match ns {
+        n if n >= 10_000_000_000 => format!("{:.0} s", n as f64 / 1e9),
+        n if n >= 1_000_000_000 => format!("{:.1} s", n as f64 / 1e9),
+        n if n >= 1_000_000 => format!("{:.0} ms", n as f64 / 1e6),
+        n => format!("{:.2} ms", n as f64 / 1e6),
+    }
+}
+
+/// What `--trace` recorded, in a line or two after the program ends: how much, whether it
+/// stopped at its limit or did not finish, and which functions to leave out when a few make
+/// most of the calls.
+fn trace_summary(root: &Path, trace_file: &Path, options: &TraceOptions) -> String {
+    let shown = trace_file.strip_prefix(root).unwrap_or(trace_file).display();
+    let Ok(rec) = ebe_engine::trace::format::scan(trace_file) else { return format!("wrote trace {shown}") };
+    let kept: u64 = rec.ends.iter().map(|e| e.kept).sum();
+    let mut line = format!("wrote trace {shown} ({}", human_bytes(rec.bytes));
+    if !rec.ends.is_empty() {
+        line.push_str(&format!(", {kept} events in {}", human_duration(rec.duration_ns)));
+    }
+    line.push(')');
+    if rec.ends.iter().any(|e| e.capped) {
+        line.push_str(&format!("\n  the recording stopped at the {} limit after {}; raise it with `--trace-limit`, or leave functions out with `--trace-exclude`", human_bytes(options.trace_limit), human_duration(rec.duration_ns)));
+    }
+    if rec.truncated || rec.ends.len() < rec.segments {
+        line.push_str("\n  the recording did not finish: the program was stopped before it wrote the end of the trace");
+    }
+    let dropped: u64 = rec.ends.iter().map(|e| e.dropped).sum();
+    if dropped > 0 {
+        line.push_str(&format!("\n  {dropped} events were dropped: the program recorded faster than the trace could be written"));
+    }
+    // a few functions that make most of the calls
+    let calls = kept / 2;
+    let mut top: Vec<(u64, u64)> = rec.ends.iter().flat_map(|e| e.top.iter().copied()).collect();
+    top.sort_by_key(|t| std::cmp::Reverse(t.1));
+    top.truncate(3);
+    top.retain(|t| t.1 * 20 >= calls);
+    let top_calls: u64 = top.iter().map(|t| t.1).sum();
+    if calls > 1_000_000 && top_calls * 10 >= calls * 3 {
+        let map = ebe_engine::trace::read_map(trace_file, None).unwrap_or_default();
+        let names: Vec<String> = top
+            .iter()
+            .filter_map(|(id, _)| map.functions.iter().find(|f| f.id == *id))
+            .map(|f| if f.package.is_empty() { f.name.clone() } else { format!("{}::{}", f.package, f.name) })
+            .collect();
+        if !names.is_empty() {
+            let flags: Vec<String> = names.iter().map(|n| format!("--trace-exclude '{n}'")).collect();
+            line.push_str(&format!(
+                "\n  {}% of the calls are to {}: to record longer, leave them out with {}",
+                top_calls * 100 / calls,
+                names.join(", "),
+                flags.join(" ")
+            ));
+        }
+    }
+    line
+}
+
+fn clear_trace(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot replace {}: {error}", path.display())),
+    }
+}
+
+/// Merge the recordings of the test processes into one trace: one after another, each
+/// segment naming the test's number as its process.
+fn merge_test_traces(recordings: &Path, trace: &Path, build_dir: &Path) -> Result<bool, String> {
+    use std::io::{Read, Write};
+    let merge = || -> std::io::Result<bool> {
+        let mut files = std::fs::read_dir(recordings)?.map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        files.sort_by_key(|file| file.file_stem().and_then(|name| name.to_str()).and_then(|name| name.parse::<u64>().ok()));
+        let staging = recordings.join("merged");
+        let mut output = std::io::BufWriter::new(std::fs::File::create(&staging)?);
+        let mut any = false;
+        for file in files {
+            let Some(process) = file.file_stem().and_then(|name| name.to_str()).and_then(|name| name.parse::<u64>().ok()) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            std::fs::File::open(&file)?.read_to_end(&mut bytes)?;
+            // a test that made no traced call wrote nothing; one cut short reads up to the cut
+            if bytes.len() < ebe_engine::trace::format::HEADER_LEN || &bytes[..8] != ebe_engine::trace::format::MAGIC {
+                continue;
+            }
+            // the process ID in the segment's header
+            bytes[16..24].copy_from_slice(&process.to_le_bytes());
+            output.write_all(&bytes)?;
+            any = true;
+        }
+        if !any {
+            return Ok(false);
+        }
+        output.flush()?;
+        std::fs::copy(build_dir.join(ebe_engine::trace::MAP_FILE), trace.with_extension("map.json"))?;
+        std::fs::rename(staging, trace)?;
+        Ok(true)
+    };
+    merge().map_err(|error| format!("cannot collect test traces: {error}"))
+}
+
+/// Put the map of a build that counts coverage, in `build_dir`, together with what the test
+/// processes counted, in the files in `counted`: write `.ebe/coverage/lcov.info` and give
+/// the table of each file's lines that ran.
+fn report_coverage(root: &Path, build_dir: &Path, counted: &Path) -> Result<String, String> {
+    use ebe_engine::coverage;
+    let map_path = build_dir.join(coverage::MAP_FILE);
+    let map: coverage::CoverageMap = std::fs::read(&map_path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+        .map_err(|e| format!("cannot read {}: {e}", map_path.display()))?;
+    let mut texts = Vec::new();
+    for entry in std::fs::read_dir(counted).map_err(|e| format!("cannot read {}: {e}", counted.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|e| e == "cov") {
+            texts.push(std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?);
+        }
+    }
+    let files = coverage::collect(&map, &texts);
+    let lcov = root.join(".ebe").join("coverage").join("lcov.info");
+    std::fs::write(&lcov, coverage::lcov(root, &files)).map_err(|e| format!("cannot write {}: {e}", lcov.display()))?;
+    let shown = lcov.strip_prefix(root).unwrap_or(&lcov).display().to_string().replace('\\', "/");
+    Ok(format!("{}\nwrote {shown}\n", coverage::summary(&files)))
 }
 
 #[derive(Subcommand)]
@@ -382,6 +851,54 @@ enum DocFormat {
     Raw,
 }
 
+#[derive(Args)]
+struct LspFeatures {
+    /// Enable these manifest features; separate names with commas or spaces
+    #[arg(long, value_name = "FEATURES")]
+    features: Vec<String>,
+    /// Leave the project's default features off
+    #[arg(long)]
+    no_default_features: bool,
+}
+
+#[derive(Args)]
+struct LspPin {
+    /// Pin the editor session to this target
+    #[arg(long)]
+    target: Option<String>,
+    #[command(flatten)]
+    features: LspFeatures,
+}
+
+#[derive(Subcommand)]
+enum LspCommand {
+    /// Set the configuration followed by editors in this workspace
+    Select {
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+        #[command(flatten)]
+        features: LspFeatures,
+    },
+    /// Show the configuration followed by editors in this workspace
+    Current {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Say where the cache is, how large it is and what it holds
+    Stats,
+    /// Print the cache's directory
+    Dir,
+    /// Remove everything the cache holds
+    Clean,
+    /// Let go now of what the cache holds beyond its size (`EBE_CACHE_SIZE`), which builds
+    /// do on their own at most once an hour
+    Trim,
+}
+
 #[derive(Subcommand)]
 enum DaemonCommand {
     /// Run the daemon in the foreground (normally started automatically)
@@ -390,12 +907,20 @@ enum DaemonCommand {
         root: Option<PathBuf>,
         #[arg(long, hide = true)]
         background: bool,
+        #[arg(long, hide = true, requires = "background")]
+        configuration: Option<String>,
+        #[arg(long, hide = true, requires = "background")]
+        build_context: bool,
     },
     /// Stop the daemon of this compiler build
     Stop {
         /// Stop the daemons of every compiler build that serve the workspace
         #[arg(long)]
         all: bool,
+        /// Stop every daemon of this user, of any workspace and compiler build (works outside
+        /// a project; installers run it before they replace `ebe`)
+        #[arg(long, conflicts_with = "all")]
+        everywhere: bool,
     },
     /// Show the daemons that serve the workspace, one for each compiler build
     Status,
@@ -404,6 +929,7 @@ enum DaemonCommand {
 /// Fetch what the git dependencies of the project need before the daemon, which never
 /// fetches, looks at them; and say what was fetched.
 fn sync_dependencies(root: &Path, offline: bool, locked: bool, prompt: bool) -> Result<ebe_engine::deps::SyncReport, String> {
+    let _coordination = configuration::dependency_lock(root)?;
     let options = ebe_engine::deps::SyncOptions { offline, locked, update: None, prompt };
     let report = ebe_engine::deps::sync(root, &options)?;
     for fetched in &report.fetched {
@@ -624,6 +1150,88 @@ fn report_json(root: &Path, response: &Response, output: Option<&Path>) -> usize
     errors
 }
 
+/// Ask the daemon for what can take a while (a build, a check), showing how far it is.
+fn request_shown(root: &Path, request: &Request) -> Result<Response, String> {
+    let mode = progress::mode();
+    if mode == progress::Mode::Off {
+        return client::request(root, request);
+    }
+    let status = progress::Status::start(mode);
+    let response = client::request_watching(root, request, &mut |snapshot| status.update(snapshot));
+    status.finish();
+    response
+}
+
+fn request_configured_shown(root: &Path, config: &Configuration, request: &Request) -> Result<Response, String> {
+    if config.is_default() {
+        return request_shown(root, request);
+    }
+    let mode = progress::mode();
+    if mode == progress::Mode::Off {
+        return client::request_configured(root, config, request, None);
+    }
+    let status = progress::Status::start(mode);
+    let response = client::request_configured(root, config, request, Some(&mut |snapshot| status.update(snapshot)));
+    status.finish();
+    response
+}
+
+fn request_selected_build(root: &Path, config: &Configuration, options: BuildOptions, bins: Bins) -> Result<Response, String> {
+    request_traced_build(root, config, options, bins, Vec::new())
+}
+
+fn request_traced_build(root: &Path, config: &Configuration, options: BuildOptions, bins: Bins, trace_exclude: Vec<String>) -> Result<Response, String> {
+    configuration::write_selection(root, config)?;
+    request_configured_shown(root, config, &Request::Build { options, bins, trace_exclude })
+}
+
+/// Do in this process what can take a while, showing how far it is: `work` says so in the
+/// progress it is given.
+fn shown(work: impl FnOnce(&Progress) -> Result<Response, String>) -> Result<Response, String> {
+    let progress = Progress::new();
+    let status = progress::Status::start(progress::mode());
+    status.watch(&progress);
+    let response = work(&progress);
+    status.finish();
+    response
+}
+
+/// `ebe cache`: what the machine-wide cache holds, and letting go of it.
+fn cache_command(command: CacheCommand) -> Result<ExitCode, String> {
+    use ebe_cache::shared;
+    let root = shared::default_root();
+    if matches!(command, CacheCommand::Dir) {
+        println!("{}", root.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let size = shared::configured_size();
+    let store = shared::SharedStore::open(&root, size).map_err(|e| format!("cannot open the cache {}: {e}", root.display()))?;
+    let gib = |bytes: u64| format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64);
+    match command {
+        CacheCommand::Dir => unreachable!(),
+        CacheCommand::Stats => {
+            let stats = store.stats().map_err(|e| format!("cannot read the cache {}: {e}", root.display()))?;
+            println!("{}", root.display());
+            if !shared::enabled() {
+                println!("off: EBE_SHARED_CACHE turns it off");
+            }
+            println!("{} in {} files, kept under {}", gib(stats.bytes), stats.files, gib(size));
+            for (name, files, bytes) in &stats.namespaces {
+                println!("{:>12}  {:>8} files  {name}", gib(*bytes), files);
+            }
+        }
+        CacheCommand::Clean => {
+            store.clean().map_err(|e| format!("cannot clean the cache {}: {e}", root.display()))?;
+            println!("Removed what {} held", root.display());
+        }
+        CacheCommand::Trim => {
+            let collected = store.collect().map_err(|e| format!("cannot trim the cache {}: {e}", root.display()))?;
+            println!("Let go of {} in {} files; {} left", gib(collected.bytes), collected.files, gib(collected.left));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Print where a request spent its time: the daemon's stages, then the whole command as this
 /// process saw it, which adds starting up and reaching the daemon.
 fn report_timings(response: &Response, started: Instant) {
@@ -683,6 +1291,68 @@ fn run_program(program: &Path, args: &[String]) -> Result<ExitCode, String> {
     std::process::exit(status.code().unwrap_or(1))
 }
 
+/// Lay out the programs built as the system they were built for installs them, under
+/// `.ebe/bundle`, and say what there is to say about it.
+fn bundle_programs(
+    root: &Path,
+    options: BuildOptions,
+    outputs: &[(String, PathBuf)],
+    phone: Option<&ebe_engine::bundle::Phone>,
+) -> Result<ebe_engine::bundle::Bundled, String> {
+    let manifest = ebe_engine::read_manifest(root)?;
+    let machine = ebe_sema::target::current();
+    let target = ebe_engine::metadata::MetadataTarget::for_target(machine);
+    // a phone and its simulator are bundled side by side
+    let system = if machine.is_simulator() { "ios-sim" } else { target.name() };
+    let into = ebe_engine::feature_directory(root.join(".ebe").join("bundle").join(system).join(options.profile_name()));
+    // a development build, or one of a profile that begins as one, is one a debugger may
+    // attach to
+    let debuggable = options.profile == ebe_engine::BuildProfile::Dev;
+    let phone = phone.map(|phone| ebe_engine::bundle::Phone { debuggable, ..phone.clone() });
+    let bundled = ebe_engine::bundle::bundle(root, &manifest, outputs, target, phone.as_ref(), &into)?;
+    for note in &bundled.notes {
+        eprintln!("note: {note}");
+    }
+    Ok(bundled)
+}
+
+/// Write the Xcode or the Gradle project of the programs just built for a phone, under
+/// `into` or else `ios/` or `android/` of the project.
+fn export_project_of(
+    root: &Path,
+    response: &ebe_daemon::proto::Response,
+    into: Option<&Path>,
+) -> Result<ebe_engine::project::Exported, String> {
+    let machine = ebe_sema::target::current();
+    if !machine.is_mobile() {
+        return Err("`--export-project` writes an Xcode project with `--target ios` and a Gradle project with `--target android`".to_string());
+    }
+    let system = if machine.is_ios() { "ios" } else { "android" };
+    let Some(phone) = &response.phone else {
+        return Err(format!(
+            "this project builds a program for {system} and not an app: none of its packages starts one (`sdl3` does)"
+        ));
+    };
+    let manifest = ebe_engine::read_manifest(root)?;
+    let names: Vec<String> = response.outputs.iter().map(|(name, _)| name.clone()).collect();
+    let into = match into {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => std::env::current_dir().map_err(|e| e.to_string())?.join(dir),
+        None => root.join(system),
+    };
+    // the projects run this `ebe` again, wherever they are built from
+    let ebe = std::env::current_exe().map_err(|e| format!("cannot tell where `ebe` is: {e}"))?;
+    // and with the features this export was asked for
+    let selection = ebe_engine::selected_features();
+    let features = ebe_engine::project::feature_arguments(&selection.features, selection.no_default);
+    if machine.is_ios() {
+        ebe_engine::project::export_xcode(root, &manifest, &names, phone, &ebe, &features, &into)
+    } else {
+        let sdk = ebe_engine::toolchain::android_sdk();
+        ebe_engine::project::export_gradle(root, &manifest, &names, phone, &ebe, &features, sdk.as_deref(), &into)
+    }
+}
+
 fn run() -> Result<ExitCode, String> {
     let started = Instant::now();
     let cli = Cli::parse();
@@ -690,17 +1360,18 @@ fn run() -> Result<ExitCode, String> {
     let interactive = std::io::stdin().is_terminal();
     let sync = |root: &Path| sync_dependencies(root, offline, locked, interactive).map(|_| ());
     match cli.command {
-        Command::New { name, lib } => {
-            pkg::new_project(&name, lib)?;
+        Command::New { name, template } => {
+            pkg::new_project(&name, &template, offline, interactive)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Init { lib, name } => {
-            pkg::init(lib, name)?;
+        Command::Init { template, name } => {
+            pkg::init(&template, name, offline, interactive)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Add { source, name, branch, tag, rev, dir } => {
+        Command::Add { source, name, branch, tag, rev, dir, vendor } => {
             let root = workspace_root()?;
-            pkg::add(&root, pkg::AddArgs { source, name, branch, tag, rev, dir }, offline, interactive)?;
+            let options = ebe_engine::deps::SyncOptions { offline, locked, update: None, prompt: interactive };
+            pkg::add(&root, pkg::AddArgs { source, name, branch, tag, rev, dir, vendor }, options)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Update { names } => {
@@ -725,10 +1396,19 @@ fn run() -> Result<ExitCode, String> {
             print!("{}", ebe_syntax::parse(&text).debug_tree());
             Ok(ExitCode::SUCCESS)
         }
-        Command::Check { timings, format } => {
+        Command::Check { timings, format, target, core } => {
             let root = workspace_root()?;
-            sync(&root)?;
-            let response = client::request(&root, &Request::Check)?;
+            if !core {
+                sync(&root)?;
+            }
+            let config = Configuration::parse(target.as_deref(), &[], false)?;
+            let response = if core {
+                config.apply()?;
+                config.apply_minimum(&root)?;
+                shown(|progress| ebe_daemon::server::check_core_in_process(&root, progress))?
+            } else {
+                request_configured_shown(&root, &config, &Request::Check)?
+            };
             if timings {
                 report_timings(&response, started);
             }
@@ -747,14 +1427,10 @@ fn run() -> Result<ExitCode, String> {
             sync(&root)?;
             let timings = build.timings;
             let json = matches!(build.format, MessageFormat::Json);
-            let in_process = build.select_target()?;
+            let config = build.configuration(&root)?;
             let bins = build.bins(Bins::All);
-            let options: BuildOptions = build.into();
-            let response = if in_process {
-                ebe_daemon::server::build_in_process(&root, options, Some(&bins))?
-            } else {
-                client::request(&root, &Request::Build { options, bins })?
-            };
+            let options = build.options(&root)?;
+            let response = request_selected_build(&root, &config, options, bins)?;
             if let Some(notes) = &response.info {
                 eprintln!("{notes}");
             }
@@ -768,24 +1444,21 @@ fn run() -> Result<ExitCode, String> {
             if report(&root, &response) > 0 {
                 return Ok(ExitCode::FAILURE);
             }
+            progress::summary(progress::mode(), "Finished", started.elapsed(), response.counters.as_ref());
             for output in response.outputs.iter().map(|(_, o)| o).chain(&response.libraries) {
                 println!("Built {}", output.strip_prefix(&root).unwrap_or(output).display());
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Bundle(build) => {
+        Command::Bundle { build, export_project, project_parts } => {
             let root = workspace_root()?;
             sync(&root)?;
             let timings = build.timings;
-            let in_process = build.select_target()?;
+            let config = build.configuration(&root)?;
             let bins = build.bins(Bins::All);
             // a bundle runs away from the project: its C packages are linked into it
-            let options = BuildOptions { standalone: true, ..build.into() };
-            let response = if in_process {
-                ebe_daemon::server::build_in_process(&root, options, Some(&bins))?
-            } else {
-                client::request(&root, &Request::Build { options, bins })?
-            };
+            let options = BuildOptions { standalone: true, ..build.options(&root)? };
+            let response = request_selected_build(&root, &config, options, bins)?;
             if let Some(notes) = &response.info {
                 eprintln!("{notes}");
             }
@@ -795,39 +1468,55 @@ fn run() -> Result<ExitCode, String> {
             if report(&root, &response) > 0 {
                 return Ok(ExitCode::FAILURE);
             }
-            let manifest = ebe_engine::read_manifest(&root)?;
-            let target = ebe_engine::metadata::MetadataTarget::for_target(ebe_sema::target::current().is_wasm());
-            let system = match target {
-                ebe_engine::metadata::MetadataTarget::MacOs => "macos",
-                ebe_engine::metadata::MetadataTarget::Linux => "linux",
-                ebe_engine::metadata::MetadataTarget::Windows => "windows",
-                ebe_engine::metadata::MetadataTarget::Emscripten => "web",
-            };
-            let into = root.join(".ebe").join("bundle").join(system).join(options.profile_name());
-            let bundled = ebe_engine::bundle::bundle(&root, &manifest, &response.outputs, target, &into)?;
-            for note in &bundled.notes {
-                eprintln!("note: {note}");
+            if let Some(into) = &project_parts {
+                let manifest = ebe_engine::read_manifest(&root)?;
+                let target = ebe_engine::metadata::MetadataTarget::for_target(ebe_sema::target::current());
+                ebe_engine::project::parts(&root, &manifest, &response.outputs, target, response.phone.as_ref(), into)?;
+                return Ok(ExitCode::SUCCESS);
             }
-            let mut shown = std::collections::BTreeSet::new();
+            if let Some(into) = &export_project {
+                let exported = export_project_of(&root, &response, into.as_deref())?;
+                for note in &exported.notes {
+                    eprintln!("note: {note}");
+                }
+                println!("Exported {}", exported.project.strip_prefix(&root).unwrap_or(&exported.project).display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            let bundled = bundle_programs(&root, options, &response.outputs, response.phone.as_ref())?;
+            progress::summary(progress::mode(), "Finished", started.elapsed(), response.counters.as_ref());
+            let mut listed = std::collections::BTreeSet::new();
             for (_, made) in &bundled.made {
-                if shown.insert(made.clone()) {
+                if listed.insert(made.clone()) {
                     println!("Bundled {}", made.strip_prefix(&root).unwrap_or(made).display());
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run { build, args } => {
+        Command::Run { build, device, trace, trace_options, args } => {
             let root = workspace_root()?;
+            if let Some(device) = &device {
+                if build.target.as_deref().is_none_or(|t| t == "host") {
+                    return Err("`--device` names a phone or a simulator, which `--target ios`, `ios-sim` or `android` builds for".to_string());
+                }
+                device::ask_for(device);
+            }
+            if build.examples {
+                return Err("`ebe run` runs one program; name the example with `--example <name>`".to_string());
+            }
             sync(&root)?;
             let timings = build.timings;
-            let in_process = build.select_target()?;
+            let config = build.configuration(&root)?;
             let bins = build.bins(Bins::Default);
-            let options: BuildOptions = build.into();
-            let response = if in_process {
-                ebe_daemon::server::build_in_process(&root, options, Some(&bins))?
-            } else {
-                client::request(&root, &Request::Build { options, bins })?
-            };
+            let mut options = build.options(&root)?;
+            if trace {
+                if !ebe_sema::target::current().is_host() {
+                    return Err("`ebe run --trace` currently requires a native host target".into());
+                }
+                options.instrument = ebe_engine::Instrument::Trace;
+            }
+            let run_in = build.run_directory(&root);
+            let exclude = if trace { trace_options.trace_exclude.clone() } else { Vec::new() };
+            let response = request_traced_build(&root, &config, options, bins, exclude)?;
             if let Some(notes) = &response.info {
                 eprintln!("{notes}");
             }
@@ -837,7 +1526,59 @@ fn run() -> Result<ExitCode, String> {
             if report(&root, &response) > 0 {
                 return Ok(ExitCode::FAILURE);
             }
-            let output = built_executable(&ebe_engine::build_dir(&root, options), response.output, "executable")?;
+            let build_dir = ebe_engine::build_dir(&root, options);
+            let output = built_executable(&build_dir, response.output, "executable")?;
+            let name = output.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress::summary(progress::mode(), &format!("Built {name}"), started.elapsed(), response.counters.as_ref());
+            if trace {
+                let traces_dir = root.join(".ebe").join("traces");
+                std::fs::create_dir_all(&traces_dir)
+                    .map_err(|e| format!("cannot create {}: {e}", traces_dir.display()))?;
+                let trace_file = traces_dir.join(format!("{name}.ebetrace"));
+                clear_trace(&trace_file)?;
+                std::fs::copy(build_dir.join(ebe_engine::trace::MAP_FILE), trace_file.with_extension("map.json"))
+                    .map_err(|e| format!("cannot copy trace map: {e}"))?;
+                if let Some(dir) = &run_in {
+                    std::env::set_current_dir(dir)
+                        .map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
+                }
+                let status = std::process::Command::new(&output)
+                    .args(&args)
+                    .env("EBE_TRACE_FILE", &trace_file)
+                    .envs(trace_options.env())
+                    .status()
+                    .map_err(|error| format!("cannot run {}: {error}", output.display()))?;
+                let shown = trace_file.strip_prefix(&root).unwrap_or(&trace_file).display();
+                if trace_file.is_file() {
+                    eprintln!("{}", trace_summary(&root, &trace_file, &trace_options));
+                } else {
+                    eprintln!("no trace was recorded at {shown}");
+                    if status.success() {
+                        return Ok(ExitCode::FAILURE);
+                    }
+                }
+                return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+            }
+            if let Some(phone) = &response.phone {
+                // an app: it is installed and started as one
+                let built: Vec<(String, PathBuf)> = response.outputs.into_iter().filter(|(_, path)| *path == output).collect();
+                let (name, _) = built.first().ok_or("the program built has no name")?;
+                let meta = ebe_engine::metadata::resolve(
+                    &ebe_engine::read_manifest(&root)?,
+                    &root,
+                    name,
+                    ebe_engine::metadata::MetadataTarget::for_target(ebe_sema::target::current()),
+                );
+                // an iPhone takes an app signed for it: which phone is known before signing
+                let machine = ebe_sema::target::current();
+                let mut phone = phone.clone();
+                if machine.is_ios() && !machine.is_simulator() {
+                    phone.device = Some(device::iphone()?.udid);
+                }
+                let bundled = bundle_programs(&root, options, &built, Some(&phone))?;
+                let (_, app) = bundled.made.first().ok_or("no app was made")?;
+                return device::run_app(app, &meta.id, phone.activity.as_deref(), &args);
+            }
             if ebe_sema::target::current().is_wasm() {
                 // a page for the browser: serve it, on the port given as `--port N`
                 let port = match args.iter().position(|a| a == "--port") {
@@ -848,6 +1589,19 @@ fn run() -> Result<ExitCode, String> {
                 web::serve(output.parent().unwrap_or(&root), &page, port, !args.iter().any(|a| a == "--no-open"))?;
                 return Ok(ExitCode::SUCCESS);
             }
+            if let Some(dir) = &run_in {
+                std::env::set_current_dir(dir).map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
+            }
+            if let Some(launcher) = device::launcher()? {
+                // where it was started from, as a program of this machine would be
+                let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+                launcher.prepare(&output, &root, &[])?;
+                let status = launcher
+                    .command(&output, &cwd, &args, &[])
+                    .status()
+                    .map_err(|error| format!("cannot run {}: {error}", output.display()))?;
+                return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+            }
             run_program(&output, &args)
         }
         Command::Watch { build, clear, args } => {
@@ -855,79 +1609,181 @@ fn run() -> Result<ExitCode, String> {
             if build.target.as_deref().is_some_and(|t| t != "host") {
                 return Err("`ebe watch` runs the program on this machine; it takes no `--target`".to_string());
             }
+            if !build.features.is_empty() || build.no_default_features {
+                return Err("`ebe watch` builds with the default features; set `default` in `[features]` of ebe.toml to change them".to_string());
+            }
             if build.hot && !cfg!(unix) {
                 return Err("`ebe watch --hot` patches programs on macOS and Linux; leave out `--hot` here".to_string());
+            }
+            if build.examples {
+                return Err("`ebe watch` runs one program; name the example with `--example <name>`".to_string());
             }
             sync(&root)?;
             let (timings, json) = (build.timings, matches!(build.format, MessageFormat::Json));
             let bins = build.bins(Bins::Default);
-            watch::watch(watch::Options { root, build: build.into(), bins, args, clear, timings, json })
+            let options = build.options(&root)?;
+            if let Some(dir) = build.run_directory(&root) {
+                std::env::set_current_dir(&dir).map_err(|e| format!("cannot run in {}: {e}", dir.display()))?;
+            }
+            watch::watch(watch::Options { root, build: options, bins, args, clear, timings, json })
         }
         Command::Test(test) => {
             let root = workspace_root()?;
+            let config = Configuration::parse(test.target.as_deref(), &test.features, test.no_default_features)?;
+            config.apply()?;
+            config.apply_minimum(&root)?;
+            if test.trace && !ebe_sema::target::current().is_host() {
+                return Err("`ebe test --trace` currently requires a native host target".into());
+            }
+            // said before the build, which would be for nothing
+            let launcher = if test.no_run || test.list { None } else { device::launcher()? };
             if !test.core {
                 sync(&root)?;
             }
-            let options = test.build_options();
-            // where the tests are built and run from: a copy of the project for doc tests
-            let mut run_root = root.clone();
-            let (response, build_dir) = if test.core {
-                let response = ebe_daemon::server::build_core_tests_in_process(&root, options)?;
-                (response, ebe_engine::core_test_build_dir(&root, options))
-            } else if test.doc {
-                let examples = doctest::examples(&root);
-                let (dir, mapping) = doctest::prepare(&root, &examples)?;
-                let mut response = ebe_daemon::server::build_tests_in_process(&dir, options)?;
-                response.diagnostics = std::mem::take(&mut response.diagnostics)
-                    .into_iter()
-                    .filter_map(|d| doctest::map_back(&root, &dir, &mapping, d))
-                    .collect();
-                // only the examples run, not a test a copied file holds; it keeps its place,
-                // which is how the test program knows each test
-                let panicking: Vec<String> =
-                    examples.iter().filter(|e| e.should_panic && !e.ignore).map(doctest::test_function).collect();
-                for t in &mut response.tests {
-                    let function = t.name.rsplit("::").next().unwrap_or_default().to_string();
-                    if !function.starts_with("doc_") {
-                        t.ignore = Some("not a doc test".to_string());
-                    } else if panicking.contains(&function) {
-                        // any panic will do
-                        t.panics = Some(String::new());
+            let options = test.build_options(&root)?;
+            // the tests, then the examples of the doc comments when they would run too
+            let mut passes = vec![test.doc];
+            if launcher.is_none() && test.runs_doc_examples_too(&root) {
+                passes.push(true);
+            }
+            let examples_too = launcher.is_none() && test.runs_examples_too(&root);
+            let mut launcher = launcher;
+            let mut failed = false;
+            for (pass, doc) in passes.into_iter().enumerate() {
+                if pass > 0 && matches!(test.format, TestFormat::Pretty) {
+                    println!("\nThe examples in doc comments:");
+                }
+                // where the tests are built and run from: a copy of the project for doc tests
+                let mut run_root = root.clone();
+                let (response, build_dir) = if test.core && !doc {
+                    let response = shown(|progress| ebe_daemon::server::build_core_tests_in_process(&root, options, progress))?;
+                    (response, ebe_engine::core_test_build_dir(&root, options))
+                } else if doc {
+                    // the examples, where their files are, and where the generated tests are
+                    let (examples, originals, dir, mapping, mut response, build_dir) = if test.core {
+                        let (examples, originals, dir, mapping) = doctest::prepare_core(&root)?;
+                        let response = shown(|progress| ebe_daemon::server::build_core_doc_tests_in_process(&root, options, progress))?;
+                        (examples, originals, dir, mapping, response, ebe_engine::core_doctest_build_dir(&root, options))
+                    } else {
+                        let examples = doctest::examples(&root);
+                        let (dir, mapping) = doctest::prepare(&root, &examples)?;
+                        let response = shown(|progress| ebe_daemon::server::build_tests_in_process(&dir, options, progress))?;
+                        let build_dir = ebe_engine::test_build_dir(&dir, options);
+                        (examples, root.clone(), dir, mapping, response, build_dir)
+                    };
+                    response.diagnostics = std::mem::take(&mut response.diagnostics)
+                        .into_iter()
+                        .filter_map(|d| doctest::map_back(&originals, &dir, &mapping, d))
+                        .collect();
+                    // only the examples run, not a test a copied file holds; it keeps its place,
+                    // which is how the test program knows each test
+                    let panicking: Vec<String> =
+                        examples.iter().filter(|e| e.should_panic && !e.ignore).map(doctest::test_function).collect();
+                    // what an example says it prints, by its test's place: names repeat across packages
+                    let printing: Vec<(String, String)> = examples
+                        .iter()
+                        .filter(|e| !e.ignore && !e.no_run)
+                        .filter_map(|e| e.output.clone().map(|o| (doctest::test_function(e), o)))
+                        .collect();
+                    for t in &mut response.tests {
+                        let function = t.name.rsplit("::").next().unwrap_or_default().to_string();
+                        if !function.starts_with("doc_") {
+                            t.left_out = true;
+                            continue;
+                        }
+                        if panicking.contains(&function) {
+                            // any panic will do
+                            t.panics = Some(String::new());
+                        }
+                        let generated = format!("__{function}_test.ebe");
+                        if t.location.contains(&generated)
+                            && let Some((_, output)) = printing.iter().find(|(f, _)| *f == function)
+                        {
+                            t.expected_output = Some(output.clone());
+                        }
+                    }
+                    if !test.core {
+                        run_root = dir.clone();
+                    }
+                    (response, build_dir)
+                } else {
+                    (request_configured_shown(&root, &config, &Request::Test { options, trace_exclude: if test.trace { test.trace_options.trace_exclude.clone() } else { Vec::new() } })?, ebe_engine::test_build_dir(&root, options))
+                };
+                if let Some(notes) = &response.info {
+                    eprintln!("{notes}");
+                }
+                if report(&root, &response) > 0 {
+                    return Ok(ExitCode::FAILURE);
+                }
+                let output = built_executable(&build_dir, response.output, "test executable")?;
+                progress::summary(progress::mode(), "Built the tests", started.elapsed(), response.counters.as_ref());
+                let mut run = runner::RunOptions { launcher: launcher.take(), ..test.run_options() };
+                if test.no_run {
+                    print_test_commands(&run_root, &output, &response.tests, &test);
+                    continue;
+                }
+                if test.list {
+                    print!("{}", runner::list(&response.tests, &run, matches!(test.format, TestFormat::Json)));
+                    continue;
+                }
+                if let Some(launcher) = &run.launcher {
+                    launcher.prepare(&output, &run_root, &runner::data_dirs(&response.tests))?;
+                }
+                let counted = root.join(".ebe").join("coverage").join("counted");
+                if test.coverage {
+                    // what earlier runs counted is not this run's
+                    let _ = std::fs::remove_dir_all(&counted);
+                    std::fs::create_dir_all(&counted).map_err(|e| format!("cannot create {}: {e}", counted.display()))?;
+                    std::fs::copy(build_dir.join(ebe_engine::coverage::MAP_FILE), counted.join(ebe_engine::coverage::MAP_FILE))
+                        .map_err(|error| format!("cannot copy coverage map: {error}"))?;
+                    run.coverage = Some(counted.clone());
+                }
+                let trace_file = root.join(".ebe").join("traces").join("tests.ebetrace");
+                if test.trace {
+                    let recordings = trace_file.with_extension(format!("parts-{}", std::process::id()));
+                    std::fs::create_dir_all(&recordings).map_err(|error| format!("cannot create test trace directory: {error}"))?;
+                    run.trace = Some(recordings);
+                    run.trace_env = test.trace_options.env();
+                }
+                let stdout = std::io::stdout();
+                let summary = match test.format {
+                    TestFormat::Pretty => {
+                        let mut reporter = runner::Pretty::new(stdout.lock(), stdout.is_terminal(), test.show_output);
+                        runner::run(&run_root, &output, &response.tests, &run, &mut reporter)
+                    }
+                    TestFormat::Json => {
+                        let mut reporter = runner::JsonLines::new(stdout.lock());
+                        runner::run(&run_root, &output, &response.tests, &run, &mut reporter)
+                    }
+                };
+                if test.coverage {
+                    if let Some(launcher) = &run.launcher {
+                        launcher.fetch_coverage(&counted)?;
+                    }
+                    let table = report_coverage(&root, &build_dir, &counted)?;
+                    // the table is for people: JSON lines on standard output stay JSON lines
+                    match test.format {
+                        TestFormat::Pretty => print!("\n{table}"),
+                        TestFormat::Json => eprint!("{table}"),
                     }
                 }
-                run_root = dir.clone();
-                (response, ebe_engine::test_build_dir(&dir, options))
-            } else {
-                (client::request(&root, &Request::Test { options })?, ebe_engine::test_build_dir(&root, options))
-            };
-            if let Some(notes) = &response.info {
-                eprintln!("{notes}");
-            }
-            if report(&root, &response) > 0 {
-                return Ok(ExitCode::FAILURE);
-            }
-            let output = built_executable(&build_dir, response.output, "test executable")?;
-            let run = test.run_options();
-            if test.no_run {
-                print_test_commands(&run_root, &output, &response.tests, &test);
-                return Ok(ExitCode::SUCCESS);
-            }
-            if test.list {
-                print!("{}", runner::list(&response.tests, &run, matches!(test.format, TestFormat::Json)));
-                return Ok(ExitCode::SUCCESS);
-            }
-            let stdout = std::io::stdout();
-            let summary = match test.format {
-                TestFormat::Pretty => {
-                    let mut reporter = runner::Pretty::new(stdout.lock(), stdout.is_terminal(), test.show_output);
-                    runner::run(&run_root, &output, &response.tests, &run, &mut reporter)
+                if let Some(recordings) = &run.trace {
+                    let merged = merge_test_traces(recordings, &trace_file, &build_dir);
+                    let _ = std::fs::remove_dir_all(recordings);
+                    if merged? {
+                        eprintln!("\n{}", trace_summary(&root, &trace_file, &test.trace_options));
+                    } else {
+                        clear_trace(&trace_file)?;
+                        eprintln!("no test trace was recorded");
+                        failed |= summary.passed + summary.failed > 0;
+                    }
                 }
-                TestFormat::Json => {
-                    let mut reporter = runner::JsonLines::new(stdout.lock());
-                    runner::run(&run_root, &output, &response.tests, &run, &mut reporter)
-                }
-            };
-            Ok(if summary.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+                failed |= !summary.success();
+            }
+            if examples_too && !run_examples(&root, &test, options, &config)? {
+                failed = true;
+            }
+            Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
         }
         Command::Fmt { check, stdin, paths } => {
             if stdin || paths.iter().any(|p| p.as_os_str() == "-") {
@@ -974,7 +1830,7 @@ fn run() -> Result<ExitCode, String> {
                     println!("Generated {}", dir.display());
                 }
                 if deny_warnings && written.warnings > 0 {
-                    eprintln!("error: {} link(s) in doc comments name nothing that is documented", written.warnings);
+                    eprintln!("error: {} warning(s) about doc comments: links that name nothing documented, or example files that are not there", written.warnings);
                     return Ok(ExitCode::FAILURE);
                 }
                 return Ok(ExitCode::SUCCESS);
@@ -1019,10 +1875,36 @@ fn run() -> Result<ExitCode, String> {
                 doc::open(&dir.join("index.html").to_string_lossy());
             }
             if deny_warnings && written.warnings > 0 {
-                eprintln!("error: {} link(s) in doc comments name nothing that is documented", written.warnings);
+                eprintln!("error: {} warning(s) about doc comments: links that name nothing documented, or example files that are not there", written.warnings);
                 return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Inspect(args) => {
+            if matches!(args.command, Some(inspect::InspectCommand::Trace { .. })) {
+                return inspect::run(Path::new("."), args);
+            }
+            let check_format = match &args.command {
+                Some(inspect::InspectCommand::Check { format }) => Some(*format),
+                _ => None,
+            };
+            let result = (|| {
+                let root = workspace_root()?;
+                if !matches!(args.command, Some(inspect::InspectCommand::Mcp)) {
+                    sync(&root)?;
+                }
+                inspect::run(&root, args)
+            })();
+            if let (Err(error), Some(format)) = (&result, check_format) {
+                match format {
+                    inspect::OutputFormat::Json => println!("{}", serde_json::json!({
+                        "ok": false, "status": "incomplete", "error": error, "violations": [],
+                    })),
+                    inspect::OutputFormat::Pretty => eprintln!("Audit incomplete: {error}"),
+                }
+                return Ok(ExitCode::from(2));
+            }
+            result
         }
         Command::Fetch => {
             let root = workspace_root()?;
@@ -1034,6 +1916,7 @@ fn run() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Cache { command } => cache_command(command),
         Command::Clean => {
             let root = workspace_root()?;
             if client::clean(&root)? {
@@ -1043,30 +1926,71 @@ fn run() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Lsp => {
+        Command::Doctor { format, target } => {
+            let root = std::env::current_dir().ok().and_then(|cwd| ebe_engine::find_root(&cwd));
+            let config = Configuration::parse(target.as_deref(), &[], false)?;
+            config.apply()?;
+            if let Some(root) = &root {
+                config.apply_minimum(root)?;
+            }
+            let healthy = doctor::run(matches!(format, MessageFormat::Json), root.as_deref())?;
+            Ok(if healthy { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
+        Command::Lsp { pin, command } => {
             let root = workspace_root()?;
+            match command {
+                Some(LspCommand::Select { target, features }) => {
+                    let config = Configuration::parse(target.as_deref(), &features.features, features.no_default_features)?;
+                    configuration::write_selection(&root, &config)?;
+                    println!("{config}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Some(LspCommand::Current { json }) => {
+                    let config = configuration::read_selection(&root).unwrap_or_else(|error| {
+                        eprintln!("ebe: {error}; using host with default features");
+                        Configuration::default()
+                    });
+                    if json {
+                        println!("{}", serde_json::to_string(&config).map_err(|error| error.to_string())?);
+                    } else {
+                        println!("{config}");
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                None => {}
+            }
+            let pin = if pin.target.is_some() || !pin.features.features.is_empty() || pin.features.no_default_features {
+                Some(Configuration::parse(pin.target.as_deref(), &pin.features.features, pin.features.no_default_features)?)
+            } else {
+                None
+            };
             // an editor shows what is not fetched as an error in ebe.toml; nobody is there to
             // answer git, and a failure here must not keep the editor from starting
             if let Err(e) = sync_dependencies(&root, offline, locked, false) {
                 eprintln!("ebe: {e}");
             }
-            client::lsp_bridge(&root)?;
-            Ok(ExitCode::SUCCESS)
+            client::lsp_bridge(&root, pin)
         }
         Command::Daemon { command } => match command {
-            DaemonCommand::Start { root, background } => {
+            DaemonCommand::Start { root, background, configuration, build_context } => {
                 let root = match root {
                     Some(r) => r,
                     None => workspace_root()?,
                 };
-                if background {
-                    ebe_daemon::server::run_background(&root)?;
-                } else {
-                    ebe_daemon::server::run(&root)?;
+                let config = configuration.as_deref().map(Configuration::decode).transpose()?.unwrap_or_default();
+                ebe_daemon::server::run(&root, config, background, build_context)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            DaemonCommand::Stop { everywhere: true, .. } => {
+                let stopped = client::stop_everywhere();
+                match stopped {
+                    0 => println!("No daemon is running."),
+                    1 => println!("Stopped 1 daemon."),
+                    n => println!("Stopped {n} daemons."),
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            DaemonCommand::Stop { all } => {
+            DaemonCommand::Stop { all, .. } => {
                 let root = workspace_root()?;
                 let stopped = if all { client::stop_all(&root)? } else { client::stop(&root)? };
                 if stopped {
@@ -1096,7 +2020,11 @@ fn run() -> Result<ExitCode, String> {
 
 fn main() -> ExitCode {
     ebe_engine::ice::install_hook();
-    match run() {
+    let result = run();
+    // a build done in this process (for a phone, the browser, tests) gave the machine-wide
+    // cache files to write in the background
+    ebe_cache::shared::flush();
+    match result {
         Ok(code) => code,
         Err(message) => {
             eprintln!("error: {message}");

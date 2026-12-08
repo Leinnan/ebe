@@ -4,8 +4,10 @@ pub mod analysis;
 pub mod build;
 pub mod dynamic;
 pub mod glue;
+pub mod inspect;
 pub mod mir;
 pub mod mono;
+pub mod passes;
 pub mod reflect;
 
 pub use build::{DISCR_TY, LangItems, Source};

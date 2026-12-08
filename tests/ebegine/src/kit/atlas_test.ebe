@@ -1,0 +1,117 @@
+// Tests of the atlas and of the animations over it.
+
+use ebegine::kit::{Animation, Atlas, Clip, PackedAtlas, PackedRect};
+use gfx_core::Rect;
+
+#[test]
+fn source_counts_tiles_along_the_rows() {
+    let a = Atlas::grid(16, 8, 4, 2);
+    assert_eq(a.len(), 8);
+    assert_eq(a.texture_width, 64);
+    assert_eq(a.texture_height, 16);
+    assert_eq(a.source(0), Rect::new(0.0, 0.0, 16.0, 8.0));
+    assert_eq(a.source(5), Rect::new(16.0, 8.0, 16.0, 8.0));
+    // an index off either end wraps round
+    assert_eq(a.source(9), a.source(1));
+    assert_eq(a.source(-1), a.source(7));
+}
+
+#[test]
+fn source_skips_the_padding_and_the_offset() {
+    let mut a = Atlas::grid(16, 16, 2, 2);
+    a.padding = 2;
+    a.offset = 1;
+    assert_eq(a.source(0), Rect::new(1.0, 1.0, 16.0, 16.0));
+    assert_eq(a.source(3), Rect::new(19.0, 19.0, 16.0, 16.0));
+}
+
+#[test]
+fn uv_lies_just_inside_the_tile() {
+    let a = Atlas::grid(16, 16, 4, 4);
+    let uv = a.uv(5);
+    assert(uv.x > 0.25 && uv.x < 0.2505);
+    assert(uv.y > 0.25 && uv.y < 0.2505);
+    assert(uv.width < 0.25 && uv.width > 0.2495);
+    assert(uv.height < 0.25 && uv.height > 0.2495);
+    assert(uv.x + uv.width < 0.5 && uv.y + uv.height < 0.5);
+}
+
+#[test]
+fn animation_steps_back_to_its_first_frame() {
+    let mut a = Animation::new(4, 3);
+    assert_eq(a.frame(), 4);
+    a.step();
+    a.step();
+    assert_eq(a.frame(), 6);
+    a.step();
+    assert_eq(a.frame(), 4);
+    assert_eq(Animation::starting_at(4, 3, 2).frame(), 6);
+}
+
+#[test]
+fn looping_clip_starts_over() {
+    // four frames at eight a second: half a second long
+    let mut c = Clip::looping(10, 4, 8.0);
+    assert_eq(c.frame(), 10);
+    c.update(0.25);
+    assert_eq(c.step(), 2);
+    assert_eq(c.frame(), 12);
+    c.update(0.375);
+    assert_eq(c.frame(), 11);
+    assert(!c.is_done());
+    assert_eq(Clip::looping(10, 4, 8.0).starting_at(3).frame(), 13);
+}
+
+#[test]
+fn clip_played_once_stays_on_its_last_frame() {
+    let mut c = Clip::once(0, 3, 4.0);
+    c.update(0.5);
+    assert_eq(c.frame(), 2);
+    assert(!c.is_done());
+    c.update(1.0);
+    assert_eq(c.frame(), 2);
+    assert(c.is_done());
+    c.restart();
+    assert_eq(c.frame(), 0);
+    assert(!c.is_done());
+}
+
+/// An atlas as rpack 0.5 writes it, metadata and all.
+const RPACK: str = "{
+  \"filename\": \"ui.png\",
+  \"frames\": [
+    {\"frame\": {\"h\": 75, \"w\": 74, \"x\": 0, \"y\": 0}, \"key\": \"icon_music\"},
+    {\"frame\": {\"h\": 247, \"w\": 256, \"x\": 159, \"y\": 0}, \"key\": \"resized/logo\"},
+    {\"frame\": {\"h\": 21, \"w\": 21, \"x\": 757, \"y\": 0}, \"key\": \"skull\"}
+  ],
+  \"metadata\": {\"app\": \"rpack\", \"app_version\": \"0.5.0\", \"format_version\": 1},
+  \"size\": [1024, 512]
+}";
+
+#[test]
+fn a_packed_atlas_finds_pictures_by_name() {
+    let atlas = PackedAtlas::from_rpack(RPACK).unwrap();
+    assert_eq(atlas.filename(), "ui.png");
+    assert_eq(atlas.len(), 3);
+    assert_eq(atlas.width(), 1024);
+    assert_eq(atlas.height(), 512);
+    assert_eq(atlas.source("resized/logo").unwrap(), Rect::new(159.0, 0.0, 256.0, 247.0));
+    assert(atlas.source("logo").is_none());
+    let skull = atlas.index_of("skull").unwrap();
+    assert_eq(atlas.key_at(skull), "skull");
+    assert_eq(atlas.source_at(skull), Rect::new(757.0, 0.0, 21.0, 21.0));
+    let uv = atlas.uv("icon_music").unwrap();
+    assert(uv.x > 0.0 && uv.x < 0.001 && (uv.width - 74.0 / 1024.0).abs() < 0.001);
+}
+
+#[test]
+fn a_packed_atlas_without_a_size_holds_its_frames() {
+    let atlas = PackedAtlas::from_rpack("{\"filename\": \"a.png\", \"frames\": [{\"key\": \"k\", \"frame\": {\"x\": 10, \"y\": 20, \"w\": 5, \"h\": 6}}]}").unwrap();
+    assert_eq(atlas.width(), 15);
+    assert_eq(atlas.height(), 26);
+    let mut built = PackedAtlas::new("b.png", 64, 64);
+    built.add("one", PackedRect { x: 0, y: 0, w: 8, h: 8 });
+    built.add("one", PackedRect { x: 8, y: 0, w: 8, h: 8 });
+    assert_eq(built.source("one").unwrap().x, 8.0);
+    assert(PackedAtlas::from_rpack("{\"frames\": []}").is_err());
+}

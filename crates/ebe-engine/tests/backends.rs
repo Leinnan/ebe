@@ -8,6 +8,9 @@ const RELEASE: BuildOptions = BuildOptions {
     profile: BuildProfile::Release,
     hot: false,
     standalone: false,
+    custom_profile: None, instrument: ebe_engine::Instrument::None,
+    cpu: ebe_engine::TargetCpu::Generic,
+    lto: ebe_engine::Lto::None,
 };
 
 #[test]
@@ -43,6 +46,9 @@ const LLVM_RELEASE: BuildOptions = BuildOptions {
     profile: BuildProfile::Release,
     hot: false,
     standalone: false,
+    custom_profile: None, instrument: ebe_engine::Instrument::None,
+    cpu: ebe_engine::TargetCpu::Generic,
+    lto: ebe_engine::Lto::None,
 };
 
 #[cfg(not(feature = "llvm"))]

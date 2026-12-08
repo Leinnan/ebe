@@ -1,0 +1,296 @@
+//! Polygonal navigation mesh ([NavMesh]): convex polygons with automatic shared-edge
+//! portal discovery, polygon-graph A*, and the Simple Stupid Funnel Algorithm for exact
+//! shortest paths through corridors.
+
+use core::math3d::Vec2;
+
+/// Oriented portal edge leading into an adjacent polygon.
+#[copy]
+pub struct NavPortal {
+    /// Neighbor polygon index.
+    pub target: usize,
+    /// Left endpoint of the shared edge when crossing from this polygon into `target`.
+    pub left: Vec2,
+    /// Right endpoint of the shared edge when crossing from this polygon into `target`.
+    pub right: Vec2,
+}
+
+/// One convex polygon of a [NavMesh] (counter-clockwise winding).
+pub struct NavPoly {
+    /// Polygon vertices in CCW order.
+    pub vertices: Vec<Vec2>,
+    /// Centroid of the polygon.
+    pub center: Vec2,
+    /// Portals connecting to adjacent polygons.
+    pub portals: Vec<NavPortal>,
+}
+
+/// Convex polygonal navigation mesh supporting A* + Simple Stupid Funnel smoothing.
+pub struct NavMesh {
+    polys: Vec<NavPoly>,
+}
+
+impl NavMesh {
+    /// Empty navigation mesh.
+    pub fn new() -> NavMesh {
+        NavMesh { polys: Vec::new() }
+    }
+
+    /// Adds a convex polygon (automatically ensures CCW winding) and returns its index.
+    pub fn add_polygon(&mut self, vertices: [Vec2]) -> usize {
+        let mut verts: Vec<Vec2> = Vec::with_capacity(vertices.len());
+        let mut sum = Vec2::ZERO;
+        for v in vertices.iter() {
+            verts.push(*v);
+            sum = sum + *v;
+        }
+        // Ensure counter-clockwise winding via signed area
+        let mut area2 = 0.0f32;
+        for i in 0..verts.len() {
+            let a = verts[i];
+            let b = verts[(i + 1) % verts.len()];
+            area2 += a.x * b.y - b.x * a.y;
+        }
+        if area2 < 0.0 {
+            let mut rev: Vec<Vec2> = Vec::with_capacity(verts.len());
+            let mut k = verts.len();
+            while k > 0 {
+                k -= 1;
+                rev.push(verts[k]);
+            }
+            verts = rev;
+        }
+        let center = if verts.is_empty() { Vec2::ZERO } else { sum * (1.0 / verts.len() as f32) };
+        let idx = self.polys.len();
+        self.polys.push(NavPoly { vertices: verts, center, portals: Vec::new() });
+        idx
+    }
+
+    /// Number of polygons in the mesh.
+    pub fn len(&self) -> usize {
+        self.polys.len()
+    }
+
+    /// Discovers shared edges (within `epsilon` distance) between all polygons and links
+    /// oriented portals automatically.
+    pub fn build_links(&mut self, epsilon: f32) {
+        let eps2 = (epsilon.max(0.0001)) * (epsilon.max(0.0001));
+        for p in self.polys.iter_mut() {
+            p.portals.clear();
+        }
+        let n = self.polys.len();
+        for a in 0..n {
+            let va_len = self.polys[a].vertices.len();
+            for b in (a + 1)..n {
+                let vb_len = self.polys[b].vertices.len();
+                for ea in 0..va_len {
+                    let a0 = self.polys[a].vertices[ea];
+                    let a1 = self.polys[a].vertices[(ea + 1) % va_len];
+                    for eb in 0..vb_len {
+                        let b0 = self.polys[b].vertices[eb];
+                        let b1 = self.polys[b].vertices[(eb + 1) % vb_len];
+                        // Shared edge between two CCW polygons runs in opposite directions: (a0->a1) matches (b1->b0)
+                        let same_opp = (a0 - b1).length_squared() <= eps2 && (a1 - b0).length_squared() <= eps2;
+                        let same_fwd = (a0 - b0).length_squared() <= eps2 && (a1 - b1).length_squared() <= eps2;
+                        if same_opp || same_fwd {
+                            // For CCW edge a0->a1, outward normal points right; facing outward, a1 is left and a0 is right
+                            self.polys[a].portals.push(NavPortal { target: b, left: a1, right: a0 });
+                            self.polys[b].portals.push(NavPortal { target: a, left: a0, right: a1 });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds the polygon containing `point` (or `None` if outside the mesh).
+    pub fn find_polygon(&self, point: Vec2) -> Option<usize> {
+        for i in 0..self.polys.len() {
+            if point_in_convex(point, self.polys[i].vertices.as_slice()) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Computes a smooth shortest path from `start` to `goal` using polygon-graph A* and
+    /// the Simple Stupid Funnel Algorithm.
+    pub fn find_path(&self, start: Vec2, goal: Vec2) -> Option<Vec<Vec2>> {
+        let start_poly = self.find_polygon(start)?;
+        let goal_poly = self.find_polygon(goal)?;
+        if start_poly == goal_poly {
+            let mut out: Vec<Vec2> = Vec::new();
+            out.push(start);
+            out.push(goal);
+            return Some(out);
+        }
+
+        let corridor = self.find_corridor(start_poly, goal_poly)?;
+        let mut lefts: Vec<Vec2> = Vec::with_capacity(corridor.len() + 1);
+        let mut rights: Vec<Vec2> = Vec::with_capacity(corridor.len() + 1);
+        lefts.push(start);
+        rights.push(start);
+
+        for i in 0..(corridor.len() - 1) {
+            let from = corridor[i];
+            let to = corridor[i + 1];
+            let mut found = false;
+            for portal in self.polys[from].portals.iter() {
+                if portal.target == to {
+                    lefts.push(portal.left);
+                    rights.push(portal.right);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
+        lefts.push(goal);
+        rights.push(goal);
+
+        Some(funnel_smooth(lefts.as_slice(), rights.as_slice()))
+    }
+
+    fn find_corridor(&self, start: usize, goal: usize) -> Option<Vec<usize>> {
+        let n = self.polys.len();
+        let inf = 1e30f32;
+        let mut g_score: Vec<f32> = Vec::with_capacity(n);
+        let mut came_from: Vec<i32> = Vec::with_capacity(n);
+        let mut closed: Vec<bool> = Vec::with_capacity(n);
+        for _ in 0..n {
+            g_score.push(inf);
+            came_from.push(-1);
+            closed.push(false);
+        }
+        g_score[start] = 0.0;
+        let mut open: Vec<HeapNode> = Vec::new();
+        heap_push(&mut open, HeapNode { f: (self.polys[goal].center - self.polys[start].center).length(), idx: start });
+
+        while let Some(top) = heap_pop(&mut open) {
+            let cur = top.idx;
+            if closed[cur] {
+                continue;
+            }
+            if cur == goal {
+                let mut rev: Vec<usize> = Vec::new();
+                let mut c = cur as i32;
+                while c >= 0 {
+                    rev.push(c as usize);
+                    c = came_from[c as usize];
+                }
+                let mut out: Vec<usize> = Vec::with_capacity(rev.len());
+                let mut i = rev.len();
+                while i > 0 {
+                    i -= 1;
+                    out.push(rev[i]);
+                }
+                return Some(out);
+            }
+            closed[cur] = true;
+            for portal in self.polys[cur].portals.iter() {
+                let nb = portal.target;
+                if closed[nb] {
+                    continue;
+                }
+                let step = (self.polys[nb].center - self.polys[cur].center).length();
+                let tent = g_score[cur] + step;
+                if tent < g_score[nb] {
+                    g_score[nb] = tent;
+                    came_from[nb] = cur as i32;
+                    let h = (self.polys[goal].center - self.polys[nb].center).length();
+                    heap_push(&mut open, HeapNode { f: tent + h, idx: nb });
+                }
+            }
+        }
+        None
+    }
+}
+
+fn tri_area2(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+}
+
+fn point_in_convex(p: Vec2, verts: [Vec2]) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        if tri_area2(a, b, p) < -1e-4 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Simple Stupid Funnel Algorithm over oriented portal endpoints (`lefts[0] == rights[0] == start`,
+/// `lefts[last] == rights[last] == goal`).
+pub fn funnel_smooth(lefts: [Vec2], rights: [Vec2]) -> Vec<Vec2> {
+    let mut path: Vec<Vec2> = Vec::new();
+    if lefts.is_empty() || lefts.len() != rights.len() {
+        return path;
+    }
+    let mut apex = lefts[0];
+    let mut portal_left = lefts[0];
+    let mut portal_right = rights[0];
+    let mut apex_idx = 0usize;
+    let mut left_idx = 0usize;
+    let mut right_idx = 0usize;
+    path.push(apex);
+
+    let mut i = 1usize;
+    while i < lefts.len() {
+        let left = lefts[i];
+        let right = rights[i];
+
+        // Update right vertex of funnel (CCW area <= 0 means right is inside or on right edge)
+        if tri_area2(apex, portal_right, right) >= 0.0 {
+            if (apex - portal_right).length_squared() < 1e-8 || tri_area2(apex, portal_left, right) < 0.0 {
+                portal_right = right;
+                right_idx = i;
+            } else {
+                // Right crossed over left -> commit left vertex as new apex
+                path.push(portal_left);
+                apex = portal_left;
+                apex_idx = left_idx;
+                portal_left = apex;
+                portal_right = apex;
+                left_idx = apex_idx;
+                right_idx = apex_idx;
+                i = apex_idx + 1;
+                continue;
+            }
+        }
+
+        // Update left vertex of funnel
+        if tri_area2(apex, portal_left, left) <= 0.0 {
+            if (apex - portal_left).length_squared() < 1e-8 || tri_area2(apex, portal_right, left) > 0.0 {
+                portal_left = left;
+                left_idx = i;
+            } else {
+                // Left crossed over right -> commit right vertex as new apex
+                path.push(portal_right);
+                apex = portal_right;
+                apex_idx = right_idx;
+                portal_left = apex;
+                portal_right = apex;
+                left_idx = apex_idx;
+                right_idx = apex_idx;
+                i = apex_idx + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    let goal = lefts[lefts.len() - 1];
+    if (path[path.len() - 1] - goal).length_squared() > 1e-6 {
+        path.push(goal);
+    }
+    path
+}

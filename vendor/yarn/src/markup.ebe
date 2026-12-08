@@ -1,0 +1,683 @@
+// Yarn's markup: `[wave]` attributes over a line's text, and the `select`, `plural`,
+// `ordinal` and `nomarkup` markers that put text in.
+
+/// The value of a markup property: `[shake power=2]`, `[shake power=1.5]`, `[a b="x"]`,
+/// `[a b=true]`, `[a b=word]` (a bare word is a string).
+#[reflect]
+pub enum MarkupValue {
+    /// A whole number: `power=2`.
+    Int(i32),
+    /// A number with a fraction: `power=1.5`.
+    Float(f32),
+    /// A string, quoted or a bare word: `b="x"`, `b=word`.
+    Str(String),
+    /// `true` or `false`.
+    Bool(bool),
+}
+
+impl MarkupValue {
+    /// The value as text, as the `select`, `plural` and `ordinal` markers use it.
+    pub fn to_text(&self) -> String {
+        match self {
+            MarkupValue::Int(n) => format("{}", n),
+            MarkupValue::Float(f) => number_text(*f),
+            MarkupValue::Str(text) => text.clone(),
+            MarkupValue::Bool(b) => String::from(if *b { "true" } else { "false" }),
+        }
+    }
+
+    /// The number, for an integer or a float.
+    pub fn as_number(&self) -> Option<f32> {
+        match self {
+            MarkupValue::Int(n) => Some(*n as f32),
+            MarkupValue::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    /// The string, for a string.
+    pub fn as_str(&self) -> Option<str> {
+        match self {
+            MarkupValue::Str(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The boolean, for a boolean.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            MarkupValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+impl Clone for MarkupValue {
+    fn clone(&self) -> MarkupValue {
+        match self {
+            MarkupValue::Int(n) => MarkupValue::Int(*n),
+            MarkupValue::Float(f) => MarkupValue::Float(*f),
+            MarkupValue::Str(text) => MarkupValue::Str(text.clone()),
+            MarkupValue::Bool(b) => MarkupValue::Bool(*b),
+        }
+    }
+}
+
+/// A stretch of a line's text that markup marks: `[wave]hello[/wave]` is an attribute
+/// `wave` over the five characters of `hello`. Positions and lengths count characters
+/// (Unicode scalar values) of the text without its markup.
+#[reflect]
+pub struct Attribute {
+    /// The marker's name: `wave`.
+    pub name: String,
+    /// Where the stretch starts, in characters of the text.
+    pub position: usize,
+    /// How many characters it covers.
+    pub length: usize,
+    /// In the order the marker has them; `[size=2]`'s first property is `size` itself.
+    pub properties: Vec<(String, MarkupValue)>,
+}
+
+impl Attribute {
+    /// The value of property `name`.
+    pub fn property(&self, name: str) -> Option<&MarkupValue> {
+        for entry in self.properties.iter() {
+            if entry.0.as_str() == name {
+                return Some(&entry.1);
+            }
+        }
+        None
+    }
+
+    /// The text the attribute covers in `text`, the line's text.
+    pub fn text_in(&self, text: str) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        for c in text.chars() {
+            if i >= self.position && i < self.position + self.length {
+                out.push_char(c);
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+impl Clone for Attribute {
+    fn clone(&self) -> Attribute {
+        Attribute { name: self.name.clone(), position: self.position, length: self.length, properties: self.properties.clone() }
+    }
+}
+
+/// A line's text with its markup taken out, and the attributes the markup made.
+#[reflect]
+pub struct Markup {
+    /// The text with its markup taken out.
+    pub text: String,
+    /// Sorted by where their markers are in the line.
+    pub attributes: Vec<Attribute>,
+}
+
+impl Markup {
+    /// The attribute called `name`, the first if there are several.
+    pub fn attribute(&self, name: str) -> Option<&Attribute> {
+        for attribute in self.attributes.iter() {
+            if attribute.name.as_str() == name {
+                return Some(attribute);
+            }
+        }
+        None
+    }
+
+    /// Who speaks the line, from its `character` attribute (`Mayor: Hello` is said by
+    /// `Mayor`).
+    pub fn character(&self) -> Option<str> {
+        match self.attribute("character") {
+            Some(attribute) => match attribute.property("name") {
+                Some(value) => value.as_str(),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The text without the character's name in front: `Hello` of `Mayor: Hello`.
+    pub fn text_without_character(&self) -> String {
+        match self.attribute("character") {
+            Some(attribute) => {
+                let mut out = String::new();
+                let mut i = 0;
+                for c in self.text.as_str().chars() {
+                    if i >= attribute.position + attribute.length || i < attribute.position {
+                        out.push_char(c);
+                    }
+                    i += 1;
+                }
+                out
+            }
+            None => self.text.clone(),
+        }
+    }
+}
+
+enum Tag {
+    Open,
+    Close,
+    SelfClosing,
+    CloseAll,
+}
+
+struct Marker {
+    tag: Tag,
+    name: String,
+    properties: Vec<(String, MarkupValue)>,
+    position: usize,
+    source: usize,
+}
+
+struct Parser {
+    input: Vec<char>,
+    at: usize,
+    language: String,
+}
+
+/// `line` with its markup taken out. `language` (`"en"`, `"pl-PL"`) picks the plural rules
+/// of the `plural` and `ordinal` markers.
+///
+/// As in Yarn Spinner: `\[` and `\]` are brackets in the text; a marker standing alone
+/// after a space or at the start (`[pause /] next`) takes one space after it with it,
+/// unless its `trimwhitespace` property is `false`; a marker closed by nothing has no
+/// attribute; a line with no `character` attribute gets one for the text before its first
+/// `:` and the spaces after it.
+pub fn parse_markup(line: str, language: str) -> Result<Markup, Error> {
+    let mut input: Vec<char> = Vec::with_capacity(line.len());
+    for c in line.chars() {
+        input.push(c);
+    }
+    let mut parser = Parser { input, at: 0, language: String::from(language) };
+    parser.parse()
+}
+
+impl Parser {
+    fn parse(&mut self) -> Result<Markup, Error> {
+        let mut text = String::new();
+        let mut count = 0;
+        let mut markers: Vec<Marker> = Vec::new();
+        let mut last = '\0';
+        while self.at < self.input.len() {
+            let c = self.input[self.at];
+            self.at += 1;
+            if c == '\\' && self.at < self.input.len() && (self.input[self.at] == '[' || self.input[self.at] == ']') {
+                text.push_char(self.input[self.at]);
+                self.at += 1;
+                count += 1;
+            } else if c == '[' {
+                let start = self.at - 1;
+                let mut marker = self.marker(count, start)?;
+                let replacement = is_replacement(marker.name.as_str());
+                if replacement {
+                    let inserted = self.replacement_text(&mut marker)?;
+                    for ch in inserted.as_str().chars() {
+                        text.push_char(ch);
+                        count += 1;
+                    }
+                }
+                let mut trim = false;
+                if start == 0 || is_space(last) {
+                    match marker.tag {
+                        Tag::SelfClosing => trim = !replacement,
+                        _ => {}
+                    }
+                    match property_of(&marker.properties, "trimwhitespace") {
+                        Some(MarkupValue::Bool(b)) => trim = *b,
+                        Some(_) => return Err(Error::new(format("markup: trimwhitespace of [{}] is not true or false", marker.name))),
+                        None => {}
+                    }
+                }
+                if trim && self.at < self.input.len() && is_space(self.input[self.at]) {
+                    self.at += 1;
+                }
+                markers.push(marker);
+            } else {
+                text.push_char(c);
+                count += 1;
+            }
+            last = c;
+        }
+        let mut attributes = attributes_of(markers)?;
+        let mut has_character = false;
+        for attribute in attributes.iter() {
+            if attribute.name.as_str() == "character" {
+                has_character = true;
+            }
+        }
+        if !has_character {
+            match character_end(text.as_str()) {
+                Some(found) => {
+                    let (who, length) = found;
+                    let name = MarkupValue::Str(who);
+                    let mut properties: Vec<(String, MarkupValue)> = Vec::new();
+                    properties.push((String::from("name"), name));
+                    attributes.push(Attribute { name: String::from("character"), position: 0, length, properties });
+                }
+                None => {}
+            }
+        }
+        Ok(Markup { text, attributes })
+    }
+
+    fn fail(&self, what: str) -> Error {
+        let mut line = String::new();
+        for c in self.input.iter() {
+            line.push_char(*c);
+        }
+        Error::new(format("markup: {} in \"{}\"", what, line))
+    }
+
+    fn peek(&self) -> Option<char> {
+        if self.at < self.input.len() { Some(self.input[self.at]) } else { None }
+    }
+
+    fn skip_spaces(&mut self) -> Result<(), Error> {
+        loop {
+            match self.peek() {
+                Some(c) => {
+                    if !is_space(c) {
+                        return Ok(());
+                    }
+                    self.at += 1;
+                }
+                None => return Err(self.fail("the line ends inside a marker")),
+            }
+        }
+    }
+
+    fn peek_is(&mut self, c: char) -> Result<bool, Error> {
+        self.skip_spaces()?;
+        Ok(self.peek() == Some(c))
+    }
+
+    fn expect(&mut self, c: char) -> Result<(), Error> {
+        self.skip_spaces()?;
+        if self.peek() == Some(c) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(self.fail(format("`{}` expected", c).as_str()))
+        }
+    }
+
+    fn id(&mut self) -> Result<String, Error> {
+        self.skip_spaces()?;
+        let mut id = String::new();
+        loop {
+            match self.peek() {
+                Some(c) => {
+                    if is_word(c) {
+                        id.push_char(c);
+                        self.at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        if id.len() == 0 {
+            return Err(self.fail("a name expected"));
+        }
+        Ok(id)
+    }
+
+    fn digits(&mut self) -> String {
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                Some(c) => {
+                    if c.is_digit() {
+                        out.push_char(c);
+                        self.at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    fn value(&mut self) -> Result<MarkupValue, Error> {
+        self.skip_spaces()?;
+        let first = self.peek();
+        match first {
+            Some(c) => {
+                if c.is_digit() {
+                    let whole = self.digits();
+                    if self.peek_is('.')? {
+                        self.at += 1;
+                        self.skip_spaces()?;
+                        let fraction = self.digits();
+                        let text = format("{}.{}", whole, fraction);
+                        return match text.as_str().parse_float() {
+                            Ok(f) => Ok(MarkupValue::Float(f as f32)),
+                            Err(_) => Err(self.fail("a bad number")),
+                        };
+                    }
+                    return match whole.as_str().parse_int() {
+                        Ok(n) => Ok(MarkupValue::Int(n as i32)),
+                        Err(_) => Err(self.fail("a bad number")),
+                    };
+                }
+                if c == '"' {
+                    self.at += 1;
+                    let mut out = String::new();
+                    loop {
+                        match self.peek() {
+                            Some(ch) => {
+                                self.at += 1;
+                                if ch == '"' {
+                                    return Ok(MarkupValue::Str(out));
+                                }
+                                if ch == '\\' {
+                                    match self.peek() {
+                                        Some(next) => {
+                                            if next == '"' || next == '\\' {
+                                                out.push_char(next);
+                                                self.at += 1;
+                                            } else {
+                                                return Err(self.fail("an unknown escape in a string"));
+                                            }
+                                        }
+                                        None => return Err(self.fail("the line ends inside a string")),
+                                    }
+                                } else {
+                                    out.push_char(ch);
+                                }
+                            }
+                            None => return Err(self.fail("the line ends inside a string")),
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        let word = self.id()?;
+        if word.as_str() == "true" {
+            Ok(MarkupValue::Bool(true))
+        } else if word.as_str() == "false" {
+            Ok(MarkupValue::Bool(false))
+        } else {
+            Ok(MarkupValue::Str(word))
+        }
+    }
+
+    fn marker(&mut self, position: usize, source: usize) -> Result<Marker, Error> {
+        if self.peek_is('/')? {
+            self.at += 1;
+            if self.peek_is(']')? {
+                self.at += 1;
+                return Ok(Marker { tag: Tag::CloseAll, name: String::new(), properties: Vec::new(), position, source });
+            }
+            let name = self.id()?;
+            self.expect(']')?;
+            return Ok(Marker { tag: Tag::Close, name, properties: Vec::new(), position, source });
+        }
+        let name = self.id()?;
+        let mut properties: Vec<(String, MarkupValue)> = Vec::new();
+        if self.peek_is('=')? {
+            self.at += 1;
+            let value = self.value()?;
+            properties.push((name.clone(), value));
+        }
+        loop {
+            self.skip_spaces()?;
+            let next = self.peek();
+            if next == Some(']') {
+                self.at += 1;
+                return Ok(Marker { tag: Tag::Open, name, properties, position, source });
+            }
+            if next == Some('/') {
+                self.at += 1;
+                self.expect(']')?;
+                return Ok(Marker { tag: Tag::SelfClosing, name, properties, position, source });
+            }
+            let key = self.id()?;
+            self.expect('=')?;
+            let value = self.value()?;
+            set_property(&mut properties, key, value);
+        }
+    }
+
+    // The text up to `[/name]` or `[/]`, which is left to be read as the closing marker.
+    fn raw_until_close(&mut self, name: str) -> Result<String, Error> {
+        let mut i = self.at;
+        while i < self.input.len() {
+            if self.input[i] == '[' {
+                match self.close_at(i + 1, name) {
+                    true => {
+                        let mut out = String::new();
+                        for j in self.at..i {
+                            out.push_char(self.input[j]);
+                        }
+                        self.at = i;
+                        return Ok(out);
+                    }
+                    false => {}
+                }
+            }
+            i += 1;
+        }
+        Err(self.fail(format("[{}] is not closed", name).as_str()))
+    }
+
+    // Whether `\s*/\s*(name)?\s*]` starts at `i`.
+    fn close_at(&self, i: usize, name: str) -> bool {
+        let mut j = self.skip_from(i);
+        if j >= self.input.len() || self.input[j] != '/' {
+            return false;
+        }
+        j = self.skip_from(j + 1);
+        let mut k = 0;
+        let mut matched = true;
+        for c in name.chars() {
+            if j + k >= self.input.len() || self.input[j + k] != c {
+                matched = false;
+                break;
+            }
+            k += 1;
+        }
+        if matched {
+            j += k;
+        }
+        j = self.skip_from(j);
+        j < self.input.len() && self.input[j] == ']'
+    }
+
+    fn skip_from(&self, i: usize) -> usize {
+        let mut j = i;
+        while j < self.input.len() && is_space(self.input[j]) {
+            j += 1;
+        }
+        j
+    }
+
+    fn replacement_text(&mut self, marker: &mut Marker) -> Result<String, Error> {
+        match marker.tag {
+            Tag::Open => {
+                let contents = self.raw_until_close(marker.name.as_str())?;
+                set_property(&mut marker.properties, String::from("contents"), MarkupValue::Str(contents));
+            }
+            Tag::SelfClosing => {}
+            _ => return Ok(String::new()),
+        }
+        let name = marker.name.as_str();
+        if name == "nomarkup" {
+            return match property_of(&marker.properties, "contents") {
+                Some(value) => Ok(value.to_text()),
+                None => Ok(String::new()),
+            };
+        }
+        let value = match property_of(&marker.properties, "value") {
+            Some(v) => v.to_text(),
+            None => return Err(self.fail(format("[{}] has no value", name).as_str())),
+        };
+        let case = if name == "select" {
+            String::from(value.as_str())
+        } else if name == "plural" {
+            String::from(plural_case(self.language.as_str(), value.as_str()))
+        } else {
+            String::from(ordinal_case(self.language.as_str(), value.as_str()))
+        };
+        let chosen = match property_of(&marker.properties, case.as_str()) {
+            Some(v) => v.to_text(),
+            None => match property_of(&marker.properties, "other") {
+                Some(v) => v.to_text(),
+                None => return Err(self.fail(format("[{}] has no text for {}", name, case).as_str())),
+            },
+        };
+        Ok(put_value(chosen.as_str(), value.as_str()))
+    }
+}
+
+fn is_replacement(name: str) -> bool {
+    name == "select" || name == "plural" || name == "ordinal" || name == "nomarkup"
+}
+
+fn is_space(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c as u32 == 0xa0 || c as u32 == 0x3000
+}
+
+// What a marker's name may be made of: letters and digits of any script, and `_`.
+fn is_word(c: char) -> bool {
+    c == '_' || c.is_alphanumeric() || (c as u32 >= 0x80 && !is_space(c))
+}
+
+fn property_of(properties: &Vec<(String, MarkupValue)>, name: str) -> Option<&MarkupValue> {
+    for entry in properties.iter() {
+        if entry.0.as_str() == name {
+            return Some(&entry.1);
+        }
+    }
+    None
+}
+
+fn set_property(properties: &mut Vec<(String, MarkupValue)>, name: String, value: MarkupValue) {
+    for i in 0..properties.len() {
+        if properties[i].0.as_str() == name.as_str() {
+            properties[i].1 = value;
+            return;
+        }
+    }
+    properties.push((name, value));
+}
+
+// `%` becomes the value; `\%` is a `%`.
+fn put_value(text: str, value: str) -> String {
+    let mut out = String::new();
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            if c != '%' {
+                out.push_char('\\');
+            }
+            out.push_char(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '%' {
+            out.push_str(value);
+        } else {
+            out.push_char(c);
+        }
+    }
+    if escaped {
+        out.push_char('\\');
+    }
+    out
+}
+
+fn attributes_of(markers: Vec<Marker>) -> Result<Vec<Attribute>, Error> {
+    // the open markers, the latest last, with the place in the line of each
+    let mut open: Vec<Marker> = Vec::new();
+    let mut made: Vec<(usize, Attribute)> = Vec::new();
+    for marker in markers.into_iter() {
+        match marker.tag {
+            Tag::Open => open.push(marker),
+            Tag::Close => {
+                let mut found = open.len();
+                let mut i = open.len();
+                while i > 0 {
+                    i -= 1;
+                    if open[i].name.as_str() == marker.name.as_str() {
+                        found = i;
+                        break;
+                    }
+                }
+                if found == open.len() {
+                    return Err(Error::new(format("markup: [/{}] closes nothing", marker.name)));
+                }
+                let start = open.remove(found);
+                let length = marker.position - start.position;
+                made.push(attribute_of(start, length));
+            }
+            Tag::SelfClosing => {
+                made.push(attribute_of(marker, 0));
+            }
+            Tag::CloseAll => {
+                for start in open.into_iter() {
+                    let length = marker.position - start.position;
+                    made.push(attribute_of(start, length));
+                }
+                open = Vec::new();
+            }
+        }
+    }
+    let by_source = |a: &(usize, Attribute), b: &(usize, Attribute)| -> Ordering { compare(a.0, b.0) };
+    made.as_mut_slice().sort_by(by_source);
+    let mut attributes: Vec<Attribute> = Vec::with_capacity(made.len());
+    for entry in made.into_iter() {
+        let (_, attribute) = entry;
+        attributes.push(attribute);
+    }
+    Ok(attributes)
+}
+
+fn attribute_of(marker: Marker, length: usize) -> (usize, Attribute) {
+    let Marker { tag: _, name, properties, position, source } = marker;
+    (source, Attribute { name, position, length, properties })
+}
+
+fn compare(a: usize, b: usize) -> Ordering {
+    if a < b {
+        Ordering::Less
+    } else if a > b {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+// The name before the first `:` and how many characters the name, the colon and the spaces
+// after it are.
+fn character_end(text: str) -> Option<(String, usize)> {
+    let mut name = String::new();
+    let mut count = 0;
+    let mut chars: Vec<char> = Vec::new();
+    for c in text.chars() {
+        chars.push(c);
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ':' {
+            count = i + 1;
+            while count < chars.len() && is_space(chars[count]) {
+                count += 1;
+            }
+            return Some((name, count));
+        }
+        name.push_char(chars[i]);
+        i += 1;
+    }
+    None
+}

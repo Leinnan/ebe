@@ -1,0 +1,288 @@
+use wgpu;
+
+/// The side of the textures drawn to, in texels: a row of it is the 256 bytes a copy to a
+/// buffer wants.
+const SIZE: u32 = 64;
+
+const TRIANGLE: str = "
+struct Tint { color: vec4f }
+@group(0) @binding(0) var<uniform> tint: Tint;
+@group(0) @binding(1) var image: texture_2d<f32>;
+@group(0) @binding(2) var smooth_sampler: sampler;
+
+@vertex fn vs(@location(0) at: vec2f) -> @builtin(position) vec4f {
+    return vec4f(at, 0.0, 1.0);
+}
+
+@fragment fn fs() -> @location(0) vec4f {
+    return tint.color * textureSample(image, smooth_sampler, vec2f(0.5, 0.5));
+}
+";
+
+const SQUARES: str = "
+struct Out {
+    @builtin(position) at: vec4f,
+    @location(0) shade: f32,
+}
+
+@vertex fn vs(@location(0) corner: vec2f, @location(1) place: vec3f) -> Out {
+    var out: Out;
+    out.at = vec4f(corner * 0.5 + vec2f(place.x, 0.0), place.y, 1.0);
+    out.shade = place.z;
+    return out;
+}
+
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+    return vec4f(in.shade, in.shade, in.shade, 1.0);
+}
+";
+
+const DOUBLE: str = "
+@group(0) @binding(0) var<storage, read_write> numbers: array<u32>;
+
+@compute @workgroup_size(4) fn double(@builtin(global_invocation_id) id: vec3u) {
+    numbers[id.x] = numbers[id.x] * 2u;
+}
+";
+
+/// The texel at a place of what was read back.
+fn texel(bytes: [u8], x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let at = ((y * SIZE + x) * 4) as usize;
+    (bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3])
+}
+
+/// A texture to draw to and to copy from.
+fn target(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: "target",
+        ..wgpu::TextureDescriptor::new(SIZE, SIZE, format, wgpu::TEXTURE_USAGE_RENDER_ATTACHMENT | wgpu::TEXTURE_USAGE_COPY_SRC)
+    })
+}
+
+/// Ends the frame: copies the target into a buffer, submits, and gives the buffer mapped.
+fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder, from: &wgpu::Texture) -> Result<wgpu::Buffer, wgpu::Error> {
+    let readback = device.create_buffer(&wgpu::BufferDescriptor::new((SIZE * SIZE * 4) as u64, wgpu::BUFFER_USAGE_MAP_READ | wgpu::BUFFER_USAGE_COPY_DST));
+    encoder.copy_texture_to_buffer(&wgpu::TexelCopyTextureInfo::new(from), &wgpu::TexelCopyBufferInfo::new(&readback, SIZE * 4), wgpu::Extent3d::new(SIZE, SIZE));
+    queue.submit(encoder.finish());
+    readback.map(device, wgpu::MAP_MODE_READ, 0, readback.size())?;
+    Ok(readback)
+}
+
+/// A triangle tinted by a uniform and a sampled texture, over a blue clear.
+fn triangle(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), wgpu::Error> {
+    let shader = device.create_shader_module("triangle", TRIANGLE)?;
+    let target = target(device, wgpu::TextureFormat::RGBA8Unorm);
+    let target_view = target.view();
+
+    // a white texture of 2x2 texels, written through the queue
+    let image = device.create_texture(&wgpu::TextureDescriptor::new(2, 2, wgpu::TextureFormat::RGBA8Unorm, wgpu::TEXTURE_USAGE_TEXTURE_BINDING | wgpu::TEXTURE_USAGE_COPY_DST));
+    let white = [255u8; 16];
+    queue.write_texture(&wgpu::TexelCopyTextureInfo::new(&image), white.as_slice(), &wgpu::TexelCopyBufferLayout::new(8), wgpu::Extent3d::new(2, 2));
+    let image_view = image.view();
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::linear());
+
+    let tint = [1.0f32, 0.2, 0.0, 1.0];
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor::new(16, wgpu::BUFFER_USAGE_UNIFORM | wgpu::BUFFER_USAGE_COPY_DST));
+    queue.write_buffer(&uniforms, 0, wgpu::bytes_of(tint.as_slice()));
+    let corners = [-0.5f32, -0.5, 0.5, -0.5, 0.0, 0.5];
+    let vertices = device.create_buffer_init("vertices", wgpu::BUFFER_USAGE_VERTEX, wgpu::bytes_of(corners.as_slice()));
+
+    let layout = device.create_bind_group_layout(
+        "layout",
+        [
+            wgpu::BindGroupLayoutEntry::uniform(0, wgpu::SHADER_STAGE_FRAGMENT),
+            wgpu::BindGroupLayoutEntry::texture(1, wgpu::SHADER_STAGE_FRAGMENT),
+            wgpu::BindGroupLayoutEntry::sampler(2, wgpu::SHADER_STAGE_FRAGMENT),
+        ]
+        .as_slice(),
+    );
+    let group = device.create_bind_group(
+        "group",
+        &layout,
+        [wgpu::BindGroupEntry::buffer(0, &uniforms), wgpu::BindGroupEntry::texture(1, &image_view), wgpu::BindGroupEntry::sampler(2, &sampler)].as_slice(),
+    );
+    let pipeline_layout = device.create_pipeline_layout("pipeline layout", [&layout].as_slice());
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: "triangle",
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs",
+            constants: [].as_slice(),
+            buffers: [wgpu::VertexBufferLayout::new(8, [wgpu::VertexAttribute::new(0, wgpu::VertexFormat::Float32x2, 0)].as_slice())].as_slice(),
+        },
+        primitive: wgpu::PrimitiveState::new(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::new(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fs",
+            constants: [].as_slice(),
+            targets: [wgpu::ColorTargetState::new(wgpu::TextureFormat::RGBA8Unorm)].as_slice(),
+        }),
+    })?;
+
+    // a pipeline that does not fit its shader is an error, not a stop
+    match device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: "misfit",
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: "vs", constants: [].as_slice(), buffers: [].as_slice() },
+        primitive: wgpu::PrimitiveState::new(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::new(),
+        fragment: None,
+    }) {
+        Ok(_) => println("the misfit pipeline was made"),
+        Err(error) => println("misfit pipeline: an error of {} words", if error.message().is_empty() { "no" } else { "some" }),
+    }
+
+    let encoder = device.create_command_encoder("triangle");
+    {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor::new([wgpu::RenderPassColorAttachment::clear(&target_view, wgpu::Color::new(0.0, 0.0, 1.0, 1.0))].as_slice()));
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, [].as_slice());
+        pass.set_vertex_buffer(0, &vertices, 0, wgpu::WHOLE_SIZE);
+        pass.draw(3, 1, 0, 0);
+    }
+    let readback = read_back(device, queue, encoder, &target)?;
+    let bytes = readback.mapped_range(0, readback.size());
+    println("triangle: corner {:?}, middle {:?}", texel(bytes, 1, 1), texel(bytes, SIZE / 2, SIZE / 2));
+    readback.unmap();
+    Ok(())
+}
+
+/// Two squares from one index buffer and a buffer of instances, the nearer drawn first:
+/// the depth test keeps it where they overlap.
+fn squares(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), wgpu::Error> {
+    let shader = device.create_shader_module("squares", SQUARES)?;
+    let target = target(device, wgpu::TextureFormat::RGBA8Unorm);
+    let target_view = target.view();
+    let depth = device.create_texture(&wgpu::TextureDescriptor::new(SIZE, SIZE, wgpu::TextureFormat::Depth32Float, wgpu::TEXTURE_USAGE_RENDER_ATTACHMENT));
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..wgpu::TextureViewDescriptor::new() });
+
+    let corners = [-1.0f32, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+    let vertices = device.create_buffer_init("corners", wgpu::BUFFER_USAGE_VERTEX, wgpu::bytes_of(corners.as_slice()));
+    let order = [0u16, 1, 2, 0, 2, 3];
+    let indices = device.create_buffer_init("indices", wgpu::BUFFER_USAGE_INDEX, wgpu::bytes_of(order.as_slice()));
+    // each: how far right, how deep, how bright
+    let places = [-0.25f32, 0.2, 1.0, 0.25, 0.8, 0.4];
+    let instances = device.create_buffer_init("instances", wgpu::BUFFER_USAGE_VERTEX, wgpu::bytes_of(places.as_slice()));
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: "squares",
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "",
+            constants: [].as_slice(),
+            buffers: [
+                wgpu::VertexBufferLayout::new(8, [wgpu::VertexAttribute::new(0, wgpu::VertexFormat::Float32x2, 0)].as_slice()),
+                wgpu::VertexBufferLayout::instanced(12, [wgpu::VertexAttribute::new(1, wgpu::VertexFormat::Float32x3, 0)].as_slice()),
+            ]
+            .as_slice(),
+        },
+        primitive: wgpu::PrimitiveState { cull_mode: wgpu::CullMode::Back, ..wgpu::PrimitiveState::new() },
+        depth_stencil: Some(wgpu::DepthStencilState::new(wgpu::TextureFormat::Depth32Float, wgpu::CompareFunction::Less)),
+        multisample: wgpu::MultisampleState::new(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "",
+            constants: [].as_slice(),
+            targets: [wgpu::ColorTargetState::blended(wgpu::TextureFormat::RGBA8Unorm, wgpu::BlendState::alpha_blending())].as_slice(),
+        }),
+    })?;
+
+    let encoder = device.create_command_encoder("squares");
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: "squares",
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment::clear(&depth_view, 1.0)),
+            ..wgpu::RenderPassDescriptor::new([wgpu::RenderPassColorAttachment::clear(&target_view, wgpu::Color::black())].as_slice())
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_vertex_buffer(0, &vertices, 0, wgpu::WHOLE_SIZE);
+        pass.set_vertex_buffer(1, &instances, 0, wgpu::WHOLE_SIZE);
+        pass.set_index_buffer(&indices, wgpu::IndexFormat::Uint16, 0, wgpu::WHOLE_SIZE);
+        pass.set_viewport(0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, SIZE, SIZE);
+        pass.draw_indexed(6, 2, 0, 0, 0);
+        pass.end();
+    }
+    let readback = read_back(device, queue, encoder, &target)?;
+    let bytes = readback.mapped_range(0, readback.size());
+    println("squares: left {:?}, overlap {:?}, right {:?}, outside {:?}", texel(bytes, 12, 32), texel(bytes, 32, 32), texel(bytes, 52, 32), texel(bytes, 32, 2));
+    readback.unmap();
+    Ok(())
+}
+
+/// A compute shader doubles the numbers of a storage buffer; the result is mapped without
+/// waiting in the call.
+fn double(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), wgpu::Error> {
+    let shader = device.create_shader_module("double", DOUBLE)?;
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: "double", layout: None, module: &shader, entry_point: "double", constants: [].as_slice() })?;
+    let start = [1u32, 2, 3, 4];
+    let numbers = device.create_buffer_init("numbers", wgpu::BUFFER_USAGE_STORAGE | wgpu::BUFFER_USAGE_COPY_SRC, wgpu::bytes_of(start.as_slice()));
+    let group = device.create_bind_group("numbers", &pipeline.get_bind_group_layout(0), [wgpu::BindGroupEntry::buffer(0, &numbers)].as_slice());
+    let result = device.create_buffer(&wgpu::BufferDescriptor::new(16, wgpu::BUFFER_USAGE_MAP_READ | wgpu::BUFFER_USAGE_COPY_DST));
+
+    let encoder = device.create_command_encoder("double");
+    {
+        let pass = encoder.begin_compute_pass("double", None);
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, [].as_slice());
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&numbers, 0, &result, 0, 16);
+    queue.submit(encoder.finish());
+
+    let request = result.map_async(wgpu::MAP_MODE_READ, 0, 16);
+    while !request.is_done() {
+        device.poll(true);
+    }
+    match request.result() {
+        Some(Err(error)) => return Err(error),
+        _ => {}
+    }
+    let bytes = result.mapped_range(0, 16);
+    println("doubled: {} {} {} {}", bytes[0], bytes[4], bytes[8], bytes[12]);
+    result.unmap();
+    Ok(())
+}
+
+fn run() -> Result<(), wgpu::Error> {
+    let instance = wgpu::Instance::new();
+    let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::new())?;
+    let info = adapter.info();
+    // what differs between machines goes to the standard error
+    eprintln("{:?} `{}` {:?}, {} features", info.backend, info.device, info.adapter_type, adapter.features().len());
+    println("adapter: textures up to 2048 or more: {}", adapter.limits().max_texture_dimension_2d >= 2048);
+    let device = adapter.request_device(&wgpu::DeviceDescriptor { label: "the device", ..wgpu::DeviceDescriptor::new() })?;
+    let queue = device.queue();
+    println("device: {} bind groups", device.limits().max_bind_groups);
+
+    // a mistake in a shader is an error with the compiler's words
+    match device.create_shader_module("broken", "@fragment fn fs() -> @location(0) vec4f { return nothing; }") {
+        Ok(_) => println("the broken shader compiled"),
+        Err(error) => println("broken shader: its error names `nothing`: {}", error.message().contains("nothing")),
+    }
+
+    triangle(&device, &queue)?;
+    squares(&device, &queue)?;
+    double(&device, &queue)?;
+
+    // a mistake outside a scope is kept by the device
+    device.set_errors_printed(false);
+    let _both = device.create_buffer(&wgpu::BufferDescriptor::new(16, wgpu::BUFFER_USAGE_MAP_READ | wgpu::BUFFER_USAGE_MAP_WRITE));
+    queue.wait_idle(&device)?;
+    let errors = device.take_errors();
+    println("{} error kept, {} counted, {} left, lost: {}", errors.len(), device.error_count(), device.take_errors().len(), device.lost().is_some());
+    Ok(())
+}
+
+fn main() {
+    match run() {
+        Ok(_) => {}
+        Err(error) => println("failed: {:?}", error),
+    }
+    println("done");
+}

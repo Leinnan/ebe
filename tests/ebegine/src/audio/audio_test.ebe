@@ -1,0 +1,124 @@
+// The arithmetic of the sound package: panning, falloff, fades and voice picking.
+
+use core::math3d::Vec3;
+use ebegine::audio::{attenuation, balance_gains, crossfade_gains, fade_gain, pick_voice, spatialize, wav_bytes, Bus, Falloff, Listener, Play, VoiceId, BUS_COUNT};
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+#[test]
+fn balance_keeps_the_near_side_whole() {
+    assert_eq(balance_gains(0.0), (1.0, 1.0));
+    assert_eq(balance_gains(1.0), (0.0, 1.0));
+    assert_eq(balance_gains(-1.0), (1.0, 0.0));
+    assert_eq(balance_gains(0.5), (0.5, 1.0));
+    assert_eq(balance_gains(7.0), (0.0, 1.0));
+}
+
+#[test]
+fn a_sound_fades_with_distance() {
+    let falloff = Falloff { near: 2.0, far: 60.0, spread: 0.8 };
+    assert_eq(attenuation(falloff, 0.0), 1.0);
+    assert_eq(attenuation(falloff, 2.0), 1.0);
+    assert_eq(attenuation(falloff, 60.0), 0.0);
+    assert_eq(attenuation(falloff, 500.0), 0.0);
+    let mut last = 1.0;
+    let mut distance = 3.0;
+    while distance < 60.0 {
+        let volume = attenuation(falloff, distance);
+        assert(volume < last && volume > 0.0);
+        last = volume;
+        distance += 3.0;
+    }
+}
+
+#[test]
+fn a_sound_to_the_right_pans_right() {
+    let listener = Listener::new();
+    let (volume, pan) = spatialize(listener, Falloff::new(), Vec3::new(10.0, 0.0, 0.0));
+    assert(volume > 0.0 && volume < 1.0);
+    assert(pan > 0.5);
+    let (_, left) = spatialize(listener, Falloff::new(), Vec3::new(-10.0, 0.0, 0.0));
+    assert(near(left, -pan));
+    let (_, ahead) = spatialize(listener, Falloff::new(), Vec3::new(0.0, 0.0, -10.0));
+    assert(near(ahead, 0.0));
+    let (here, middle) = spatialize(listener, Falloff::new(), Vec3::ZERO);
+    assert_eq((here, middle), (1.0, 0.0));
+}
+
+#[test]
+fn a_listener_that_turns_hears_the_other_side() {
+    let sound = Vec3::new(10.0, 0.0, 0.0);
+    let facing_away = Listener::looking_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), Vec3::Y);
+    let (_, pan) = spatialize(facing_away, Falloff::new(), sound);
+    assert(pan < -0.5);
+    let moved = Listener { position: Vec3::new(20.0, 0.0, 0.0), ..Listener::new() };
+    let (_, pan) = spatialize(moved, Falloff::new(), sound);
+    assert(pan < -0.5);
+    let no_spread = Falloff { spread: 0.0, ..Falloff::new() };
+    let (_, pan) = spatialize(Listener::new(), no_spread, sound);
+    assert(near(pan, 0.0));
+}
+
+#[test]
+fn a_crossfade_keeps_its_power() {
+    assert_eq(crossfade_gains(0.0, 2.0), (1.0, 0.0));
+    let (out, into) = crossfade_gains(2.0, 2.0);
+    assert(near(out, 0.0) && near(into, 1.0));
+    let mut t = 0.0;
+    while t <= 2.0 {
+        let (out, into) = crossfade_gains(t, 2.0);
+        assert(near(out * out + into * into, 1.0));
+        t += 0.25;
+    }
+    assert_eq(crossfade_gains(0.0, 0.0), (0.0, 1.0));
+    assert_eq(fade_gain(0.0), 0.0);
+    assert(near(fade_gain(1.0), 1.0));
+    assert(near(fade_gain(5.0), 1.0));
+    assert(fade_gain(0.5) > 0.7 && fade_gain(0.5) < 0.71);
+}
+
+#[test]
+fn voices_go_free_first_then_oldest() {
+    assert_eq(pick_voice([true, false, true].as_slice(), [1u64, 2, 3].as_slice()), 1);
+    assert_eq(pick_voice([true, true, true].as_slice(), [5u64, 2, 9].as_slice()), 1);
+    assert_eq(pick_voice([false, false].as_slice(), [5u64, 2].as_slice()), 0);
+}
+
+#[test]
+fn buses_have_places_of_their_own() {
+    let all = Bus::all();
+    assert_eq(all.len(), BUS_COUNT);
+    for i in 0..BUS_COUNT {
+        assert_eq(all[i].index(), i);
+    }
+}
+
+#[test]
+fn a_play_is_built_up() {
+    let play = Play::new();
+    assert_eq((play.volume, play.pitch, play.pitch_jitter, play.pan, play.fade_in), (1.0, 1.0, 0.0, 0.0, 0.0));
+    assert(play.position.is_none() && !play.looped && !play.once_a_frame);
+    let play = Play::new().at(Vec3::new(1.0, 2.0, 3.0)).volume(0.5).pitch(0.8, 0.1).looped().fade_in(2.0).once_a_frame();
+    assert_eq((play.volume, play.pitch, play.pitch_jitter, play.fade_in), (0.5, 0.8, 0.1, 2.0));
+    assert(play.position == Some(Vec3::new(1.0, 2.0, 3.0)) && play.looped && play.once_a_frame);
+    assert_eq(Play::new().pan(-0.5).pan, -0.5);
+    assert(VoiceId::none().is_none());
+}
+
+#[test]
+fn samples_become_a_wav_file() {
+    let bytes = wav_bytes([0.0, 1.0, -1.0, 2.0].as_slice(), 22050);
+    assert_eq(bytes.len(), 44 + 8);
+    assert_eq((bytes[0], bytes[1], bytes[2], bytes[3]), (82u8, 73u8, 70u8, 70u8));
+    // the sample rate, low byte first: 22050 is 0x5622
+    assert_eq((bytes[24], bytes[25], bytes[26], bytes[27]), (0x22u8, 0x56u8, 0u8, 0u8));
+    // the length of the samples
+    assert_eq(bytes[40], 8u8);
+    // 0, 32767, -32767, and 2 held to 1
+    assert_eq((bytes[44], bytes[45]), (0u8, 0u8));
+    assert_eq((bytes[46], bytes[47]), (0xFFu8, 0x7Fu8));
+    assert_eq((bytes[48], bytes[49]), (0x01u8, 0x80u8));
+    assert_eq((bytes[50], bytes[51]), (0xFFu8, 0x7Fu8));
+}

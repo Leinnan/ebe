@@ -1,0 +1,387 @@
+// The GPU layer without a window: every test makes a device, draws into textures and reads
+// their texels back.
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, Blend, BufferKind, ColorAttachment, ColorTarget, DepthAttachment, DepthState, Error, Format, Gpu, LayoutEntry, PassDesc, PipelineDesc, SamplerDesc, Texture, TextureDesc, TextureKind};
+
+/// A triangle over the whole target, at the depth and in the colour of a uniform.
+const FILL: str = "
+struct Fill { color: vec4f, depth: vec4f }
+@group(0) @binding(0) var<uniform> fill: Fill;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    return vec4f(x, y, fill.depth.x, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f { return fill.color; }
+";
+
+/// A triangle over the whole target that shows a texture, its first texel at the top left.
+const SHOW: str = "
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var image_sampler: sampler;
+struct Out { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    var out: Out;
+    out.at = vec4f(x, y, 0.0, 1.0);
+    out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+@fragment fn fs(in: Out) -> @location(0) vec4f { return textureSample(image, image_sampler, in.uv); }
+";
+
+/// Clears `target` and fills it with each colour in turn, at that colour's depth. All the
+/// colours are in one uniform buffer, and each draw reads its own through an offset.
+fn fill(gpu: &Gpu, target: &Texture, depth: Option<&Texture>, blend: Blend, clear: Vec4, fills: [(Vec4, f32)]) {
+    let shader = gpu.shader("fill", FILL).unwrap();
+    let layout = gpu.bind_layout("fill", [LayoutEntry::dynamic_uniform(0, gpu::BOTH)].as_slice());
+    // an offset into a uniform buffer is a multiple of 256
+    let uniforms = gpu.buffer("fills", BufferKind::Uniform, 256 * (fills.len() as u64 + 1));
+    let mut i = 0;
+    while i < fills.len() {
+        let (color, z) = fills[i];
+        gpu.write_buffer(&uniforms, 256 * i as u64, gpu::bytes_of([color.x, color.y, color.z, color.w, z, 0.0, 0.0, 0.0].as_slice()));
+        i += 1;
+    }
+    let group = gpu.bind_group("fill", &layout, [Bind::uniform_range(0, &uniforms, 0, 32)].as_slice());
+    let depth_state = match depth {
+        Some(texture) => Some(DepthState::new(texture.format())),
+        None => None,
+    };
+    let pipeline = gpu
+        .pipeline(&PipelineDesc { depth: depth_state, ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::blended(target.format(), blend)].as_slice()) })
+        .unwrap();
+    let encoder = gpu.encoder("fill");
+    {
+        let colors = [ColorAttachment::clear(target.view(), clear)];
+        let desc = match depth {
+            Some(texture) => PassDesc::with_depth(colors.as_slice(), DepthAttachment::clear(texture.view())),
+            None => PassDesc::new(colors.as_slice()),
+        };
+        let mut pass = encoder.render_pass(&desc);
+        pass.pipeline(&pipeline);
+        let mut i = 0;
+        while i < fills.len() {
+            pass.bind_at(0, &group, [256 * i as u32].as_slice());
+            pass.draw(3, 1);
+            i += 1;
+        }
+        pass.end();
+    }
+    gpu.submit(encoder);
+}
+
+/// Whether two bytes are within one of each other: what rounding may differ by.
+fn near(a: u8, b: u8) -> bool {
+    let (a, b) = (a as i32, b as i32);
+    a - b <= 1 && b - a <= 1
+}
+
+fn black() -> Vec4 {
+    Vec4::new(0.0, 0.0, 0.0, 1.0)
+}
+
+#[test]
+fn a_pass_clears_a_target_and_its_texels_read_back() {
+    let gpu = Gpu::headless().unwrap();
+    // a row of 12 bytes, where a copy's rows start at multiples of 256
+    let target = gpu.texture(&TextureDesc::target(3, 5, Format::Rgba8));
+    assert_eq((target.width(), target.height(), target.layers(), target.mips()), (3, 5, 1, 1));
+    fill(&gpu, &target, None, Blend::Replace, Vec4::new(1.0, 0.0, 0.5, 1.0), [].as_slice());
+    let texels = gpu.read_texture(&target, 0, 0).unwrap();
+    assert_eq(texels.len(), 60);
+    let mut i = 0;
+    while i < 60 {
+        assert_eq((texels[i], texels[i + 1], texels[i + 3]), (255, 0, 255));
+        assert(near(texels[i + 2], 128));
+        i += 4;
+    }
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn an_srgb_target_encodes_the_linear_colour_written_to_it() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(4, 4, Format::Rgba8Srgb));
+    fill(&gpu, &target, None, Blend::Replace, black(), [(Vec4::new(0.5, 1.0, 0.0, 1.0), 0.0)].as_slice());
+    let texels = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(texels[0], 188));
+    assert_eq((texels[1], texels[2], texels[3]), (255, 0, 255));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn each_draw_reads_its_own_part_of_a_uniform_buffer() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(4, 4, Format::Rgba8));
+    // the last drawn is what is seen
+    fill(&gpu, &target, None, Blend::Replace, black(), [(Vec4::new(1.0, 0.0, 0.0, 1.0), 0.5), (Vec4::new(0.0, 1.0, 0.0, 1.0), 0.5), (Vec4::new(0.0, 0.0, 1.0, 1.0), 0.5)].as_slice());
+    let texels = gpu.read_texture(&target, 0, 0).unwrap();
+    assert_eq((texels[0], texels[1], texels[2], texels[3]), (0, 0, 255, 255));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn the_depth_test_keeps_what_is_nearer() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(4, 4, Format::Rgba8));
+    let depth = gpu.texture(&TextureDesc::depth(4, 4));
+    assert(depth.format().is_depth());
+    fill(&gpu, &target, Some(&depth), Blend::Replace, black(), [(Vec4::new(1.0, 0.0, 0.0, 1.0), 0.25), (Vec4::new(0.0, 1.0, 0.0, 1.0), 0.75)].as_slice());
+    let texels = gpu.read_texture(&target, 0, 0).unwrap();
+    assert_eq((texels[0], texels[1], texels[2]), (255, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn blending_adds_or_mixes() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(2, 2, Format::Rgba8));
+    fill(&gpu, &target, None, Blend::Additive, Vec4::new(0.25, 0.25, 0.25, 1.0), [(Vec4::new(0.5, 0.0, 0.0, 1.0), 0.0)].as_slice());
+    let added = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(added[0], 191) && near(added[1], 64) && near(added[2], 64));
+
+    fill(&gpu, &target, None, Blend::Alpha, black(), [(Vec4::new(1.0, 1.0, 0.0, 0.5), 0.0)].as_slice());
+    let mixed = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(mixed[0], 128) && near(mixed[1], 128) && mixed[2] == 0);
+
+    fill(&gpu, &target, None, Blend::Multiply, Vec4::new(0.5, 1.0, 1.0, 1.0), [(Vec4::new(0.5, 0.5, 0.0, 1.0), 0.0)].as_slice());
+    let multiplied = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(multiplied[0], 64) && near(multiplied[1], 128) && multiplied[2] == 0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn blending_keeps_the_larger_or_smaller_or_lights_twice_over() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(2, 2, Format::Rgba8));
+    fill(&gpu, &target, None, Blend::Max, Vec4::new(0.25, 0.75, 0.5, 0.5), [(Vec4::new(0.5, 0.5, 0.5, 0.25), 0.0)].as_slice());
+    let larger = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(larger[0], 128) && near(larger[1], 191) && near(larger[2], 128) && near(larger[3], 128));
+
+    fill(&gpu, &target, None, Blend::Min, Vec4::new(0.25, 0.75, 0.5, 0.5), [(Vec4::new(0.5, 0.5, 0.5, 0.25), 0.0)].as_slice());
+    let smaller = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(smaller[0], 64) && near(smaller[1], 128) && near(smaller[2], 128) && near(smaller[3], 64));
+
+    // 0.5 leaves the colour as it is, 1.0 doubles it, 0.25 halves it
+    fill(&gpu, &target, None, Blend::Multiply2x, Vec4::new(0.4, 0.4, 0.4, 1.0), [(Vec4::new(0.5, 1.0, 0.25, 0.0), 0.0)].as_slice());
+    let lit = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(lit[0], 102) && near(lit[1], 204) && near(lit[2], 51) && lit[3] == 255, "{} {} {} {}", lit[0], lit[1], lit[2], lit[3]);
+
+    // a custom blend: subtract what is drawn from what is there
+    let term = gpu::BlendTerm::new(gpu::BlendOp::ReverseSubtract, gpu::BlendFactor::One, gpu::BlendFactor::One);
+    fill(&gpu, &target, None, Blend::Custom(term, term), Vec4::new(0.75, 0.5, 0.25, 1.0), [(Vec4::new(0.25, 0.25, 0.25, 0.0), 0.0)].as_slice());
+    let less = gpu.read_texture(&target, 0, 0).unwrap();
+    assert(near(less[0], 128) && near(less[1], 64) && less[2] == 0 && less[3] == 255);
+    assert_eq(gpu.error_count(), 0);
+}
+
+/// Four texels: red, green, blue, white.
+fn quad_texels() -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::new();
+    texels.extend_from_slice([255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255].as_slice());
+    texels
+}
+
+#[test]
+fn a_shader_reads_a_texture_through_its_sampler() {
+    let gpu = Gpu::headless().unwrap();
+    let image = gpu.texture_from_rgba("quad", 2, 2, quad_texels().as_slice(), false, false);
+    let sampler = gpu.sampler(&SamplerDesc::nearest());
+    let shader = gpu.shader("show", SHOW).unwrap();
+    let layout = gpu.bind_layout("show", [LayoutEntry::texture(0, 1)].as_slice());
+    let group = gpu.bind_group("show", &layout, [Bind::texture(0, image.view(), 1, &sampler)].as_slice());
+    let target = gpu.texture(&TextureDesc::target(2, 2, Format::Rgba8));
+    let pipeline = gpu.pipeline(&PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())).unwrap();
+    let encoder = gpu.encoder("show");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), black())].as_slice()));
+        pass.pipeline(&pipeline);
+        pass.bind(0, &group);
+        pass.draw(3, 1);
+        pass.end();
+    }
+    // and a copy of what was drawn, made in the same submission
+    let copy = gpu.texture(&TextureDesc { readable: true, ..TextureDesc::new(2, 2, Format::Rgba8) });
+    encoder.copy_texture(&target, 0, &copy, 0, 0);
+    gpu.submit(encoder);
+    assert_eq(gpu.read_texture(&target, 0, 0).unwrap(), quad_texels());
+    assert_eq(gpu.read_texture(&copy, 0, 0).unwrap(), quad_texels());
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn smaller_levels_are_made_by_halving() {
+    let gpu = Gpu::headless().unwrap();
+    assert_eq((gpu::mip_count(4, 4), gpu::mip_count(64, 16), gpu::mip_count(1, 1), gpu::mip_count(5, 3)), (3, 7, 1, 3));
+    // the four colours, each a square of 2 by 2
+    let quad = quad_texels();
+    let mut texels: Vec<u8> = Vec::new();
+    for y in 0..4 {
+        for x in 0..4 {
+            let from = ((y / 2) * 2 + x / 2) * 4;
+            texels.extend_from_slice(quad[from..from + 4]);
+        }
+    }
+    let image = gpu.texture(&TextureDesc { mips: 3, target: true, readable: true, ..TextureDesc::new(4, 4, Format::Rgba8) });
+    gpu.write_texture(&image, 0, 0, texels.as_slice());
+    gpu.generate_mips(&image);
+    assert_eq(gpu.read_texture(&image, 0, 1).unwrap(), quad);
+    let last = gpu.read_texture(&image, 0, 2).unwrap();
+    assert_eq(last.len(), 4);
+    assert(near(last[0], 128) && near(last[1], 128) && near(last[2], 128) && last[3] == 255);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_layer_of_an_array_is_drawn_to_and_read_alone() {
+    let gpu = Gpu::headless().unwrap();
+    let layers = gpu.texture(&TextureDesc { layers: 3, kind: TextureKind::Array, ..TextureDesc::target(2, 2, Format::Rgba8) });
+    assert_eq(layers.layers(), 3);
+    let encoder = gpu.encoder("layer");
+    {
+        let view = layers.layer_view(2, 0);
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(&view, Vec4::new(0.0, 1.0, 0.0, 1.0))].as_slice()));
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let drawn = gpu.read_texture(&layers, 2, 0).unwrap();
+    assert_eq((drawn[0], drawn[1], drawn[2], drawn[3]), (0, 255, 0, 255));
+    let untouched = gpu.read_texture(&layers, 0, 0).unwrap();
+    assert_eq((untouched[0], untouched[1], untouched[2], untouched[3]), (0, 0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_mistake_in_a_shader_is_an_error_with_the_compilers_words() {
+    let gpu = Gpu::headless().unwrap();
+    match gpu.shader("broken", "@fragment fn fs() -> @location(0) vec4f { return nothing; }") {
+        Err(Error::Shader(message)) => assert(message.as_str().contains("nothing")),
+        _ => assert(false),
+    }
+    // the error was handed back, not left with the device
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn shaders_compiled_together_each_say_what_is_wrong_with_them() {
+    let gpu = Gpu::headless().unwrap();
+    let sources = [
+        ("fill", FILL),
+        ("first broken", "@fragment fn fs() -> @location(0) vec4f { return nothing; }"),
+        ("show", SHOW),
+        ("second broken", "@fragment fn fs() -> @location(0) vec4f { return vec4f(other); }"),
+        ("fill again", FILL),
+    ];
+    let shaders = gpu.shaders(sources.as_slice());
+    assert_eq(shaders.len(), 5);
+    // each mistake with its own shader, and none with a neighbour
+    let mut right = 0;
+    for index in 0..5 {
+        match &shaders[index] {
+            Ok(_) => right += 1 << index,
+            Err(Error::Shader(message)) => {
+                let (its, the_others) = if index == 1 { ("nothing", "other") } else { ("other", "nothing") };
+                assert(message.as_str().contains(its) && !message.as_str().contains(the_others));
+            }
+            Err(_) => assert(false),
+        }
+    }
+    assert_eq(right, 1 + 4 + 16);
+    assert_eq(gpu.error_count(), 0);
+    // the ones that compiled are shaders like any other
+    let layout = gpu.bind_layout("show", [LayoutEntry::texture(0, 1)].as_slice());
+    match &shaders[2] {
+        Ok(show) => assert(gpu.pipeline(&PipelineDesc::new(show, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())).is_ok()),
+        Err(_) => assert(false),
+    }
+    // none at all is none
+    let none: Vec<(str, str)> = Vec::new();
+    assert_eq(gpu.shaders(none.as_slice()).len(), 0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_pipeline_that_does_not_fit_its_shader_is_an_error() {
+    let gpu = Gpu::headless().unwrap();
+    let shader = gpu.shader("fill", FILL).unwrap();
+    // the shader's uniform has no layout
+    match gpu.pipeline(&PipelineDesc::new(&shader, [].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())) {
+        Err(Error::Pipeline(message)) => assert(!message.is_empty()),
+        _ => assert(false),
+    }
+    // more groups than the portable profile has
+    let layout = gpu.bind_layout("fill", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+    match gpu.pipeline(&PipelineDesc::new(&shader, [&layout, &layout, &layout, &layout, &layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())) {
+        Err(Error::Pipeline(message)) => assert(message.as_str().contains("at most 4")),
+        _ => assert(false),
+    }
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn the_device_says_what_it_is() {
+    let gpu = Gpu::headless().unwrap();
+    assert(!gpu.adapter_name().is_empty());
+    assert(!gpu.backend().is_empty() && gpu.backend() != "unknown");
+    assert(gpu.caps().max_texture_size >= 2048);
+    assert(gpu.caps().max_texture_layers >= 256);
+    assert(gpu.lost().is_none());
+    assert(gpu.take_errors().is_empty());
+}
+
+#[test]
+fn formats_say_what_a_texel_holds() {
+    assert_eq((Format::Rgba8.bytes_per_texel(), Format::R8.bytes_per_texel(), Format::Rgba16Float.bytes_per_texel(), Format::Rg16Float.bytes_per_texel()), (4, 1, 8, 4));
+    assert(Format::Rgba8Srgb.is_srgb() && !Format::Rgba8.is_srgb());
+    assert(Format::Depth32.is_depth() && !Format::R16Float.is_depth());
+    assert(Format::Rgba8.to_srgb().is_srgb() && Format::Bgra8.to_srgb().is_srgb());
+}
+
+#[test]
+fn a_part_of_a_texture_is_written_alone() {
+    let gpu = Gpu::headless().unwrap();
+    let atlas = gpu.texture(&TextureDesc { readable: true, ..TextureDesc::new(4, 4, Format::Rgba8) });
+    // two texels across and one down, at 1, 2
+    gpu.write_texture_part(&atlas, 0, 0, 1, 2, 2, 1, [255u8, 0, 0, 255, 0, 255, 0, 255].as_slice());
+    let texels = gpu.read_texture(&atlas, 0, 0).unwrap();
+    let at = |x: usize, y: usize| -> (u8, u8, u8, u8) {
+        let i = (y * 4 + x) * 4;
+        (texels[i], texels[i + 1], texels[i + 2], texels[i + 3])
+    };
+    assert_eq(at(1, 2), (255, 0, 0, 255));
+    assert_eq(at(2, 2), (0, 255, 0, 255));
+    assert_eq(at(0, 2), (0, 0, 0, 0));
+    assert_eq(at(3, 2), (0, 0, 0, 0));
+    assert_eq(at(1, 1), (0, 0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn every_view_has_a_number_of_its_own() {
+    let gpu = Gpu::headless().unwrap();
+    let a = gpu.texture(&TextureDesc::target(2, 2, Format::Rgba8));
+    let b = gpu.texture(&TextureDesc::target(2, 2, Format::Rgba8));
+    assert(a.view().id() != b.view().id());
+    assert_eq(a.view().id(), a.view().id());
+    assert_eq(a.view().clone().id(), a.view().id());
+    assert(a.layer_view(0, 0).id() != a.view().id());
+}
+
+#[test]
+fn each_device_has_a_number_of_its_own() {
+    let first = Gpu::headless().unwrap();
+    let second = Gpu::headless().unwrap();
+    assert(first.id() != second.id());
+    assert_eq(first.id(), first.id());
+    // One made where another was, after it went, has a new number too.
+    let id = second.id();
+    {
+        let _gone = second;
+    }
+    let third = Gpu::headless().unwrap();
+    assert(third.id() != id && third.id() != first.id());
+}

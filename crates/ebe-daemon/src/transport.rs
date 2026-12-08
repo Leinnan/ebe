@@ -35,24 +35,46 @@ pub fn endpoint(root: &Path, build_id: &str) -> PathBuf {
     let key = format!("{}\0{build_id}", root.to_string_lossy());
     let hash = ebe_cache::hex(&ebe_cache::hash(key.as_bytes()));
     let name = &hash[..16];
+    endpoint_dir().join(format!("{name}.{ENDPOINT_EXTENSION}"))
+}
+
+#[cfg(unix)]
+const ENDPOINT_EXTENSION: &str = "sock";
+#[cfg(windows)]
+const ENDPOINT_EXTENSION: &str = "endpoint";
+
+/// The directory that holds the endpoints of this user's daemons.
+fn endpoint_dir() -> PathBuf {
     #[cfg(unix)]
     {
-        let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+        match std::env::var_os("XDG_RUNTIME_DIR") {
             Some(dir) => PathBuf::from(dir).join("ebe"),
             None => std::env::temp_dir().join(format!("ebe-{}", current_uid())),
-        };
-        dir.join(format!("{name}.sock"))
+        }
     }
     #[cfg(windows)]
     {
         // Local application data belongs to the user alone, and so does the fallback: the
         // temporary directory of a Windows user lives inside their profile.
-        let dir = match std::env::var_os("LOCALAPPDATA") {
+        match std::env::var_os("LOCALAPPDATA") {
             Some(dir) => PathBuf::from(dir).join("ebe").join("daemons"),
             None => std::env::temp_dir().join("ebe-daemons"),
-        };
-        dir.join(format!("{name}.endpoint"))
+        }
     }
+}
+
+/// The endpoints of every daemon of this user, of any workspace and compiler build; some
+/// may be left over from a daemon that is gone.
+pub fn endpoints() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(endpoint_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == ENDPOINT_EXTENSION))
+        .collect();
+    found.sort();
+    found
 }
 
 /// The user this process acts as.

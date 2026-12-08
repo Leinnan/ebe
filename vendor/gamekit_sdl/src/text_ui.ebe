@@ -1,0 +1,200 @@
+//! Text for immediate-mode interfaces: typefaces in several sizes ([Family]), the font of
+//! the nearest size for each text, measuring, wrapping and drawing it through `canvas`, faded
+//! by one alpha. The text half of `gamekit::Ui`, with the same names, for programs whose
+//! widgets are their own.
+
+use core::Cell;
+use core::math3d::Vec2;
+use canvas;
+use canvas::Font;
+use gfx_core::{Color, Rect};
+
+/// A typeface, in fonts of several sizes ([Ui::add_family]); the fonts given to [Ui::new]
+/// and [Ui::add_font] are family 0.
+#[copy]
+#[reflect]
+pub struct Family {
+    /// Which family it is, in the order they were added.
+    pub index: usize,
+}
+
+impl Family {
+    /// The family at `index`; family 0 is the one of [Ui::new].
+    pub fn new(index: usize) -> Family {
+        Family { index }
+    }
+}
+
+/// Text drawn in families of fonts, faded by [Ui::alpha].
+pub struct Ui {
+    font: Font,
+    families: Vec<Vec<Font>>,
+    family: Cell<usize>,
+    /// Multiplies the alpha of everything drawn; [Ui::begin] puts it back to 1.
+    pub alpha: f32,
+    /// Pixels between glyphs.
+    pub spacing: f32,
+    /// Seconds of the frame, as [Ui::begin] got them.
+    pub dt: f32,
+    /// Seconds since the first frame.
+    pub time: f32,
+}
+
+impl Ui {
+    /// Text in `font` (family 0).
+    pub fn new(font: Font) -> Ui {
+        let mut fonts = Vec::new();
+        fonts.push(font);
+        let mut families = Vec::new();
+        families.push(fonts);
+        Ui { font, families, family: Cell::new(0), alpha: 1.0, spacing: 1.0, dt: 0.0, time: 0.0 }
+    }
+
+    /// Starts a frame `dt` seconds after the last: full alpha, family 0.
+    pub fn begin(&mut self, dt: f32) {
+        self.dt = dt;
+        self.time += dt;
+        self.alpha = 1.0;
+        self.family.set(0);
+    }
+
+    /// Ends the frame.
+    pub fn end(&mut self) {}
+
+    /// `color` with its alpha multiplied by [Ui::alpha].
+    pub fn fade(&self, color: Color) -> Color {
+        if self.alpha >= 1.0 {
+            return color;
+        }
+        let mut c = color;
+        c.a = (c.a as f32 * self.alpha.clamp(0.0, 1.0)) as u8;
+        c
+    }
+
+    /// Another size of family 0: text is drawn with the font whose base size is the least at
+    /// or above the size asked for, or the largest.
+    pub fn add_font(&mut self, font: Font) {
+        self.families[0].push(font);
+    }
+
+    /// Another typeface, in fonts of several sizes; text is drawn in it after [Ui::use_family].
+    pub fn add_family(&mut self, fonts: Vec<Font>) -> Family {
+        self.families.push(fonts);
+        Family::new(self.families.len() - 1)
+    }
+
+    /// Draws text in `family` from now on (until [Ui::begin], which goes back to family 0).
+    pub fn use_family(&self, family: Family) {
+        if family.index < self.families.len() {
+            self.family.set(family.index);
+        }
+    }
+
+    /// The family text is drawn in now.
+    pub fn family(&self) -> Family {
+        Family::new(self.family.get())
+    }
+
+    /// The font text of `size` pixels is drawn with.
+    pub fn font_for(&self, size: f32) -> Font {
+        let fonts = &self.families[self.family.get()];
+        let mut sizes: Vec<i32> = Vec::with_capacity(fonts.len());
+        for f in fonts.iter() {
+            sizes.push(f.base_size());
+        }
+        match nearest_size(sizes.as_slice(), size) {
+            Some(i) => fonts[i],
+            None => self.font,
+        }
+    }
+
+    /// The width and height of `text` drawn at `size` pixels.
+    pub fn measure(&self, text: str, size: f32) -> Vec2 {
+        canvas::measure_text_ex(self.font_for(size), text, size, self.spacing)
+    }
+
+    /// `text` broken into lines no wider than `width` at `size`.
+    pub fn wrap(&self, text: str, size: f32, width: f32) -> Vec<String> {
+        wrap_text(text, width, |line: str| -> f32 { self.measure(line, size).x })
+    }
+
+    /// Draws `text` wrapped to the width of `rect` from its top, lines 1.2 sizes apart; how
+    /// tall it came out.
+    pub fn text_wrapped(&self, text: str, rect: Rect, size: f32, color: Color) -> f32 {
+        let lines = self.wrap(text, size, rect.width);
+        let step = (size * 1.2).round();
+        for i in 0..lines.len() {
+            self.text(lines[i].as_str(), Vec2::new(rect.x, rect.y + i as f32 * step), size, color);
+        }
+        lines.len() as f32 * step
+    }
+
+    /// Text with its top-left corner at `position`.
+    pub fn text(&self, text: str, position: Vec2, size: f32, color: Color) {
+        canvas::draw_text_ex(self.font_for(size), text, position, size, self.spacing, self.fade(color));
+    }
+}
+
+/// Of fonts of base sizes `sizes`, the index of the one text of `size` pixels is drawn with:
+/// the smallest at or above it (half a pixel short counts), else the largest; `None` when
+/// there are none.
+pub fn nearest_size(sizes: [i32], size: f32) -> Option<usize> {
+    if sizes.is_empty() {
+        return None;
+    }
+    let mut above: Option<usize> = None;
+    let mut largest = 0usize;
+    for i in 0..sizes.len() {
+        if sizes[i] as f32 >= size - 0.5 {
+            let smaller = match above {
+                Some(a) => sizes[i] < sizes[a],
+                None => true,
+            };
+            if smaller {
+                above = Some(i);
+            }
+        }
+        if sizes[i] > sizes[largest] {
+            largest = i;
+        }
+    }
+    Some(above.unwrap_or(largest))
+}
+
+/// `text` broken into lines no wider than `width` by `measure`: at spaces, and inside words
+/// too long for a line; newlines start new lines.
+pub fn wrap_text(text: str, width: f32, measure: |str| -> f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split("\n") {
+        let mut line = String::new();
+        for word in paragraph.split(" ") {
+            let mut candidate = line.clone();
+            if !candidate.is_empty() {
+                candidate.push_str(" ");
+            }
+            candidate.push_str(word);
+            if measure(candidate.as_str()) <= width || line.is_empty() && measure(word) <= width {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(line);
+                line = String::new();
+            }
+            // a word too long for a line is broken where it reaches the edge
+            for c in word.chars() {
+                let mut longer = line.clone();
+                longer.push_char(c);
+                if measure(longer.as_str()) > width && !line.is_empty() {
+                    lines.push(line);
+                    line = String::new();
+                    line.push_char(c);
+                } else {
+                    line = longer;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}

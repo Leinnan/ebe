@@ -1,0 +1,189 @@
+//! Settings and progress kept between runs: one JSON file for each key.
+
+use core::app;
+use core::fs;
+use core::io;
+use core::json;
+use core::path::PathBuf;
+use core::Map;
+use ebegine::app::web;
+
+/// Why a value could not be kept.
+pub enum StoreError {
+    /// The value cannot be written as JSON.
+    Json(json::Error),
+    /// The file could not be written.
+    Io(io::Error),
+}
+
+impl Fmt for StoreError {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            StoreError::Json(e) => format_into(out, "cannot keep the value: {}", e),
+            StoreError::Io(e) => format_into(out, "cannot write the file: {}", e),
+        }
+    }
+}
+
+/// Values kept between runs of a game, as Bevy games keep resources with bevy_pkv: each
+/// `#[reflect]` value under a key, in a JSON file of its own named after the key. On the
+/// desktop the files are in the program's settings directory (`core::app::project_dirs`,
+/// named from `[metadata]`); in a browser in its storage ([web::save_dir]), which
+/// [Store::flush] hands to the browser.
+///
+/// [Store::save] writes only when the value's JSON differs from what was written last, so a
+/// game can save its settings whenever it likes; [Store::flush] after a batch of saves, on
+/// quitting and when the app is sent to the background. Values read back with `core::json`'s
+/// rules, so `#[default]` fields let a newer game read what an older one wrote.
+///
+/// ```no_run
+/// use ebegine::kit::Store;
+///
+/// #[reflect]
+/// #[default]
+/// struct Audio { music: f32, effects: f32 }
+///
+/// impl Default for Audio {
+///     fn default() -> Audio {
+///         Audio { music: 0.8, effects: 1.0 }
+///     }
+/// }
+///
+/// fn main() {
+///     let mut store = Store::open();
+///     let mut audio: Audio = store.load_or_default("audio");
+///     audio.music = 0.5;
+///     store.save("audio", &audio).unwrap();
+///     store.flush();
+/// }
+/// ```
+pub struct Store {
+    dir: PathBuf,
+    /// The JSON last read or written for each key.
+    written: Map<String, String>,
+    /// Whether anything was written since the last flush.
+    unflushed: bool,
+}
+
+impl Store {
+    /// The store of this program: in the browser's storage on the web, in the program's
+    /// settings directory on the desktop, or `saves` in the working directory when the home
+    /// directory is not known.
+    pub fn open() -> Store {
+        match web::save_dir() {
+            Some(dir) => return Store::at(dir),
+            None => {}
+        }
+        match app::project_dirs() {
+            Some(dirs) => Store::at(dirs.config_dir().as_str()),
+            None => Store::at("saves"),
+        }
+    }
+
+    /// A store in `dir`, which is made when the first value is saved.
+    pub fn at(dir: str) -> Store {
+        Store { dir: PathBuf::from(dir), written: Map::new(), unflushed: false }
+    }
+
+    /// The directory the files are in.
+    pub fn dir(&self) -> str {
+        self.dir.as_str()
+    }
+
+    /// The file a key is kept in: the key with characters a file name cannot have turned
+    /// into `_` and `::` into `.`, then `.json`. A type's path (`game::Settings`) makes a
+    /// good key.
+    pub fn path_of(&self, key: str) -> PathBuf {
+        let mut name = String::new();
+        let dotted = key.replace("::", ".");
+        for c in dotted.chars() {
+            let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+            name.push_char(if fine { c } else { '_' });
+        }
+        name.push_str(".json");
+        self.dir.join(name.as_str())
+    }
+
+    /// Whether a value is kept under `key`.
+    pub fn contains(&self, key: str) -> bool {
+        fs::exists(self.path_of(key))
+    }
+
+    /// The value kept under `key`, or `None` when there is none or it does not read as a `T`
+    /// (a file from a game too different, or damaged); the next save replaces it.
+    pub fn load<T>(&mut self, key: str) -> Option<T> {
+        let text = match fs::read_to_string(self.path_of(key)) {
+            Ok(text) => text,
+            Err(_) => return None,
+        };
+        match json::from_str::<T>(text.as_str()) {
+            Ok(value) => {
+                self.written.insert(String::from(key), text);
+                Some(value)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// The value kept under `key`, or `T::default()`.
+    pub fn load_or_default<T: Default>(&mut self, key: str) -> T {
+        match self.load::<T>(key) {
+            Some(value) => value,
+            None => T::default(),
+        }
+    }
+
+    /// Keep `value` under `key`. Writes the file (atomically: a crash leaves the old one) only
+    /// when its JSON differs from what was last read or written; says whether it wrote.
+    pub fn save<T>(&mut self, key: str, value: &T) -> Result<bool, StoreError> {
+        let text = match json::to_string(value) {
+            Ok(text) => text,
+            Err(e) => return Err(StoreError::Json(e)),
+        };
+        match self.written.get(&String::from(key)) {
+            Some(last) => {
+                if *last == text {
+                    return Ok(false);
+                }
+            }
+            None => {}
+        }
+        match fs::create_dir_all(self.dir.as_str()) {
+            Ok(_) => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        match fs::write_atomic(self.path_of(key), text.as_str().bytes()) {
+            Ok(_) => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        self.written.insert(String::from(key), text);
+        self.unflushed = true;
+        Ok(true)
+    }
+
+    /// Forget the value kept under `key`, file and all.
+    pub fn remove(&mut self, key: str) {
+        let path = self.path_of(key);
+        if fs::exists(path.as_str()) {
+            match fs::remove_file(path) {
+                Ok(_) => self.unflushed = true,
+                Err(_) => {}
+            }
+        }
+        self.written.remove(&String::from(key));
+    }
+
+    /// Hand what was written since the last flush to the browser's storage, so it outlives
+    /// the page. On the desktop the files are already on disk and this does nothing more.
+    pub fn flush(&mut self) {
+        if self.unflushed {
+            web::keep_saves();
+            self.unflushed = false;
+        }
+    }
+
+    /// Whether something was written that [Store::flush] has not handed on yet.
+    pub fn is_unflushed(&self) -> bool {
+        self.unflushed
+    }
+}

@@ -1,0 +1,562 @@
+//! The engine's sound: a [Mixer] that plays sounds and music through SDL_mixer.
+//!
+//! A game owns one [Mixer]. Sounds are loaded into it from the bytes of a file (WAV, Ogg
+//! Vorbis, MP3, FLAC) or from samples made in code, and played as often as wanted. Each
+//! playing is a voice ([VoiceId]) that can be stopped, faded, paused, re-pitched and moved
+//! while it sounds. A sound is on a [Bus] (effects, music, an announcer, characters'
+//! voices), and each bus has a volume of its own under the master volume: what a settings
+//! menu shows. A sound played at a place in the world gets quieter with its distance from
+//! the mixer's [Listener] and is panned to its side ([Falloff]). Music is loaded the same
+//! way and played one tune at a time, each fading into the next. [Mixer::update], once a
+//! frame, moves the fades and follows the listener.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # let (eye, target, feet) = (Vec3::new(0.0, 1.7, 4.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 3.5));
+//! # let (stepped, dt) = (true, 1.0 / 60.0);
+//! let mut mixer = Mixer::new_or_silent()?;
+//! let step = mixer.load_sound_file("assets/step.ogg")?;
+//! let tune = mixer.load_music_file("assets/menu.ogg")?;
+//! mixer.set_bus_volume(Bus::Music, 0.6);
+//! mixer.play_music(tune, 1.5);
+//! loop {
+//!     // .. the frame ..
+//!     mixer.listener = Listener::looking_at(eye, target, Vec3::Y);
+//!     if stepped {
+//!         mixer.play_with(step, Play::new().at(feet).volume(0.5).pitch(1.0, 0.1));
+//!     }
+//!     mixer.update(dt);
+//! }
+//! mixer.unload();
+//! ```
+//!
+//! A game has to run on a machine with no sound device, and so have its tests.
+//! [Mixer::new] fails there. [Mixer::silent] makes a mixer that does everything but sound:
+//! it mixes into memory as [Mixer::update] passes the time, so files are still decoded,
+//! sounds still end when they would, and [Mixer::render] gives what would have been heard.
+//! [Mixer::new_or_silent] is the first, or else the second. In a browser the sound starts
+//! with the player's first click or key press, which is the browser's rule.
+//!
+//! Samples that a game makes while it runs (a synthesizer, the sound of a video, voice
+//! chat) go through a stream on a bus: [Mixer::open_stream], then [Mixer::put_samples]
+//! whenever there are more. [wav_bytes] and [Mixer::load_samples] make a sound out of
+//! samples that are all there at once.
+//!
+//! # The graph of buses
+//!
+//! The buses are a graph that the mixer runs on the audio thread. The master bus
+//! ([Mixer::master]) gives what is heard; the four of [Bus] feed it ([Mixer::bus_id]), and
+//! a game adds buses of its own under any bus ([Mixer::add_bus]). Each bus has a gain, and
+//! may have a low-pass filter ([Mixer::set_low_pass]), a [Freeverb] ([Mixer::set_reverb])
+//! and a [PeakLimiter] ([Mixer::set_limiter]), run in that order. A bus may also send what
+//! it gives out into other buses at a level ([Mixer::set_send]), as the sounds of a room go
+//! into the room's reverb, and may be a pool of so many voices that the lowest
+//! [Play::priority] gives up first ([Mixer::set_bus_voices]). Sounds, the music and streams
+//! are put on any bus ([Mixer::set_sound_output], [Mixer::set_music_output],
+//! [Mixer::set_stream_output]). Changes of gains and sends are smoothed over
+//! [RAMP_FRAMES], so a game fades a send by setting it each frame.
+//!
+//! ```ebe no_run
+//! # let mut mixer = Mixer::new_or_silent()?;
+//! # let sword = mixer.load_sound_file("assets/sword.ogg")?;
+//! let effects = mixer.bus_id(Bus::Effects);
+//! let impacts = mixer.add_bus("impacts", effects);
+//! mixer.set_bus_voices(impacts, 24);
+//! let hall = mixer.add_bus("hall", effects);
+//! mixer.set_reverb(hall, Some(Reverb::room(0.75, 0.35, 1.0)));
+//! mixer.set_send(impacts, hall, db_to_gain(-11.0))?;
+//! mixer.set_limiter(mixer.master(), Some(Limiter::new()));
+//! mixer.set_sound_output(sword, impacts);
+//! mixer.muffle = Muffle::new();
+//! ```
+//!
+//! Sounds in the world can lose their highs with their distance and behind the listener
+//! ([Mixer::muffle], [muffle_cutoff]): each voice has a low-pass filter of its own for it.
+
+use core::math3d::Vec3;
+
+/// Which group a sound plays in. Each bus has a volume of its own under the master volume, so
+/// a settings menu has a slider for each.
+#[copy]
+#[reflect]
+pub enum Bus {
+    /// Sound effects: where a sound is unless [Mixer::set_sound_bus] moves it.
+    Effects,
+    /// Music: where the tunes of [Mixer::play_music] are.
+    Music,
+    /// An announcer's calls.
+    Announcer,
+    /// Characters' voices.
+    Voice,
+}
+
+impl Bus {
+    /// The bus's place among the buses, from 0.
+    pub fn index(self) -> usize {
+        match self {
+            Bus::Effects => 0,
+            Bus::Music => 1,
+            Bus::Announcer => 2,
+            Bus::Voice => 3,
+        }
+    }
+
+    /// Every bus, in the order of [Bus::index].
+    pub fn all() -> [Bus; 4] {
+        [Bus::Effects, Bus::Music, Bus::Announcer, Bus::Voice]
+    }
+}
+
+/// How many buses there are.
+pub const BUS_COUNT: usize = 4;
+
+/// A sound loaded into a [Mixer].
+#[copy]
+pub struct SoundId {
+    /// Its place among the mixer's sounds, in the order they were loaded.
+    pub index: usize,
+}
+
+/// A tune loaded into a [Mixer].
+#[copy]
+pub struct MusicId {
+    /// Its place among the mixer's tunes, in the order they were loaded.
+    pub index: usize,
+}
+
+/// A stream of samples opened on a [Mixer].
+#[copy]
+pub struct StreamId {
+    /// Its place among the mixer's streams, in the order they were opened.
+    pub index: usize,
+}
+
+/// One playing of a sound, to change or stop it while it plays. It goes stale when the
+/// playing ends or its voice is taken for another playing, after which changing it does
+/// nothing.
+#[copy]
+pub struct VoiceId {
+    sound: usize,
+    voice: usize,
+    play: u64,
+}
+
+impl VoiceId {
+    /// A playing that never was: what a game keeps before it has played anything, and what
+    /// a mixer answers when it could not play.
+    pub fn none() -> VoiceId {
+        VoiceId { sound: 0, voice: 0, play: 0 }
+    }
+
+    /// Whether this is [VoiceId::none].
+    pub fn is_none(self) -> bool {
+        self.play == 0
+    }
+}
+
+/// How to play a sound: its volume and pitch, a random spread of pitch so repeats sound
+/// different, where it is, whether it loops and how it starts.
+#[copy]
+pub struct Play {
+    /// Volume, 1 as recorded, under the bus's. Above 1 is louder than recorded.
+    pub volume: f32,
+    /// Pitch, 1 as recorded; 2 is an octave up and twice as fast.
+    pub pitch: f32,
+    /// How far the pitch is moved at random either way, as 0.05 for five per cent.
+    pub pitch_jitter: f32,
+    /// Pan from -1 (left) to 1 (right) for a sound not in the world.
+    pub pan: f32,
+    /// Where it sounds from in the world; `None` for a sound on the screen (a menu's click).
+    pub position: Option<Vec3>,
+    /// Whether it starts again when it ends, until stopped.
+    pub looped: bool,
+    /// Seconds it takes to come up to its volume; 0 to start at it.
+    pub fade_in: f32,
+    /// Whether to leave it out when the same sound has already started since the mixer's
+    /// last `update`, so that ten of a thing in one frame sound as one.
+    pub once_a_frame: bool,
+    /// Which playings it may take the voice of on a bus with a limit of voices
+    /// ([Mixer::set_bus_voices]): those of no higher priority. 0 to begin with.
+    pub priority: i32,
+    /// World-space velocity (units/sec) for 3D Doppler pitch shifting when
+    /// [Mixer::doppler_scale] is non-zero.
+    pub velocity: Vec3,
+}
+
+impl Play {
+    /// At full volume and its recorded pitch, in the middle, once.
+    pub fn new() -> Play {
+        Play { volume: 1.0, pitch: 1.0, pitch_jitter: 0.0, pan: 0.0, position: None, looped: false, fade_in: 0.0, once_a_frame: false, priority: 0, velocity: Vec3::ZERO }
+    }
+
+    /// This playing at `position` in the world.
+    pub fn at(self, position: Vec3) -> Play {
+        Play { position: Some(position), ..self }
+    }
+
+    /// This playing at `volume`.
+    pub fn volume(self, volume: f32) -> Play {
+        Play { volume, ..self }
+    }
+
+    /// This playing at `pitch`, moved at random by up to `jitter` of it either way.
+    pub fn pitch(self, pitch: f32, jitter: f32) -> Play {
+        Play { pitch, pitch_jitter: jitter, ..self }
+    }
+
+    /// This playing panned, from -1 (left) to 1 (right).
+    pub fn pan(self, pan: f32) -> Play {
+        Play { pan, ..self }
+    }
+
+    /// This playing looped.
+    pub fn looped(self) -> Play {
+        Play { looped: true, ..self }
+    }
+
+    /// This playing coming up to its volume over `seconds`.
+    pub fn fade_in(self, seconds: f32) -> Play {
+        Play { fade_in: seconds, ..self }
+    }
+
+    /// This playing left out when its sound has already started this frame.
+    pub fn once_a_frame(self) -> Play {
+        Play { once_a_frame: true, ..self }
+    }
+
+    /// This playing at `priority` among the playings of a bus with a limit of voices.
+    pub fn priority(self, priority: i32) -> Play {
+        Play { priority, ..self }
+    }
+
+    /// This playing moving at `velocity` (units/sec) for 3D Doppler shift.
+    pub fn with_velocity(self, velocity: Vec3) -> Play {
+        Play { velocity, ..self }
+    }
+}
+
+/// How sounds in the world fade with distance: at full volume up to `near`, then falling off
+/// as `near / distance`, and faded out entirely by `far`.
+#[copy]
+#[reflect]
+pub struct Falloff {
+    /// The distance a sound is at full volume within.
+    pub near: f32,
+    /// The distance a sound can no longer be heard from.
+    pub far: f32,
+    /// How much a sound to one side pans, from 0 (never) to 1 (all the way).
+    pub spread: f32,
+}
+
+impl Falloff {
+    /// Full volume within 2 units, silent past 60, panned most of the way.
+    pub fn new() -> Falloff {
+        Falloff { near: 2.0, far: 60.0, spread: 0.8 }
+    }
+}
+
+/// Where the sounds are heard from: a position and which way is forward and up. A game in
+/// two dimensions keeps the default directions and moves the position alone, with its
+/// sounds at `Vec3::new(x, y, 0.0)`: x is then to the right.
+#[copy]
+pub struct Listener {
+    /// Where the listener is.
+    pub position: Vec3,
+    /// The way the listener faces.
+    pub forward: Vec3,
+    /// Up for the listener.
+    pub up: Vec3,
+    /// Listener velocity (units/sec) for 3D Doppler pitch shifting.
+    pub velocity: Vec3,
+}
+
+impl Listener {
+    /// A listener at the origin facing down negative z with y up, as a camera that has not
+    /// moved.
+    pub fn new() -> Listener {
+        Listener { position: Vec3::ZERO, forward: Vec3::NEG_Z, up: Vec3::Y, velocity: Vec3::ZERO }
+    }
+
+    /// The listener of a camera at `position` looking at `target`.
+    pub fn looking_at(position: Vec3, target: Vec3, up: Vec3) -> Listener {
+        Listener { position, forward: (target - position).normalize_or_zero(), up, velocity: Vec3::ZERO }
+    }
+
+    /// The same listener moving at `velocity` (units/sec).
+    pub fn with_velocity(self, velocity: Vec3) -> Listener {
+        Listener { velocity, ..self }
+    }
+}
+
+/// How loud a sound `distance` away is, from 0 to 1.
+pub fn attenuation(falloff: Falloff, distance: f32) -> f32 {
+    if distance <= falloff.near {
+        return 1.0;
+    }
+    if distance >= falloff.far {
+        return 0.0;
+    }
+    let fade = 1.0 - (distance - falloff.near) / (falloff.far - falloff.near).max(0.001);
+    falloff.near / distance * fade
+}
+
+/// The volume and pan, -1 left to 1 right, of a sound at `position` for `listener`.
+pub fn spatialize(listener: Listener, falloff: Falloff, position: Vec3) -> (f32, f32) {
+    let offset = position - listener.position;
+    let distance = offset.length();
+    let volume = attenuation(falloff, distance);
+    if distance < 0.0001 {
+        return (volume, 0.0);
+    }
+    let right = listener.forward.cross(listener.up).normalize_or_zero();
+    let side = offset.dot(right) / distance;
+    (volume, (side * falloff.spread).clamp(-1.0, 1.0))
+}
+
+/// Computes the 3D Doppler frequency multiplier for a sound at `emitter_pos` moving at
+/// `emitter_vel` heard by `listener` (MonoGame `AudioEmitter`/`AudioListener` Doppler
+/// parity). Returns `1.0` when `doppler_scale <= 0.0` or positions coincide.
+pub fn doppler_ratio(listener: Listener, emitter_pos: Vec3, emitter_vel: Vec3, doppler_scale: f32, speed_of_sound: f32) -> f32 {
+    if doppler_scale <= 0.0 || speed_of_sound <= 0.0 {
+        return 1.0;
+    }
+    let to_emitter = emitter_pos - listener.position;
+    let dist = to_emitter.length();
+    if dist < 0.0001 {
+        return 1.0;
+    }
+    let dir = to_emitter * (1.0 / dist);
+    // positive radial velocity means moving along listener -> emitter
+    let v_listener = listener.velocity.dot(dir) * doppler_scale;
+    let v_emitter = emitter_vel.dot(dir) * doppler_scale;
+    let max_v = speed_of_sound * 0.95;
+    let vl = v_listener.clamp(-max_v, max_v);
+    let vs = v_emitter.clamp(-max_v, max_v);
+    ((speed_of_sound + vl) / (speed_of_sound + vs)).clamp(0.25, 4.0)
+}
+
+/// How a [Playlist] repeats when reaching the end of its queue.
+#[copy]
+pub enum RepeatMode {
+    /// Stop after the last track.
+    None,
+    /// Loop back to the start of the playlist.
+    All,
+    /// Repeat the current track indefinitely.
+    One,
+}
+
+/// A music playlist / queue over [Mixer] (MonoGame `MediaPlayer` + `MediaQueue` parity)
+/// supporting repeat modes, shuffle and crossfade transitions.
+pub struct Playlist {
+    tracks: Vec<MusicId>,
+    order: Vec<usize>,
+    cursor: usize,
+    active: bool,
+    repeat: RepeatMode,
+    shuffle: bool,
+    /// Crossfade duration in seconds between tracks.
+    pub crossfade: f32,
+    rng: core::rand::Rng,
+}
+
+impl Playlist {
+    /// An empty playlist repeating all tracks with a 0.5 s crossfade.
+    pub fn new() -> Playlist {
+        Playlist {
+            tracks: Vec::new(),
+            order: Vec::new(),
+            cursor: 0,
+            active: false,
+            repeat: RepeatMode::All,
+            shuffle: false,
+            crossfade: 0.5,
+            rng: core::rand::Rng::new(0xA11CE),
+        }
+    }
+
+    /// Appends a music track to the queue.
+    pub fn push(&mut self, id: MusicId) {
+        let idx = self.tracks.len();
+        self.tracks.push(id);
+        self.order.push(idx);
+    }
+
+    /// Number of tracks in the playlist.
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Sets the [RepeatMode].
+    pub fn set_repeat(&mut self, mode: RepeatMode) {
+        self.repeat = mode;
+    }
+
+    /// Turns shuffle on or off (re-shuffles the play order when turned on).
+    pub fn set_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+        self.rebuild_order();
+    }
+
+    /// Starts playing at track `index` (clamped into range).
+    pub fn play(&mut self, mixer: &mut Mixer, index: usize) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        self.cursor = index % self.order.len();
+        self.active = true;
+        let id = self.tracks[self.order[self.cursor]];
+        match self.repeat {
+            RepeatMode::One => mixer.play_music(id, self.crossfade),
+            _ => mixer.play_music_once(id, self.crossfade),
+        }
+    }
+
+    /// Advances to the next track according to [RepeatMode].
+    pub fn next(&mut self, mixer: &mut Mixer) -> bool {
+        if self.tracks.is_empty() {
+            return false;
+        }
+        if self.cursor + 1 < self.order.len() {
+            self.cursor += 1;
+            self.play(mixer, self.cursor);
+            return true;
+        }
+        match self.repeat {
+            RepeatMode::All => {
+                if self.shuffle {
+                    self.rebuild_order();
+                }
+                self.play(mixer, 0);
+                true
+            }
+            RepeatMode::One => {
+                self.play(mixer, self.cursor);
+                true
+            }
+            RepeatMode::None => {
+                self.active = false;
+                false
+            }
+        }
+    }
+
+    /// Steps back to the previous track.
+    pub fn prev(&mut self, mixer: &mut Mixer) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        self.cursor = if self.cursor == 0 { self.order.len() - 1 } else { self.cursor - 1 };
+        self.play(mixer, self.cursor);
+    }
+
+    /// The currently active track id, if any.
+    pub fn current(&self) -> Option<MusicId> {
+        if !self.active || self.order.is_empty() {
+            None
+        } else {
+            Some(self.tracks[self.order[self.cursor]])
+        }
+    }
+
+    /// Call once per frame after [Mixer::update]: advances to the next track when the
+    /// current one finishes.
+    pub fn update(&mut self, mixer: &mut Mixer) {
+        if !self.active || self.tracks.is_empty() {
+            return;
+        }
+        if mixer.current_music().is_none() && !mixer.is_music_paused() {
+            let _ = self.next(mixer);
+        }
+    }
+
+    fn rebuild_order(&mut self) {
+        self.order.clear();
+        for i in 0..self.tracks.len() {
+            self.order.push(i);
+        }
+        if self.shuffle && self.order.len() > 1 {
+            let mut i = self.order.len() - 1;
+            while i > 0 {
+                let j = (self.rng.next_u64() as usize) % (i + 1);
+                let tmp = self.order[i];
+                self.order[i] = self.order[j];
+                self.order[j] = tmp;
+                i -= 1;
+            }
+        }
+    }
+}
+
+/// The left and right gains of a sound panned `pan` (-1 left to 1 right): the far side
+/// fades while the near one stays whole.
+pub fn balance_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
+}
+
+/// How loud each side of a crossfade is `t` seconds into one of `seconds`: the outgoing gain
+/// and the incoming one, at equal power so the middle does not dip.
+pub fn crossfade_gains(t: f32, seconds: f32) -> (f32, f32) {
+    if seconds <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let level = (t / seconds).clamp(0.0, 1.0);
+    (fade_gain(1.0 - level), fade_gain(level))
+}
+
+/// The gain of a tune that is `level` of the way faded in, from 0 to 1: a quarter of a sine,
+/// so that two tunes crossing keep their power.
+pub fn fade_gain(level: f32) -> f32 {
+    (level.clamp(0.0, 1.0) * f32::PI * 0.5).sin()
+}
+
+/// Which voice of a pool to play on: the first that is free, or else the one that started
+/// longest ago. `busy` and `started` are the voices' states and the counts they started at.
+pub fn pick_voice(busy: [bool], started: [u64]) -> usize {
+    let mut oldest = 0;
+    for i in 0..busy.len() {
+        if !busy[i] {
+            return i;
+        }
+        if started[i] < started[oldest] {
+            oldest = i;
+        }
+    }
+    oldest
+}
+
+/// The bytes of a WAV file of 16-bit mono `samples` from -1 to 1 at `sample_rate`, for sounds
+/// made in code that go where a file's bytes go: [Mixer::load_sound], or a file.
+pub fn wav_bytes(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let data = (samples.len() * 2) as u32;
+    let mut out: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
+    let put = |out: &mut Vec<u8>, value: u32, bytes: usize| {
+        for i in 0..bytes {
+            out.push(((value >>(8 * i as u32)) & 255) as u8);
+        }
+    };
+    for b in "RIFF".bytes() {
+        out.push(b);
+    }
+    put(&mut out, 36 + data, 4);
+    for b in "WAVEfmt ".bytes() {
+        out.push(b);
+    }
+    put(&mut out, 16, 4);
+    put(&mut out, 1, 2);
+    put(&mut out, 1, 2);
+    put(&mut out, sample_rate, 4);
+    put(&mut out, sample_rate * 2, 4);
+    put(&mut out, 2, 2);
+    put(&mut out, 16, 2);
+    for b in "data".bytes() {
+        out.push(b);
+    }
+    put(&mut out, data, 4);
+    for s in samples.iter() {
+        let v = ((*s).clamp(-1.0, 1.0) * 32767.0) as i32;
+        put(&mut out, (v as u32) & 65535, 2);
+    }
+    out
+}

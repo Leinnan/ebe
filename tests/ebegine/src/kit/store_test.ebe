@@ -1,0 +1,112 @@
+// Tests of the store of values kept between runs.
+
+use core::fs;
+use core::fs::TempDir;
+use core::path::PathBuf;
+use ebegine::kit::Store;
+
+#[reflect]
+#[default]
+struct Volume {
+    music: f32,
+    effects: f32,
+}
+
+impl Default for Volume {
+    fn default() -> Volume {
+        Volume { music: 0.8, effects: 1.0 }
+    }
+}
+
+#[reflect]
+struct Progress {
+    gold: u64,
+    #[default]
+    unlocked: Vec<String>,
+}
+
+fn axe() -> Vec<String> {
+    let mut list = Vec::new();
+    list.push(String::from("axe"));
+    list
+}
+
+#[test]
+fn a_saved_value_reads_back_in_a_new_store() {
+    let dir = TempDir::new("store").unwrap();
+    let mut store = Store::at(dir.path().as_str());
+    assert(!store.contains("volume"));
+    let wrote = store.save("volume", &Volume { music: 0.25, effects: 0.5 }).unwrap();
+    assert(wrote);
+    assert(store.contains("volume"));
+    let mut again = Store::at(dir.path().as_str());
+    let v: Volume = again.load("volume").unwrap();
+    assert_eq(v.music, 0.25);
+    assert_eq(v.effects, 0.5);
+}
+
+#[test]
+fn saving_the_same_value_again_writes_nothing() {
+    let dir = TempDir::new("store").unwrap();
+    let mut store = Store::at(dir.path().as_str());
+    let p = Progress { gold: 10, unlocked: axe() };
+    assert(store.save("progress", &p).unwrap());
+    assert(store.is_unflushed());
+    store.flush();
+    assert(!store.is_unflushed());
+    assert(!store.save("progress", &p).unwrap());
+    assert(!store.is_unflushed());
+    let more = Progress { gold: 11, unlocked: axe() };
+    assert(store.save("progress", &more).unwrap());
+    // a value just read counts as written
+    let mut again = Store::at(dir.path().as_str());
+    let read: Progress = again.load("progress").unwrap();
+    assert_eq(read.gold, 11);
+    assert(!again.save("progress", &read).unwrap());
+}
+
+#[test]
+fn a_missing_or_damaged_file_gives_the_default() {
+    let dir = TempDir::new("store").unwrap();
+    let mut store = Store::at(dir.path().as_str());
+    let v: Volume = store.load_or_default("volume");
+    assert_eq(v.music, 0.8);
+    fs::write(store.path_of("volume"), "{ not json".bytes()).unwrap();
+    let v: Volume = store.load_or_default("volume");
+    assert_eq(v.effects, 1.0);
+    // fields an older game did not write take their defaults
+    fs::write(store.path_of("volume"), "{\"music\": 0.1}".bytes()).unwrap();
+    let v: Volume = store.load_or_default("volume");
+    assert_eq(v.music, 0.1);
+    assert_eq(v.effects, 1.0);
+}
+
+#[test]
+fn keys_become_file_names() {
+    let store = Store::at("saves");
+    // compared as paths: the folder and the name are joined with `\` on Windows
+    assert_eq(store.path_of("game::Settings"), PathBuf::from("saves/game.Settings.json"));
+    assert_eq(store.path_of("slot 1/a?"), PathBuf::from("saves/slot_1_a_.json"));
+}
+
+#[test]
+fn remove_forgets_the_file() {
+    let dir = TempDir::new("store").unwrap();
+    let mut store = Store::at(dir.path().as_str());
+    let v = Volume::default();
+    store.save("volume", &v).unwrap();
+    store.remove("volume");
+    assert(!store.contains("volume"));
+    // saving the same value after removing writes it again
+    assert(store.save("volume", &v).unwrap());
+}
+
+#[test]
+fn the_directory_is_made_on_the_first_save() {
+    let dir = TempDir::new("store").unwrap();
+    let inner = dir.join("a/b");
+    let mut store = Store::at(inner.as_str());
+    assert(!fs::exists(inner.as_str()));
+    store.save("volume", &Volume::default()).unwrap();
+    assert(fs::exists(inner.join("volume.json")));
+}

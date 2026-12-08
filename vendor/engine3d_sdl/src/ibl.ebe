@@ -1,0 +1,297 @@
+//! Image-based lighting: the light of everything around a surface from prefiltered maps, as
+//! the split-sum approximation reads it.
+//!
+//! An [Ibl] holds the sky's diffuse light as nine spherical-harmonic coefficients (enough for
+//! light that soft, and no texture unit spent on it) and its specular light as a cube map whose
+//! mip levels hold the sky blurred for roughness 0 at the top to 1 at the last. `.snowcube`
+//! files hold both maps ([load_snowcube]). The [brdf_lut] gives, for a view angle and
+//! roughness, the scale and bias the reflectance at normal incidence takes to integrate the
+//! GGX lobe over that sky.
+
+use core::math3d::{Vec2, Vec3};
+use gl;
+use gl::{Format, Texture};
+
+/// The light of everything around, from prefiltered maps.
+#[copy]
+pub struct Ibl {
+    /// The diffuse light as spherical harmonics (bands 0 to 2): evaluated at a normal, the
+    /// irradiance over π, which a white rough surface facing that way reflects.
+    pub sh: [Vec3; 9],
+    /// Radiance blurred by roughness down its mip levels (roughness = level / (levels - 1)).
+    pub specular: Texture,
+    /// How bright the light is drawn (1 as stored).
+    pub intensity: f32,
+}
+
+impl Ibl {
+    /// The light in the `.snowcube` files `diffuse` (projected to harmonics) and `specular`
+    /// (uploaded), at intensity 1.
+    pub fn from_snowcubes(diffuse: [u8], specular: [u8]) -> Result<Ibl, String> {
+        let sh = snowcube_sh(diffuse)?;
+        let s = load_snowcube(specular)?;
+        Ok(Ibl { sh, specular: s, intensity: 1.0 })
+    }
+
+    /// The highest mip level of the specular map, which roughness 1 reads.
+    pub fn max_lod(&self) -> f32 {
+        (self.specular.mipmaps - 1).max(0) as f32
+    }
+
+    /// The diffuse light coming to a surface facing `n`, over π (as the shader works it out).
+    pub fn irradiance(&self, n: Vec3) -> Vec3 {
+        let b = sh_basis(n);
+        let mut out = Vec3::ZERO;
+        for i in 0..9 {
+            out = out + self.sh[i] * b[i];
+        }
+        out.max(Vec3::ZERO)
+    }
+
+    /// Frees the map.
+    pub fn unload(self) {
+        self.specular.unload();
+    }
+}
+
+// the real spherical harmonics of bands 0 to 2 at unit direction d
+fn sh_basis(d: Vec3) -> [f32; 9] {
+    [
+        0.282095,
+        0.488603 * d.y,
+        0.488603 * d.z,
+        0.488603 * d.x,
+        1.092548 * d.x * d.y,
+        1.092548 * d.y * d.z,
+        0.315392 * (3.0 * d.z * d.z - 1.0),
+        1.092548 * d.x * d.z,
+        0.546274 * (d.x * d.x - d.y * d.y),
+    ]
+}
+
+/// The direction through texel centre `(x, y)` of `face` (+X, -X, +Y, -Y, +Z, -Z) of a cube
+/// map `size` texels a side, as GL looks cube maps up (rows from the top of each face).
+pub fn cube_texel_direction(face: i32, x: i32, y: i32, size: i32) -> Vec3 {
+    let sc = 2.0 * (x as f32 + 0.5) / size as f32 - 1.0;
+    let tc = 2.0 * (y as f32 + 0.5) / size as f32 - 1.0;
+    let d = match face {
+        0 => Vec3::new(1.0, -tc, -sc),
+        1 => Vec3::new(-1.0, -tc, sc),
+        2 => Vec3::new(sc, 1.0, tc),
+        3 => Vec3::new(sc, -1.0, -tc),
+        4 => Vec3::new(sc, -tc, 1.0),
+        _ => Vec3::new(-sc, -tc, -1.0),
+    };
+    d.normalize()
+}
+
+/// The spherical harmonics of the top level of the `.snowcube` file `bytes`: each texel
+/// weighted by the solid angle it covers.
+pub fn snowcube_sh(bytes: [u8]) -> Result<[Vec3; 9], String> {
+    let (size, levels) = snowcube_header(bytes)?;
+    let face_bytes = snowcube_face_bytes(size, levels);
+    let mut sh = [Vec3::ZERO; 9];
+    let mut total = 0.0f32;
+    for face in 0..6 {
+        let base = 20 + face as usize * face_bytes;
+        for y in 0..size {
+            for x in 0..size {
+                let at = base + ((y * size + x) as usize) * 8;
+                let half = |o: usize| -> f32 { half_to_f32(bytes[at + o] as u16 | (bytes[at + o + 1] as u16) << 8) };
+                let c = Vec3::new(half(0), half(2), half(4));
+                let u = 2.0 * (x as f32 + 0.5) / size as f32 - 1.0;
+                let v = 2.0 * (y as f32 + 0.5) / size as f32 - 1.0;
+                let r2 = 1.0 + u * u + v * v;
+                let weight = 4.0 / ((size * size) as f32 * r2 * r2.sqrt());
+                let b = sh_basis(cube_texel_direction(face, x, y, size));
+                for i in 0..9 {
+                    sh[i] = sh[i] + c * (b[i] * weight);
+                }
+                total += weight;
+            }
+        }
+    }
+    // the texels' solid angles sum to about 4π; make it exact
+    let fix = 4.0 * f32::PI / total.max(1e-6);
+    for i in 0..9 {
+        sh[i] = sh[i] * fix;
+    }
+    Ok(sh)
+}
+
+fn snowcube_face_bytes(size: i32, levels: i32) -> usize {
+    let mut n = 0usize;
+    for l in 0..levels {
+        let side = (size >> l).max(1) as usize;
+        n += side * side * 8;
+    }
+    n
+}
+
+/// The header of a `.snowcube` file: face size and mip levels.
+pub fn snowcube_header(bytes: [u8]) -> Result<(i32, i32), String> {
+    if bytes.len() < 20 || !has_magic(bytes) {
+        return Err(String::from("not a .snowcube file"));
+    }
+    let u32_at = |at: usize| -> u32 { bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24 };
+    let (w, h, levels) = (u32_at(8), u32_at(12), u32_at(16));
+    if w == 0 || w != h || w > 4096 || levels == 0 || levels > 13 || (w >>(levels - 1)) == 0 {
+        return Err(format("bad .snowcube header: {}x{}, {} levels", w, h, levels));
+    }
+    let mut expected = 0usize;
+    for l in 0..levels {
+        let n = (w >> l).max(1) as usize;
+        expected += n * n * 8;
+    }
+    if bytes.len() != 20 + expected * 6 {
+        return Err(format(".snowcube is {} bytes, its header says {}", bytes.len(), 20 + expected * 6));
+    }
+    Ok((w as i32, levels as i32))
+}
+
+/// The bytes a `.snowcube` file starts with: `SNOWCUB1`.
+pub const SNOWCUBE_MAGIC: [u8; 8] = [83, 78, 79, 87, 67, 85, 66, 49];
+
+fn has_magic(bytes: [u8]) -> bool {
+    for i in 0..8 {
+        if bytes[i] != SNOWCUBE_MAGIC[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The cube map in a `.snowcube` file: the magic `SNOWCUB1`, the
+/// face width, height and mip levels as little-endian u32s, then each face (+X, -X, +Y, -Y,
+/// +Z, -Z) with all its levels, half-float RGBA texels. An RGBA16F cube, trilinear.
+pub fn load_snowcube(bytes: [u8]) -> Result<Texture, String> {
+    let (size, levels) = snowcube_header(bytes)?;
+    let face_bytes = snowcube_face_bytes(size, levels);
+    let texture = Texture::new_cube(size, Format::Rgba16F, levels, |level, face| {
+        let mut at = 20 + face as usize * face_bytes;
+        for l in 0..level {
+            let n = (size >> l).max(1) as usize;
+            at += n * n * 8;
+        }
+        let n = (size >> level).max(1) as usize;
+        let mut out: Vec<u8> = Vec::with_capacity(n * n * 8);
+        out.extend_from_slice(bytes[at..at + n * n * 8]);
+        Some(out)
+    });
+    Ok(texture)
+}
+
+/// The side of the [brdf_lut] texture.
+pub const BRDF_LUT_SIZE: i32 = 64;
+
+/// The split-sum BRDF table: for `n·v` across and roughness up (texel centres from 0 to 1),
+/// the scale and bias of F0 (`F0 · x + y`) that integrate the GGX lobe with Smith's
+/// height-correlated visibility over a uniform sky (Karis 2013), by `samples` importance
+/// samples a texel. Two half floats a texel, rows bottom to top.
+pub fn brdf_lut_data(size: i32, samples: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        let roughness = (y as f32 + 0.5) / size as f32;
+        for x in 0..size {
+            let nv = ((x as f32 + 0.5) / size as f32).max(1e-3);
+            let ab = integrate_brdf(nv, roughness, samples);
+            push_half(&mut out, ab.x);
+            push_half(&mut out, ab.y);
+        }
+    }
+    out
+}
+
+/// The [brdf_lut_data] on the GPU, RG16F, bilinear and clamped.
+pub fn brdf_lut() -> Texture {
+    let data = brdf_lut_data(BRDF_LUT_SIZE, 256);
+    Texture::new_2d(BRDF_LUT_SIZE, BRDF_LUT_SIZE, Format::Rg16F, Some(data.as_slice()), false)
+}
+
+/// The scale and bias of F0 for view angle `nv` (cosine) and `roughness`.
+pub fn integrate_brdf(nv: f32, roughness: f32, samples: u32) -> Vec2 {
+    let v = Vec3::new((1.0 - nv * nv).max(0.0).sqrt(), 0.0, nv);
+    let a = roughness * roughness;
+    let (mut sa, mut sb) = (0.0f32, 0.0f32);
+    for i in 0..samples {
+        // Hammersley point, GGX-distributed half vector around +Z
+        let u = i as f32 / samples as f32;
+        let w = radical_inverse(i);
+        let phi = 2.0 * f32::PI * u;
+        let cos_t = ((1.0 - w) / (1.0 + (a * a - 1.0) * w)).max(0.0).sqrt();
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let h = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+        let vh = v.dot(h);
+        let l = h * (2.0 * vh) - v;
+        let nl = l.z.max(0.0);
+        let nh = h.z.max(0.0);
+        if nl > 0.0 {
+            let vis = smith_ggx_correlated(nv, nl, a);
+            // pdf = D·nh / (4·vh): what is left of D·Vis·nl / pdf
+            let g = vis * vh.max(0.0) * nl * 4.0 / nh.max(1e-6);
+            let fc = (1.0 - vh.max(0.0)).powf(5.0);
+            sa += (1.0 - fc) * g;
+            sb += fc * g;
+        }
+    }
+    Vec2::new(sa / samples as f32, sb / samples as f32)
+}
+
+// Smith's height-correlated visibility, V = G / (4 n·l n·v)
+fn smith_ggx_correlated(nv: f32, nl: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let gv = nl * (nv * nv * (1.0 - a2) + a2).sqrt();
+    let gl = nv * (nl * nl * (1.0 - a2) + a2).sqrt();
+    0.5 / (gv + gl).max(1e-6)
+}
+
+// Van der Corput's radical inverse in base 2
+fn radical_inverse(i: u32) -> f32 {
+    let mut b = i;
+    b = (b << 16) | (b >> 16);
+    b = ((b & 0x55555555) << 1) | ((b & 0xAAAAAAAA) >> 1);
+    b = ((b & 0x33333333) << 2) | ((b & 0xCCCCCCCC) >> 2);
+    b = ((b & 0x0F0F0F0F) << 4) | ((b & 0xF0F0F0F0) >> 4);
+    b = ((b & 0x00FF00FF) << 8) | ((b & 0xFF00FF00) >> 8);
+    b as f32 * 2.3283064365386963e-10
+}
+
+/// `v` as an IEEE half float (round to nearest, no NaNs).
+pub fn half_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x7fffff;
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x800000) >>((1 - exp) as u32);
+        return sign | ((m + 0x1000) >> 13) as u16;
+    }
+    let h = ((exp as u32) << 10) | ((mant + 0x1000) >> 13);
+    sign | h.min(0x7bff) as u16
+}
+
+/// The value of IEEE half float `h`.
+pub fn half_to_f32(h: u16) -> f32 {
+    let sign = if (h & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x3ff) as f32;
+    if exp == 0 {
+        return sign * mant * 5.960464477539063e-8;
+    }
+    if exp == 31 {
+        return sign * 65504.0;
+    }
+    sign * (1.0 + mant / 1024.0) * (2.0f32).powf((exp - 15) as f32)
+}
+
+fn push_half(out: &mut Vec<u8>, v: f32) {
+    let h = half_bits(v);
+    out.push((h & 0xff) as u8);
+    out.push((h >> 8) as u8);
+}

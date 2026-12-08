@@ -14,7 +14,7 @@ struct Timespec {
 }
 
 /// C's `struct kevent`.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 #[copy]
 struct KEvent {
     ident: usize,
@@ -25,13 +25,13 @@ struct KEvent {
     udata: usize,
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 extern "C" {
     fn kqueue() -> i32;
     fn kevent(kq: i32, changes: *KEvent, change_count: i32, events: *KEvent, event_count: i32, timeout: *Timespec) -> i32;
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 extern "C" {
     fn write(fd: i32, bytes: *u8, count: usize) -> isize;
     fn epoll_create1(flags: i32) -> i32;
@@ -40,62 +40,62 @@ extern "C" {
     fn eventfd(initial: u32, flags: i32) -> i32;
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EVFILT_READ: i16 = -1;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EVFILT_WRITE: i16 = -2;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EVFILT_USER: i16 = -10;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EV_ADD: u16 = 1;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EV_DELETE: u16 = 2;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EV_CLEAR: u16 = 32;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EV_EOF: u16 = 32768;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const EV_ERROR: u16 = 16384;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const NOTE_TRIGGER: u32 = 16777216;
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLL_CLOEXEC: i32 = 524288;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLL_CTL_ADD: i32 = 1;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLL_CTL_DEL: i32 = 2;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLL_CTL_MOD: i32 = 3;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLLIN: u32 = 1;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLLOUT: u32 = 4;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLLERR: u32 = 8;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLLHUP: u32 = 16;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EPOLLRDHUP: u32 = 8192;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EFD_CLOEXEC: i32 = 524288;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const EFD_NONBLOCK: i32 = 2048;
 
 /// C's `struct epoll_event` takes 12 bytes on x86-64, where it is packed, and 16 on arm64.
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const EPOLL_EVENT_BYTES: usize = 12;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const EPOLL_DATA_AT: usize = 4;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const EPOLL_EVENT_BYTES: usize = 16;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const EPOLL_DATA_AT: usize = 8;
 // Emscripten has no epoll: a `Poller` cannot be made in the browser, and these only keep
 // the code that would use one well-formed.
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const EPOLL_EVENT_BYTES: usize = 16;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const EPOLL_DATA_AT: usize = 8;
 
 /// How many events one call of the system hands back at most.
@@ -165,7 +165,13 @@ impl Drop for Shared {
 /// Waits until one of many descriptors is ready: sockets, standard input, pipes. Each is
 /// added with a key, which the events it gives carry:
 ///
-/// ```
+/// ```no_run
+/// use core::io::{Event, Interest, Poller};
+/// use core::net::TcpListener;
+///
+/// # fn accept_all(listener: &TcpListener) {}
+/// # fn serve(key: usize) {}
+/// let listener = TcpListener::bind("127.0.0.1", 8080)?;
 /// let poller = Poller::new()?;
 /// listener.set_nonblocking(true)?;
 /// poller.add(&listener, 0, Interest::readable())?;
@@ -285,7 +291,7 @@ fn millis_of(limit: Option<Duration>) -> i32 {
 
 // macOS: kqueue.
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn make_queue() -> Result<Fd, Error> {
     let raw = unchecked { kqueue() };
     if raw < 0 {
@@ -298,14 +304,14 @@ fn make_queue() -> Result<Fd, Error> {
     Ok(fd)
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn change(kq: i32, ident: usize, filter: i16, flags: u16, fflags: u32, key: usize) -> i32 {
     let mut entry = KEvent { ident, filter, flags, fflags, data: 0, udata: key };
     let status = unchecked { kevent(kq, &mut entry as *KEvent, 1, null(), 0, null()) };
     if status < 0 { os::errno() } else { 0 }
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn register(shared: &Shared, fd: i32, key: usize, interest: Interest, again: bool) -> Result<(), Error> {
     let kq = shared.fd.raw();
     let ident = fd as usize;
@@ -333,7 +339,7 @@ fn register(shared: &Shared, fd: i32, key: usize, interest: Interest, again: boo
     Ok(())
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn unregister(shared: &Shared, fd: i32) -> Result<(), Error> {
     let kq = shared.fd.raw();
     let read = change(kq, fd as usize, EVFILT_READ, EV_DELETE, 0, 0);
@@ -345,7 +351,7 @@ fn unregister(shared: &Shared, fd: i32) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>, _waker: Option<usize>) -> Result<(), Error> {
     let mut found: [KEvent; 256] = [KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }; 256];
     let mut time = Timespec { seconds: 0, nanos: 0 };
@@ -373,18 +379,18 @@ fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>,
     while i < count as usize {
         let entry = found[i];
         events.push(Event {
-                key: entry.udata,
-                readable: entry.filter == EVFILT_READ || entry.filter == EVFILT_USER,
-                writable: entry.filter == EVFILT_WRITE,
-                hangup: entry.flags & EV_EOF != 0,
-                error: entry.flags & EV_ERROR != 0,
-            });
+            key: entry.udata,
+            readable: entry.filter == EVFILT_READ || entry.filter == EVFILT_USER,
+            writable: entry.filter == EVFILT_WRITE,
+            hangup: entry.flags & EV_EOF != 0,
+            error: entry.flags & EV_ERROR != 0,
+        });
         i += 1;
     }
     Ok(())
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn prepare_waker(shared: &Arc<Shared>, key: usize) -> Result<Arc<Shared>, Error> {
     let code = change(shared.fd.raw(), 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, key);
     if code != 0 {
@@ -393,7 +399,7 @@ fn prepare_waker(shared: &Arc<Shared>, key: usize) -> Result<Arc<Shared>, Error>
     Ok(shared.clone())
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn wake_queue(shared: &Shared) -> Result<(), Error> {
     let key = waker_key(shared).unwrap_or(0);
     let code = change(shared.fd.raw(), 0, EVFILT_USER, 0, NOTE_TRIGGER, key);
@@ -405,7 +411,7 @@ fn wake_queue(shared: &Shared) -> Result<(), Error> {
 
 // Linux: epoll.
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn make_queue() -> Result<Fd, Error> {
     let raw = unchecked { epoll_create1(EPOLL_CLOEXEC) };
     if raw < 0 {
@@ -415,7 +421,7 @@ fn make_queue() -> Result<Fd, Error> {
 }
 
 /// An `epoll_event` in the bytes of the system's layout.
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn put_event(bytes: [mut u8], flags: u32, data: u64) {
     let mut i = 0;
     while i < 4 {
@@ -429,7 +435,7 @@ fn put_event(bytes: [mut u8], flags: u32, data: u64) {
     }
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn read_event(bytes: [u8]) -> (u32, u64) {
     let mut flags: u32 = 0;
     let mut i = 0;
@@ -446,7 +452,7 @@ fn read_event(bytes: [u8]) -> (u32, u64) {
     (flags, data)
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn register(shared: &Shared, fd: i32, key: usize, interest: Interest, again: bool) -> Result<(), Error> {
     let epfd = shared.fd.raw();
     let mut flags = EPOLLRDHUP;
@@ -465,7 +471,7 @@ fn register(shared: &Shared, fd: i32, key: usize, interest: Interest, again: boo
     Ok(())
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn unregister(shared: &Shared, fd: i32) -> Result<(), Error> {
     let epfd = shared.fd.raw();
     let mut entry: [u8; 16] = [0; 16];
@@ -475,7 +481,7 @@ fn unregister(shared: &Shared, fd: i32) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>, waker: Option<usize>) -> Result<(), Error> {
     let mut found: [u8; 4096] = [0; 4096];
     let room = 4096 / EPOLL_EVENT_BYTES;
@@ -504,18 +510,18 @@ fn wait_queue(shared: &Shared, events: &mut Vec<Event>, limit: Option<Duration>,
             }
         }
         events.push(Event {
-                key,
-                readable: flags & EPOLLIN != 0,
-                writable: flags & EPOLLOUT != 0,
-                hangup: flags & (EPOLLHUP | EPOLLRDHUP) != 0,
-                error: flags & EPOLLERR != 0,
-            });
+            key,
+            readable: flags & EPOLLIN != 0,
+            writable: flags & EPOLLOUT != 0,
+            hangup: flags & (EPOLLHUP | EPOLLRDHUP) != 0,
+            error: flags & EPOLLERR != 0,
+        });
         i += 1;
     }
     Ok(())
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn prepare_waker(shared: &Arc<Shared>, key: usize) -> Result<Arc<Shared>, Error> {
     let raw = unchecked { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
     if raw < 0 {
@@ -526,7 +532,7 @@ fn prepare_waker(shared: &Arc<Shared>, key: usize) -> Result<Arc<Shared>, Error>
     Ok(shared.clone())
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn wake_queue(shared: &Shared) -> Result<(), Error> {
     let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
     let status = unchecked { write(shared.wake_fd.load(), one.as_slice().ptr(), 8) };

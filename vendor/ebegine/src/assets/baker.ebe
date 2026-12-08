@@ -1,0 +1,643 @@
+//! Declarative, incremental build-time asset baker (MonoGame MGCB parity): reads an
+//! `assets.toml` manifest, processes matched files only when their SHA-256 or rule options
+//! change (premultiplying sprites, custom processors for KTX2/meshopt), and optionally
+//! writes a `.pak` archive ready for [Source::add_pak] or [Source::add_pak_xor].
+
+use core::digest;
+use core::fs;
+use core::glob::Pattern;
+use core::path::PathBuf;
+use core::toml;
+use core::zip;
+use ebegine::files;
+use ebegine::shader::Library;
+use gfx_core::Image;
+
+/// One processing rule in a [BakeManifest].
+#[reflect]
+pub struct BakeRule {
+    /// Glob pattern relative to the manifest's root directory (e.g. `"raw/sprites/**/*.png"`).
+    pub glob: String,
+    /// Target names for this rule. An empty list applies to every bake.
+    #[default]
+    pub targets: Vec<String>,
+    /// Optional prefix stripped from matched paths when placing outputs.
+    #[default]
+    pub strip_prefix: String,
+    /// Processor kind: `"copy"` (default), `"premultiply"` (PNG alpha premultiplication),
+    /// `"shader_check"` (validates WGSL `#ifdef`/`#endif` directives), `"skip"` (the files it
+    /// matches are left out of the bake and the pak: a rule before the ones that would take
+    /// them, since the first matching rule handles a file), or a custom name
+    /// handled by [bake_manifest_with] (e.g. `"ktx2_color"`, `"ktx2_normal"` in `ebegine_bake`).
+    #[default]
+    pub kind: String,
+    /// Optional replacement file extension (without leading dot, e.g. `"ktx2"`).
+    #[default]
+    pub output_ext: String,
+    /// Optional quality preset forwarded to custom processors (e.g. `"fast"`, `"default"`, `"slow"`).
+    #[default]
+    pub quality: String,
+    /// Treat image pixels as sRGB when premultiplying or encoding (default true).
+    #[default(true)]
+    pub srgb: bool,
+    /// Compress this entry inside the `.pak` archive (default true; set false for already
+    /// compressed media like Ogg/KTX2/PNG).
+    #[default(true)]
+    pub deflate: bool,
+}
+
+/// One sprite-atlas packing job in a [BakeManifest] (`[[atlas]]`), emitting `<name>.png`
+/// and `<name>.rpack.json` readable by [ebegine::kit::PackedAtlas].
+#[reflect]
+pub struct BakeAtlas {
+    /// Output base path relative to `out_dir` without extension (e.g. `"atlases/ui"`).
+    pub name: String,
+    /// Glob matching source images relative to the manifest's root directory.
+    pub glob: String,
+    /// Optional prefix stripped from each sprite's key in the `.rpack.json`.
+    #[default]
+    pub strip_prefix: String,
+    /// Maximum atlas texture width and height in pixels (default 2048).
+    #[default(2048)]
+    pub max_size: u32,
+    /// Transparent pixel padding between packed sprites (default 2).
+    #[default(2)]
+    pub padding: u32,
+    /// Premultiply alpha before writing the atlas PNG (default true).
+    #[default(true)]
+    pub premultiply: bool,
+    /// Treat pixels as sRGB when premultiplying (default true).
+    #[default(true)]
+    pub srgb: bool,
+}
+
+/// A declarative `assets.toml` bake manifest.
+#[reflect]
+pub struct BakeManifest {
+    /// Directory where baked files and the `.ebake-cache` digest table are written.
+    pub out_dir: String,
+    /// Optional `.pak` archive path (relative to root, or absolute) packing every baked file.
+    #[default]
+    pub pak: String,
+    /// Optional non-zero XOR obfuscation key for the `.pak` ([Source::add_pak_xor]).
+    #[default]
+    pub pak_xor: u8,
+    /// Processing rules, evaluated in order; the first matching rule handles a file.
+    #[default]
+    pub rules: Vec<BakeRule>,
+    /// Optional sprite-atlas packing jobs.
+    #[default]
+    pub atlas: Vec<BakeAtlas>,
+}
+
+/// Summary of a bake run.
+#[copy]
+pub struct BakeReport {
+    /// Files baked (new or modified since the last run).
+    pub baked: usize,
+    /// Files skipped because their SHA-256 and rule options were unchanged.
+    pub skipped: usize,
+    /// Entries written into the `.pak` archive (0 when no `pak` was configured).
+    pub packed: usize,
+}
+
+impl BakeManifest {
+    /// Parses a TOML manifest string (e.g. from `assets.toml`).
+    pub fn from_toml(text: str) -> Result<BakeManifest, String> {
+        match toml::from_str::<BakeManifest>(text) {
+            Ok(m) => Ok(m),
+            Err(e) => Err(format("{}", e)),
+        }
+    }
+}
+
+/// Runs an incremental bake of `manifest` rooted at `root_dir` using built-in processors
+/// (`copy`, `premultiply`).
+pub fn bake_manifest(root_dir: str, manifest: &BakeManifest) -> Result<BakeReport, String> {
+    bake_manifest_with(root_dir, manifest, |_rule: &BakeRule, bytes: [u8]| -> Result<Vec<u8>, String> { Ok(bytes.to_vec()) })
+}
+
+/// Runs an incremental bake of `manifest` rooted at `root_dir`, delegating any custom
+/// [BakeRule::kind] (other than `""`, `"copy"`, `"premultiply"`, `"shader_check"` and
+/// `"skip"`) to `custom` (for instance,
+/// invoking `texenc::encode_ktx2` or `meshopt`).
+pub fn bake_manifest_with(root_dir: str, manifest: &BakeManifest, custom: |&BakeRule, [u8]| -> Result<Vec<u8>, String>) -> Result<BakeReport, String> {
+    bake_manifest_for_target(root_dir, manifest, "", custom)
+}
+
+/// Runs the bake with rules for `target` and rules with no target list. Use distinct
+/// output directories when keeping multiple targets' loose files. A pak includes only
+/// the entries selected for this run.
+pub fn bake_manifest_for_target(root_dir: str, manifest: &BakeManifest, target: str, custom: |&BakeRule, [u8]| -> Result<Vec<u8>, String>) -> Result<BakeReport, String> {
+    let root = fs::canonicalize(if root_dir.is_empty() { "." } else { root_dir })
+        .map_err(|why| format("bake root {}: {}", root_dir, why))?;
+    let root_dir = root.as_str();
+    let out_root = join_path(root_dir, manifest.out_dir.as_str());
+    ensure_dir(out_root.as_str())?;
+
+    let lock_path = join_path(out_root.as_str(), ".ebake-lock");
+    let lock = fs::OpenOptions::new().write(true).create(true).open(lock_path.as_str())
+        .map_err(|why| format("open bake lock: {}", why))?;
+    lock.lock().map_err(|why| format("lock bake output: {}", why))?;
+
+    let cache_path = join_path(out_root.as_str(), ".ebake-cache");
+    let cache = load_cache(cache_path.as_str());
+    let mut next_cache: Map<String, String> = Map::new();
+
+    let mut files_found: Vec<String> = Vec::new();
+    let output = PathBuf::from(out_root.as_str()).normalize();
+    let pak = PathBuf::from(join_path(root_dir, manifest.pak.as_str()).as_str()).normalize();
+    collect_files(root_dir, "", output.as_str(), if manifest.pak.is_empty() { "" } else { pak.as_str() }, &mut files_found);
+    files_found.sort();
+
+    let mut patterns: Vec<Option<Pattern>> = Vec::with_capacity(manifest.rules.len());
+    for rule in manifest.rules.iter() {
+        if !rule.targets.is_empty() && !rule.targets.iter().any(|name| name.as_str() == target) {
+            patterns.push(None);
+            continue;
+        }
+        match Pattern::new(rule.glob.as_str()) {
+            Ok(p) => patterns.push(Some(p)),
+            Err(e) => return Err(format("bad glob `{}`: {}", rule.glob, e)),
+        }
+    }
+
+    let mut baked = 0usize;
+    let mut skipped = 0usize;
+    let mut pak_items: Vec<(String, String, bool)> = Vec::new();
+
+    for rel in files_found.iter() {
+        let mut matched: Option<usize> = None;
+        for r in 0..patterns.len() {
+            if let Some(p) = &patterns[r] {
+                if !p.matches(rel.as_str()) {
+                    continue;
+                }
+                matched = Some(r);
+                break;
+            }
+        }
+        let r = match matched {
+            Some(r) => r,
+            None => continue,
+        };
+        let rule = &manifest.rules[r];
+        if rule.kind.as_str() == "skip" {
+            continue;
+        }
+        let mut out_rel = strip_rel_prefix(rel.as_str(), rule.strip_prefix.as_str());
+        if !rule.output_ext.is_empty() {
+            out_rel = replace_ext(out_rel.as_str(), rule.output_ext.as_str());
+        }
+        let src_path = join_path(root_dir, rel.as_str());
+        let dst_path = join_path(out_root.as_str(), out_rel.as_str());
+        if next_cache.get(&out_rel).is_some() {
+            return Err(format("multiple bake inputs produce {}", out_rel));
+        }
+        let src_bytes = match fs::read(src_path.as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err(format("read {}: {}", src_path, e)),
+        };
+
+        let fingerprint = format("{}:{}", target, fingerprint_of(src_bytes.as_slice(), rule));
+        let up_to_date = match cache.get(&out_rel) {
+            Some(prev) => prev.as_str() == fingerprint.as_str() && fs::exists(dst_path.as_str()),
+            None => false,
+        };
+
+        if up_to_date {
+            skipped += 1;
+        } else {
+            if baked == 0 {
+                // A failed bake must not leave the old cache describing replaced files.
+                save_cache(cache_path.as_str(), &next_cache)?;
+            }
+            let out_bytes = process_entry(rule, src_bytes.as_slice(), dst_path.as_str(), &custom)?;
+            if let Some(parent) = parent_dir(dst_path.as_str()) {
+                ensure_dir(parent)?;
+            }
+            if let Some(bytes) = out_bytes {
+                if let Err(e) = fs::write_atomic(dst_path.as_str(), bytes.as_slice()) {
+                    return Err(format("write {}: {}", dst_path, e));
+                }
+            }
+            baked += 1;
+        }
+        next_cache.insert(out_rel.clone(), fingerprint);
+        pak_items.push((out_rel, dst_path, rule.deflate));
+    }
+
+    // Sprite atlas packing jobs (`[[atlas]]`)
+    for job in manifest.atlas.iter() {
+        let pat = match Pattern::new(job.glob.as_str()) {
+            Ok(p) => p,
+            Err(e) => return Err(format("bad atlas glob `{}`: {}", job.glob, e)),
+        };
+        let mut matched_files: Vec<String> = Vec::new();
+        for rel in files_found.iter() {
+            if pat.matches(rel.as_str()) {
+                matched_files.push(rel.clone());
+            }
+        }
+        if matched_files.is_empty() {
+            continue;
+        }
+        let mut combo_hash = String::new();
+        let mut raw_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(matched_files.len());
+        for rel in matched_files.iter() {
+            let src_path = join_path(root_dir, rel.as_str());
+            let bytes = match fs::read(src_path.as_str()) {
+                Ok(b) => b,
+                Err(e) => return Err(format("atlas read {}: {}", src_path, e)),
+            };
+            combo_hash.push_str(rel.as_str());
+            combo_hash.push_str("=");
+            combo_hash.push_str(hex_sha256(bytes.as_slice()).as_str());
+            combo_hash.push_str(";");
+            raw_entries.push((rel.clone(), bytes));
+        }
+        let atlas_fp = format(
+            "{}:{}:{}:{}:{}",
+            hex_sha256(combo_hash.as_str().bytes()),
+            job.max_size,
+            job.padding,
+            if job.premultiply { 1 } else { 0 },
+            if job.srgb { 1 } else { 0 },
+        );
+        let png_rel = format("{}.png", job.name);
+        let json_rel = format("{}.rpack.json", job.name);
+        let png_dst = join_path(out_root.as_str(), png_rel.as_str());
+        let json_dst = join_path(out_root.as_str(), json_rel.as_str());
+        let cache_key = format("@atlas:{}", job.name);
+        let up_to_date = match cache.get(&cache_key) {
+            Some(prev) => prev.as_str() == atlas_fp.as_str() && fs::exists(png_dst.as_str()) && fs::exists(json_dst.as_str()),
+            None => false,
+        };
+        if up_to_date {
+            skipped += 1;
+        } else {
+            let mut decoded: Vec<(String, Image)> = Vec::with_capacity(raw_entries.len());
+            for (rel, bytes) in raw_entries.iter() {
+                let img = match Image::decode(bytes.as_slice()) {
+                    Ok(i) => i,
+                    Err(e) => return Err(format("atlas decode {}: {}", rel, e)),
+                };
+                let stripped = strip_rel_prefix(rel.as_str(), job.strip_prefix.as_str());
+                let key = strip_ext(stripped.as_str());
+                decoded.push((key, img));
+            }
+            let png_filename = match png_rel.as_str().rsplit_once("/") {
+                Some((_, f)) => f,
+                None => png_rel.as_str(),
+            };
+            let (packed_img, rpack_json) = pack_atlas(png_filename, decoded.as_slice(), job.max_size, job.padding, job.premultiply, job.srgb)?;
+            if let Some(parent) = parent_dir(png_dst.as_str()) {
+                ensure_dir(parent)?;
+            }
+            if baked == 0 {
+                save_cache(cache_path.as_str(), &next_cache)?;
+            }
+            packed_img.save_png(png_dst.as_str())?;
+            if let Err(e) = fs::write(json_dst.as_str(), rpack_json.as_str().bytes()) {
+                return Err(format("write {}: {}", json_dst, e));
+            }
+            baked += 1;
+        }
+        next_cache.insert(cache_key, atlas_fp);
+        pak_items.push((png_rel, png_dst, false));
+        pak_items.push((json_rel, json_dst, true));
+    }
+
+    let mut packed = 0usize;
+    if !manifest.pak.is_empty() {
+        let mut writer = zip::Writer::new();
+        for (entry_name, disk_path, deflate) in pak_items.iter() {
+            let bytes = match fs::read(disk_path.as_str()) {
+                Ok(b) => b,
+                Err(e) => return Err(format("pak read {}: {}", disk_path, e)),
+            };
+            let method = if *deflate { zip::Method::Deflated } else { zip::Method::Stored };
+            if let Err(e) = writer.add(entry_name.as_str(), bytes.as_slice(), method) {
+                return Err(format("pak add {}: {}", entry_name, e));
+            }
+            packed += 1;
+        }
+        let mut archive_bytes = match writer.finish() {
+            Ok(b) => b,
+            Err(e) => return Err(format("pak finish: {}", e)),
+        };
+        if manifest.pak_xor != 0 {
+            zip::xor(archive_bytes.as_mut_slice(), manifest.pak_xor);
+        }
+        let pak_path = join_path(root_dir, manifest.pak.as_str());
+        if let Some(parent) = parent_dir(pak_path.as_str()) {
+            ensure_dir(parent)?;
+        }
+        if let Err(e) = fs::write_atomic(pak_path.as_str(), archive_bytes.as_slice()) {
+            return Err(format("write pak {}: {}", pak_path, e));
+        }
+    }
+
+    save_cache(cache_path.as_str(), &next_cache)?;
+    Ok(BakeReport { baked, skipped, packed })
+}
+
+fn process_entry(rule: &BakeRule, src: [u8], dst_path: str, custom: &|&BakeRule, [u8]| -> Result<Vec<u8>, String>) -> Result<Option<Vec<u8>>, String> {
+    let kind = rule.kind.as_str();
+    if kind.is_empty() || kind == "copy" {
+        return Ok(Some(src.to_vec()));
+    }
+    if kind == "premultiply" {
+        let mut img = Image::decode(src)?;
+        img.premultiply_alpha(rule.srgb);
+        if let Some(parent) = parent_dir(dst_path) {
+            ensure_dir(parent)?;
+        }
+        img.save_png(dst_path)?;
+        return Ok(None);
+    }
+    if kind == "shader_check" {
+        let text = match String::from_utf8(src) {
+            Ok(s) => s,
+            Err(_) => return Err(format("shader_check {}: not valid UTF-8", dst_path)),
+        };
+        let mut lib = Library::new();
+        lib.add("__check", text.as_str());
+        if let Err(e) = lib.compose("__check", [].as_slice()) {
+            return Err(format("shader_check {}: {}", dst_path, e.message()));
+        }
+        return Ok(Some(src.to_vec()));
+    }
+    let bytes = custom(rule, src)?;
+    Ok(Some(bytes))
+}
+
+fn hex_sha256(bytes: [u8]) -> String {
+    let hash = digest::sha256(bytes);
+    let mut hex_bytes: Vec<u8> = Vec::with_capacity(64);
+    let digits = "0123456789abcdef".bytes();
+    for b in hash.iter() {
+        hex_bytes.push(digits[(*b >> 4) as usize]);
+        hex_bytes.push(digits[(*b & 0xf) as usize]);
+    }
+    String::from_utf8(hex_bytes.as_slice()).unwrap()
+}
+
+fn fingerprint_of(bytes: [u8], rule: &BakeRule) -> String {
+    let hex = hex_sha256(bytes);
+    format(
+        "{}:{}:{}:{}:{}:{}",
+        hex,
+        rule.kind,
+        rule.output_ext,
+        rule.quality,
+        if rule.srgb { 1 } else { 0 },
+        if rule.deflate { 1 } else { 0 },
+    )
+}
+
+/// Packs `(key, Image)` sprites into a single RGBA atlas image and an `.rpack.json` manifest
+/// directly readable by [ebegine::kit::PackedAtlas::from_rpack].
+pub fn pack_atlas(
+    filename: str,
+    images: [(String, Image)],
+    max_size: u32,
+    padding: u32,
+    premultiply: bool,
+    srgb: bool,
+) -> Result<(Image, String), String> {
+    if images.is_empty() {
+        return Err(String::from("pack_atlas: no images provided"));
+    }
+    let limit = if max_size < 16 { 16 } else { max_size };
+    // Sort indices by height descending (shelf-packing heuristic for tight packing).
+    let mut order: Vec<usize> = Vec::with_capacity(images.len());
+    for i in 0..images.len() {
+        order.push(i);
+    }
+    for i in 1..order.len() {
+        let cur = order[i];
+        let ch = images[cur].1.height;
+        let mut j = i;
+        while j > 0 && images[order[j - 1]].1.height < ch {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = cur;
+    }
+
+    // Choose smallest width that fits without exceeding max_size, starting at power-of-2 estimate.
+    let mut total_area = 0u64;
+    let mut max_w = 1u32;
+    for (_, img) in images.iter() {
+        let w = (img.width.max(1) as u32) + padding;
+        let h = (img.height.max(1) as u32) + padding;
+        total_area += (w as u64) * (h as u64);
+        if w > max_w {
+            max_w = w;
+        }
+    }
+    let mut atlas_w = next_pow2(max_w);
+    while (atlas_w as u64) * (atlas_w as u64) < total_area && atlas_w < limit {
+        atlas_w = (atlas_w * 2).min(limit);
+    }
+
+    let mut placed: Vec<(usize, u32, u32)> = Vec::new();
+    let mut atlas_h = 0u32;
+    loop {
+        placed.clear();
+        let mut cursor_x = 0u32;
+        let mut cursor_y = 0u32;
+        let mut shelf_h = 0u32;
+        let mut ok = true;
+        for idx in order.iter() {
+            let img = &images[*idx].1;
+            let w = img.width.max(0) as u32;
+            let h = img.height.max(0) as u32;
+            if w > atlas_w || h > limit {
+                ok = false;
+                break;
+            }
+            if cursor_x > 0 && cursor_x + w > atlas_w {
+                cursor_x = 0;
+                cursor_y += shelf_h + padding;
+                shelf_h = 0;
+            }
+            if cursor_y + h > limit {
+                ok = false;
+                break;
+            }
+            placed.push((*idx, cursor_x, cursor_y));
+            cursor_x += w + padding;
+            if h > shelf_h {
+                shelf_h = h;
+            }
+        }
+        if ok {
+            atlas_h = (cursor_y + shelf_h).max(1);
+            break;
+        }
+        if atlas_w >= limit {
+            return Err(format("pack_atlas: sprites do not fit inside {}x{}", limit, limit));
+        }
+        atlas_w = (atlas_w * 2).min(limit);
+    }
+
+    let out_h = next_pow2(atlas_h).min(limit);
+    let mut pixels: Vec<u8> = Vec::with_capacity((atlas_w * out_h * 4) as usize);
+    for _ in 0..(atlas_w * out_h * 4) {
+        pixels.push(0);
+    }
+    for (idx, px, py) in placed.iter() {
+        let src = &images[*idx].1;
+        let w = src.width.max(0) as u32;
+        let h = src.height.max(0) as u32;
+        for row in 0..h {
+            let src_start = (row * w * 4) as usize;
+            let dst_start = (((*py + row) * atlas_w + *px) * 4) as usize;
+            let row_bytes = (w * 4) as usize;
+            for b in 0..row_bytes {
+                pixels[dst_start + b] = src.pixels[src_start + b];
+            }
+        }
+    }
+    let mut out_img = Image::from_rgba(atlas_w as i32, out_h as i32, pixels);
+    if premultiply {
+        out_img.premultiply_alpha(srgb);
+    }
+
+    let mut json_out = String::new();
+    json_out.push_str("{\"filename\": \"");
+    json_out.push_str(filename);
+    json_out.push_str("\", \"size\": [");
+    json_out.push_str(format("{}, {}", atlas_w, out_h).as_str());
+    json_out.push_str("], \"frames\": [");
+    for i in 0..placed.len() {
+        if i > 0 {
+            json_out.push_str(", ");
+        }
+        let (idx, px, py) = placed[i];
+        let key = images[idx].0.as_str();
+        let w = images[idx].1.width.max(0) as u32;
+        let h = images[idx].1.height.max(0) as u32;
+        json_out.push_str(format("{{\"key\": \"{}\", \"frame\": {{\"x\": {}, \"y\": {}, \"w\": {}, \"h\": {}}}}}", key, px, py, w, h).as_str());
+    }
+    json_out.push_str("]}");
+    Ok((out_img, json_out))
+}
+
+fn next_pow2(n: u32) -> u32 {
+    let mut v = 1u32;
+    while v < n && v < 16384 {
+        v *= 2;
+    }
+    v
+}
+
+fn strip_ext(path: str) -> String {
+    match path.rsplit_once(".") {
+        Some((base, ext)) => if ext.contains("/") { String::from(path) } else { String::from(base) },
+        None => String::from(path),
+    }
+}
+
+fn replace_ext(path: str, new_ext: str) -> String {
+    format("{}.{}", strip_ext(path), new_ext)
+}
+
+fn load_cache(path: str) -> Map<String, String> {
+    let mut map: Map<String, String> = Map::new();
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return map,
+    };
+    for line in text.as_str().split("\n") {
+        if let Some((k, v)) = line.split_once("\t") {
+            if !k.is_empty() {
+                map.insert(String::from(k), String::from(v));
+            }
+        }
+    }
+    map
+}
+
+fn save_cache(path: str, map: &Map<String, String>) -> Result<(), String> {
+    let mut out = String::new();
+    for (k, v) in map.iter() {
+        out.push_str(k.as_str());
+        out.push_str("\t");
+        out.push_str(v.as_str());
+        out.push_str("\n");
+    }
+    match fs::write_atomic(path, out.as_str().bytes()) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format("write cache {}: {}", path, e)),
+    }
+}
+
+fn collect_files(root: str, prefix: str, output: str, pak: str, out: &mut Vec<String>) {
+    let dir = if prefix.is_empty() { String::from(root) } else { join_path(root, prefix) };
+    let entries = match files::list_dir(dir.as_str()) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for name in entries.iter() {
+        if name.as_str().starts_with(".") {
+            continue;
+        }
+        let rel = if prefix.is_empty() { name.clone() } else { format("{}/{}", prefix, name) };
+        let full = join_path(root, rel.as_str());
+        let normalized = PathBuf::from(full.as_str()).normalize();
+        if normalized.as_str() == output || normalized.as_str() == pak {
+            continue;
+        }
+        if fs::is_dir(full.as_str()) {
+            collect_files(root, rel.as_str(), output, pak, out);
+        } else if fs::is_file(full.as_str()) {
+            out.push(rel);
+        }
+    }
+}
+
+fn strip_rel_prefix(rel: str, prefix: str) -> String {
+    if prefix.is_empty() {
+        return String::from(rel);
+    }
+    let clean = match prefix.strip_suffix("/") {
+        Some(s) => s,
+        None => prefix,
+    };
+    if let Some(rest) = rel.strip_prefix(clean) {
+        if let Some(trimmed) = rest.strip_prefix("/") {
+            return String::from(trimmed);
+        }
+    }
+    String::from(rel)
+}
+
+fn join_path(a: str, b: str) -> String {
+    if b.starts_with("/") || a.is_empty() || a == "." {
+        String::from(b)
+    } else if a.ends_with("/") {
+        format("{}{}", a, b)
+    } else {
+        format("{}/{}", a, b)
+    }
+}
+
+fn parent_dir(path: str) -> Option<str> {
+    match path.rsplit_once("/") {
+        Some((p, _)) => if p.is_empty() { None } else { Some(p) },
+        None => None,
+    }
+}
+
+fn ensure_dir(path: str) -> Result<(), String> {
+    if path.is_empty() || fs::is_dir(path) {
+        return Ok(());
+    }
+    match fs::create_dir_all(path) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format("mkdir {}: {}", path, e)),
+    }
+}

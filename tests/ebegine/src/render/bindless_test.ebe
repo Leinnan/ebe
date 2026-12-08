@@ -1,0 +1,146 @@
+// Materials drawn bindless, on the Ultra tier: the same picture from one table of
+// materials as from a group for each, by every path that draws solid things.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Format, SamplerDesc, Texture, TextureDesc};
+use ebegine::render::{DrawList, FrameGraph, KindDesc, Lighting, Material, MaterialDesc, Pbr, SceneSettings, Variant, ViewId, can_draw_bindless, unlit_params};
+use gfx_core::Color;
+
+// a texture of 2 by 2 of four colours
+fn four_colours(stage: &Stage, colours: [[u8; 4]; 4]) -> Texture {
+    let texture = stage.gpu.texture(&TextureDesc::new(2, 2, Format::Rgba8));
+    let mut texels: Vec<u8> = Vec::new();
+    for colour in colours.iter() {
+        texels.extend_from_slice(colour.as_slice());
+    }
+    stage.gpu.write_texture(&texture, 0, 0, texels.as_slice());
+    texture
+}
+
+// the picture of `list` lit by a sun and the light from all around, drawn forward
+fn forward_picture(stage: &mut Stage, list: &DrawList) -> Vec<u8> {
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-0.3, -0.4, -1.0), 2.0, false));
+    lighting.ambient = Vec3::new(0.3, 0.3, 0.3);
+    show_lit(stage, &front(), list, &lighting, false)
+}
+
+// the same drawn whole by `render_view`: after a prepass, and found in view by the GPU
+// where `culled`
+fn whole_picture(stage: &mut Stage, graph: &mut FrameGraph, list: &DrawList, culled: bool) -> Vec<u8> {
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-0.3, -0.4, -1.0), 2.0, false));
+    lighting.ambient = Vec3::new(0.3, 0.3, 0.3);
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, gpu_culling: culled, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, &front(), &lighting, list, &settings);
+    stage.gpu.submit(encoder);
+    stage.gpu.read_texture(&scene.color, 0, 0).unwrap()
+}
+
+#[test]
+fn materials_drawn_bindless_look_as_they_did() {
+    let mut stage = stage(Format::Rgba8);
+    if !can_draw_bindless(&stage.gpu) {
+        assert(!stage.renderer.set_bindless(&stage.gpu, true));
+        return;
+    }
+    let nearest = stage.gpu.sampler(&SamplerDesc::nearest());
+    let between = stage.gpu.sampler(&SamplerDesc::linear());
+    let checks = four_colours(&stage, [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]]);
+    let glow = four_colours(&stage, [[0, 0, 0, 255], [255, 255, 0, 255], [0, 0, 0, 255], [0, 255, 255, 255]]);
+    let plate = plate(&stage, 0.9);
+    // a lit material with a colour texture and a glowing one, its fifth
+    let lit = Pbr::new(Color::white()).with_metal(0.0, 0.8).with_emissive(Color::white(), 1.0);
+    let painted = stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(lit.params().as_slice())).with_texture(0, checks.view(), &nearest).with_texture(4, glow.view(), &between));
+    // a lit one without textures, rougher and metal
+    let metal = Pbr::new(Color::rgb(230, 153, 51)).with_metal(1.0, 0.4);
+    let bare = stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(metal.params().as_slice())));
+    // an unlit one with the colours between texels, and a plain one
+    let shown = stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::new(1.0, 1.0, 1.0, 1.0)).as_slice())).with_texture(0, checks.view(), &between));
+    let flat = green(&stage);
+    let mut list = DrawList::new();
+    let corners = [(-0.5f32, 0.5f32), (0.5, 0.5), (-0.5, -0.5), (0.5, -0.5)];
+    let materials: [&Material; 4] = [&painted, &bare, &shown, &flat];
+    for i in 0..4 {
+        list.draw(&plate, materials[i], Mat4::from_translation(Vec3::new(corners[i].0, corners[i].1, 0.0)));
+    }
+    let mut graph = FrameGraph::new();
+    let forward = forward_picture(&mut stage, &list);
+    let whole = whole_picture(&mut stage, &mut graph, &list, false);
+    let culled = whole_picture(&mut stage, &mut graph, &list, true);
+    let draws = stage.renderer.stats().draws;
+    assert_eq(stage.renderer.bindless_materials(), 0);
+
+    assert(stage.renderer.set_bindless(&stage.gpu, true) && stage.renderer.bindless());
+    // the shaders that read the table are compiled by `prepare`; until then it is drawn
+    // as before
+    assert(stage.renderer.pending() > 0);
+    assert_eq(differing(forward_picture(&mut stage, &list).as_slice(), forward.as_slice()), 0);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    assert(stage.renderer.has_variant(stage.renderer.pbr(), Variant::of(Variant::BINDLESS)));
+    assert(stage.renderer.has_variant(stage.renderer.unlit(), Variant::of(Variant::BINDLESS)));
+    assert_eq(differing(forward_picture(&mut stage, &list).as_slice(), forward.as_slice()), 0);
+    assert_eq(differing(whole_picture(&mut stage, &mut graph, &list, false).as_slice(), whole.as_slice()), 0);
+    assert_eq(differing(whole_picture(&mut stage, &mut graph, &list, true).as_slice(), culled.as_slice()), 0);
+    assert_eq(stage.renderer.stats().draws, draws);
+    assert_eq(stage.renderer.bindless_materials(), 4);
+    // the textures are kept once: the checks, the glow and the white of the slots given
+    // nothing
+    assert(clean(&mut stage));
+
+    // values set after are read from the table in the next frame
+    flat.set_params(&stage.gpu, gpu::bytes_of(unlit_params(Vec4::new(0.0, 0.0, 1.0, 1.0)).as_slice()));
+    let now = forward_picture(&mut stage, &list);
+    assert_eq(at(now.as_slice(), 48, 48), (0, 0, 255));
+    // and off again, as before
+    assert(!stage.renderer.set_bindless(&stage.gpu, false));
+    assert_eq(differing(forward_picture(&mut stage, &list).as_slice(), now.as_slice()), 0);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_material_of_a_kind_of_its_own_or_with_baked_light_keeps_its_group() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.renderer.set_bindless(&stage.gpu, true) {
+        return;
+    }
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    // a kind of the game's own reads its own group, beside the table
+    if !stage.library.has("dye") {
+        stage.library.add("dye", "
+struct Dye { color: vec4f }
+@group(2) @binding(0) var<uniform> dye: Dye;
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = dye.color.rgb;
+    return s;
+}
+");
+    }
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("dye").with(16, 0)).unwrap();
+    let dyed = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_params(gpu::bytes_of([1.0f32, 0.0, 1.0, 1.0].as_slice())));
+    let light = four_colours(&stage, [[255, 255, 255, 255], [255, 255, 255, 255], [255, 255, 255, 255], [255, 255, 255, 255]]);
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    let white = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    let baked = stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(white.params().as_slice())).with_lightmap(light.view(), &sampler));
+    assert(baked.is_lightmapped());
+    stage.renderer.want(&baked);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    let plate = plate(&stage, 0.9);
+    let red = red(&stage);
+    let mut list = DrawList::new();
+    list.draw(&plate, &dyed, Mat4::from_translation(Vec3::new(-0.5, 0.5, 0.0)));
+    list.draw(&plate, &baked, Mat4::from_translation(Vec3::new(0.5, 0.5, 0.0)));
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)));
+    let texels = forward_picture(&mut stage, &list);
+    // only the red one is in the table, and each is drawn
+    assert_eq(stage.renderer.bindless_materials(), 1);
+    assert_eq(at(texels.as_slice(), 16, 16), (255, 0, 255));
+    assert(at(texels.as_slice(), 48, 16).0 > 100);
+    assert_eq(at(texels.as_slice(), 32, 48), (255, 0, 0));
+    assert(clean(&mut stage));
+}

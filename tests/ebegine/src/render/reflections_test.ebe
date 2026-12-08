@@ -1,0 +1,160 @@
+// What smooth surfaces mirror of the picture itself: a floor that shows what stands on
+// it, where a view is drawn after a prepass and has a frame before to look at.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Format, Tier};
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Material, MaterialDesc, Mesh, MeshBuilder, Pbr, Reflections, SceneSettings, SceneTargets, View, ViewId, Viewport};
+use gfx_core::Color;
+
+// one frame of the main view with no light at all, without a sky
+fn mirrored_frame(stage: &mut Stage, graph: &mut FrameGraph, view: &View, list: &DrawList, how: Reflections, samples: u32) -> SceneTargets {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, reflections: how, ..SceneSettings::new().with_format(Format::Rgba8).multisampled(samples) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, view, &Lighting::dark(), list, &settings);
+    stage.gpu.submit(encoder);
+    scene
+}
+
+// a camera a unit and a half over the floor, three units back, looking down at where
+// the post stands
+fn over_the_floor() -> View {
+    Camera::perspective(0.9).with_range(0.1, 50.0).looking_at(Vec3::new(0.0, 1.5, 3.0), Vec3::new(0.0, 0.3, -0.5), Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+// a white metal as rough as `roughness`
+fn metal(stage: &Stage, roughness: f32) -> Material {
+    let look = Pbr::new(Color::white()).with_metal(1.0, roughness);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(look.params().as_slice())).with_cull(Cull::None))
+}
+
+// a post a unit wide and high that stands on the floor a unit behind the origin
+fn post(stage: &Stage) -> Mesh {
+    let mut builder = MeshBuilder::new();
+    builder.cuboid(Vec3::new(0.0, 0.5, -1.0), Vec3::new(1.0, 1.0, 0.2));
+    builder.build(&stage.gpu, "post")
+}
+
+// the floor, lying in the plane of X and Z, and a red post on it that shines by itself
+fn floor_and_post(list: &mut DrawList, floor: &Mesh, post: &Mesh, shiny: &Material, red: &Material) {
+    list.clear();
+    list.draw(floor, shiny, Mat4::from_rotation_x(-1.5707964));
+    list.draw(post, red, Mat4::IDENTITY);
+}
+
+// the last row of column 32 in which the post itself is seen
+fn foot_of_the_post(texels: [u8]) -> usize {
+    let mut last = 0;
+    for y in 0..64 {
+        if at(texels, 32, y).0 > 250 {
+            last = y;
+        }
+    }
+    last
+}
+
+#[test]
+fn a_smooth_floor_mirrors_what_stands_on_it() {
+    let mut stage = stage(Format::Rgba8);
+    let (floor, post, shiny, red) = (plate(&stage, 6.0), post(&stage), metal(&stage, 0.05), red(&stage));
+    let mut list = DrawList::new();
+    floor_and_post(&mut list, &floor, &post, &shiny, &red);
+    let view = over_the_floor();
+    let mut graph = FrameGraph::new();
+    let scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::off(), 1);
+    assert(scene.reflections.is_none() && !graph.has("scene ssr"));
+    let plain = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    // the post is seen, and under no light the floor in front of it is black
+    let foot = foot_of_the_post(plain.as_slice());
+    assert(foot > 16 && foot < 50);
+    assert(at(plain.as_slice(), 32, foot + 3).0 < 8);
+
+    // the first frame has no frame before to mirror
+    let scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::new(), 1);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert(at(texels.as_slice(), 32, foot + 3).0 < 8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        assert(scene.reflections.is_none());
+        assert(clean(&mut stage));
+        return;
+    }
+    assert_eq(graph.passes().len(), 5);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str(), graph.passes()[2].as_str()), ("scene prepass", "scene seen", "scene ssr"));
+    assert_eq((graph.passes()[3].as_str(), graph.passes()[4].as_str()), ("scene ssr settle", "scene"));
+    // its depth is kept at every level, for the rays to cross the picture in few steps
+    assert_eq(scene.seen.clone().unwrap().mips(), 7);
+
+    // then the floor shows the post in front of its foot, upside down
+    let mut scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::new(), 1);
+    for _ in 0..8 {
+        scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::new(), 1);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert_eq(foot_of_the_post(plain.as_slice()), foot);
+    let mirrored = at(texels.as_slice(), 32, foot + 3);
+    assert(mirrored.0 > 120 && mirrored.1 < 30 && mirrored.2 < 30);
+    assert(at(texels.as_slice(), 32, foot + 6).0 > 120);
+    // beside the post the floor mirrors nothing that is in the picture
+    assert(at(texels.as_slice(), 4, foot + 3).0 < 8 && at(texels.as_slice(), 60, foot + 3).0 < 8);
+    // what was found says so too: sure of it under the post, not at all beside it
+    let found = scene.reflections.clone().unwrap();
+    assert_eq((found.format(), found.width(), found.height()), (Format::Rgba16Float, 64, 64));
+    let sure_here = halves(&stage, &found, 32, foot + 3, 4);
+    assert(sure_here[0] > 0.5 && sure_here[1] < 0.1 && sure_here[3] > 0.6);
+    let sure_beside = halves(&stage, &found, 4, foot + 3, 4);
+    assert(sure_beside[3] < 0.05);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_rough_floor_mirrors_nothing_of_the_picture() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (floor, post, dull, red) = (plate(&stage, 6.0), post(&stage), metal(&stage, 0.9), red(&stage));
+    let mut list = DrawList::new();
+    floor_and_post(&mut list, &floor, &post, &dull, &red);
+    let view = over_the_floor();
+    let mut graph = FrameGraph::new();
+    let mut scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::new(), 1);
+    for _ in 0..4 {
+        scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::new(), 1);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let foot = foot_of_the_post(texels.as_slice());
+    assert(foot > 16 && foot < 50);
+    assert(at(texels.as_slice(), 32, foot + 3).0 < 8);
+    // a floor nearly as rough as the roughest that mirrors does, a little
+    let mut how = Reflections::new();
+    how.roughness = 1.0;
+    for _ in 0..8 {
+        scene = mirrored_frame(&mut stage, &mut graph, &view, &list, how, 1);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let faint = at(texels.as_slice(), 32, foot + 3).0;
+    assert(faint > 8 && faint < 200);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn nothing_is_mirrored_for_a_view_of_several_samples() {
+    let mut stage = stage(Format::Rgba8);
+    let (floor, post, shiny, red) = (plate(&stage, 6.0), post(&stage), metal(&stage, 0.05), red(&stage));
+    let mut list = DrawList::new();
+    floor_and_post(&mut list, &floor, &post, &shiny, &red);
+    let view = over_the_floor();
+    let mut graph = FrameGraph::new();
+    let mut scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::new(), 4);
+    for _ in 0..3 {
+        scene = mirrored_frame(&mut stage, &mut graph, &view, &list, Reflections::new(), 4);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert(scene.reflections.is_none() && scene.seen.is_none() && !graph.has("scene ssr"));
+    let foot = foot_of_the_post(texels.as_slice());
+    assert(foot > 16 && foot < 50);
+    assert(at(texels.as_slice(), 32, foot + 4).0 < 8);
+    assert(clean(&mut stage));
+}

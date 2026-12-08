@@ -1,0 +1,125 @@
+//! Modular, ordered game components (MonoGame `GameComponent` / `DrawableGameComponent`
+//! parity) managed by [ComponentList].
+
+use ebegine::app::Frame;
+
+/// A modular subsystem owned by a [ComponentList] with explicit update and draw ordering.
+pub trait GameComponent {
+    /// Lower numbers update first (default `0`).
+    fn update_order(&self) -> i32 {
+        0
+    }
+
+    /// Lower numbers draw first (default `0`).
+    fn draw_order(&self) -> i32 {
+        0
+    }
+
+    /// When false, [ComponentList::update_all] skips this component.
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    /// When false, [ComponentList::draw_all] skips this component.
+    fn visible(&self) -> bool {
+        true
+    }
+
+    /// Called once when registered via [ComponentList::add_init] or [ComponentList::init_all].
+    fn init(&mut self, _ctx: &mut GameCtx) {}
+
+    /// Per-tick update.
+    fn update(&mut self, ctx: &mut GameCtx, time: GameTime);
+
+    /// Per-frame draw (default no-op for non-drawable components).
+    fn draw(&mut self, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {}
+}
+
+/// Holds a set of heterogeneous [GameComponent]s and dispatches [GameComponent::update]
+/// and [GameComponent::draw] in order of [GameComponent::update_order] and
+/// [GameComponent::draw_order].
+pub struct ComponentList {
+    items: Vec<Box<dyn GameComponent>>,
+}
+
+impl ComponentList {
+    /// An empty component list.
+    pub fn new() -> ComponentList {
+        ComponentList { items: Vec::new() }
+    }
+
+    /// Adds a component without calling `init` yet.
+    pub fn add(&mut self, component: Box<dyn GameComponent>) {
+        self.items.push(component);
+    }
+
+    /// Adds a component and calls its [GameComponent::init] immediately.
+    pub fn add_init(&mut self, mut component: Box<dyn GameComponent>, ctx: &mut GameCtx) {
+        component.init(ctx);
+        self.items.push(component);
+    }
+
+    /// Calls [GameComponent::init] on every registered component in insertion order.
+    pub fn init_all(&mut self, ctx: &mut GameCtx) {
+        for item in self.items.iter_mut() {
+            item.init(ctx);
+        }
+    }
+
+    /// Number of registered components.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// True when no components are registered.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Updates all enabled components sorted by ascending [GameComponent::update_order].
+    pub fn update_all(&mut self, ctx: &mut GameCtx, time: GameTime) {
+        let mut order: Vec<usize> = Vec::with_capacity(self.items.len());
+        for i in 0..self.items.len() {
+            if self.items[i].enabled() {
+                order.push(i);
+            }
+        }
+        // Stable insertion sort by update_order
+        for i in 1..order.len() {
+            let cur = order[i];
+            let key = self.items[cur].update_order();
+            let mut j = i;
+            while j > 0 && self.items[order[j - 1]].update_order() > key {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = cur;
+        }
+        for idx in order.iter() {
+            self.items[*idx].update(ctx, time);
+        }
+    }
+
+    /// Draws all visible components sorted by ascending [GameComponent::draw_order].
+    pub fn draw_all(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        let mut order: Vec<usize> = Vec::with_capacity(self.items.len());
+        for i in 0..self.items.len() {
+            if self.items[i].visible() {
+                order.push(i);
+            }
+        }
+        for i in 1..order.len() {
+            let cur = order[i];
+            let key = self.items[cur].draw_order();
+            let mut j = i;
+            while j > 0 && self.items[order[j - 1]].draw_order() > key {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = cur;
+        }
+        for idx in order.iter() {
+            self.items[*idx].draw(ctx, frame, time);
+        }
+    }
+}

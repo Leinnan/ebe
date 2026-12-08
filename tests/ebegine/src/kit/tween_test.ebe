@@ -1,0 +1,129 @@
+// Tests of the tweens.
+
+use core::math3d::{Quat, Vec3};
+use ebegine::kit::{Ease, Tween};
+use gfx_core::{Color, Rect};
+
+#[test]
+fn tween_moves_from_one_end_to_the_other() {
+    let mut t = Tween::new(0.0f32, 10.0, 2.0, Ease::Linear);
+    assert_eq(t.value(), 0.0);
+    assert_eq(t.update(1.0), 5.0);
+    assert_eq(t.progress(), 0.5);
+    assert(!t.is_done());
+    assert_eq(t.update(5.0), 10.0);
+    assert(t.is_done());
+    t.restart();
+    assert_eq(t.value(), 0.0);
+    t.finish();
+    assert_eq(t.value(), 10.0);
+}
+
+#[test]
+fn tween_follows_its_curve() {
+    let mut t = Tween::new(0.0f32, 8.0, 1.0, Ease::QuadIn);
+    assert_eq(t.update(0.5), 2.0);
+    assert_eq(t.progress(), 0.5);
+}
+
+#[test]
+fn tween_waits_out_its_delay() {
+    let mut t = Tween::new(1.0f32, 3.0, 1.0, Ease::Linear).after(0.5);
+    assert_eq(t.update(0.25), 1.0);
+    assert(t.is_waiting());
+    assert(!t.is_done());
+    assert_eq(t.progress(), 0.0);
+    assert_eq(t.update(0.75), 2.0);
+    assert(!t.is_waiting());
+    assert_eq(t.update(0.5), 3.0);
+    assert(t.is_done());
+}
+
+#[test]
+fn tween_retargets_from_where_it_is() {
+    let mut t = Tween::still(4.0f32);
+    assert(t.is_done());
+    assert_eq(t.update(1.0), 4.0);
+    t.retarget(8.0, 2.0, Ease::Linear);
+    assert(!t.is_done());
+    assert_eq(t.update(1.0), 6.0);
+    t.retarget(0.0, 1.0, Ease::Linear);
+    assert_eq(t.from, 6.0);
+    assert_eq(t.update(0.5), 3.0);
+}
+
+#[test]
+fn tween_blends_whatever_has_lerp() {
+    let mut v = Tween::new(Vec3::ZERO, Vec3::new(2.0, 4.0, 6.0), 1.0, Ease::Linear);
+    assert(v.update(0.5).abs_diff_eq(Vec3::new(1.0, 2.0, 3.0), 1e-6));
+    let mut q = Tween::new(Quat::IDENTITY, Quat::from_rotation_y(1.0), 1.0, Ease::Linear);
+    assert(q.update(0.5).abs_diff_eq(Quat::from_rotation_y(0.5), 1e-4));
+    let mut c = Tween::new(Color::rgba(0, 0, 0, 0), Color::rgba(200, 100, 50, 255), 1.0, Ease::Linear);
+    assert_eq(c.update(0.5), Color::rgba(100, 50, 25, 128));
+    c.finish();
+    assert_eq(c.value(), Color::rgba(200, 100, 50, 255));
+    let mut r = Tween::new(Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(10.0, 20.0, 30.0, 40.0), 2.0, Ease::Linear);
+    assert_eq(r.update(1.0), Rect::new(5.0, 10.0, 20.0, 25.0));
+}
+
+fn every_curve() -> Vec<Ease> {
+    let mut all: Vec<Ease> = Vec::new();
+    let names = ["linear", "quad_in", "quad_out", "quad_in_out", "cubic_in", "cubic_out", "cubic_in_out", "quart_in", "quart_out", "quart_in_out", "quint_in", "quint_out", "quint_in_out", "sine_in", "sine_out", "sine_in_out", "circ_in", "circ_out", "circ_in_out", "expo_in", "expo_out", "expo_in_out", "back_in", "back_out", "back_in_out", "bounce_in", "bounce_out", "bounce_in_out", "elastic_in", "elastic_out", "elastic_in_out", "smooth_step", "smooth_step_in", "smooth_step_out", "smoother_step", "smoother_step_in", "smoother_step_out"];
+    for name in names.as_slice().iter() {
+        all.push(Ease::from_name(*name).unwrap());
+    }
+    all.push(Ease::Steps(4));
+    all
+}
+
+#[test]
+fn every_curve_starts_at_zero_and_ends_at_one() {
+    for ease in every_curve().iter() {
+        assert(ease.apply(0.0).abs() < 1e-6, "{} at 0 is {}", ease, ease.apply(0.0));
+        assert((ease.apply(1.0) - 1.0).abs() < 1e-6, "{} at 1 is {}", ease, ease.apply(1.0));
+    }
+}
+
+#[test]
+fn in_out_curves_pass_the_middle_halfway_and_mirror_their_halves() {
+    let symmetric = [Ease::QuadInOut, Ease::CubicInOut, Ease::QuartInOut, Ease::QuintInOut, Ease::SineInOut, Ease::CircInOut, Ease::ExpoInOut, Ease::BackInOut, Ease::BounceInOut, Ease::ElasticInOut, Ease::SmoothStep, Ease::SmootherStep];
+    for ease in symmetric.as_slice().iter() {
+        assert((ease.apply(0.5) - 0.5).abs() < 1e-4, "{} at 0.5 is {}", ease, ease.apply(0.5));
+        let mut t = 0.05;
+        while t < 0.5 {
+            let mirrored = 1.0 - ease.apply(1.0 - t);
+            assert((ease.apply(t) - mirrored).abs() < 1e-4, "{} is not symmetric at {}", ease, t);
+            t += 0.1;
+        }
+    }
+}
+
+#[test]
+fn curves_have_the_values_worked_out_by_hand() {
+    assert_eq(Ease::QuartIn.apply(0.5), 0.0625);
+    assert_eq(Ease::QuintOut.apply(0.5), 0.96875);
+    assert_eq(Ease::SmoothStep.apply(0.25), 0.15625);
+    assert((Ease::CircOut.apply(0.5) - 0.8660254).abs() < 1e-6);
+    // the halves of smoothstep stretched: In ends with smoothstep's slope at the middle
+    assert((Ease::SmoothStepIn.apply(0.5) - 2.0 * Ease::SmoothStep.apply(0.25)).abs() < 1e-6);
+    assert((Ease::SmootherStepOut.apply(0.5) - (2.0 * Ease::SmootherStep.apply(0.75) - 1.0)).abs() < 1e-6);
+    assert_eq(Ease::Steps(4).apply(0.24), 0.0);
+    assert_eq(Ease::Steps(4).apply(0.5), 0.5);
+    assert_eq(Ease::Steps(4).apply(0.99), 0.75);
+    // the In curves are the Out curves turned about the middle
+    assert((Ease::BounceIn.apply(0.3) - (1.0 - Ease::BounceOut.apply(0.7))).abs() < 1e-6);
+    assert((Ease::ExpoIn.apply(0.3) - (1.0 - Ease::ExpoOut.apply(0.7))).abs() < 1e-3);
+    assert(Ease::BackIn.apply(0.2) < 0.0 && Ease::ElasticOut.apply(0.2) > 1.0);
+}
+
+#[test]
+fn names_read_in_bevys_spelling_and_in_snake_case() {
+    assert(Ease::from_name("QuadraticIn").unwrap() == Ease::QuadIn);
+    assert(Ease::from_name("cubic_out").unwrap() == Ease::CubicOut);
+    assert(Ease::from_name("QuarticInOut").unwrap() == Ease::QuartInOut);
+    assert(Ease::from_name("ExponentialOut").unwrap() == Ease::ExpoOut);
+    assert(Ease::from_name("CircularIn").unwrap() == Ease::CircIn);
+    assert(Ease::from_name("SmootherStepOut").unwrap() == Ease::SmootherStepOut);
+    assert(Ease::from_name("QuadIn").unwrap() == Ease::QuadIn);
+    assert(Ease::from_name("wobbly").is_none());
+}

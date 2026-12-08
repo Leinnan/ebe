@@ -1,0 +1,231 @@
+//! A corridor lit by flickering torches that cast shadows, with fog, a figure standing in it,
+//! a camera that orbits it (Space locks the mouse to turn it, the wheel zooms) and a button.
+//! Everything it draws is made in the program: a 64 by 16 texture of four 16-pixel tiles.
+//!
+//! `torches --screenshot shot.png` saves the 240th frame and quits.
+
+use gamekit::{Atlas, Column, Look, OrbitCamera, PointLight, QuadBatch, Ui, ButtonStyle, Lighting, Timer};
+use gamekit;
+use raylib;
+use raylib::{Color, Image, Quaternion, Vector2, Vector3};
+
+const FLOOR: i32 = 0;
+const WALL: i32 = 1;
+const FIGURE: i32 = 2;
+const FLAME: i32 = 3;
+
+/// The corridor: `#` wall, `.` floor, `t` floor with a torch on the wall beside it.
+fn map() -> Vec<str> {
+    let mut rows = Vec::new();
+    rows.push("##########");
+    rows.push("#...t....#");
+    rows.push("#........####");
+    rows.push("#...........#");
+    rows.push("#####...t...#");
+    rows.push("    #.......#");
+    rows.push("    #...t...#");
+    rows.push("    #########");
+    rows
+}
+
+/// The pixel at `x`, `y` of tile `tile`.
+fn texel(tile: i32, x: i32, y: i32) -> Color {
+    match tile {
+        0 => {
+            let edge = x == 0 || y == 0;
+            let n = ((x * 7 + y * 13) % 5) as u8;
+            if edge { Color::rgb(70, 66, 60) } else { Color::rgb(120 + n * 6, 112 + n * 5, 100 + n * 4) }
+        }
+        1 => {
+            let row = y / 4;
+            let shift = if row % 2 == 0 { 0 } else { 4 };
+            if y % 4 == 3 || (x + shift) % 8 == 7 { Color::rgb(60, 40, 35) } else { Color::rgb(150, 80, 60) }
+        }
+        2 => {
+            let cx = (x - 8).abs();
+            if y >= 2 && y <= 5 && cx <= 2 {
+                Color::rgb(230, 190, 150)
+            } else if y >= 6 && y <= 11 && cx <= 3 {
+                Color::rgb(60, 100, 200)
+            } else if y >= 12 && y <= 15 && (x == 6 || x == 9) {
+                Color::rgb(50, 40, 40)
+            } else {
+                Color::blank()
+            }
+        }
+        _ => {
+            let cx = (x - 8).abs();
+            if y >= 12 && cx <= 1 {
+                Color::rgb(90, 60, 30)
+            } else if y >= 4 && y < 12 && cx <= (y - 3) / 2 {
+                if cx <= (y - 6) / 3 { Color::rgb(255, 240, 160) } else { Color::rgb(255, 140, 20) }
+            } else {
+                Color::blank()
+            }
+        }
+    }
+}
+
+fn make_atlas() -> Image {
+    let w = 64;
+    let h = 16;
+    unchecked {
+        let data = raylib::MemAlloc((w * h * 4) as u32);
+        for y in 0..h {
+            for x in 0..w {
+                let c = texel(x / 16, x % 16, y);
+                let at = ((y * w + x) * 4) as usize;
+                data.add(at).write(c.r);
+                data.add(at + 1).write(c.g);
+                data.add(at + 2).write(c.b);
+                data.add(at + 3).write(c.a);
+            }
+        }
+        Image { data, width: w, height: h, mipmaps: 1, format: raylib::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 }
+    }
+}
+
+fn is_wall(rows: &Vec<str>, x: i32, y: i32) -> bool {
+    if y < 0 || y >= rows.len() as i32 {
+        return true;
+    }
+    let row = rows[y as usize];
+    if x < 0 || x >= row.len() as i32 {
+        return true;
+    }
+    let b = row.bytes()[x as usize];
+    b == 35 || b == 32
+}
+
+struct Torch {
+    light: PointLight,
+    base: f32,
+    phase: f32,
+}
+
+fn main(args: Vec<String>) {
+    let screenshot = if args.len() > 2 && args[1].as_str() == "--screenshot" { Some(args[2].clone()) } else { None };
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::set_config_flags(raylib::FLAG_MSAA_4X_HINT | raylib::FLAG_VSYNC_HINT);
+    raylib::init_window(960, 600, "Torches");
+    raylib::set_target_fps(60);
+
+    let image = make_atlas();
+    let texture = raylib::load_texture_from_image(image);
+    raylib::unload_image(image);
+    raylib::set_texture_filter(texture, raylib::TEXTURE_FILTER_POINT);
+    let atlas = Atlas::grid(16, 16, 4, 1);
+
+    let mut lighting = Lighting::new().unwrap();
+    lighting.fog_color = Color::rgb(20, 20, 29);
+    lighting.fog_start = 5.0;
+    lighting.fog_end = 14.0;
+    lighting.ambient_strength = 0.03;
+
+    // the level: a floor quad on each floor cell, a wall quad on each side next to a wall
+    let rows = map();
+    let mut batch = QuadBatch::new();
+    let mut torches: Vec<Torch> = Vec::new();
+    let flat = Quaternion::from_rotation_x(-f32::FRAC_PI_2);
+    let white = Color::white();
+    for y in 0..rows.len() as i32 {
+        for x in 0..rows[y as usize].len() as i32 {
+            if is_wall(&rows, x, y) {
+                continue;
+            }
+            let c = Vector3::new(x as f32, 0.0, y as f32);
+            batch.push(c, flat, Vector2::one(), atlas.uv(FLOOR), white);
+            // the four sides: offset to the side, and the turn that faces the quad inwards
+            let sides = [(0, -1, 0.0), (0, 1, f32::PI), (-1, 0, f32::FRAC_PI_2), (1, 0, -f32::FRAC_PI_2)];
+            for (dx, dy, turn) in sides {
+                if is_wall(&rows, x + dx, y + dy) {
+                    let rot = Quaternion::from_rotation_y(turn);
+                    for level in 0..2 {
+                        let at = c + Vector3::new(dx as f32 * 0.5, 0.5 + level as f32, dy as f32 * 0.5);
+                        batch.push(at, rot, Vector2::one(), atlas.uv(WALL), white);
+                    }
+                    if rows[y as usize].bytes()[x as usize] == 116 && torches.len() < 8 {
+                        let at = c + Vector3::new(dx as f32 * 0.4, 1.3, dy as f32 * 0.4);
+                        let light = PointLight::new(at, Color::rgb(255, 170, 60), 6.0, 7.0).with_shadows();
+                        torches.push(Torch { light, base: 6.0, phase: (x * 3 + y) as f32 });
+                    }
+                }
+            }
+        }
+    }
+    let meshes = batch.build();
+    let material = lighting.material(texture);
+    let depth_material = lighting.depth_material(material);
+
+    let figure = Vector3::new(5.0, 0.5, 3.0);
+    let mut camera = OrbitCamera::looking_from(Vector3::new(5.0, 6.0, 9.0), figure);
+    camera.min_distance = 3.0;
+    camera.max_distance = 10.0;
+    let mut ui = Ui::new(raylib::font_default());
+    let button = ButtonStyle::new(Look::flat(Color::hex(0x4F6F52)).with_border(2.0, Color::hex(0xE66602)), Color::hex(0xECE3CE), 20.0);
+    let mut shadows_on = true;
+    let mut flicker = Timer::every(0.1);
+    let mut frame = 0;
+    let mut time = 0.0f32;
+
+    while !raylib::window_should_close() {
+        let dt = raylib::frame_time();
+        time += dt;
+        camera.update(dt);
+        if flicker.update(dt) > 0 {
+            for t in torches.iter_mut() {
+                t.light.intensity = t.base * (0.85 + 0.15 * ((time * 9.0 + t.phase).sin() * 0.5 + 0.5));
+            }
+        }
+        let mut lights = Vec::new();
+        for t in torches.iter() {
+            let mut l = t.light;
+            l.shadows = shadows_on;
+            lights.push(l);
+        }
+        let cam = camera.camera();
+        lighting.update(cam, &lights);
+        // a closure takes what it uses by value: it is given a reference to the meshes
+        let level = &meshes;
+        lighting.render_shadows(|_depth: raylib::Shader| {
+            gamekit::draw_meshes(level, depth_material);
+            raylib::draw_billboard_pro(cam, texture, atlas.source(FIGURE), figure, Vector3::y_axis(), Vector2::one(), Vector2::new(0.5, 0.5), 0.0, white);
+        });
+
+        raylib::begin_drawing();
+        raylib::clear_background(lighting.fog_color);
+        raylib::begin_mode_3d(cam);
+        lighting.begin();
+        gamekit::draw_meshes(&meshes, material);
+        lighting.set_mode(gamekit::MODE_SPRITE);
+        raylib::draw_billboard_pro(cam, texture, atlas.source(FIGURE), figure, Vector3::y_axis(), Vector2::one(), Vector2::new(0.5, 0.5), 0.0, white);
+        lighting.set_mode(gamekit::MODE_UNLIT);
+        for t in torches.iter() {
+            raylib::draw_billboard_pro(cam, texture, atlas.source(FLAME), t.light.position, Vector3::y_axis(), Vector2::new(0.6, 0.6), Vector2::new(0.3, 0.3), 0.0, white);
+        }
+        lighting.end();
+        raylib::end_mode_3d();
+
+        ui.begin(dt);
+        let mut col = Column::new(20.0, 20.0, 220.0, 10.0);
+        let label = if shadows_on { "Shadows: on" } else { "Shadows: off" };
+        if ui.button("shadows", col.next(44.0), label, button) {
+            shadows_on = !shadows_on;
+        }
+        ui.text(format("{} fps, {} lights", raylib::fps(), lighting.active_lights().len()).as_str(), Vector2::new(20.0, col.y), 20.0, Color::ray_white());
+        ui.end();
+        raylib::end_drawing();
+
+        frame += 1;
+        if frame == 240 {
+            if let Some(path) = &screenshot {
+                raylib::take_screenshot(path.as_str());
+                break;
+            }
+        }
+    }
+    gamekit::unload_meshes(meshes);
+    lighting.unload();
+    raylib::unload_texture(texture);
+    raylib::close_window();
+}

@@ -1,0 +1,193 @@
+use core::sync::Atomic;
+
+#[copy]
+struct Position { x: i32 }
+#[copy]
+struct Velocity { x: i32 }
+struct Selected {}
+struct Hidden {}
+struct Likes {}
+
+#[test]
+fn typed_handles_reject_stale_entities_and_other_worlds() {
+    let mut world = World::new().unwrap();
+    let mut other = World::new().unwrap();
+    let position = unchecked { world.component::<Position>().unwrap() };
+    assert_eq(unchecked { world.component::<Position>().unwrap() }, position);
+    assert_eq(unchecked { world.component::<String>() }, Err(Error::InvalidComponent));
+    let foreign = unchecked { other.component::<Position>().unwrap() };
+    let entity = world.spawn().unwrap();
+    let unrelated = other.spawn().unwrap();
+    assert_eq(world.set(entity, foreign, Position { x: 3 }), Err(Error::ForeignHandle));
+    assert_eq(world.set(unrelated, position, Position { x: 3 }), Err(Error::DeadOrForeignEntity));
+    world.set(entity, position, Position { x: 8 }).unwrap();
+    assert_eq(world.get(entity, position), Some(Position { x: 8 }));
+    world.despawn(entity).unwrap();
+    let replacement = world.spawn().unwrap();
+    assert_ne(entity, replacement);
+    assert(!world.is_alive(entity));
+    assert_eq(world.get(entity, position), None);
+    assert_eq(world.remove(entity, position), Err(Error::DeadOrForeignEntity));
+}
+
+#[test]
+fn cached_and_uncached_queries_filter_and_visit_the_same_rows() {
+    let mut world = World::new().unwrap();
+    let position = unchecked { world.component::<Position>().unwrap() };
+    let selected = world.tag::<Selected>().unwrap();
+    let hidden = world.tag::<Hidden>().unwrap();
+    let mut entities: Vec<Entity> = Vec::new();
+    for i in 0..4 {
+        let e = world.spawn().unwrap();
+        world.set(e, position, Position { x: i as i32 }).unwrap();
+        if i < 3 {
+            world.add_tag(e, selected).unwrap();
+        }
+        if i == 2 {
+            world.add_tag(e, hidden).unwrap();
+        }
+        entities.push(e);
+    }
+
+    assert_eq(world.query([position.read(), position.write()].as_slice(), Cache::Cached), Err(Error::InvalidQuery));
+    assert_eq(world.query([hidden.without()].as_slice(), Cache::Cached), Err(Error::InvalidQuery));
+    let terms = [selected.with(), position.write(), hidden.without()];
+    for cache in [Cache::Cached, Cache::Uncached] {
+        let query = world.query(terms.as_slice(), cache).unwrap();
+        assert_eq(world.count(query).unwrap(), 2);
+        world.for_each_row(query, |entity, batch, i| {
+            assert_eq(entity, batch.entity(i));
+            unchecked {
+                batch.write::<Position>(1)[i].x += 10;
+            }
+        }).unwrap();
+        world.remove_query(query).unwrap();
+        assert_eq(world.count(query), Err(Error::UnknownQuery));
+    }
+    assert_eq(world.get(entities[0], position).unwrap().x, 20);
+    assert_eq(world.get(entities[1], position).unwrap().x, 21);
+    assert_eq(world.get(entities[2], position).unwrap().x, 2);
+    let query = world.query([position.with(), selected.with()].as_slice(), Cache::Cached).unwrap();
+    let mut other = World::new().unwrap();
+    assert_eq(other.count(query), Err(Error::ForeignHandle));
+    world.remove_tag(entities[1], selected).unwrap();
+    assert_eq(world.count(query).unwrap(), 2);
+}
+
+#[test]
+fn parents_and_custom_pairs_follow_flecs_cleanup_rules() {
+    let mut world = World::new().unwrap();
+    let likes = world.tag::<Likes>().unwrap();
+    let parent = world.spawn().unwrap();
+    let child = world.spawn().unwrap();
+    let other = world.spawn().unwrap();
+    world.set_parent(child, Some(parent)).unwrap();
+    assert_eq(world.set_parent(parent, Some(child)), Err(Error::InvalidParent));
+    assert_eq(world.parent(child), Some(parent));
+    assert_eq(world.children(parent).unwrap().as_slice(), [child].as_slice());
+    world.set_parent(child, Some(other)).unwrap();
+    assert_eq(world.parent(child), Some(other));
+    assert(world.children(parent).unwrap().is_empty());
+    world.set_parent(child, None).unwrap();
+    assert_eq(world.parent(child), None);
+    world.set_parent(child, Some(parent)).unwrap();
+    world.relate(other, likes, child).unwrap();
+    world.relate(other, likes, parent).unwrap();
+    assert_eq(world.targets(other, likes).unwrap().len(), 2);
+    world.unrelate(other, likes, child).unwrap();
+    assert_eq(world.targets(other, likes).unwrap().as_slice(), [parent].as_slice());
+    world.despawn(parent).unwrap();
+    assert(!world.is_alive(child));
+    assert(world.targets(other, likes).unwrap().is_empty());
+}
+
+static ADDS: Atomic<u32> = Atomic::new(0);
+static SETS: Atomic<u32> = Atomic::new(0);
+static REMOVES: Atomic<u32> = Atomic::new(0);
+static TAGS: Atomic<u32> = Atomic::new(0);
+
+fn added(_entity: Entity) {
+    ADDS.fetch_add(1);
+}
+fn set(_entity: Entity) {
+    SETS.fetch_add(1);
+}
+fn removed(_entity: Entity) {
+    REMOVES.fetch_add(1);
+}
+fn tag_removed(_entity: Entity) {
+    TAGS.fetch_add(1);
+}
+
+#[test]
+fn observers_can_be_removed_and_are_released_at_world_shutdown() {
+    {
+        let mut world = World::new().unwrap();
+        let position = unchecked { world.component::<Position>().unwrap() };
+        let selected = world.tag::<Selected>().unwrap();
+        let entity = world.spawn().unwrap();
+        world.observe(position, Event::Add, added).unwrap();
+        let updates = world.observe(position, Event::Set, set).unwrap();
+        world.observe(position, Event::Remove, removed).unwrap();
+        world.observe_tag(selected, Event::Remove, tag_removed).unwrap();
+        world.set(entity, position, Position { x: 1 }).unwrap();
+        world.set(entity, position, Position { x: 2 }).unwrap();
+        assert(world.remove_observer(updates).unwrap());
+        assert(!world.remove_observer(updates).unwrap());
+        world.set(entity, position, Position { x: 3 }).unwrap();
+        world.remove(entity, position).unwrap();
+        world.set(entity, position, Position { x: 4 }).unwrap();
+        world.add_tag(entity, selected).unwrap();
+        world.remove_tag(entity, selected).unwrap();
+        world.add_tag(entity, selected).unwrap();
+    }
+    assert_eq(ADDS.load(), 2);
+    assert_eq(SETS.load(), 2);
+    assert_eq(REMOVES.load(), 1);
+    assert_eq(TAGS.load(), 1);
+}
+
+fn movement(batch: &Batch) {
+    unchecked {
+        let positions = batch.write::<Position>(0);
+        let velocities = batch.read::<Velocity>(1);
+        for i in 0..batch.len() {
+            positions[i].x += velocities[i].x;
+        }
+    }
+}
+
+#[test]
+fn update_systems_match_across_worker_counts_and_can_be_removed() {
+    let mut world = World::new().unwrap();
+    let position = unchecked { world.component::<Position>().unwrap() };
+    let velocity = unchecked { world.component::<Velocity>().unwrap() };
+    let mut entities: Vec<Entity> = Vec::new();
+    for i in 0..2048 {
+        let entity = world.spawn().unwrap();
+        world.set(entity, position, Position { x: 0 }).unwrap();
+        world.set(entity, velocity, Velocity { x: (i % 7) as i32 }).unwrap();
+        entities.push(entity);
+    }
+    let system = world.add_system([position.write(), velocity.read()].as_slice(), true, movement).unwrap();
+    for threads in worker_counts() {
+        world.set_threads(threads).unwrap();
+        for entity in &entities {
+            world.set(*entity, position, Position { x: 0 }).unwrap();
+        }
+        assert(world.progress(1.0 / 60.0).unwrap());
+        for i in 0..entities.len() {
+            assert_eq(world.get(entities[i], position).unwrap().x, (i % 7) as i32);
+        }
+    }
+    assert(world.remove_system(system).unwrap());
+    assert(!world.remove_system(system).unwrap());
+    world.progress(1.0 / 60.0).unwrap();
+    assert_eq(world.get(entities[6], position).unwrap().x, 6);
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn worker_counts() -> [i32; 4] { [1, 2, 4, 1] }
+
+#[cfg(arch = "wasm32")]
+fn worker_counts() -> [i32; 4] { [1, 1, 1, 1] }

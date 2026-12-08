@@ -1,6 +1,9 @@
 //! Sound. Open the device with `init_audio_device` first. A `Sound` is loaded whole and
 //! suits short effects; a `Music` is streamed and suits long tracks, and needs
 //! `update_music_stream` every frame while it plays. Formats: WAV, OGG, MP3, QOA, XM, MOD.
+//! An `AudioStream` plays samples the program makes as it goes.
+
+use core::sync::Mutex;
 
 /// Open the audio device and start mixing. Call this before loading or playing any sound.
 pub fn init_audio_device() {
@@ -75,6 +78,182 @@ pub fn set_sound_pitch(sound: Sound, pitch: f32) {
     }
 }
 
+/// Where a sound sounds from: -1.0 left, 0.0 the middle (as it loads), 1.0 right.
+pub fn set_sound_pan(sound: Sound, pan: f32) {
+    unchecked {
+        SetSoundPan(sound, pan);
+    }
+}
+
+/// Another voice of a loaded sound, sharing its samples: each alias plays, stops and has its
+/// volume, pitch and pan on its own, so one effect can play several times at once, as a pool of
+/// engine or footstep voices. Free it with [unload_sound_alias], before the sound it came from.
+pub fn load_sound_alias(source: Sound) -> Sound {
+    unchecked { LoadSoundAlias(source) }
+}
+
+/// Free a sound alias; the samples stay with the sound it came from.
+pub fn unload_sound_alias(alias: Sound) {
+    unchecked {
+        UnloadSoundAlias(alias);
+    }
+}
+
+// waves: samples in memory
+
+/// The samples in a sound file, decoded into memory, to make sounds of; an error when it cannot
+/// be read.
+pub fn load_wave(path: str) -> Result<Wave, String> {
+    let p = c_string(path);
+    let wave = unchecked { LoadWave(p.as_str().ptr()) };
+    if unchecked { IsWaveValid(wave) } { Ok(wave) } else { Err(format("cannot load the sound `{}`", path)) }
+}
+
+/// The samples of a sound file from its bytes, as read from an archive; `kind` is its extension
+/// with the dot, as `".wav"`. The bytes are decoded at once and need not be kept.
+pub fn load_wave_from_memory(kind: str, bytes: [u8]) -> Result<Wave, String> {
+    let k = c_string(kind);
+    let wave = unchecked { LoadWaveFromMemory(k.as_str().ptr(), bytes.ptr(), bytes.len() as i32) };
+    if unchecked { IsWaveValid(wave) } { Ok(wave) } else { Err(format("cannot read the {} sound", kind)) }
+}
+
+/// A sound made from a wave's samples, which it copies: the wave can be unloaded after.
+pub fn load_sound_from_wave(wave: Wave) -> Sound {
+    unchecked { LoadSoundFromWave(wave) }
+}
+
+/// Free a wave's samples.
+pub fn unload_wave(wave: Wave) {
+    unchecked {
+        UnloadWave(wave);
+    }
+}
+
+// audio streams: samples the program makes as it plays
+
+/// A stream the program feeds with samples as it plays, for synthesised sound such as an
+/// engine note: `sample_rate` frames a second (as 44,100), `sample_size` 16 or 32 bits (`i16`
+/// or `f32` samples) and 1 or 2 `channels`. Start it with [play_audio_stream] and keep it fed
+/// with [update_audio_stream_f32] or [update_audio_stream_i16] whenever
+/// [is_audio_stream_processed] says it has room. An error when it cannot be made.
+pub fn load_audio_stream(sample_rate: u32, sample_size: u32, channels: u32) -> Result<AudioStream, String> {
+    if (sample_size != 16 && sample_size != 32) || channels < 1 || channels > 2 {
+        return Err(format("an audio stream has 16 or 32 bits a sample and 1 or 2 channels, not {} and {}", sample_size, channels));
+    }
+    let stream = unchecked { LoadAudioStream(sample_rate, sample_size, channels) };
+    if unchecked { IsAudioStreamValid(stream) } { Ok(stream) } else { Err(String::from("cannot make an audio stream")) }
+}
+
+/// Free an audio stream.
+pub fn unload_audio_stream(stream: AudioStream) {
+    unchecked {
+        UnloadAudioStream(stream);
+    }
+}
+
+/// Whether the stream has room for more samples: one of its two halves has been played. Feed it
+/// while this holds:
+///
+/// ```no_run
+/// # struct Synth { phase: f32 }
+/// # impl Synth { fn fill(&mut self, out: [mut f32]) {} }
+/// # fn feed(stream: AudioStream, synth: &mut Synth, samples: &mut Vec<f32>) {
+/// while raylib::is_audio_stream_processed(stream) {
+///     synth.fill(samples.as_mut_slice());
+///     raylib::update_audio_stream_f32(stream, samples.as_slice());
+/// }
+/// # }
+/// ```
+pub fn is_audio_stream_processed(stream: AudioStream) -> bool {
+    unchecked { IsAudioStreamProcessed(stream) }
+}
+
+/// Give a 32-bit stream its next samples, the channels of each frame side by side. Each call
+/// fills one half of the stream's buffer, so give it no more frames than a half holds (set with
+/// [set_audio_stream_buffer_size_default] before loading the stream); a shorter piece is padded
+/// with silence. It panics for a stream of another sample size or a piece that is not whole
+/// frames.
+pub fn update_audio_stream_f32(stream: AudioStream, samples: [f32]) {
+    if stream.sample_size != 32 || samples.len() % stream.channels as usize != 0 {
+        panic("update_audio_stream_f32 takes whole frames for a 32-bit stream");
+    }
+    unchecked {
+        UpdateAudioStream(stream, samples.ptr() as *u8, (samples.len() / stream.channels as usize) as i32);
+    }
+}
+
+/// Give a 16-bit stream its next samples, as [update_audio_stream_f32] does for 32 bits.
+pub fn update_audio_stream_i16(stream: AudioStream, samples: [i16]) {
+    if stream.sample_size != 16 || samples.len() % stream.channels as usize != 0 {
+        panic("update_audio_stream_i16 takes whole frames for a 16-bit stream");
+    }
+    unchecked {
+        UpdateAudioStream(stream, samples.ptr() as *u8, (samples.len() / stream.channels as usize) as i32);
+    }
+}
+
+/// Start playing an audio stream.
+pub fn play_audio_stream(stream: AudioStream) {
+    unchecked {
+        PlayAudioStream(stream);
+    }
+}
+
+/// Pause an audio stream where it is.
+pub fn pause_audio_stream(stream: AudioStream) {
+    unchecked {
+        PauseAudioStream(stream);
+    }
+}
+
+/// Go on playing an audio stream after [pause_audio_stream].
+pub fn resume_audio_stream(stream: AudioStream) {
+    unchecked {
+        ResumeAudioStream(stream);
+    }
+}
+
+/// Stop an audio stream.
+pub fn stop_audio_stream(stream: AudioStream) {
+    unchecked {
+        StopAudioStream(stream);
+    }
+}
+
+/// Whether an audio stream is playing.
+pub fn is_audio_stream_playing(stream: AudioStream) -> bool {
+    unchecked { IsAudioStreamPlaying(stream) }
+}
+
+/// An audio stream's volume, from 0.0 to 1.0.
+pub fn set_audio_stream_volume(stream: AudioStream, volume: f32) {
+    unchecked {
+        SetAudioStreamVolume(stream, volume);
+    }
+}
+
+/// An audio stream's pitch: 1.0 as fed, 2.0 an octave up (and twice as fast).
+pub fn set_audio_stream_pitch(stream: AudioStream, pitch: f32) {
+    unchecked {
+        SetAudioStreamPitch(stream, pitch);
+    }
+}
+
+/// Where an audio stream sounds from: -1.0 left, 0.0 the middle, 1.0 right.
+pub fn set_audio_stream_pan(stream: AudioStream, pan: f32) {
+    unchecked {
+        SetAudioStreamPan(stream, pan);
+    }
+}
+
+/// How many frames each half of the buffer of audio streams loaded from now on holds; 0 goes
+/// back to raylib's choice. Smaller halves answer sooner and need feeding more often.
+pub fn set_audio_stream_buffer_size_default(frames: i32) {
+    unchecked {
+        SetAudioStreamBufferSizeDefault(frames);
+    }
+}
+
 /// Music from a file, opened to be decoded as it plays; an error when it cannot be read.
 pub fn load_music_stream(path: str) -> Result<Music, String> {
     let p = c_string(path);
@@ -82,10 +261,58 @@ pub fn load_music_stream(path: str) -> Result<Music, String> {
     if unchecked { IsMusicValid(music) } { Ok(music) } else { Err(format("cannot load the music `{}`", path)) }
 }
 
-/// Close a music stream.
+/// Music from the bytes of a file, as read from an archive; `kind` is its extension with the
+/// dot, as `".ogg"`. The bytes are copied, and the copy is freed with the music. An error when
+/// they cannot be read as that kind.
+pub fn load_music_stream_from_memory(kind: str, bytes: [u8]) -> Result<Music, String> {
+    let k = c_string(kind);
+    // the decoders read the file as the music plays, so it gets a copy of its own
+    let copy = unchecked { MemAlloc(bytes.len() as u32) };
+    unchecked {
+        for i in 0..bytes.len() {
+            copy.add(i).write(bytes[i]);
+        }
+    }
+    let music = unchecked { LoadMusicStreamFromMemory(k.as_str().ptr(), copy, bytes.len() as i32) };
+    if !unchecked { IsMusicValid(music) } {
+        unchecked {
+            MemFree(copy);
+        }
+        return Err(format("cannot read the {} music", kind));
+    }
+    MEMORY_MUSIC.lock().push((music.ctx_data as usize, copy as usize));
+    Ok(music)
+}
+
+/// The files of music loaded from memory, by the address of the music's decoder.
+static MEMORY_MUSIC: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Forget the file a music stream was loaded from, if it was loaded from memory; 0 if not.
+fn take_music_file(context: usize) -> usize {
+    let mut files = MEMORY_MUSIC.lock();
+    for i in 0..files.len() {
+        if files[i].0 == context {
+            return files.swap_remove(i).1;
+        }
+    }
+    0
+}
+
+/// Close a music stream, and free the copy of the file it was loaded from, if from memory.
 pub fn unload_music_stream(music: Music) {
+    let file = take_music_file(music.ctx_data as usize);
     unchecked {
         UnloadMusicStream(music);
+        if file != 0 {
+            MemFree(file as *u8);
+        }
+    }
+}
+
+/// Where a music stream sounds from: -1.0 left, 0.0 the middle (as it loads), 1.0 right.
+pub fn set_music_pan(music: Music, pan: f32) {
+    unchecked {
+        SetMusicPan(music, pan);
     }
 }
 

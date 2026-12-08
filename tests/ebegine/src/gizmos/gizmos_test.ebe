@@ -1,0 +1,143 @@
+// Gizmos without a window: lines and solids drawn into a texture of 64 by 64 through a
+// camera, and the texels read back.
+
+use core::math3d::{Mat4, Quat, Vec3, Vec4};
+use ebegine::gizmos::Gizmos;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, Gpu, PassDesc, Texture, TextureDesc};
+use gfx_core::Color;
+
+/// Clears the targets and draws what the gizmos hold as the camera `clip_from_world` sees.
+fn show(gpu: &Gpu, gizmos: &mut Gizmos, target: &Texture, depth: Option<&Texture>, clip_from_world: Mat4) -> Vec<u8> {
+    let encoder = gpu.encoder("gizmos");
+    {
+        let colors = [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))];
+        let desc = match depth {
+            Some(texture) => PassDesc::with_depth(colors.as_slice(), DepthAttachment::clear(texture.view())),
+            None => PassDesc::new(colors.as_slice()),
+        };
+        let mut pass = encoder.render_pass(&desc);
+        gizmos.flush(gpu, &pass, clip_from_world);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    gpu.read_texture(target, 0, 0).unwrap()
+}
+
+fn at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 64 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+/// A triangle that covers the middle of the view at the depth `z`, in clip space.
+fn cover(gizmos: &mut Gizmos, z: f32, color: Color) {
+    gizmos.triangle(Vec3::new(-0.5, -0.5, z), Vec3::new(0.5, -0.5, z), Vec3::new(0.0, 0.5, z), color);
+}
+
+#[test]
+fn shapes_are_so_many_lines_and_triangles() {
+    let gpu = Gpu::headless().unwrap();
+    let mut gizmos = Gizmos::new(&gpu, Format::Rgba8, None, 1).unwrap();
+    let (origin, one) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    gizmos.line(origin, one, Color::white());
+    assert_eq(gizmos.vertex_count(), 2);
+    gizmos.begin();
+    assert_eq(gizmos.vertex_count(), 0);
+    gizmos.path([origin, one, Vec3::new(2.0, 0.0, 0.0)].as_slice(), Color::white());
+    assert_eq(gizmos.vertex_count(), 4);
+    gizmos.begin();
+    gizmos.cuboid(origin, one, Color::white());
+    gizmos.cuboid_turned(origin, Quat::from_rotation_y(1.0), one, Color::white());
+    gizmos.bounds(origin, one, Color::white());
+    assert_eq(gizmos.vertex_count(), 72);
+    gizmos.begin();
+    gizmos.solid_cuboid(origin, one, Color::white());
+    assert_eq(gizmos.vertex_count(), 36);
+    gizmos.begin();
+    gizmos.circle(origin, Vec3::new(0.0, 1.0, 0.0), 1.0, Color::white());
+    assert_eq(gizmos.vertex_count(), 64);
+    gizmos.sphere(origin, 1.0, Color::white());
+    assert_eq(gizmos.vertex_count(), 256);
+    gizmos.begin();
+    gizmos.grid(10, 1.0, Color::white(), Color::white());
+    assert_eq(gizmos.vertex_count(), 44);
+    gizmos.axes(origin, Quat::IDENTITY, 1.0);
+    gizmos.cross(origin, 1.0, Color::white());
+    gizmos.arrow(origin, one, Color::white());
+    assert_eq(gizmos.vertex_count(), 44 + 6 + 6 + 10);
+}
+
+#[test]
+fn a_solid_and_a_line_are_drawn_where_the_camera_sees_them() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let mut gizmos = Gizmos::new(&gpu, Format::Rgba8, None, 1).unwrap();
+    cover(&mut gizmos, 0.5, Color::rgb(255, 0, 0));
+    // along the middle of the row of pixels 8 from the top
+    let y = 1.0 - 8.5 / 32.0;
+    gizmos.line(Vec3::new(-1.0, y, 0.5), Vec3::new(1.0, y, 0.5), Color::rgb(0, 255, 0));
+    let texels = show(&gpu, &mut gizmos, &target, None, Mat4::IDENTITY);
+    assert_eq(gizmos.vertex_count(), 0);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 4, 60), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 20, 8), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 20, 12), (0, 0, 0));
+
+    // a camera that looks at the origin from along z sees a ball there in its middle
+    let clip_from_world = Mat4::perspective_rh(1.0, 1.0, 0.1, 100.0) * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+    gizmos.begin();
+    gizmos.solid_sphere(Vec3::new(0.0, 0.0, 0.0), 1.0, Color::rgb(0, 0, 255));
+    gizmos.solid_cuboid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), Color::white());
+    let texels = show(&gpu, &mut gizmos, &target, None, clip_from_world);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 4, 4), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 60, 32), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn what_is_nearer_hides_what_is_behind_unless_it_is_seen_through() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let depth = gpu.texture(&TextureDesc::depth(64, 64));
+    let mut gizmos = Gizmos::new(&gpu, Format::Rgba8, Some(Format::Depth24), 1).unwrap();
+    cover(&mut gizmos, 0.2, Color::rgb(255, 0, 0));
+    cover(&mut gizmos, 0.8, Color::rgb(0, 255, 0));
+    let texels = show(&gpu, &mut gizmos, &target, Some(&depth), Mat4::IDENTITY);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+
+    gizmos.begin();
+    cover(&mut gizmos, 0.2, Color::rgb(255, 0, 0));
+    gizmos.set_xray(true);
+    cover(&mut gizmos, 0.8, Color::rgb(0, 255, 0));
+    gizmos.set_xray(false);
+    // and what comes after hides behind things again
+    cover(&mut gizmos, 0.9, Color::rgb(0, 0, 255));
+    let texels = show(&gpu, &mut gizmos, &target, Some(&depth), Mat4::IDENTITY);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn two_cameras_are_two_flushes_of_one_frame() {
+    let gpu = Gpu::headless().unwrap();
+    let left = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let right = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let mut gizmos = Gizmos::new(&gpu, Format::Rgba8, None, 1).unwrap();
+    gizmos.begin();
+    cover(&mut gizmos, 0.5, Color::rgb(255, 0, 0));
+    let one = show(&gpu, &mut gizmos, &left, None, Mat4::IDENTITY);
+    // the second camera sees its own things, moved half the view to the right
+    cover(&mut gizmos, 0.5, Color::rgb(0, 255, 0));
+    let two = show(&gpu, &mut gizmos, &right, None, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)));
+    assert_eq(at(one.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(at(two.as_slice(), 48, 32), (0, 255, 0));
+    assert_eq(at(two.as_slice(), 14, 40), (0, 0, 0));
+    // colours for a target that holds linear light are decoded
+    let hdr = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8Srgb));
+    let mut linear = Gizmos::new(&gpu, Format::Rgba8Srgb, None, 1).unwrap();
+    cover(&mut linear, 0.5, Color::rgb(200, 80, 40));
+    let texels = show(&gpu, &mut linear, &hdr, None, Mat4::IDENTITY);
+    let (r, g, b) = at(texels.as_slice(), 32, 32);
+    assert(r >= 198 && r <= 202 && g >= 78 && g <= 82 && b >= 38 && b <= 42);
+    assert_eq(gpu.error_count(), 0);
+}

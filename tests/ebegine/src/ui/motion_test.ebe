@@ -1,0 +1,325 @@
+// What the retained UI adds for games ported from bevy_hui: properties animated with
+// curves and delays, nodes scaled and turned with what is in them (and pointed at where
+// they are drawn), hovered and held scales and tints, box shadows, outlines, skins drawn by
+// shape programs and pictures named in packed atlases.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{Blend, Gpu};
+use ebegine::input::Input;
+use ebegine::kit::{Ease, PackedAtlas, PackedRect};
+use ebegine::shader::Library;
+use ebegine::ui::{BoxShadow, Event, Image, Look, Paint, Prop, Tree};
+use gfx_core::{Color, Rect};
+use sdl3::Event as Sdl;
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+#[test]
+fn properties_move_along_their_curve_after_their_delay() {
+    let mut s = Stage::new();
+    let screen = s.tree.screen();
+    let panel = s.tree.panel(screen, css("width: 100px; height: 100px"), Paint::flat(Color::white()));
+    s.tree.animate(panel, Prop::Opacity(0.0), 1.0, Ease::Linear, 0.5);
+    s.tree.animate(panel, Prop::Offset(Vec2::new(100.0, 0.0)), 1.0, Ease::CubicOut, 0.0);
+    // 30 frames: half a second
+    for _ in 0..30 {
+        s.idle();
+    }
+    assert(near(s.tree.opacity(panel), 1.0), "the delay holds it");
+    let cubic_out_half = 1.0 - 0.5 * 0.5 * 0.5;
+    assert((s.tree.offset(panel).x - 100.0 * cubic_out_half).abs() < 1.0);
+    for _ in 0..30 {
+        s.idle();
+    }
+    assert((s.tree.opacity(panel) - 0.5).abs() < 0.03);
+    assert(near(s.tree.offset(panel).x, 100.0));
+    for _ in 0..40 {
+        s.idle();
+    }
+    assert(near(s.tree.opacity(panel), 0.0));
+    assert(!s.tree.is_animating(panel));
+}
+
+#[test]
+fn a_new_animation_of_a_property_takes_over_from_where_it_is() {
+    let mut s = Stage::new();
+    let screen = s.tree.screen();
+    let panel = s.tree.panel(screen, css("width: 10px; height: 10px"), Paint::none());
+    s.tree.animate(panel, Prop::Scale(Vec2::new(3.0, 3.0)), 1.0, Ease::Linear, 0.0);
+    for _ in 0..30 {
+        s.idle();
+    }
+    let halfway = s.tree.scale(panel).x;
+    assert((halfway - 2.0).abs() < 0.05);
+    s.tree.animate(panel, Prop::Scale(Vec2::new(1.0, 1.0)), 0.5, Ease::Linear, 0.0);
+    s.idle();
+    assert(s.tree.scale(panel).x < halfway && s.tree.scale(panel).x > 1.5);
+}
+
+#[test]
+fn with_motion_reduced_animations_take_their_values_at_once() {
+    let mut s = Stage::new();
+    let screen = s.tree.screen();
+    let panel = s.tree.panel(screen, css("width: 10px; height: 10px"), Paint::none());
+    s.tree.animate(panel, Prop::Rotation(1.0), 2.0, Ease::Linear, 0.0);
+    s.tree.set_reduce_motion(true);
+    assert(near(s.tree.rotation(panel), 1.0));
+    s.tree.animate(panel, Prop::Offset(Vec2::new(5.0, 6.0)), 2.0, Ease::BackOut, 1.0);
+    assert(near(s.tree.offset(panel).y, 6.0));
+    assert(!s.tree.is_animating(panel));
+}
+
+#[test]
+fn a_scaled_node_carries_its_children_and_is_pointed_at_where_it_is_drawn() {
+    let mut s = Stage::new();
+    let screen = s.tree.add_screen(css("width: 100%; height: 100%; padding: 100px"));
+    let card = s.tree.button_with(screen, css("width: 100px; height: 100px; padding: 25px"), Paint::flat(Color::white()));
+    let inner = s.tree.panel(card, css("width: 50px; height: 50px"), Paint::flat(Color::black()));
+    s.tree.set_prop(card, Prop::Scale(Vec2::new(2.0, 2.0)));
+    s.idle();
+    // the card stands from 100 to 200, its middle at 150: drawn from 50 to 250
+    let drawn = s.tree.drawn_rect(card);
+    assert(near(drawn.x, 50.0) && near(drawn.width, 200.0));
+    let child = s.tree.drawn_rect(inner);
+    assert(near(child.x, 100.0) && near(child.width, 100.0));
+    // a click at 60, 60 is outside the laid-out card but on the drawn one
+    let events = s.click(60.0, 60.0);
+    assert(Tree::happened(events.as_slice(), card, Event::Clicked));
+    // moved 300 units right, a click where the layout puts it misses
+    s.tree.set_prop(card, Prop::Scale(Vec2::new(1.0, 1.0)));
+    s.tree.set_prop(card, Prop::Offset(Vec2::new(300.0, 0.0)));
+    s.idle();
+    let missed = s.click(150.0, 150.0);
+    assert(!Tree::happened(missed.as_slice(), card, Event::Clicked));
+    let hit = s.click(450.0, 150.0);
+    assert(Tree::happened(hit.as_slice(), card, Event::Clicked));
+}
+
+#[test]
+fn a_moved_node_stays_cut_to_where_its_ancestors_are_drawn() {
+    let mut s = Stage::new();
+    let screen = s.tree.add_screen(css("width: 100%; height: 100%; padding: 100px"));
+    let frame = s.tree.panel(screen, css("width: 100px; height: 100px; overflow: hidden"), Paint::flat(Color::white()));
+    let band = s.tree.panel(frame, css("width: 40px; height: 100px"), Paint::flat(Color::black()));
+    let half = s.tree.panel(band, css("width: 20px; height: 100px"), Paint::flat(Color::white()));
+    s.tree.set_prop(band, Prop::Offset(Vec2::new(80.0, 0.0)));
+    s.tree.set_prop(band, Prop::Rotation(0.5));
+    s.idle();
+    // the band has moved and turned; the frame that cuts it has not
+    let cut = s.tree.drawn_clip(band).unwrap();
+    assert(near(cut.x, 100.0) && near(cut.y, 100.0) && near(cut.width, 100.0) && near(cut.height, 100.0));
+    assert(s.tree.drawn_clip(frame).is_none());
+    // and so are the band's own children
+    let cut = s.tree.drawn_clip(half).unwrap();
+    assert(near(cut.x, 100.0) && near(cut.y, 100.0) && near(cut.width, 100.0) && near(cut.height, 100.0));
+    // a frame that is itself moved takes the cut with it
+    s.tree.set_prop(frame, Prop::Offset(Vec2::new(0.0, 50.0)));
+    s.idle();
+    let cut = s.tree.drawn_clip(band).unwrap();
+    assert(near(cut.x, 100.0) && near(cut.y, 150.0));
+}
+
+#[test]
+fn hovered_and_held_scales_fade_with_the_transition() {
+    let mut s = Stage::new();
+    let screen = s.tree.add_screen(css("width: 100%; height: 100%; padding: 100px"));
+    let b = s.tree.button_with(screen, css("width: 100px; height: 100px"), Paint::flat(Color::white()));
+    s.tree.set_state_scale(b, 1.2, 0.9);
+    s.tree.set_transition(b, 0.5, Ease::Linear);
+    s.move_to(150.0, 150.0);
+    for _ in 0..14 {
+        s.move_to(150.0, 150.0);
+    }
+    // a quarter of a second of a half-second transition
+    let w = s.tree.drawn_rect(b).width;
+    assert(w > 105.0 && w < 115.0);
+    for _ in 0..30 {
+        s.move_to(150.0, 150.0);
+    }
+    assert(near(s.tree.drawn_rect(b).width, 120.0));
+}
+
+#[test]
+fn shadows_outlines_and_animated_backgrounds_are_drawn() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut tree = Tree::for_ui(&ui);
+    let screen = tree.add_screen(css("width: 100%; height: 100%; padding: 16px"));
+    let paint = Paint::flat(Color::rgb(0, 0, 255)).with_shadow(BoxShadow::new(Color::rgb(255, 0, 0), Vec2::new(8.0, 8.0), 2.0)).with_outline(2.0, 2.0, Color::rgb(0, 255, 0));
+    let panel = tree.panel(screen, css("width: 24px; height: 24px"), paint);
+    let input = Input::new();
+    tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let texels = ui_show(&gpu, &mut ui, &target);
+    let t = texels.as_slice();
+    assert(ui_close(ui_at(t, 28, 28), (0, 0, 255)), "the panel");
+    assert(ui_at(t, 44, 44).0 > 200 && ui_at(t, 44, 44).2 < 60, "the shadow below and right");
+    // the outline: 2 units out from the panel's left edge at 16, 2 wide
+    assert(ui_at(t, 13, 28).1 > 200, "the outline");
+    assert(ui_close(ui_at(t, 15, 28), (0, 0, 0)), "its offset");
+    tree.animate(panel, Prop::Background(Color::rgb(255, 255, 0)), 0.1, Ease::Linear, 0.0);
+    for _ in 0..10 {
+        tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    }
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let later = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(later.as_slice(), 28, 28), (255, 255, 0)), "the background animated");
+    assert_eq(gpu.error_count(), 0);
+}
+
+/// A skin: a box as wide as its first parameter says, in its fill colour.
+const HALF_SKIN: str = "
+fn shape_sdf(s: Shape2d) -> f32 {
+    return sd_box(s.p, vec2f(s.half.x * s.params.x, s.half.y));
+}
+
+fn shape_fill(s: Shape2d, d: f32) -> vec4f {
+    return s.color;
+}
+";
+
+#[test]
+fn a_skinned_node_is_drawn_by_its_shape_program_in_its_hovered_tint() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut library = Library::new();
+    library.add("half_skin", HALF_SKIN);
+    let program = ui.draw.shape_program(&gpu, &mut library, "half_skin", 0, 0).unwrap();
+    let mut tree = Tree::for_ui(&ui);
+    let screen = tree.add_screen(css("width: 100%; height: 100%; padding-left: 16px"));
+    let paint = Paint::flat(Color::rgb(255, 0, 0)).with_hover(Look::flat(Color::rgb(0, 255, 0))).skinned(program, Vec4::new(0.5, 0.0, 0.0, 0.0), Color::white());
+    // from 16 to 64: the skin half as wide, from 28 to 52
+    let b = tree.button_with(screen, css("width: 48px; height: 64px"), paint);
+    let mut input = Input::new();
+    input.begin_frame(64, 64, 1.0);
+    tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(texels.as_slice(), 40, 32), (255, 0, 0)), "the skin's middle");
+    assert(ui_close(ui_at(texels.as_slice(), 20, 32), (0, 0, 0)), "only half its width");
+    for _ in 0..20 {
+        input.begin_frame(64, 64, 1.0);
+        input.feed(&Sdl::MouseMotion { x: 40.0, y: 32.0, xrel: 0.0, yrel: 0.0, buttons: 0, window_id: 1 });
+        tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    }
+    assert(tree.is_hovered(b));
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let hovered = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(hovered.as_slice(), 40, 32), (0, 255, 0)), "the hovered tint");
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn pictures_are_named_in_packed_atlases() {
+    let mut s = Stage::new();
+    let screen = s.tree.screen();
+    let mut atlas = PackedAtlas::new("ui.png", 256, 256);
+    atlas.add("icon_music", PackedRect { x: 10, y: 20, w: 30, h: 40 });
+    let image = Image { index: 0, width: 256, height: 256 };
+    let icon = s.tree.image_named(screen, css("width: 30px; height: 40px"), image, &atlas, "icon_music", Color::white());
+    s.idle();
+    assert(s.tree.set_image_named(icon, image, &atlas, "icon_music", Color::white()));
+    assert(!s.tree.set_image_named(icon, image, &atlas, "missing", Color::white()));
+}
+
+#[test]
+fn a_gradient_runs_across_a_box_and_a_shadow_changes_colour() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut tree = Tree::for_ui(&ui);
+    let screen = tree.add_screen(css("width: 100%; height: 100%; padding: 8px; column-gap: 8px"));
+    // red at the left to blue at the right, and green at the top to black at the bottom
+    let across = tree.panel(screen, css("width: 20px; height: 20px"), Paint::flat(Color::rgb(255, 0, 0)).with_gradient(Color::rgb(0, 0, 255), 0.0));
+    let down = tree.panel(screen, css("width: 20px; height: 20px"), Paint::flat(Color::rgb(0, 255, 0)).with_gradient(Color::rgb(0, 0, 0), f32::PI / 2.0).rounded(4.0));
+    let glow = tree.panel(screen, css("position: absolute; left: 40px; top: 40px; width: 8px; height: 8px"), Paint::flat(Color::white()).with_shadow(BoxShadow::new(Color::rgb(255, 0, 0), Vec2::new(-12.0, 0.0), 1.0)));
+    let input = Input::new();
+    tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let texels = ui_show(&gpu, &mut ui, &target);
+    let t = texels.as_slice();
+    let (left, middle, right) = (ui_at(t, 9, 18), ui_at(t, 18, 18), ui_at(t, 26, 18));
+    assert(left.0 > 220 && left.2 < 40, "red at the left: {:?}", left);
+    assert(right.0 < 40 && right.2 > 220, "blue at the right: {:?}", right);
+    assert(middle.0 > 90 && middle.0 < 170 && middle.2 > 90 && middle.2 < 170, "between in the middle: {:?}", middle);
+    assert(ui_at(t, 46, 10).1 > 200 && ui_at(t, 46, 26).1 < 60, "green at the top, dark at the bottom");
+    assert(ui_at(t, 36, 8).1 < 30 && ui_at(t, 38, 10).1 > 150, "its corner is rounded off");
+    assert(ui_at(t, 32, 44).0 > 200 && ui_at(t, 32, 44).1 < 40, "the red shadow");
+    assert_eq(tree.shadow_color(glow), Some(Color::rgb(255, 0, 0)));
+    assert_eq(tree.background(across), Some(Color::rgb(255, 0, 0)));
+    assert(tree.paint(down).gradient.is_some() && tree.shadow_color(down).is_none());
+
+    // the shadow's colour is animated, the box's other end follows its background
+    tree.animate(glow, Prop::ShadowColor(Color::rgb(0, 255, 0)), 0.1, Ease::Linear, 0.0);
+    tree.set_prop(across, Prop::Background(Color::rgb(255, 255, 255)));
+    for _ in 0..10 {
+        tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    }
+    assert_eq(tree.shadow_color(glow), Some(Color::rgb(0, 255, 0)));
+    assert_eq(tree.background(across), Some(Color::rgb(255, 255, 255)));
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let later = ui_show(&gpu, &mut ui, &target);
+    let t = later.as_slice();
+    assert(ui_at(t, 32, 44).1 > 200 && ui_at(t, 32, 44).0 < 40, "the shadow went green");
+    assert(ui_at(t, 9, 18).1 > 220, "white at the left now");
+
+    // shadows can be left out
+    tree.set_shadows(false);
+    assert(!tree.shadows());
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let without = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(without.as_slice(), 32, 44), (0, 0, 0)), "no shadow");
+    assert(ui_at(without.as_slice(), 44, 44).0 > 200, "its box is still there");
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_picture_is_cut_round_and_a_node_adds_its_light() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let white = gpu.texture_from_rgba("white", 2, 2, [255u8; 16].as_slice(), false, false);
+    let picture = ui.add_image(white.view());
+    let mut tree = Tree::for_ui(&ui);
+    let screen = tree.add_screen(css("width: 100%; height: 100%"));
+    let disc = tree.image(screen, css("position: absolute; left: 4px; top: 4px; width: 24px; height: 24px"), picture, picture.rect(), Color::rgb(255, 0, 0));
+    let square = tree.image(screen, css("position: absolute; left: 36px; top: 4px; width: 24px; height: 24px"), picture, picture.rect(), Color::rgb(255, 0, 0));
+    tree.set_image_radius_percent(disc, 50.0);
+    assert_eq(tree.image_tint(square), Some(Color::rgb(255, 0, 0)));
+    // two boxes over each other: the upper one adds its green to the lower one's red
+    tree.panel(screen, css("position: absolute; left: 4px; top: 36px; width: 24px; height: 24px"), Paint::flat(Color::rgb(200, 0, 0)));
+    let light = tree.panel(screen, css("position: absolute; left: 16px; top: 36px; width: 24px; height: 24px"), Paint::flat(Color::rgb(0, 200, 0)));
+    tree.set_blend(light, Some(Blend::Additive));
+    assert(tree.blend(light).is_some() && tree.blend(screen).is_none());
+    let after = tree.panel(screen, css("position: absolute; left: 44px; top: 36px; width: 16px; height: 24px"), Paint::flat(Color::rgba(0, 0, 255, 128)));
+    let input = Input::new();
+    tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let texels = ui_show(&gpu, &mut ui, &target);
+    let t = texels.as_slice();
+    assert(ui_at(t, 16, 16).0 > 220, "the middle of the disc");
+    assert(ui_at(t, 16, 6).0 > 220 && ui_at(t, 6, 16).0 > 220, "its top and its side");
+    assert(ui_at(t, 5, 5).0 < 20 && ui_at(t, 26, 26).0 < 20, "its corners are cut off: {:?}", ui_at(t, 5, 5));
+    assert(ui_at(t, 37, 5).0 > 220 && ui_at(t, 58, 26).0 > 220, "the square keeps its corners");
+    let both = ui_at(t, 22, 48);
+    assert(both.0 > 180 && both.1 > 180, "red and green added: {:?}", both);
+    assert(ui_at(t, 34, 48).1 > 180 && ui_at(t, 34, 48).0 < 20, "green alone");
+    // what comes after mixes as usual again
+    let usual = ui_at(t, 52, 48);
+    assert(usual.2 > 100 && usual.2 < 150, "half a blue: {:?}", usual);
+    let _ = after;
+    tree.set_image_radius(square, 12.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let rounded = ui_show(&gpu, &mut ui, &target);
+    assert(ui_at(rounded.as_slice(), 37, 5).0 < 20, "the square is a disc too now");
+    assert_eq(gpu.error_count(), 0);
+}

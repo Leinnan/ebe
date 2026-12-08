@@ -1,0 +1,229 @@
+use core::fs;
+use core::math3d::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
+
+const GREENMAN: str = "../../vendor/ebegine/examples/model/assets/greenman.glb";
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.0e-5
+}
+
+fn near3(a: Vec3, b: Vec3) -> bool {
+    near(a.x, b.x) && near(a.y, b.y) && near(a.z, b.z)
+}
+
+// a file with one of nearly everything the writer writes
+fn built() -> Vec<u8> {
+    let mut w = Writer::new("writer test");
+    let png: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(png.as_slice());
+    let image = w.image(&Image { name: String::from("dot"), mime_type: String::from("image/png"), bytes, uri: String::new() });
+    let sampler = w.sampler(&Sampler { mag_filter: 9728, min_filter: 9728, wrap_s: 33071, wrap_t: 33071 });
+    let texture = w.texture(&Texture { image: Some(image), sampler: Some(sampler) });
+    let far = w.texture_of_uri("wall", "image/ktx2", "textures/wall.ktx2");
+    let mut base = TextureRef::of(texture);
+    base.offset = Vec2::new(0.5, 0.0);
+    base.scale = Vec2::new(2.0, 2.0);
+    let mut glow = Material::new("glow");
+    glow.base_color = Vec4::new(1.0, 0.5, 0.25, 1.0);
+    glow.base_color_texture = Some(base);
+    glow.normal_texture = Some(TextureRef::of(far));
+    glow.normal_scale = 0.5;
+    glow.emissive = Vec3::new(3.0, 1.5, 0.0);
+    glow.specular = 0.5;
+    glow.metallic = 0.0;
+    glow.roughness = 0.75;
+    glow.alpha_mode = AlphaMode::Mask;
+    glow.alpha_cutoff = 0.25;
+    glow.double_sided = true;
+    let material = w.material(&glow);
+    w.extras(Part::Material, material, "{\"kind\":\"lamp\"}");
+    w.extension(material, "EBE_test", "{\"x\":1}");
+    let mut p = Primitive::new();
+    p.positions = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 0.0)].as_slice().to_vec();
+    p.normals = [Vec3::Z, Vec3::Z, Vec3::Z].as_slice().to_vec();
+    p.uvs = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)].as_slice().to_vec();
+    p.colors = [Vec4::ONE, Vec4::new(1.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 1.0, 0.0, 0.5)].as_slice().to_vec();
+    p.joints = [[0u16, 1, 0, 0], [1u16, 0, 0, 0], [0u16, 0, 0, 0]].as_slice().to_vec();
+    p.weights = [Vec4::new(0.5, 0.5, 0.0, 0.0), Vec4::X, Vec4::X].as_slice().to_vec();
+    p.indices = [0u32, 1, 2].as_slice().to_vec();
+    p.material = Some(material);
+    p.targets.push(MorphTarget { positions: [Vec3::ZERO, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)].as_slice().to_vec(), normals: Vec::new() });
+    let mut mesh = Mesh::new("tri");
+    mesh.primitives.push(p);
+    mesh.weights = [0.25f32].as_slice().to_vec();
+    let m = w.mesh(&mesh);
+    let mut bone = Node::new("bone");
+    bone.local = Transform { translation: Vec3::new(0.0, 1.0, 0.0), rotation: Quat::IDENTITY, scale: Vec3::ONE };
+    let child = w.node(&bone);
+    let mut root = Node::new("root \"one\"");
+    root.children = [child].as_slice().to_vec();
+    root.mesh = Some(m);
+    root.skin = Some(0);
+    root.local = Transform { translation: Vec3::ZERO, rotation: Quat::from_rotation_y(1.0), scale: Vec3::splat(2.0) };
+    let top = w.node(&root);
+    w.extras(Part::Node, top, "{\"spawn\":true}");
+    w.skin(&Skin { name: String::from("rig"), joints: [top, child].as_slice().to_vec(), inverse_bind: [Mat4::IDENTITY, Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0))].as_slice().to_vec(), skeleton: Some(top) });
+    let turn = Channel { node: child, path: Path::Rotation, times: [0.0f32, 1.0].as_slice().to_vec(), values: [Quat::IDENTITY.to_vec4(), Quat::from_rotation_y(0.5).to_vec4()].as_slice().to_vec(), step: false, weights: Vec::new() };
+    let morph = Channel { node: top, path: Path::Weights, times: [0.0f32, 0.5, 1.0].as_slice().to_vec(), values: Vec::new(), step: true, weights: [0.0f32, 1.0, 0.0].as_slice().to_vec() };
+    let slide = Channel { node: top, path: Path::Translation, times: [0.0f32, 2.0].as_slice().to_vec(), values: [Vec4::ZERO, Vec4::new(1.0, 2.0, 3.0, 0.0)].as_slice().to_vec(), step: false, weights: Vec::new() };
+    w.animation(&Animation { name: String::from("wave"), channels: [turn, morph, slide].as_slice().to_vec(), duration: 2.0 });
+    w.scene("scene", [top].as_slice());
+    w.to_glb()
+}
+
+#[test]
+fn what_the_writer_writes_reads_back() {
+    let doc = Document::from_glb(built().as_slice()).unwrap();
+    // the KTX2 image is in a file a .glb cannot open: it reads empty
+    assert_eq(doc.images.len(), 2);
+    assert_eq(doc.images[0].bytes.len(), 8);
+    assert_eq(doc.images[0].mime_type.as_str(), "image/png");
+    assert_eq(doc.samplers[0].wrap_s, 33071);
+    assert_eq(doc.textures.len(), 2);
+    assert_eq(doc.roots.len(), 1);
+    let root = &doc.nodes[doc.roots[0]];
+    assert_eq(root.name.as_str(), "root \"one\"");
+    assert_eq(root.children.len(), 1);
+    assert(near3(root.local.scale, Vec3::splat(2.0)));
+    assert(near(root.local.rotation.y, Quat::from_rotation_y(1.0).y));
+    assert(near3(doc.nodes[root.children[0]].local.translation, Vec3::Y));
+
+    let mat = &doc.materials[0];
+    assert_eq(mat.name.as_str(), "glow");
+    // a colour brighter than 1 goes out as a colour and a strength, and comes back whole
+    assert(near3(mat.emissive, Vec3::new(3.0, 1.5, 0.0)));
+    assert(near(mat.specular, 0.5));
+    assert(near(mat.roughness, 0.75));
+    assert(near(mat.normal_scale, 0.5));
+    assert(near(mat.alpha_cutoff, 0.25));
+    assert(mat.double_sided);
+    let base = mat.base_color_texture.unwrap();
+    assert(near(base.offset.x, 0.5) && near(base.scale.y, 2.0));
+    assert_eq(mat.normal_texture.unwrap().texture, 1);
+
+    let mesh = &doc.meshes[0];
+    assert_eq(mesh.weights.len(), 1);
+    let p = &mesh.primitives[0];
+    assert_eq(p.positions.len(), 3);
+    assert(near3(p.positions[2], Vec3::new(0.0, 2.0, 0.0)));
+    assert_eq(p.indices.as_slice(), [0u32, 1, 2].as_slice());
+    assert(near(p.colors[2].w, 0.5));
+    assert_eq(p.joints[0][1], 1);
+    assert(near(p.weights[0].y, 0.5));
+    assert_eq(p.material, Some(0));
+    assert_eq(p.targets.len(), 1);
+    assert(near3(p.targets[0].positions[2], Vec3::Y));
+
+    let skin = &doc.skins[0];
+    assert_eq(skin.joints.len(), 2);
+    assert(near(skin.inverse_bind[1].w_axis.y, -1.0));
+    let anim = &doc.animations[0];
+    assert_eq(anim.name.as_str(), "wave");
+    assert_eq(anim.channels.len(), 3);
+    assert(near(anim.duration, 2.0));
+    assert(anim.channels[1].step);
+    assert_eq(anim.channels[1].weights.len(), 3);
+    assert(near(anim.channels[2].values[1].z, 3.0));
+}
+
+#[test]
+fn the_json_keeps_extras_and_extensions() {
+    let (json, bin) = glb_parts(built().as_slice()).unwrap();
+    assert(json.as_str().contains("\"extras\":{\"kind\":\"lamp\"}"));
+    assert(json.as_str().contains("\"extras\":{\"spawn\":true}"));
+    assert(json.as_str().contains("\"EBE_test\":{\"x\":1}"));
+    assert(json.as_str().contains("KHR_materials_emissive_strength"));
+    assert(json.as_str().contains("KHR_texture_transform"));
+    assert(json.as_str().contains("\"uri\":\"textures/wall.ktx2\""));
+    // an image that was not read goes out as the file it names
+    let mut w = Writer::new("writer test");
+    w.image(&Image { name: String::from("bark"), mime_type: String::from("image/png"), bytes: Vec::new(), uri: String::from("textures/bark.png") });
+    let (unread, _) = w.to_gltf("");
+    assert(unread.as_str().contains("\"uri\":\"textures/bark.png\""));
+    assert(!unread.as_str().contains("bufferView"));
+    // put back together, the file reads the same
+    let again = glb_of(json.as_str(), bin.as_slice());
+    assert_eq(again.len() % 4, 0);
+    assert(Document::from_glb(again.as_slice()).is_ok());
+    assert(glb_parts([1u8, 2, 3].as_slice()).is_err());
+}
+
+#[test]
+fn a_file_read_and_written_again_reads_the_same() {
+    let Ok(bytes) = fs::read(GREENMAN) else { return };
+    let first = Document::from_glb(bytes.as_slice()).unwrap();
+    let second = Document::from_glb(first.to_glb("writer test").as_slice()).unwrap();
+    assert_eq(second.nodes.len(), first.nodes.len());
+    assert_eq(second.meshes.len(), first.meshes.len());
+    assert_eq(second.materials.len(), first.materials.len());
+    assert_eq(second.images.len(), first.images.len());
+    assert_eq(second.skins.len(), first.skins.len());
+    assert_eq(second.animations.len(), first.animations.len());
+    assert_eq(second.roots.as_slice(), first.roots.as_slice());
+    for i in 0..first.meshes.len() {
+        for k in 0..first.meshes[i].primitives.len() {
+            let (a, b) = (&first.meshes[i].primitives[k], &second.meshes[i].primitives[k]);
+            assert_eq(b.positions.len(), a.positions.len());
+            assert_eq(b.indices.as_slice(), a.indices.as_slice());
+            assert_eq(b.joints.len(), a.joints.len());
+            for v in 0..a.positions.len() {
+                assert(near3(a.positions[v], b.positions[v]));
+            }
+        }
+    }
+    for i in 0..first.materials.len() {
+        assert(near3(first.materials[i].emissive, second.materials[i].emissive));
+        assert_eq(first.materials[i].base_color, second.materials[i].base_color);
+    }
+    for i in 0..first.animations.len() {
+        assert_eq(second.animations[i].channels.len(), first.animations[i].channels.len());
+        assert(near(second.animations[i].duration, first.animations[i].duration));
+    }
+    for i in 0..first.images.len() {
+        assert_eq(second.images[i].bytes.as_slice(), first.images[i].bytes.as_slice());
+    }
+}
+
+#[test]
+fn textures_of_files_share_a_repeating_sampler_and_keep_their_files() {
+    let mut w = Writer::new("writer test");
+    let clamp = w.sampler(&Sampler { mag_filter: 9729, min_filter: 9729, wrap_s: 33071, wrap_t: 33071 });
+    let a = w.texture_of_uri("wall", "image/png", "tex/wall.png");
+    let b = w.texture_of_uri("roof", "image/png", "tex/roof.png");
+    let mut p = Primitive::new();
+    p.positions = [Vec3::ZERO, Vec3::X, Vec3::Y].as_slice().to_vec();
+    let mut m = Material::new("both");
+    m.base_color_texture = Some(TextureRef::of(a));
+    m.emissive_texture = Some(TextureRef::of(b));
+    let material = w.material(&m);
+    p.material = Some(material);
+    let mut mesh = Mesh::new("tri");
+    mesh.primitives.push(p);
+    let mesh = w.mesh(&mesh);
+    let mut node = Node::new("tri");
+    node.mesh = Some(mesh);
+    let root = w.node(&node);
+    w.scene("scene", [root].as_slice());
+    let doc = Document::from_glb(w.to_glb().as_slice()).unwrap();
+    // the clamp sampler stays the first; both textures repeat
+    assert_eq(clamp, 0);
+    assert_eq(doc.samplers.len(), 2);
+    assert_eq(doc.textures[a].sampler, Some(1));
+    assert_eq(doc.textures[b].sampler, Some(1));
+    assert_eq(doc.samplers[1].wrap_s, 10497);
+    // the files are not beside the test: no bytes, but the files they name are kept
+    assert(doc.images[0].bytes.is_empty());
+    assert_eq(doc.images[0].uri.as_str(), "tex/wall.png");
+    let (json, _) = glb_parts(doc.to_glb("writer test").as_slice()).unwrap();
+    assert(json.as_str().contains("\"uri\":\"tex/wall.png\"") && json.as_str().contains("\"uri\":\"tex/roof.png\""));
+}
+
+#[test]
+fn an_image_in_a_data_uri_is_read() {
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"name\":\"dot\",\"uri\":\"data:image/png;base64,AQID\"}]}";
+    let doc = Document::from_glb(glb_of(json, Vec::new().as_slice()).as_slice()).unwrap();
+    assert_eq(doc.images[0].bytes.as_slice(), [1u8, 2, 3].as_slice());
+    assert_eq(doc.images[0].mime_type.as_str(), "image/png");
+    assert(doc.images[0].uri.is_empty());
+}

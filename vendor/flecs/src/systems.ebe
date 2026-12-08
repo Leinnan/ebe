@@ -1,0 +1,176 @@
+/// A system registered in a world's update pipeline.
+#[copy]
+pub struct System {
+    owner: u64,
+    id: u64,
+}
+
+/// An observer registered in a world.
+#[copy]
+pub struct Observer {
+    owner: u64,
+    id: u64,
+}
+
+/// A component or marker lifecycle event.
+#[copy]
+pub enum Event {
+    Add,
+    Set,
+    Remove,
+}
+
+struct SystemContext {
+    owner: u64,
+    terms: Vec<Term>,
+    visit: fn(&Batch),
+}
+
+struct ObserverContext {
+    owner: u64,
+    visit: fn(Entity),
+}
+
+impl World {
+    /// Configure total execution threads. The browser supports one.
+    pub fn set_threads(&mut self, threads: i32) -> Result<(), Error> {
+        self.idle()?;
+        if threads < 1 {
+            return Err(Error::InvalidThreadCount);
+        }
+        configure_threads(self.native, threads)
+    }
+
+    /// Run one update of the default pipeline. A zero delta lets Flecs measure elapsed time.
+    pub fn progress(&mut self, delta_seconds: f32) -> Result<bool, Error> {
+        self.idle()?;
+        if !delta_seconds.is_finite() || delta_seconds < 0.0 {
+            return Err(Error::InvalidDelta);
+        }
+        self.busy = true;
+        let running = unchecked { ecs_progress(self.native, delta_seconds) };
+        self.busy = false;
+        Ok(running)
+    }
+
+    /// Register an update system. A parallel callback may run simultaneously on distinct
+    /// batches. Use only its declared columns and synchronize any shared state.
+    pub fn add_system(&mut self, terms: [Term], parallel: bool, visit: fn(&Batch)) -> Result<System, Error> {
+        let native = self.native_terms(terms)?;
+        let context = SystemContext { owner: self.owner, terms: terms.to_vec(), visit };
+        let ctx = unchecked { core::alloc::<SystemContext>(1) };
+        let id = unchecked {
+            ctx.write(context);
+            ebe_flecs_system(self.native, native.ids.as_slice().ptr(), native.modes.as_slice().ptr(), terms.len() as i32, parallel, system_batch, ctx as *u8)
+        };
+        if id == 0 {
+            free_system(ctx);
+            return Err(Error::NativeFailure);
+        }
+        self.systems.insert(id, ctx);
+        Ok(System { owner: self.owner, id })
+    }
+
+    /// Remove a system and release its callback context. Returns false if already removed.
+    pub fn remove_system(&mut self, system: System) -> Result<bool, Error> {
+        self.idle()?;
+        self.owns(system.owner)?;
+        if let Some(ctx) = self.systems.remove(&system.id) {
+            unchecked {
+                ecs_delete(self.native, system.id);
+            }
+            free_system(ctx);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Register a component event observer. The callback receives the affected entity.
+    /// A write through a query column does not fire a Set event.
+    pub fn observe<T>(&mut self, component: Component<T>, event: Event, visit: fn(Entity)) -> Result<Observer, Error> {
+        self.add_observer(component.owner, component.id, event, visit)
+    }
+
+    /// Register a marker observer for the Add or Remove event.
+    pub fn observe_tag(&mut self, tag: Tag, event: Event, visit: fn(Entity)) -> Result<Observer, Error> {
+        if event == Event::Set {
+            return Err(Error::InvalidComponent);
+        }
+        self.add_observer(tag.owner, tag.id, event, visit)
+    }
+
+    fn add_observer(&mut self, owner: u64, component: u64, event: Event, visit: fn(Entity)) -> Result<Observer, Error> {
+        self.idle()?;
+        self.owns(owner)?;
+        let event_id = match event { Event::Add => 0, Event::Set => 1, Event::Remove => 2 };
+        let ctx = unchecked { core::alloc::<ObserverContext>(1) };
+        let id = unchecked {
+            ctx.write(ObserverContext { owner: self.owner, visit });
+            ebe_flecs_observer(self.native, component, event_id, observer_batch, ctx as *u8)
+        };
+        if id == 0 {
+            free_observer(ctx);
+            return Err(Error::NativeFailure);
+        }
+        self.observers.insert(id, ctx);
+        Ok(Observer { owner: self.owner, id })
+    }
+
+    /// Remove an observer. Returns false if it was already removed.
+    pub fn remove_observer(&mut self, observer: Observer) -> Result<bool, Error> {
+        self.idle()?;
+        self.owns(observer.owner)?;
+        if let Some(ctx) = self.observers.remove(&observer.id) {
+            unchecked {
+                ecs_delete(self.native, observer.id);
+            }
+            free_observer(ctx);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn configure_threads(_world: *u8, threads: i32) -> Result<(), Error> {
+    if threads > 1 { Err(Error::ThreadingUnavailable) } else { Ok(()) }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn configure_threads(world: *u8, threads: i32) -> Result<(), Error> {
+    unchecked {
+        ecs_set_threads(world, threads);
+    }
+    Ok(())
+}
+
+fn system_batch(iter: *u8) {
+    let context = unchecked { &*(ebe_flecs_context(iter) as *SystemContext) };
+    let batch = Batch::new(iter, context.owner, context.terms.as_slice());
+    (context.visit)(&batch);
+}
+
+fn observer_batch(iter: *u8) {
+    let context = unchecked { &*(ebe_flecs_context(iter) as *ObserverContext) };
+    unchecked {
+        let count = ebe_flecs_batch_len(iter) as usize;
+        let entities = ebe_flecs_batch_entities(iter);
+        for i in 0..count {
+            (context.visit)(Entity { owner: context.owner, id: entities.add(i).read() });
+        }
+    }
+}
+
+fn free_system(ctx: *SystemContext) {
+    unchecked {
+        let context = ctx.read();
+        core::dealloc(ctx);
+        let _ = context;
+    }
+}
+
+fn free_observer(ctx: *ObserverContext) {
+    unchecked {
+        core::dealloc(ctx);
+    }
+}

@@ -1,0 +1,194 @@
+//! Two skinned glTF characters. The left one plays the file's clips, blending from idle to
+//! walking and back, and is skinned on the CPU. The right one is posed by the program: the idle
+//! clip, then the upper body turned and an arm raised on top of it, and is skinned on the GPU by
+//! a shader; its skeleton is drawn over it. The model is assets/greenman.glb (CC0, see
+//! assets/LICENSE.md). Run it from this directory so it finds the file.
+//!
+//! `skinned --screenshot shot.png` saves the 120th frame and quits.
+
+use raylib;
+use raylib::{Camera3D, Color, Model, ModelAnimation, Quaternion, Shader, Vector3};
+
+const MODEL: str = "assets/greenman.glb";
+
+fn main(args: Vec<String>) {
+    let screenshot = if args.len() > 2 && args[1].as_str() == "--screenshot" { Some(args[2].clone()) } else { None };
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::set_config_flags(raylib::FLAG_MSAA_4X_HINT | raylib::FLAG_VSYNC_HINT);
+    raylib::init_window(960, 600, "Skinned");
+    raylib::set_target_fps(60);
+
+    // two copies, as each model has a pose of its own
+    let played = raylib::load_model(MODEL).unwrap();
+    let mut posed = raylib::load_model(MODEL).unwrap();
+    let clips = raylib::load_model_animations(MODEL).unwrap();
+    let idle = find_clip(clips.as_slice(), "1_idle");
+    let walk = find_clip(clips.as_slice(), "2_move");
+
+    // the lit shader does not skin, so raylib skins `played` on the CPU; the skinning one
+    // takes the bone matrices and skins `posed` on the GPU
+    let lit = raylib::load_shader_from_memory(Some(glsl(LIT_VS).as_str()), Some(glsl(LIT_FS).as_str())).unwrap();
+    let skinning = raylib::load_shader_from_memory(Some(glsl(SKINNING_VS).as_str()), Some(glsl(LIT_FS).as_str())).unwrap();
+    use_shader(played, lit);
+    use_shader(posed, skinning);
+
+    let torso = posed.find_bone("body_up").unwrap();
+    let arm = posed.find_bone("hand_R").unwrap();
+
+    let mut frame = 0;
+    while !raylib::window_should_close() {
+        let t = raylib::time() as f32;
+        // the clips are sampled at 60 frames a second
+        let clip_frame = t * 60.0;
+
+        // left: from idle to walking and back, every four seconds
+        let blend = 0.5 - 0.5 * (t * 1.6).cos();
+        raylib::update_model_animation_blend(played, idle, clip_frame, walk, clip_frame, blend);
+
+        // right: the idle clip, then a procedural layer in each bone's parent space
+        posed.set_pose_from_animation(idle, clip_frame);
+        let mut pose = posed.local_pose();
+        let turn = Quaternion::from_rotation_y(0.7 * (t * 1.3).sin());
+        pose[torso as usize].rotation = turn * pose[torso as usize].rotation;
+        let wave = Quaternion::from_rotation_z(-1.2 - 0.4 * (t * 6.0).sin());
+        pose[arm as usize].rotation = wave * pose[arm as usize].rotation;
+        posed.set_local_pose(pose.as_slice());
+
+        let camera = Camera3D::perspective(Vector3::new(0.0, 2.4, 5.5), Vector3::new(0.0, 1.0, 0.0), 45.0);
+        raylib::begin_drawing();
+        raylib::clear_background(Color::hex(0x20242c));
+        raylib::begin_mode_3d(camera);
+        raylib::draw_plane(Vector3::zero(), raylib::Vector2::new(12.0, 12.0), Color::hex(0x3a4250));
+        raylib::draw_grid(12, 1.0);
+        let left = Vector3::new(-1.6, 0.0, 0.0);
+        let right = Vector3::new(1.6, 0.0, 0.0);
+        raylib::draw_model(played, left, 1.0, Color::white());
+        raylib::draw_model(posed, right, 1.0, Color::white());
+        // the skeleton over the model: draw what is batched, then the rest without depth
+        unchecked {
+            raylib::rlDrawRenderBatchActive();
+            raylib::rlDisableDepthTest();
+        }
+        draw_skeleton(posed, right);
+        raylib::end_mode_3d();
+
+        raylib::draw_text(format("clips: {} and {}, blend {}%", idle.name(), walk.name(), (blend * 100.0) as i32).as_str(), 20, 20, 20, Color::ray_white());
+        raylib::draw_text(format("{} bones; {} frames of idle; procedural torso and arm", posed.bone_count(), idle.frame_count()).as_str(), 20, 46, 20, Color::ray_white());
+        raylib::draw_text("CPU skinning", 190, 560, 20, Color::light_gray());
+        raylib::draw_text("GPU skinning", 640, 560, 20, Color::light_gray());
+        raylib::end_drawing();
+
+        frame += 1;
+        if frame == 120 {
+            if let Some(path) = &screenshot {
+                raylib::take_screenshot(path.as_str());
+                break;
+            }
+        }
+    }
+    raylib::unload_model_animations(clips);
+    raylib::unload_model(played);
+    raylib::unload_model(posed);
+    raylib::unload_shader(lit);
+    raylib::unload_shader(skinning);
+    raylib::close_window();
+}
+
+fn find_clip(clips: [ModelAnimation], name: str) -> ModelAnimation {
+    for i in 0..clips.len() {
+        if clips[i].name().as_str() == name {
+            return clips[i];
+        }
+    }
+    panic("{} has no clip `{}`", MODEL, name);
+}
+
+fn use_shader(model: Model, shader: Shader) {
+    for i in 0..model.material_count {
+        model.material(i).set_shader(shader);
+    }
+}
+
+/// A line from each bone to its parent, and a dot at each joint, with the model at `at`.
+fn draw_skeleton(model: Model, at: Vector3) {
+    for bone in 0..model.bone_count() {
+        let p = model.pose(bone).translation + at;
+        raylib::draw_sphere(p, 0.04, Color::gold());
+        let parent = model.bone_parent(bone);
+        if parent >= 0 {
+            raylib::draw_line_3d(model.pose(parent).translation + at, p, Color::yellow());
+        }
+    }
+}
+
+fn glsl(source: str) -> String {
+    let mut out = String::from(GLSL_VERSION);
+    out.push_str(source);
+    out
+}
+
+#[cfg(family = "unix", arch = "aarch64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "unix", arch = "x86_64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "windows")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(arch = "wasm32")]
+const GLSL_VERSION: str = "#version 300 es
+precision highp float;
+";
+
+const LIT_VS: str = "
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+uniform mat4 mvp;
+uniform mat4 matModel;
+out vec2 fragTexCoord;
+out vec3 fragNormal;
+
+void main() {
+    fragTexCoord = vertexTexCoord;
+    fragNormal = mat3(matModel) * vertexNormal;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+";
+
+const SKINNING_VS: str = "
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+in vec4 vertexBoneIndices;
+in vec4 vertexBoneWeights;
+uniform mat4 boneMatrices[32];
+uniform mat4 mvp;
+uniform mat4 matModel;
+out vec2 fragTexCoord;
+out vec3 fragNormal;
+
+void main() {
+    ivec4 i = ivec4(vertexBoneIndices);
+    mat4 skin = vertexBoneWeights.x * boneMatrices[i.x] + vertexBoneWeights.y * boneMatrices[i.y]
+        + vertexBoneWeights.z * boneMatrices[i.z] + vertexBoneWeights.w * boneMatrices[i.w];
+    fragTexCoord = vertexTexCoord;
+    fragNormal = mat3(matModel) * mat3(skin) * vertexNormal;
+    gl_Position = mvp * skin * vec4(vertexPosition, 1.0);
+}
+";
+
+const LIT_FS: str = "
+in vec2 fragTexCoord;
+in vec3 fragNormal;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+out vec4 finalColor;
+
+void main() {
+    vec4 base = texture(texture0, fragTexCoord) * colDiffuse;
+    float light = 0.45 + 0.55 * max(dot(normalize(fragNormal), normalize(vec3(0.4, 1.0, 0.7))), 0.0);
+    finalColor = vec4(base.rgb * light, base.a);
+}
+";

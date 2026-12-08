@@ -1,0 +1,142 @@
+//! OpenGL in an SDL window: the context's version and buffers, the context itself, swapping
+//! and vsync.
+//!
+//! ```ebe no_run
+//! sdl3::init(sdl3::INIT_VIDEO)?;
+//! sdl3::gl_set_attributes(GlConfig::default());          // 3.3 core, or ES 3.0 on the web
+//! let window = Window::new("Game", 1280, 720, sdl3::WINDOW_OPENGL | sdl3::WINDOW_RESIZABLE)?;
+//! let context = GlContext::new(window)?;
+//! sdl3::gl_set_swap_interval(1);
+//! loop {
+//!     // .. draw with the `gl` package ..
+//!     window.gl_swap();
+//! }
+//! context.destroy();
+//! ```
+
+use sdl3::sys;
+
+/// The context to ask for, set by [gl_set_attributes] before the window opens.
+#[copy]
+pub struct GlConfig {
+    /// OpenGL ES rather than desktop OpenGL's core profile.
+    pub es: bool,
+    /// The major version asked for, as the 4 of 4.1.
+    pub major: i32,
+    /// The minor version asked for, as the 1 of 4.1.
+    pub minor: i32,
+    /// Bits of the default framebuffer's depth buffer (0 for none).
+    pub depth_bits: i32,
+    /// Bits of the default framebuffer's stencil buffer (0 for none).
+    pub stencil_bits: i32,
+    /// Samples of the default framebuffer (0 for no multisampling).
+    pub samples: i32,
+}
+
+impl Default for GlConfig {
+    /// OpenGL 3.3 core (forward-compatible, as macOS requires) on the desktop and OpenGL ES 3.0
+    /// (WebGL 2) in the browser, with a 24-bit depth buffer, 8 bits of stencil and no
+    /// multisampling.
+    fn default() -> GlConfig {
+        GlConfig { es: gl_es_platform(), major: 3, minor: if gl_es_platform() { 0 } else { 3 }, depth_bits: 24, stencil_bits: 8, samples: 0 }
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn gl_es_platform() -> bool {
+    true
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn gl_es_platform() -> bool {
+    false
+}
+
+/// Sets what the next [GlContext::new] asks for. Call after `init(INIT_VIDEO)` and before
+/// the window opens (open it with `WINDOW_OPENGL`).
+pub fn gl_set_attributes(config: GlConfig) {
+    unchecked {
+        sys::SDL_GL_ResetAttributes();
+        if config.es {
+            sys::SDL_GL_SetAttribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_ES);
+        } else {
+            sys::SDL_GL_SetAttribute(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_CORE);
+            sys::SDL_GL_SetAttribute(GL_CONTEXT_FLAGS, GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+        }
+        sys::SDL_GL_SetAttribute(GL_CONTEXT_MAJOR_VERSION, config.major);
+        sys::SDL_GL_SetAttribute(GL_CONTEXT_MINOR_VERSION, config.minor);
+        sys::SDL_GL_SetAttribute(GL_DOUBLEBUFFER, 1);
+        sys::SDL_GL_SetAttribute(GL_DEPTH_SIZE, config.depth_bits);
+        sys::SDL_GL_SetAttribute(GL_STENCIL_SIZE, config.stencil_bits);
+        sys::SDL_GL_SetAttribute(GL_MULTISAMPLEBUFFERS, if config.samples > 0 { 1 } else { 0 });
+        sys::SDL_GL_SetAttribute(GL_MULTISAMPLESAMPLES, config.samples.max(0));
+    }
+}
+
+/// An OpenGL context: a handle, so copies stand for the same context. Release it once with
+/// `destroy`, before its window.
+#[copy]
+pub struct GlContext {
+    raw: *u8,
+}
+
+impl GlContext {
+    /// Makes a context for `window` (opened with `WINDOW_OPENGL`) as [gl_set_attributes]
+    /// asked, and makes it current on this thread.
+    pub fn new(window: Window) -> Result<GlContext, String> {
+        let raw = unchecked { sys::SDL_GL_CreateContext(window.raw()) };
+        if unchecked { raw.is_null() } { Err(error()) } else { Ok(GlContext { raw: raw }) }
+    }
+
+    /// Makes the context current on this thread, drawing into `window`.
+    pub fn make_current(self, window: Window) -> Result<(), String> {
+        check(unchecked { sys::SDL_GL_MakeCurrent(window.raw(), self.raw) })
+    }
+
+    /// The C pointer (an `SDL_GLContext`), for ImGui's SDL backend and the C API.
+    pub fn raw(self) -> *u8 {
+        self.raw
+    }
+
+    /// Releases the context.
+    pub fn destroy(self) {
+        unchecked {
+            sys::SDL_GL_DestroyContext(self.raw);
+        }
+    }
+}
+
+impl Window {
+    /// Shows what was drawn into the window's default framebuffer (and waits for the display
+    /// with vsync on, [gl_set_swap_interval]).
+    pub fn gl_swap(self) {
+        unchecked {
+            sys::SDL_GL_SwapWindow(self.raw());
+        }
+    }
+}
+
+/// 1 waits for the display at each swap, 0 does not, -1 waits unless the frame is late (where
+/// the driver can); false if the driver refused (then try 1).
+pub fn gl_set_swap_interval(interval: i32) -> bool {
+    unchecked { sys::SDL_GL_SetSwapInterval(interval) }
+}
+
+/// The swap interval in effect.
+pub fn gl_swap_interval() -> i32 {
+    let mut v: i32 = 0;
+    unchecked {
+        sys::SDL_GL_GetSwapInterval(&mut v as *i32);
+    }
+    v
+}
+
+/// What an attribute (`GL_DEPTH_SIZE`, `GL_MULTISAMPLESAMPLES`, ..) came out as for the
+/// current context.
+pub fn gl_attribute(attr: i32) -> i32 {
+    let mut v: i32 = 0;
+    unchecked {
+        sys::SDL_GL_GetAttribute(attr, &mut v as *i32);
+    }
+    v
+}

@@ -1,7 +1,7 @@
 //! What the wrappers share: vectors and colours, and the NUL-terminated copies of Ebe strings
 //! that ImGui's functions take.
 
-use core::{alloc, Cell, grow};
+use core::{alloc, Cell, dealloc, grow};
 use imgui::sys;
 
 extern "C" {
@@ -15,6 +15,13 @@ extern "C" {
     fn ebe_imgui_list_clipper_free(clipper: *sys::ImGuiListClipper);
     fn ebe_imgui_text_filter_new() -> *sys::ImGuiTextFilter;
     fn ebe_imgui_text_filter_free(filter: *sys::ImGuiTextFilter);
+    // and the dock builder
+    fn ebe_imgui_dock_builder_reset(id: u32, x: f32, y: f32, width: f32, height: f32, flags: i32);
+    fn ebe_imgui_dock_builder_split(node: u32, dir: i32, ratio: f32, rest: *u32) -> u32;
+    fn ebe_imgui_dock_builder_dock_window(name: *u8, node: u32);
+    fn ebe_imgui_dock_builder_finish(id: u32);
+    fn ebe_imgui_dock_node_exists(id: u32) -> bool;
+    fn ebe_imgui_dock_central_rect(id: u32, out: *f32) -> bool;
 }
 
 /// A position or a size: `ImVec2`.
@@ -144,11 +151,23 @@ fn zero2() -> sys::ImVec2 {
 
 // ImGui takes NUL-terminated strings, uses them during the call and keeps none of them. The
 // wrappers copy their `str` arguments into one buffer per thread that only grows, so a widget
-// costs no allocation. The pointers stay valid until the next wrapper call on the thread.
+// costs no allocation. The pointers stay valid until the next wrapper call on the thread;
+// the buffer is freed when its thread ends.
 
 struct Scratch {
     ptr: Cell<*u8>,
     cap: Cell<usize>,
+}
+
+// A thread's buffer goes with its thread-local values when the thread ends.
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        unchecked {
+            dealloc(self.ptr.get());
+        }
+        self.ptr.set(null::<u8>());
+        self.cap.set(0);
+    }
 }
 
 #[thread_local]

@@ -97,6 +97,33 @@ impl<'a> Checker<'a> {
         (pat, matched)
     }
 
+    /// The warning for a value of type `ty` that the statement `id` leaves unused, when the
+    /// function it comes from or its type is `#[must_use]`. Binding it, `let _ = f();`, uses it.
+    fn unused_value(&self, id: ExprId, ty: &Ty) -> Option<String> {
+        if matches!(ty, Ty::Unit | Ty::Never | Ty::Error) {
+            return None;
+        }
+        let with = |head: String, why: &str| if why.is_empty() { head } else { format!("{head}: {why}") };
+        match &self.exprs[id as usize].kind {
+            ExprKind::Assign { .. } => return None,
+            ExprKind::Call { callee: crate::hir::Callee::Fn(f, _) | crate::hir::Callee::TraitFn(f, _), .. } => {
+                if let Some(sig) = self.env.fn_sig(*f)
+                    && let Some(why) = &sig.must_use
+                {
+                    return Some(with(format!("unused result of `{}`", sig.name), why));
+                }
+            }
+            _ => {}
+        }
+        if let Ty::Adt(adt, _) = ty
+            && let Some(def) = self.env.adt(*adt)
+            && let Some(why) = &def.must_use
+        {
+            return Some(with(format!("unused `{}`", def.name), why));
+        }
+        None
+    }
+
     pub(super) fn block(&mut self, b: &ast::BlockExpr) -> ExprId {
         self.scopes.push(HashMap::new());
         let mut stmts = Vec::new();
@@ -153,15 +180,9 @@ impl<'a> Checker<'a> {
                         // block-like expression used as a statement must be unit
                         self.coerce(&Ty::Unit, id);
                     }
-                    if let Ty::Adt(adt, _) = &ty
-                        && Some(*adt) == self.env.core_type("Result")
-                            && !matches!(self.exprs[id as usize].kind, ExprKind::Assign { .. })
-                        {
-                            self.diags.push(Diagnostic::warning(
-                                self.espan(id),
-                                "unused `Result`: handle the error with `?`, `match` or assign it to `_`",
-                            ));
-                        }
+                    if let Some(message) = self.unused_value(id, &ty) {
+                        self.diags.push(Diagnostic::warning(self.espan(id), message));
+                    }
                     stmts.push(Stmt::Expr(id));
                 }
                 ast::Stmt::Defer(d) => {
@@ -414,7 +435,7 @@ impl<'a> Checker<'a> {
                     let value = self.expr_opt(it.next(), span);
                     self.coerce(&elem, value);
                     let len = match crate::consteval::lower(it.next()) {
-                        Some(expr) => self.resolver.array_len(&expr),
+                        Some(expr) => self.resolver.array_len_in(&expr, self.self_ty.as_ref()),
                         None => Err("an array length must be a constant expression".to_string()),
                     };
                     let len = match len {
@@ -535,6 +556,39 @@ impl<'a> Checker<'a> {
         tys
     }
 
+    /// A type alias where a value is made or a function called, `Point { .. }`,
+    /// `ByName::new()`: the struct or enum it stands for, with the type arguments the alias
+    /// gives it. The alias's own parameters are the arguments the path gives, or are worked
+    /// out. `None` when `id` is no alias; `Some(None)` when it stands for another kind of
+    /// type, which is reported.
+    pub(super) fn alias_head(&mut self, id: DefId, args: &Option<ast::GenericArgs>, span: Span) -> Option<Option<(DefId, Vec<Ty>)>> {
+        let alias = self.resolver.alias(id)?;
+        let given: Vec<Ty> = args.iter().flat_map(|a| a.types()).map(|t| self.ast_ty(Some(t))).collect();
+        let arity = alias.generics.len();
+        let params: Vec<Ty> = if given.is_empty() {
+            (0..arity).map(|_| self.fresh()).collect()
+        } else if given.len() == arity {
+            given
+        } else {
+            self.error(span, format!("type alias `{}` takes {arity} generic argument(s), found {}", alias.name, given.len()));
+            return Some(None);
+        };
+        match alias.ty.subst(&params) {
+            Ty::Adt(adt, targs) => Some(Some((adt, targs))),
+            Ty::Error => Some(None),
+            other => {
+                let msg = format!(
+                    "type alias `{}` stands for `{}`, which is not a struct or an enum; use `{}` itself here",
+                    alias.name,
+                    self.show(&other),
+                    self.show(&other)
+                );
+                self.error(span, msg);
+                Some(None)
+            }
+        }
+    }
+
     pub(super) fn value_in(&mut self, id: DefId, seg: &Seg, head: Vec<Ty>) -> PathRes {
         self.add_ref(seg.span, Symbol::Def(id));
         if self.env.static_sig(id).is_some() {
@@ -586,8 +640,14 @@ impl<'a> Checker<'a> {
                     self.error(s.span, msg);
                     return PathRes::Err;
                 }
-                let targs = self.head_targs(id, &s.args, s.span);
-                return PathRes::Adt(id, targs);
+                return match self.alias_head(id, &s.args, s.span) {
+                    Some(Some((adt, targs))) => PathRes::Adt(adt, targs),
+                    Some(None) => PathRes::Err,
+                    None => {
+                        let targs = self.head_targs(id, &s.args, s.span);
+                        PathRes::Adt(id, targs)
+                    }
+                };
             }
             if s.name == "self" {
                 self.error(s.span, "`self` is only available in methods with a `self` parameter");
@@ -695,8 +755,14 @@ impl<'a> Checker<'a> {
                             match self.resolver.in_package(&pkg, &s.name, true) {
                                 Ok(Some(id)) => {
                                     self.add_ref(s.span, Symbol::Def(id));
-                                    let targs = self.head_targs(id, &s.args, s.span);
-                                    return PathRes::Adt(id, targs);
+                                    return match self.alias_head(id, &s.args, s.span) {
+                                        Some(Some((adt, targs))) => PathRes::Adt(adt, targs),
+                                        Some(None) => PathRes::Err,
+                                        None => {
+                                            let targs = self.head_targs(id, &s.args, s.span);
+                                            PathRes::Adt(id, targs)
+                                        }
+                                    };
                                 }
                                 Err(msg) => self.error(s.span, msg),
                                 Ok(None) => self.error(
@@ -749,6 +815,15 @@ impl<'a> Checker<'a> {
             return PathRes::Err;
         }
         self.add_ref(segs[adt_seg].span, Symbol::Def(adt));
+        // `Alias::new()`: the type the alias stands for
+        let (adt, self_head) = match self_head {
+            Some(head) => (adt, Some(head)),
+            None => match self.alias_head(adt, &segs[adt_seg].args, segs[adt_seg].span) {
+                Some(Some((adt, targs))) => (adt, Some(targs)),
+                Some(None) => return PathRes::Err,
+                None => (adt, None),
+            },
+        };
         let env = self.env;
         if let Some(tr) = env.trait_def(adt) {
             // `Trait::method`: which type's method it is shows in how it is called
@@ -873,6 +948,13 @@ impl<'a> Checker<'a> {
                 let name = sig.name.clone();
                 self.coded(span, format!("method `{name}` is private"), Code::Private, &name);
             }
+        if let Some(c) = self.env.const_sig(method)
+            && !c.is_pub
+            && self.env.scope_of(method.file).is_some_and(|s| s.path != self.scope.path)
+        {
+            let name = c.name.clone();
+            self.coded(span, format!("constant `{name}` is private"), Code::Private, &name);
+        }
     }
 
     pub(super) fn instantiate(
@@ -1019,6 +1101,9 @@ impl<'a> Checker<'a> {
                         self.expr(&e);
                     }
                 }
+                if let Some(e) = s.base().and_then(|b| b.expr()) {
+                    self.expr(&e);
+                }
                 return self.err(span);
             }
             _ => {
@@ -1082,6 +1167,43 @@ impl<'a> Checker<'a> {
                 self.error(fspan, format!("field `{name}` is specified more than once"));
             }
             values[index] = Some(value);
+        }
+        if let Some(base) = s.base() {
+            let bspan = sp(base.syntax());
+            let ty = Ty::Adt(adt, targs.clone());
+            let base_expr = match base.expr() {
+                Some(e) => {
+                    let id = self.expr(&e);
+                    self.coerce(&ty, id);
+                    id
+                }
+                None => self.err(bspan),
+            };
+            if variant.is_some() {
+                self.error(bspan, "`..` takes the other fields of a struct; an enum variant must name all of its fields");
+                return self.alloc(ExprKind::Error, ty, span);
+            }
+            if foreign {
+                let private: Vec<&str> = decl
+                    .iter()
+                    .zip(&values)
+                    .filter(|(d, v)| v.is_none() && !d.is_pub)
+                    .map(|(d, _)| d.name.as_str())
+                    .collect();
+                if !private.is_empty() {
+                    self.error(
+                        bspan,
+                        format!(
+                            "`..` cannot take the private field{} `{}` of `{}`",
+                            if private.len() == 1 { "" } else { "s" },
+                            private.join("`, `"),
+                            def.name
+                        ),
+                    );
+                    return self.alloc(ExprKind::Error, ty, span);
+                }
+            }
+            return self.alloc(ExprKind::AdtUpdate { adt, targs, fields: values, base: base_expr }, ty, span);
         }
         let missing: Vec<&str> = decl
             .iter()
@@ -1600,6 +1722,15 @@ impl<'a> Checker<'a> {
                     && !self.builtin_arithmetic(&lt)
                 {
                     let own = self.shallow(&lt);
+                    return self.op_call(names, own, vec![lhs, rhs], true, span);
+                }
+                // `2.0 * v`: a number and a value of a type of its own is the operator's
+                // trait on the number's type, as `impl Mul<Vec3> for f32` gives it
+                if let Some(names) = Self::operator_trait(bop)
+                    && let Ty::Adt(other, _) = self.shallow(&self.ty(rhs))
+                    && let Some(own) = self.number_with_operator(names.0, &lt, other)
+                {
+                    self.infer.unify(&lt, &own);
                     return self.op_call(names, own, vec![lhs, rhs], true, span);
                 }
                 let rt = self.ty(rhs);

@@ -21,6 +21,7 @@ export interface PreparedSymbol {
 
 const KIND_RANK: Record<string, number> = {
   package: 0,
+  example: 1,
   struct: 1,
   enum: 1,
   trait: 1,

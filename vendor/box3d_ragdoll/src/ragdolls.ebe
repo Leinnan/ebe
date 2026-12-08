@@ -1,0 +1,152 @@
+//! Many ragdolls in one world, with a budget of how many are simulated at once.
+
+use core::sync::Arc;
+use box3d::{Body, Transform, World};
+
+/// A ragdoll of a [RagdollSet].
+#[copy]
+#[reflect]
+pub struct RagdollId {
+    index: usize,
+}
+
+impl RagdollId {
+    /// Its place in the set, from 0.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// What happened to a ragdoll of a [RagdollSet].
+#[copy]
+#[reflect]
+pub enum RagdollEvent {
+    /// It was activated.
+    Started(RagdollId),
+    /// It stopped being simulated, and why: frozen, or animated again after recovering.
+    Settled(RagdollId, SettleReason),
+}
+
+/// Ragdolls that share a world and a budget: at most [RagdollSettings::max_active] are
+/// simulated at once, and activating one more freezes the one activated longest ago. Each
+/// ragdoll collides with the others, never with itself.
+pub struct RagdollSet {
+    /// The settings each ragdoll added from now on gets, and the budget.
+    pub settings: RagdollSettings,
+    ragdolls: Vec<Ragdoll>,
+    started: Vec<u64>,
+    count: u64,
+    events: Vec<RagdollEvent>,
+}
+
+impl RagdollSet {
+    /// An empty set with `settings`.
+    pub fn new(settings: RagdollSettings) -> RagdollSet {
+        RagdollSet { settings, ragdolls: Vec::new(), started: Vec::new(), count: 0, events: Vec::new() }
+    }
+
+    /// Add a ragdoll of `blueprint`, not yet simulated.
+    pub fn add(&mut self, blueprint: Arc<RagdollBlueprint>) -> RagdollId {
+        let settings = self.settings.clone();
+        self.ragdolls.push(Ragdoll::with_settings(blueprint, settings));
+        self.started.push(0);
+        RagdollId { index: self.ragdolls.len() - 1 }
+    }
+
+    /// How many ragdolls it has.
+    pub fn len(&self) -> usize {
+        self.ragdolls.len()
+    }
+
+    /// The ragdoll `id`.
+    pub fn get(&self, id: RagdollId) -> &Ragdoll {
+        &self.ragdolls[id.index]
+    }
+
+    /// The ragdoll `id`, to change.
+    pub fn get_mut(&mut self, id: RagdollId) -> &mut Ragdoll {
+        &mut self.ragdolls[id.index]
+    }
+
+    /// Every ragdoll id, in the order they were added.
+    pub fn ids(&self) -> Vec<RagdollId> {
+        let mut ids = Vec::new();
+        for i in 0..self.ragdolls.len() {
+            ids.push(RagdollId { index: i });
+        }
+        ids
+    }
+
+    /// How many are simulated.
+    pub fn active_count(&self) -> usize {
+        let mut n = 0;
+        for r in &self.ragdolls {
+            if r.is_active() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Activate ragdoll `id` in `world` from `pose` (see [Ragdoll::activate]), first freezing
+    /// the ragdolls activated longest ago while the budget is full.
+    pub fn activate(&mut self, world: World, id: RagdollId, pose: [Transform], activation: &Activation) {
+        if self.ragdolls[id.index].is_active() {
+            self.ragdolls[id.index].deactivate();
+        }
+        let most = self.settings.max_active.max(1) as usize;
+        while self.active_count() >= most {
+            let mut oldest = None;
+            let mut when = u64::MAX;
+            for (i, r) in self.ragdolls.iter().enumerate() {
+                if r.is_active() && self.started[i] < when {
+                    when = self.started[i];
+                    oldest = Some(i);
+                }
+            }
+            let Some(i) = oldest else { break };
+            self.ragdolls[i].freeze();
+            self.events.push(RagdollEvent::Settled(RagdollId { index: i }, SettleReason::Evicted));
+        }
+        self.count += 1;
+        self.started[id.index] = self.count;
+        self.ragdolls[id.index].activate(world, pose, activation);
+        self.events.push(RagdollEvent::Started(id));
+    }
+
+    /// Call after each step of the world, `dt` seconds long: each simulated ragdoll keeps its
+    /// bodies' transforms, and those that settle are frozen.
+    pub fn step(&mut self, dt: f32) {
+        for i in 0..self.ragdolls.len() {
+            if let Some(reason) = self.ragdolls[i].after_step(dt) {
+                self.events.push(RagdollEvent::Settled(RagdollId { index: i }, reason));
+            }
+        }
+    }
+
+    /// What happened since the last call: ragdolls started and frozen, in order.
+    pub fn take_events(&mut self) -> Vec<RagdollEvent> {
+        let events = self.events.clone();
+        self.events = Vec::new();
+        events
+    }
+
+    /// The ragdoll `body` belongs to, and which of its bodies it is (an index into its
+    /// blueprint's bodies): for a ray cast's or a contact's body.
+    pub fn find_body(&self, body: Body) -> Option<(RagdollId, usize)> {
+        for (i, r) in self.ragdolls.iter().enumerate() {
+            if let Some(b) = r.index_of(body) {
+                return Some((RagdollId { index: i }, b));
+            }
+        }
+        None
+    }
+
+    /// Stop simulating every ragdoll and go back to the animation; call before destroying
+    /// the world.
+    pub fn deactivate_all(&mut self) {
+        for i in 0..self.ragdolls.len() {
+            self.ragdolls[i].deactivate();
+        }
+    }
+}

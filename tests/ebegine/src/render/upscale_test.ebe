@@ -1,0 +1,122 @@
+// Frames drawn smaller joined into a bigger picture, and the scale that keeps a frame
+// within its time.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Texture, Tier};
+use ebegine::post;
+use ebegine::post::{DynamicScale, TaaSettings};
+use ebegine::render::{Camera, DrawList, FrameGraph, View, ViewId, Viewport};
+
+#[test]
+fn a_scene_drawn_smaller_is_an_even_size_within_the_picture() {
+    assert_eq(post::scaled_size(1280, 720, 0.5), (640, 360));
+    // two thirds of 1280 by 720 is 853.3 by 480: made even
+    assert_eq(post::scaled_size(1280, 720, 0.6667), (854, 480));
+    assert_eq(post::scaled_size(1280, 720, 1.0), (1280, 720));
+    assert_eq(post::scaled_size(1280, 720, 3.0), (1280, 720));
+    // never less than a texel, nor more than the picture
+    assert_eq(post::scaled_size(1, 3, 0.01), (1, 2));
+}
+
+#[test]
+fn the_scale_goes_down_when_frames_take_too_long_and_up_again_when_they_do_not() {
+    let mut scale = DynamicScale::new(16.0);
+    assert_eq(scale.update(16.0), 1.0);
+    // frames of 24 milliseconds: smaller, a step at a time, each after a few frames
+    let mut steps: Vec<f32> = Vec::new();
+    let mut last = 1.0f32;
+    for frame in 0..200 {
+        let now = scale.update(24.0);
+        if now != last {
+            steps.push(frame as f32);
+            assert(((last - now) - 0.05).abs() < 0.0001);
+            last = now;
+        }
+    }
+    println("smaller at frames {:?}, down to {}", steps, last);
+    assert(steps.len() >= 2 && steps[0] >= 7.0 && steps[1] - steps[0] >= 7.0);
+    // and no smaller than the least
+    assert((last - 0.5).abs() < 0.0001);
+    // frames well within their time: bigger again, more slowly, up to the most
+    let mut first_up = -1;
+    for frame in 0..3000 {
+        let now = scale.update(6.0);
+        if now > last && first_up < 0 {
+            first_up = frame;
+        }
+        last = now;
+    }
+    assert(first_up >= 29 && (last - 1.0).abs() < 0.0001);
+    // frames near their time leave it as it is
+    let mut steady = DynamicScale::new(16.0).within(0.6, 0.9);
+    assert_eq(steady.scale, 0.9);
+    for _ in 0..200 {
+        assert_eq(steady.update(15.0), 0.9);
+    }
+}
+
+/// The camera of the tests drawing into a target `size` texels wide and high.
+fn front_at(size: u32) -> View {
+    Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(size, size))
+}
+
+/// Where along the row 32 of a 64 by 64 picture of reds it first goes from under a half
+/// to over it, in texels.
+fn red_rises_at(reds: [f32]) -> f32 {
+    for x in 1..64 {
+        let (a, b) = (reds[32 * 64 + x - 1], reds[32 * 64 + x]);
+        if a < 0.5 && b >= 0.5 {
+            return (x as f32 - 1.0) + (0.5 - a) / (b - a) + 0.5;
+        }
+    }
+    -1.0
+}
+
+#[test]
+fn frames_drawn_at_half_the_size_make_the_picture_drawn_at_its_own() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    // a plate turned a little, so that every edge of it crosses texels
+    list.draw(&plate, &red, Mat4::from_rotation_z(0.3));
+    let mut graph = FrameGraph::new();
+
+    // joined at its own size
+    let mut whole = joiner(&mut stage);
+    let mut native: Option<Texture> = None;
+    for _ in 0..48 {
+        native = Some(joined_frame(&mut stage, &mut graph, &mut whole, ViewId::MAIN, &front_at(64), &list, &TaaSettings::new()).1.clone());
+    }
+    let native = reds(&stage, &native.unwrap());
+
+    // drawn at 32 by 32 and joined into 64 by 64
+    let mut halves = joiner(&mut stage);
+    let up = TaaSettings::new().upscaled_to(64, 64);
+    let (first_scene, first) = joined_frame(&mut stage, &mut graph, &mut halves, ViewId::new(1), &front_at(32), &list, &up);
+    assert((first_scene.color.width(), first_scene.color.height()) == (32, 32));
+    assert((first.width(), first.height()) == (64, 64));
+    assert(graph.has("taa 1"));
+    let mut upscaled: Option<Texture> = None;
+    for _ in 0..48 {
+        upscaled = Some(joined_frame(&mut stage, &mut graph, &mut halves, ViewId::new(1), &front_at(32), &list, &up).1.clone());
+    }
+    let upscaled = reds(&stage, &upscaled.unwrap());
+
+    let mut off = 0.0f32;
+    for i in 0..64 * 64 {
+        off += (native[i] - upscaled[i]).abs();
+    }
+    off /= 64.0 * 64.0;
+    let (there, here) = (red_rises_at(native.as_slice()), red_rises_at(upscaled.as_slice()));
+    println("off by {} a texel on the whole; the edge at {} and {}", off, there, here);
+    assert(off < 0.04);
+    assert(there > 0.0 && (there - here).abs() < 0.5);
+    // the middle is as red and the corners as dark
+    assert(upscaled[32 * 64 + 32] > 0.99 && upscaled[2 * 64 + 2] < 0.01);
+    // and an edge is smooth, not stairs of two texels
+    assert(between(upscaled.as_slice()) > 60);
+    assert(clean(&mut stage));
+}

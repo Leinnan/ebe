@@ -1,0 +1,129 @@
+// Whole pictures of a small scene, compared with the ones kept in `testdata`: what the
+// renderer and the post-processing make of a yard by day and under a lamp at night. A
+// change that moves what is on the screen fails here even where no test of a few texels
+// looks. `ebe test --update pictures` keeps new ones, to be looked at before they are
+// committed.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use core::testing::Test;
+use ebegine::golden::Golden;
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, PassDesc, TextureDesc};
+use ebegine::post::{Post, PostSettings};
+use ebegine::render::{Camera, DrawList, Fog, FrameGraph, Instance, Lighting, Material, MaterialDesc, MeshBuilder, Pbr, PointLight, SceneSettings, Shadows, Sky, Sun, Target, ViewId, Viewport};
+use gfx_core::{Color, Image};
+
+const WIDE: u32 = 192;
+const HIGH: u32 = 128;
+
+/// A lit material that looks as `look` says.
+fn painted(stage: &Stage, look: Pbr) -> Material {
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(look.params().as_slice())))
+}
+
+/// A picture of the yard: chalky ground, six painted pillars in a ring, a brass ball and a
+/// plastic one. By day a low sun casts shadows in slices under a sky, with haze far off; at
+/// night a lamp between the balls casts its own to every side. The frame is made pass by
+/// pass, or with `one_call` by [Renderer::render_view].
+fn yard(night: bool, settings: &PostSettings, one_call: bool) -> Image {
+    let mut stage = stage(Format::Rgba8);
+    let mut post = match Post::new(&stage.gpu, &mut stage.library) {
+        Ok(post) => post,
+        Err(error) => panic("no post-processing: {}", error.message()),
+    };
+    let ground = painted(&stage, Pbr::new(Color::rgb(170, 180, 160)).with_metal(0.0, 0.9));
+    let paint = painted(&stage, Pbr::new(Color::white()).with_metal(0.0, 0.6));
+    let brass = painted(&stage, Pbr::new(Color::rgb(230, 180, 90)).with_metal(1.0, 0.35));
+    let plastic = painted(&stage, Pbr::new(Color::rgb(200, 40, 50)).with_metal(0.0, 0.3));
+
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(40.0, 40.0));
+    let floor = builder.build(&stage.gpu, "floor");
+    builder.clear();
+    builder.cuboid(Vec3::new(0.0, 1.25, 0.0), Vec3::new(0.6, 2.5, 0.6));
+    let pillar = builder.build(&stage.gpu, "pillar");
+    builder.clear();
+    builder.sphere(Vec3::ZERO, 0.8, 24, 32);
+    let ball = builder.build(&stage.gpu, "ball");
+
+    let mut list = DrawList::new();
+    list.draw(&floor, &ground, Mat4::IDENTITY);
+    let mut pillars: Vec<Instance> = Vec::new();
+    for i in 0..6 {
+        let angle = (i as f32 + 0.5) / 6.0 * 2.0 * f32::PI;
+        let tint = if i % 2 == 0 { Vec4::new(0.9, 0.85, 0.7, 1.0) } else { Vec4::new(0.55, 0.65, 0.8, 1.0) };
+        pillars.push(Instance::at(Vec3::new(4.0 * angle.cos(), 0.0, 4.0 * angle.sin())).with_tint(tint));
+    }
+    list.draw_instances(&pillar, &paint, pillars.as_slice());
+    list.draw(&ball, &brass, Mat4::from_translation(Vec3::new(1.4, 0.8, -0.6)));
+    list.draw(&ball, &plastic, Mat4::from_translation(Vec3::new(-0.6, 0.8, 1.4)));
+
+    let mut lighting = if night {
+        Lighting { ambient: Vec3::new(0.01, 0.012, 0.02), sky: Sky { brightness: 0.02, ambient: 0.0, ..Sky::day() }, fog: Fog::distance(Color::rgb(8, 10, 16), 12.0, 40.0), ..Lighting::dark() }
+    } else {
+        Lighting { sun: Some(Sun { intensity: 0.9, ..Sun::new(Vec3::new(-0.5, -0.8, -0.35)) }), sky: Sky { ambient: 0.35, ..Sky::day() }, fog: Fog::distance(Color::rgb(185, 205, 225), 14.0, 50.0), ..Lighting::dark() }
+    };
+    lighting.shadows = Shadows { distance: 30.0, ..Shadows::new() };
+    lighting.points.push(PointLight::new(Vec3::new(0.6, 1.3, 0.6), Color::rgb(255, 170, 90), if night { 3.0 } else { 1.0 }, 9.0).with_shadows());
+    let view = Camera::perspective(0.8).looking_at(Vec3::new(6.0, 3.2, 7.0), Vec3::new(0.0, 0.9, 0.0), Vec3::Y).with_range(0.1, 100.0).seen_in(Viewport::new(WIDE, HIGH));
+
+    // the light of the scene as half floats, then the picture made of it
+    let out = stage.gpu.texture(&TextureDesc::target(WIDE, HIGH, Format::Rgba8Srgb));
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("yard");
+    let scene = if one_call {
+        let drawn = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+        drawn.color.clone()
+    } else {
+        let scene = stage.gpu.texture(&TextureDesc::target(WIDE, HIGH, Format::Rgba16Float));
+        let depth = stage.gpu.texture(&TextureDesc::depth(WIDE, HIGH));
+        stage.renderer.set_lighting(&stage.gpu, &lighting, &view);
+        stage.renderer.draw_shadows(&stage.gpu, &encoder, &list);
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(scene.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(depth.view())));
+        let target = Target::of(scene.view(), Some(depth.view()));
+        stage.renderer.draw_solid(&stage.gpu, &pass, target, &view, &list);
+        stage.renderer.draw_sky(&stage.gpu, &pass, target, &view);
+        stage.renderer.draw_blended(&stage.gpu, &pass, target, &view, &list);
+        pass.end();
+        scene
+    };
+    post.apply(&stage.gpu, &encoder, &mut graph, &scene, out.view(), settings, 0.0);
+    stage.gpu.submit(encoder);
+    let texels = stage.gpu.read_texture(&out, 0, 0).unwrap();
+    assert_eq(post.take_errors().len(), 0);
+    assert(clean(&mut stage));
+    Image::from_rgba(WIDE as i32, HIGH as i32, texels)
+}
+
+#[test]
+fn pictures_of_the_yard_by_day_are_the_ones_kept(t: &mut Test) {
+    let golden = Golden::beside_tests();
+    // as the light is, and as a film would show it
+    if let Err(said) = golden.check("yard_day", &yard(false, &PostSettings::new(), false)) {
+        t.error(said);
+    }
+    if let Err(said) = golden.check("yard_day_film", &yard(false, &PostSettings::film(), false)) {
+        t.error(said);
+    }
+}
+
+#[test]
+fn pictures_of_the_yard_at_night_are_the_ones_kept(t: &mut Test) {
+    if let Err(said) = Golden::beside_tests().check("yard_night", &yard(true, &PostSettings::film(), false)) {
+        t.error(said);
+    }
+}
+
+/// The same frames made by [Renderer::render_view] are the same pictures.
+#[test]
+fn pictures_of_the_yard_drawn_in_one_call_are_the_ones_kept(t: &mut Test) {
+    let golden = Golden::beside_tests();
+    if let Err(said) = golden.check("yard_day", &yard(false, &PostSettings::new(), true)) {
+        t.error(said);
+    }
+    if let Err(said) = golden.check("yard_night", &yard(true, &PostSettings::film(), true)) {
+        t.error(said);
+    }
+}

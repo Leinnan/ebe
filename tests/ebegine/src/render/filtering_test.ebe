@@ -1,0 +1,68 @@
+// Textures of surfaces seen at a slant: a sampler that takes samples along the slant keeps
+// stripes that run away from the eye sharp, where one that does not blurs them grey.
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Format, Sampler, SamplerDesc, Texture};
+use ebegine::render::{Camera, DrawList, Lighting, MaterialDesc, MeshBuilder, Pbr, Viewport};
+use gfx_core::Color;
+
+// stripes of black and white running along v, 8 texels each, on a texture of 64
+fn slant_stripes(stage: &Stage) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    for _ in 0..64 {
+        for x in 0..64 {
+            let v = if (x / 8) % 2 == 0 { 255u8 } else { 0 };
+            texels.extend_from_slice([v, v, v, 255].as_slice());
+        }
+    }
+    stage.gpu.texture_from_rgba("stripes", 64, 64, texels.as_slice(), false, true)
+}
+
+// how far apart the darkest and the brightest texels are along row `y`, between x 8 and 56
+fn slant_contrast(texels: [u8], y: usize) -> i32 {
+    let (mut low, mut high) = (255i32, 0i32);
+    for x in 8..56 {
+        let v = at(texels, x, y).0 as i32;
+        low = low.min(v);
+        high = high.max(v);
+    }
+    high - low
+}
+
+// a long floor of the stripes, seen from just above it, through `sampler`, lit only from all
+// around
+fn slant_floor(stage: &mut Stage, stripes: &Texture, sampler: &Sampler) -> Vec<u8> {
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::new(0.0, 0.0, -20.0), Vec2::new(4.0, 40.0));
+    let floor = builder.build(&stage.gpu, "floor");
+    let chalk = Pbr::new(Color::white()).with_metal(0.0, 1.0).with_uv(Vec2::new(2.0, 40.0), Vec2::ZERO);
+    let material = stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(chalk.params().as_slice())).with_texture(0, stripes.view(), sampler));
+    let mut list = DrawList::new();
+    list.draw(&floor, &material, core::math3d::Mat4::IDENTITY);
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(1.0, 1.0, 1.0);
+    let view = Camera::perspective(0.9).looking_at(Vec3::new(0.0, 0.25, 0.0), Vec3::new(0.0, 0.0, -6.0), Vec3::Y).seen_in(Viewport::new(64, 64));
+    show_lit(stage, &view, &list, &lighting, false)
+}
+
+#[test]
+fn a_surface_sampler_keeps_a_slanted_floor_sharp() {
+    let mut stage = stage(Format::Rgba8);
+    let stripes = slant_stripes(&stage);
+    let blended = stage.gpu.sampler(&SamplerDesc::repeat());
+    let surface = stage.gpu.sampler(&SamplerDesc::surface());
+    assert_eq(SamplerDesc::surface().anisotropy, 8);
+    let a = slant_floor(&mut stage, &stripes, &blended);
+    let b = slant_floor(&mut stage, &stripes, &surface);
+    // a row a little below the horizon, where the floor is far off and seen at a slant
+    let mut rows: Vec<(i32, i32)> = Vec::new();
+    for y in [34usize, 36, 38, 42] {
+        rows.push((slant_contrast(a.as_slice(), y), slant_contrast(b.as_slice(), y)));
+    }
+    println("contrast by row, blended against along the slant: {:?}", rows);
+    assert(rows[1].1 > rows[1].0 + 30);
+    // near the eye both are sharp
+    assert(rows[3].0 > 150 && rows[3].1 > 150);
+    assert_eq(stage.gpu.error_count(), 0);
+}

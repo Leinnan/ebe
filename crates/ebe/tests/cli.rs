@@ -34,6 +34,17 @@ impl Project {
             .unwrap()
     }
 
+    /// `ebe` with `EBE_PROGRESS` set, which says how a build's progress is shown.
+    fn ebe_showing(&self, progress: &str, args: &[&str]) -> Output {
+        Command::new(EBE)
+            .args(args)
+            .current_dir(&self.root)
+            .env("EBE_DAEMON_IDLE_SECS", "600")
+            .env("EBE_PROGRESS", progress)
+            .output()
+            .unwrap()
+    }
+
     fn write(&self, path: &str, text: &str) {
         let full = self.root.join(path);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -149,6 +160,75 @@ fn selects_backend_and_profile_per_daemon_request() {
     let default = p.ebe(&["run", "plain", "--backend"]);
     assert!(default.status.success(), "{}", stderr(&default));
     assert_eq!(stdout(&default), "plain\n");
+
+    // `--profile release` is `--release`; a profile of the project's own builds apart
+    let release = p.ebe(&["build", "--profile", "release"]);
+    assert!(release.status.success(), "{}", stderr(&release));
+    assert!(stdout(&release).replace('\\', "/").contains(".ebe/build-variants/release/cranelift/demo"));
+    let both = p.ebe(&["build", "--profile", "release", "--release"]);
+    assert!(!both.status.success() && stderr(&both).contains("cannot be used with"), "{}", stderr(&both));
+    let unknown = p.ebe(&["build", "--profile", "fast"]);
+    assert!(!unknown.status.success());
+    assert!(stderr(&unknown).contains("there is no profile `fast`"), "{}", stderr(&unknown));
+    let manifest = std::fs::read_to_string(p.root.join("ebe.toml")).unwrap();
+    p.write("ebe.toml", &format!("{manifest}\n[profile.fast]\ninherits = \"dev\"\nopt = \"speed\"\n"));
+    let fast = p.ebe(&["run", "--profile", "fast", "--", "quick"]);
+    assert!(fast.status.success(), "{}", stderr(&fast));
+    assert_eq!(stdout(&fast), "quick\n");
+    assert!(p.root.join(format!(".ebe/build-variants/fast/cranelift/demo{}", std::env::consts::EXE_SUFFIX)).is_file());
+    let tests = p.ebe(&["test", "--profile", "fast"]);
+    assert!(tests.status.success(), "{}{}", stdout(&tests), stderr(&tests));
+}
+
+#[test]
+fn test_coverage_reports_the_lines_the_tests_ran() {
+    let p = Project::new("coverage");
+    p.write(
+        "src/main.ebe",
+        "fn sign(n: i32) -> i32 {\n    if n < 0 {\n        -1\n    } else {\n        1\n    }\n}\n\nfn main() {\n    println(\"{}\", sign(2));\n}\n",
+    );
+    p.write("src/main_test.ebe", "#[test]\nfn positive() {\n    assert_eq(sign(5), 1);\n}\n");
+    let out = p.ebe(&["test", "--coverage"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    // `-1` and `main` never run; the test file is not counted
+    assert!(text.contains("src/main.ebe"), "{text}");
+    assert!(text.contains("3, 9-10"), "{text}");
+    assert!(!text.contains("main_test.ebe"), "{text}");
+    assert!(text.contains("wrote .ebe/coverage/lcov.info"), "{text}");
+    let lcov = std::fs::read_to_string(p.root.join(".ebe/coverage/lcov.info")).unwrap();
+    assert!(lcov.contains("DA:3,0\n") && lcov.contains("DA:5,1\n") && lcov.contains("FNDA:1,sign\n"), "{lcov}");
+
+    // a run without it builds apart and writes no table
+    let plain = p.ebe(&["test"]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    assert!(!stdout(&plain).contains("lcov.info"), "{}", stdout(&plain));
+    let both = p.ebe(&["test", "--coverage", "--doc"]);
+    assert!(!both.status.success() && stderr(&both).contains("cannot be used with"), "{}", stderr(&both));
+}
+
+/// LLVM code generation reads no memory it has freed. Guard Malloc makes every freed page
+/// unreadable, so a read after a free stops the build at once instead of now and then.
+/// `--no-default-features` uses a configured daemon, where the variable reaches the compiler.
+#[cfg(all(feature = "llvm", target_os = "macos"))]
+#[test]
+fn llvm_builds_read_no_freed_memory() {
+    let guard = "/usr/lib/libgmalloc.dylib";
+    if !Path::new(guard).is_file() {
+        return;
+    }
+    let p = Project::new("freed");
+    for profile in [&["--backend", "llvm"][..], &["--backend", "llvm", "--release"]] {
+        let out = Command::new(EBE)
+            .arg("build")
+            .args(profile)
+            .arg("--no-default-features")
+            .current_dir(&p.root)
+            .env("DYLD_INSERT_LIBRARIES", guard)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{profile:?}: {:?}\n{}", out.status, stderr(&out));
+    }
 }
 
 #[test]
@@ -164,6 +244,33 @@ fn idle_daemon_exits() {
     // Status requests count as activity, so wait without talking to the daemon.
     std::thread::sleep(Duration::from_millis(3500));
     assert!(stdout(&p.ebe(&["daemon", "status"])).contains("No daemon is running"));
+}
+
+/// Where the output is not a terminal a build says nothing of how far it is, unless it is
+/// asked for the lines of a log: then where the build ended is always among them.
+#[test]
+fn a_build_says_how_far_it_is_when_asked() {
+    let p = Project::new("progress");
+    p.write("ebe.toml", "[package]\nname = \"demo\"\n\n[native]\nsources = [\"native/one.c\"]\n");
+    p.write("native/one.c", "int one(void) { return 1; }\n");
+    p.write("src/main.ebe", "extern \"C\" {\n    fn one() -> i32;\n}\n\nfn main() {\n    println(\"{}\", unchecked { one() });\n}\n");
+    let out = p.ebe_showing("plain", &["build"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("ebe: linking demo\n"), "{}", stderr(&out));
+    assert!(stdout(&out).replace('\\', "/").contains("Built .ebe/build/demo"), "{}", stdout(&out));
+    // nothing is left to do: there is no stage to speak of
+    let out = p.ebe_showing("plain", &["build"]);
+    assert_eq!(stderr(&out), "");
+
+    // a change is built again; without being asked the build is as quiet as it was
+    p.write("src/main.ebe", "extern \"C\" {\n    fn one() -> i32;\n}\n\nfn main() {\n    println(\"{}\", 1 + unchecked { one() });\n}\n");
+    let out = p.ebe(&["run"]);
+    assert_eq!(stdout(&out), "2\n", "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    p.write("src/main.ebe", "extern \"C\" {\n    fn one() -> i32;\n}\n\nfn main() {\n    println(\"{}\", 2 + unchecked { one() });\n}\n");
+    let out = p.ebe_showing("never", &["run"]);
+    assert_eq!(stdout(&out), "3\n", "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
 }
 
 #[test]
@@ -333,6 +440,201 @@ fn main() {
     println(\"{}\", v.len());
 }
 ";
+
+#[test]
+fn features_turn_code_on_and_off() {
+    let p = Project::new("features");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nlib = { path = \"lib\", default-features = false }\n\n\
+         [features]\ndefault = [\"fast\"]\nfast = []\neditor = [\"fast\", \"lib/extra\"]\n",
+    );
+    p.write("lib/ebe.toml", "[package]\nname = \"lib\"\n\n[features]\ndefault = [\"extra\"]\nextra = []\n");
+    p.write(
+        "lib/src/lib.ebe",
+        "/// Whether `extra` is on.\n#[cfg(feature = \"extra\")]\npub fn extra() -> bool {\n    true\n}\n\n\
+         /// Whether `extra` is on.\n#[cfg(not(feature = \"extra\"))]\npub fn extra() -> bool {\n    false\n}\n",
+    );
+    p.write(
+        "src/main.ebe",
+        "use lib;\n\nstruct Panel {\n    #[cfg(feature = \"editor\")]\n    width: i32,\n    height: i32,\n}\n\n\
+         #[cfg(all(feature = \"fast\", not(feature = \"editor\")))]\nfn mode() -> str {\n    \"fast\"\n}\n\n\
+         #[cfg(feature = \"editor\")]\nfn mode() -> str {\n    \"editor\"\n}\n\n\
+         #[cfg(not(any(feature = \"fast\", feature = \"editor\")))]\nfn mode() -> str {\n    \"slow\"\n}\n\n\
+         fn main() {\n    println(\"{} {} {} {}\", mode(), lib::extra(), size_of::<Panel>(), debug_assertions());\n}\n",
+    );
+    let run = |args: &[&str]| {
+        let out = p.ebe(args);
+        assert!(out.status.success(), "{args:?}: {}{}", stdout(&out), stderr(&out));
+        stdout(&out).lines().last().unwrap_or_default().to_string()
+    };
+    assert_eq!(run(&["run"]), "fast false 4 true");
+    assert_eq!(run(&["run", "--features", "editor"]), "editor true 8 true");
+    assert_eq!(run(&["run", "--no-default-features"]), "slow false 4 true");
+    assert_eq!(run(&["run", "--no-default-features", "--features", "lib/extra"]), "slow true 4 true");
+    assert_eq!(run(&["run", "--release"]), "fast false 4 false");
+    // the daemon's defaults follow the manifest
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nlib = { path = \"lib\" }\n\n\
+         [features]\ndefault = [\"editor\"]\nfast = []\neditor = [\"fast\"]\n",
+    );
+    assert_eq!(run(&["run"]), "editor true 8 true");
+    let out = p.ebe(&["run", "--features", "nope"]);
+    assert!(!out.status.success());
+    assert!(stdout(&out).contains("the project has no feature `nope`") || stderr(&out).contains("no feature `nope`"), "{}{}", stdout(&out), stderr(&out));
+}
+
+/// A feature adds `-D` definitions to its own package's C sources, and only while it is on.
+/// The Ebe side of the same feature sees the same choice.
+#[test]
+fn features_define_symbols_for_a_packages_c_sources() {
+    let p = Project::new("native-features");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nlib = { path = \"lib\", default-features = false }\n",
+    );
+    p.write(
+        "lib/ebe.toml",
+        "[package]\nname = \"lib\"\n\n[features]\ndefault = [\"a\"]\na = []\nb = []\n\n\
+         [native]\nsources = [\"native/calc.c\"]\n\n\
+         [native.feature_defines]\na = [\"A=1\"]\nb = [\"B=2\"]\n\
+          [native.feature_defines_off]\na = [\"A_OFF=1\"]\n",
+    );
+    p.write(
+        "lib/native/calc.c",
+        "#if defined(A) && defined(B)\nint calc_value(void) { return 3; }\n\
+         #elif defined(A)\nint calc_value(void) { return 1; }\n\
+         #elif defined(B)\nint calc_value(void) { return 2; }\n\
+         #elif defined(A_OFF)\nint calc_value(void) { return 4; }\n\
+          #else\nint calc_value(void) { return 0; }\n#endif\n",
+    );
+    p.write(
+        "lib/src/lib.ebe",
+        "extern \"C\" {\n    fn calc_value() -> i32;\n}\n\n\
+         /// Whether feature `a` is on in Ebe.\n#[cfg(feature = \"a\")]\npub fn from_ebe() -> i32 { 1 }\n\n\
+         /// Whether feature `a` is on in Ebe.\n#[cfg(not(feature = \"a\"))]\npub fn from_ebe() -> i32 { 0 }\n\n\
+         /// What the C library was compiled with.\npub fn value() -> i32 { unchecked { calc_value() } }\n",
+    );
+    p.write(
+        "src/main.ebe",
+        "use lib;\n\nfn main() {\n    println(\"{} {}\", lib::value(), lib::from_ebe());\n}\n",
+    );
+    let run = |args: &[&str]| {
+        let out = p.ebe(args);
+        assert!(out.status.success(), "{args:?}: {}{}", stdout(&out), stderr(&out));
+        stdout(&out).lines().last().unwrap_or_default().to_string()
+    };
+    // `default-features = false` leaves both features off: `a`'s off define is in effect
+    assert_eq!(run(&["run"]), "4 0");
+    assert_eq!(run(&["run", "--features", "lib/a"]), "1 1");
+    assert_eq!(run(&["run", "--features", "lib/a,lib/b"]), "3 1");
+    assert_eq!(run(&["run", "--features", "lib/b"]), "2 0");
+    // Switching back reuses the archive the first selection compiled
+    let again = p.ebe(&["run", "--features", "lib/a"]);
+    assert!(stdout(&again).lines().last() == Some("1 1"));
+    assert!(!stderr(&again).contains("compiled native library"), "{}", stderr(&again));
+    // A dependency that does take its defaults gets `a`, both in C and in Ebe
+    p.write("ebe.toml", "[package]\nname = \"demo\"\n\n[dependencies]\nlib = { path = \"lib\" }\n");
+    assert_eq!(run(&["run"]), "1 1");
+}
+
+/// An optional dependency is part of a build only when a feature that is on names it, with
+/// `dep:name` or with one of its features.
+#[test]
+fn an_optional_dependency_joins_the_build_with_a_feature() {
+    let p = Project::new("optional");
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nextra = { path = \"extra\", optional = true }\n\n\
+         [features]\nwith_extra = [\"dep:extra\"]\nloud = [\"extra/loud\"]\n",
+    );
+    p.write("extra/ebe.toml", "[package]\nname = \"extra\"\n\n[dependencies]\ninner = { path = \"../inner\" }\n\n[features]\nloud = []\n");
+    p.write(
+        "extra/src/lib.ebe",
+        "use inner;\n\n/// What the package says.\n#[cfg(feature = \"loud\")]\npub fn say() -> str {\n    inner::word().to_uppercase_static()\n}\n\n\
+         /// What the package says.\n#[cfg(not(feature = \"loud\"))]\npub fn say() -> str {\n    inner::word()\n}\n",
+    );
+    p.write("inner/ebe.toml", "[package]\nname = \"inner\"\n");
+    p.write("inner/src/lib.ebe", "/// A word.\npub fn word() -> str {\n    \"extra\"\n}\n");
+    p.write(
+        "src/main.ebe",
+        "#[cfg(any(feature = \"with_extra\", feature = \"loud\"))]\nuse extra;\n\n\
+         #[cfg(any(feature = \"with_extra\", feature = \"loud\"))]\nfn said() -> str {\n    extra::say()\n}\n\n\
+         #[cfg(not(any(feature = \"with_extra\", feature = \"loud\")))]\nfn said() -> str {\n    \"plain\"\n}\n\n\
+         fn main() {\n    println(\"{}\", said());\n}\n",
+    );
+    let run = |args: &[&str]| {
+        let out = p.ebe(args);
+        (out.status.success(), format!("{}{}", stdout(&out), stderr(&out)))
+    };
+    // `to_uppercase_static` does not exist: the loud half is checked only when it is on
+    let (ok, text) = run(&["run"]);
+    assert!(ok && text.lines().last() == Some("plain"), "{text}");
+    let (ok, text) = run(&["run", "--features", "with_extra"]);
+    assert!(ok && text.lines().last() == Some("extra"), "{text}");
+    let (ok, text) = run(&["run", "--features", "loud"]);
+    assert!(!ok && text.contains("to_uppercase_static"), "{text}");
+    let (ok, text) = run(&["run", "--features", "extra/loud"]);
+    assert!(!ok && text.contains("to_uppercase_static"), "{text}");
+
+    // without the feature the dependency is no name to import
+    p.write("src/main.ebe", "use extra;\n\nfn main() {\n    println(\"{}\", extra::say());\n}\n");
+    let (ok, text) = run(&["run"]);
+    assert!(!ok && text.contains("extra"), "{text}");
+    let (ok, text) = run(&["run", "--features", "with_extra"]);
+    assert!(ok && text.lines().last() == Some("extra"), "{text}");
+
+    // `dep:` names an optional dependency, and nothing else
+    p.write(
+        "ebe.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nextra = { path = \"extra\" }\n\n[features]\nwith_extra = [\"dep:extra\", \"dep:nothing\"]\n",
+    );
+    let (ok, text) = run(&["run"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("the dependency `extra` is not `optional`"), "{text}");
+    assert!(text.contains("`nothing` is not a dependency of this package"), "{text}");
+}
+
+/// `ebe test` builds the tests with the features asked for, not the daemon's defaults, and
+/// goes back to the defaults after.
+#[test]
+fn tests_are_built_with_the_features_asked_for() {
+    let p = Project::new("test-features");
+    p.write("ebe.toml", "[package]\nname = \"demo\"\n\n[features]\ndefault = [\"fast\"]\nfast = []\neditor = []\n");
+    p.write(
+        "src/main.ebe",
+        "#[cfg(feature = \"editor\")]\nfn mode() -> str {\n    \"editor\"\n}\n\n\
+         #[cfg(not(feature = \"editor\"))]\nfn mode() -> str {\n    \"game\"\n}\n\n\
+         fn main() {\n    println(\"{}\", mode());\n}\n",
+    );
+    p.write(
+        "src/main_test.ebe",
+        "#[cfg(feature = \"editor\")]\n#[test]\nfn editor_only() {\n    assert_eq(mode(), \"editor\");\n}\n\n\
+         #[cfg(feature = \"fast\")]\n#[test]\nfn fast_only() {\n    assert(mode().len() > 0);\n}\n\n\
+         #[test]\nfn always() {\n    assert(mode().len() > 0);\n}\n",
+    );
+    let tests = |args: &[&str]| {
+        let out = p.ebe(args);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(out.status.success(), "{args:?}: {text}");
+        let mut names: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("test ")?.strip_suffix(" ... ok"))
+            .map(|n| n.rsplit("::").next().unwrap_or_default().to_string())
+            .collect();
+        names.sort();
+        names.join(" ")
+    };
+    assert_eq!(tests(&["test"]), "always fast_only");
+    assert_eq!(tests(&["test", "--features", "editor"]), "always editor_only fast_only");
+    assert_eq!(tests(&["test", "--no-default-features"]), "always");
+    assert_eq!(tests(&["test", "--no-default-features", "--features", "editor"]), "always editor_only");
+    assert_eq!(tests(&["test"]), "always fast_only");
+    let out = p.ebe(&["test", "--features", "nope"]);
+    assert!(!out.status.success());
+    assert!(format!("{}{}", stdout(&out), stderr(&out)).contains("no feature `nope`"));
+}
 
 #[test]
 fn language_server_session() {
@@ -545,6 +847,7 @@ fn wait_for_program(lines: &Receiver<String>, seen: &mut Vec<String>, text: &str
 #[test]
 fn watch_rebuilds_and_restarts_the_program() {
     let p = Project::new("watch");
+    assert!(p.ebe(&["lsp", "select", "wasm"]).status.success());
     let program = |version: &str| {
         format!(
             "use core::time;\n\nfn main() {{\n    let mut i = 0;\n    while i < 600 {{\n        eprintln(\"tick {{}} {version}\", i);\n        time::sleep(time::Duration::from_millis(100));\n        i += 1;\n    }}\n}}\n"
@@ -589,6 +892,9 @@ fn watch_rebuilds_and_restarts_the_program() {
     wait_for(&lines, &mut seen, "started demo");
     wait_for_program(&lines, &mut seen, "tick 1 fourth");
     assert_eq!(seen.iter().filter(|l| l.contains("a file changed")).count(), 5, "{}", seen.join("\n"));
+
+    let selection = p.ebe(&["lsp", "current"]);
+    assert_eq!(stdout(&selection).trim(), "wasm32-emscripten");
 
     // Ctrl-C stops the program along with the watch
     let pid = watch.id().to_string();
@@ -720,4 +1026,23 @@ fn a_library_exports_functions_that_another_program_loads() {
     lib.write("src/main.ebe", "#[export]\nfn named(text: String) -> i32 {\n    0\n}\n");
     let rejected = lib.ebe(&["build"]);
     assert!(stderr(&rejected).contains("`named` is exported for C, and a function called from C can only take"), "{}", stderr(&rejected));
+}
+
+/// `ebe doctor` works outside a project, names the compiler and the C compiler, and gives
+/// every check a status that tools can read.
+#[test]
+fn doctor_reports_the_tools() {
+    let dir = std::env::temp_dir().join(format!("ebe-doctor-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(EBE).args(["doctor", "--format", "json"]).current_dir(&dir).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let names: Vec<&str> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"ebe") && names.contains(&"C compiler"), "{names:?}");
+    assert!(!names.contains(&"daemon"), "outside a project there is no daemon to ask about");
+    for check in checks {
+        assert!(["ok", "optional", "missing"].contains(&check["status"].as_str().unwrap()), "{check}");
+    }
+    assert_eq!(out.status.success(), report["healthy"].as_bool().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }

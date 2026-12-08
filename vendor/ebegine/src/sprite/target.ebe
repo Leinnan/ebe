@@ -1,0 +1,174 @@
+//! The world drawn at a fraction of the window's size, with its edges smoothed by several
+//! samples a pixel, and stretched over the window under an interface drawn at full size.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{ColorAttachment, Format, Gpu, Texture, TextureDesc, TextureView};
+
+/// A target for a [Scene2d] of the world: [WorldTarget::scale] of the window's size each
+/// way (fill-rate bound GPUs shade a quarter of the pixels at a half), with
+/// [WorldTarget::samples] samples a pixel resolved into a picture the screen's scene then
+/// draws over the window ([WorldTarget::cover]). Views keep working in the window's pixels:
+/// [View2d::to_world] of the pointer is the same at any scale.
+///
+/// ```ebe no_run
+/// # use ebegine::app::{App, AppDesc};
+/// # use core::math3d::{Vec2, Vec4};
+/// # use ebegine::gpu::{Filter, Format, PassDesc};
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let gpu = app.gpu();
+/// # let encoder = frame.encoder();
+/// # let white_texture = gpu.texture_from_rgba("white", 1, 1, [255u8, 255, 255, 255].as_slice(), true, false);
+/// # let white = white_texture.layer_view(0, 0);
+/// # let view = View2d::fixed_height(Vec2::ZERO, 360.0);
+/// # let time = frame.time as f32;
+/// let mut world = WorldTarget::new(Format::Rgba8Srgb, 4, 0.67);
+/// let mut scene = Scene2d::new(gpu, world.format(), world.samples())?;
+/// let mut screen = Scene2d::new(gpu, app.format(), 1)?;
+/// let picture = screen.texture(&white, Filter::Linear, false);
+/// // each frame:
+/// if world.prepare(gpu, frame.width(), frame.height()) {
+///     screen.set_texture(picture, world.view());
+/// }
+/// let (w, h) = world.size();
+/// scene.begin(gpu, w, h, view, time);
+/// // .. add the world's sprites ..
+/// {
+///     let pass = encoder.render_pass(&PassDesc::new([world.attachment(Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+///     scene.draw(gpu, &pass);
+/// }
+/// screen.begin(gpu, frame.width(), frame.height(), View2d::pixels(frame.width(), frame.height()), time);
+/// screen.add(world.cover(picture));
+/// // .. then the interface, into the screen's pass ..
+/// ```
+pub struct WorldTarget {
+    format: Format,
+    samples: u32,
+    scale: f32,
+    /// The texture drawn into when it has several samples a pixel.
+    samples_texture: Option<Texture>,
+    /// The picture: drawn into, or resolved into, and read by the screen.
+    picture: Option<Texture>,
+    width: u32,
+    height: u32,
+    window_width: u32,
+    window_height: u32,
+}
+
+impl WorldTarget {
+    /// A target of this format, with `samples` samples a pixel (1, or 4), at `scale` of
+    /// the window's size each way (from a quarter to 1).
+    pub fn new(format: Format, samples: u32, scale: f32) -> WorldTarget {
+        WorldTarget { format, samples: if samples > 1 { samples } else { 1 }, scale: clamp_scale(scale), samples_texture: None, picture: None, width: 0, height: 0, window_width: 0, window_height: 0 }
+    }
+
+    /// The format a scene drawing into the target has to be made for.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// The samples a pixel a scene drawing into the target has to be made for.
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// The fraction of the window's size the world is drawn at.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Draws the world at another fraction of the window's size from the next
+    /// [WorldTarget::prepare].
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = clamp_scale(scale);
+    }
+
+    /// Makes the textures for a window of this size, when they are not made for it yet:
+    /// says whether they were made again, and so whether the screen's scene needs
+    /// [Scene2d::set_texture] with [WorldTarget::view].
+    pub fn prepare(&mut self, gpu: &Gpu, window_width: u32, window_height: u32) -> bool {
+        let width = ((window_width as f32 * self.scale).round() as u32).max(1);
+        let height = ((window_height as f32 * self.scale).round() as u32).max(1);
+        self.window_width = window_width;
+        self.window_height = window_height;
+        if self.picture.is_some() && width == self.width && height == self.height {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.picture = Some(gpu.texture(&TextureDesc { label: "world", ..TextureDesc::target(width, height, self.format) }));
+        self.samples_texture = if self.samples > 1 { Some(gpu.texture(&TextureDesc { label: "world samples", ..TextureDesc::multisampled(width, height, self.format, self.samples) })) } else { None };
+        true
+    }
+
+    /// The size the world is drawn at, in pixels: what a scene drawing into the target
+    /// begins its frame with.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// The picture of the world, once [WorldTarget::prepare] has made it. Panics before.
+    pub fn view(&self) -> &TextureView {
+        match &self.picture {
+            Some(texture) => texture.view(),
+            None => panic("WorldTarget::view before prepare"),
+        }
+    }
+
+    /// The picture's texture, for reading it back. Panics before [WorldTarget::prepare].
+    pub fn texture(&self) -> &Texture {
+        match &self.picture {
+            Some(texture) => texture,
+            None => panic("WorldTarget::texture before prepare"),
+        }
+    }
+
+    /// The attachment of a pass that clears the target to `color` and draws the world
+    /// (resolving its samples into the picture). Panics before [WorldTarget::prepare].
+    pub fn attachment(&self, color: Vec4) -> ColorAttachment {
+        match &self.samples_texture {
+            Some(samples) => ColorAttachment::resolved(samples.view(), self.view(), color),
+            None => ColorAttachment::clear(self.view(), color),
+        }
+    }
+
+    /// A sprite of the picture over the whole window, for a scene of the screen begun with
+    /// [View2d::pixels] of the window: `picture` is that scene's texture of
+    /// [WorldTarget::view].
+    pub fn cover(&self, picture: TextureId) -> Sprite {
+        Sprite::new(picture, Vec2::new(0.0, 0.0), Vec2::new(self.window_width as f32, self.window_height as f32)).anchored(Vec2::new(0.0, 0.0))
+    }
+
+    /// Prepares the offscreen target at [VirtualViewport::logical_size] (letterbox, crop,
+    /// expand, or integer-scaled virtual resolution). Returns true when textures were
+    /// allocated or resized.
+    pub fn prepare_virtual(&mut self, gpu: &Gpu, viewport: &VirtualViewport) -> bool {
+        let width = viewport.logical_width.max(1);
+        let height = viewport.logical_height.max(1);
+        self.window_width = viewport.window_width;
+        self.window_height = viewport.window_height;
+        if self.picture.is_some() && width == self.width && height == self.height {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.picture = Some(gpu.texture(&TextureDesc { label: "world", ..TextureDesc::target(width, height, self.format) }));
+        self.samples_texture = if self.samples > 1 { Some(gpu.texture(&TextureDesc { label: "world samples", ..TextureDesc::multisampled(width, height, self.format, self.samples) })) } else { None };
+        true
+    }
+
+    /// A sprite placing the virtual target into [VirtualViewport::dest] on the window pass.
+    pub fn cover_virtual(&self, picture: TextureId, viewport: &VirtualViewport) -> Sprite {
+        viewport.cover(picture)
+    }
+}
+
+fn clamp_scale(scale: f32) -> f32 {
+    if scale < 0.25 {
+        0.25
+    } else if scale > 1.0 {
+        1.0
+    } else {
+        scale
+    }
+}

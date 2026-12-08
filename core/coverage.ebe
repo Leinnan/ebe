@@ -1,0 +1,82 @@
+// Coverage: what the functions of a build made to count coverage (`ebe test --coverage`)
+// record as they run. Each such function has counters of its own, one for each block of its
+// code, which the compiler puts beside it and adds to as the blocks run. The first time the
+// function runs it registers its counters here; the program's entry point writes what all of
+// them counted as it returns.
+//
+// The counters follow five words: whether they are registered, the address of the counters
+// registered before them, the address and length of the function's name, and how many
+// counters there are. Only the first is written by the function itself.
+
+/// The counters registered last, by the address of their first word, or 0.
+static COVERAGE_LAST: usize = 0;
+
+/// Make the counters at `counters` known to [coverage_write]: what a function built to count
+/// coverage calls the first time it runs, with its name and how many counters it has.
+pub unchecked fn coverage_register(counters: *u64, name: str, count: usize) {
+    // two threads may run the function for the first time at once: one registers it
+    if atomic_cas(counters, 0, 1) != 0 {
+        return;
+    }
+    counters.add(2).write(name.ptr() as usize as u64);
+    counters.add(3).write(name.len() as u64);
+    counters.add(4).write(count as u64);
+    let last = &COVERAGE_LAST as *usize;
+    loop {
+        let before = atomic_load(last);
+        counters.add(1).write(before as u64);
+        if atomic_cas(last, before, counters as usize) == before {
+            return;
+        }
+    }
+}
+
+/// Add what the registered counters counted to the end of the file `EBE_COVERAGE_FILE`
+/// names, a line for each function that ran: its name, how many counters it has, and each
+/// counter, separated by spaces. What the entry point of a build made to count coverage
+/// calls before it returns, and `process::exit` before it ends the program; a panic writes
+/// nothing. The counters are written once: they are no longer registered afterwards.
+pub fn coverage_write() {
+    let mut at = unchecked { atomic_swap(&COVERAGE_LAST as *usize, 0) as *u64 };
+    if at.is_null() {
+        return;
+    }
+    let file = match env_text("EBE_COVERAGE_FILE\0") {
+        Some(file) => file,
+        None => return,
+    };
+    let mut text = String::new();
+    unchecked {
+        while !at.is_null() {
+            text.push_str(str_from_raw(at.add(2).read() as usize as *u8, at.add(3).read() as usize));
+            let count = at.add(4).read() as usize;
+            text.push_str(" ");
+            fmt_uint(&mut text, count as u64);
+            for i in 0..count {
+                text.push_str(" ");
+                fmt_uint(&mut text, at.add(5 + i).read());
+            }
+            text.push_str("\n");
+            at = at.add(1).read() as usize as *u64;
+        }
+    }
+    if text.is_empty() {
+        return;
+    }
+    // C's files, which every system has: the core library's own come with `core::fs`, which
+    // a program may leave out
+    unchecked {
+        // the value of a variable ends with a NUL
+        let out = fopen(file.ptr(), "ab\0".ptr());
+        let written = if out.is_null() { 0 } else { fwrite(text.as_str().ptr(), 1, text.len(), out) };
+        if out.is_null() || written != text.len() || fclose(out) != 0 {
+            eprintln("cannot write coverage to {}", file);
+        }
+    }
+}
+
+extern "C" {
+    fn fopen(path: *u8, mode: *u8) -> *u8;
+    fn fwrite(bytes: *u8, size: usize, count: usize, file: *u8) -> usize;
+    fn fclose(file: *u8) -> i32;
+}

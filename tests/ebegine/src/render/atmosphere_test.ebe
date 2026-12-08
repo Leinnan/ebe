@@ -1,0 +1,148 @@
+// The sky as air makes it: what gets through the air to the ground, and the cube a
+// maker draws of the light the air scatters towards an eye.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Texture};
+use ebegine::render;
+use ebegine::render::{Atmosphere, DrawList, Lighting, SkyMaker, Sun};
+use gfx_core::Color;
+
+fn maker_of(stage: &mut Stage, side: u32) -> SkyMaker {
+    match SkyMaker::new(&stage.gpu, &mut stage.library, side) {
+        Ok(maker) => maker,
+        Err(error) => panic("no maker of skies: {}", error.message()),
+    }
+}
+
+// the colour of the texel `x`, `y` of one face of a texture of half floats
+fn light_in(stage: &Stage, texture: &Texture, face: u32, x: usize, y: usize) -> Vec3 {
+    let bytes = stage.gpu.read_texture(texture, face, 0).unwrap();
+    let at = (y * texture.width() as usize + x) * 8;
+    let part = |i: usize| -> f32 { render::half_to_f32(bytes[at + i * 2] as u16 | (bytes[at + i * 2 + 1] as u16) << 8) };
+    Vec3::new(part(0), part(1), part(2))
+}
+
+// the way the light of a sun goes that stands `degrees` above the horizon in the east (+X)
+fn from_the_east(degrees: f32) -> Vec3 {
+    let up = degrees * f32::PI / 180.0;
+    Vec3::new(-up.cos(), -up.sin(), 0.0)
+}
+
+#[test]
+fn the_air_takes_more_of_the_blue_and_most_of_a_low_sun() {
+    let air = Atmosphere::earth();
+    // straight up from the ground: what the molecules, the haze and the ozone of a clear
+    // day leave of red, green and blue
+    let up = air.transmittance(0.0, 1.0);
+    println("straight up {} {} {}", up.x, up.y, up.z);
+    assert((up.x - 0.936).abs() < 0.02 && (up.y - 0.863).abs() < 0.02 && (up.z - 0.759).abs() < 0.02);
+    // from a mountain less is taken, from the top of the air nothing
+    let high = air.transmittance(5.0, 1.0);
+    assert(high.z > up.z + 0.05 && high.z < 1.0);
+    assert(air.transmittance(100.0, 1.0).z > 0.999);
+    // along the ground there is forty times the air: little is left, and that is red
+    let low = air.transmittance(0.0, 0.0);
+    println("along the ground {} {} {}", low.x, low.y, low.z);
+    assert(low.x < 0.5 && low.x > 3.0 * low.z && low.x > low.y && low.y > low.z);
+    // and nothing comes through the planet
+    assert_eq(air.transmittance(0.0, -0.1), Vec3::ZERO);
+    assert_eq(air.sunlight(0.0, Vec3::new(0.0, 1.0, 0.0)), Vec3::ZERO);
+    assert_eq(air.sunlight(0.0, Vec3::new(0.0, -2.0, 0.0)), up);
+    // more haze takes more of every colour
+    assert(air.with_haze(10.0).transmittance(0.0, 1.0).x < up.x - 0.05);
+
+    // a sun as it reaches the ground: nearly as it was from high up, dim and red from low
+    let above = Sun { color: Color::white(), intensity: 2.0, ..Sun::new(from_the_east(60.0)) };
+    let noon = air.sun_below(0.0, above);
+    assert(noon.intensity > 1.7 && noon.intensity < 2.0 && noon.color.r == 255 && noon.color.b > 215);
+    let dusk = air.sun_below(0.0, Sun { direction: from_the_east(1.0), ..above });
+    assert(dusk.intensity < 1.0 && dusk.color.r == 255 && dusk.color.b < 120 && dusk.shadows);
+    assert_eq(air.sun_below(0.0, Sun { direction: from_the_east(-5.0), ..above }).intensity, 0.0);
+}
+
+#[test]
+fn a_sky_is_drawn_blue_overhead_and_red_around_a_low_sun() {
+    let mut stage = stage(Format::Rgba8);
+    let air = Atmosphere::earth();
+    let maker = maker_of(&mut stage, 32);
+    assert_eq((maker.sky().width(), maker.sky().layers(), maker.sky().format()), (32, 6, Format::Rgba16Float));
+    assert_eq(maker_of(&mut stage, 100).sky().width(), 64);
+
+    // the middle of the day: overhead (+Y) more blue than red, lighter towards the
+    // horizon under the sun, and the ground far below lit
+    maker.draw(&stage.gpu, &air, 0.2, from_the_east(45.0), Vec3::ONE);
+    let overhead = light_in(&stage, maker.sky(), 2, 16, 16);
+    let low = light_in(&stage, maker.sky(), 0, 16, 14);
+    let ground = light_in(&stage, maker.sky(), 3, 16, 16);
+    println("noon: overhead {} {} {}, low in the east {} {} {}, ground {} {} {}", overhead.x, overhead.y, overhead.z, low.x, low.y, low.z, ground.x, ground.y, ground.z);
+    assert(overhead.x > 0.005 && overhead.z > 1.5 * overhead.x && overhead.z > overhead.y && overhead.z < 1.0);
+    assert(low.x > 2.0 * overhead.x && low.z > overhead.z);
+    assert(ground.x > 0.02 && ground.y > 0.02 && ground.z > 0.02);
+
+    // the table of what gets through the air is what the numbers say
+    let table = maker.light_through();
+    assert_eq((table.width(), table.height()), (256, 64));
+    let (through, counted) = (light_in(&stage, table, 0, 255, 0), air.transmittance(0.78125, 0.99609));
+    assert((through - counted).length() < 0.01);
+    let (through, counted) = (light_in(&stage, table, 0, 140, 0), air.transmittance(0.78125, 0.09766));
+    assert((through - counted).length() < 0.03);
+
+    // a sun twice as bright, a sky twice as bright
+    maker.draw(&stage.gpu, &air, 0.2, from_the_east(45.0), Vec3::new(2.0, 2.0, 2.0));
+    let twice = light_in(&stage, maker.sky(), 2, 16, 16);
+    assert((twice.z - 2.0 * overhead.z).abs() < 0.02 * overhead.z);
+
+    // the sun going down: red around it, and less light overhead
+    maker.draw(&stage.gpu, &air, 0.2, from_the_east(2.0), Vec3::ONE);
+    let (dusk, glow, away) = (light_in(&stage, maker.sky(), 2, 16, 16), light_in(&stage, maker.sky(), 0, 16, 14), light_in(&stage, maker.sky(), 1, 16, 14));
+    println("dusk: overhead {} {} {}, by the sun {} {} {}, away from it {} {} {}", dusk.x, dusk.y, dusk.z, glow.x, glow.y, glow.z, away.x, away.y, away.z);
+    assert(glow.x > glow.z && glow.x > 3.0 * away.x);
+    assert(dusk.z < 0.5 * overhead.z && dusk.z > 0.0);
+
+    // and well under the horizon: night
+    maker.draw(&stage.gpu, &air, 0.2, from_the_east(-20.0), Vec3::ONE);
+    let night = light_in(&stage, maker.sky(), 2, 16, 16);
+    assert(night.z < 0.02 * overhead.z);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_sky_that_was_drawn_lights_the_scene_and_has_the_suns_disc_over_it() {
+    let mut stage = stage(Format::Rgba8);
+    let air = Atmosphere::earth();
+    let maker = maker_of(&mut stage, 32);
+    let filter = filter_of(&mut stage);
+    // the sun low ahead of the camera of the tests (which looks along -Z), and dim
+    // enough for the sky around it to be shown as it is
+    let above = Sun { direction: Vec3::new(0.0, -0.05, 1.0), color: Color::white(), intensity: 0.1, shadows: false };
+    maker.draw(&stage.gpu, &air, 0.2, above.direction, Vec3::ONE * above.intensity);
+    let list = DrawList::new();
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(air.sun_below(0.2, above));
+    lighting.sky.sun_size = 0.05;
+
+    // the sky as an image alone, and then as one the sun's disc is drawn over
+    let plain = filter.of_cube(&stage.gpu, "sky", maker.sky(), 32);
+    assert(!plain.has_sun_disc());
+    stage.renderer.set_environment(&stage.gpu, Some(plain), true);
+    let without = at(show_lit(&mut stage, &front(), &list, &lighting, true).as_slice(), 32, 32);
+    let environment = maker.environment(&stage.gpu, &filter, 32);
+    assert(environment.has_sun_disc() && environment.soft_level().is_some());
+    stage.renderer.set_environment(&stage.gpu, Some(environment), true);
+    let with = at(show_lit(&mut stage, &front(), &list, &lighting, true).as_slice(), 32, 32);
+    println("the sky ahead {} {} {}, with the sun {} {} {}", without.0, without.1, without.2, with.0, with.1, with.2);
+    assert(without.0 > 5 && without.0 > without.2);
+    assert(with.0 > without.0 + 5 && with.0 > with.2);
+
+    // a white plate that faces up is lit by all of the sky over it
+    let (wide, white) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&wide, &white, Mat4::from_rotation_x(-f32::PI * 0.5) * Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)));
+    maker.draw(&stage.gpu, &air, 0.2, from_the_east(45.0), Vec3::ONE);
+    stage.renderer.set_environment(&stage.gpu, Some(maker.environment(&stage.gpu, &filter, 32)), false);
+    let down = render::Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 5.0, 0.0), Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0)).seen_in(render::Viewport::new(64, 64));
+    let lit = at(show_lit(&mut stage, &down, &list, &Lighting::dark(), false).as_slice(), 32, 32);
+    println("a plate under the sky {} {} {}", lit.0, lit.1, lit.2);
+    assert(lit.2 > lit.0 && lit.0 > 8 && lit.2 < 200);
+    assert(clean(&mut stage));
+}

@@ -1,0 +1,308 @@
+// Rectangles that glow and pictures spots shine through: what a rectangle gives a surface
+// against what a point and what sums on paper give it, which side of it shines, what the
+// horizon hides of it, and where a picture's corners fall.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Format, Tier};
+use ebegine::render;
+use ebegine::render::{AreaLight, Cookie, DrawList, FrameGraph, Lighting, Material, MaterialDesc, Mist, MistBox, Pbr, PointLight, SpotLight};
+use gfx_core::{Color, Image};
+
+// a white metal as rough as `roughness`
+fn steel(stage: &Stage, roughness: f32) -> Material {
+    let metal = Pbr::new(Color::white()).with_metal(1.0, roughness);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(metal.params().as_slice())).with_cull(Cull::None))
+}
+
+#[test]
+fn the_tables_of_area_lights_are_the_lobe_of_the_lamps() {
+    let (bend, lobe) = render::area_table_numbers();
+    assert_eq(bend.len(), render::AREA_TABLE_NUMBERS);
+    assert_eq(lobe.len(), render::AREA_TABLE_NUMBERS);
+    for i in 0..bend.len() {
+        assert(bend[i] == bend[i] && lobe[i] == lobe[i] && bend[i].abs() < 100.0 && lobe[i] > -0.001 && lobe[i] < 1.001);
+    }
+    // looked at straight on, the roughest surface: the lobe is nearly a cosine one (no
+    // bending), and it mirrors 1 - ln 2 of the light in all, which is what its sum over
+    // every way comes to on paper
+    let straight = 63 * 4;
+    println("straight on and rough: {} {} {} {}, mirrors {}", bend[straight], bend[straight + 1], bend[straight + 2], bend[straight + 3], lobe[straight]);
+    assert((bend[straight] - 1.0).abs() < 0.01 && bend[straight + 1].abs() < 0.01 && bend[straight + 2].abs() < 0.01);
+    assert((lobe[straight] - 0.3069).abs() < 0.005);
+    // a smoother surface mirrors more of it, and at a slant the lobe leans
+    let (smooth, slant) = (16 * 4, (32 * 64 + 32) * 4);
+    assert(lobe[smooth] > 0.95 && bend[slant + 1] < -0.05 && bend[slant + 2] > 0.2);
+    // a ball right overhead loses nothing to the horizon, one right below all, and one
+    // half over it about half when it is as big as can be
+    assert((lobe[63 * 4 + 3] - 1.0).abs() < 0.01 && (lobe[(40 * 64 + 63) * 4 + 3] - 1.0).abs() < 0.01);
+    assert(lobe[(40 * 64) * 4 + 3] < 0.01);
+    assert((lobe[(63 * 64 + 32) * 4 + 3] - 0.5).abs() < 0.03);
+}
+
+#[test]
+fn a_small_rectangle_far_away_lights_as_a_point_as_bright_as_all_of_it() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, chalk, steel) = (plate(&stage, 2.0), chalk(&stage), steel(&stage, 0.5));
+    // straight over a rough plate, ten units off
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    let area = AreaLight::facing(Vec3::new(0.0, 0.0, 10.0), Vec3::NEG_Z, 0.5, 0.5, Color::white(), 700.0, 100.0);
+    let point = PointLight::new(area.center, area.color, area.intensity * area.area() / f32::PI, area.range);
+    let mut by_area = Lighting::dark();
+    by_area.areas.push(area);
+    let mut by_point = Lighting::dark();
+    by_point.points.push(point);
+    let a = show_lit(&mut stage, &front(), &list, &by_area, false);
+    let p = show_lit(&mut stage, &front(), &list, &by_point, false);
+    println("rough, in the middle: the rectangle {}, the point {}; at the edge {} and {}", at(a.as_slice(), 32, 32).0, at(p.as_slice(), 32, 32).0, at(a.as_slice(), 4, 32).0, at(p.as_slice(), 4, 32).0);
+    assert(at(p.as_slice(), 32, 32).0 > 100);
+    for x in [4usize, 18, 32, 46, 60].iter() {
+        assert(within(at(a.as_slice(), *x, 32).0, at(p.as_slice(), *x, 32).0 as i32, 4));
+        assert(within(at(a.as_slice(), 32, *x).0, at(p.as_slice(), 32, *x).0 as i32, 4));
+    }
+    assert_eq(stage.renderer.lamp_stats().lights, 1);
+
+    // a metal plate turned so that the eye is at a slant to it, and the light where the
+    // plate mirrors the eye to and beside that: the shine is where a point's is, as
+    // bright and as wide
+    let turn = 0.7f32;
+    let n = Vec3::new(turn.sin(), 0.0, turn.cos());
+    let mirrored = n * (2.0 * n.z) - Vec3::Z;
+    list.clear();
+    list.draw(&plate, &steel, Mat4::from_rotation_y(turn));
+    for aside in [0.0f32, 0.25, -0.25].iter() {
+        let way = (mirrored + Vec3::new(mirrored.z, 0.0, -mirrored.x) * *aside).normalize_or(Vec3::Z);
+        let area = AreaLight::facing(way * 10.0, way * -1.0, 0.5, 0.5, Color::white(), 140.0, 100.0);
+        by_area.areas[0] = area;
+        by_point.points[0] = PointLight::new(area.center, area.color, area.intensity * area.area() / f32::PI, area.range);
+        let a = show_lit(&mut stage, &front(), &list, &by_area, false);
+        let p = show_lit(&mut stage, &front(), &list, &by_point, false);
+        let (shine, by) = (at(a.as_slice(), 32, 32).0 as i32, at(p.as_slice(), 32, 32).0 as i32);
+        println("a metal plate at a slant, the light {} aside: the rectangle {}, the point {}", *aside, shine, by);
+        assert(by > 12 && shine - by <= 3 + by / 6 && by - shine <= 3 + by / 6);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_rectangle_lights_a_surface_by_how_much_of_what_the_surface_faces_it_fills() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    // two by two, a unit over the plate: under its middle it fills 0.554 of what the
+    // plate faces (the sum for a rectangle over a corner, four times), so a face of 1
+    // gives a white rough surface 0.96 of that, and a little that it mirrors
+    let mut lighting = Lighting::dark();
+    lighting.areas.push(AreaLight::facing(Vec3::new(0.0, 0.0, 1.0), Vec3::NEG_Z, 2.0, 2.0, Color::white(), 1.0, 50.0));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let middle = at(texels.as_slice(), 32, 32);
+    println("under the middle of a rectangle of two by two, a unit off: {}", middle.0);
+    assert(within(middle.0, 137, 5) && middle.0 == middle.1 && middle.1 == middle.2);
+    // less under its edge, the same on every side
+    let edge = at(texels.as_slice(), 62, 32);
+    assert(edge.0 < middle.0 - 25 && edge.0 > 40);
+    assert(close(at(texels.as_slice(), 1, 32), edge) && close(at(texels.as_slice(), 32, 1), edge) && close(at(texels.as_slice(), 32, 62), edge));
+
+    // right against a big one, its colour
+    lighting.areas[0] = AreaLight::facing(Vec3::new(0.0, 0.0, 0.5), Vec3::NEG_Z, 20.0, 20.0, Color::white(), 0.5, 50.0);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    println("right against a face of a half: {}", at(texels.as_slice(), 32, 32).0);
+    assert(within(at(texels.as_slice(), 32, 32).0, 125, 5));
+
+    // its back is dark, unless both sides shine
+    lighting.areas[0] = AreaLight::facing(Vec3::new(0.0, 0.0, 1.0), Vec3::Z, 2.0, 2.0, Color::white(), 1.0, 50.0);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    lighting.areas[0] = lighting.areas[0].both_sides();
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(close(at(texels.as_slice(), 32, 32), middle));
+
+    // and past its reach there is none of it
+    lighting.areas[0] = AreaLight::facing(Vec3::new(0.0, 0.0, 1.0), Vec3::NEG_Z, 2.0, 2.0, Color::white(), 1.0, 0.9);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_is_under_the_horizon_of_a_surface_lights_it_not_at_all() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    // a rectangle that stands on the plate along its right edge and shines over it:
+    // brightest beside it
+    let standing = AreaLight::new(Vec3::new(1.0, 0.0, 1.0), Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Color::white(), 2.0, 50.0);
+    assert(standing.toward().x < -0.99);
+    let mut lighting = Lighting::dark();
+    lighting.areas.push(standing);
+    let over = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let (beside, mid, far) = (at(over.as_slice(), 56, 32).0, at(over.as_slice(), 32, 32).0, at(over.as_slice(), 8, 32).0);
+    println("a rectangle standing on a plate: beside it {}, a unit off {}, further {}", beside, mid, far);
+    // a unit off it fills 0.19 of what the plate faces (the sum over its edges of the
+    // angle each is seen under, times how much the plane through it and the eye leans
+    // to the plate), and its face is 2: 0.96 of that and a little that is mirrored
+    assert(within(mid, 96, 6) && beside > mid + 40 && far < mid - 15 && far > 5);
+
+    // twice as high, half of it under the plate: the same light, near enough
+    lighting.areas[0] = AreaLight::new(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 2.0), Color::white(), 2.0, 50.0);
+    let cut = show_lit(&mut stage, &front(), &list, &lighting, false);
+    println("half of it under the plate: beside it {}, a unit off {}, further {}", at(cut.as_slice(), 56, 32).0, at(cut.as_slice(), 32, 32).0, at(cut.as_slice(), 8, 32).0);
+    for x in [8usize, 32, 56].iter() {
+        let (whole, part) = (at(over.as_slice(), *x, 32).0 as i32, at(cut.as_slice(), *x, 32).0 as i32);
+        assert(part - whole <= 4 + whole / 5 && whole - part <= 4 + whole / 5);
+    }
+
+    // all of it under the plate: none
+    lighting.areas[0] = AreaLight::new(Vec3::new(1.0, 0.0, -1.0), Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Color::white(), 2.0, 50.0);
+    let under = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(at(under.as_slice(), 32, 32).0 < 3 && at(under.as_slice(), 8, 32).0 < 3);
+    assert(clean(&mut stage));
+}
+
+// a picture of four quarters: white and red above, black and blue below
+fn quarters() -> Image {
+    let mut image = Image::filled(64, 64, Color::rgb(0, 0, 0));
+    for y in 0..64 {
+        for x in 0..64 {
+            let color = if y < 32 { if x < 32 { Color::white() } else { Color::rgb(255, 0, 0) } } else if x < 32 { Color::rgb(0, 0, 0) } else { Color::rgb(0, 0, 255) };
+            image.set(x, y, color);
+        }
+    }
+    image
+}
+
+#[test]
+fn a_spot_shines_through_a_picture_that_spans_its_cone() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    let cookie = stage.renderer.add_cookie(&stage.gpu, &quarters());
+    assert(!cookie.is_none() && Cookie::none().is_none());
+    // a spot four units over the plate, its cone 1.24 units wide there to each side: as
+    // the camera sees it, which looks the same way, the picture is as it was drawn
+    let spot = SpotLight::new(Vec3::new(0.0, 0.0, 4.0), Vec3::NEG_Z, Color::white(), 9.0, 20.0, 0.3);
+    let mut lighting = Lighting::dark();
+    lighting.spots.push(spot);
+    let bare = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let all = at(bare.as_slice(), 12, 12);
+    assert(all.0 > 90 && close(at(bare.as_slice(), 52, 12), all) && close(at(bare.as_slice(), 12, 52), all) && close(at(bare.as_slice(), 52, 52), all));
+    lighting.spots[0] = spot.with_cookie(cookie);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let (white, red, black, blue) = (at(texels.as_slice(), 12, 12), at(texels.as_slice(), 52, 12), at(texels.as_slice(), 12, 52), at(texels.as_slice(), 52, 52));
+    println("through a picture: {} {} {}, {} {} {}, {} {} {}, {} {} {}", white.0, white.1, white.2, red.0, red.1, red.2, black.0, black.1, black.2, blue.0, blue.1, blue.2);
+    assert(close(white, all));
+    assert(within(red.0, all.0 as i32, 3) && red.1 < 6 && red.2 < 6);
+    assert(black.0 < 6 && black.1 < 6 && black.2 < 6);
+    assert(within(blue.2, all.2 as i32, 3) && blue.0 < 6 && blue.1 < 6);
+
+    // turned to shine from the side, the picture turns with it: its top stays up
+    list.clear();
+    list.draw(&plate, &chalk, Mat4::from_rotation_y(f32::PI * 0.25));
+    let from = Vec3::new(4.0, 0.0, 4.0).normalize_or(Vec3::Z) * 4.0;
+    lighting.spots[0] = SpotLight::new(from, from * -1.0, Color::white(), 9.0, 20.0, 0.3).with_cookie(cookie);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    // the plate is seen at a slant, so its lit quarters are nearer the middle across
+    let (white, red, black, blue) = (at(texels.as_slice(), 18, 12), at(texels.as_slice(), 46, 12), at(texels.as_slice(), 18, 52), at(texels.as_slice(), 46, 52));
+    println("from the side: {} {} {}, {} {} {}, {} {} {}, {} {} {}", white.0, white.1, white.2, red.0, red.1, red.2, black.0, black.1, black.2, blue.0, blue.1, blue.2);
+    assert(white.0 > 90 && white.1 > 90 && white.2 > 90);
+    assert(red.0 > 90 && red.1 < 6 && red.2 < 6);
+    assert(black.0 < 6 && black.2 < 6);
+    assert(blue.2 > 90 && blue.0 < 6 && blue.1 < 6);
+
+    // there is room for so many pictures and no more
+    for _ in 1..render::MAX_COOKIES {
+        assert(!stage.renderer.add_cookie(&stage.gpu, &Image::filled(4, 4, Color::white())).is_none());
+    }
+    assert(stage.renderer.add_cookie(&stage.gpu, &Image::filled(4, 4, Color::white())).is_none());
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn mist_is_lit_by_a_rectangle_in_front_of_it_and_by_a_spot_through_its_picture() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut graph = FrameGraph::new();
+    let (wide, black) = (plate(&stage, 2.0), soot(&stage));
+    let mut list = DrawList::new();
+    list.draw(&wide, &black, Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)));
+    // mist in a slab across the view, and a rectangle in the middle of it that shines to
+    // the right
+    let mut lighting = Lighting::dark();
+    lighting.mist = Mist { forward: 0.0, ..Mist::none().with_reach(8.0).still() };
+    lighting.mist_boxes.push(MistBox::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.3), 1.0).with_fade(0.01));
+    lighting.areas.push(AreaLight::facing(Vec3::ZERO, Vec3::X, 0.5, 0.5, Color::white(), 12.0, 4.0));
+    let (seen, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let (ahead, behind) = (at(seen.as_slice(), 44, 32).0, at(seen.as_slice(), 20, 32).0);
+    println("mist in front of a rectangle {}, behind it {}", ahead, behind);
+    assert(ahead > 40 && behind < 6);
+    lighting.areas[0] = lighting.areas[0].both_sides();
+    let (seen, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    assert(within(at(seen.as_slice(), 20, 32).0, ahead as i32, 6));
+
+    // a spot from the left through the four quarters: mist above its axis is lit (white
+    // and red), mist below is lit by the blue quarter alone, on the far side from the
+    // camera's left as the spot sees it
+    lighting.areas.clear();
+    let cookie = stage.renderer.add_cookie(&stage.gpu, &quarters());
+    let spot = SpotLight::new(Vec3::new(-3.0, 0.0, 0.0), Vec3::X, Color::white(), 40.0, 20.0, 0.3);
+    lighting.spots.push(spot);
+    let (bare, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    lighting.spots[0] = spot.with_cookie(cookie);
+    let (seen, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let (up, down) = (at(seen.as_slice(), 32, 20), at(seen.as_slice(), 32, 44));
+    println("mist a spot lights: {} above and below; through a picture {} {} {} above, {} {} {} below", at(bare.as_slice(), 32, 20).0, up.0, up.1, up.2, down.0, down.1, down.2);
+    assert(at(bare.as_slice(), 32, 20).0 > 30 && close(at(bare.as_slice(), 32, 44), at(bare.as_slice(), 32, 20)));
+    // above: red and white, so more red than green, and some green
+    assert(up.0 > up.1 + 8 && up.1 > 8);
+    // below: black and blue, so blue alone
+    assert(down.2 > 8 && down.0 < 4 && down.1 < 4);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn below_the_high_tier_a_rectangle_is_a_light_at_a_point_and_a_spot_has_no_picture() {
+    let mut stage = stage_at(Tier::Baseline);
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    let area = AreaLight::facing(Vec3::new(0.3, 0.0, 2.0), Vec3::NEG_Z, 1.0, 0.5, Color::rgb(255, 200, 150), 14.0, 20.0);
+    let mut by_area = Lighting::dark();
+    by_area.areas.push(area);
+    let a = show_lit(&mut stage, &front(), &list, &by_area, false);
+    assert_eq(stage.renderer.lamp_stats().lights, 1);
+    let mut by_point = Lighting::dark();
+    by_point.points.push(area.as_point());
+    let p = show_lit(&mut stage, &front(), &list, &by_point, false);
+    assert(at(a.as_slice(), 32, 32).0 > 60);
+    for x in [6usize, 32, 58].iter() {
+        assert_eq(at(a.as_slice(), *x, 32), at(p.as_slice(), *x, 32));
+    }
+    // after the lights at points, while there are places
+    for _ in 0..render::MAX_POINT_LIGHTS {
+        by_area.points.push(PointLight::new(Vec3::new(0.0, 0.0, 30.0), Color::white(), 1.0, 1.0));
+    }
+    let none = show_lit(&mut stage, &front(), &list, &by_area, false);
+    assert_eq(at(none.as_slice(), 32, 32), (0, 0, 0));
+    assert_eq(stage.renderer.lamp_stats().lights, render::MAX_POINT_LIGHTS as u32);
+
+    assert(stage.renderer.add_cookie(&stage.gpu, &quarters()).is_none());
+    assert(clean(&mut stage));
+}

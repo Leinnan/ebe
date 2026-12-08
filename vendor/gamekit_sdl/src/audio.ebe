@@ -1,0 +1,231 @@
+//! The sound types of [Mixer], as `gamekit` has them: buses, playings, falloff and the
+//! listener, with the arithmetic that places a sound in the world.
+
+use core::math3d::Vec3;
+
+/// Which group a sound plays in. Each bus has a volume of its own under the master volume, so
+/// a settings menu has a slider for each.
+#[copy]
+#[reflect]
+pub enum Bus {
+    /// Sound effects.
+    Sfx,
+    /// Music.
+    Music,
+    /// An announcer's calls.
+    Announcer,
+    /// Characters' voices.
+    Voice,
+}
+
+impl Bus {
+    /// The bus's place in [Mixer]'s volumes, from 0.
+    pub fn index(self) -> usize {
+        match self {
+            Bus::Sfx => 0,
+            Bus::Music => 1,
+            Bus::Announcer => 2,
+            Bus::Voice => 3,
+        }
+    }
+}
+
+/// How many buses there are.
+pub const BUS_COUNT: usize = 4;
+
+/// A sound loaded into a [Mixer].
+#[copy]
+pub struct SoundId {
+    /// Its place among the mixer's sounds.
+    pub index: usize,
+}
+
+/// One playing of a sound, to change or stop it while it plays. It goes stale when its voice
+/// is taken for another playing, after which changing it does nothing.
+#[copy]
+pub struct VoiceId {
+    sound: usize,
+    voice: usize,
+    play: u64,
+}
+
+/// How to play a sound: its volume and pitch, a random spread of pitch so repeats sound
+/// different, where it is, and whether it loops.
+#[copy]
+pub struct Play {
+    /// Volume from 0 to 1, under the bus's.
+    pub volume: f32,
+    /// Pitch, 1 as recorded.
+    pub pitch: f32,
+    /// How far the pitch is moved at random either way, as 0.05 for five per cent.
+    pub pitch_jitter: f32,
+    /// Pan from -1 (left) to 1 (right) for a sound not in the world.
+    pub pan: f32,
+    /// Where it sounds from in the world; `None` for a sound on the screen (a menu's click).
+    pub position: Option<Vec3>,
+    /// Whether it starts again when it ends, until stopped.
+    pub looped: bool,
+}
+
+impl Play {
+    /// At full volume and its recorded pitch, in the middle, once.
+    pub fn new() -> Play {
+        Play { volume: 1.0, pitch: 1.0, pitch_jitter: 0.0, pan: 0.0, position: None, looped: false }
+    }
+
+    /// This playing at `position` in the world.
+    pub fn at(self, position: Vec3) -> Play {
+        Play { position: Some(position), ..self }
+    }
+
+    /// This playing at `volume`.
+    pub fn volume(self, volume: f32) -> Play {
+        Play { volume, ..self }
+    }
+
+    /// This playing at `pitch`, moved at random by up to `jitter` either way.
+    pub fn pitch(self, pitch: f32, jitter: f32) -> Play {
+        Play { pitch, pitch_jitter: jitter, ..self }
+    }
+
+    /// This playing looped.
+    pub fn looped(self) -> Play {
+        Play { looped: true, ..self }
+    }
+}
+
+/// How sounds in the world fade with distance: at full volume up to `near`, then falling off
+/// as `near / distance`, and faded out entirely by `far`.
+#[copy]
+#[reflect]
+pub struct Falloff {
+    /// The distance a sound is at full volume within.
+    pub near: f32,
+    /// The distance a sound can no longer be heard from.
+    pub far: f32,
+    /// How much a sound to one side pans, from 0 (never) to 1 (all the way).
+    pub spread: f32,
+}
+
+impl Falloff {
+    /// Full volume within 2 units, silent past 60, panned most of the way.
+    pub fn new() -> Falloff {
+        Falloff { near: 2.0, far: 60.0, spread: 0.8 }
+    }
+}
+
+/// Where the sounds are heard from: a position and which way is forward and up.
+#[copy]
+pub struct Listener {
+    /// Where the listener is.
+    pub position: Vec3,
+    /// The way the listener faces.
+    pub forward: Vec3,
+    /// Up for the listener.
+    pub up: Vec3,
+}
+
+impl Listener {
+    /// A listener at the origin facing down negative z with y up, as a Bevy or raylib camera
+    /// that has not moved.
+    pub fn new() -> Listener {
+        Listener { position: Vec3::ZERO, forward: Vec3::NEG_Z, up: Vec3::Y }
+    }
+
+    /// The listener of a camera at `position` looking at `target`.
+    pub fn looking_at(position: Vec3, target: Vec3, up: Vec3) -> Listener {
+        Listener { position, forward: (target - position).normalize_or_zero(), up }
+    }
+}
+
+/// How loud a sound `distance` away is, from 0 to 1.
+pub fn attenuation(falloff: Falloff, distance: f32) -> f32 {
+    if distance <= falloff.near {
+        return 1.0;
+    }
+    if distance >= falloff.far {
+        return 0.0;
+    }
+    let fade = 1.0 - (distance - falloff.near) / (falloff.far - falloff.near).max(0.001);
+    falloff.near / distance * fade
+}
+
+/// The volume and pan, -1 left to 1 right, of a sound at `position` for `listener`.
+pub fn spatialize(listener: Listener, falloff: Falloff, position: Vec3) -> (f32, f32) {
+    let offset = position - listener.position;
+    let distance = offset.length();
+    let volume = attenuation(falloff, distance);
+    if distance < 0.0001 {
+        return (volume, 0.0);
+    }
+    let right = listener.forward.cross(listener.up).normalize_or_zero();
+    let side = offset.dot(right) / distance;
+    (volume, (side * falloff.spread).clamp(-1.0, 1.0))
+}
+
+/// How loud each side of a crossfade is `t` seconds into one of `seconds`: the outgoing gain
+/// and the incoming one, at equal power so the middle does not dip.
+pub fn crossfade_gains(t: f32, seconds: f32) -> (f32, f32) {
+    if seconds <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let x = (t / seconds).clamp(0.0, 1.0) * f32::PI * 0.5;
+    (x.cos(), x.sin())
+}
+
+/// Which voice of a pool to play on: the first that is free, or else the one that started
+/// longest ago. `busy` and `started` are the voices' states and the counts they started at.
+pub fn pick_voice(busy: [bool], started: [u64]) -> usize {
+    let mut oldest = 0;
+    for i in 0..busy.len() {
+        if !busy[i] {
+            return i;
+        }
+        if started[i] < started[oldest] {
+            oldest = i;
+        }
+    }
+    oldest
+}
+
+/// The bytes of a WAV file of 16-bit mono `samples` from -1 to 1 at `sample_rate`, for sounds
+/// made in code: load them with [Mixer::load_bytes].
+pub fn wav_bytes(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let data = (samples.len() * 2) as u32;
+    let mut out: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
+    let put = |out: &mut Vec<u8>, value: u32, bytes: usize| {
+        for i in 0..bytes {
+            out.push(((value >>(8 * i as u32)) & 255) as u8);
+        }
+    };
+    for b in "RIFF".bytes() {
+        out.push(b);
+    }
+    put(&mut out, 36 + data, 4);
+    for b in "WAVEfmt ".bytes() {
+        out.push(b);
+    }
+    put(&mut out, 16, 4);
+    put(&mut out, 1, 2);
+    put(&mut out, 1, 2);
+    put(&mut out, sample_rate, 4);
+    put(&mut out, sample_rate * 2, 4);
+    put(&mut out, 2, 2);
+    put(&mut out, 16, 2);
+    for b in "data".bytes() {
+        out.push(b);
+    }
+    put(&mut out, data, 4);
+    for s in samples.iter() {
+        let v = ((*s).clamp(-1.0, 1.0) * 32767.0) as i32;
+        put(&mut out, (v as u32) & 65535, 2);
+    }
+    out
+}
+
+/// The left and right gains of a sound panned `pan` (-1 left to 1 right): the far side
+/// fades while the near one stays whole, as raylib's (miniaudio's) balance does.
+pub fn balance_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
+}

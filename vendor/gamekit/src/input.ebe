@@ -1,0 +1,442 @@
+// Input actions: named buttons and axes bound to keys, mouse buttons and gamepads, read per
+// local player, rebound at run time and saved as RON.
+
+use core::ron;
+use raylib;
+use raylib::Vector2;
+
+/// One physical input an action can be bound to. Keys, buttons and axes are raylib's numbers
+/// (`raylib::KEY_SPACE`, `raylib::GAMEPAD_BUTTON_RIGHT_FACE_DOWN`, `raylib::GAMEPAD_AXIS_LEFT_X`).
+#[copy]
+#[reflect]
+pub enum Binding {
+    /// A key: 1 while it is down.
+    Key(i32),
+    /// Two keys as an axis: the first gives -1, the second 1.
+    Keys(i32, i32),
+    /// A mouse button.
+    Mouse(i32),
+    /// A gamepad button.
+    Button(i32),
+    /// A gamepad stick's axis, from -1 to 1.
+    Axis(i32),
+    /// The positive half of a stick's axis, from 0 to 1.
+    AxisPositive(i32),
+    /// The negative half of a stick's axis, from 0 to 1 as it goes negative.
+    AxisNegative(i32),
+    /// A trigger, which raylib reads from -1 at rest to 1 pulled; from 0 to 1.
+    Trigger(i32),
+}
+
+/// What an action gives.
+#[copy]
+#[reflect]
+pub enum ActionKind {
+    /// Down or up, with the frames it went down and up.
+    Button,
+    /// A number from -1 to 1, as for steering.
+    Axis,
+    /// A vector of length at most 1, as for moving.
+    Axis2,
+}
+
+/// A named action and what drives it.
+#[reflect]
+pub struct Action {
+    /// Its name, which a saved map is matched by.
+    pub name: String,
+    /// Whether it is a button, an axis or a 2D axis.
+    pub kind: ActionKind,
+    /// What drives it; for a 2D axis, its X. The input pushed furthest wins.
+    pub bindings: Vec<Binding>,
+    /// What drives the Y of a 2D axis.
+    pub y_bindings: Vec<Binding>,
+    /// Stick values nearer 0 than this count as 0, and those past it are stretched to reach 1.
+    pub dead_zone: f32,
+    /// How far an axis must go for the action to count as down.
+    pub press_point: f32,
+}
+
+/// An action in an [ActionMap].
+#[copy]
+#[reflect]
+pub struct ActionId {
+    /// Its place in the map.
+    pub index: usize,
+}
+
+/// A game's actions, which every [PlayerInput] reads through its own devices. Save it with
+/// [ActionMap::to_ron] after rebinding and take a saved one back with [ActionMap::merge_saved].
+///
+/// ```ebe
+/// # fn kick() {}
+/// let mut map = ActionMap::new();
+/// let steer = map.axis("steer", [Binding::Keys(raylib::KEY_A, raylib::KEY_D), Binding::Axis(raylib::GAMEPAD_AXIS_LEFT_X)].as_slice());
+/// let push = map.button("push", [Binding::Key(raylib::KEY_W), Binding::Button(raylib::GAMEPAD_BUTTON_RIGHT_FACE_DOWN)].as_slice());
+/// let mut player = PlayerInput::new(Devices::all());
+/// // each frame
+/// player.update(&map);
+/// let turn = player.value(steer);
+/// if player.pressed(push) {
+///     kick();
+/// }
+/// ```
+#[reflect]
+pub struct ActionMap {
+    /// The actions, in the order they were added.
+    pub actions: Vec<Action>,
+}
+
+impl ActionMap {
+    /// No actions.
+    pub fn new() -> ActionMap {
+        ActionMap { actions: Vec::new() }
+    }
+
+    fn add(&mut self, name: str, kind: ActionKind, x: [Binding], y: [Binding]) -> ActionId {
+        let copy = |b: [Binding]| -> Vec<Binding> {
+            let mut out = Vec::with_capacity(b.len());
+            for v in b.iter() {
+                out.push(*v);
+            }
+            out
+        };
+        self.actions.push(Action { name: String::from(name), kind, bindings: copy(x), y_bindings: copy(y), dead_zone: 0.2, press_point: 0.5 });
+        ActionId { index: self.actions.len() - 1 }
+    }
+
+    /// Adds a button action.
+    pub fn button(&mut self, name: str, bindings: [Binding]) -> ActionId {
+        self.add(name, ActionKind::Button, bindings, [].as_slice())
+    }
+
+    /// Adds an axis action, from -1 to 1.
+    pub fn axis(&mut self, name: str, bindings: [Binding]) -> ActionId {
+        self.add(name, ActionKind::Axis, bindings, [].as_slice())
+    }
+
+    /// Adds a 2D axis action, `x` driving its X and `y` its Y.
+    pub fn axis2(&mut self, name: str, x: [Binding], y: [Binding]) -> ActionId {
+        self.add(name, ActionKind::Axis2, x, y)
+    }
+
+    /// The action named `name`.
+    pub fn find(&self, name: str) -> Option<ActionId> {
+        for i in 0..self.actions.len() {
+            if self.actions[i].name.as_str() == name {
+                return Some(ActionId { index: i });
+            }
+        }
+        None
+    }
+
+    /// The action `id`.
+    pub fn action(&mut self, id: ActionId) -> &mut Action {
+        &mut self.actions[id.index]
+    }
+
+    /// Puts `binding` in place `slot` of action `id`'s bindings, or after them for a slot past
+    /// the end: what a rebinding menu does with [capture]'s answer.
+    pub fn rebind(&mut self, id: ActionId, slot: usize, binding: Binding) {
+        let bindings = &mut self.actions[id.index].bindings;
+        if slot < bindings.len() {
+            bindings[slot] = binding;
+        } else {
+            bindings.push(binding);
+        }
+    }
+
+    /// The map as RON, to save.
+    pub fn to_ron(&self) -> String {
+        ron::to_string_pretty(self).unwrap()
+    }
+
+    /// A map saved with [ActionMap::to_ron].
+    pub fn from_ron(text: str) -> Result<ActionMap, String> {
+        match ron::from_str::<ActionMap>(text) {
+            Ok(map) => Ok(map),
+            Err(e) => Err(format("{}", e)),
+        }
+    }
+
+    /// Takes the bindings and settings of each action in `saved` that this map has by name,
+    /// so a game's new actions keep their defaults when an old saved map is loaded.
+    pub fn merge_saved(&mut self, saved: &ActionMap) {
+        for s in saved.actions.iter() {
+            if let Some(id) = self.find(s.name.as_str()) {
+                let a = &mut self.actions[id.index];
+                a.bindings = s.bindings.clone();
+                a.y_bindings = s.y_bindings.clone();
+                a.dead_zone = s.dead_zone;
+                a.press_point = s.press_point;
+            }
+        }
+    }
+}
+
+/// The devices a player reads: the keyboard, the mouse, a gamepad, or some of each.
+#[copy]
+#[reflect]
+pub struct Devices {
+    /// Whether the keyboard is theirs.
+    pub keyboard: bool,
+    /// Whether the mouse is theirs.
+    pub mouse: bool,
+    /// Which gamepad is theirs, from 0; -1 for none.
+    pub gamepad: i32,
+}
+
+impl Devices {
+    /// The keyboard and the mouse.
+    pub fn keyboard_and_mouse() -> Devices {
+        Devices { keyboard: true, mouse: true, gamepad: -1 }
+    }
+
+    /// Gamepad `index` alone.
+    pub fn gamepad(index: i32) -> Devices {
+        Devices { keyboard: false, mouse: false, gamepad: index }
+    }
+
+    /// The keyboard, the mouse and the first gamepad: one player with everything.
+    pub fn all() -> Devices {
+        Devices { keyboard: true, mouse: true, gamepad: 0 }
+    }
+}
+
+#[copy]
+struct State {
+    value: Vector2,
+    down: bool,
+    was_down: bool,
+}
+
+/// One player's actions, read each frame from their [Devices].
+pub struct PlayerInput {
+    /// The devices read.
+    pub devices: Devices,
+    states: Vec<State>,
+}
+
+impl PlayerInput {
+    /// A player reading `devices`, with nothing pressed yet.
+    pub fn new(devices: Devices) -> PlayerInput {
+        PlayerInput { devices, states: Vec::new() }
+    }
+
+    /// Reads every action of `map` from the player's devices. Call once a frame.
+    pub fn update(&mut self, map: &ActionMap) {
+        let devices = self.devices;
+        self.update_with(map, |b: Binding| -> f32 { read(b, devices) });
+    }
+
+    /// Reads every action of `map` with `read` giving each binding's value (0 to 1, or -1
+    /// to 1 for axes): [PlayerInput::update] with the devices, or a replay or a test.
+    pub fn update_with(&mut self, map: &ActionMap, read: |Binding| -> f32) {
+        while self.states.len() < map.actions.len() {
+            self.states.push(State { value: Vector2::zero(), down: false, was_down: false });
+        }
+        for i in 0..map.actions.len() {
+            let a = &map.actions[i];
+            let mut x = strongest(a.bindings.as_slice(), &read);
+            let mut y = strongest(a.y_bindings.as_slice(), &read);
+            match a.kind {
+                ActionKind::Button => {
+                    x = x.abs();
+                    y = 0.0;
+                }
+                ActionKind::Axis => {
+                    x = dead_zone(x, a.dead_zone);
+                    y = 0.0;
+                }
+                ActionKind::Axis2 => {
+                    let v = radial_dead_zone(Vector2::new(x, y), a.dead_zone);
+                    x = v.x;
+                    y = v.y;
+                }
+            }
+            let s = &mut self.states[i];
+            s.was_down = s.down;
+            s.value = Vector2::new(x, y);
+            s.down = x.abs().max(y.abs()) >= a.press_point;
+        }
+    }
+
+    fn state(&self, id: ActionId) -> State {
+        if id.index < self.states.len() { self.states[id.index] } else { State { value: Vector2::zero(), down: false, was_down: false } }
+    }
+
+    /// Whether action `id` is down.
+    pub fn down(&self, id: ActionId) -> bool {
+        self.state(id).down
+    }
+
+    /// Whether action `id` went down this frame.
+    pub fn pressed(&self, id: ActionId) -> bool {
+        let s = self.state(id);
+        s.down && !s.was_down
+    }
+
+    /// Whether action `id` came up this frame.
+    pub fn released(&self, id: ActionId) -> bool {
+        let s = self.state(id);
+        !s.down && s.was_down
+    }
+
+    /// The value of action `id`: 0 to 1 for a button, -1 to 1 for an axis, a 2D axis's X.
+    pub fn value(&self, id: ActionId) -> f32 {
+        self.state(id).value.x
+    }
+
+    /// The vector of a 2D axis action `id`, of length at most 1.
+    pub fn vector(&self, id: ActionId) -> Vector2 {
+        self.state(id).value
+    }
+
+    /// Shakes the player's gamepad, the heavy left motor and the light right one from 0 to 1,
+    /// for `seconds`.
+    pub fn rumble(&self, left: f32, right: f32, seconds: f32) {
+        if self.devices.gamepad >= 0 {
+            raylib::set_gamepad_vibration(self.devices.gamepad, left.clamp(0.0, 1.0), right.clamp(0.0, 1.0), seconds);
+        }
+    }
+}
+
+/// The value of whichever binding is pushed furthest.
+fn strongest(bindings: [Binding], read: &|Binding| -> f32) -> f32 {
+    let mut best: f32 = 0.0;
+    for b in bindings.iter() {
+        let v = read(*b);
+        if v.abs() > best.abs() {
+            best = v;
+        }
+    }
+    best
+}
+
+/// `value` with the part nearer 0 than `zone` taken away and the rest stretched back to 1.
+pub fn dead_zone(value: f32, zone: f32) -> f32 {
+    let a = value.abs();
+    if a <= zone || zone >= 1.0 {
+        return 0.0;
+    }
+    value.signum() * ((a - zone) / (1.0 - zone)).min(1.0)
+}
+
+/// `v` with lengths under `zone` taken as none and the rest stretched to reach 1, keeping
+/// its direction: a round dead zone for a stick.
+pub fn radial_dead_zone(v: Vector2, zone: f32) -> Vector2 {
+    let length = (v.x * v.x + v.y * v.y).sqrt();
+    if length <= zone || zone >= 1.0 {
+        return Vector2::zero();
+    }
+    let scale = ((length - zone) / (1.0 - zone)).min(1.0) / length;
+    Vector2::new(v.x * scale, v.y * scale)
+}
+
+/// What `binding` reads now on `devices`; 0 for a device that is not theirs.
+fn read(binding: Binding, devices: Devices) -> f32 {
+    let pad = devices.gamepad;
+    let has_pad = pad >= 0 && raylib::is_gamepad_available(pad);
+    let on = |b: bool| -> f32 { if b { 1.0 } else { 0.0 } };
+    match binding {
+        Binding::Key(k) => if devices.keyboard { on(raylib::is_key_down(k)) } else { 0.0 },
+        Binding::Keys(minus, plus) => if devices.keyboard { on(raylib::is_key_down(plus)) - on(raylib::is_key_down(minus)) } else { 0.0 },
+        Binding::Mouse(m) => if devices.mouse { on(raylib::is_mouse_button_down(m)) } else { 0.0 },
+        Binding::Button(b) => if has_pad { on(raylib::is_gamepad_button_down(pad, b)) } else { 0.0 },
+        Binding::Axis(a) => if has_pad { raylib::gamepad_axis_movement(pad, a) } else { 0.0 },
+        Binding::AxisPositive(a) => if has_pad { raylib::gamepad_axis_movement(pad, a).max(0.0) } else { 0.0 },
+        Binding::AxisNegative(a) => if has_pad { (-raylib::gamepad_axis_movement(pad, a)).max(0.0) } else { 0.0 },
+        Binding::Trigger(a) => if has_pad { ((raylib::gamepad_axis_movement(pad, a) + 1.0) * 0.5).clamp(0.0, 1.0) } else { 0.0 },
+    }
+}
+
+/// The first input touched this frame on `devices`, for a rebinding menu: a key, a mouse
+/// button, a gamepad button, or a stick or trigger pushed past halfway.
+pub fn capture(devices: Devices) -> Option<Binding> {
+    if devices.keyboard {
+        let k = raylib::key_pressed();
+        if k != 0 {
+            return Some(Binding::Key(k));
+        }
+    }
+    if devices.mouse {
+        for m in 0..3 {
+            if raylib::is_mouse_button_pressed(m) {
+                return Some(Binding::Mouse(m));
+            }
+        }
+    }
+    let pad = devices.gamepad;
+    if pad >= 0 && raylib::is_gamepad_available(pad) {
+        for b in 1..18 {
+            if raylib::is_gamepad_button_pressed(pad, b) {
+                return Some(Binding::Button(b));
+            }
+        }
+        for a in 0..raylib::gamepad_axis_count(pad).min(6) {
+            let v = raylib::gamepad_axis_movement(pad, a);
+            if a == raylib::GAMEPAD_AXIS_LEFT_TRIGGER || a == raylib::GAMEPAD_AXIS_RIGHT_TRIGGER {
+                if v > 0.0 {
+                    return Some(Binding::Trigger(a));
+                }
+            } else if v > 0.6 {
+                return Some(Binding::AxisPositive(a));
+            } else if v < -0.6 {
+                return Some(Binding::AxisNegative(a));
+            }
+        }
+    }
+    None
+}
+
+/// Up to four local players, each joining with a device of their own: the keyboard (Enter or
+/// Space) or a gamepad (Start or the bottom face button). Players read through
+/// [LocalPlayers::update].
+pub struct LocalPlayers {
+    /// The players, in the order they joined.
+    pub players: Vec<PlayerInput>,
+    /// The most that may join.
+    pub max: usize,
+}
+
+impl LocalPlayers {
+    /// Nobody yet, room for `max`.
+    pub fn new(max: usize) -> LocalPlayers {
+        LocalPlayers { players: Vec::new(), max }
+    }
+
+    /// Lets in a player for a device nobody has that presses its join button; the index of
+    /// who joined this frame.
+    pub fn join(&mut self) -> Option<usize> {
+        if self.players.len() >= self.max {
+            return None;
+        }
+        let keyboard_taken = self.players.iter().any(|p: &PlayerInput| -> bool { p.devices.keyboard });
+        if !keyboard_taken && (raylib::is_key_pressed(raylib::KEY_ENTER) || raylib::is_key_pressed(raylib::KEY_SPACE)) {
+            self.players.push(PlayerInput::new(Devices::keyboard_and_mouse()));
+            return Some(self.players.len() - 1);
+        }
+        for pad in 0..4 {
+            if !raylib::is_gamepad_available(pad) || self.players.iter().any(|p: &PlayerInput| -> bool { p.devices.gamepad == pad }) {
+                continue;
+            }
+            if raylib::is_gamepad_button_pressed(pad, raylib::GAMEPAD_BUTTON_MIDDLE_RIGHT) || raylib::is_gamepad_button_pressed(pad, raylib::GAMEPAD_BUTTON_RIGHT_FACE_DOWN) {
+                self.players.push(PlayerInput::new(Devices::gamepad(pad)));
+                return Some(self.players.len() - 1);
+            }
+        }
+        None
+    }
+
+    /// Lets player `index` go; the players after them move up.
+    pub fn leave(&mut self, index: usize) {
+        self.players.remove(index);
+    }
+
+    /// Reads every player's actions.
+    pub fn update(&mut self, map: &ActionMap) {
+        for p in self.players.iter_mut() {
+            p.update(map);
+        }
+    }
+}

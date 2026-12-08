@@ -1,0 +1,310 @@
+//! Lights that are not points, and spots that shine through a picture: what
+//! [Tier::High] has beside its lamps.
+//!
+//! A light at a point has no size, so what it mirrors in is a dot and what it lights has
+//! no soft edge. An [AreaLight] is a rectangle that glows: a window, a screen, a strip in
+//! a ceiling. Its light on a surface is worked out as a whole, by the "linearly
+//! transformed cosines" of Heitz, Dupuy, Hill and Neubelt ("Real-Time Polygonal-Light
+//! Shading with Linearly Transformed Cosines", 2016): the lobe a surface mirrors by is,
+//! near enough, a cosine lobe bent by a matrix, so the rectangle is bent the other way
+//! and summed against a plain cosine, which has a closed form. The matrices are in two
+//! tables that `assets/ltc_fit.c` fitted to the lobe this engine's lamps are mirrored
+//! by; they are part of the program (`assets/ltc.bin`) and reach the GPU when a scene
+//! first has an [AreaLight]. An area light casts no shadows.
+//!
+//! A [Cookie] is a picture a [SpotLight] shines through: the bars of a window, the
+//! leaves of a tree, the lens of a torch. [Renderer::add_cookie] keeps one, and
+//! [SpotLight::with_cookie] puts it in front of a spot. Mist ([Mist]) is lit through it
+//! too.
+//!
+//! The tables and the cookies are the layers of one texture, which also has the table
+//! the environment is mirrored by: a fragment may read sixteen textures, and the High
+//! tier reads them all.
+
+use core::math3d::Vec3;
+use ebegine::gpu::{Format, Gpu, Texture, TextureDesc, TextureKind};
+use gfx_core::{Color, Image};
+
+/// How many pictures [Renderer::add_cookie] keeps.
+pub const MAX_COOKIES: usize = 13;
+
+/// Texels on a side of a cookie as it is kept: a picture of another size is made this
+/// size.
+pub const COOKIE_SIZE: u32 = 256;
+
+// the layers of the texture of tables: the environment's table, the two of area lights,
+// and the cookies
+const TABLE_LAYERS: u32 = 16;
+const FIRST_COOKIE_LAYER: u32 = 3;
+
+// 64 by 64 texels of eight floats, as `assets/ltc_fit.c` wrote them
+static AREA_TABLES: [u8] = include_bytes("../../assets/ltc.bin");
+const AREA_TABLE_SIZE: usize = 64;
+
+/// A rectangle that glows, lighting what is in front of it: only on [Tier::High], and
+/// without shadows. Below it, a light at a point in its middle, as bright as all of it
+/// from afar.
+///
+/// What it lights does not show the rectangle itself: draw one there with a material
+/// that glows as much (`emissive`), and it is seen and mirrored as what lights.
+#[copy]
+pub struct AreaLight {
+    /// Its middle.
+    pub center: Vec3,
+    /// From its middle to the middle of its right edge.
+    pub right: Vec3,
+    /// From its middle to the middle of its top edge. It shines to the side from which
+    /// `right` turns to `up` against the clock.
+    pub up: Vec3,
+    /// Its colour.
+    pub color: Color,
+    /// How bright its face is: a surface right against a face of 1 is lit with its
+    /// colour.
+    pub intensity: f32,
+    /// How far from its middle it reaches.
+    pub range: f32,
+    /// Whether its back shines as well.
+    pub two_sided: bool,
+}
+
+impl AreaLight {
+    /// A rectangle with its middle at `center` and the middles of two of its edges
+    /// `right` and `up` from there, shining to one side.
+    pub fn new(center: Vec3, right: Vec3, up: Vec3, color: Color, intensity: f32, range: f32) -> AreaLight {
+        AreaLight { center, right, up, color, intensity, range, two_sided: false }
+    }
+
+    /// A rectangle `width` across and `height` high with its middle at `center`, shining
+    /// along `toward`: upright, or with its top to +Z where it shines straight up or down.
+    pub fn facing(center: Vec3, toward: Vec3, width: f32, height: f32, color: Color, intensity: f32, range: f32) -> AreaLight {
+        let forward = toward.normalize_or(Vec3::NEG_Y);
+        let above = if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let right = above.cross(forward).normalize_or(Vec3::X);
+        let up = forward.cross(right);
+        AreaLight::new(center, right * (width * 0.5), up * (height * 0.5), color, intensity, range)
+    }
+
+    /// The rectangle shining to both sides.
+    pub fn both_sides(self) -> AreaLight {
+        AreaLight { two_sided: true, ..self }
+    }
+
+    /// The way it shines: straight out of its face.
+    pub fn toward(self) -> Vec3 {
+        self.right.cross(self.up).normalize_or(Vec3::NEG_Y)
+    }
+
+    /// How big its face is.
+    pub fn area(self) -> f32 {
+        4.0 * self.right.cross(self.up).length()
+    }
+
+    /// The light at a point that lights what is far from the rectangle as the rectangle
+    /// does what it faces: what stands for it where lights are not sorted into clusters.
+    pub fn as_point(self) -> PointLight {
+        let area = self.area();
+        // a little in front of a face that shines one way, so that the wall it is on is
+        // behind the light
+        let position = if self.two_sided { self.center } else { self.center + self.toward() * (0.05 * area.sqrt()) };
+        PointLight::new(position, self.color, self.intensity * area / f32::PI, self.range)
+    }
+}
+
+/// The numbers of the shader's `Light` for a rectangle that glows.
+pub fn area_light_numbers(light: &AreaLight) -> [f32; 16] {
+    let color = light.color.linear() * light.intensity;
+    let (c, r, u) = (light.center, light.right, light.up);
+    [c.x, c.y, c.z, light.range.max(0.0001), color.x, color.y, color.z, -1.0, r.x, r.y, r.z, 2.0, u.x, u.y, u.z, if light.two_sided { 1.0 } else { 0.0 }]
+}
+
+/// A picture a spot shines through, kept by [Renderer::add_cookie].
+#[copy]
+pub struct Cookie {
+    // which of the renderer's cookies, from 1; 0 is none
+    number: u32,
+}
+
+impl Cookie {
+    /// No picture: all of a spot's light.
+    pub fn none() -> Cookie {
+        Cookie { number: 0 }
+    }
+
+    /// Whether this is no picture.
+    pub fn is_none(self) -> bool {
+        self.number == 0
+    }
+}
+
+// One layer of the tables: `numbers` are `side` by `side` texels of four numbers each,
+// spread over COOKIE_SIZE texels a side so that a lookup between the texels of the one
+// reads the same from the other. Four half floats a texel.
+fn table_layer(numbers: [f32], side: usize) -> Vec<u8> {
+    let size = COOKIE_SIZE as usize;
+    let mut out: Vec<u8> = Vec::with_capacity(size * size * 8);
+    let last = (side - 1) as f32;
+    for y in 0..size {
+        let fy = ((y as f32 + 0.5) / size as f32 * side as f32 - 0.5).clamp(0.0, last);
+        let y0 = fy as usize;
+        let y1 = if y0 + 1 < side { y0 + 1 } else { y0 };
+        let ty = fy - y0 as f32;
+        for x in 0..size {
+            let fx = ((x as f32 + 0.5) / size as f32 * side as f32 - 0.5).clamp(0.0, last);
+            let x0 = fx as usize;
+            let x1 = if x0 + 1 < side { x0 + 1 } else { x0 };
+            let tx = fx - x0 as f32;
+            for c in 0..4 {
+                let top = numbers[(y0 * side + x0) * 4 + c] * (1.0 - tx) + numbers[(y0 * side + x1) * 4 + c] * tx;
+                let bottom = numbers[(y1 * side + x0) * 4 + c] * (1.0 - tx) + numbers[(y1 * side + x1) * 4 + c] * tx;
+                push_half(&mut out, top * (1.0 - ty) + bottom * ty);
+            }
+        }
+    }
+    out
+}
+
+/// The two tables an [AreaLight] is worked out with, each [AREA_TABLE_NUMBERS] numbers:
+/// 64 by 64 texels of four, for the roughness across and the square root of one less the
+/// cosine of the angle to the eye down. The first has the matrix that bends the
+/// rectangle (four of its numbers, the others 0 and 1); the second how much the lobe
+/// mirrors in all, how much of that where Schlick's term counts, nothing, and, read
+/// another way (where the middle of a ball stands across, how much it lights down), how
+/// much of a ball's light the horizon leaves.
+pub fn area_table_numbers() -> (Vec<f32>, Vec<f32>) {
+    let texels = AREA_TABLE_SIZE * AREA_TABLE_SIZE;
+    let mut first: Vec<f32> = Vec::with_capacity(texels * 4);
+    let mut second: Vec<f32> = Vec::with_capacity(texels * 4);
+    for texel in 0..texels {
+        for c in 0..4 {
+            first.push(float_at(AREA_TABLES, (texel * 8 + c) * 4));
+            second.push(float_at(AREA_TABLES, (texel * 8 + 4 + c) * 4));
+        }
+    }
+    (first, second)
+}
+
+/// How many numbers each table of [area_table_numbers] has.
+pub const AREA_TABLE_NUMBERS: usize = 16384;
+
+// the table an environment is mirrored by, as a layer
+fn brdf_layer() -> Vec<u8> {
+    let side = BRDF_TABLE_SIZE as usize;
+    let mut numbers: Vec<f32> = Vec::with_capacity(side * side * 4);
+    for y in 0..side {
+        let roughness = (y as f32 + 0.5) / side as f32;
+        for x in 0..side {
+            let nv = ((x as f32 + 0.5) / side as f32).max(0.001);
+            let ab = integrate_brdf(nv, roughness, 64);
+            numbers.extend_from_slice([ab.x, ab.y, 0.0, 1.0].as_slice());
+        }
+    }
+    table_layer(numbers.as_slice(), side)
+}
+
+// a layer of ones: what the table of an environment is until there is one
+fn white_layer() -> Vec<u8> {
+    let size = COOKIE_SIZE as usize;
+    let mut row: Vec<u8> = Vec::with_capacity(size * 8);
+    for _ in 0..size * 4 {
+        push_half(&mut row, 1.0);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(size * size * 8);
+    for _ in 0..size {
+        out.extend_from_slice(row.as_slice());
+    }
+    out
+}
+
+// a picture as a layer: its colours in linear light
+fn cookie_layer(image: &Image) -> Vec<u8> {
+    let size = COOKIE_SIZE as i32;
+    let sized = if image.width == size && image.height == size { None } else { Some(image.resized(size, size)) };
+    let pixels = match &sized {
+        Some(image) => image.pixels.as_slice(),
+        None => image.pixels.as_slice(),
+    };
+    // each of a byte's values as half a float
+    let mut halves: Vec<u16> = Vec::with_capacity(256);
+    for value in 0..256 {
+        halves.push(half_bits(Color::rgb(value as u8, 0, 0).linear().x));
+    }
+    let one = half_bits(1.0);
+    let mut out: Vec<u8> = Vec::with_capacity(pixels.len() * 2);
+    for at in 0..pixels.len() {
+        let h = if at % 4 == 3 { one } else { halves[pixels[at] as usize] };
+        out.push((h & 0xff) as u8);
+        out.push((h >> 8) as u8);
+    }
+    out
+}
+
+// the texture of tables: its first layer all ones
+fn tables_texture(gpu: &Gpu) -> Texture {
+    let texture = gpu.texture(&TextureDesc { label: "tables", kind: TextureKind::Array, layers: TABLE_LAYERS, ..TextureDesc::new(COOKIE_SIZE, COOKIE_SIZE, Format::Rgba16Float) });
+    gpu.write_texture(&texture, 0, 0, white_layer().as_slice());
+    texture
+}
+
+impl Renderer {
+    /// Keeps `image` as a picture for spots to shine through ([SpotLight::with_cookie]):
+    /// its middle on the spot's axis, its top to +Y (to +Z for a spot that shines straight
+    /// up or down), as seen from the spot, and its edges where the spot's cone ends
+    /// above, below and beside the axis. White lets all the light through and black none;
+    /// a colour colours it. The picture is kept [COOKIE_SIZE] texels a side.
+    ///
+    /// [Cookie::none] where lights are not sorted into clusters (below [Tier::High]), and
+    /// after [MAX_COOKIES] pictures.
+    pub fn add_cookie(&mut self, gpu: &Gpu, image: &Image) -> Cookie {
+        if self.cookies as usize >= MAX_COOKIES || image.width <= 0 || image.height <= 0 {
+            return Cookie::none();
+        }
+        let kept = match &self.tables {
+            Some(tables) => {
+                gpu.write_texture(tables, FIRST_COOKIE_LAYER + self.cookies, 0, cookie_layer(image).as_slice());
+                true
+            }
+            None => false,
+        };
+        if !kept {
+            return Cookie::none();
+        }
+        self.cookies += 1;
+        Cookie { number: self.cookies }
+    }
+
+    // the table an environment is mirrored by, made when there is first one to mirror: a
+    // layer of the tables, or a texture of its own, for which the scenes' groups are to
+    // be made again
+    fn need_brdf(&mut self, gpu: &Gpu) {
+        if self.brdf_made {
+            return;
+        }
+        self.brdf_made = true;
+        let layered = match &self.tables {
+            Some(tables) => {
+                gpu.write_texture(tables, 0, 0, brdf_layer().as_slice());
+                true
+            }
+            None => false,
+        };
+        if !layered {
+            self.brdf = Some(brdf_table(gpu));
+        }
+    }
+
+    // the tables of area lights, written when a scene first has one
+    fn need_area_tables(&mut self, gpu: &Gpu) {
+        if self.area_tables_made {
+            return;
+        }
+        self.area_tables_made = true;
+        match &self.tables {
+            Some(tables) => {
+                let (first, second) = area_table_numbers();
+                gpu.write_texture(tables, 1, 0, table_layer(first.as_slice(), AREA_TABLE_SIZE).as_slice());
+                gpu.write_texture(tables, 2, 0, table_layer(second.as_slice(), AREA_TABLE_SIZE).as_slice());
+            }
+            None => {}
+        }
+    }
+}

@@ -1,0 +1,124 @@
+// Tests of reading a zip archive made with Info-ZIP's `zip`: `a.txt` stored (10 bytes),
+// the directory `dir/`, and `dir/b.txt` deflated ("repeat me " 500 times and a newline).
+
+use core::encoding::base64_decode;
+
+const ARCHIVE: str = "UEsDBAoAAAAAANmFgl1IyRFICgAAAAoAAAAFABwAYS50eHRVVAkAA2k9EGtpPRBrdXgLAAEE9QEAAAQAAAAAaGVsbG8gemlwClBLAwQKAAAAAADZhYJdAAAAAAAAAAAAAAAABAAcAGRpci9VVAkAA2k9EGtpPRBrdXgLAAEE9QEAAAQAAAAAUEsDBBQAAAAIANmFgl1H8txgKgAAAIkTAAAJABwAZGlyL2IudHh0VVQJAANpPRBraT0Qa3V4CwABBPUBAAAEAAAAAO3GsQkAIAwEwN4psprFl4KE7I9T2N1V17nZUyfVZmZmZmZmZmZm9mnrAVBLAQIeAwoAAAAAANmFgl1IyRFICgAAAAoAAAAFABgAAAAAAAAAAACkgQAAAABhLnR4dFVUBQADaT0Qa3V4CwABBPUBAAAEAAAAAFBLAQIeAwoAAAAAANmFgl0AAAAAAAAAAAAAAAAEABgAAAAAAAAAEADtQUkAAABkaXIvVVQFAANpPRBrdXgLAAEE9QEAAAQAAAAAUEsBAh4DFAAAAAgA2YWCXUfy3GAqAAAAiRMAAAkAGAAAAAAAAQAAAKSBhwAAAGRpci9iLnR4dFVUBQADaT0Qa3V4CwABBPUBAAAEAAAAAFBLBQYAAAAAAwADAOQAAAD0AAAAAAA=";
+
+fn archive() -> Archive {
+    Archive::new(base64_decode(ARCHIVE).unwrap()).unwrap()
+}
+
+#[test]
+fn entries_are_listed_with_their_methods() {
+    let a = archive();
+    assert_eq(a.len(), 3);
+    let names: Vec<str> = a.entries().iter().map(|e: &Entry| -> str { e.name.as_str() }).collect();
+    assert_eq(names.len(), 3);
+    assert_eq(a.entries()[0].name.as_str(), "a.txt");
+    assert(a.entries()[1].is_dir());
+    match a.entries()[2].method {
+        Method::Deflated => {}
+        _ => panic("dir/b.txt should be deflated"),
+    }
+    assert_eq(a.find("dir/b.txt"), Some(2));
+    assert_eq(a.find("missing"), None);
+}
+
+#[test]
+fn stored_and_deflated_entries_read_back() {
+    let a = archive();
+    assert_eq(a.read_text("a.txt").unwrap().as_str(), "hello zip\n");
+    let b = a.read_text("dir/b.txt").unwrap();
+    assert_eq(b.len(), 5001);
+    assert(b.as_str().starts_with("repeat me repeat me"));
+    assert(a.read_file("nope").is_err());
+}
+
+#[test]
+fn damage_and_other_files_are_errors() {
+    assert(Archive::new(Vec::new()).is_err());
+    let mut text = Vec::new();
+    text.extend_from_slice("this is not an archive at all, just some text".bytes());
+    assert(Archive::new(text).is_err());
+    // change the first byte of the stored entry's "hello": its CRC-32 no longer matches
+    let mut bytes = base64_decode(ARCHIVE).unwrap();
+    let mut at = 0;
+    while !(bytes[at] == 104 && bytes[at + 1] == 101 && bytes[at + 2] == 108) {
+        at += 1;
+    }
+    bytes[at] ^= 1;
+    let broken = Archive::new(bytes).unwrap();
+    assert(broken.read(0).is_err());
+    assert(broken.read(2).is_ok());
+}
+
+#[test]
+fn written_archives_read_back() {
+    let mut w = Writer::new();
+    let mut long: Vec<u8> = Vec::new();
+    for i in 0..5000 {
+        long.push((i % 7) as u8 + b'a');
+    }
+    w.add("a.txt", "hello zip\n".bytes(), Method::Stored).unwrap();
+    w.add_dir("dir").unwrap();
+    w.add("dir/b.txt", long.as_slice(), Method::Deflated).unwrap();
+    w.add("dir/żółw.txt", "".bytes(), Method::Deflated).unwrap();
+    assert(w.add("c", "x".bytes(), Method::Other(14)).is_err());
+    assert_eq(w.len(), 4);
+    let bytes = w.finish().unwrap();
+    let a = Archive::new(bytes.clone()).unwrap();
+    assert_eq(a.len(), 4);
+    assert(a.entries()[1].is_dir() && a.entries()[1].name.as_str() == "dir/");
+    assert_eq(a.read_text("a.txt").unwrap().as_str(), "hello zip\n");
+    let b = a.read_file("dir/b.txt").unwrap();
+    assert(b.as_slice() == long.as_slice());
+    assert(a.read_unverified(2).unwrap().as_slice() == long.as_slice());
+    assert(a.entries()[2].compressed_size < 100);
+    assert_eq(a.read_file("dir/żółw.txt").unwrap().len(), 0);
+    // the same entries give the same bytes
+    let mut again = Writer::new();
+    again.add("a.txt", "hello zip\n".bytes(), Method::Stored).unwrap();
+    again.add_dir("dir/").unwrap();
+    again.add("dir/b.txt", long.as_slice(), Method::Deflated).unwrap();
+    again.add("dir/żółw.txt", "".bytes(), Method::Deflated).unwrap();
+    assert(again.finish().unwrap().as_slice() == bytes.as_slice());
+    // an empty archive is one end-of-directory record
+    assert_eq(Writer::new().finish().unwrap().len(), 22);
+    assert_eq(Archive::new(Writer::new().finish().unwrap()).unwrap().len(), 0);
+}
+
+#[test]
+fn xor_hides_an_archive_and_gives_it_back() {
+    let mut w = Writer::new();
+    w.add("x", "secret".bytes(), Method::Stored).unwrap();
+    let mut bytes = w.finish().unwrap();
+    xor(bytes.as_mut_slice(), 0x55);
+    assert_eq(bytes[0], b'P' ^ 0x55);
+    assert(Archive::new(bytes.clone()).is_err());
+    xor(bytes.as_mut_slice(), 0x55);
+    assert_eq(Archive::new(bytes).unwrap().read_text("x").unwrap().as_str(), "secret");
+}
+
+#[test]
+fn ranged_archive_decodes_stored_and_deflated_entries() {
+    let mut bytes = base64_decode(ARCHIVE).unwrap();
+    let len = bytes.len() as u64;
+    xor(bytes.as_mut_slice(), 0x55);
+    let ranged = Archive::from_ranges(len, |offset: u64, size: usize| -> Result<Vec<u8>, Error> {
+        let start = offset as usize;
+        let mut part = bytes[start..start + size].to_vec();
+        xor(part.as_mut_slice(), 0x55);
+        Ok(part)
+    }).unwrap();
+    assert_eq(ranged.read_text("a.txt").unwrap().as_str(), "hello zip\n");
+    assert_eq(ranged.read_file("dir/b.txt").unwrap().len(), 5001);
+}
+
+#[test]
+fn ranged_archive_rejects_short_reads() {
+    let a = Archive::from_ranges(100, |_offset: u64, _len: usize| -> Result<Vec<u8>, Error> {
+        Ok(Vec::new())
+    });
+    assert(a.is_err());
+}

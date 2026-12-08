@@ -1,0 +1,372 @@
+// Tests of the query terms beyond Read and Write, filters, point access, slices and order.
+
+#[copy]
+struct Px { v: i32 }
+#[copy]
+struct Vx { v: i32 }
+struct Mark {}
+struct Other {}
+struct T0 { v: i32 }
+struct T1 { v: i32 }
+struct T2 { v: i32 }
+struct T3 { v: i32 }
+struct T4 { v: i32 }
+struct T5 { v: i32 }
+struct T6 { v: i32 }
+struct T7 { v: i32 }
+
+fn px_world() -> (World, Vec<Entity>) {
+    let mut w = World::new();
+    let mut es: Vec<Entity> = Vec::new();
+    for i in 0..6 {
+        let e = w.spawn();
+        w.insert(e, Px { v: i });
+        if i % 2 == 0 {
+            w.insert(e, Vx { v: 10 * i });
+        }
+        if i == 5 {
+            w.insert(e, Mark {});
+        }
+        es.push(e);
+    }
+    (w, es)
+}
+
+#[test]
+fn optional_terms_visit_entities_with_or_without_the_component() {
+    let (mut w, _) = px_world();
+    let mut seen: Vec<(i32, i32)> = Vec::new();
+    let out = &mut seen;
+    Query::<(Read<Px>, Opt<Read<Vx>>)>::new().for_each(&mut w, |_w, _e, row| {
+        let (p, v) = row;
+        out.push((p.v, match v { Some(v) => v.v, None => -1 }));
+    });
+    assert_eq(format("{:?}", seen.as_slice()), "[(0, 0), (1, -1), (2, 20), (3, -1), (4, 40), (5, -1)]");
+    // an optional write edits when present
+    Query::<(Read<Px>, Opt<Write<Vx>>)>::new().for_each(&mut w, |_w, _e, row| {
+        let (_p, v) = row;
+        if let Some(v) = v {
+            v.v += 1;
+        }
+    });
+    assert_eq(Query::<Read<Vx>>::new().count(&w), 3);
+    let total = Query::<Read<Vx>>::new().find_map::<i32>(&mut w, |_w, _e, v| -> Option<i32> { if v.v == 41 { Some(v.v) } else { None } });
+    assert_eq(total, Some(41));
+}
+
+#[test]
+fn optional_terms_work_before_their_table_exists() {
+    let (mut w, _) = px_world();
+    let mut n = 0;
+    let count = &mut n;
+    Query::<(Read<Px>, Opt<Read<Other>>, Has<Other>)>::new().for_each(&mut w, |_w, _e, row| {
+        let (_p, o, has) = row;
+        assert(o.is_none() && !has);
+        *count += 1;
+    });
+    assert_eq(n, 6);
+}
+
+#[test]
+fn has_terms_say_whether_the_component_is_there() {
+    let (mut w, _) = px_world();
+    let mut marks = 0;
+    let count = &mut marks;
+    Query::<(Read<Px>, Has<Mark>)>::new().for_each(&mut w, |_w, _e, row| {
+        let (_p, marked) = row;
+        if marked {
+            *count += 1;
+        }
+    });
+    assert_eq(marks, 1);
+    // a Has term borrows nothing, so an edit of the same type inside is fine
+    Query::<(Read<Px>, Has<Vx>)>::new().for_each(&mut w, |w, e, row| {
+        let (_p, has) = row;
+        if has {
+            w.edit_component::<Vx, ()>(e, |v| {
+                v.v = 0;
+            });
+        }
+    });
+    assert_eq(Query::<Read<Vx>>::new().count(&w), 3);
+}
+
+#[test]
+fn ref_terms_read_with_change_ticks() {
+    let (mut w, es) = px_world();
+    w.begin_system(w.change_tick());
+    w.edit_component::<Px, ()>(es[3], |p| {
+        p.v = 30;
+    });
+    w.begin_system(w.change_tick() - 1);
+    let mut changed: Vec<i32> = Vec::new();
+    let out = &mut changed;
+    Query::<Ref<Px>>::new().for_each(&mut w, |_w, _e, p| {
+        if p.is_changed() {
+            out.push(p.v);
+        }
+        assert(!p.is_added());
+    });
+    assert_eq(format("{:?}", changed.as_slice()), "[30]");
+}
+
+#[test]
+fn any_of_keeps_entities_with_one_of_the_types() {
+    let (mut w, es) = px_world();
+    w.insert(es[1], Other {});
+    let found = Query::<Read<Px>>::new().any_of::<(Mark, Other)>().entities(&w);
+    assert_eq(found.len(), 2);
+    assert(found.contains(&es[1]) && found.contains(&es[5]));
+    assert_eq(Query::<Read<Px>>::new().any_of::<(Mark, Vx)>().count(&w), 4);
+}
+
+#[test]
+fn spawned_keeps_entities_spawned_since_the_system_last_ran() {
+    let (mut w, _) = px_world();
+    let since = w.change_tick();
+    let fresh = w.spawn();
+    w.insert(fresh, Px { v: 99 });
+    w.begin_system(since);
+    assert(w.is_spawned(fresh));
+    let found = Query::<Read<Px>>::new().spawned().entities(&w);
+    assert_eq(found.len(), 1);
+    assert(found[0] == fresh);
+    assert(w.spawned_tick(fresh).unwrap() > since);
+}
+
+#[test]
+fn point_access_and_lists_of_entities() {
+    let (mut w, es) = px_world();
+    let q = Query::<(Read<Px>, Write<Vx>)>::new();
+    assert_eq(q.get::<i32>(&mut w, es[2], |_w, row| -> i32 {
+        let (p, v) = row;
+        v.v += 1;
+        p.v + v.v
+    }), Some(23));
+    assert_eq(q.get::<i32>(&mut w, es[1], |_w, _row| -> i32 { 0 }), None);
+    assert(q.contains(&w, es[4]) && !q.contains(&w, es[3]));
+    let mut order: Vec<i32> = Vec::new();
+    let out = &mut order;
+    let wanted = [es[4], es[1], es[0]];
+    q.for_each_of(&mut w, wanted.as_slice(), |_w, _e, row| {
+        let (p, _v) = row;
+        out.push(p.v);
+    });
+    assert_eq(format("{:?}", order.as_slice()), "[4, 0]");
+    let dead = es[0];
+    w.despawn(dead);
+    assert_eq(q.get::<i32>(&mut w, dead, |_w, _row| -> i32 { 1 }), None);
+    assert_eq(Query::<Read<Mark>>::new().single::<i32>(&mut w, |_w, _e, _m| -> i32 { 5 }), Some(5));
+    assert_eq(Query::<Read<Px>>::new().single::<i32>(&mut w, |_w, _e, _p| -> i32 { 5 }), None);
+}
+
+#[test]
+fn entities_can_be_visited_in_key_order() {
+    let (mut w, _) = px_world();
+    let mut order: Vec<i32> = Vec::new();
+    let out = &mut order;
+    Query::<Read<Px>>::new().for_each_sorted_by_key::<i32>(&mut w, |_w, _e, p| -> i32 { -p.v }, |_w, _e, p| {
+        out.push(p.v);
+    });
+    assert_eq(format("{:?}", order.as_slice()), "[5, 4, 3, 2, 1, 0]");
+}
+
+#[test]
+fn queries_go_through_eight_and_more_terms() {
+    let mut w = World::new();
+    for i in 0..3 {
+        let e = w.spawn();
+        w.insert(e, T0 { v: i });
+        w.insert(e, T1 { v: 1 });
+        w.insert(e, T2 { v: 2 });
+        w.insert(e, T3 { v: 3 });
+        w.insert(e, T4 { v: 4 });
+        w.insert(e, T5 { v: 5 });
+        w.insert(e, T6 { v: 6 });
+        w.insert(e, T7 { v: 7 });
+        w.insert(e, Px { v: 8 });
+    }
+    let mut total = 0;
+    let sum = &mut total;
+    Query::<(Write<T0>, Read<T1>, Read<T2>, Read<T3>, Read<T4>, Read<T5>, Read<T6>, Read<T7>)>::new().for_each(&mut w, |_w, _e, row| {
+        let (a, b, c, d, e, f, g, h) = row;
+        a.v += b.v + c.v + d.v + e.v + f.v + g.v + h.v;
+        *sum += a.v;
+    });
+    assert_eq(total, 3 * 28 + 3);
+    // nested tuples go past eight
+    let mut n = 0;
+    let count = &mut n;
+    Query::<((Read<T0>, Read<T1>, Read<T2>, Read<T3>, Read<T4>, Read<T5>, Read<T6>, Read<T7>), Read<Px>)>::new().for_each(&mut w, |_w, _e, row| {
+        let (_inner, p) = row;
+        *count += p.v;
+    });
+    assert_eq(n, 24);
+}
+
+#[test]
+fn slices_cover_one_table_and_follow_filters() {
+    let (mut w, _) = px_world();
+    let mut runs: Vec<usize> = Vec::new();
+    let out = &mut runs;
+    Query::<Read<Px>>::new().for_each_slice(&mut w, |_w, entities, values| {
+        assert_eq(entities.len(), values.len());
+        out.push(values.len());
+    });
+    assert_eq(format("{:?}", runs.as_slice()), "[6]");
+    // a filter splits the rows into runs of matches
+    let mut runs: Vec<usize> = Vec::new();
+    let out = &mut runs;
+    Query::<Write<Px>>::new().without::<Vx>().for_each_slice(&mut w, |_w, _entities, values| {
+        let mut values = values;
+        for p in values.as_mut_slice().iter_mut() {
+            p.v = -p.v;
+        }
+        out.push(values.len());
+    });
+    assert_eq(format("{:?}", runs.as_slice()), "[1, 1, 1]");
+    let negative = Query::<Read<Px>>::new().matching(|_e| true).entities(&w);
+    assert_eq(negative.len(), 6);
+    let mut sum = 0;
+    let total = &mut sum;
+    Query::<Read<Px>>::new().for_each(&mut w, |_w, _e, p| {
+        *total += p.v;
+    });
+    assert_eq(sum, 0 - 1 + 2 - 3 + 4 - 5);
+}
+
+#[test(panics = "slices need")]
+fn slices_need_one_component_or_a_group() {
+    let (mut w, _) = px_world();
+    Query::<(Read<Px>, Read<Vx>)>::new().for_each_slice(&mut w, |_w, _e, _cols| {});
+}
+
+#[test]
+fn slice_writes_mark_changes() {
+    let (mut w, es) = px_world();
+    w.begin_system(w.change_tick());
+    Query::<Write<Px>>::new().for_each_slice(&mut w, |_w, _e, values| {
+        let mut values = values;
+        let first = values.get_mut(0);
+        first.v += 100;
+        assert(values.is_changed(0) && !values.is_changed(1));
+    });
+    w.begin_system(w.change_tick() - 1);
+    assert_eq(Query::<Read<Px>>::new().changed::<Px>().count(&w), 1);
+    assert(w.is_changed::<Px>(es[0]));
+}
+
+#[test]
+fn a_query_may_reserve_entities_for_later() {
+    let (mut w, _) = px_world();
+    let mut made: Vec<Entity> = Vec::new();
+    let out = &mut made;
+    Query::<Read<Vx>>::new().for_each(&mut w, |w, _e, v| {
+        let child = w.spawn();
+        assert(!w.is_alive(child));
+        w.defer_insert(child, Px { v: v.v + 1000 });
+        out.push(child);
+    });
+    assert_eq(made.len(), 3);
+    assert(!w.is_alive(made[0]));
+    w.apply_deferred();
+    assert(w.is_alive(made[0]));
+    assert_eq(w.component::<Px>(made[2]).unwrap().v, 1040);
+    assert_eq(w.len(), 9);
+}
+
+#[test(panics = "use set_parent or remove_parent")]
+fn hierarchy_components_cannot_be_written_by_a_query() {
+    let mut w = World::new();
+    let a = w.spawn();
+    let b = w.spawn();
+    w.set_parent(a, b);
+    Query::<Write<Children>>::new().for_each(&mut w, |_w, _e, _c| {});
+}
+
+#[test]
+fn resources_are_marked_changed_only_when_written_through_edit() {
+    let mut w = World::new();
+    w.insert_resource(5i64);
+    w.begin_system(w.change_tick());
+    assert(!w.resource_changed::<i64>());
+    w.edit_resource::<i64, ()>(|n| {
+        let _ = **n;
+    });
+    w.begin_system(w.change_tick() - 1);
+    assert(!w.resource_changed::<i64>());
+    w.edit_resource::<i64, ()>(|n| {
+        **n += 1;
+    });
+    w.begin_system(w.change_tick() - 1);
+    assert(w.resource_changed::<i64>());
+    assert_eq(*w.resource::<i64>(), 6);
+    // sending and reading messages does not count as changing their resource
+    w.send(1u8);
+    w.begin_system(w.change_tick());
+    w.send(2u8);
+    let mut cursor = Cursor::new();
+    assert_eq(w.read::<u8>(&mut cursor).count(), 2);
+    w.begin_system(w.change_tick() - 1);
+    assert(!w.resource_changed::<Messages<u8>>());
+}
+
+// What a system does every tick, again and again: build a query, then visit, count, find
+// or look up rows. None of it may allocate, as running a query is meant to cost next to
+// nothing before its rows; this guards that against regressions. Callbacks here capture
+// nothing, since a capturing closure allocates its captures at the call (the compiler's
+// doing, not the query's).
+#[test]
+fn a_query_run_allocates_nothing() {
+    let (mut w, es) = px_world();
+    w.disable(es[1]);
+    let first = es[0];
+    // a development build counts allocations; elsewhere there is nothing to check
+    let probe = core::leak_checkpoint();
+    let counted: Vec<i32> = Vec::with_capacity(4);
+    if core::leak_checkpoint() == probe {
+        return;
+    }
+    let _ = counted;
+    let before = core::leak_checkpoint();
+    for _ in 0..100 {
+        Query::<(Read<Px>, Write<Vx>)>::new().without::<Mark>().for_each(&mut w, |_w, _e, row| {
+            let (p, v) = row;
+            v.v += p.v;
+        });
+        Query::<(Read<Px>, Opt<Read<Vx>>, Has<Mark>)>::new().with::<Px>().without::<Other>().for_each(&mut w, |_w, _e, _row| {});
+        assert_eq(Query::<Read<Px>>::new().without::<Mark>().count(&w), 4);
+        let _ = Query::<Read<Px>>::new().added::<Vx>().changed::<Px>().count(&w);
+        assert_eq(Query::<Read<Px>>::new().get(&mut w, first, |_w, p| p.v), Some(0));
+        assert(Query::<Read<Vx>>::new().contains(&w, first));
+        Query::<Read<Px>>::new().for_each_of(&mut w, es.as_slice(), |_w, _e, _p| {});
+        assert_eq(Query::<Read<Px>>::new().find_map(&mut w, |_w, _e, p| if p.v == 3 { Some(p.v) } else { None }), Some(3));
+    }
+    let made = core::leak_checkpoint() - before;
+    assert(made == 0, "100 rounds of queries made {} allocations", made);
+}
+
+// More filters than a plan keeps inline: they move to a `Vec` and still all apply.
+#[test]
+fn a_query_with_many_filters() {
+    let (mut w, es) = px_world();
+    w.insert(es[0], T0 { v: 0 });
+    w.insert(es[1], T1 { v: 0 });
+    w.insert(es[2], T2 { v: 0 });
+    w.insert(es[3], T3 { v: 0 });
+    w.insert(es[4], T4 { v: 0 });
+    w.insert(es[5], T5 { v: 0 });
+    let other = w.spawn();
+    w.insert(other, T6 { v: 0 });
+    w.insert(other, T7 { v: 0 });
+    w.insert(other, Px { v: 9 });
+    w.disable(es[3]);
+    let q = Query::<Read<Px>>::new().with::<Px>().without::<T1>().without::<T2>().without::<T6>().without::<T7>().without::<Other>().without::<Mark>().without::<T5>().without::<T4>().with::<Px>();
+    let mut seen: Vec<i32> = Vec::new();
+    let out = &mut seen;
+    q.for_each(&mut w, |_w, _e, p| out.push(p.v));
+    // es[0] has only T0; es[3] is disabled
+    assert_eq(format("{:?}", seen.as_slice()), "[0]");
+    assert_eq(q.count(&w), 1);
+    assert_eq(q.entities(&w).len(), 1);
+}

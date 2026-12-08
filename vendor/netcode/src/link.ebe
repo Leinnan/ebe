@@ -1,0 +1,490 @@
+//! One connection's side of the protocol: packets numbered and acknowledged, reliable
+//! messages sent again until a packet that carried them is acknowledged and handed over in
+//! order, and unreliable ones sent once. Large reliable messages travel in fragments.
+//!
+//! A payload packet is:
+//!
+//! | bytes | what |
+//! |---|---|
+//! | 4 | protocol id |
+//! | 1 | kind (payload) |
+//! | 8 | session: the salts of client and server |
+//! | 2 | this packet's sequence number |
+//! | 2, 4 | the newest sequence number received, and which of the 32 before it were |
+//! | .. | messages: a tag, for reliable ones the message id and the fragments still to come, then the bytes |
+
+/// How a message travels.
+#[copy]
+pub enum Delivery {
+    /// Sent once; it may be lost, or arrive after messages sent later. For inputs and
+    /// snapshots, where a newer one replaces it anyway.
+    Unreliable,
+    /// Sent again until it arrives, and handed over in the order it was sent. For lobby
+    /// changes, chat and events that must not be missed.
+    Reliable,
+}
+
+/// Why a message was not queued.
+pub enum SendError {
+    /// An unreliable message must fit one datagram: it was the first number of bytes, the
+    /// most is the second.
+    TooLarge(usize, usize),
+    /// There is no such connection, or it is not connected yet.
+    NotConnected,
+}
+
+impl Fmt for SendError {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            SendError::TooLarge(len, most) => out.push_str(format("an unreliable message of {} bytes, more than the {} a datagram holds", len, most).as_str()),
+            SendError::NotConnected => out.push_str("not connected"),
+        }
+    }
+}
+
+/// How a connection is doing.
+#[copy]
+pub struct Stats {
+    /// The round trip time in seconds, smoothed.
+    pub rtt: f64,
+    /// How much the round trip time varies, in seconds, smoothed.
+    pub jitter: f64,
+    /// The share of packets not acknowledged, from 0 to 1, smoothed.
+    pub loss: f64,
+    /// Bytes sent per second, over the last second.
+    pub sent_per_second: f64,
+    /// Bytes received per second, over the last second.
+    pub received_per_second: f64,
+    /// Packets sent in all.
+    pub packets_sent: u64,
+    /// Packets received in all.
+    pub packets_received: u64,
+    /// Reliable messages (or fragments) sent more than once.
+    pub resent: u64,
+    /// Reliable messages queued and not acknowledged yet.
+    pub unacked: usize,
+}
+
+const KIND_CONNECT_REQUEST: u8 = 1;
+const KIND_CONNECT_ACCEPT: u8 = 2;
+const KIND_CONNECT_DENIED: u8 = 3;
+const KIND_PAYLOAD: u8 = 4;
+const KIND_DISCONNECT: u8 = 5;
+const KIND_CHALLENGE: u8 = 6;
+const KIND_RESPONSE: u8 = 7;
+
+const DENIED_FULL: u8 = 0;
+const DENIED_KEY: u8 = 1;
+
+const HEADER: usize = 21;
+
+/// The most bytes an unreliable message may have in a datagram of `max_datagram` bytes:
+/// the header, a tag and a length go with it.
+fn unreliable_room(max_datagram: usize) -> usize {
+    max_datagram - HEADER - 4
+}
+const TAG_UNRELIABLE: u8 = 0;
+const TAG_RELIABLE: u8 = 1;
+const SENT_SLOTS: usize = 1024;
+const WINDOW: usize = 256;
+const MAX_PACKETS_PER_FLUSH: usize = 64;
+
+struct SentRecord {
+    seq: u16,
+    time: f64,
+    used: bool,
+    acked: bool,
+    reliable: Vec<u16>,
+}
+
+struct OutReliable {
+    id: u16,
+    bytes: Vec<u8>,
+    remaining: u16,
+    last_sent: f64,
+    acked: bool,
+}
+
+struct InReliable {
+    remaining: u16,
+    bytes: Vec<u8>,
+}
+
+/// The state of one connection, shared by the client and each of the server's clients.
+struct Link {
+    session: u64,
+    max_datagram: usize,
+    max_message: usize,
+    next_seq: u16,
+    sent: Vec<SentRecord>,
+    loss_seq: u16,
+    out: Vec<OutReliable>,
+    next_reliable: u16,
+    unreliable: Vec<Vec<u8>>,
+    recv_any: bool,
+    recv_ack: u16,
+    recv_bits: u32,
+    need_ack: bool,
+    recv_next: u16,
+    window: Vec<Option<InReliable>>,
+    partial: Vec<u8>,
+    delivered: Vec<Vec<u8>>,
+    last_received: f64,
+    last_sent: f64,
+    rtt: f64,
+    jitter: f64,
+    have_rtt: bool,
+    loss: f64,
+    packets_sent: u64,
+    packets_received: u64,
+    resent: u64,
+    window_start: f64,
+    window_sent: u64,
+    window_received: u64,
+    sent_rate: f64,
+    received_rate: f64,
+}
+
+impl Link {
+    fn new(session: u64, max_datagram: usize, max_message: usize, now: f64) -> Link {
+        let mut sent = Vec::with_capacity(SENT_SLOTS);
+        for _ in 0..SENT_SLOTS {
+            sent.push(SentRecord { seq: 0, time: 0.0, used: false, acked: false, reliable: Vec::new() });
+        }
+        let mut window = Vec::with_capacity(WINDOW);
+        for _ in 0..WINDOW {
+            window.push(None);
+        }
+        Link {
+            session,
+            max_datagram,
+            max_message,
+            // 0 is the ack field of a side that has received nothing yet: no packet has it
+            // until the numbers wrap, by when the other side has heard from this one
+            next_seq: 1,
+            sent,
+            loss_seq: 0,
+            out: Vec::new(),
+            next_reliable: 0,
+            unreliable: Vec::new(),
+            recv_any: false,
+            recv_ack: 0,
+            recv_bits: 0,
+            need_ack: false,
+            recv_next: 0,
+            window,
+            partial: Vec::new(),
+            delivered: Vec::new(),
+            last_received: now,
+            last_sent: now - 1000.0,
+            rtt: 0.0,
+            jitter: 0.0,
+            have_rtt: false,
+            loss: 0.0,
+            packets_sent: 0,
+            packets_received: 0,
+            resent: 0,
+            window_start: now,
+            window_sent: 0,
+            window_received: 0,
+            sent_rate: 0.0,
+            received_rate: 0.0,
+        }
+    }
+
+    /// The most bytes one unreliable message may have.
+    fn max_unreliable(&self) -> usize {
+        unreliable_room(self.max_datagram)
+    }
+
+    fn fragment_size(&self) -> usize {
+        self.max_datagram - HEADER - 8
+    }
+
+    fn queue(&mut self, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
+        match delivery {
+            Delivery::Unreliable => {
+                if bytes.len() > self.max_unreliable() {
+                    return Err(SendError::TooLarge(bytes.len(), self.max_unreliable()));
+                }
+                self.unreliable.push(bytes.to_vec());
+            }
+            Delivery::Reliable => {
+                let size = self.fragment_size();
+                let count = if bytes.is_empty() { 1 } else { (bytes.len() + size - 1) / size };
+                for i in 0..count {
+                    let start = i * size;
+                    let end = (start + size).min(bytes.len());
+                    let id = self.next_reliable;
+                    self.next_reliable = self.next_reliable.wrapping_add(1);
+                    let remaining = (count - 1 - i) as u16;
+                    self.out.push(OutReliable { id, bytes: bytes[start..end].to_vec(), remaining, last_sent: -1.0, acked: false });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stats(&self) -> Stats {
+        Stats {
+            rtt: self.rtt,
+            jitter: self.jitter,
+            loss: self.loss,
+            sent_per_second: self.sent_rate,
+            received_per_second: self.received_rate,
+            packets_sent: self.packets_sent,
+            packets_received: self.packets_received,
+            resent: self.resent,
+            unacked: self.out.len(),
+        }
+    }
+
+    fn resend_delay(&self) -> f64 {
+        if self.have_rtt { (self.rtt * 1.25 + self.jitter * 2.0 + 0.01).clamp(0.03, 1.0) } else { 0.1 }
+    }
+
+    /// The packets to send now: the messages that are due, and an empty packet to carry
+    /// acknowledgements or keep the connection alive when there is nothing else.
+    fn build(&mut self, now: f64, protocol_id: u32, keepalive: f64) -> Vec<Vec<u8>> {
+        self.track_loss(now);
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        let delay = self.resend_delay();
+        let mut next_unreliable = 0usize;
+        while packets.len() < MAX_PACKETS_PER_FLUSH {
+            let mut w = Writer::with_capacity(self.max_datagram);
+            w.write_u32(protocol_id);
+            w.write_u8(KIND_PAYLOAD);
+            w.write_u64(self.session);
+            w.write_u16(self.next_seq);
+            w.write_u16(self.recv_ack);
+            w.write_u32(self.recv_bits);
+            let mut carried: Vec<u16> = Vec::new();
+            let front = if self.out.is_empty() { 0u16 } else { self.out[0].id };
+            for i in 0..self.out.len() {
+                let m = &mut self.out[i];
+                if seq_diff(m.id, front) >= WINDOW as i32 {
+                    break;
+                }
+                if m.acked || (m.last_sent >= 0.0 && now - m.last_sent < delay) {
+                    continue;
+                }
+                if w.len() + 5 + 3 + m.bytes.len() > self.max_datagram {
+                    continue;
+                }
+                w.write_u8(TAG_RELIABLE);
+                w.write_u16(m.id);
+                w.write_u16(m.remaining);
+                w.write_bytes(m.bytes.as_slice());
+                if m.last_sent >= 0.0 {
+                    self.resent += 1;
+                }
+                m.last_sent = now;
+                carried.push(m.id);
+            }
+            while next_unreliable < self.unreliable.len() {
+                let bytes = &self.unreliable[next_unreliable];
+                if w.len() + 1 + 3 + bytes.len() > self.max_datagram {
+                    break;
+                }
+                w.write_u8(TAG_UNRELIABLE);
+                w.write_bytes(bytes.as_slice());
+                next_unreliable += 1;
+            }
+            let empty = w.len() == HEADER;
+            if empty && (!packets.is_empty() || (!self.need_ack && now - self.last_sent < keepalive)) {
+                break;
+            }
+            self.record(now, carried);
+            packets.push(w.into_bytes());
+            if empty {
+                break;
+            }
+        }
+        // what did not fit this flush is out of date by the next
+        self.unreliable.clear();
+        if !packets.is_empty() {
+            self.need_ack = false;
+            self.last_sent = now;
+            for p in packets.iter() {
+                self.window_sent += p.len() as u64;
+            }
+        }
+        packets
+    }
+
+    fn record(&mut self, now: f64, carried: Vec<u16>) {
+        let seq = self.next_seq;
+        let slot = &mut self.sent[seq as usize % SENT_SLOTS];
+        slot.seq = seq;
+        slot.time = now;
+        slot.used = true;
+        slot.acked = false;
+        slot.reliable = carried;
+        self.next_seq = seq.wrapping_add(1);
+        self.packets_sent += 1;
+    }
+
+    /// Count packets old enough that an acknowledgement would have come, as lost or not.
+    fn track_loss(&mut self, now: f64) {
+        let wait = if self.have_rtt { (self.rtt * 3.0).max(0.5) } else { 1.0 };
+        while self.loss_seq != self.next_seq {
+            let slot = &self.sent[self.loss_seq as usize % SENT_SLOTS];
+            if slot.used && slot.seq == self.loss_seq {
+                if now - slot.time < wait {
+                    break;
+                }
+                let lost = if slot.acked { 0.0 } else { 1.0 };
+                self.loss += (lost - self.loss) * 0.05;
+            }
+            self.loss_seq = self.loss_seq.wrapping_add(1);
+        }
+        let elapsed = now - self.window_start;
+        if elapsed >= 1.0 {
+            self.sent_rate = self.window_sent as f64 / elapsed;
+            self.received_rate = self.window_received as f64 / elapsed;
+            self.window_sent = 0;
+            self.window_received = 0;
+            self.window_start = now;
+        }
+    }
+
+    /// Take in a payload packet whose header up to the session has been read and checked.
+    fn receive(&mut self, r: &mut Reader, size: usize, now: f64) -> Result<(), CodecError> {
+        let seq = r.read_u16()?;
+        let ack = r.read_u16()?;
+        let bits = r.read_u32()?;
+        self.last_received = now;
+        self.window_received += size as u64;
+        self.take_acks(ack, bits, now);
+        if !self.mark_received(seq) {
+            return Ok(());
+        }
+        self.packets_received += 1;
+        self.need_ack = true;
+        while !r.is_empty() {
+            match r.read_u8()? {
+                TAG_UNRELIABLE => {
+                    let bytes = r.read_bytes(self.max_datagram)?;
+                    self.delivered.push(bytes.to_vec());
+                }
+                TAG_RELIABLE => {
+                    let id = r.read_u16()?;
+                    let remaining = r.read_u16()?;
+                    let bytes = r.read_bytes(self.max_datagram)?;
+                    let ahead = seq_diff(id, self.recv_next);
+                    if ahead >= 0 && ahead < WINDOW as i32 {
+                        let slot = id as usize % WINDOW;
+                        if self.window[slot].is_none() {
+                            self.window[slot] = Some(InReliable { remaining, bytes: bytes.to_vec() });
+                        }
+                    }
+                }
+                other => return Err(CodecError::Invalid(format("unknown message tag {}", other))),
+            }
+        }
+        self.deliver_in_order()
+    }
+
+    fn deliver_in_order(&mut self) -> Result<(), CodecError> {
+        loop {
+            let slot = self.recv_next as usize % WINDOW;
+            let m = match self.window[slot].take() {
+                Some(m) => m,
+                None => return Ok(()),
+            };
+            self.recv_next = self.recv_next.wrapping_add(1);
+            if self.partial.len() + m.bytes.len() > self.max_message {
+                return Err(CodecError::Invalid(format("a reliable message of more than {} bytes", self.max_message)));
+            }
+            let InReliable { remaining, bytes } = m;
+            if remaining == 0 && self.partial.is_empty() {
+                self.delivered.push(bytes);
+            } else {
+                self.partial.extend_from_slice(bytes.as_slice());
+                if remaining == 0 {
+                    let whole = core::replace(&mut self.partial, Vec::new());
+                    self.delivered.push(whole);
+                }
+            }
+        }
+    }
+
+    /// Note a packet's sequence number; false for one seen before or too old to tell.
+    fn mark_received(&mut self, seq: u16) -> bool {
+        if !self.recv_any {
+            self.recv_any = true;
+            self.recv_ack = seq;
+            self.recv_bits = 0;
+            return true;
+        }
+        if seq_newer(seq, self.recv_ack) {
+            let d = seq_diff(seq, self.recv_ack) as u32;
+            self.recv_bits = if d > 32 {
+                0
+            } else if d == 32 {
+                1u32 << 31
+            } else {
+                (self.recv_bits << d) | (1u32 << (d - 1))
+            };
+            self.recv_ack = seq;
+            return true;
+        }
+        let d = seq_diff(self.recv_ack, seq);
+        if d <= 0 || d > 32 {
+            return false;
+        }
+        let bit = 1u32 << (d as u32 - 1);
+        if self.recv_bits & bit != 0 {
+            return false;
+        }
+        self.recv_bits = self.recv_bits | bit;
+        true
+    }
+
+    fn take_acks(&mut self, ack: u16, bits: u32, now: f64) {
+        self.ack_packet(ack, now);
+        for i in 0..32u32 {
+            if bits & (1u32 << i) != 0 {
+                self.ack_packet(ack.wrapping_sub(i as u16 + 1), now);
+            }
+        }
+        let mut done = 0usize;
+        while done < self.out.len() && self.out[done].acked {
+            done += 1;
+        }
+        if done > 0 {
+            self.out.drain(0..done);
+        }
+    }
+
+    fn ack_packet(&mut self, seq: u16, now: f64) {
+        // only packets this side has sent
+        if seq_diff(seq, self.next_seq) >= 0 {
+            return;
+        }
+        let slot = seq as usize % SENT_SLOTS;
+        if !self.sent[slot].used || self.sent[slot].seq != seq || self.sent[slot].acked {
+            return;
+        }
+        self.sent[slot].acked = true;
+        let sample = now - self.sent[slot].time;
+        if self.have_rtt {
+            self.jitter += ((sample - self.rtt).abs() - self.jitter) * 0.1;
+            self.rtt += (sample - self.rtt) * 0.1;
+        } else {
+            self.rtt = sample;
+            self.have_rtt = true;
+        }
+        if self.out.is_empty() {
+            return;
+        }
+        let front = self.out[0].id;
+        for k in 0..self.sent[slot].reliable.len() {
+            let id = self.sent[slot].reliable[k];
+            let index = seq_diff(id, front);
+            if index >= 0 && (index as usize) < self.out.len() && self.out[index as usize].id == id {
+                self.out[index as usize].acked = true;
+            }
+        }
+    }
+}

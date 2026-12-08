@@ -1,0 +1,375 @@
+// Phase 3 tests: AssetCache deduplication, scoped bulk unload, async worker decoding,
+// hot-reloading on disk changes, and incremental manifest baking into a .pak archive.
+
+use core::fs;
+use ebegine::assets::{AssetCache, BakeManifest, LoadState, Reloaded, Source, TextureOptions, bake_manifest, fit_size, prepare_image};
+use ebegine::gpu::Gpu;
+use gfx_core::{Color, Image};
+use sdl3;
+
+fn make_temp_dir(name: str) -> String {
+    let dir = format("/tmp/ebegine_phase3_{}", name);
+    let _ = fs::remove_dir_all(dir.as_str());
+    fs::create_dir_all(dir.as_str()).unwrap();
+    dir
+}
+
+#[test]
+fn cache_deduplicates_and_unloads_per_scope() {
+    let gpu = Gpu::headless().unwrap();
+    let dir = make_temp_dir("dedup");
+    let png_path = format("{}/hero.png", dir);
+    let img = Image::filled(4, 4, Color::rgba(200, 100, 50, 128));
+    img.save_png(png_path.as_str()).unwrap();
+
+    let mut global = AssetCache::new(Source::dir(dir.as_str()));
+    let mut level = AssetCache::new(Source::dir(dir.as_str()));
+
+    let g1 = global.texture(&gpu, "hero.png", &TextureOptions::color()).unwrap();
+    let l1 = level.texture(&gpu, "hero.png", &TextureOptions::sprite()).unwrap();
+    let l2 = level.texture(&gpu, "hero.png", &TextureOptions::sprite()).unwrap();
+    assert(l1 == l2);
+    assert_eq(level.texture_count(), 1);
+
+    // Different options produce a separate cached texture
+    let l3 = level.texture(&gpu, "hero.png", &TextureOptions::color()).unwrap();
+    assert(l1 != l3);
+    assert_eq(level.texture_count(), 2);
+
+    // Unloading the level scope invalidates level handles while keeping global intact
+    level.unload_all();
+    assert_eq(level.texture_count(), 0);
+    assert(level.get_texture(l1).is_none());
+    assert(global.get_texture(g1).is_some());
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn cache_loads_textures_asynchronously_and_polls_to_ready() {
+    let gpu = Gpu::headless().unwrap();
+    let dir = make_temp_dir("async");
+    let img = Image::filled(8, 8, Color::rgba(60, 180, 240, 255));
+    img.save_png(format("{}/sky.png", dir).as_str()).unwrap();
+
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    let h1 = cache.load_texture_async("sky.png", &TextureOptions::sprite());
+    let h2 = cache.load_texture_async("sky.png", &TextureOptions::sprite());
+    assert(h1 == h2);
+
+    // up to ten seconds: the loading thread may wait its turn on a busy machine
+    let mut spins = 0;
+    while cache.pending_count() > 0 && spins < 2000 {
+        let _ = cache.poll(&gpu, 4);
+        if cache.pending_count() > 0 {
+            sdl3::delay(5);
+        }
+        spins += 1;
+    }
+    assert_eq(cache.pending_count(), 0);
+    match cache.texture_state(h1) {
+        LoadState::Ready => {}
+        _ => panic("expected Ready state after polling"),
+    }
+    let tex = cache.get_texture(h1).unwrap();
+    assert_eq(tex.width(), 8);
+    assert_eq(tex.height(), 8);
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn cache_watches_and_reloads_modified_files_in_place() {
+    let gpu = Gpu::headless().unwrap();
+    let dir = make_temp_dir("watch");
+    let cfg_path = format("{}/config.txt", dir);
+    fs::write(cfg_path.as_str(), "v1".bytes()).unwrap();
+
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    cache.watch_interval = 0.0;
+    let h = cache.text("config.txt").unwrap();
+    assert_eq(cache.get_text(h).unwrap(), "v1");
+
+    // Sleep briefly so filesystem mtime advances, then overwrite
+    sdl3::delay(1100);
+    fs::write(cfg_path.as_str(), "v2".bytes()).unwrap();
+    let reloaded = cache.watch_changes(&gpu, 1.0);
+    assert_eq(reloaded.len(), 1);
+    match &reloaded[0] {
+        Reloaded::Text(rh, name) => {
+            assert(*rh == h);
+            assert_eq(name.as_str(), "config.txt");
+        }
+        _ => panic("expected Reloaded::Text"),
+    }
+    assert_eq(cache.get_text(h).unwrap(), "v2");
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn baker_processes_incrementally_and_builds_readable_pak() {
+    let dir = make_temp_dir("bake");
+    fs::create_dir_all(format("{}/raw/sprites", dir).as_str()).unwrap();
+    let sprite = Image::filled(4, 4, Color::rgba(200, 100, 50, 128));
+    sprite.save_png(format("{}/raw/sprites/player.png", dir).as_str()).unwrap();
+    fs::write(format("{}/raw/note.txt", dir).as_str(), "hello baked".bytes()).unwrap();
+
+    let toml_text = "
+out_dir = \"baked\"
+pak = \"content.pak\"
+pak_xor = 85
+
+[[rules]]
+glob = \"raw/sprites/**/*.png\"
+strip_prefix = \"raw\"
+kind = \"premultiply\"
+srgb = false
+deflate = false
+
+[[rules]]
+glob = \"raw/**/*.txt\"
+strip_prefix = \"raw\"
+kind = \"copy\"
+";
+    let manifest = BakeManifest::from_toml(toml_text).unwrap();
+
+    // First bake processes both files and packs them
+    let r1 = bake_manifest(dir.as_str(), &manifest).unwrap();
+    assert_eq(r1.baked, 2);
+    assert_eq(r1.skipped, 0);
+    assert_eq(r1.packed, 2);
+
+    // Second bake with no changes skips both files
+    let r2 = bake_manifest(dir.as_str(), &manifest).unwrap();
+    assert_eq(r2.baked, 0);
+    assert_eq(r2.skipped, 2);
+    assert_eq(r2.packed, 2);
+
+    // Mount the baked XOR pak in Source and verify premultiplied sprite & text
+    let mut src = Source::new();
+    src.add_pak_xor(format("{}/content.pak", dir).as_str(), 85).unwrap();
+    assert_eq(src.text("note.txt").unwrap().as_str(), "hello baked");
+    let baked_img = src.image("sprites/player.png").unwrap();
+    let c = baked_img.get(0, 0);
+    assert(c.r >= 99 && c.r <= 101);
+    assert_eq(c.a, 128);
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn a_skip_rule_leaves_files_out_of_the_bake_and_the_pak() {
+    let dir = make_temp_dir("bake_skip");
+    fs::create_dir_all(format("{}/src/drafts", dir).as_str()).unwrap();
+    fs::write(format("{}/src/keep.txt", dir).as_str(), "kept".bytes()).unwrap();
+    fs::write(format("{}/src/README.md", dir).as_str(), "notes".bytes()).unwrap();
+    fs::write(format("{}/src/CREDITS.md", dir).as_str(), "thanks".bytes()).unwrap();
+    fs::write(format("{}/src/drafts/old.txt", dir).as_str(), "draft".bytes()).unwrap();
+    let toml_text = "
+out_dir = \"baked\"
+pak = \"content.pak\"
+
+[[rules]]
+glob = \"src/CREDITS.md\"
+strip_prefix = \"src\"
+
+[[rules]]
+glob = \"src/**/*.md\"
+kind = \"skip\"
+
+[[rules]]
+glob = \"src/drafts/**\"
+kind = \"skip\"
+
+[[rules]]
+glob = \"src/**\"
+strip_prefix = \"src\"
+";
+    let manifest = BakeManifest::from_toml(toml_text).unwrap();
+    let report = bake_manifest(dir.as_str(), &manifest).unwrap();
+    assert_eq((report.baked, report.packed), (2, 2));
+    let mut src = Source::new();
+    src.add_pak(format("{}/content.pak", dir).as_str()).unwrap();
+    assert_eq(src.text("keep.txt").unwrap().as_str(), "kept");
+    assert_eq(src.text("CREDITS.md").unwrap().as_str(), "thanks");
+    assert(!src.has("README.md") && !src.has("drafts/old.txt"));
+    assert(!fs::exists(format("{}/baked/drafts/old.txt", dir).as_str()));
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+/// Polls `cache` until nothing is pending, for at most about a second.
+fn poll_until_done(cache: &mut AssetCache, gpu: &Gpu) {
+    // up to ten seconds: the loading thread may wait its turn on a busy machine
+    let mut spins = 0;
+    while cache.pending_count() > 0 && spins < 2000 {
+        let _ = cache.poll(gpu, 0);
+        if cache.pending_count() > 0 {
+            sdl3::delay(5);
+        }
+        spins += 1;
+    }
+}
+
+#[test]
+fn texture_options_scale_large_images_down_before_upload() {
+    let gpu = Gpu::headless().unwrap();
+    let dir = make_temp_dir("max_size");
+    Image::filled(64, 16, Color::rgba(10, 20, 30, 255)).save_png(format("{}/wide.png", dir).as_str()).unwrap();
+    let capped = TextureOptions { max_size: 32, ..TextureOptions::color() };
+    assert_eq((TextureOptions::color().max_size, TextureOptions::sprite().bleed, TextureOptions::data().max_size), (0, 0, 0));
+
+    // the source, synchronously
+    let source = Source::dir(dir.as_str());
+    let tex = source.texture_with(&gpu, "wide.png", &capped).unwrap();
+    assert_eq((tex.width(), tex.height()), (32, 8));
+    let full = source.texture_with(&gpu, "wide.png", &TextureOptions::color()).unwrap();
+    assert_eq((full.width(), full.height()), (64, 16));
+
+    // the cache: a separate entry per cap, also when decoded in the background
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    let a = cache.texture(&gpu, "wide.png", &capped).unwrap();
+    let b = cache.texture(&gpu, "wide.png", &TextureOptions::color()).unwrap();
+    assert(a != b);
+    assert_eq(cache.get_texture(a).unwrap().width(), 32);
+    let small = TextureOptions { max_size: 8, ..TextureOptions::color() };
+    let c = cache.load_texture_async("wide.png", &small);
+    poll_until_done(&mut cache, &gpu);
+    let tex = cache.get_texture(c).unwrap();
+    assert_eq((tex.width(), tex.height()), (8, 2));
+    assert_eq((fit_size(64, 16, 0), fit_size(64, 16, 64), fit_size(1, 100, 10)), ((64, 16), (64, 16), (1, 10)));
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn texture_options_bleed_colour_into_transparent_pixels() {
+    // a red pixel in the corner of an image that is otherwise transparent black
+    let mut img = Image::filled(4, 4, Color::rgba(0, 0, 0, 0));
+    img.set(0, 0, Color::rgba(255, 0, 0, 255));
+    let bled = prepare_image(img, false, &TextureOptions { bleed: 2, ..TextureOptions::data() });
+    let near = bled.get(1, 1);
+    assert_eq((near.r, near.g, near.b, near.a), (255, 0, 0, 0));
+    // the pixels further than the steps take the mean colour of the visible ones
+    let far = bled.get(3, 3);
+    assert_eq((far.r, far.a), (255, 0));
+
+    // off by default, and an image noted as opaque is left as it is
+    let mut img = Image::filled(2, 2, Color::rgba(0, 0, 0, 0));
+    img.set(0, 0, Color::rgba(0, 255, 0, 255));
+    let kept = prepare_image(img, false, &TextureOptions::data());
+    assert_eq(kept.get(1, 1).g, 0);
+    let mut img = Image::filled(2, 2, Color::rgba(0, 0, 0, 0));
+    img.set(0, 0, Color::rgba(0, 255, 0, 255));
+    let kept = prepare_image(img, true, &TextureOptions { bleed: 4, ..TextureOptions::data() });
+    assert_eq(kept.get(1, 1).g, 0);
+
+    // both options on the cache's background decoding
+    let gpu = Gpu::headless().unwrap();
+    let dir = make_temp_dir("bleed");
+    let mut img = Image::filled(4, 4, Color::rgba(0, 0, 0, 0));
+    img.set(0, 0, Color::rgba(255, 255, 255, 255));
+    img.save_png(format("{}/leaf.png", dir).as_str()).unwrap();
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    let h = cache.load_texture_async("leaf.png", &TextureOptions { bleed: 4, max_size: 2, ..TextureOptions::color() });
+    poll_until_done(&mut cache, &gpu);
+    let tex = cache.get_texture(h).unwrap();
+    assert_eq((tex.width(), tex.height()), (2, 2));
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn cache_decodes_images_in_the_background() {
+    let gpu = Gpu::headless().unwrap();
+    let dir = make_temp_dir("async_image");
+    Image::filled(6, 3, Color::rgba(1, 2, 3, 255)).save_png(format("{}/ice.png", dir).as_str()).unwrap();
+    fs::write(format("{}/broken.png", dir).as_str(), "not an image".bytes()).unwrap();
+
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    let h1 = cache.load_image_async("ice.png");
+    let h2 = cache.load_image_async("ice.png");
+    let bad = cache.load_image_async("broken.png");
+    let gone = cache.load_image_async("missing.png");
+    assert(h1 == h2);
+    assert_eq(cache.pending_count(), 3);
+
+    // filed without a GPU
+    // up to ten seconds: the loading thread may wait its turn on a busy machine
+    let mut spins = 0;
+    while cache.pending_count() > 0 && spins < 2000 {
+        let _ = cache.poll_images();
+        if cache.pending_count() > 0 {
+            sdl3::delay(5);
+        }
+        spins += 1;
+    }
+    assert_eq(cache.pending_count(), 0);
+    match cache.image_state(h1) {
+        LoadState::Ready => {}
+        _ => panic("expected Ready after polling"),
+    }
+    let img = cache.get_image(h1).unwrap();
+    assert_eq((img.width, img.height, img.get(5, 2).b), (6, 3, 3));
+    match (cache.image_state(bad), cache.image_state(gone)) {
+        (LoadState::Failed(a), LoadState::Failed(b)) => assert(a.as_str().contains("broken.png") && b.as_str().contains("missing.png")),
+        _ => panic("expected both to fail"),
+    }
+    assert(cache.get_image(bad).is_none());
+
+    // the synchronous call finds the cached image, and a pending one through poll
+    let again = cache.image("ice.png").unwrap();
+    assert(again == h1);
+    let other = cache.load_image_async("ice.png");
+    assert(other == h1);
+    Image::filled(2, 2, Color::rgba(9, 9, 9, 255)).save_png(format("{}/b.png", dir).as_str()).unwrap();
+    let b = cache.load_image_async("b.png");
+    let b_now = cache.image("b.png").unwrap();
+    assert(b == b_now);
+    assert_eq(cache.get_image(b).unwrap().width, 2);
+    poll_until_done(&mut cache, &gpu);
+    assert_eq(cache.get_image(b).unwrap().width, 2);
+
+    cache.unload_all();
+    match cache.image_state(h1) {
+        LoadState::Unloaded => {}
+        _ => panic("expected Unloaded"),
+    }
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn an_unloaded_image_is_gone_and_loads_anew() {
+    let dir = make_temp_dir("unload_image");
+    Image::filled(4, 2, Color::rgba(5, 6, 7, 255)).save_png(format("{}/ice.png", dir).as_str()).unwrap();
+    let mut cache = AssetCache::new(Source::dir(dir.as_str()));
+    let h = cache.image("ice.png").unwrap();
+    assert_eq(cache.get_image(h).unwrap().width, 4);
+    cache.unload_image(h);
+    assert(cache.get_image(h).is_none());
+    match cache.image_state(h) {
+        LoadState::Unloaded => {}
+        _ => panic("expected Unloaded"),
+    }
+    // unloading twice, or a stale handle, does nothing
+    cache.unload_image(h);
+    let again = cache.image("ice.png").unwrap();
+    assert(again != h);
+    assert_eq(cache.get_image(again).unwrap().height, 2);
+
+    // one still decoding is dropped when it is done
+    let pending = cache.load_image_async("ice.png");
+    let fresh = if pending == again {
+        cache.unload_image(again);
+        cache.load_image_async("ice.png")
+    } else { pending };
+    cache.unload_image(fresh);
+    assert_eq(cache.pending_count(), 0);
+    let mut spins = 0;
+    while spins < 40 {
+        let _ = cache.poll_images();
+        sdl3::delay(5);
+        spins += 1;
+    }
+    assert(cache.get_image(fresh).is_none());
+    let _ = fs::remove_dir_all(dir.as_str());
+}

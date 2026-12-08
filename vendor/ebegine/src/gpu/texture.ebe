@@ -1,0 +1,615 @@
+//! Textures, their views and samplers; writing texels and reading them back.
+
+use core::Cell;
+use wgpu;
+use ebegine::kit::LoadTimer;
+
+/// The shape of a texture.
+#[copy]
+pub enum TextureKind {
+    /// One image.
+    D2,
+    /// Several images of one size, picked by a layer number in the shader.
+    Array,
+    /// Six images that are the faces of a cube, sampled by a direction.
+    Cube,
+    /// A block of texels sampled by a place in three directions (`texture_3d`): tables of
+    /// colours, fog, light kept in a grid. Its depth is the [TextureDesc::layers], and each
+    /// smaller level is half as deep too.
+    D3,
+    /// Several cubes, picked by a number in the shader (`texture_cube_array`), six layers
+    /// each. Only where [Caps::cube_arrays] says so.
+    CubeArray,
+}
+
+impl TextureKind {
+    fn raw(self) -> wgpu::TextureViewDimension {
+        match self {
+            TextureKind::D2 => wgpu::TextureViewDimension::D2,
+            TextureKind::Array => wgpu::TextureViewDimension::D2Array,
+            TextureKind::Cube => wgpu::TextureViewDimension::Cube,
+            TextureKind::D3 => wgpu::TextureViewDimension::D3,
+            TextureKind::CubeArray => wgpu::TextureViewDimension::CubeArray,
+        }
+    }
+}
+
+/// What [Gpu::texture] makes. Texels can always be written; the flags say what else the
+/// texture is for.
+pub struct TextureDesc {
+    /// A name for error messages and GPU debuggers.
+    pub label: str,
+    /// The width in texels.
+    pub width: u32,
+    /// The height in texels.
+    pub height: u32,
+    /// How many images: 1, the layers of an array, 6 for a cube, 6 for each cube of an
+    /// array of them; for [TextureKind::D3], the depth in texels.
+    pub layers: u32,
+    /// How many mip levels, the full size counted.
+    pub mips: u32,
+    /// Samples per texel: 1, or 4 for a multisampled target (which cannot be sampled).
+    pub samples: u32,
+    /// What a texel holds.
+    pub format: Format,
+    /// The shape.
+    pub kind: TextureKind,
+    /// Shaders read it.
+    pub sampled: bool,
+    /// Passes draw to it.
+    pub target: bool,
+    /// It can be read back ([Gpu::read_texture]) and copied from.
+    pub readable: bool,
+    /// Compute shaders write it ([LayoutEntry::StorageTexture]). Only where
+    /// [Gpu::supports] says so for its format.
+    pub storage: bool,
+}
+
+impl TextureDesc {
+    /// An image for shaders to read: one level, one layer.
+    pub fn new(width: u32, height: u32, format: Format) -> TextureDesc {
+        TextureDesc { label: "", width, height, layers: 1, mips: 1, samples: 1, format, kind: TextureKind::D2, sampled: true, target: false, readable: false, storage: false }
+    }
+
+    /// A block of texels for shaders to read, `depth` texels deep.
+    pub fn volume(width: u32, height: u32, depth: u32, format: Format) -> TextureDesc {
+        TextureDesc { layers: depth, kind: TextureKind::D3, ..TextureDesc::new(width, height, format) }
+    }
+
+    /// An image that compute shaders write and other shaders read, which can be read back.
+    pub fn storage(width: u32, height: u32, format: Format) -> TextureDesc {
+        TextureDesc { storage: true, readable: true, ..TextureDesc::new(width, height, format) }
+    }
+
+    /// An image to draw to, which shaders can read afterwards and, unless it is depth, which
+    /// can be read back.
+    pub fn target(width: u32, height: u32, format: Format) -> TextureDesc {
+        TextureDesc { target: true, readable: !format.is_depth(), ..TextureDesc::new(width, height, format) }
+    }
+
+    /// The depth target of a pass, which nothing reads afterwards.
+    pub fn depth(width: u32, height: u32) -> TextureDesc {
+        TextureDesc { target: true, sampled: false, ..TextureDesc::new(width, height, Format::Depth24) }
+    }
+
+    /// A depth-stencil target ([Format::Depth24Stencil8]) for passes that use stencil tests
+    /// or masking.
+    pub fn depth_stencil(width: u32, height: u32) -> TextureDesc {
+        TextureDesc { target: true, sampled: false, ..TextureDesc::new(width, height, Format::Depth24Stencil8) }
+    }
+
+    /// A target of several samples per texel, to resolve into another texture
+    /// ([ColorAttachment::resolved]).
+    pub fn multisampled(width: u32, height: u32, format: Format, samples: u32) -> TextureDesc {
+        TextureDesc { samples, sampled: false, target: true, ..TextureDesc::new(width, height, format) }
+    }
+}
+
+/// How many levels a full mip chain of this size has.
+pub fn mip_count(width: u32, height: u32) -> u32 {
+    let mut size = if width > height { width } else { height };
+    let mut levels = 1;
+    while size > 1 {
+        size = size / 2;
+        levels += 1;
+    }
+    levels
+}
+
+/// The number the next view gets ([TextureView::id]).
+#[thread_local]
+static NEXT_VIEW: Cell<u64> = Cell::new(1);
+
+fn next_view_id() -> u64 {
+    let id = NEXT_VIEW.get();
+    NEXT_VIEW.set(id + 1);
+    id
+}
+
+/// Which part of a texture [Texture::view_of] shows, and as what shape.
+#[copy]
+pub struct ViewDesc {
+    /// The shape the shader sees: one image of an array as [TextureKind::D2], a cube of an
+    /// array of cubes as [TextureKind::Cube], or the texture's own.
+    pub kind: TextureKind,
+    /// The first level shown.
+    pub first_mip: u32,
+    /// How many levels; 0 for all the rest.
+    pub mips: u32,
+    /// The first image shown.
+    pub first_layer: u32,
+    /// How many images; 0 for all the rest.
+    pub layers: u32,
+}
+
+impl ViewDesc {
+    /// All of a texture, seen as `kind`.
+    pub fn new(kind: TextureKind) -> ViewDesc {
+        ViewDesc { kind, first_mip: 0, mips: 0, first_layer: 0, layers: 0 }
+    }
+
+    /// One level of all the images: what a compute shader writes, or what a pass that
+    /// makes a level out of the one above reads.
+    pub fn level(kind: TextureKind, mip: u32) -> ViewDesc {
+        ViewDesc { first_mip: mip, mips: 1, ..ViewDesc::new(kind) }
+    }
+}
+
+/// Part of a texture as a pass or a shader sees it: all of it, or one image of one level.
+pub struct TextureView {
+    raw: wgpu::TextureView,
+    id: u64,
+    format: Format,
+    width: u32,
+    height: u32,
+    samples: u32,
+}
+
+impl TextureView {
+    /// A view over a wgpu view, with a number of its own.
+    fn over(raw: wgpu::TextureView, format: Format, width: u32, height: u32, samples: u32) -> TextureView {
+        TextureView { raw, id: next_view_id(), format, width, height, samples }
+    }
+
+    /// A number no other view has had, the same for the copies of this one: what a batch
+    /// tells textures apart by.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// What a texel holds.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// The width in texels, of the level viewed.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height in texels, of the level viewed.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Samples per texel.
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// The wgpu view itself. Not portable.
+    pub fn raw(&self) -> &wgpu::TextureView {
+        &self.raw
+    }
+}
+
+/// Texels on the GPU.
+pub struct Texture {
+    raw: wgpu::Texture,
+    view: TextureView,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u32,
+    samples: u32,
+    format: Format,
+    kind: TextureKind,
+}
+
+/// The size of a level of a texture whose full size is `size`.
+fn level_size(size: u32, mip: u32) -> u32 {
+    let scaled = size >> mip;
+    if scaled == 0 { 1 } else { scaled }
+}
+
+impl Texture {
+    /// The width of the full size, in texels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height of the full size, in texels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// How many images it has.
+    pub fn layers(&self) -> u32 {
+        self.layers
+    }
+
+    /// How many mip levels it has.
+    pub fn mips(&self) -> u32 {
+        self.mips
+    }
+
+    /// Samples per texel.
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// What a texel holds.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// The shape.
+    pub fn kind(&self) -> TextureKind {
+        self.kind
+    }
+
+    /// The whole texture, as shaders read it and, for one image, as passes draw to it.
+    pub fn view(&self) -> &TextureView {
+        &self.view
+    }
+
+    /// One image of one level, to draw to or to read: a face of a cube, a layer of an array,
+    /// a smaller level.
+    pub fn layer_view(&self, layer: u32, mip: u32) -> TextureView {
+        let raw = self.raw.create_view(&wgpu::TextureViewDescriptor {
+            dimension: wgpu::TextureViewDimension::D2,
+            base_mip_level: mip,
+            mip_level_count: 1,
+            base_array_layer: layer,
+            array_layer_count: 1,
+            ..wgpu::TextureViewDescriptor::new()
+        });
+        TextureView::over(raw, self.format, level_size(self.width, mip), level_size(self.height, mip), self.samples)
+    }
+
+    /// A part of the texture, as `desc` says: a range of levels, a range of images, seen as
+    /// another shape. Its width and height are those of its first level.
+    pub fn view_of(&self, desc: &ViewDesc) -> TextureView {
+        let raw = self.raw.create_view(&wgpu::TextureViewDescriptor {
+            dimension: desc.kind.raw(),
+            base_mip_level: desc.first_mip,
+            mip_level_count: if desc.mips == 0 { wgpu::MIP_LEVEL_COUNT_UNDEFINED } else { desc.mips },
+            base_array_layer: desc.first_layer,
+            array_layer_count: if desc.layers == 0 { wgpu::ARRAY_LAYER_COUNT_UNDEFINED } else { desc.layers },
+            ..wgpu::TextureViewDescriptor::new()
+        });
+        TextureView::over(raw, self.format, level_size(self.width, desc.first_mip), level_size(self.height, desc.first_mip), self.samples)
+    }
+
+    /// The depth of a level of a [TextureKind::D3] texture, in texels.
+    pub fn depth(&self, mip: u32) -> u32 {
+        level_size(self.layers, mip)
+    }
+
+    /// Frees the texels now, without waiting for the last holder to go.
+    pub fn destroy(&self) {
+        self.raw.destroy();
+    }
+
+    /// The wgpu texture itself. Not portable.
+    pub fn raw(&self) -> &wgpu::Texture {
+        &self.raw
+    }
+}
+
+/// The texture `desc` describes, on `device`.
+fn make_texture(device: &wgpu::Device, desc: &TextureDesc) -> Texture {
+    let mut usage = wgpu::TEXTURE_USAGE_COPY_DST;
+    if desc.sampled {
+        usage = usage | wgpu::TEXTURE_USAGE_TEXTURE_BINDING;
+    }
+    if desc.target {
+        usage = usage | wgpu::TEXTURE_USAGE_RENDER_ATTACHMENT;
+    }
+    if desc.readable {
+        usage = usage | wgpu::TEXTURE_USAGE_COPY_SRC;
+    }
+    if desc.storage {
+        usage = usage | wgpu::TEXTURE_USAGE_STORAGE_BINDING;
+    }
+    let layers = match desc.kind {
+        TextureKind::D2 => 1,
+        TextureKind::Array => desc.layers,
+        TextureKind::Cube => 6,
+        TextureKind::D3 => desc.layers,
+        TextureKind::CubeArray => desc.layers,
+    };
+    let dimension = match desc.kind {
+        TextureKind::D3 => wgpu::TextureDimension::D3,
+        _ => wgpu::TextureDimension::D2,
+    };
+    let raw = device.create_texture(&wgpu::TextureDescriptor {
+        label: desc.label,
+        size: wgpu::Extent3d::layers(desc.width, desc.height, layers),
+        mip_level_count: desc.mips,
+        sample_count: desc.samples,
+        dimension,
+        ..wgpu::TextureDescriptor::new(desc.width, desc.height, desc.format.raw(), usage)
+    });
+    let whole = raw.create_view(&wgpu::TextureViewDescriptor { dimension: desc.kind.raw(), ..wgpu::TextureViewDescriptor::new() });
+    Texture {
+        raw,
+        view: TextureView::over(whole, desc.format, desc.width, desc.height, desc.samples),
+        width: desc.width,
+        height: desc.height,
+        layers,
+        mips: desc.mips,
+        samples: desc.samples,
+        format: desc.format,
+        kind: desc.kind,
+    }
+}
+
+/// How `width` by `height` texels of a format lie in the bytes written, and the size the
+/// copy is given: whole blocks, for a compressed format.
+fn copy_shape(format: Format, width: u32, height: u32) -> (wgpu::TexelCopyBufferLayout, wgpu::Extent3d) {
+    let (block_width, block_height, bytes) = format.block();
+    let across = (width + block_width - 1) / block_width;
+    let down = (height + block_height - 1) / block_height;
+    let layout = wgpu::TexelCopyBufferLayout { rows_per_image: down, ..wgpu::TexelCopyBufferLayout::new(across * bytes) };
+    (layout, wgpu::Extent3d::new(across * block_width, down * block_height))
+}
+
+fn write_part(queue: &wgpu::Queue, texture: &Texture, layer: u32, mip: u32, x: u32, y: u32, width: u32, height: u32, texels: [u8]) {
+    let to = wgpu::TexelCopyTextureInfo { mip_level: mip, origin: wgpu::Origin3d { x, y, z: layer }, ..wgpu::TexelCopyTextureInfo::new(&texture.raw) };
+    let (layout, size) = copy_shape(texture.format, width, height);
+    queue.write_texture(&to, texels, &layout, size);
+}
+
+/// A share of the device that makes textures and writes their texels, from [Gpu::loader].
+/// A [Gpu] is lent for a call; a loader can be kept, by what fills textures as the game
+/// runs: a font's atlas of glyphs, a stream of tiles.
+pub struct Loader {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl Loader {
+    /// Makes a texture, as [Gpu::texture].
+    pub fn texture(&self, desc: &TextureDesc) -> Texture {
+        make_texture(&self.device, desc)
+    }
+
+    /// Writes a rectangle of one image of one level, as [Gpu::write_texture_part].
+    pub fn write_texture_part(&self, texture: &Texture, layer: u32, mip: u32, x: u32, y: u32, width: u32, height: u32, texels: [u8]) {
+        write_part(&self.queue, texture, layer, mip, x, y, width, height, texels);
+    }
+}
+
+impl Gpu {
+    /// Makes a texture. Its texels are zero until written or drawn.
+    pub fn texture(&self, desc: &TextureDesc) -> Texture {
+        make_texture(&self.device, desc)
+    }
+
+    /// A texture of an image in memory: `rgba` is four bytes a texel, rows from the top.
+    /// `srgb` says the bytes are sRGB colours (pictures are; normal maps and masks are not).
+    /// With `mips` the smaller levels are made too.
+    pub fn texture_from_rgba(&self, label: str, width: u32, height: u32, rgba: [u8], srgb: bool, mips: bool) -> Texture {
+        let timer = LoadTimer::start();
+        let format = if srgb { Format::Rgba8Srgb } else { Format::Rgba8 };
+        let levels = if mips { mip_count(width, height) } else { 1 };
+        let texture = self.texture(&TextureDesc { label, mips: levels, target: mips, ..TextureDesc::new(width, height, format) });
+        self.write_texture(&texture, 0, 0, rgba);
+        if mips {
+            self.generate_mips(&texture);
+        }
+        timer.done("upload", label);
+        texture
+    }
+
+    /// Writes one image of one level: `texels` is the whole of it, rows from the top, each
+    /// texel [Format::bytes_per_texel] bytes. For a compressed format they are its blocks,
+    /// rows of blocks from the top ([Format::block]), the last ones whole even where the
+    /// level ends inside them. For a [TextureKind::D3] texture `layer` is the depth of the
+    /// slice written.
+    pub fn write_texture(&self, texture: &Texture, layer: u32, mip: u32, texels: [u8]) {
+        write_part(&self.queue, texture, layer, mip, 0, 0, level_size(texture.width, mip), level_size(texture.height, mip), texels);
+    }
+
+    /// Writes a rectangle of one image of one level: `texels` is `width` by `height` texels,
+    /// rows from the top, and goes with its corner at `x`, `y`. For an atlas that fills up
+    /// a piece at a time.
+    pub fn write_texture_part(&self, texture: &Texture, layer: u32, mip: u32, x: u32, y: u32, width: u32, height: u32, texels: [u8]) {
+        write_part(&self.queue, texture, layer, mip, x, y, width, height, texels);
+    }
+
+    /// A share of the device that can be kept, for what makes and fills textures while
+    /// the game runs.
+    pub fn loader(&self) -> Loader {
+        Loader { device: self.device.clone(), queue: self.queue.clone() }
+    }
+
+    /// The texels of one image of one level of a [TextureDesc::readable] texture, rows from
+    /// the top, once the GPU has drawn what was submitted. This waits for the GPU, so it is
+    /// for screenshots, tools and tests, not for every frame.
+    pub fn read_texture(&self, texture: &Texture, layer: u32, mip: u32) -> Result<Vec<u8>, Error> {
+        let (width, height) = (level_size(texture.width, mip), level_size(texture.height, mip));
+        let row = width * texture.format.bytes_per_texel();
+        // a row in a copy starts at a multiple of 256 bytes
+        let padded = (row + 255) / 256 * 256;
+        let size = (padded * height) as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor::new(size, wgpu::BUFFER_USAGE_MAP_READ | wgpu::BUFFER_USAGE_COPY_DST));
+        let encoder = self.device.create_command_encoder("read back");
+        let from = wgpu::TexelCopyTextureInfo { mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, ..wgpu::TexelCopyTextureInfo::new(&texture.raw) };
+        encoder.copy_texture_to_buffer(&from, &wgpu::TexelCopyBufferInfo::new(&buffer, padded), wgpu::Extent3d::new(width, height));
+        self.queue.submit(encoder.finish());
+        match buffer.map(&self.device, wgpu::MAP_MODE_READ, 0, size) {
+            Ok(_) => {}
+            Err(error) => return Err(Error::Read(String::from(error.message()))),
+        }
+        let mapped = buffer.mapped_range(0, size);
+        let mut texels: Vec<u8> = Vec::with_capacity((row * height) as usize);
+        let mut y = 0;
+        while y < height {
+            let start = (y * padded) as usize;
+            texels.extend_from_slice(mapped[start..start + row as usize]);
+            y += 1;
+        }
+        buffer.unmap();
+        Ok(texels)
+    }
+
+    /// Makes a sampler.
+    pub fn sampler(&self, desc: &SamplerDesc) -> Sampler {
+        let addr_u = desc.address.raw();
+        let addr_v = match desc.address_v {
+            Some(a) => a.raw(),
+            None => addr_u,
+        };
+        let addr_w = match desc.address_w {
+            Some(a) => a.raw(),
+            None => addr_u,
+        };
+        let mag = match desc.mag_filter {
+            Some(f) => f.raw(),
+            None => desc.filter.raw(),
+        };
+        let compare = match desc.compare {
+            Some(compare) => compare.raw(),
+            None => wgpu::CompareFunction::Undefined,
+        };
+        let raw = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: desc.label,
+            address_mode_u: addr_u,
+            address_mode_v: addr_v,
+            address_mode_w: addr_w,
+            mag_filter: mag,
+            min_filter: desc.filter.raw(),
+            mipmap_filter: desc.mip_filter.raw_mip(),
+            lod_min_clamp: desc.lod_min,
+            lod_max_clamp: desc.lod_max,
+            compare,
+            max_anisotropy: desc.anisotropy,
+            ..wgpu::SamplerDescriptor::new()
+        });
+        Sampler { raw, id: next_view_id() }
+    }
+}
+
+/// What [Gpu::sampler] makes: how shaders read textures through it.
+pub struct SamplerDesc {
+    /// A name for error messages and GPU debuggers.
+    pub label: str,
+    /// How it reads between texels (minification, and magnification unless [SamplerDesc::mag_filter]
+    /// overrides it).
+    pub filter: Filter,
+    /// Optional magnification filter when different from [SamplerDesc::filter] (e.g. linear
+    /// minification with nearest magnification for crisp pixel art).
+    pub mag_filter: Option<Filter>,
+    /// How it reads between mip levels.
+    pub mip_filter: Filter,
+    /// What it gives outside 0..1 along U (and V/W unless overridden).
+    pub address: Address,
+    /// Optional addressing mode along V when different from [SamplerDesc::address].
+    pub address_v: Option<Address>,
+    /// Optional addressing mode along W (3D textures) when different from [SamplerDesc::address].
+    pub address_w: Option<Address>,
+    /// Minimum mip level clamped to (0 is full resolution).
+    pub lod_min: f32,
+    /// Maximum mip level clamped to.
+    pub lod_max: f32,
+    /// For a shadow sampler: the test of the reference depth against the texture's. A
+    /// sampler with one is bound where the shader has a `sampler_comparison`.
+    pub compare: Option<Compare>,
+    /// How many samples it may take along a slanted surface: 1 for none, up to 16. More
+    /// than 1 needs linear filters.
+    pub anisotropy: u16,
+}
+
+/// How many samples [SamplerDesc::surface] takes along a slanted surface at most.
+pub const SURFACE_ANISOTROPY: u16 = 8;
+
+impl SamplerDesc {
+    /// The nearest texel, clamped to the edge: pixel art, data.
+    pub fn nearest() -> SamplerDesc {
+        SamplerDesc {
+            label: "",
+            filter: Filter::Nearest,
+            mag_filter: None,
+            mip_filter: Filter::Nearest,
+            address: Address::Clamp,
+            address_v: None,
+            address_w: None,
+            lod_min: 0.0,
+            lod_max: 32.0,
+            compare: None,
+            anisotropy: 1,
+        }
+    }
+
+    /// Blended between texels and levels, clamped to the edge.
+    pub fn linear() -> SamplerDesc {
+        SamplerDesc { filter: Filter::Linear, mip_filter: Filter::Linear, ..SamplerDesc::nearest() }
+    }
+
+    /// Blended between texels and levels, repeating: tiled surfaces.
+    pub fn repeat() -> SamplerDesc {
+        SamplerDesc { address: Address::Repeat, ..SamplerDesc::linear() }
+    }
+
+    /// For the textures of surfaces: blended, repeating, and taking up to 8 samples along
+    /// a surface seen at a slant, so that a floor stays sharp far off. What models read
+    /// their textures through.
+    pub fn surface() -> SamplerDesc {
+        SamplerDesc { anisotropy: SURFACE_ANISOTROPY, ..SamplerDesc::repeat() }
+    }
+
+    /// A shadow sampler: gives how much of the texels around pass `reference <= depth`.
+    pub fn shadow() -> SamplerDesc {
+        SamplerDesc { filter: Filter::Linear, compare: Some(Compare::LessEqual), ..SamplerDesc::nearest() }
+    }
+
+    /// Overrides the magnification filter independently of [SamplerDesc::filter].
+    pub fn with_mag_filter(self, mag: Filter) -> SamplerDesc {
+        SamplerDesc { mag_filter: Some(mag), ..self }
+    }
+
+    /// Sets independent addressing modes for U and V.
+    pub fn with_address_uv(self, u: Address, v: Address) -> SamplerDesc {
+        SamplerDesc { address: u, address_v: Some(v), ..self }
+    }
+
+    /// Sets independent addressing modes for U, V and W.
+    pub fn with_address_uvw(self, u: Address, v: Address, w: Address) -> SamplerDesc {
+        SamplerDesc { address: u, address_v: Some(v), address_w: Some(w), ..self }
+    }
+
+    /// Clamps mip level selection to `min..=max`.
+    pub fn with_lod_clamp(self, min: f32, max: f32) -> SamplerDesc {
+        SamplerDesc { lod_min: min, lod_max: max, ..self }
+    }
+}
+
+/// How shaders read a texture: the filter, the wrapping, a comparison.
+pub struct Sampler {
+    raw: wgpu::Sampler,
+    id: u64,
+}
+
+impl Sampler {
+    /// A number no other sampler has had, the same for the copies of this one.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The wgpu sampler itself. Not portable.
+    pub fn raw(&self) -> &wgpu::Sampler {
+        &self.raw
+    }
+}

@@ -238,14 +238,30 @@ pub fn format(root: &SyntaxNode) -> String {
         multiline[close] = spans_lines;
     }
 
+    // A multi-line group hangs when its contents start on the line of its opening bracket
+    // (`f(a,` then `b)`); otherwise the line breaks right after the bracket. A brace that
+    // spans lines always breaks after itself.
+    let mut hangs = vec![false; n];
+    for open in 0..n {
+        if multiline[open] && toks[open].kind != L_BRACE && open + 1 < n {
+            let first = &toks[open + 1];
+            hangs[open] = first.newlines == 0 && !is_line_comment(first);
+        }
+    }
+
     let mut out = String::new();
-    // open multi-line groups; each adds one level of indentation
-    let mut open_groups: Vec<bool> = Vec::new();
+    // Open groups and, for one that spans lines, the indentation of the line it opens on
+    // and whether it hangs. Its contents go one level past that line and its closing
+    // bracket back to it, so groups that open on the same line add one level between them,
+    // not one each: `add("move", |w| {` indents the body of the closure once, as rustfmt
+    // does. A line that continues an expression goes one level further, unless the group
+    // hangs: then the expression began on the line of the bracket, one level already.
+    let mut open_groups: Vec<Option<(usize, bool)>> = Vec::new();
+    // the indentation of the line being written
+    let mut line_level = 0;
     for i in 0..n {
         let t = &toks[i];
-        if is_close(t.kind) {
-            open_groups.pop();
-        }
+        let closed = if is_close(t.kind) { open_groups.pop().flatten() } else { None };
         if i > 0 {
             let p = &toks[i - 1];
             let trailing_comment = t.kind == COMMENT && t.newlines == 0;
@@ -279,7 +295,13 @@ pub fn format(root: &SyntaxNode) -> String {
                     || is_close(t.kind)
                     || t.kind == L_BRACE
                     || t.starts_unit);
-                let level = open_groups.iter().filter(|m| **m).count() + continuation as usize;
+                let level = match (closed, open_groups.iter().rev().find_map(|g| *g)) {
+                    (Some((opened_at, _)), _) => opened_at,
+                    (None, Some((opened_at, true))) => opened_at + 1,
+                    (None, Some((opened_at, false))) => opened_at + 1 + continuation as usize,
+                    (None, None) => continuation as usize,
+                };
+                line_level = level;
                 for _ in 0..level {
                     out.push_str(INDENT);
                 }
@@ -289,7 +311,7 @@ pub fn format(root: &SyntaxNode) -> String {
         }
         out.push_str(&t.text);
         if is_open(t.kind) {
-            open_groups.push(multiline[i]);
+            open_groups.push(multiline[i].then_some((line_level, hangs[i])));
         }
     }
     if !out.is_empty() {
@@ -429,8 +451,8 @@ fn total<T: Shape<i32>>(d: &dyn Named, b: Box<dyn Iterator<Item = T>>) -> T::Out
         out
     }
 
-    /// The core library, the vendor packages, the examples, the language tests and the Ebe
-    /// ports of the benchmark projects.
+    /// The core library, the vendor packages with their examples, the examples, the language
+    /// tests and the Ebe ports of the benchmark projects.
     fn shipped_sources() -> Vec<std::path::PathBuf> {
         fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -456,8 +478,10 @@ fn total<T: Shape<i32>>(d: &dyn Named, b: Box<dyn Iterator<Item = T>>) -> T::Out
             projects.sort();
             assert!(!projects.is_empty());
             for project in projects {
-                if project.join("src").is_dir() {
-                    visit(&project.join("src"), &mut files);
+                for part in ["src", "examples"] {
+                    if project.join(part).is_dir() {
+                        visit(&project.join(part), &mut files);
+                    }
                 }
             }
         }
@@ -605,6 +629,93 @@ enum E {
         let expected = "\
 struct S { f: |i32, Option<i32>|, g: |Vec<i32>| -> bool }
 fn h(f: |Option<i32>|) {}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    /// A block closure or a literal passed straight to a call is indented once relative to
+    /// the line holding the call, not once for the parentheses and once more for the block.
+    #[test]
+    fn block_closure_as_the_last_argument() {
+        let src = "\
+fn main() {
+    schedule.add(\"move\", |w| {
+            let x = 1;
+            w.go(x);
+        });
+    world.query::<Pos>().each(|p| {
+        p.x += 1;
+    });
+}
+";
+        let expected = "\
+fn main() {
+    schedule.add(\"move\", |w| {
+        let x = 1;
+        w.go(x);
+    });
+    world.query::<Pos>().each(|p| {
+        p.x += 1;
+    });
+}
+";
+        assert_eq!(fmt(src), expected);
+    }
+
+    #[test]
+    fn block_closure_as_a_middle_argument() {
+        let src = "\
+fn main() {
+    schedule.add(\"spawn\", |w| {
+        w.spawn(Enemy {});
+    }, Stage::Update);
+    schedule.run_if(
+        \"tick\",
+        |w| {
+            w.tick();
+        },
+        every(2),
+    );
+}
+";
+        assert_eq!(fmt(src), src);
+    }
+
+    #[test]
+    fn multiline_literal_arguments() {
+        let src = "\
+fn main() {
+    w.insert(e, Pos {
+            x: 1.0,
+            y: 2.0,
+        });
+    w.insert(e, (
+        Pos { x: 1.0, y: 2.0 },
+        Vel { x: 0.0, y: 0.0 },
+    ));
+    let s = make()
+        .with(Config {
+            name: \"a\",
+        })
+        .build();
+}
+";
+        let expected = "\
+fn main() {
+    w.insert(e, Pos {
+        x: 1.0,
+        y: 2.0,
+    });
+    w.insert(e, (
+        Pos { x: 1.0, y: 2.0 },
+        Vel { x: 0.0, y: 0.0 },
+    ));
+    let s = make()
+        .with(Config {
+            name: \"a\",
+        })
+        .build();
+}
 ";
         assert_eq!(fmt(src), expected);
     }

@@ -394,6 +394,7 @@ mod tests {
                 cell("ebe-cranelift", "cold", &[0.5, 0.4, 0.6]),
                 cell("cargo-dev", "cold", &[1.0, 1.0, 1.0]),
                 cell("cargo-dev-nodebug", "cold", &[0.25]),
+                cell("ebe-cranelift-nodebug", "cold", &[0.5]),
             ],
         }
     }
@@ -413,7 +414,7 @@ mod tests {
         let report = report();
         let speedups = report.speedups("cold");
         let names: Vec<_> = speedups.iter().map(|s| s.pairing).collect();
-        assert_eq!(names, ["Cranelift : dev-nodebug", "Cranelift : dev"]);
+        assert_eq!(names, ["Cranelift nodebug : dev-nodebug", "Cranelift : dev"]);
         assert_eq!(speedups[0].per_project, [Some(0.5)]);
         assert_eq!(speedups[1].per_project, [Some(2.0)]);
         assert!((speedups[1].mean.unwrap() - 2.0).abs() < 1e-9);
@@ -423,7 +424,7 @@ mod tests {
     #[test]
     fn the_page_shows_medians_sizes_and_failures() {
         let page = report().markdown();
-        assert!(page.contains("| `hello` | 500 ms | 250 ms | 1.00 s |"), "{page}");
+        assert!(page.contains("| `hello` | 500 ms | 500 ms | 250 ms | 1.00 s |"), "{page}");
         assert!(page.contains("| `hello` | 0.50× | 2.00× |"), "{page}");
         assert!(page.contains("| `hello` | 40 KiB |"), "{page}");
         assert!(page.contains("- `hello` with `cargo-release`: it broke\n"), "{page}");

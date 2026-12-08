@@ -1,0 +1,272 @@
+//! A textured cube that turns: the least a program on the ebegine engine does. The app gives
+//! the window and the frame loop, the GPU layer the texture, the buffers and the pipeline,
+//! and the shader is put together from two modules. The same source runs in a browser
+//! (`ebe build --example cube --target wasm32-emscripten`).
+//!
+//!   ebegine-cube                      open the window (Escape quits, F toggles fullscreen;
+//!                                     the mouse's button or a finger turns the cube)
+//!   ebegine-cube --frames 60          draw 60 frames and quit
+//!   ebegine-cube --still              do not turn: every frame is the same
+//!   ebegine-cube --headless           no window: draw to a texture
+//!   ebegine-cube --screenshot a.png   save the third frame
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BufferKind, ColorAttachment, ColorTarget, DepthAttachment, DepthState, IndexFormat, LayoutEntry, PassDesc, PipelineDesc, SamplerDesc, Texture, TextureDesc, VertexAttr, VertexFormat, VertexLayout};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::shader::Library;
+use sdl3;
+use sdl3::Event;
+
+/// How much light a surface gets, for any shader that imports it.
+const LIGHTING: str = "
+// The share of the light a surface facing `normal` gets from the direction `to_light`,
+// with a little from everywhere.
+fn lit(normal: vec3f, to_light: vec3f) -> f32 {
+    let direct = max(dot(normalize(normal), normalize(to_light)), 0.0);
+    return AMBIENT + (1.0 - AMBIENT) * direct;
+}
+";
+
+const CUBE: str = "
+#import lighting
+
+struct Scene {
+    clip_from_local: mat4x4f,
+    world_from_local: mat4x4f,
+    to_light: vec4f,
+}
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(0) @binding(1) var checker: texture_2d<f32>;
+@group(0) @binding(2) var checker_sampler: sampler;
+
+struct Out {
+    @builtin(position) at: vec4f,
+    @location(0) normal: vec3f,
+    @location(1) uv: vec2f,
+}
+
+@vertex fn vs(@location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f) -> Out {
+    var out: Out;
+    out.at = scene.clip_from_local * vec4f(at, 1.0);
+    out.normal = (scene.world_from_local * vec4f(normal, 0.0)).xyz;
+    out.uv = uv;
+    return out;
+}
+
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+    let color = textureSample(checker, checker_sampler, in.uv).rgb;
+    return vec4f(color * lit(in.normal, scene.to_light.xyz), 1.0);
+}
+";
+
+/// The cube's 24 vertices (a place, a normal and texture coordinates each: every face has
+/// its own four, since the normals differ) and the 36 indices of its 12 triangles.
+fn cube() -> (Vec<f32>, Vec<u16>) {
+    // each face: its normal, and the two directions its square runs along
+    let faces = [
+        (Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(0.0, 0.0, -1.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+    ];
+    let corners = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let mut vertices: Vec<f32> = Vec::new();
+    let mut indices: Vec<u16> = Vec::new();
+    let mut first = 0u16;
+    for face in faces.as_slice().iter() {
+        let (normal, right, up) = *face;
+        for corner in corners.as_slice().iter() {
+            let (x, y) = *corner;
+            let at = normal + right * x + up * y;
+            vertices.push(at.x);
+            vertices.push(at.y);
+            vertices.push(at.z);
+            vertices.push(normal.x);
+            vertices.push(normal.y);
+            vertices.push(normal.z);
+            vertices.push((x + 1.0) * 0.5);
+            vertices.push((1.0 - y) * 0.5);
+        }
+        for index in [0u16, 1, 2, 0, 2, 3].as_slice().iter() {
+            indices.push(first + *index);
+        }
+        first += 4;
+    }
+    (vertices, indices)
+}
+
+/// A checkerboard of 8 by 8 squares, 64 texels across, as sRGB bytes.
+fn checker() -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let light = (x / 8 + y / 8) % 2 == 0;
+            texels.push(if light { 240 } else { 255 });
+            texels.push(if light { 240 } else { 140 });
+            texels.push(if light { 235 } else { 20 });
+            texels.push(255);
+        }
+    }
+    texels
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine cube", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+
+    let mut library = Library::new();
+    library.add("lighting", LIGHTING);
+    library.add("cube", CUBE);
+    let shader = library.build(app.gpu(), "cube", ["AMBIENT=0.25"].as_slice()).map_err(|e| String::from(e.message()))?;
+
+    let (corners, triangles) = cube();
+    let vertices = app.gpu().buffer_with("cube vertices", BufferKind::Vertex, gpu::bytes_of(corners.as_slice()));
+    let indices = app.gpu().buffer_with("cube indices", BufferKind::Index, gpu::bytes_of(triangles.as_slice()));
+    let uniforms = app.gpu().buffer("scene", BufferKind::Uniform, 144);
+    let image = app.gpu().texture_from_rgba("checker", 64, 64, checker().as_slice(), true, true);
+    let sampler = app.gpu().sampler(&SamplerDesc { anisotropy: 8, ..SamplerDesc::repeat() });
+
+    let layout = app.gpu().bind_layout("scene", [LayoutEntry::uniform(0, gpu::BOTH), LayoutEntry::texture(1, 2)].as_slice());
+    let group = app.gpu().bind_group("scene", &layout, [Bind::uniform(0, &uniforms), Bind::texture(1, image.view(), 2, &sampler)].as_slice());
+    let attrs = [VertexAttr::new(0, VertexFormat::F32x3, 0), VertexAttr::new(1, VertexFormat::F32x3, 12), VertexAttr::new(2, VertexFormat::F32x2, 24)];
+    let pipeline = app
+        .gpu()
+        .pipeline(&PipelineDesc {
+            label: "cube",
+            depth: Some(DepthState::new(gpu::Format::Depth24)),
+            ..PipelineDesc::new(&shader, [&layout].as_slice(), [VertexLayout::new(32, attrs.as_slice())].as_slice(), [ColorTarget::new(app.format())].as_slice())
+        })
+        .map_err(|e| String::from(e.message()))?;
+
+    let mut depth: Option<Texture> = None;
+    let mut drawn = 0u64;
+    let mut pointer = Input::new();
+    let (mut spun, mut turned) = (0.0f32, Vec2::new(0.0, 0.0));
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        for event in app.events().iter() {
+            match event {
+                Event::KeyDown { key, repeat, .. } => {
+                    if *key == sdl3::KEY_ESCAPE {
+                        app.quit();
+                    } else if *key == sdl3::KEY_F && !*repeat {
+                        app.set_fullscreen(!app.is_fullscreen());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // a depth texture of the frame's size, made again when the window's changed
+        let fits = match &depth {
+            Some(texture) => texture.width() == frame.width() && texture.height() == frame.height(),
+            None => false,
+        };
+        if !fits {
+            depth = Some(app.gpu().texture(&TextureDesc::depth(frame.width(), frame.height())));
+        }
+
+        // the cube turns by itself, and under the mouse's button or a finger it is turned
+        // by hand: SDL tells the first finger of a touch screen as the mouse
+        pointer.update(&app);
+        if pointer.mouse_down(input::MOUSE_BUTTON_LEFT) {
+            if !pointer.mouse_pressed(input::MOUSE_BUTTON_LEFT) {
+                let moved = pointer.mouse_delta() * (4.0 / frame.height() as f32);
+                turned = turned + Vec2::new(moved.x, moved.y);
+            }
+        } else if !options.still {
+            spun += frame.dt;
+        }
+        let angle = if options.still { 0.6 } else { spun };
+        let world_from_local = Mat4::from_rotation_y(angle + turned.x) * Mat4::from_rotation_x(angle * 0.7 + 0.4 + turned.y);
+        let view_from_world = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        // as much of the world across a tall frame, a phone held upright, as across a wide one
+        let fov = if frame.aspect() < 1.0 { 2.0 * ((0.4f32).tan() / frame.aspect()).atan() } else { 0.8 };
+        let clip_from_view = Mat4::perspective_rh(fov, frame.aspect(), 0.1, 100.0);
+        let mut scene: Vec<f32> = Vec::new();
+        scene.extend_from_slice((clip_from_view * view_from_world * world_from_local).to_cols_array().as_slice());
+        scene.extend_from_slice(world_from_local.to_cols_array().as_slice());
+        scene.extend_from_slice([0.4f32, 0.8, 0.6, 0.0].as_slice());
+        app.gpu().write_buffer(&uniforms, 0, gpu::bytes_of(scene.as_slice()));
+
+        match &depth {
+            Some(depth) => {
+                let sky = ColorAttachment::clear(frame.view(), Vec4::new(0.02, 0.03, 0.06, 1.0));
+                let pass = frame.encoder().render_pass(&PassDesc::with_depth([sky].as_slice(), DepthAttachment::clear(depth.view())));
+                pass.pipeline(&pipeline);
+                pass.bind(0, &group);
+                pass.vertices(0, &vertices);
+                pass.indices(&indices, IndexFormat::U16);
+                pass.draw_indexed(36, 1);
+            }
+            None => {}
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+
+        drawn += 1;
+        if drawn == 2 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 3 {
+            println("drawing {}x{}, {} errors", width, height, app.gpu().error_count());
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                let (corner, middle) = (image.get(4, 4), image.get(image.width / 2, image.height / 2));
+                println("corner {} {} {}, middle {} {} {}", corner.r, corner.g, corner.b, middle.r, middle.g, middle.b);
+            }
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--frames" && i + 1 < args.len() {
+            options.frames = args[i + 1].as_str().parse_uint().ok();
+            i += 1;
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            options.screenshot = Some(args[i + 1].clone());
+            i += 1;
+        } else if arg == "--still" {
+            options.still = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-cube: {}", why),
+    }
+    println("done");
+}

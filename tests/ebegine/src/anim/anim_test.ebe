@@ -1,0 +1,299 @@
+// Skeletal animation without a GPU: skeletons, clips, poses, masks, layers and bindings.
+
+use core::math3d::{Mat4, Quat, Transform, Vec3, Vec4};
+use ebegine::anim::{Animator, BoneMask, Clip, Keys, Pose, Skeleton, SkinBinding, Track, morph_cycle};
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+fn near3(a: Vec3, b: Vec3) -> bool {
+    (a - b).length() < 1e-3
+}
+
+fn names(list: [str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in list {
+        out.push(String::from(n));
+    }
+    out
+}
+
+/// root → spine → arm → hand, and root → leg; each a unit above its parent, the arm a unit
+/// to the side.
+fn body() -> Skeleton {
+    let up = Transform::from_xyz(0.0, 1.0, 0.0);
+    let side = Transform::from_xyz(1.0, 0.0, 0.0);
+    let rest = [Transform::IDENTITY, up, side, side, Transform::from_xyz(0.0, -1.0, 0.0)];
+    Skeleton::new(names(["root", "spine", "arm", "hand", "leg"].as_slice()), [-1, 0, 1, 2, 0].as_slice().to_vec(), rest.as_slice().to_vec()).unwrap()
+}
+
+/// A clip of `seconds` that turns `bone` a quarter turn about z by its end.
+fn turn(skeleton: &Skeleton, bone: usize, seconds: f32) -> Clip {
+    let rest = skeleton.rest(bone);
+    let q = Quat::from_rotation_z(1.5707964) * rest.rotation;
+    let mut track = Track::new(bone, skeleton.name(bone));
+    let times = [0.0f32, seconds].as_slice().to_vec();
+    let values = [Vec4::new(rest.rotation.x, rest.rotation.y, rest.rotation.z, rest.rotation.w), Vec4::new(q.x, q.y, q.z, q.w)].as_slice().to_vec();
+    track.rotation = Keys::new(times, values, false);
+    let mut tracks: Vec<Track> = Vec::new();
+    tracks.push(track);
+    Clip::new("turn", seconds, tracks)
+}
+
+#[test]
+fn a_skeleton_knows_its_bones() {
+    let s = body();
+    assert_eq(s.len(), 5);
+    assert_eq(s.find("hand"), Some(3));
+    assert_eq(s.parent(3), Some(2));
+    assert_eq(s.parent(0), None);
+    assert(s.is_within(3, 1) && !s.is_within(4, 1));
+    let model = s.rest_model();
+    assert(near3(model[3].translation, Vec3::new(2.0, 1.0, 0.0)));
+    // bound in the rest pose: the skinning matrices of the rest pose do nothing
+    let pose = Pose::new(&s);
+    for m in &pose.matrices(&s) {
+        assert(near3(m.transform_point3(Vec3::new(0.3, 0.2, 0.1)), Vec3::new(0.3, 0.2, 0.1)));
+    }
+    // bones listed children first still come out parents first
+    let rest = [Transform::from_xyz(0.0, 1.0, 0.0), Transform::IDENTITY];
+    let flipped = Skeleton::new(names(["child", "parent"].as_slice()), [1, -1].as_slice().to_vec(), rest.as_slice().to_vec()).unwrap();
+    assert(flipped.order()[0] == 1 && flipped.order()[1] == 0);
+    assert(near3(Pose::new(&flipped).position(0), Vec3::new(0.0, 1.0, 0.0)));
+}
+
+#[test]
+fn a_bad_skeleton_is_refused() {
+    let one = [Transform::IDENTITY].as_slice().to_vec();
+    assert(Skeleton::new(names(["a"].as_slice()), [-1, 0].as_slice().to_vec(), one).is_err());
+    let two = [Transform::IDENTITY, Transform::IDENTITY].as_slice().to_vec();
+    assert(Skeleton::new(names(["a", "b"].as_slice()), [1, 0].as_slice().to_vec(), two).is_err());
+    let two = [Transform::IDENTITY, Transform::IDENTITY].as_slice().to_vec();
+    assert(Skeleton::new(names(["a", "b"].as_slice()), [-1, 7].as_slice().to_vec(), two).is_err());
+}
+
+#[test]
+fn a_clip_turns_a_bone_and_what_hangs_from_it() {
+    let s = body();
+    let clip = turn(&s, 1, 1.0);
+    let mut pose = Pose::new(&s);
+    pose.sample(&clip, 1.0, false);
+    // the spine turned a quarter about z at y=1: the arm's joint swings from +x to +y
+    assert(near3(pose.position(2), Vec3::new(0.0, 2.0, 0.0)));
+    assert(near3(pose.position(3), Vec3::new(0.0, 3.0, 0.0)));
+    assert(near3(pose.position(4), Vec3::new(0.0, -1.0, 0.0)));
+    // halfway, between the keys; a looping clip wraps round
+    pose.sample(&clip, 0.5, false);
+    let half = Quat::from_rotation_z(0.7853982);
+    assert(near3(pose.position(2), Vec3::new(0.0, 1.0, 0.0) + half * Vec3::new(1.0, 0.0, 0.0)));
+    pose.sample(&clip, 1.5, true);
+    assert(near3(pose.position(2), Vec3::new(0.0, 1.0, 0.0) + half * Vec3::new(1.0, 0.0, 0.0)));
+    // the bones the clip does not move are at rest, and half of the way there is half
+    pose.reset();
+    pose.blend_clip(&clip, 1.0, false, 0.5);
+    assert(near3(pose.position(2), Vec3::new(0.0, 1.0, 0.0) + half * Vec3::new(1.0, 0.0, 0.0)));
+}
+
+#[test]
+fn model_space_changes_are_worked_back_to_the_parents() {
+    let s = body();
+    let mut pose = Pose::new(&s);
+    // turning the arm moves the hand, and its place relative to the spine changes
+    pose.rotate_about(2, Quat::from_rotation_z(1.5707964));
+    assert(near3(pose.position(3), Vec3::new(1.0, 2.0, 0.0)));
+    assert(near3(pose.local(3).translation, Vec3::new(1.0, 0.0, 0.0)));
+    // so a later change relative to the parents keeps it
+    pose.set_local(1, Transform::from_xyz(0.0, 2.0, 0.0));
+    assert(near3(pose.position(3), Vec3::new(1.0, 3.0, 0.0)));
+    // a bone set in the model's space leaves its children where they are
+    let hand = pose.position(3);
+    pose.set_bone(2, Transform::from_xyz(5.0, 5.0, 5.0));
+    assert(near3(pose.position(3), hand));
+    assert(near3(pose.local(2).translation, Vec3::new(5.0, 3.0, 5.0)));
+    // and blending to a pose goes bone by bone relative to the parents
+    let rest = Pose::new(&s);
+    pose.blend(&rest, 1.0);
+    assert(near3(pose.position(3), Vec3::new(2.0, 1.0, 0.0)));
+}
+
+#[test]
+fn masks_pick_the_bones_a_layer_moves() {
+    let s = body();
+    let upper = BoneMask::subtree(&s, 1);
+    assert(upper.weight(3) == 1.0 && upper.weight(4) == 0.0 && upper.weight(0) == 0.0);
+    let arm = BoneMask::subtrees(&s, ["arm", "nothing"].as_slice());
+    let chest = upper.minus(&arm);
+    assert(chest.weight(1) == 1.0 && chest.weight(2) == 0.0);
+    assert(upper.inverted().weight(4) == 1.0);
+    assert(BoneMask::bones(&s, ["arm"].as_slice()).weight(3) == 0.0);
+    assert(near(upper.scaled(0.25).weight(2), 0.25));
+    assert(near(BoneMask::none(5).with(4, 0.5).union(&chest).weight(4), 0.5));
+
+    // the arm's turn through a mask of the hand alone moves nothing but the hand
+    let clip = turn(&s, 2, 1.0);
+    let mut pose = Pose::new(&s);
+    pose.blend_clip_masked(&clip, 1.0, false, 1.0, &BoneMask::bones(&s, ["hand"].as_slice()));
+    assert(near3(pose.position(3), Vec3::new(2.0, 1.0, 0.0)));
+    pose.blend_clip_masked(&clip, 1.0, false, 1.0, &arm);
+    assert(near3(pose.position(3), Vec3::new(1.0, 2.0, 0.0)));
+}
+
+#[test]
+fn an_added_clip_adds_its_change() {
+    let s = body();
+    let clip = turn(&s, 1, 1.0);
+    let mut pose = Pose::new(&s);
+    pose.sample(&clip, 1.0, false);
+    // a quarter turn added to a quarter turn is half a turn
+    pose.add_clip(&clip, 1.0, false, 1.0, None);
+    assert(near3(pose.position(2), Vec3::new(-1.0, 1.0, 0.0)));
+    // at the first frame it adds nothing
+    pose.add_clip(&clip, 0.0, false, 1.0, None);
+    assert(near3(pose.position(2), Vec3::new(-1.0, 1.0, 0.0)));
+}
+
+#[test]
+fn layers_fade_in_and_out_over_the_base() {
+    let s = body();
+    let mut clips: Vec<Clip> = Vec::new();
+    clips.push(Clip::new("still", 1.0, Vec::new()));
+    clips.push(turn(&s, 2, 1.0));
+    let mut animator = Animator::new(clips);
+    let arm = animator.add_layer(Some(BoneMask::subtree(&s, 2)), false);
+    assert(animator.layer_finished(arm));
+    let swing = animator.find("turn").unwrap();
+    animator.play_layer(arm, swing, false, 0.25);
+    assert(near(animator.layer_weight(arm), 0.0));
+    animator.update(0.125);
+    assert(near(animator.layer_weight(arm), 0.5));
+    animator.update(0.25);
+    assert(near(animator.layer_weight(arm), 1.0));
+    let mut pose = Pose::new(&s);
+    animator.sample(&mut pose);
+    let (clip, time) = animator.layer_clip(arm).unwrap();
+    assert(clip == swing && near(time, 0.375));
+    // a clip that does not loop fades out as it ends, and the layer then stops
+    animator.update(0.5);
+    assert(animator.layer_weight(arm) < 1.0);
+    animator.update(0.5);
+    assert(animator.layer_finished(arm));
+    assert(animator.layer_clip(arm).is_none());
+    animator.sample(&mut pose);
+    assert(near3(pose.position(3), Vec3::new(2.0, 1.0, 0.0)));
+    // a layer held at a quarter shows a quarter of its clip
+    animator.play_layer(arm, swing, true, 0.0);
+    animator.set_layer_weight(arm, 0.25);
+    animator.set_time(0.0);
+    animator.update(1.0);
+    animator.sample(&mut pose);
+    let (_, t) = animator.layer_clip(arm).unwrap();
+    assert(near(t, 0.0) && near(animator.layer_weight(arm), 0.25));
+    animator.stop_layer(arm, 0.0);
+    assert(animator.layer_finished(arm));
+}
+
+#[test]
+fn a_clip_is_taken_over_by_bone_names() {
+    let s = body();
+    let clip = turn(&s, 2, 1.0);
+    // the same bones listed in another order, without a leg
+    let up = Transform::from_xyz(0.0, 1.0, 0.0);
+    let side = Transform::from_xyz(1.0, 0.0, 0.0);
+    let rest = [side, side, up, Transform::IDENTITY];
+    let other = Skeleton::new(names(["hand", "arm", "spine", "root"].as_slice()), [1, 2, 3, -1].as_slice().to_vec(), rest.as_slice().to_vec()).unwrap();
+    let moved = clip.retarget(&other);
+    assert_eq(moved.tracks().len(), 1);
+    assert_eq(moved.tracks()[0].bone, 1);
+    let mut pose = Pose::new(&other);
+    pose.sample(&moved, 1.0, false);
+    assert(near3(pose.position(0), Vec3::new(1.0, 2.0, 0.0)));
+}
+
+#[test]
+fn root_motion_is_taken_out_of_a_clip() {
+    let s = body();
+    let mut track = Track::new(0, "root");
+    let times = [0.0f32, 1.0].as_slice().to_vec();
+    let values = [Vec4::new(0.0, 0.0, 0.0, 0.0), Vec4::new(0.0, 0.5, 2.0, 0.0)].as_slice().to_vec();
+    track.translation = Keys::new(times, values, false);
+    let mut tracks: Vec<Track> = Vec::new();
+    tracks.push(track);
+    let mut walk = Clip::new("walk", 1.0, tracks);
+    let motion = walk.extract_root_motion(0, false);
+    assert(near3(motion.at(0.5), Vec3::new(0.0, 0.0, 1.0)));
+    assert(near3(motion.delta(0.25, 0.75, 1.0), Vec3::new(0.0, 0.0, 1.0)));
+    // round the end of a loop: to the end, then from the start
+    assert(near3(motion.delta(0.75, 0.25, 1.0), Vec3::new(0.0, 0.0, 1.0)));
+    // the clip plays in place, but keeps going up and down
+    let mut pose = Pose::new(&s);
+    pose.sample(&walk, 1.0, false);
+    assert(near3(pose.position(0), Vec3::new(0.0, 0.5, 0.0)));
+    // a bone it does not move has no travel
+    assert(near3(walk.extract_root_motion(3, true).at(1.0), Vec3::ZERO));
+}
+
+#[test]
+fn a_part_is_bent_by_the_bones_of_its_names() {
+    let s = body();
+    let mut pose = Pose::new(&s);
+    pose.rotate_about(1, Quat::from_rotation_z(0.6));
+    // a glove skinned to "hand" and to a "finger" the body has not, which goes with the hand
+    let rest = [Transform::from_xyz(2.0, 1.0, 0.0), Transform::from_xyz(0.2, 0.0, 0.0)];
+    let glove = Skeleton::new(names(["hand", "finger"].as_slice()), [-1, 0].as_slice().to_vec(), rest.as_slice().to_vec()).unwrap();
+    let binding = SkinBinding::new(&glove, &s);
+    assert_eq(binding.len(), 2);
+    assert(binding.bone(0) == 3 && binding.bone(1) == 3);
+    assert_eq(binding.missing().len(), 1);
+    // a point of the glove at the hand moves as the body's hand does
+    let m = pose.matrices_for(&binding);
+    let body = pose.matrices(&s);
+    let p = Vec3::new(2.1, 1.05, 0.0);
+    assert(near3(m[0].transform_point3(p), body[3].transform_point3(p)));
+    let by_name = SkinBinding::by_name(["leg", "tail"].as_slice(), [Mat4::IDENTITY].as_slice(), &s);
+    assert(by_name.bone(0) == 4 && by_name.bone(1) == 0);
+    assert_eq(by_name.missing().len(), 1);
+}
+
+#[test]
+fn a_bone_looks_toward_a_point_within_a_limit() {
+    let s = body();
+    let mut pose = Pose::new(&s);
+    // the arm points along its local x; a point straight above its joint is a quarter turn
+    pose.look_at(2, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0), 0.5, 1.0);
+    let facing = pose.bone(2).rotation * Vec3::new(1.0, 0.0, 0.0);
+    assert(near(facing.angle_between(Vec3::new(1.0, 0.0, 0.0)), 0.5));
+    // soft IK stays short of the full reach of the spine and arm
+    pose.reset();
+    pose.two_bone_ik_soft(1, 2, 3, Vec3::new(10.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0), 0.05);
+    let reach = (pose.position(3) - pose.position(1)).length();
+    assert(reach < 2.0 && reach > 1.9);
+}
+
+#[test]
+fn morph_targets_played_in_turn_fade_each_into_the_next() {
+    let near = |a: Vec<f32>, b: [f32]| -> bool {
+        let mut same = a.len() == b.len();
+        for i in 0..a.len().min(b.len()) {
+            same = same && (a[i] - b[i]).abs() < 0.0001;
+        }
+        same
+    };
+    // three shapes there and back in a second: up to the last at half a second
+    assert(near(morph_cycle(0.0, 1.0, 3, true), [1.0, 0.0, 0.0].as_slice()));
+    assert(near(morph_cycle(0.125, 1.0, 3, true), [0.5, 0.5, 0.0].as_slice()));
+    assert(near(morph_cycle(0.25, 1.0, 3, true), [0.0, 1.0, 0.0].as_slice()));
+    assert(near(morph_cycle(0.5, 1.0, 3, true), [0.0, 0.0, 1.0].as_slice()));
+    assert(near(morph_cycle(0.875, 1.0, 3, true), [0.5, 0.5, 0.0].as_slice()));
+    assert(near(morph_cycle(2.25, 1.0, 3, true), [0.0, 1.0, 0.0].as_slice()));
+    // round: from the last back into the first
+    assert(near(morph_cycle(0.5, 1.5, 3, false), [0.0, 1.0, 0.0].as_slice()));
+    assert(near(morph_cycle(1.25, 1.5, 3, false), [0.5, 0.0, 0.5].as_slice()));
+    // they always add up to one
+    for i in 0..50 {
+        let w = morph_cycle(i as f32 * 0.037, 0.8, 4, i % 2 == 0);
+        assert((w[0] + w[1] + w[2] + w[3] - 1.0).abs() < 0.0001);
+    }
+    assert(near(morph_cycle(0.3, 1.0, 1, true), [1.0].as_slice()));
+    assert(morph_cycle(0.3, 1.0, 0, true).is_empty());
+}

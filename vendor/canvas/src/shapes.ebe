@@ -1,0 +1,193 @@
+//! 2D shapes and textures, as raylib's `rshapes` and `rtextures` draw them.
+
+use core::math3d::{Vec2, Vec3};
+use gfx_core::{Color, Rect};
+use gl::Texture;
+
+/// A rectangle of `color` at `x`, `y` of `width` by `height`.
+pub fn draw_rectangle(x: i32, y: i32, width: i32, height: i32, color: Color) {
+    draw_rectangle_rec(Rect::new(x as f32, y as f32, width as f32, height as f32), color);
+}
+
+/// A rectangle of `color` at `position` of `size`.
+pub fn draw_rectangle_v(position: Vec2, size: Vec2, color: Color) {
+    draw_rectangle_rec(Rect::new(position.x, position.y, size.x, size.y), color);
+}
+
+/// `rect` filled with `color`.
+pub fn draw_rectangle_rec(rect: Rect, color: Color) {
+    solid_quad(rect_corners(rect), [color, color, color, color]);
+}
+
+/// `rect` filled with `color`, turned `rotation` degrees about `origin` (from its top left).
+pub fn draw_rectangle_pro(rect: Rect, origin: Vec2, rotation: f32, color: Color) {
+    solid_quad(placed_corners(rect, origin, rotation), [color, color, color, color]);
+}
+
+/// A rectangle shading from `left` to `right`.
+pub fn draw_rectangle_gradient_h(x: i32, y: i32, width: i32, height: i32, left: Color, right: Color) {
+    let r = Rect::new(x as f32, y as f32, width as f32, height as f32);
+    solid_quad(rect_corners(r), [left, left, right, right]);
+}
+
+/// A rectangle shading from `top` to `bottom`.
+pub fn draw_rectangle_gradient_v(x: i32, y: i32, width: i32, height: i32, top: Color, bottom: Color) {
+    let r = Rect::new(x as f32, y as f32, width as f32, height as f32);
+    solid_quad(rect_corners(r), [top, bottom, bottom, top]);
+}
+
+/// `rect` with a colour at each corner.
+pub fn draw_rectangle_gradient_ex(rect: Rect, top_left: Color, bottom_left: Color, bottom_right: Color, top_right: Color) {
+    solid_quad(rect_corners(rect), [top_left, bottom_left, bottom_right, top_right]);
+}
+
+/// The outline of `rect`, `thickness` wide inside it.
+pub fn draw_rectangle_lines_ex(rect: Rect, thickness: f32, color: Color) {
+    let t = thickness.min(rect.width * 0.5).min(rect.height * 0.5).max(0.0);
+    draw_rectangle_rec(Rect::new(rect.x, rect.y, rect.width, t), color);
+    draw_rectangle_rec(Rect::new(rect.x, rect.y + rect.height - t, rect.width, t), color);
+    draw_rectangle_rec(Rect::new(rect.x, rect.y + t, t, rect.height - t * 2.0), color);
+    draw_rectangle_rec(Rect::new(rect.x + rect.width - t, rect.y + t, t, rect.height - t * 2.0), color);
+}
+
+/// The outline of the rectangle at `x`, `y` of `width` by `height`, a pixel wide.
+pub fn draw_rectangle_lines(x: i32, y: i32, width: i32, height: i32, color: Color) {
+    draw_rectangle_lines_ex(Rect::new(x as f32, y as f32, width as f32, height as f32), 1.0, color);
+}
+
+/// A filled circle of `radius` about `center` (36 segments, as raylib's).
+pub fn draw_circle_v(center: Vec2, radius: f32, color: Color) {
+    draw_circle_sector(center, radius, 0.0, 360.0, 36, color);
+}
+
+/// A filled circle of `radius` about `x`, `y`.
+pub fn draw_circle(x: i32, y: i32, radius: f32, color: Color) {
+    draw_circle_v(Vec2::new(x as f32, y as f32), radius, color);
+}
+
+/// A pie slice of the circle of `radius` about `center` from `start` to `end` degrees
+/// (clockwise from the right, y down) in `segments` pieces.
+pub fn draw_circle_sector(center: Vec2, radius: f32, start: f32, end: f32, segments: i32, color: Color) {
+    let n = segments.max(3);
+    let step = (end - start) / n as f32;
+    let mut points: Vec<Vec3> = Vec::with_capacity((n * 3) as usize);
+    for i in 0..n {
+        let a0 = (start + step * i as f32).to_radians();
+        let a1 = (start + step * (i + 1) as f32).to_radians();
+        points.push(Vec3::new(center.x, center.y, 0.0));
+        points.push(Vec3::new(center.x + a0.cos() * radius, center.y + a0.sin() * radius, 0.0));
+        points.push(Vec3::new(center.x + a1.cos() * radius, center.y + a1.sin() * radius, 0.0));
+    }
+    let colors: [Color; 1] = [color];
+    draw_triangles_raw(None, points.as_slice(), [].as_slice(), colors.as_slice());
+}
+
+/// The outline of a circle, a pixel wide.
+pub fn draw_circle_lines_v(center: Vec2, radius: f32, color: Color) {
+    let n = 36;
+    for i in 0..n {
+        let a0 = (i as f32 * 10.0).to_radians();
+        let a1 = ((i + 1) as f32 * 10.0).to_radians();
+        draw_line_v(Vec2::new(center.x + a0.cos() * radius, center.y + a0.sin() * radius), Vec2::new(center.x + a1.cos() * radius, center.y + a1.sin() * radius), color);
+    }
+}
+
+/// A line a pixel wide.
+pub fn draw_line_v(from: Vec2, to: Vec2, color: Color) {
+    line_vertices(Vec3::new(from.x, from.y, 0.0), Vec3::new(to.x, to.y, 0.0), color);
+}
+
+/// A line a pixel wide.
+pub fn draw_line(x0: i32, y0: i32, x1: i32, y1: i32, color: Color) {
+    draw_line_v(Vec2::new(x0 as f32, y0 as f32), Vec2::new(x1 as f32, y1 as f32), color);
+}
+
+/// A line `thickness` wide (a quad).
+pub fn draw_line_ex(from: Vec2, to: Vec2, thickness: f32, color: Color) {
+    let d = to - from;
+    let len = d.length();
+    if len <= 0.0 || thickness <= 0.0 {
+        return;
+    }
+    let n = Vec2::new(-d.y, d.x) * (thickness * 0.5 / len);
+    solid_quad([from + n, from - n, to - n, to + n], [color, color, color, color]);
+}
+
+/// A filled triangle.
+pub fn draw_triangle(a: Vec2, b: Vec2, c: Vec2, color: Color) {
+    triangle_vertices(Vec3::new(a.x, a.y, 0.0), Vec3::new(b.x, b.y, 0.0), Vec3::new(c.x, c.y, 0.0), color);
+}
+
+/// The corners of `dest` placed as raylib's `DrawTexturePro` places them: moved by `origin`
+/// and turned `rotation` degrees about `dest`'s position.
+pub fn placed_corners(dest: Rect, origin: Vec2, rotation: f32) -> [Vec2; 4] {
+    let w = dest.width.abs();
+    let h = dest.height.abs();
+    if rotation == 0.0 {
+        let x = dest.x - origin.x;
+        let y = dest.y - origin.y;
+        return [Vec2::new(x, y), Vec2::new(x, y + h), Vec2::new(x + w, y + h), Vec2::new(x + w, y)];
+    }
+    let s = rotation.to_radians().sin();
+    let c = rotation.to_radians().cos();
+    let x = dest.x;
+    let y = dest.y;
+    let dx = -origin.x;
+    let dy = -origin.y;
+    let tl = Vec2::new(x + dx * c - dy * s, y + dx * s + dy * c);
+    let tr = Vec2::new(x + (dx + w) * c - dy * s, y + (dx + w) * s + dy * c);
+    let bl = Vec2::new(x + dx * c - (dy + h) * s, y + dx * s + (dy + h) * c);
+    let br = Vec2::new(x + (dx + w) * c - (dy + h) * s, y + (dx + w) * s + (dy + h) * c);
+    [tl, bl, br, tr]
+}
+
+/// The texture coordinates of `source` in a `width` by `height` texture, at the corners top
+/// left, bottom left, bottom right, top right: a negative width mirrors it, a negative height
+/// flips it (raylib's convention, for render targets).
+pub fn source_uvs(source: Rect, width: f32, height: f32) -> [Vec2; 4] {
+    let mut s = source;
+    let mut flip_x = false;
+    if s.width < 0.0 {
+        flip_x = true;
+        s.width = -s.width;
+    }
+    if s.height < 0.0 {
+        s.y -= s.height;
+    }
+    let left = if flip_x { (s.x + s.width) / width } else { s.x / width };
+    let right = if flip_x { s.x / width } else { (s.x + s.width) / width };
+    let top = s.y / height;
+    let bottom = (s.y + s.height) / height;
+    [Vec2::new(left, top), Vec2::new(left, bottom), Vec2::new(right, bottom), Vec2::new(right, top)]
+}
+
+/// The part `source` of `texture` (texels, from its top left) drawn over `dest`, placed by
+/// `origin` and turned `rotation` degrees, tinted by `tint`, as raylib's `DrawTexturePro`.
+pub fn draw_texture_pro(texture: Texture, source: Rect, dest: Rect, origin: Vec2, rotation: f32, tint: Color) {
+    if texture.id == 0 {
+        return;
+    }
+    let uvs = source_uvs(source, texture.width as f32, texture.height as f32);
+    quad(texture.id, placed_corners(dest, origin, rotation), uvs, [tint, tint, tint, tint]);
+}
+
+/// The part `source` of `texture` with its top left at `position`.
+pub fn draw_texture_rec(texture: Texture, source: Rect, position: Vec2, tint: Color) {
+    draw_texture_pro(texture, source, Rect::new(position.x, position.y, source.width.abs(), source.height.abs()), Vec2::ZERO, 0.0, tint);
+}
+
+/// `texture` with its top left at `position`.
+pub fn draw_texture_v(texture: Texture, position: Vec2, tint: Color) {
+    let r = Rect::new(0.0, 0.0, texture.width as f32, texture.height as f32);
+    draw_texture_pro(texture, r, Rect::new(position.x, position.y, r.width, r.height), Vec2::ZERO, 0.0, tint);
+}
+
+/// `texture` with its top left at `x`, `y`.
+pub fn draw_texture(texture: Texture, x: i32, y: i32, tint: Color) {
+    draw_texture_v(texture, Vec2::new(x as f32, y as f32), tint);
+}
+
+/// The whole of `texture` as a `Rect` of texels.
+pub fn texture_rect(texture: Texture) -> Rect {
+    Rect::new(0.0, 0.0, texture.width as f32, texture.height as f32)
+}

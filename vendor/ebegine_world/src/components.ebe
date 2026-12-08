@@ -1,0 +1,286 @@
+//! Standard `#[reflect]` 2D & 3D scene components bridging [world::World] and [ebegine].
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use gfx_core::{Color, Rect};
+use world::World;
+
+/// Local 3D transform relative to an entity's parent (or world origin for roots).
+#[copy]
+#[reflect]
+pub struct Transform3d {
+    /// Local translation.
+    pub translation: Vec3,
+    /// Local orientation.
+    pub rotation: Quat,
+    /// Local non-uniform scale.
+    pub scale: Vec3,
+}
+
+impl Transform3d {
+    /// Identity transform at the origin.
+    pub fn identity() -> Transform3d {
+        Transform3d { translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE }
+    }
+
+    /// Transform placed at `(x, y, z)`.
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> Transform3d {
+        Transform3d { translation: Vec3::new(x, y, z), rotation: Quat::IDENTITY, scale: Vec3::ONE }
+    }
+
+    /// Sets rotation.
+    pub fn with_rotation(self, rotation: Quat) -> Transform3d {
+        Transform3d { rotation, ..self }
+    }
+
+    /// Sets scale.
+    pub fn with_scale(self, scale: Vec3) -> Transform3d {
+        Transform3d { scale, ..self }
+    }
+
+    /// Converts to a 4x4 TRS matrix.
+    pub fn matrix(self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+}
+
+/// World-space 3D transform computed by [propagate_transforms_3d].
+#[copy]
+#[reflect]
+pub struct GlobalTransform3d {
+    /// World-space 4x4 matrix.
+    pub matrix: Mat4,
+}
+
+impl GlobalTransform3d {
+    /// World-space translation extracted from column 3.
+    pub fn position(self) -> Vec3 {
+        self.matrix.transform_point3(Vec3::ZERO)
+    }
+
+    /// World-space `-Z` forward direction.
+    pub fn forward(self) -> Vec3 {
+        let dir = self.matrix.transform_point3(Vec3::new(0.0, 0.0, -1.0)) - self.position();
+        let len = dir.length();
+        if len > 0.0001 { dir * (1.0 / len) } else { Vec3::new(0.0, 0.0, -1.0) }
+    }
+
+    /// World-space `+Y` up direction.
+    pub fn up(self) -> Vec3 {
+        let dir = self.matrix.transform_point3(Vec3::Y) - self.position();
+        let len = dir.length();
+        if len > 0.0001 { dir * (1.0 / len) } else { Vec3::Y }
+    }
+}
+
+/// Local 2D transform relative to an entity's parent (or world origin for roots).
+#[copy]
+#[reflect]
+pub struct Transform2d {
+    /// Local 2D position.
+    pub position: Vec2,
+    /// Local rotation in radians.
+    pub rotation: f32,
+    /// Local 2D scale.
+    pub scale: Vec2,
+    /// Depth sort value `z`.
+    pub z: f32,
+}
+
+impl Transform2d {
+    /// Identity 2D transform at the origin.
+    pub fn identity() -> Transform2d {
+        Transform2d { position: Vec2::ZERO, rotation: 0.0, scale: Vec2::new(1.0, 1.0), z: 0.0 }
+    }
+
+    /// Transform at `(x, y)` and depth `z`.
+    pub fn from_xy(x: f32, y: f32, z: f32) -> Transform2d {
+        Transform2d { position: Vec2::new(x, y), rotation: 0.0, scale: Vec2::new(1.0, 1.0), z }
+    }
+}
+
+/// World-space 2D transform computed by [propagate_transforms_2d].
+#[copy]
+#[reflect]
+pub struct GlobalTransform2d {
+    /// World-space position.
+    pub position: Vec2,
+    /// World-space rotation in radians.
+    pub rotation: f32,
+    /// World-space scale.
+    pub scale: Vec2,
+    /// World-space sort depth `z`.
+    pub z: f32,
+}
+
+/// Visibility flag (entities without [Visible] default to visible).
+#[copy]
+#[reflect]
+pub struct Visible {
+    /// Whether this entity is extracted for drawing.
+    pub visible: bool,
+}
+
+/// 3D perspective camera component.
+#[copy]
+#[reflect]
+pub struct Camera3d {
+    /// Vertical field of view in radians.
+    pub fov_y: f32,
+    /// Near clip plane.
+    pub near: f32,
+    /// Far clip plane.
+    pub far: f32,
+    /// Whether this camera is active.
+    pub active: bool,
+}
+
+impl Camera3d {
+    /// Default perspective camera (~46 deg vertical FOV, 0.1..500 range, active).
+    pub fn perspective(fov_y: f32) -> Camera3d {
+        Camera3d { fov_y, near: 0.1, far: 500.0, active: true }
+    }
+}
+
+/// 2D orthographic camera component.
+#[copy]
+#[reflect]
+pub struct Camera2dComp {
+    /// Visible world height in units.
+    pub height: f32,
+    /// True if `+y` goes downward (screen/Tiled convention).
+    pub y_down: bool,
+    /// Whether this camera is active.
+    pub active: bool,
+}
+
+impl Camera2dComp {
+    /// Active 2D camera showing `height` vertical world units.
+    pub fn fixed_height(height: f32) -> Camera2dComp {
+        Camera2dComp { height, y_down: false, active: true }
+    }
+}
+
+/// Serializable reference to a mesh and material in the game's mesh/material tables.
+#[copy]
+#[reflect]
+pub struct MeshRef {
+    /// Index into the game's `meshes` slice.
+    pub mesh: u32,
+    /// Index into the game's `materials` slice.
+    pub material: u32,
+    /// Per-instance tint color (sRGB).
+    pub tint: Color,
+}
+
+impl MeshRef {
+    /// White-tinted reference to `(mesh, material)`.
+    pub fn new(mesh: u32, material: u32) -> MeshRef {
+        MeshRef { mesh, material, tint: Color::white() }
+    }
+}
+
+/// 2D sprite visual component extracted into [ebegine::sprite::Scene2d].
+#[copy]
+#[reflect]
+pub struct SpriteComp {
+    /// Index into the game's `textures` slice (`0` typically white or first texture).
+    pub texture: u32,
+    /// World size before scale.
+    pub size: Vec2,
+    /// Normalized anchor (`(0.5, 0.5)` centered).
+    pub anchor: Vec2,
+    /// Normalized UV rectangle.
+    pub uv: Rect,
+    /// Mirror horizontally.
+    pub flip_x: bool,
+    /// Mirror vertically.
+    pub flip_y: bool,
+    /// Tint color (sRGB).
+    pub tint: Color,
+    /// Custom material tag bits.
+    pub tag: u32,
+}
+
+impl SpriteComp {
+    /// Centered full-texture sprite of `size`.
+    pub fn new(texture: u32, size: Vec2) -> SpriteComp {
+        SpriteComp {
+            texture,
+            size,
+            anchor: Vec2::new(0.5, 0.5),
+            uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            flip_x: false,
+            flip_y: false,
+            tint: Color::white(),
+            tag: 0,
+        }
+    }
+}
+
+/// 3D point light component.
+#[copy]
+#[reflect]
+pub struct PointLightComp {
+    /// Light color (sRGB).
+    pub color: Color,
+    /// Brightness at unit distance.
+    pub intensity: f32,
+    /// Maximum reach distance.
+    pub range: f32,
+    /// Whether this light casts shadows.
+    pub shadows: bool,
+}
+
+/// 3D directional sun light component (uses the entity's [GlobalTransform3d::forward]).
+#[copy]
+#[reflect]
+pub struct DirectionalLightComp {
+    /// Light color (sRGB).
+    pub color: Color,
+    /// Brightness multiplier.
+    pub intensity: f32,
+    /// Whether the sun casts shadows.
+    pub shadows: bool,
+}
+
+/// 2D dynamic light component extracted into [ebegine::sprite::LightRenderer2d].
+#[copy]
+#[reflect]
+pub struct PointLight2dComp {
+    /// Reach radius in 2D world units.
+    pub radius: f32,
+    /// Linear RGB color.
+    pub color: Vec4,
+    /// Intensity multiplier.
+    pub intensity: f32,
+    /// Falloff exponent.
+    pub falloff: f32,
+    /// Whether this light casts 2D shadows.
+    pub cast_shadows: bool,
+}
+
+/// Marks an entity whose [GlobalTransform3d] drives [ebegine::audio::Mixer::listener].
+#[copy]
+#[reflect]
+pub struct AudioListenerComp {
+    /// Whether this listener is active.
+    pub active: bool,
+}
+
+/// Registers every standard `ebegine_world` component with `world` for reflection,
+/// `world_imgui` inspection, and MessagePack serialization.
+pub fn register_all(world: &mut World) {
+    world.register::<Transform3d>();
+    world.register::<GlobalTransform3d>();
+    world.register::<Transform2d>();
+    world.register::<GlobalTransform2d>();
+    world.register::<Visible>();
+    world.register::<Camera3d>();
+    world.register::<Camera2dComp>();
+    world.register::<MeshRef>();
+    world.register::<SpriteComp>();
+    world.register::<PointLightComp>();
+    world.register::<DirectionalLightComp>();
+    world.register::<PointLight2dComp>();
+    world.register::<AudioListenerComp>();
+}

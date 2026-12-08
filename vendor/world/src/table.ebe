@@ -1,0 +1,352 @@
+// The table of one component type: a sparse set, with the ticks change detection reads.
+
+/// What a slot of the sparse index holds when the entity has no component of the table.
+const ABSENT: u32 = 4294967295;
+
+/// Entities a page of the sparse index covers.
+const PAGE: usize = 256;
+
+/// What [Table::group] holds when no group owns the table.
+const NO_GROUP: u32 = 4294967295;
+
+// What a table's `flags` say happens when its components come and go.
+/// Hooks or lifecycle observers watch the component type.
+const HOOKED: u8 = 1;
+/// Other components are required alongside this one ([World::require]).
+const REQUIRES: u8 = 2;
+/// The component is one side of a relationship ([World::relationship]).
+const RELATION: u8 = 4;
+
+/// The components of one type: kept together in `values`, in no order, with the entity of
+/// each beside it; `pages` finds an entity's place from its index. A page is made when the
+/// first entity in its range gets the component, so a type that few entities have takes
+/// little room however many entities there are. A table owned by a group keeps the group's
+/// entities first, in the same order as the group's other tables ([World::group]).
+struct Table<T> {
+    values: Vec<T>,
+    entities: Vec<Entity>,
+    added: Vec<u64>,
+    changed: Vec<u64>,
+    // Upper bounds; removing a component cannot make these too low.
+    max_added: u64,
+    max_changed: u64,
+    pages: Vec<Vec<u32>>,
+    /// The entities whose component was removed, or who were despawned with one.
+    removed: Messages<Entity>,
+    access: core::Cell<i32>,
+    flags: u8,
+    group: u32,
+}
+
+impl<T> Table<T> {
+    fn new() -> Table<T> {
+        Table {
+            values: Vec::new(),
+            entities: Vec::new(),
+            added: Vec::new(),
+            changed: Vec::new(),
+            max_added: 0,
+            max_changed: 0,
+            pages: Vec::new(),
+            removed: Messages::new(),
+            access: core::Cell::new(0),
+            flags: 0,
+            group: NO_GROUP,
+        }
+    }
+
+    /// Whether the component in `slot` changed after `tick`.
+    fn changed_after(&self, slot: u32, tick: u64) -> bool {
+        slot != ABSENT && self.changed[slot as usize] > tick
+    }
+
+    /// Whether the component in `slot` was added after `tick`.
+    fn added_after(&self, slot: u32, tick: u64) -> bool {
+        slot != ABSENT && self.added[slot as usize] > tick
+    }
+
+    /// Where the component of the entity in slot `index` is, or [ABSENT].
+    #[inline]
+    fn slot(&self, index: u32) -> u32 {
+        sparse_slot(&self.pages, index)
+    }
+
+    fn set_slot(&mut self, index: u32, slot: u32) {
+        let page = index as usize / PAGE;
+        while self.pages.len() <= page {
+            self.pages.push(Vec::new());
+        }
+        if self.pages[page].is_empty() {
+            self.pages[page].resize(PAGE, ABSENT);
+        }
+        self.pages[page][index as usize % PAGE] = slot;
+    }
+
+    /// The slot of `entity`'s component, when it is this very entity's.
+    #[inline]
+    fn slot_of(&self, entity: Entity) -> u32 {
+        let slot = self.slot(entity.index);
+        // a slot in the index is one of `entities`
+        if slot != ABSENT && unchecked { *self.entities.as_slice().get_unchecked(slot as usize) } == entity { slot } else { ABSENT }
+    }
+
+    fn stamp(&mut self, slot: usize, tick: u64) {
+        self.changed[slot] = tick;
+        self.max_changed = self.max_changed.max(tick);
+    }
+
+    /// Give `entity` the component, or a new value of it; the old value comes back.
+    fn insert(&mut self, entity: Entity, value: T, tick: u64) -> Option<T> {
+        self.max_changed = self.max_changed.max(tick);
+        let slot = self.slot_of(entity);
+        if slot != ABSENT {
+            self.changed[slot as usize] = tick;
+            return Some(core::replace(&mut self.values[slot as usize], value));
+        }
+        let at = self.values.len() as u32;
+        self.values.push(value);
+        self.entities.push(entity);
+        self.added.push(tick);
+        self.max_added = self.max_added.max(tick);
+        self.changed.push(tick);
+        self.set_slot(entity.index, at);
+        None
+    }
+
+    /// Take the component of the entity in slot `index` away.
+    fn take(&mut self, index: u32) -> Option<T> {
+        let slot = self.slot(index);
+        if slot == ABSENT {
+            return None;
+        }
+        let at = slot as usize;
+        let last = self.values.len() - 1;
+        if at != last {
+            let moved = self.entities[last].index;
+            self.set_slot(moved, slot);
+        }
+        self.set_slot(index, ABSENT);
+        self.removed.send(self.entities[at]);
+        self.entities.swap_remove(at);
+        self.added.swap_remove(at);
+        self.changed.swap_remove(at);
+        Some(self.values.swap_remove(at))
+    }
+
+    /// Exchange the components in dense positions `a` and `b`.
+    fn swap(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        let (ea, eb) = (self.entities[a], self.entities[b]);
+        self.set_slot(ea.index, b as u32);
+        self.set_slot(eb.index, a as u32);
+        self.entities.as_mut_slice().swap(a, b);
+        self.values.as_mut_slice().swap(a, b);
+        self.added.as_mut_slice().swap(a, b);
+        self.changed.as_mut_slice().swap(a, b);
+    }
+}
+
+/// A table whatever its type, as the world keeps it.
+trait Column {
+    /// Whether the entity in slot `index` has it.
+    fn contains(&self, index: u32) -> bool;
+    /// The dense position of the entity in slot `index`, or [ABSENT].
+    fn slot(&self, index: u32) -> u32;
+    /// How many components there are.
+    fn len(&self) -> usize;
+    /// Drop the component of the entity in slot `index`, if it has one.
+    fn discard(&mut self, index: u32) -> bool;
+    /// Forget the removals of two updates ago.
+    fn update_removed(&mut self);
+    /// The table itself, for the code that knows its type.
+    fn view(&self) -> TableView;
+    /// The table's address, for the code that knows its type.
+    fn ptr(&self) -> *u8;
+    /// The number of the component type.
+    fn type_id(&self) -> u64;
+    /// The name of the component type.
+    fn type_name(&self) -> str;
+    /// The ticks `entity`'s component was added and last changed at, if it has one.
+    fn ticks_of(&self, entity: Entity) -> Option<(u64, u64)>;
+    /// What happens when components come and go: [HOOKED], [REQUIRES].
+    fn flags(&self) -> u8;
+    fn set_flags(&mut self, flags: u8);
+    /// The group that owns the table, or [NO_GROUP].
+    fn group(&self) -> u32;
+    fn set_group(&mut self, group: u32);
+    /// Exchange the components in dense positions `a` and `b`.
+    fn swap(&mut self, a: usize, b: usize);
+    /// The bytes the table takes, roughly.
+    fn bytes(&self) -> usize;
+}
+
+impl<T> Column for Table<T> {
+    fn contains(&self, index: u32) -> bool {
+        self.slot(index) != ABSENT
+    }
+
+    fn slot(&self, index: u32) -> u32 {
+        sparse_slot(&self.pages, index)
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn discard(&mut self, index: u32) -> bool {
+        self.take(index).is_some()
+    }
+
+    fn update_removed(&mut self) {
+        self.removed.update();
+    }
+
+    fn view(&self) -> TableView {
+        TableView {
+            table: self as *Table<T> as *u8,
+            pages: &self.pages as *Vec<Vec<u32>>,
+            rows: self.entities.as_ptr(),
+            len: self.entities.len(),
+            added: &self.added as *Vec<u64>,
+            changed: &self.changed as *Vec<u64>,
+            max_added: &self.max_added as *u64,
+            max_changed: &self.max_changed as *u64,
+            access: &self.access as *core::Cell<i32>,
+        }
+    }
+
+    fn ptr(&self) -> *u8 {
+        self as *Table<T> as *u8
+    }
+
+    fn type_id(&self) -> u64 {
+        type_id::<T>()
+    }
+
+    fn type_name(&self) -> str {
+        type_name::<T>()
+    }
+
+    fn ticks_of(&self, entity: Entity) -> Option<(u64, u64)> {
+        let slot = self.slot_of(entity);
+        if slot == ABSENT { None } else { Some((self.added[slot as usize], self.changed[slot as usize])) }
+    }
+
+    fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    fn set_flags(&mut self, flags: u8) {
+        self.flags = flags;
+    }
+
+    fn group(&self) -> u32 {
+        self.group
+    }
+
+    fn set_group(&mut self, group: u32) {
+        self.group = group;
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        Table::<T>::swap(self, a, b);
+    }
+
+    fn bytes(&self) -> usize {
+        let per = size_of::<T>() + size_of::<Entity>() + 16;
+        let mut pages = 0usize;
+        for page in &self.pages {
+            pages += page.capacity() * 4;
+        }
+        self.values.capacity() * per + pages
+    }
+}
+
+// A column's addresses are stable for the duration of a visit, when structural changes
+// are blocked. Only typed query terms and point lookups dereference `table`. `rows` and
+// `len` are the entity column as it was when the view was taken.
+#[copy]
+struct TableView {
+    table: *u8,
+    pages: *Vec<Vec<u32>>,
+    rows: *Entity,
+    len: usize,
+    added: *Vec<u64>,
+    changed: *Vec<u64>,
+    max_added: *u64,
+    max_changed: *u64,
+    access: *core::Cell<i32>,
+}
+
+impl TableView {
+    fn empty() -> TableView {
+        TableView { table: null(), pages: null(), rows: null(), len: 0, added: null(), changed: null(), max_added: null(), max_changed: null(), access: null() }
+    }
+
+    /// Whether this view stands for a table (and not for one that does not exist yet).
+    #[inline]
+    fn exists(&self) -> bool {
+        !self.table.is_null()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The entity in dense position `row`.
+    #[inline]
+    fn entity_at(&self, row: usize) -> Entity {
+        unchecked { self.rows.add(row).read() }
+    }
+
+    #[inline]
+    fn slot_of(&self, entity: Entity) -> u32 {
+        let slot = sparse_slot(unchecked { &*self.pages }, entity.index);
+        if slot != ABSENT && unchecked { self.rows.add(slot as usize).read() } == entity { slot } else { ABSENT }
+    }
+
+    /// The slot of `entity`, trying dense position `row` first: tables filled in the same
+    /// order keep an entity at the same position in each, which saves the sparse lookup.
+    #[inline]
+    fn find(&self, entity: Entity, row: usize) -> u32 {
+        if row < self.len && unchecked { self.rows.add(row).read() } == entity {
+            return row as u32;
+        }
+        self.slot_of(entity)
+    }
+
+    fn check_access(&self, term: &Access, running: str) {
+        let access = unchecked { (&*self.access).get() };
+        if access < 0 || (term.write && access != 0) {
+            if running.is_empty() {
+                panic("conflicting scoped access to component `{}`", term.name);
+            }
+            panic("conflicting scoped access to component `{}` in system `{}`", term.name, running);
+        }
+    }
+
+    fn acquire(&self, write: bool) {
+        let access = unchecked { &*self.access };
+        access.set(if write { -1 } else { access.get() + 1 });
+    }
+
+    fn release(&self, write: bool) {
+        let access = unchecked { &*self.access };
+        access.set(if write { 0 } else { access.get() - 1 });
+    }
+}
+
+#[inline]
+fn sparse_slot(pages: &Vec<Vec<u32>>, index: u32) -> u32 {
+    let page = index as usize / PAGE;
+    if page >= pages.len() {
+        return ABSENT;
+    }
+    let slots = unchecked { pages.as_slice().get_unchecked(page) };
+    if slots.is_empty() {
+        return ABSENT;
+    }
+    unchecked { *slots.as_slice().get_unchecked(index as usize % PAGE) }
+}

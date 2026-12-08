@@ -1,0 +1,815 @@
+//! What is done to a scene's picture after it is drawn: the glow of bright light, the tone
+//! map that makes light a display's colours, grading, and the look laid over it.
+//!
+//! A scene drawn straight to the screen can only be as bright as white. Drawn into a
+//! target of half floats ([Format::Rgba16Float]), its light is what it is: a lamp ten times
+//! brighter than paper. [Post::apply] turns that into the picture:
+//!
+//! 1. the glow ([Bloom]): the scene blurred at smaller and smaller sizes, mixed in;
+//! 2. grading of the light ([Grading]): white balance, contrast, saturation;
+//! 3. the tone map ([Tonemap]), which fits all light into what a display shows;
+//! 4. the look, on the display's colours: a colourist's table ([GradingTable]), tints for
+//!    shadows and highlights, colour drained, a vignette, darkening, a flash, grain;
+//! 5. FXAA, where asked for;
+//! 6. sharpening, where asked for.
+//!
+//! Before all of it, on a device of the High tier, the frames of a view can be joined over
+//! time ([Taa]), which smooths every edge and what flickers within a surface, and drawn
+//! as through a lens, sharp only at one distance ([Focus]), and with what moves smeared
+//! as a shutter leaves it ([MotionBlur]).
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # use core::math3d::Vec4;
+//! # use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, PassDesc};
+//! # use ebegine::render::Target;
+//! # let sky = Vec4::new(0.45, 0.65, 0.9, 1.0);
+//! # let time = frame.time as f32;
+//! let mut post = Post::new(app.gpu(), &mut library)?;
+//! let mut settings = PostSettings::film();
+//! settings.vignette = 0.4;
+//!
+//! // each frame
+//! graph.begin();
+//! let (w, h) = (frame.width(), frame.height());
+//! let scene = graph.color(app.gpu(), "scene", w, h, Format::Rgba16Float);
+//! let depth = graph.depth(app.gpu(), "scene depth", w, h, 1);
+//! {
+//!     let mut pass = graph.pass(frame.encoder(), "scene", &PassDesc::with_depth([ColorAttachment::clear(scene.view(), sky)].as_slice(), DepthAttachment::clear(depth.view())));
+//!     renderer.draw(app.gpu(), &pass, Target::of(scene.view(), Some(depth.view())), &view, &list);
+//!     pass.end();
+//! }
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &scene, frame.view(), &settings, time);
+//! ```
+//!
+//! With multisampling, the scene is drawn into a [FrameGraph::multisampled] target that
+//! resolves into `scene` ([ColorAttachment::resolved]). For a picture of big pixels, the
+//! scene is drawn smaller ([scaled]) and [PostSettings::pixelated] is set.
+//!
+//! Between the view and [Post::apply], passes of a game's own work on the light
+//! ([FullscreenPass]): shafts of light from the sun through gaps against the sky
+//! ([GodRays]), the picture behind a menu blurred and toned ([Backdrop]), fog or the
+//! shadows of clouds of its own.
+
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sampler, SamplerDesc, Shader, Texture, TextureDesc, TextureKind, TextureView, Tier, VertexLayout};
+use ebegine::render::{Error, FrameGraph};
+use ebegine::shader::Library;
+use core::math3d::{Vec3, Vec4};
+use gfx_core::Color;
+
+/// How many times the scene is halved for the glow at most.
+pub const MAX_BLOOM_LEVELS: u32 = 8;
+
+/// The side of the tone map's table: [Post::set_lut] takes 48 x 48 x 48 texels.
+pub const LUT_SIZE: u32 = 48;
+
+// how many passes' values the buffer holds: three pictures a frame, with every pass
+const SLOTS: u32 = 64;
+// the room one pass's values have: what uniform offsets are multiples of
+const STRIDE: u32 = 256;
+// the size of the shader's Post
+const SIZE: u64 = 208;
+// how many numbers that is
+const NUMBERS: usize = 52;
+
+/// How the scene's light becomes the colours a display shows.
+#[copy]
+pub enum Tonemap {
+    /// Clamped: light past white is white. For a scene lit to look right as it is.
+    Clamp,
+    /// AgX, which keeps bright colours from going flat, as film does.
+    AgX,
+    /// ACES filmic, with more contrast.
+    Filmic,
+    /// Tony McMapface (Bevy's default): a table that keeps hues as light brightens and
+    /// fades the brightest to white. The table is a file the game brings
+    /// ([Post::set_lut]); without it, AgX.
+    TonyMcMapface,
+    /// Nothing: the scene already holds a display's colours, written by materials that
+    /// do their own mapping, and only the look is put on it. For a game that works in
+    /// sRGB bytes throughout and blends as a display does.
+    Display,
+}
+
+impl Tonemap {
+    /// Its number in the shader's values.
+    pub fn code(self) -> f32 {
+        match self {
+            Tonemap::Clamp => 0.0,
+            Tonemap::AgX => 1.0,
+            Tonemap::Filmic => 2.0,
+            Tonemap::TonyMcMapface => 3.0,
+            Tonemap::Display => 4.0,
+        }
+    }
+}
+
+/// The glow around bright parts of the scene, made by blurring it at smaller and smaller
+/// sizes and adding the blurs together.
+#[copy]
+pub struct Bloom {
+    /// Whether to draw it.
+    pub enabled: bool,
+    /// How much of the glow is in the picture, about 0.05 to 0.5.
+    pub intensity: f32,
+    /// How bright light must be to glow, after the exposure: 0 lets all light glow a
+    /// little, 1 only what is past white.
+    pub threshold: f32,
+    /// How gently light starts to glow around the threshold, 0 to 1.
+    pub knee: f32,
+    /// How far the glow spreads, 0 to 1: how much each wider blur counts against the one
+    /// inside it.
+    pub radius: f32,
+    /// How many times the scene is halved for the blurs, 1 to [MAX_BLOOM_LEVELS]: more
+    /// spreads wider and costs more.
+    pub levels: u32,
+    /// Add the glow to the light, instead of mixing it in: with mixing, which keeps the
+    /// picture's energy, the glow takes from the scene what it adds.
+    pub additive: bool,
+}
+
+impl Bloom {
+    /// A soft glow of all light, mixed in.
+    pub fn new() -> Bloom {
+        Bloom { enabled: true, intensity: 0.15, threshold: 0.0, knee: 0.5, radius: 0.7, levels: 5, additive: false }
+    }
+
+    /// No glow.
+    pub fn off() -> Bloom {
+        Bloom { enabled: false, ..Bloom::new() }
+    }
+
+    /// Only what is brighter than `threshold` glows, added to the picture.
+    pub fn of_lights(threshold: f32, intensity: f32) -> Bloom {
+        Bloom { intensity, threshold, additive: true, ..Bloom::new() }
+    }
+}
+
+/// How the light is graded before the tone map. Each setting leaves the picture alone at
+/// its default.
+#[copy]
+pub struct Grading {
+    /// Warmer (towards 1) or cooler (towards -1).
+    pub temperature: f32,
+    /// Towards magenta (1) or green (-1).
+    pub tint: f32,
+    /// How far colours are from grey: 0 grey, 1 as they are, above 1 stronger.
+    pub saturation: f32,
+    /// How far light is pushed from middle grey: 1 as it is.
+    pub contrast: f32,
+    /// Added to the dark parts, per channel: 0 as it is.
+    pub lift: Vec3,
+    /// The power of the middle tones, per channel: 1 as it is, above 1 brighter.
+    pub gamma: Vec3,
+    /// What the light is multiplied by, per channel: 1 as it is.
+    pub gain: Vec3,
+}
+
+impl Grading {
+    /// No grading.
+    pub fn new() -> Grading {
+        Grading { temperature: 0.0, tint: 0.0, saturation: 1.0, contrast: 1.0, lift: Vec3::ZERO, gamma: Vec3::ONE, gain: Vec3::ONE }
+    }
+
+    /// What white balance multiplies each channel by, from the temperature and the tint.
+    pub fn white_balance(self) -> Vec3 {
+        let t = self.temperature.clamp(-1.0, 1.0);
+        let g = self.tint.clamp(-1.0, 1.0);
+        Vec3::new(1.0 + 0.2 * t + 0.05 * g, 1.0 - 0.1 * g, 1.0 - 0.2 * t + 0.05 * g)
+    }
+
+    /// Whether it leaves the light as it is.
+    pub fn is_neutral(self) -> bool {
+        let same = |v: Vec3, n: f32| -> bool { v.x == n && v.y == n && v.z == n };
+        self.temperature == 0.0 && self.tint == 0.0 && self.saturation == 1.0 && self.contrast == 1.0 && same(self.lift, 0.0) && same(self.gamma, 1.0) && same(self.gain, 1.0)
+    }
+}
+
+/// What [Post::apply] does to a scene.
+#[copy]
+pub struct PostSettings {
+    /// What the scene's light is multiplied by first: 1 as it is.
+    pub exposure: f32,
+    /// How light becomes a display's colours.
+    pub tonemap: Tonemap,
+    /// The glow around bright parts.
+    pub bloom: Bloom,
+    /// The grading of the light.
+    pub grading: Grading,
+    /// What black is lifted towards, by [PostSettings::tints].
+    pub shadow_tint: Color,
+    /// What bright parts are tinted with, by [PostSettings::tints].
+    pub highlight_tint: Color,
+    /// How strongly the two tints apply, 0 to 1.
+    pub tints: f32,
+    /// How much of the colour is drained, 0 to 1.
+    pub desaturate: f32,
+    /// How dark the corners get, 0 to 1.
+    pub vignette: f32,
+    /// How much darker the whole picture is, 0 to 1, as behind a menu.
+    pub darken: f32,
+    /// A colour laid over the picture, by [PostSettings::flash_amount].
+    pub flash: Color,
+    /// How much of `flash` is laid over the picture, 0 to 1.
+    pub flash_amount: f32,
+    /// How strong the film grain is, 0 to about 0.1. It changes with the time given to
+    /// [Post::apply] and is as coarse as the scene's texels.
+    pub grain: f32,
+    /// How far the red and blue channels part at the edges, in the scene's texels.
+    pub aberration: f32,
+    /// Smooth edges in the finished picture (FXAA): one more pass.
+    pub fxaa: bool,
+    /// How much the finished picture is sharpened, 0 to 1: one more pass, which takes from
+    /// each texel a part of the four around it, as much as the contrast there allows
+    /// without a halo. For a picture that joining frames over time ([Taa]) has softened;
+    /// about 0.5.
+    pub sharpen: f32,
+    /// Read the scene texel by texel, not smoothed: for a scene drawn smaller than the
+    /// target ([scaled]) that should show as big pixels.
+    pub pixelated: bool,
+    /// Add noise of less than one step of a colour, against bands in dark gradients.
+    pub dither: bool,
+    /// How much of the colourist's table ([Post::set_grading_table]) the picture's
+    /// colours are looked up in, 0 to 1: nothing without a table.
+    pub graded: f32,
+}
+
+impl PostSettings {
+    /// The scene as it is: light past white clamped, nothing else.
+    pub fn new() -> PostSettings {
+        PostSettings {
+            exposure: 1.0,
+            tonemap: Tonemap::Clamp,
+            bloom: Bloom::off(),
+            grading: Grading::new(),
+            shadow_tint: Color::black(),
+            highlight_tint: Color::white(),
+            tints: 0.0,
+            desaturate: 0.0,
+            vignette: 0.0,
+            darken: 0.0,
+            flash: Color::white(),
+            flash_amount: 0.0,
+            grain: 0.0,
+            aberration: 0.0,
+            fxaa: false,
+            sharpen: 0.0,
+            pixelated: false,
+            dither: false,
+            graded: 0.0,
+        }
+    }
+
+    /// A scene of real light: the AgX tone map, a soft glow, and dither.
+    pub fn film() -> PostSettings {
+        PostSettings { tonemap: Tonemap::AgX, bloom: Bloom::new(), dither: true, ..PostSettings::new() }
+    }
+}
+
+impl Default for PostSettings {
+    fn default() -> PostSettings {
+        PostSettings::new()
+    }
+}
+
+/// `size` texels divided by `scale`, at least one: the size of a scene drawn in big pixels
+/// (a `scale` of 2 or 3) for a target of `size`.
+pub fn scaled(size: u32, scale: u32) -> u32 {
+    (size / scale.max(1)).max(1)
+}
+
+/// How many times a scene of `width` by `height` is halved for `bloom`: none when it is
+/// off, and no more than leave two texels a side.
+pub fn bloom_levels(bloom: &Bloom, width: u32, height: u32) -> u32 {
+    if !bloom.enabled || bloom.intensity <= 0.0 {
+        return 0;
+    }
+    let mut levels = 0u32;
+    let mut side = width.min(height) / 2;
+    while levels < bloom.levels.min(MAX_BLOOM_LEVELS) && side >= 2 {
+        levels += 1;
+        side /= 2;
+    }
+    levels
+}
+
+/// The table of [Tonemap::TonyMcMapface] laid out as [Post] reads it: `bytes` is
+/// 48 x 48 x 48 texels of RGB9E5 (the shared-exponent format, four bytes a texel), red
+/// fastest, then green, then blue, as Bevy's `tony_mc_mapface.ktx2` holds them
+/// uncompressed; what comes back is one image of 384 by 288 texels, the slices of blue
+/// side by side, eight a row.
+pub fn lut_atlas(bytes: [u8]) -> Result<Vec<u8>, String> {
+    let n = LUT_SIZE as usize;
+    if bytes.len() != n * n * n * 4 {
+        return Err(format("a Tony McMapface table is {} bytes, not {}", n * n * n * 4, bytes.len()));
+    }
+    let mut atlas: Vec<u8> = Vec::new();
+    atlas.resize(n * n * n * 4, 0);
+    let width = n * 8;
+    for b in 0..n {
+        let (left, top) = ((b % 8) * n, (b / 8) * n);
+        for g in 0..n {
+            let from = ((b * n + g) * n) * 4;
+            let to = ((top + g) * width + left) * 4;
+            for i in 0..n * 4 {
+                atlas[to + i] = bytes[from + i];
+            }
+        }
+    }
+    Ok(atlas)
+}
+
+// a bind group and what it was made of
+struct Kept {
+    ids: [u64; 3],
+    nearest: bool,
+    group: BindGroup,
+}
+
+// where among `kept` the group made of `ids` is: its length when it is not there
+fn known(kept: &Vec<Kept>, ids: [u64; 3], nearest: bool) -> usize {
+    for index in 0..kept.len() {
+        let one = &kept[index];
+        if one.ids[0] == ids[0] && one.ids[1] == ids[1] && one.ids[2] == ids[2] && one.nearest == nearest {
+            return index;
+        }
+    }
+    kept.len()
+}
+
+// keeps `one` in `kept`, which holds two at most: a scene that is one of two textures
+// taking turns, as after frames were joined, has a group for each
+fn remember(kept: &mut Vec<Kept>, one: Kept) -> usize {
+    if kept.len() >= 2 {
+        let _ = kept.remove(0);
+    }
+    kept.push(one);
+    kept.len() - 1
+}
+
+// what the last pass of a picture does: puts it together, smooths its edges, sharpens it
+const LAST_COMPOSITE: u64 = 0;
+const LAST_FXAA: u64 = 1;
+const LAST_SHARPEN: u64 = 2;
+
+// the pipelines of the glow, in `Post::pipelines`
+const PREFILTER: usize = 0;
+const DOWN: usize = 1;
+const UP: usize = 2;
+
+// which texture a kept bind group reads: the scene, the levels of the glow, the picture
+// before FXAA or sharpening, and the one between the two
+const PLACE_SCENE: usize = 0;
+const PLACE_BLOOM: usize = 1;
+const PLACE_PICTURE: usize = 9;
+const PLACE_SMOOTHED: usize = 10;
+const PLACES: usize = 11;
+
+/// The post-processing: its shaders and pipelines, and the targets of its passes, which
+/// it keeps in the [FrameGraph] it is given (`bloom 1` to `bloom 8`, `post picture`,
+/// `post smoothed`).
+pub struct Post {
+    layout: BindLayout,
+    composite_layout: BindLayout,
+    composite_shader: Shader,
+    fxaa_shader: Shader,
+    sharpen_shader: Shader,
+    pipelines: Vec<Pipeline>,
+    finals: Map<u64, i64>,
+    values: Buffer,
+    slot: u32,
+    linear: Sampler,
+    nearest: Sampler,
+    black: Texture,
+    lut: Option<Texture>,
+    // the colourist's table and how many colours it has to a side
+    table: Option<Texture>,
+    table_size: u32,
+    // whether the tables are blocks of texels (the High tier), not slices side by side,
+    // and what is read where there is none
+    volumes: bool,
+    no_table: Texture,
+    kept: Vec<Vec<Kept>>,
+    composite: Vec<Kept>,
+    errors: Vec<String>,
+}
+
+fn bloom_name(level: usize) -> str {
+    match level {
+        0 => "bloom 1",
+        1 => "bloom 2",
+        2 => "bloom 3",
+        3 => "bloom 4",
+        4 => "bloom 5",
+        5 => "bloom 6",
+        6 => "bloom 7",
+        _ => "bloom 8",
+    }
+}
+
+fn encoded(color: Color) -> Vec3 {
+    Vec3::new(color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0)
+}
+
+fn put(numbers: &mut Vec<f32>, at: usize, v: Vec3, w: f32) {
+    numbers[at] = v.x;
+    numbers[at + 1] = v.y;
+    numbers[at + 2] = v.z;
+    numbers[at + 3] = w;
+}
+
+// the shader's Post, but for the texel of what a pass reads
+fn numbers_of(settings: &PostSettings, scene: (u32, u32), target: &TextureView, levels: u32, lut: bool, table: u32, time: f32) -> Vec<f32> {
+    let mut numbers: Vec<f32> = Vec::new();
+    numbers.resize(NUMBERS, 0.0);
+    numbers[2] = scene.0 as f32;
+    numbers[3] = scene.1 as f32;
+    let bloom = settings.bloom;
+    let threshold = bloom.threshold.max(0.0);
+    put(&mut numbers, 4, Vec3::new(threshold, bloom.knee.clamp(0.0, 1.0) * threshold + 0.00001, bloom.radius.clamp(0.0, 1.0)), bloom.intensity);
+    let mode = if levels == 0 { 0.0 } else if bloom.additive { 2.0 } else { 1.0 };
+    put(&mut numbers, 8, Vec3::new(settings.exposure, settings.tonemap.code(), mode), settings.aberration.max(0.0));
+    let grading = settings.grading;
+    put(&mut numbers, 12, grading.white_balance(), grading.saturation);
+    put(&mut numbers, 16, grading.lift, grading.contrast);
+    put(&mut numbers, 20, Vec3::new(1.0 / grading.gamma.x.max(0.0001), 1.0 / grading.gamma.y.max(0.0001), 1.0 / grading.gamma.z.max(0.0001)), settings.tints.clamp(0.0, 1.0));
+    put(&mut numbers, 24, grading.gain, settings.desaturate.clamp(0.0, 1.0));
+    put(&mut numbers, 28, encoded(settings.shadow_tint), settings.vignette);
+    put(&mut numbers, 32, encoded(settings.highlight_tint), settings.darken.clamp(0.0, 1.0));
+    put(&mut numbers, 36, encoded(settings.flash), settings.flash_amount.clamp(0.0, 1.0));
+    let decode = if target.format().is_srgb() { 1.0 } else { 0.0 };
+    put(&mut numbers, 40, Vec3::new(settings.grain.max(0.0), time, decode), if settings.dither { 1.0 } else { 0.0 });
+    let aspect = target.width().max(1) as f32 / target.height().max(1) as f32;
+    put(&mut numbers, 44, Vec3::new(aspect, if lut { 1.0 } else { 0.0 }, if grading.is_neutral() { 0.0 } else { 1.0 }), settings.sharpen.clamp(0.0, 1.0));
+    let graded = if table >= 2 { settings.graded.clamp(0.0, 1.0) } else { 0.0 };
+    put(&mut numbers, 48, Vec3::new(graded, table as f32, 0.0), 0.0);
+    numbers
+}
+
+impl Post {
+    /// The post-processing, whose shaders are put together in `library`, which gets the
+    /// modules `post`, `post_bloom`, `post_composite`, `post_fxaa` and `post_sharpen`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Post, Error> {
+        let layout = gpu.bind_layout("post", [LayoutEntry::dynamic_uniform(0, gpu::FRAGMENT), LayoutEntry::texture(1, 2)].as_slice());
+        let volumes = gpu.tier().at_least(Tier::High);
+        let kind = if volumes { TextureKind::D3 } else { TextureKind::D2 };
+        let composite_layout = gpu.bind_layout(
+            "post composite",
+            [
+                LayoutEntry::dynamic_uniform(0, gpu::FRAGMENT),
+                LayoutEntry::texture(1, 2),
+                LayoutEntry::texture(3, 4),
+                LayoutEntry::texture_of(5, 6, kind),
+                LayoutEntry::texture_of(7, 8, kind),
+            ]
+                .as_slice(),
+        );
+        if !library.has("post") {
+            library.add("post", POST_WGSL);
+        }
+        if !library.has("post_bloom") {
+            library.add("post_bloom", BLOOM_WGSL);
+        }
+        if !library.has("post_composite") {
+            library.add("post_composite", COMPOSITE_WGSL);
+        }
+        if !library.has("post_fxaa") {
+            library.add("post_fxaa", FXAA_WGSL);
+        }
+        if !library.has("post_sharpen") {
+            library.add("post_sharpen", SHARPEN_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let bloom_shader = match library.build(gpu, "post_bloom", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let table_defines = if volumes { ["TABLES_3D"].as_slice() } else { no_defines.as_slice() };
+        let composite_shader = match library.build(gpu, "post_composite", table_defines) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let fxaa_shader = match library.build(gpu, "post_fxaa", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let sharpen_shader = match library.build(gpu, "post_sharpen", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let mut pipelines: Vec<Pipeline> = Vec::new();
+        for which in 0..3 {
+            let (label, entry, blend) = match which {
+                0 => ("bloom prefilter", "fs_prefilter", Blend::Replace),
+                1 => ("bloom down", "fs_down", Blend::Replace),
+                _ => ("bloom up", "fs_up", Blend::Alpha),
+            };
+            let made = gpu.pipeline(&PipelineDesc {
+                label,
+                vertex_entry: "vs_post",
+                fragment_entry: entry,
+                cull: Cull::None,
+                ..PipelineDesc::new(&bloom_shader, [&layout].as_slice(), no_buffers.as_slice(), [ColorTarget::blended(Format::Rgba16Float, blend)].as_slice())
+            });
+            match made {
+                Ok(pipeline) => pipelines.push(pipeline),
+                Err(error) => return Err(Error::Gpu(error)),
+            }
+        }
+        let values = gpu.buffer("post", BufferKind::Uniform, SLOTS as u64 * STRIDE as u64);
+        let black = gpu.texture_from_rgba("black", 1, 1, [0u8, 0, 0, 255].as_slice(), false, false);
+        let no_table = if volumes { gpu.texture(&TextureDesc { label: "no table", ..TextureDesc::volume(1, 1, 1, Format::Rgba8) }) } else { black.clone() };
+        let mut kept: Vec<Vec<Kept>> = Vec::new();
+        for _ in 0..PLACES {
+            kept.push(Vec::new());
+        }
+        Ok(Post {
+            layout,
+            composite_layout,
+            composite_shader,
+            fxaa_shader,
+            sharpen_shader,
+            pipelines,
+            finals: Map::new(),
+            values,
+            slot: 0,
+            linear: gpu.sampler(&SamplerDesc::linear()),
+            nearest: gpu.sampler(&SamplerDesc::nearest()),
+            black,
+            lut: None,
+            table: None,
+            table_size: 0,
+            volumes,
+            no_table,
+            kept,
+            composite: Vec::new(),
+            errors: Vec::new(),
+        })
+    }
+
+    /// Gives it the table of [Tonemap::TonyMcMapface], as [lut_atlas] takes it.
+    pub fn set_lut(&mut self, gpu: &Gpu, bytes: [u8]) -> Result<(), String> {
+        let atlas = lut_atlas(bytes)?;
+        if self.volumes {
+            // on the High tier a block of texels, its slices as they come
+            let texture = gpu.texture(&TextureDesc { label: "tone map table", ..TextureDesc::volume(LUT_SIZE, LUT_SIZE, LUT_SIZE, Format::Rgb9e5) });
+            let slice = (LUT_SIZE * LUT_SIZE * 4) as usize;
+            for b in 0..LUT_SIZE as usize {
+                gpu.write_texture(&texture, b as u32, 0, bytes[b * slice..(b + 1) * slice]);
+            }
+            self.lut = Some(texture);
+        } else {
+            let texture = gpu.texture(&TextureDesc { label: "tone map table", ..TextureDesc::new(LUT_SIZE * 8, LUT_SIZE * 6, Format::Rgb9e5) });
+            gpu.write_texture(&texture, 0, 0, atlas.as_slice());
+            self.lut = Some(texture);
+        }
+        self.composite.clear();
+        Ok(())
+    }
+
+    /// Whether it has the table of [Tonemap::TonyMcMapface].
+    pub fn has_lut(&self) -> bool {
+        self.lut.is_some()
+    }
+
+    /// Gives it a colourist's table, which the picture's colours are looked up in after
+    /// the tone map, as much as [PostSettings::graded] says: a block of texels on the High
+    /// tier, its slices side by side below it.
+    pub fn set_grading_table(&mut self, gpu: &Gpu, table: &GradingTable) {
+        self.table = Some(table_texture(gpu, table, self.volumes));
+        self.table_size = table.size;
+        self.composite.clear();
+    }
+
+    /// Takes the colourist's table away.
+    pub fn clear_grading_table(&mut self) {
+        self.table = None;
+        self.table_size = 0;
+        self.composite.clear();
+    }
+
+    /// Whether it has a colourist's table.
+    pub fn has_grading_table(&self) -> bool {
+        self.table.is_some()
+    }
+
+    /// Makes the pipelines that draw into targets of `format` now and says what the GPU
+    /// thinks of them. Without this they are made when first needed, and what is wrong
+    /// with them comes with [Post::take_errors]. Not for the middle of a frame in a
+    /// browser, where waiting for the GPU's answer loses the frame.
+    pub fn prepare(&mut self, gpu: &Gpu, format: Format) -> Result<(), Error> {
+        for last in [LAST_COMPOSITE, LAST_FXAA, LAST_SHARPEN] {
+            let key = format.number() * 4 + last;
+            if self.finals.contains_key(&key) {
+                continue;
+            }
+            match self.make_final(gpu, format, last, true) {
+                Ok(pipeline) => {
+                    self.pipelines.push(pipeline);
+                    self.finals.insert(key, self.pipelines.len() as i64 - 1);
+                }
+                Err(error) => return Err(Error::Gpu(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the picture of `scene` in `target`, as `settings` say, with passes on
+    /// `encoder`. `scene` is what was drawn, of any size, usually of half floats;
+    /// `target` is covered whole and may be the screen. `time` is in seconds and moves
+    /// the grain. The passes' own targets are `graph`'s. Up to three pictures a frame.
+    pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, scene: &Texture, target: &TextureView, settings: &PostSettings, time: f32) {
+        let (width, height) = (scene.width(), scene.height());
+        let levels = bloom_levels(&settings.bloom, width, height) as usize;
+        let mut numbers = numbers_of(settings, (width, height), target, levels as u32, self.lut.is_some(), self.table_size, time);
+
+        // the glow: the scene halved again and again, then each blur mixed into the one
+        // above it, from the smallest up
+        let mut blooms: Vec<Texture> = Vec::new();
+        let (mut w, mut h) = (width, height);
+        for level in 0..levels {
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            blooms.push(graph.color(gpu, bloom_name(level), w, h, Format::Rgba16Float));
+        }
+        if levels > 0 {
+            self.pass(gpu, encoder, graph, "bloom prefilter", PREFILTER, PLACE_SCENE, scene.view(), blooms[0].view(), &mut numbers, false);
+            for level in 1..levels {
+                self.pass(gpu, encoder, graph, "bloom down", DOWN, PLACE_BLOOM + level - 1, blooms[level - 1].view(), blooms[level].view(), &mut numbers, false);
+            }
+            let mut level = levels - 1;
+            while level > 0 {
+                self.pass(gpu, encoder, graph, "bloom up", UP, PLACE_BLOOM + level, blooms[level].view(), blooms[level - 1].view(), &mut numbers, true);
+                level -= 1;
+            }
+        }
+
+        // the picture, straight into the target or, before FXAA or sharpening, into one of
+        // its size; what a picture goes through last is left to the last pass
+        let format = target.format();
+        let sharpen = settings.sharpen > 0.0;
+        if !settings.fxaa && !sharpen {
+            let place = self.final_place(gpu, format, LAST_COMPOSITE);
+            self.compose(gpu, encoder, graph, place, scene, blooms.as_slice(), target, &mut numbers, settings.pixelated);
+            return;
+        }
+        let picture = graph.color(gpu, "post picture", target.width(), target.height(), Format::Rgba8);
+        let (grain, decode, dither) = (numbers[40], numbers[42], numbers[43]);
+        numbers[40] = 0.0;
+        numbers[42] = 0.0;
+        numbers[43] = 0.0;
+        let place = self.final_place(gpu, Format::Rgba8, LAST_COMPOSITE);
+        self.compose(gpu, encoder, graph, place, scene, blooms.as_slice(), picture.view(), &mut numbers, settings.pixelated);
+        let mut source = picture;
+        let mut from = PLACE_PICTURE;
+        if settings.fxaa && sharpen {
+            // edges smoothed first, then what that left sharpened
+            let smoothed = graph.color(gpu, "post smoothed", target.width(), target.height(), Format::Rgba8);
+            let place = self.final_place(gpu, Format::Rgba8, LAST_FXAA);
+            if place >= 0 {
+                self.pass(gpu, encoder, graph, "fxaa", place as usize, PLACE_PICTURE, source.view(), smoothed.view(), &mut numbers, false);
+                source = smoothed;
+                from = PLACE_SMOOTHED;
+            }
+        }
+        numbers[40] = grain;
+        numbers[42] = decode;
+        numbers[43] = dither;
+        let (name, last) = if sharpen { ("sharpen", LAST_SHARPEN) } else { ("fxaa", LAST_FXAA) };
+        let place = self.final_place(gpu, format, last);
+        if place >= 0 {
+            self.pass(gpu, encoder, graph, name, place as usize, from, source.view(), target, &mut numbers, false);
+        }
+    }
+
+    /// What went wrong since this was last asked: pipelines the GPU refused. Their passes
+    /// are left out.
+    pub fn take_errors(&mut self) -> Vec<String> {
+        let mut errors: Vec<String> = Vec::new();
+        for error in self.errors.iter() {
+            errors.push(error.clone());
+        }
+        self.errors.clear();
+        errors
+    }
+
+    // writes a pass's values and gives where they are in the buffer
+    fn write(&mut self, gpu: &Gpu, numbers: &mut Vec<f32>, source: &TextureView) -> u32 {
+        numbers[0] = 1.0 / source.width().max(1) as f32;
+        numbers[1] = 1.0 / source.height().max(1) as f32;
+        let offset = self.slot * STRIDE;
+        gpu.write_buffer(&self.values, offset as u64, gpu::bytes_of(numbers.as_slice()));
+        self.slot = (self.slot + 1) % SLOTS;
+        offset
+    }
+
+    // one pass that reads `source` and covers `into`
+    fn pass(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, pipeline: usize, place: usize, source: &TextureView, into: &TextureView, numbers: &mut Vec<f32>, keep: bool) {
+        let offset = self.write(gpu, numbers, source);
+        let ids = [source.id(), 0, 0];
+        let mut found = known(&self.kept[place], ids, false);
+        if found == self.kept[place].len() {
+            let group = gpu.bind_group("post", &self.layout, [Bind::uniform_range(0, &self.values, 0, SIZE), Bind::texture(1, source, 2, &self.linear)].as_slice());
+            found = remember(&mut self.kept[place], Kept { ids, nearest: false, group });
+        }
+        let attachment = if keep { ColorAttachment::keep(into) } else { ColorAttachment::clear(into, Vec4::new(0.0, 0.0, 0.0, 1.0)) };
+        let mut pass = graph.pass(encoder, name, &PassDesc::new([attachment].as_slice()));
+        pass.pipeline(&self.pipelines[pipeline]);
+        pass.bind_at(0, &self.kept[place][found].group, [offset].as_slice());
+        pass.draw(3, 1);
+        pass.end();
+    }
+
+    // the pass that puts the picture together
+    fn compose(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, place: i64, scene: &Texture, blooms: [Texture], into: &TextureView, numbers: &mut Vec<f32>, pixelated: bool) {
+        if place < 0 {
+            return;
+        }
+        let offset = self.write(gpu, numbers, scene.view());
+        let bloom = if blooms.len() > 0 { blooms[0].view() } else { self.black.view() };
+        let lut = match &self.lut {
+            Some(lut) => lut.view(),
+            None => self.no_table.view(),
+        };
+        let table = match &self.table {
+            Some(table) => table.view(),
+            None => self.no_table.view(),
+        };
+        let ids = [scene.view().id(), bloom.id(), lut.id()];
+        let mut found = known(&self.composite, ids, pixelated);
+        if found == self.composite.len() {
+            let sampler = if pixelated { &self.nearest } else { &self.linear };
+            let group = gpu.bind_group(
+                "post composite",
+                &self.composite_layout,
+                [
+                    Bind::uniform_range(0, &self.values, 0, SIZE),
+                    Bind::texture(1, scene.view(), 2, sampler),
+                    Bind::texture(3, bloom, 4, &self.linear),
+                    Bind::texture(5, lut, 6, &self.linear),
+                    Bind::texture(7, table, 8, &self.linear),
+                ]
+                    .as_slice(),
+            );
+            found = remember(&mut self.composite, Kept { ids, nearest: pixelated, group });
+        }
+        let mut pass = graph.pass(encoder, "post", &PassDesc::new([ColorAttachment::clear(into, Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.pipeline(&self.pipelines[place as usize]);
+        pass.bind_at(0, &self.composite[found].group, [offset].as_slice());
+        pass.draw(3, 1);
+        pass.end();
+    }
+
+    // where in `pipelines` the last pass's pipeline for a target of the format `of` is, made
+    // when first asked for; -1 when the GPU refused it
+    fn final_place(&mut self, gpu: &Gpu, of: Format, last: u64) -> i64 {
+        let key = of.number() * 4 + last;
+        if let Some(place) = self.finals.get(&key) {
+            return *place;
+        }
+        let place = match self.make_final(gpu, of, last, false) {
+            Ok(pipeline) => {
+                self.pipelines.push(pipeline);
+                self.pipelines.len() as i64 - 1
+            }
+            Err(error) => {
+                self.errors.push(format("the pipeline of the post-processing: {}", error.message()));
+                -1
+            }
+        };
+        self.finals.insert(key, place);
+        place
+    }
+
+    fn make_final(&self, gpu: &Gpu, format: Format, last: u64, checked: bool) -> Result<Pipeline, gpu::Error> {
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let (label, entry, shader, layout) = if last == LAST_FXAA {
+            ("fxaa", "fs_fxaa", &self.fxaa_shader, &self.layout)
+        } else if last == LAST_SHARPEN {
+            ("sharpen", "fs_sharpen", &self.sharpen_shader, &self.layout)
+        } else {
+            ("post", "fs_composite", &self.composite_shader, &self.composite_layout)
+        };
+        let layouts = [layout];
+        let targets = [ColorTarget::new(format)];
+        let desc = PipelineDesc { label, vertex_entry: "vs_post", fragment_entry: entry, cull: Cull::None, ..PipelineDesc::new(shader, layouts.as_slice(), no_buffers.as_slice(), targets.as_slice()) };
+        if checked {
+            gpu.pipeline(&desc)
+        } else {
+            gpu.pipeline_now(&desc)
+        }
+    }
+}

@@ -34,6 +34,11 @@ pub struct Resolver<'a> {
     /// The `?Sized` type parameters of the structs and enums of the package under
     /// construction.
     pub own_unsized: Option<&'a HashMap<DefId, Vec<u32>>>,
+    /// The constants of the impls of the package under construction, by type and name;
+    /// a finished package has them among its types' methods.
+    pub own_assoc_consts: Option<&'a BTreeMap<DefId, BTreeMap<String, DefId>>>,
+    /// The type aliases of the package under construction, once they are resolved.
+    pub own_aliases: Option<&'a BTreeMap<DefId, AliasSig>>,
 }
 
 pub struct TyCx<'a> {
@@ -72,6 +77,8 @@ impl<'a> Resolver<'a> {
             own_traits: None,
             own_trait_defs: None,
             own_unsized: None,
+            own_assoc_consts: None,
+            own_aliases: None,
         }
     }
 
@@ -143,7 +150,8 @@ impl<'a> Resolver<'a> {
         let is_pub = self.env.adt(id).is_some_and(|a| a.is_pub)
             || self.env.fn_sig(id).is_some_and(|f| f.is_pub)
             || self.env.const_sig(id).is_some_and(|c| c.is_pub)
-            || self.env.trait_def(id).is_some_and(|t| t.is_pub);
+            || self.env.trait_def(id).is_some_and(|t| t.is_pub)
+            || self.env.alias(id).is_some_and(|a| a.is_pub);
         if !is_pub {
             return Err(format!("`{name}` is private to package `{}`", pkg.replace('/', "::")));
         }
@@ -157,7 +165,12 @@ impl<'a> Resolver<'a> {
         let Some(mut pkg) = self.package(first) else { return (None, 0) };
         let mut used = 1;
         while used < segments.len() {
-            let next = format!("{pkg}/{}", segments[used]);
+            // the project's root package, through its name (`use imgui;` inside imgui): its
+            // packages are `sys`, not `/sys`; core and the examples are none of them
+            let next = if pkg.is_empty() { segments[used].clone() } else { format!("{pkg}/{}", segments[used]) };
+            if pkg.is_empty() && (is_core_package(&next) || next == EXAMPLES) {
+                break;
+            }
             if self.env.has_scope(&next) {
                 pkg = next;
                 used += 1;
@@ -173,6 +186,34 @@ impl<'a> Resolver<'a> {
             return *n;
         }
         self.env.adt(id).map_or(0, |a| a.generics.len())
+    }
+
+    /// The type alias `id` names, if it is one.
+    pub fn alias(&self, id: DefId) -> Option<&'a AliasSig> {
+        if let Some(alias) = self.own_aliases.and_then(|own| own.get(&id)) {
+            return Some(alias);
+        }
+        // a struct or enum of the package being built
+        if self.own_arity.is_some_and(|own| own.contains_key(&id)) {
+            return None;
+        }
+        self.env.alias(id)
+    }
+
+    /// The struct or enum an alias stands for, with the type arguments it gives it, which
+    /// may be the alias's own parameters as `Ty::Param`s. `None` when `id` is no alias or
+    /// stands for another kind of type.
+    pub fn alias_target(&self, id: DefId) -> Option<(DefId, Vec<Ty>)> {
+        match self.alias(id).map(|a| &a.ty) {
+            Some(Ty::Adt(adt, args)) => Some((*adt, args.clone())),
+            _ => None,
+        }
+    }
+
+    /// The struct or enum a type path names, directly or through an alias.
+    pub fn resolve_adt_path(&self, segments: &[String]) -> Option<DefId> {
+        let id = self.resolve_type_path(segments).ok()?;
+        Some(self.alias_target(id).map_or(id, |(adt, _)| adt))
     }
 
     /// How many type parameters a trait takes, or `None` when `id` is not a trait.
@@ -407,9 +448,25 @@ impl<'a> Resolver<'a> {
                 _ => None,
             },
             (Some(pkg), [name]) => self.in_package(&pkg, name, false)?,
+            (_, [_, name]) => self.assoc_const(&path[..path.len() - 1], name),
             _ => None,
         };
         id.ok_or_else(|| format!("cannot find constant `{shown}`"))
+    }
+
+    /// The constant `name` of the impl of the type `ty_path` names: `Vec3::ZERO`.
+    pub fn assoc_const(&self, ty_path: &[String], name: &str) -> Option<DefId> {
+        let adt = self.resolve_type_path(ty_path).ok()?;
+        let adt = self.alias_target(adt).map_or(adt, |(adt, _)| adt);
+        self.assoc_const_of(adt, name)
+    }
+
+    /// The constant `name` of the impl of the struct or enum `adt`.
+    pub fn assoc_const_of(&self, adt: DefId, name: &str) -> Option<DefId> {
+        if let Some(id) = self.own_assoc_consts.and_then(|m| m.get(&adt)).and_then(|m| m.get(name)) {
+            return Some(*id);
+        }
+        self.env.method(adt, name).filter(|id| self.env.const_sig(*id).is_some())
     }
 
     /// The value of a constant that has been evaluated already.
@@ -429,7 +486,24 @@ impl<'a> Resolver<'a> {
 
     /// The length an array type or `[value; N]` expression gives.
     pub fn array_len(&self, expr: &ConstExpr) -> Result<u64, String> {
-        match self.eval_const(expr)? {
+        self.array_len_in(expr, None)
+    }
+
+    /// The length an array type gives, inside an impl of `self_ty`, whose constants it may
+    /// name as `Self::NAME`.
+    pub fn array_len_in(&self, expr: &ConstExpr, self_ty: Option<&Ty>) -> Result<u64, String> {
+        let value = consteval::eval(expr, &mut |path| match (path, self_ty) {
+            ([first, name], Some(Ty::Adt(adt, _))) if first == "Self" => {
+                let id = self.assoc_const_of(*adt, name).ok_or_else(|| format!("cannot find constant `Self::{name}`"))?;
+                self.own_consts
+                    .and_then(|consts| consts.get(&id))
+                    .or_else(|| self.env.const_sig(id))
+                    .map(|c| c.value.clone())
+                    .ok_or_else(|| format!("`Self::{name}` is not a constant"))
+            }
+            _ => self.const_value(path),
+        })?;
+        match value {
             Lit::Int(n) => u64::try_from(n).map_err(|_| "an array length cannot be negative".to_string()),
             _ => Err("an array length must be an integer".to_string()),
         }
@@ -518,6 +592,24 @@ impl<'a> Resolver<'a> {
                     ));
                     return Ty::Error;
                 }
+                if let Some(alias) = self.alias(id) {
+                    let arity = alias.generics.len();
+                    if args.len() != arity {
+                        diags.push(Diagnostic::error(
+                            *span,
+                            format!(
+                                "type alias `{}` takes {arity} generic argument{} but {} {} supplied",
+                                segments.join("::"),
+                                if arity == 1 { "" } else { "s" },
+                                args.len(),
+                                if args.len() == 1 { "was" } else { "were" },
+                            ),
+                        ));
+                        return Ty::Error;
+                    }
+                    let args: Vec<Ty> = args.iter().map(|a| self.resolve_type(a, cx, diags)).collect();
+                    return alias.ty.subst(&args);
+                }
                 let arity = self.arity(id);
                 if args.len() != arity {
                     diags.push(Diagnostic::error(
@@ -561,7 +653,7 @@ impl<'a> Resolver<'a> {
             TypeRef::Array(t, len, span) => {
                 let elem = self.resolve_type(t, cx, diags);
                 let len = match len {
-                    Some(expr) => self.array_len(expr),
+                    Some(expr) => self.array_len_in(expr, cx.self_ty),
                     None => Err("an array length must be a constant expression".to_string()),
                 };
                 match len {

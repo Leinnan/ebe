@@ -1,0 +1,465 @@
+/// A rotation in 2D, kept as its cosine and sine, as Bevy's `Rot2` is. `rot * v` turns a
+/// vector counterclockwise by the angle, `a * b` turns by `b` first and then by `a`.
+#[copy]
+#[reflect]
+pub struct Rot2 {
+    /// The cosine of the angle.
+    pub cos: f32,
+    /// The sine of the angle.
+    pub sin: f32,
+}
+
+impl Rot2 {
+    /// No rotation.
+    pub const IDENTITY: Rot2 = Rot2 { cos: 1.0, sin: 0.0 };
+    /// A quarter turn counterclockwise.
+    pub const FRAC_PI_2: Rot2 = Rot2 { cos: 0.0, sin: 1.0 };
+    /// A half turn.
+    pub const PI: Rot2 = Rot2 { cos: -1.0, sin: 0.0 };
+
+    /// The rotation by `angle` radians, counterclockwise.
+    pub fn radians(angle: f32) -> Rot2 {
+        Rot2 { cos: angle.cos(), sin: angle.sin() }
+    }
+
+    /// The rotation by `angle` degrees, counterclockwise.
+    pub fn degrees(angle: f32) -> Rot2 {
+        Rot2::radians(angle.to_radians())
+    }
+
+    /// The rotation by a fraction of a full turn: `0.25` is a quarter turn.
+    pub fn turn_fraction(fraction: f32) -> Rot2 {
+        Rot2::radians(fraction * 6.283185307179586)
+    }
+
+    /// The rotation with this sine and cosine, which should be those of one angle.
+    pub fn from_sin_cos(sin: f32, cos: f32) -> Rot2 {
+        Rot2 { cos, sin }
+    }
+
+    /// The rotation that turns the X axis onto `direction`, or none for a zero vector.
+    pub fn from_direction(direction: Vec2) -> Rot2 {
+        match direction.try_normalize() {
+            Some(d) => Rot2 { cos: d.x, sin: d.y },
+            None => Rot2::IDENTITY,
+        }
+    }
+
+    /// The angle in radians, from -π to π.
+    pub fn as_radians(self) -> f32 {
+        self.sin.atan2(self.cos)
+    }
+
+    /// The angle in degrees, from -180 to 180.
+    pub fn as_degrees(self) -> f32 {
+        self.as_radians().to_degrees()
+    }
+
+    /// The angle as a fraction of a full turn, from -0.5 to 0.5.
+    pub fn as_turn_fraction(self) -> f32 {
+        self.as_radians() / 6.283185307179586
+    }
+
+    /// The sine and the cosine.
+    pub fn sin_cos(self) -> (f32, f32) {
+        (self.sin, self.cos)
+    }
+
+    /// The rotation the other way.
+    pub fn inverse(self) -> Rot2 {
+        Rot2 { cos: self.cos, sin: -self.sin }
+    }
+
+    /// The length of `(cos, sin)`: 1 for a rotation that has not drifted.
+    pub fn length(self) -> f32 {
+        (self.cos * self.cos + self.sin * self.sin).sqrt()
+    }
+
+    /// Whether `(cos, sin)` is of length 1, near enough.
+    pub fn is_normalized(self) -> bool {
+        (self.cos * self.cos + self.sin * self.sin - 1.0).abs() <= 2.0e-4
+    }
+
+    /// The rotation with `(cos, sin)` brought back to length 1, after many products.
+    pub fn normalize(self) -> Rot2 {
+        let r = 1.0 / self.length();
+        Rot2 { cos: self.cos * r, sin: self.sin * r }
+    }
+
+    /// The angle in radians that turns `self` onto `other`, from -π to π.
+    pub fn angle_to(self, other: Rot2) -> f32 {
+        (other * self.inverse()).as_radians()
+    }
+
+    /// The rotation `s` of the way from `self` to `other` along the shorter arc, at an even
+    /// pace.
+    pub fn slerp(self, other: Rot2, s: f32) -> Rot2 {
+        self * Rot2::radians(self.angle_to(other) * s)
+    }
+
+    /// The rotation `s` of the way from `self` to `other`, faster in the middle of the arc
+    /// than [Rot2::slerp] but cheaper.
+    pub fn nlerp(self, other: Rot2, s: f32) -> Rot2 {
+        let cos = self.cos + (other.cos - self.cos) * s;
+        let sin = self.sin + (other.sin - self.sin) * s;
+        let made = Rot2 { cos, sin };
+        if made.length() < 1.0e-6 { self } else { made.normalize() }
+    }
+
+    /// `v` turned by the rotation.
+    pub fn rotate(self, v: Vec2) -> Vec2 {
+        Vec2 { x: self.cos * v.x - self.sin * v.y, y: self.sin * v.x + self.cos * v.y }
+    }
+
+    /// Whether the two are the same rotation within `max_abs_diff` in cosine and sine.
+    pub fn abs_diff_eq(self, other: Rot2, max_abs_diff: f32) -> bool {
+        (self.cos - other.cos).abs() <= max_abs_diff && (self.sin - other.sin).abs() <= max_abs_diff
+    }
+
+    /// The matrix of the rotation.
+    pub fn to_mat2(self) -> Mat2 {
+        Mat2 { x_axis: Vec2 { x: self.cos, y: self.sin }, y_axis: Vec2 { x: -self.sin, y: self.cos } }
+    }
+}
+
+impl Mul<Rot2> for Rot2 {
+    type Output = Rot2;
+    fn mul(self, rhs: Rot2) -> Rot2 {
+        Rot2 { cos: self.cos * rhs.cos - self.sin * rhs.sin, sin: self.sin * rhs.cos + self.cos * rhs.sin }
+    }
+}
+
+impl Mul<Vec2> for Rot2 {
+    type Output = Vec2;
+    fn mul(self, rhs: Vec2) -> Vec2 {
+        self.rotate(rhs)
+    }
+}
+
+impl Default for Rot2 {
+    fn default() -> Rot2 {
+        Rot2::IDENTITY
+    }
+}
+
+/// A 2x2 matrix stored column by column: a rotation, scale and shear in 2D. `m * v`
+/// transforms a vector, `a * b` applies `b` first.
+#[copy]
+#[reflect]
+pub struct Mat2 {
+    /// The first column: where the X axis goes.
+    pub x_axis: Vec2,
+    /// The second column: where the Y axis goes.
+    pub y_axis: Vec2,
+}
+
+impl Mat2 {
+    /// The matrix that changes nothing.
+    pub const IDENTITY: Mat2 = Mat2 { x_axis: Vec2::X, y_axis: Vec2::Y };
+    /// All zeros.
+    pub const ZERO: Mat2 = Mat2 { x_axis: Vec2::ZERO, y_axis: Vec2::ZERO };
+
+    /// A matrix from its columns.
+    pub fn from_cols(x_axis: Vec2, y_axis: Vec2) -> Mat2 {
+        Mat2 { x_axis, y_axis }
+    }
+
+    /// A matrix from four numbers, column by column.
+    pub fn from_cols_array(m: [f32; 4]) -> Mat2 {
+        Mat2 { x_axis: Vec2::new(m[0], m[1]), y_axis: Vec2::new(m[2], m[3]) }
+    }
+
+    /// The four numbers, column by column.
+    pub fn to_cols_array(self) -> [f32; 4] {
+        [self.x_axis.x, self.x_axis.y, self.y_axis.x, self.y_axis.y]
+    }
+
+    /// A matrix that scales each axis by a component of `diagonal`.
+    pub fn from_diagonal(diagonal: Vec2) -> Mat2 {
+        Mat2 { x_axis: Vec2::new(diagonal.x, 0.0), y_axis: Vec2::new(0.0, diagonal.y) }
+    }
+
+    /// The rotation by `angle` radians, counterclockwise.
+    pub fn from_angle(angle: f32) -> Mat2 {
+        Rot2::radians(angle).to_mat2()
+    }
+
+    /// A scale, then a rotation by `angle` radians.
+    pub fn from_scale_angle(scale: Vec2, angle: f32) -> Mat2 {
+        let r = Rot2::radians(angle);
+        Mat2 { x_axis: Vec2::new(r.cos, r.sin) * scale.x, y_axis: Vec2::new(-r.sin, r.cos) * scale.y }
+    }
+
+    /// The first row, or the second for 1.
+    pub fn row(self, index: usize) -> Vec2 {
+        if index == 0 { Vec2::new(self.x_axis.x, self.y_axis.x) } else { Vec2::new(self.x_axis.y, self.y_axis.y) }
+    }
+
+    /// How much the matrix scales areas, negative when it mirrors.
+    pub fn determinant(self) -> f32 {
+        self.x_axis.x * self.y_axis.y - self.y_axis.x * self.x_axis.y
+    }
+
+    /// The matrix with rows and columns swapped.
+    pub fn transpose(self) -> Mat2 {
+        Mat2 { x_axis: Vec2::new(self.x_axis.x, self.y_axis.x), y_axis: Vec2::new(self.x_axis.y, self.y_axis.y) }
+    }
+
+    /// The matrix that undoes this one, which must have a determinant other than zero.
+    pub fn inverse(self) -> Mat2 {
+        let r = 1.0 / self.determinant();
+        Mat2 { x_axis: Vec2::new(self.y_axis.y * r, -self.x_axis.y * r), y_axis: Vec2::new(-self.y_axis.x * r, self.x_axis.x * r) }
+    }
+
+    /// `v` transformed.
+    pub fn mul_vec2(self, v: Vec2) -> Vec2 {
+        self.x_axis * v.x + self.y_axis * v.y
+    }
+
+    /// `rhs` applied first, then this matrix.
+    pub fn mul_mat2(self, rhs: Mat2) -> Mat2 {
+        Mat2 { x_axis: self.mul_vec2(rhs.x_axis), y_axis: self.mul_vec2(rhs.y_axis) }
+    }
+
+    /// Whether every number is within `max_abs_diff` of the other matrix's.
+    pub fn abs_diff_eq(self, rhs: Mat2, max_abs_diff: f32) -> bool {
+        self.x_axis.abs_diff_eq(rhs.x_axis, max_abs_diff) && self.y_axis.abs_diff_eq(rhs.y_axis, max_abs_diff)
+    }
+}
+
+impl Mul<Mat2> for Mat2 {
+    type Output = Mat2;
+    fn mul(self, rhs: Mat2) -> Mat2 {
+        self.mul_mat2(rhs)
+    }
+}
+
+impl Mul<Vec2> for Mat2 {
+    type Output = Vec2;
+    fn mul(self, rhs: Vec2) -> Vec2 {
+        self.mul_vec2(rhs)
+    }
+}
+
+impl Mul<f32> for Mat2 {
+    type Output = Mat2;
+    fn mul(self, rhs: f32) -> Mat2 {
+        Mat2 { x_axis: self.x_axis * rhs, y_axis: self.y_axis * rhs }
+    }
+}
+
+impl Add<Mat2> for Mat2 {
+    type Output = Mat2;
+    fn add(self, rhs: Mat2) -> Mat2 {
+        Mat2 { x_axis: self.x_axis + rhs.x_axis, y_axis: self.y_axis + rhs.y_axis }
+    }
+}
+
+impl Sub<Mat2> for Mat2 {
+    type Output = Mat2;
+    fn sub(self, rhs: Mat2) -> Mat2 {
+        Mat2 { x_axis: self.x_axis - rhs.x_axis, y_axis: self.y_axis - rhs.y_axis }
+    }
+}
+
+impl Default for Mat2 {
+    fn default() -> Mat2 {
+        Mat2::IDENTITY
+    }
+}
+
+/// A 2D transform: a [Mat2] (rotation, scale, shear) and then a translation, as glam's
+/// `Affine2` is. `a * b` applies `b` first.
+#[copy]
+#[reflect]
+pub struct Affine2 {
+    /// The rotation, scale and shear.
+    pub matrix2: Mat2,
+    /// Where the origin goes.
+    pub translation: Vec2,
+}
+
+impl Affine2 {
+    /// The transform that changes nothing.
+    pub const IDENTITY: Affine2 = Affine2 { matrix2: Mat2::IDENTITY, translation: Vec2::ZERO };
+
+    /// A move by `translation`.
+    pub fn from_translation(translation: Vec2) -> Affine2 {
+        Affine2 { matrix2: Mat2::IDENTITY, translation }
+    }
+
+    /// A rotation by `angle` radians about the origin.
+    pub fn from_angle(angle: f32) -> Affine2 {
+        Affine2 { matrix2: Mat2::from_angle(angle), translation: Vec2::ZERO }
+    }
+
+    /// A scale of each axis about the origin.
+    pub fn from_scale(scale: Vec2) -> Affine2 {
+        Affine2 { matrix2: Mat2::from_diagonal(scale), translation: Vec2::ZERO }
+    }
+
+    /// A matrix and then a move.
+    pub fn from_mat2_translation(matrix2: Mat2, translation: Vec2) -> Affine2 {
+        Affine2 { matrix2, translation }
+    }
+
+    /// A rotation and then a move.
+    pub fn from_angle_translation(angle: f32, translation: Vec2) -> Affine2 {
+        Affine2 { matrix2: Mat2::from_angle(angle), translation }
+    }
+
+    /// A scale, then a rotation, then a move: how a sprite is placed.
+    pub fn from_scale_angle_translation(scale: Vec2, angle: f32, translation: Vec2) -> Affine2 {
+        Affine2 { matrix2: Mat2::from_scale_angle(scale, angle), translation }
+    }
+
+    /// The point transformed: turned, scaled and moved.
+    pub fn transform_point2(self, p: Vec2) -> Vec2 {
+        self.matrix2.mul_vec2(p) + self.translation
+    }
+
+    /// The direction transformed: turned and scaled, not moved.
+    pub fn transform_vector2(self, v: Vec2) -> Vec2 {
+        self.matrix2.mul_vec2(v)
+    }
+
+    /// The transform that undoes this one; its matrix must have a determinant other than zero.
+    pub fn inverse(self) -> Affine2 {
+        let m = self.matrix2.inverse();
+        Affine2 { matrix2: m, translation: -m.mul_vec2(self.translation) }
+    }
+
+    /// The six numbers, column by column: the matrix's four, then the translation.
+    pub fn to_cols_array(self) -> [f32; 6] {
+        let (m, t) = (self.matrix2, self.translation);
+        [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y, t.x, t.y]
+    }
+
+    /// Whether every number is within `max_abs_diff` of the other transform's.
+    pub fn abs_diff_eq(self, rhs: Affine2, max_abs_diff: f32) -> bool {
+        self.matrix2.abs_diff_eq(rhs.matrix2, max_abs_diff) && self.translation.abs_diff_eq(rhs.translation, max_abs_diff)
+    }
+}
+
+impl Mul<Affine2> for Affine2 {
+    type Output = Affine2;
+    fn mul(self, rhs: Affine2) -> Affine2 {
+        Affine2 { matrix2: self.matrix2.mul_mat2(rhs.matrix2), translation: self.transform_point2(rhs.translation) }
+    }
+}
+
+impl Default for Affine2 {
+    fn default() -> Affine2 {
+        Affine2::IDENTITY
+    }
+}
+
+/// A rectangle with sides along the axes, from `min` to `max`, as Bevy's `Aabb2d` is.
+#[copy]
+#[reflect]
+pub struct Aabb2 {
+    /// The corner with the smallest coordinates.
+    pub min: Vec2,
+    /// The corner with the largest coordinates.
+    pub max: Vec2,
+}
+
+impl Aabb2 {
+    /// The rectangle between two corners, in any order.
+    pub fn new(a: Vec2, b: Vec2) -> Aabb2 {
+        Aabb2 { min: a.min(b), max: a.max(b) }
+    }
+
+    /// The rectangle around `center` reaching `half_size` to each side.
+    pub fn from_center_half_size(center: Vec2, half_size: Vec2) -> Aabb2 {
+        Aabb2 { min: center - half_size, max: center + half_size }
+    }
+
+    /// The smallest rectangle around the points, or `None` for no points.
+    pub fn from_points(points: [Vec2]) -> Option<Aabb2> {
+        if points.len() == 0 {
+            return None;
+        }
+        let mut b = Aabb2 { min: points[0], max: points[0] };
+        for p in points.iter() {
+            b = b.grow_to_include(*p);
+        }
+        Some(b)
+    }
+
+    /// The point in the middle.
+    pub fn center(self) -> Vec2 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// How far the rectangle reaches from its center along each axis.
+    pub fn half_size(self) -> Vec2 {
+        (self.max - self.min) * 0.5
+    }
+
+    /// The width and height.
+    pub fn size(self) -> Vec2 {
+        self.max - self.min
+    }
+
+    /// The area.
+    pub fn area(self) -> f32 {
+        let s = self.size();
+        s.x * s.y
+    }
+
+    /// Whether `p` is in the rectangle or on its edge.
+    pub fn contains_point(self, p: Vec2) -> bool {
+        p.x >= self.min.x && p.y >= self.min.y && p.x <= self.max.x && p.y <= self.max.y
+    }
+
+    /// Whether `other` lies wholly inside, edges included.
+    pub fn contains(self, other: Aabb2) -> bool {
+        other.min.x >= self.min.x && other.min.y >= self.min.y && other.max.x <= self.max.x && other.max.y <= self.max.y
+    }
+
+    /// Whether the rectangles overlap or touch.
+    pub fn intersects(self, other: Aabb2) -> bool {
+        self.min.x <= other.max.x && self.max.x >= other.min.x && self.min.y <= other.max.y && self.max.y >= other.min.y
+    }
+
+    /// Whether the circle at `center` of `radius` overlaps the rectangle or touches it.
+    pub fn intersects_circle(self, center: Vec2, radius: f32) -> bool {
+        self.closest_point(center).distance_squared(center) <= radius * radius
+    }
+
+    /// The overlap of the two, or `None` when they do not meet.
+    pub fn intersection(self, other: Aabb2) -> Option<Aabb2> {
+        let min = self.min.max(other.min);
+        let max = self.max.min(other.max);
+        if min.x > max.x || min.y > max.y { None } else { Some(Aabb2 { min, max }) }
+    }
+
+    /// The smallest rectangle around both.
+    pub fn union(self, other: Aabb2) -> Aabb2 {
+        Aabb2 { min: self.min.min(other.min), max: self.max.max(other.max) }
+    }
+
+    /// The rectangle made bigger to hold `p`.
+    pub fn grow_to_include(self, p: Vec2) -> Aabb2 {
+        Aabb2 { min: self.min.min(p), max: self.max.max(p) }
+    }
+
+    /// The rectangle made `by` bigger on every side; smaller for a negative `by`.
+    pub fn expand(self, by: f32) -> Aabb2 {
+        Aabb2 { min: self.min - by, max: self.max + by }
+    }
+
+    /// The point of the rectangle nearest to `p`.
+    pub fn closest_point(self, p: Vec2) -> Vec2 {
+        p.clamp(self.min, self.max)
+    }
+
+    /// The smallest rectangle around this one transformed by `t`.
+    pub fn transformed(self, t: Affine2) -> Aabb2 {
+        let center = t.transform_point2(self.center());
+        let h = self.half_size();
+        let reach = t.matrix2.x_axis.abs() * h.x + t.matrix2.y_axis.abs() * h.y;
+        Aabb2::from_center_half_size(center, reach)
+    }
+}

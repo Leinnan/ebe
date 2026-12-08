@@ -1,0 +1,186 @@
+// Undo and redo for editors: snapshots of a document.
+
+use core::sync::Atomic;
+
+static NEXT_STAMP: Atomic<u64> = Atomic::new(1);
+
+/// A new stamp, later than every one handed out before in this program: undo across several
+/// [History]s follows the order of their stamps.
+pub fn next_stamp() -> u64 {
+    NEXT_STAMP.fetch_add(1)
+}
+
+/// One undo or redo step: the document as it was, when, and what the edit was.
+pub struct Step<T> {
+    /// The document before the edit (for an undo step) or before the undo (for a redo
+    /// step).
+    pub state: T,
+    /// When it was made, from [next_stamp]: steps of several histories with one stamp undo
+    /// together.
+    pub stamp: u64,
+    /// What the edit was, for a menu: "Move wave", "Rename enemy".
+    pub label: String,
+}
+
+/// A document's undo and redo stacks of whole snapshots. Before an edit the editor hands
+/// [History::record] the document as it was; [History::undo] and [History::redo] swap the
+/// current document with a kept one, so nothing is copied but what `record` is given:
+///
+/// ```ebe
+/// # #[copy]
+/// # struct Wave { start: i32 }
+/// # struct Level { waves: Vec<Wave> }
+/// # fn refresh() {}
+/// # let mut level = Level { waves: [Wave { start: 0 }, Wave { start: 300 }, Wave { start: 600 }, Wave { start: 900 }].as_slice().to_vec() };
+/// # let mut history: History<Level> = History::new(100);
+/// let before = level.clone();
+/// level.waves[3].start = 1200;
+/// history.record(before, Some("drag wave 3"), "Move wave", None);
+/// // ...
+/// if history.undo(&mut level) { refresh(); }
+/// # assert(level.waves[3].start == 900);
+/// ```
+///
+/// Edits with the same key in a row (typing into one field, a drag) join one step, which
+/// keeps the document from before the first of them; [History::end_edit] ends such a run.
+pub struct History<T> {
+    undo: Vec<Step<T>>,
+    redo: Vec<Step<T>>,
+    last_edit: Option<String>,
+    limit: usize,
+}
+
+impl<T> History<T> {
+    /// No steps, keeping at most `limit` undo steps (the oldest go first).
+    pub fn new(limit: usize) -> History<T> {
+        History { undo: Vec::new(), redo: Vec::new(), last_edit: None, limit: limit.max(1) }
+    }
+
+    /// An edit away from `before`, called `label`. With an `edit` key equal to the last
+    /// edit's, it joins that step (which keeps its older snapshot, and takes the new label
+    /// and stamp). `stamp` puts it with steps of other histories; `None` takes a new one.
+    /// The redo steps are dropped.
+    pub fn record(&mut self, before: T, edit: Option<str>, label: str, stamp: Option<u64>) {
+        let stamp = match stamp {
+            Some(s) => s,
+            None => next_stamp(),
+        };
+        let joins = match (edit, &self.last_edit) {
+            (Some(e), Some(last)) => e == last.as_str() && !self.undo.is_empty(),
+            _ => false,
+        };
+        if joins {
+            let last = self.undo.len() - 1;
+            self.undo[last].stamp = stamp;
+            self.undo[last].label = String::from(label);
+        } else {
+            self.undo.push(Step { state: before, stamp, label: String::from(label) });
+            if self.undo.len() > self.limit {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.last_edit = match edit {
+            Some(e) => Some(String::from(e)),
+            None => None,
+        };
+    }
+
+    /// Take `current` back one step; `false` when there is none. The step undone goes on
+    /// the redo stack with a new stamp.
+    pub fn undo(&mut self, current: &mut T) -> bool {
+        let Step { state, stamp: _, label } = match self.undo.pop() {
+            Some(s) => s,
+            None => return false,
+        };
+        let previous = core::replace(current, state);
+        self.redo.push(Step { state: previous, stamp: next_stamp(), label });
+        self.last_edit = None;
+        true
+    }
+
+    /// Take `current` forward again one undone step; `false` when there is none.
+    pub fn redo(&mut self, current: &mut T) -> bool {
+        let Step { state, stamp: _, label } = match self.redo.pop() {
+            Some(s) => s,
+            None => return false,
+        };
+        let previous = core::replace(current, state);
+        self.undo.push(Step { state: previous, stamp: next_stamp(), label });
+        self.last_edit = None;
+        true
+    }
+
+    /// End the run of joined edits: a drag let go, typing paused.
+    pub fn end_edit(&mut self) {
+        self.last_edit = None;
+    }
+
+    /// Whether a run of joined edits goes on.
+    pub fn is_editing(&self) -> bool {
+        self.last_edit.is_some()
+    }
+
+    /// The stamp and label of the step [History::undo] would take.
+    pub fn next_undo(&self) -> Option<(u64, str)> {
+        match self.undo.last() {
+            Some(s) => Some((s.stamp, s.label.as_str())),
+            None => None,
+        }
+    }
+
+    /// The stamp and label of the step [History::redo] would take.
+    pub fn next_redo(&self) -> Option<(u64, str)> {
+        match self.redo.last() {
+            Some(s) => Some((s.stamp, s.label.as_str())),
+            None => None,
+        }
+    }
+
+    /// Every step, oldest first: its stamp, its label and whether it is undone.
+    pub fn steps(&self) -> Vec<(u64, str, bool)> {
+        let mut out: Vec<(u64, str, bool)> = Vec::new();
+        for s in self.undo.iter() {
+            out.push((s.stamp, s.label.as_str(), false));
+        }
+        let mut i = self.redo.len();
+        while i > 0 {
+            i -= 1;
+            out.push((self.redo[i].stamp, self.redo[i].label.as_str(), true));
+        }
+        out
+    }
+
+    /// Drop every step.
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.last_edit = None;
+    }
+}
+
+/// Which of several histories' next undo (or redo) steps comes last by stamp: the one to
+/// undo first when one key undoes across documents. `None` when none has a step.
+pub fn latest(stamps: [Option<(u64, str)>]) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    let mut i = 0;
+    while i < stamps.len() {
+        match stamps[i] {
+            Some((stamp, _)) => {
+                let newer = match best {
+                    Some((_, b)) => stamp > b,
+                    None => true,
+                };
+                if newer {
+                    best = Some((i, stamp));
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    match best {
+        Some((i, _)) => Some(i),
+        None => None,
+    }
+}

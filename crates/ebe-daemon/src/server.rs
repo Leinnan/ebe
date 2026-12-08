@@ -1,5 +1,6 @@
 //! The daemon process: accept loop, command-line requests and lifecycle.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -7,18 +8,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ebe_engine::{BuildOptions, Engine, FileDiagnostic, View};
+use ebe_engine::{BuildOptions, Engine, FileDiagnostic, Progress, View};
 use ebe_ide::IdeEngine;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::proto::{Channel, Hello, HelloReply, Request, Response, WireDiagnostic};
+use crate::configuration::{Configuration, compiler_build, lifecycle_lock};
+use crate::proto::{Channel, Hello, HelloReply, ProgressFrame, Request, Response, WireDiagnostic};
 use crate::transport::{self, Gate, Listener, StdStream, Stream};
 
 pub(crate) struct Shared {
     pub engine: Arc<Engine>,
     pub version: String,
+    config: Configuration,
+    /// For a configured daemon, whose builds depend on what it was started in: the system
+    /// version it builds for at least, which its build context has.
+    context_minimum: Option<Option<String>>,
     connections: AtomicUsize,
     last_activity: Mutex<Instant>,
     shutdown: mpsc::UnboundedSender<Shutdown>,
@@ -138,23 +144,28 @@ pub(crate) fn remove_detached(path: &Path) -> Result<(), String> {
 enum Shutdown {
     Exit,
     Stop(StdStream),
-    Clean(StdStream),
 }
 
 /// Run the daemon for `root` until it is stopped or idle. Returns immediately when another
 /// daemon already serves the workspace.
-pub fn run(root: &Path) -> Result<(), String> {
-    run_daemon(root, false)
-}
-
-/// Automatically started daemons log to the workspace after they acquire it.
-pub fn run_background(root: &Path) -> Result<(), String> {
-    run_daemon(root, true)
-}
-
-fn run_daemon(root: &Path, background: bool) -> Result<(), String> {
+pub fn run(root: &Path, config: Configuration, background: bool, build: bool) -> Result<(), String> {
     let root = dunce::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let build_id = ebe_engine::build_id(&root);
+    let startup = lifecycle_lock(&root)?;
+    config.apply()?;
+    // the variables the packages declare are in what a client compares (see `handshake`);
+    // the fingerprints of builds have them where they matter, in a Rust archive's key
+    let minimum = if config.is_default() { None } else { config.minimum(&root) };
+    let build_context = if config.is_default() {
+        None
+    } else {
+        match Configuration::set_minimum(minimum.as_deref()) {
+            Ok(()) => Some(Configuration::build_context(minimum.as_deref(), &[])?),
+            Err(error) if build => return Err(error),
+            Err(_) => None,
+        }
+    };
+    let version = ebe_engine::build_id(&root);
+    let build_id = config.instance(&version);
     let socket = transport::endpoint(&root, &build_id);
     transport::secure_dir(&socket)?;
     let waiting = Instant::now();
@@ -178,7 +189,7 @@ fn run_daemon(root: &Path, background: bool) -> Result<(), String> {
         None
     };
     let opening = Instant::now();
-    let engine = match Engine::open(&root) {
+    let engine = match Engine::open_instance(&root, &version, &build_id, build_context.clone()) {
         Ok(engine) => Arc::new(engine),
         Err(error) => {
             if let Some(log) = &mut log {
@@ -200,6 +211,7 @@ fn run_daemon(root: &Path, background: bool) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let bound = transport::bind(&socket)?;
+    drop(startup);
     let stale_root = root.clone();
     let stale_id = build_id.clone();
     let result = (|| {
@@ -209,7 +221,8 @@ fn run_daemon(root: &Path, background: bool) -> Result<(), String> {
         runtime.block_on(async {
             tokio::task::spawn_blocking(move || remove_stale_builds(&stale_root, &stale_id));
             let listener = Listener::new(bound).map_err(|e| e.to_string())?;
-            Ok::<_, String>(serve(engine.clone(), listener, opened, log_path.clone()).await)
+            let context_minimum = build_context.is_some().then_some(minimum);
+            Ok::<_, String>(serve(engine.clone(), listener, opened, log_path.clone(), config, context_minimum, version).await)
         })
     })();
     transport::unbind(&socket);
@@ -218,26 +231,18 @@ fn run_daemon(root: &Path, background: bool) -> Result<(), String> {
     drop(runtime);
     let cache_result = engine.sync_cache();
     drop(engine);
+    // what is still to be written to the machine-wide cache
+    ebe_cache::shared::flush();
     mark_used(&own);
     let requests = result?;
-    let cleaning = requests.iter().any(|command| matches!(command, Shutdown::Clean(_)));
-    // The log is open in `.ebe`, which Windows cannot rename while it is.
+    // Especially on Windows, release all state files before acknowledging the stop.
     #[cfg(windows)]
-    if cleaning {
-        release_log(log.take());
-    }
-    let detached = if cleaning {
-        detach_generated(&root, &lock).map(Some)
-    } else {
-        Ok(None)
-    };
+    release_log(log.take());
+    drop(log);
     drop(lock);
-    let clean_result = detached.and_then(|path| path.map_or(Ok(()), |path| remove_detached(&path)));
     for command in requests {
-        match command {
-            Shutdown::Exit => {}
-            Shutdown::Stop(stream) => send_shutdown_reply(stream, &cache_result, "daemon stopped"),
-            Shutdown::Clean(stream) => send_shutdown_reply(stream, &clean_result, "Removed .ebe"),
+        if let Shutdown::Stop(stream) = command {
+            send_shutdown_reply(stream, &cache_result, "daemon stopped");
         }
     }
     cache_result
@@ -289,13 +294,23 @@ fn send_shutdown_reply(mut stream: StdStream, result: &Result<(), String>, messa
     }
 }
 
-async fn serve(engine: Arc<Engine>, listener: Listener, opened: Duration, log: Option<PathBuf>) -> Vec<Shutdown> {
+async fn serve(
+    engine: Arc<Engine>,
+    listener: Listener,
+    opened: Duration,
+    log: Option<PathBuf>,
+    config: Configuration,
+    context_minimum: Option<Option<String>>,
+    version: String,
+) -> Vec<Shutdown> {
     let (shutdown, mut commands) = mpsc::unbounded_channel();
     let (closing, _) = watch::channel(false);
     let (disk_revision, _) = watch::channel(engine.disk_revision());
     let (refresh_requested, saves) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
-        version: ebe_engine::build_id(engine.root()),
+        version,
+        config,
+        context_minimum,
         engine,
         connections: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
@@ -408,18 +423,30 @@ fn remove_stale_builds(root: &Path, own_id: &str) {
         .collect();
     // newest first
     others.sort_by_key(|b| std::cmp::Reverse(b.0));
+    let current_build = compiler_build(own_id);
+    let mut recent = BTreeSet::new();
+    for (_, id, _) in &others {
+        if recent.len() == KEEP_BUILDS {
+            break;
+        }
+        let build = compiler_build(id);
+        if build != current_build {
+            recent.insert(build);
+        }
+    }
     let now = std::time::SystemTime::now();
-    for (rank, (used, id, path)) in others.into_iter().enumerate() {
-        let old = now.duration_since(used).is_ok_and(|age| age > STALE_AFTER);
-        if !old && rank < KEEP_BUILDS {
+    for (used, id, path) in &others {
+        let old = now.duration_since(*used).is_ok_and(|age| age > STALE_AFTER);
+        let build = compiler_build(id);
+        if !old && (build == current_build || recent.contains(build)) {
             continue;
         }
         // a build whose daemon still runs keeps its directory
-        if let Ok(WorkspaceLock::Held(lock)) = try_lock_workspace(root, &id, false) {
-            let removed = fs::remove_dir_all(&path);
+        if let Ok(WorkspaceLock::Held(lock)) = try_lock_workspace(root, id, false) {
+            let removed = fs::remove_dir_all(path);
             drop(lock);
             if removed.is_ok() {
-                eprintln!("ebe daemon: removed the files of compiler build {id}, unused since {}", age_text(now, used));
+                eprintln!("ebe daemon: removed the files of compiler build {id}, unused since {}", age_text(now, *used));
             }
         }
     }
@@ -603,11 +630,11 @@ async fn connection(
         channel = handshake(&mut stream, shared) => channel,
     };
     match channel {
-        Some(Channel::Lsp) => {
+        Some((Channel::Lsp, _)) => {
             crate::lsp::serve(stream, shared.clone(), closing).await;
             shared.touch();
         }
-        Some(channel @ (Channel::Cli | Channel::Control)) => {
+        Some((channel @ (Channel::Cli | Channel::Control), watched)) => {
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
             tokio::select! {
@@ -625,13 +652,9 @@ async fn connection(
                 let _ = stream.write_all(format!("{text}\n").as_bytes()).await;
                 return;
             }
-            if matches!(request, Request::Stop | Request::Clean) {
+            if matches!(request, Request::Stop) {
                 if let Ok(stream) = stream.into_std() {
-                    let command = match request {
-                        Request::Clean => Shutdown::Clean(stream),
-                        _ => Shutdown::Stop(stream),
-                    };
-                    let _ = shared.shutdown.send(command);
+                    let _ = shared.shutdown.send(Shutdown::Stop(stream));
                 }
                 return;
             }
@@ -656,11 +679,36 @@ async fn connection(
 
             let engine = shared.engine.clone();
             let version = shared.version.clone();
-            let response = tokio::task::spawn_blocking(move || {
-                ebe_engine::ice::catch(|| handle(&engine, &version, request))
+            let config = shared.config.clone();
+            let progress = Progress::new();
+            let reported = progress.clone();
+            let mut work = tokio::task::spawn_blocking(move || {
+                ebe_engine::ice::catch(|| handle(&engine, &version, &config, request, &reported))
                     .unwrap_or_else(|ice| Response { error: Some(ice.to_string()), ..Response::default() })
-            })
-            .await
+            });
+            // While the work goes on, a client that shows it is told how far it is: when
+            // there is news, and not more often than it can show. The threads doing the
+            // work only count; nothing is sent from them.
+            let mut news = tokio::time::interval(PROGRESS_INTERVAL);
+            news.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut listening = watched;
+            let mut sent = progress.version();
+            let joined = loop {
+                tokio::select! {
+                    biased;
+                    joined = &mut work => break joined,
+                    _ = news.tick(), if listening => {
+                        if progress.version() != sent {
+                            (sent, listening) = send_progress(&mut stream, &progress).await;
+                        }
+                    }
+                }
+            };
+            // where the work ended, so that what the client showed last is not behind it
+            if listening && progress.version() != sent {
+                let _ = send_progress(&mut stream, &progress).await;
+            }
+            let response = joined
             .unwrap_or_else(|e| Response {
                 error: Some(format!("internal compiler error: {e}")),
                 ..Response::default()
@@ -698,71 +746,95 @@ async fn changed_since(shared: &Arc<Shared>, after: u64) -> u64 {
     }
 }
 
-async fn handshake(stream: &mut Stream, shared: &Shared) -> Option<Channel> {
+/// How often a client that shows a build's progress is told of it, at most.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Tell the client how far the work is; the version of what was sent, and whether the
+/// client is still there to be told more. The work goes on either way.
+async fn send_progress(stream: &mut Stream, progress: &Progress) -> (u64, bool) {
+    let version = progress.version();
+    let frame = ProgressFrame { progress: progress.snapshot() };
+    let text = serde_json::to_string(&frame).unwrap_or_default();
+    let written = tokio::time::timeout(Duration::from_secs(1), stream.write_all(format!("{text}\n").as_bytes())).await;
+    (version, matches!(written, Ok(Ok(()))))
+}
+
+/// The channel a client asks for, and whether it shows the progress of what it asks.
+async fn handshake(stream: &mut Stream, shared: &Shared) -> Option<(Channel, bool)> {
     let hello: Hello = serde_json::from_str(&read_line(stream).await?).ok()?;
     // a client of another build has a daemon of its own; it reaches this one only to ask
     // how it is or to stop it
     let ok = hello.version == shared.version || hello.channel == Channel::Control;
-    let reply = serde_json::to_string(&HelloReply { ok, version: shared.version.clone() }).ok()?;
+    let (build_context, build_env) = match &shared.context_minimum {
+        Some(minimum) => {
+            let declared = shared.engine.workspace().declared_env();
+            (Configuration::build_context(minimum.as_deref(), &declared).ok(), declared)
+        }
+        None => (None, Vec::new()),
+    };
+    let reply = serde_json::to_string(&HelloReply { ok, version: shared.version.clone(), build_context, build_env }).ok()?;
     stream.write_all(format!("{reply}\n").as_bytes()).await.ok()?;
     shared.touch();
     if ok {
-        Some(hello.channel)
+        Some((hello.channel, hello.progress && hello.channel == Channel::Cli))
     } else {
         eprintln!("ebe daemon: turned away a client of build {}", hello.version);
         None
     }
 }
 
-/// Build in this process, without the daemon: what `ebe build --target` does for a target
-/// other than the host, which the daemon (shared with editors) does not build for. The
-/// target must be set before.
-pub fn build_in_process(root: &Path, options: BuildOptions, bins: Option<&ebe_engine::Bins>) -> Result<Response, String> {
-    let engine = Engine::open(root)?;
-    let result = ebe_engine::ice::catch(|| match bins {
-        None => engine.build_tests(options),
-        Some(bins) => engine.build_bins(options, bins),
+/// A response with what the engine counted and timed since `start`, when it was opened for
+/// one request of this process.
+fn measured(engine: &Engine, start: Instant) -> Response {
+    let mut timings = engine.timings();
+    timings.total = start.elapsed().as_micros() as u64;
+    Response { counters: Some(engine.counters()), timings: Some(timings), ..Response::default() }
+}
+
+/// Check the core library and its tests using the separate core-test cache.
+pub fn check_core_in_process(root: &Path, progress: &Progress) -> Result<Response, String> {
+    let start = Instant::now();
+    let engine = Engine::open_scoped(root, &ebe_engine::build_id(root), ebe_engine::TestScope::Core)?;
+    let diagnostics = ebe_engine::ice::catch(|| {
+        engine.sync_disk();
+        engine.diagnostics_reporting(View::Disk, progress)
     })
     .map_err(|ice| ice.to_string())?;
-    Ok(Response {
-        diagnostics: wire(result.diagnostics),
-        output: result.output,
-        outputs: result.outputs,
-        libraries: result.libraries,
-        error: result.error,
-        info: (!result.notes.is_empty()).then(|| result.notes.join("\n")),
-        tests: result.tests,
-        ..Response::default()
-    })
+    Ok(Response { diagnostics: wire(diagnostics), ..measured(&engine, start) })
 }
 
-/// Build the tests of the core library in this process: what `ebe test --core` does. The
-/// daemon's engine leaves those tests out, and keeps its cache for the project.
-/// Build the tests of the project at `root` in this process, without a daemon: for a project
-/// made only for one run, as `ebe test --doc` makes one.
-pub fn build_tests_in_process(root: &Path, options: BuildOptions) -> Result<Response, String> {
-    let engine = Engine::open_scoped(root, &ebe_engine::build_id(root), ebe_engine::TestScope::Project)?;
-    let result = ebe_engine::ice::catch(|| engine.build_tests(options)).map_err(|ice| ice.to_string())?;
-    Ok(Response {
-        diagnostics: wire(result.diagnostics),
-        output: result.output,
-        error: result.error,
-        info: (!result.notes.is_empty()).then(|| result.notes.join("\n")),
-        tests: result.tests,
-        ..Response::default()
-    })
+/// Build the project generated for a single doc-test invocation.
+pub fn build_tests_in_process(root: &Path, options: BuildOptions, progress: &Progress) -> Result<Response, String> {
+    build_scoped_tests_in_process(root, options, progress, ebe_engine::TestScope::Project)
 }
 
-pub fn build_core_tests_in_process(root: &Path, options: BuildOptions) -> Result<Response, String> {
-    let engine = Engine::open_scoped(root, &ebe_engine::build_id(root), ebe_engine::TestScope::Core)?;
-    let result = ebe_engine::ice::catch(|| engine.build_tests(options)).map_err(|ice| ice.to_string())?;
+/// Build the core library's tests in their separate cache.
+pub fn build_core_tests_in_process(root: &Path, options: BuildOptions, progress: &Progress) -> Result<Response, String> {
+    build_scoped_tests_in_process(root, options, progress, ebe_engine::TestScope::Core)
+}
+
+/// The examples in the core library's doc comments as tests, from the copy of the library
+/// that `ebe test --doc --core` wrote under `.ebe/core-doctest/core`.
+pub fn build_core_doc_tests_in_process(root: &Path, options: BuildOptions, progress: &Progress) -> Result<Response, String> {
+    build_scoped_tests_in_process(root, options, progress, ebe_engine::TestScope::CoreDoc)
+}
+
+fn build_scoped_tests_in_process(
+    root: &Path,
+    options: BuildOptions,
+    progress: &Progress,
+    scope: ebe_engine::TestScope,
+) -> Result<Response, String> {
+    let start = Instant::now();
+    let engine = Engine::open_scoped(root, &ebe_engine::build_id(root), scope)?;
+    let result = ebe_engine::ice::catch(|| engine.build_tests_reporting(options, progress)).map_err(|ice| ice.to_string())?;
     Ok(Response {
         diagnostics: wire(result.diagnostics),
         output: result.output,
         error: result.error,
         info: (!result.notes.is_empty()).then(|| result.notes.join("\n")),
         tests: result.tests,
-        ..Response::default()
+        ..measured(&engine, start)
     })
 }
 
@@ -782,29 +854,39 @@ fn wire(diagnostics: impl IntoIterator<Item = (PathBuf, Vec<FileDiagnostic>)>) -
         .collect()
 }
 
-fn handle(engine: &Engine, version: &str, request: Request) -> Response {
+fn handle(engine: &Engine, version: &str, config: &Configuration, request: Request, progress: &Progress) -> Response {
     engine.reset_counters();
     let start = std::time::Instant::now();
     let mut response = match request {
         Request::Check => {
             engine.sync_disk();
-            Response { diagnostics: wire(engine.diagnostics(View::Disk)), ..Response::default() }
+            Response { diagnostics: wire(engine.diagnostics_reporting(View::Disk, progress)), ..Response::default() }
         }
-        Request::Build { options, bins } => {
-            let result = engine.build_bins(options, &bins);
+        Request::Build { options, bins, trace_exclude } => {
+            engine.set_trace_exclude(trace_exclude);
+            let result = engine.build_bins_reporting(options, &bins, progress);
+            let (phone, phone_error) = if ebe_engine::target::current().is_mobile() && !result.has_errors() {
+                match engine.phone() {
+                    Ok(phone) => (phone, None),
+                    Err(error) => (None, Some(error)),
+                }
+            } else {
+                (None, None)
+            };
             Response {
                 diagnostics: wire(result.diagnostics),
                 output: result.output,
                 outputs: result.outputs,
                 libraries: result.libraries,
-                error: result.error,
+                phone,
+                error: result.error.or(phone_error),
                 info: (!result.notes.is_empty()).then(|| result.notes.join("\n")),
                 revision: Some(result.revision),
                 ..Response::default()
             }
         }
         Request::HotPatch { options, bins } => {
-            let result = engine.build_hot_patch(options, &bins);
+            let result = engine.build_hot_patch_reporting(options, &bins, progress);
             Response {
                 diagnostics: wire(result.diagnostics),
                 error: result.error,
@@ -815,8 +897,9 @@ fn handle(engine: &Engine, version: &str, request: Request) -> Response {
                 ..Response::default()
             }
         }
-        Request::Test { options } => {
-            let result = engine.build_tests(options);
+        Request::Test { options, trace_exclude } => {
+            engine.set_trace_exclude(trace_exclude);
+            let result = engine.build_tests_reporting(options, progress);
             Response {
                 diagnostics: wire(result.diagnostics),
                 output: result.output,
@@ -863,15 +946,80 @@ fn handle(engine: &Engine, version: &str, request: Request) -> Response {
             engine.sync_disk();
             Response { docs: Some(engine.docs_of(View::Disk, scope)), ..Response::default() }
         }
+        Request::Inspect { request } => {
+            use ebe_inspect_model::{InspectRequest, InspectResponse};
+            engine.sync_disk();
+            let disk_revision = engine.disk_revision();
+            let revision = Some(disk_revision);
+            match request {
+                InspectRequest::Revision => Response {
+                    inspect: Some(InspectResponse::Revision { revision: disk_revision, process_id: std::process::id() }),
+                    revision,
+                    ..Response::default()
+                },
+                InspectRequest::Graph { scope, with_occurrences } => Response {
+                    inspect: Some(InspectResponse::Graph(Box::new(engine.inspect_graph(
+                        View::Disk,
+                        scope,
+                        with_occurrences,
+                    )))),
+                    revision,
+                    ..Response::default()
+                },
+                InspectRequest::Flow { symbol } => match engine.inspect_flow(View::Disk, &symbol) {
+                    Ok(flow) => Response {
+                        inspect: Some(InspectResponse::Flow(Box::new(flow))),
+                        revision,
+                        ..Response::default()
+                    },
+                    Err(error) => Response { error: Some(error), revision, ..Response::default() },
+                },
+                InspectRequest::CallOutline { symbol, scope } => match engine.inspect_call_outline(View::Disk, &symbol, scope) {
+                    Ok(outline) => Response {
+                        inspect: Some(InspectResponse::CallOutline(Box::new(outline))),
+                        revision,
+                        ..Response::default()
+                    },
+                    Err(error) => Response { error: Some(error), revision, ..Response::default() },
+                },
+                InspectRequest::Slice { file, offset, direction } => {
+                    match engine.inspect_slice(View::Disk, &file, offset, direction) {
+                        Ok(slice) => Response {
+                            inspect: Some(InspectResponse::Slice(Box::new(slice))),
+                            revision,
+                            ..Response::default()
+                        },
+                        Err(error) => {
+                            Response { error: Some(error), revision, ..Response::default() }
+                        }
+                    }
+                }
+                InspectRequest::ErrorFlow { scope } => Response {
+                    inspect: Some(InspectResponse::ErrorFlow(Box::new(
+                        engine.inspect_error_flow(View::Disk, scope),
+                    ))),
+                    revision,
+                    ..Response::default()
+                },
+                InspectRequest::Source { file } => match engine.inspect_source(View::Disk, &file) {
+                    Ok(contents) => Response {
+                        inspect: Some(InspectResponse::Source { file, contents }),
+                        revision,
+                        ..Response::default()
+                    },
+                    Err(error) => Response { error: Some(error), revision, ..Response::default() },
+                },
+            }
+        }
         Request::Status => Response {
             info: Some(format!(
-                "daemon {version} (pid {}) serving {}",
+                "daemon {version} (pid {}) serving {} · {config}",
                 std::process::id(),
                 engine.root().display()
             )),
             ..Response::default()
         },
-        Request::Stop | Request::Clean | Request::Watch { .. } => {
+        Request::Stop | Request::Watch { .. } => {
             unreachable!("lifecycle commands and watches are handled before compilation")
         }
     };

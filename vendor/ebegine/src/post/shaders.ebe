@@ -1,0 +1,585 @@
+//! The WGSL of the post-processing: what its passes share, the glow, the picture put
+//! together, and the smoothing of edges.
+
+/// The module `post`: the values of a pass, the texture it reads, the triangle that covers
+/// its target, and what a picture goes through last.
+pub const POST_WGSL: str = "
+struct Post {
+    // one texel of what the pass reads (xy), and the size of the scene in texels (zw)
+    texel: vec4f,
+    // the glow: threshold, knee, radius, intensity
+    bloom: vec4f,
+    // exposure, the tone map, how the glow is put in (0 not, 1 mixed, 2 added), aberration
+    tone: vec4f,
+    // white balance, and the saturation
+    balance: vec4f,
+    // lift, and the contrast
+    lift: vec4f,
+    // one over gamma, and how much of the tints
+    gamma: vec4f,
+    // gain, and how much colour is drained
+    gain: vec4f,
+    // the shadows' tint, and the vignette
+    shadow_tint: vec4f,
+    // the highlights' tint, and how much darker everything is
+    highlight_tint: vec4f,
+    // the flash and how much of it
+    flash: vec4f,
+    // grain, time, whether the target encodes what is written, dither
+    last: vec4f,
+    // width over height, whether there is a table, whether the light is graded, how much
+    // the picture is sharpened
+    more: vec4f,
+    // how much of the colourist's table, and how many colours it has to a side
+    table: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> post: Post;
+@group(0) @binding(1) var source: texture_2d<f32>;
+@group(0) @binding(2) var source_sampler: sampler;
+
+struct PostOut {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+}
+
+// one triangle over the whole target
+@vertex fn vs_post(@builtin(vertex_index) index: u32) -> PostOut {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: PostOut;
+    out.clip = vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+    out.uv = vec2f(p.x, 1.0 - p.y);
+    return out;
+}
+
+fn read(uv: vec2f) -> vec3f {
+    return textureSampleLevel(source, source_sampler, uv, 0.0).rgb;
+}
+
+// light as a display's numbers
+fn srgb_of(light: vec3f) -> vec3f {
+    let c = clamp(light, vec3f(0.0), vec3f(1.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3f(1.0 / 2.4)) - vec3f(0.055), step(vec3f(0.0031308), c));
+}
+
+// a display's numbers as light
+fn light_of(srgb: vec3f) -> vec3f {
+    let c = clamp(srgb, vec3f(0.0), vec3f(1.0));
+    return mix(c / 12.92, pow((c + vec3f(0.055)) / 1.055, vec3f(2.4)), step(vec3f(0.04045), c));
+}
+
+fn hash(at: vec2f) -> f32 {
+    var p = fract(at * vec2f(123.34, 456.21));
+    p += vec2f(dot(p, p + vec2f(45.32)));
+    return fract(p.x * p.y);
+}
+
+// What a picture goes through last: grain, a little noise against bands in dark
+// gradients, and the form the target stores. `color` is a display's numbers, `cell` the
+// texel of the scene.
+fn finish(color: vec3f, cell: vec2f) -> vec4f {
+    var c = color;
+    if (post.last.x > 0.0) {
+        c += vec3f((hash(floor(cell) + vec2f(fract(post.last.y) * 97.0)) - 0.5) * post.last.x);
+    }
+    if (post.last.w > 0.5) {
+        c += vec3f((hash(cell * 1.7 + vec2f(31.0)) - 0.5) / 255.0);
+    }
+    c = clamp(c, vec3f(0.0), vec3f(1.0));
+    if (post.last.z > 0.5) {
+        c = light_of(c);
+    }
+    return vec4f(c, 1.0);
+}
+";
+
+/// The module `post_bloom`: the passes of the glow. The 13 taps are those of Jimenez's
+/// downsample (Call of Duty, 2014), which keep thin bright lines from flickering as they
+/// move.
+pub const BLOOM_WGSL: str = "
+#import post
+
+fn downsample13(uv: vec2f) -> vec3f {
+    let t = post.texel.xy;
+    let a = read(uv + t * vec2f(-2.0, 2.0));
+    let b = read(uv + t * vec2f(0.0, 2.0));
+    let c = read(uv + t * vec2f(2.0, 2.0));
+    let d = read(uv + t * vec2f(-2.0, 0.0));
+    let e = read(uv);
+    let f = read(uv + t * vec2f(2.0, 0.0));
+    let g = read(uv + t * vec2f(-2.0, -2.0));
+    let h = read(uv + t * vec2f(0.0, -2.0));
+    let i = read(uv + t * vec2f(2.0, -2.0));
+    let j = read(uv + t * vec2f(-1.0, 1.0));
+    let k = read(uv + t * vec2f(1.0, 1.0));
+    let l = read(uv + t * vec2f(-1.0, -1.0));
+    let m = read(uv + t * vec2f(1.0, -1.0));
+    return e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+}
+
+// the scene at half its size, with only the light that glows
+@fragment fn fs_prefilter(in: PostOut) -> @location(0) vec4f {
+    // clamped against fireflies and against what is not a number
+    var c = min(downsample13(in.uv) * post.tone.x, vec3f(64.0));
+    c = max(c, vec3f(0.0));
+    let threshold = post.bloom.x;
+    let knee = post.bloom.y;
+    let bright = max(c.r, max(c.g, c.b));
+    var soft = clamp(bright - threshold + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee);
+    let keep = max(soft, bright - threshold) / max(bright, 0.00001);
+    return vec4f(c * keep, 1.0);
+}
+
+@fragment fn fs_down(in: PostOut) -> @location(0) vec4f {
+    return vec4f(downsample13(in.uv), 1.0);
+}
+
+// a blur at twice its size, to be mixed into the one above it by the radius
+@fragment fn fs_up(in: PostOut) -> @location(0) vec4f {
+    let uv = in.uv;
+    let t = post.texel.xy;
+    var c = read(uv) * 4.0;
+    c += (read(uv + t * vec2f(-1.0, 0.0)) + read(uv + t * vec2f(1.0, 0.0)) + read(uv + t * vec2f(0.0, -1.0)) + read(uv + t * vec2f(0.0, 1.0))) * 2.0;
+    c += read(uv + t * vec2f(-1.0, -1.0)) + read(uv + t * vec2f(1.0, -1.0)) + read(uv + t * vec2f(-1.0, 1.0)) + read(uv + t * vec2f(1.0, 1.0));
+    return vec4f(c / 16.0, post.bloom.z);
+}
+";
+
+/// The module `post_composite`: the scene's light made the picture a display shows.
+pub const COMPOSITE_WGSL: str = "
+#import post
+
+@group(0) @binding(3) var bloom_map: texture_2d<f32>;
+@group(0) @binding(4) var bloom_sampler: sampler;
+#ifdef TABLES_3D
+@group(0) @binding(5) var lut: texture_3d<f32>;
+@group(0) @binding(7) var grading: texture_3d<f32>;
+#else
+@group(0) @binding(5) var lut: texture_2d<f32>;
+@group(0) @binding(7) var grading: texture_2d<f32>;
+#endif
+@group(0) @binding(6) var lut_sampler: sampler;
+@group(0) @binding(8) var grading_sampler: sampler;
+
+fn agx_contrast(x: vec3f) -> vec3f {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - vec3f(0.00232);
+}
+
+fn agx(light: vec3f) -> vec3f {
+    let m = mat3x3f(0.842479062253094, 0.0423282422610123, 0.0423756549057051, 0.0784335999999992, 0.878468636469772, 0.0784336, 0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var v = m * light;
+    v = clamp(log2(max(v, vec3f(1e-10))), vec3f(min_ev), vec3f(max_ev));
+    v = (v - vec3f(min_ev)) / (max_ev - min_ev);
+    return clamp(agx_contrast(v), vec3f(0.0), vec3f(1.0));
+}
+
+fn filmic(x: vec3f) -> vec3f {
+    return clamp((x * (2.51 * x + vec3f(0.03))) / (x * (2.43 * x + vec3f(0.59)) + vec3f(0.14)), vec3f(0.0), vec3f(1.0));
+}
+
+#ifdef TABLES_3D
+// Tony McMapface: the light, squashed into 0 to 1, looks up its display colour in a block
+// of 48 texels to a side (Tomasz Stachowiak), mixed from the eight around it.
+fn tony(light: vec3f) -> vec3f {
+    let c = max(light, vec3f(0.0));
+    let t = clamp((c / (c + vec3f(1.0))) * 47.0, vec3f(0.0), vec3f(47.0));
+    return srgb_of(textureSampleLevel(lut, lut_sampler, (t + vec3f(0.5)) / 48.0, 0.0).rgb);
+}
+
+// A display colour as the colourist's table has it, mixed from the eight around it.
+fn graded(o: vec3f) -> vec3f {
+    let n = post.table.y;
+    let t = clamp(o, vec3f(0.0), vec3f(1.0)) * (n - 1.0);
+    return textureSampleLevel(grading, grading_sampler, (t + vec3f(0.5)) / n, 0.0).rgb;
+}
+#else
+// one slice of the table: 48 by 48 texels, eight slices a row
+fn lut_slice(rg: vec2f, slice: f32) -> vec3f {
+    let row = floor(slice / 8.0);
+    let corner = vec2f(slice - row * 8.0, row) * 48.0;
+    return textureSampleLevel(lut, lut_sampler, (corner + rg) / vec2f(384.0, 288.0), 0.0).rgb;
+}
+
+// Tony McMapface: the light, squashed into 0 to 1, looks up its display colour in a table
+// of 48 slices (Tomasz Stachowiak). Between two slices, a mix of both.
+fn tony(light: vec3f) -> vec3f {
+    let c = max(light, vec3f(0.0));
+    let t = clamp((c / (c + vec3f(1.0))) * 47.0, vec3f(0.0), vec3f(47.0));
+    let b0 = floor(t.z);
+    let b1 = min(b0 + 1.0, 47.0);
+    let rg = t.xy + vec2f(0.5);
+    return srgb_of(mix(lut_slice(rg, b0), lut_slice(rg, b1), t.z - b0));
+}
+
+// A display colour as the colourist's table has it: its slices side by side, n colours
+// to a side; between two slices, a mix of both.
+fn graded(o: vec3f) -> vec3f {
+    let n = post.table.y;
+    let t = clamp(o, vec3f(0.0), vec3f(1.0)) * (n - 1.0);
+    let b0 = min(floor(t.z), n - 2.0);
+    let rg = t.xy + vec2f(0.5);
+    let size = vec2f(n * n, n);
+    let low = textureSampleLevel(grading, grading_sampler, (vec2f(b0 * n, 0.0) + rg) / size, 0.0).rgb;
+    let high = textureSampleLevel(grading, grading_sampler, (vec2f((b0 + 1.0) * n, 0.0) + rg) / size, 0.0).rgb;
+    return mix(low, high, t.z - b0);
+}
+#endif
+
+// the light as a display's numbers
+fn to_display(light: vec3f) -> vec3f {
+    let which = post.tone.y;
+    if (which > 3.5) {
+        // a display's numbers already
+        return clamp(light, vec3f(0.0), vec3f(1.0));
+    }
+    if (which > 2.5 && post.more.y > 0.5) {
+        return tony(light);
+    }
+    if (which > 1.5 && which < 2.5) {
+        return srgb_of(filmic(light));
+    }
+    if (which > 0.5) {
+        return agx(light);
+    }
+    return srgb_of(light);
+}
+
+@fragment fn fs_composite(in: PostOut) -> @location(0) vec4f {
+    let uv = in.uv;
+    let from_center = uv - vec2f(0.5);
+    var c: vec3f;
+    if (post.tone.w > 0.0) {
+        let off = from_center * 2.0 * post.tone.w * post.texel.xy;
+        c = vec3f(read(uv + off).r, read(uv).g, read(uv - off).b);
+    } else {
+        c = read(uv);
+    }
+    c *= post.tone.x;
+    if (post.tone.z > 1.5) {
+        c += textureSampleLevel(bloom_map, bloom_sampler, uv, 0.0).rgb * post.bloom.w;
+    } else if (post.tone.z > 0.5) {
+        c = mix(c, textureSampleLevel(bloom_map, bloom_sampler, uv, 0.0).rgb, post.bloom.w);
+    }
+    // the light is graded as light
+    if (post.more.z > 0.5) {
+        c = max(c * post.balance.rgb, vec3f(0.0));
+        c = 0.18 * pow(c / 0.18 + vec3f(0.000001), vec3f(post.lift.w));
+        let luma = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+        c = max(mix(vec3f(luma), c, post.balance.w), vec3f(0.0));
+        c = pow(max(c * post.gain.rgb + post.lift.rgb, vec3f(0.0)), post.gamma.rgb);
+    }
+    var o = to_display(c);
+    // the colourist's table
+    if (post.table.x > 0.0) {
+        o = mix(o, graded(o), post.table.x);
+    }
+    // the look is put on the picture: blacks lifted towards one tint, bright parts
+    // tinted with another, colour drained, the corners and the whole darkened, a flash
+    var l = dot(o, vec3f(0.299, 0.587, 0.114));
+    let tints = post.gamma.w;
+    if (tints > 0.0) {
+        let lifted = post.shadow_tint.rgb + o * (vec3f(1.0) - post.shadow_tint.rgb);
+        o = mix(o, lifted, tints);
+        o *= mix(vec3f(1.0), post.highlight_tint.rgb, tints * smoothstep(0.3, 0.9, l));
+        l = dot(o, vec3f(0.299, 0.587, 0.114));
+    }
+    o = mix(o, vec3f(l), post.gain.w);
+    let d = length(from_center * vec2f(post.more.x, 1.0));
+    o *= 1.0 - post.shadow_tint.w * smoothstep(0.35, 1.0, d);
+    o *= 1.0 - post.highlight_tint.w;
+    o = mix(o, post.flash.rgb, post.flash.a);
+    return finish(o, uv * post.texel.zw);
+}
+";
+
+/// The module `post_fxaa`: FXAA after Timothy Lottes. Where the picture's brightness
+/// changes across an edge, it is blended along the edge.
+pub const FXAA_WGSL: str = "
+#import post
+
+fn luma_of(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.299, 0.587, 0.114));
+}
+
+fn smoothed(uv: vec2f) -> vec3f {
+    let t = post.texel.xy;
+    let m = read(uv);
+    let lm = luma_of(m);
+    let nw = luma_of(read(uv + t * vec2f(-1.0, -1.0)));
+    let ne = luma_of(read(uv + t * vec2f(1.0, -1.0)));
+    let sw = luma_of(read(uv + t * vec2f(-1.0, 1.0)));
+    let se = luma_of(read(uv + t * vec2f(1.0, 1.0)));
+    let lo = min(lm, min(min(nw, ne), min(sw, se)));
+    let hi = max(lm, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.0312, hi * 0.125)) {
+        return m;
+    }
+    var dir = vec2f(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    let reduce = max((nw + ne + sw + se) * 0.03125, 0.0078125);
+    let scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * scale, vec2f(-8.0), vec2f(8.0)) * t;
+    let a = 0.5 * (read(uv + dir * (1.0 / 3.0 - 0.5)) + read(uv + dir * (2.0 / 3.0 - 0.5)));
+    let b = a * 0.5 + 0.25 * (read(uv - dir * 0.5) + read(uv + dir * 0.5));
+    let lb = luma_of(b);
+    if (lb < lo || lb > hi) {
+        return a;
+    }
+    return b;
+}
+
+@fragment fn fs_fxaa(in: PostOut) -> @location(0) vec4f {
+    return finish(smoothed(in.uv), in.uv * post.texel.zw);
+}
+";
+
+/// The module `post_sharpen`: a finished picture with its contrast raised from texel to
+/// texel, as far as each place allows.
+pub const SHARPEN_WGSL: str = "
+#import post
+
+// Takes from a texel a part of the four around it (after AMD's RCAS): the part is the
+// largest that leaves the result between the darkest and the lightest of them, so an edge
+// gets steeper without a halo beside it, and what is flat stays as it is.
+fn sharpened(uv: vec2f) -> vec3f {
+    let t = post.texel.xy;
+    let e = read(uv);
+    let b = read(uv + vec2f(0.0, -t.y));
+    let d = read(uv + vec2f(-t.x, 0.0));
+    let f = read(uv + vec2f(t.x, 0.0));
+    let h = read(uv + vec2f(0.0, t.y));
+    let lo = min(min(b, d), min(f, h));
+    let hi = max(max(b, d), max(f, h));
+    let hit_lo = lo / (4.0 * hi + vec3f(0.00001));
+    let hit_hi = (vec3f(1.0) - hi) / min(4.0 * lo - vec3f(4.0), vec3f(-0.00001));
+    let lobes = max(-hit_lo, hit_hi);
+    let lobe = max(-0.1875, min(max(lobes.r, max(lobes.g, lobes.b)), 0.0)) * post.more.w;
+    return (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+}
+
+@fragment fn fs_sharpen(in: PostOut) -> @location(0) vec4f {
+    return finish(sharpened(in.uv), in.uv * post.texel.zw);
+}
+";
+
+/// The module `post_taa`: a frame joined to what is remembered of the ones before it.
+pub const TAA_WGSL: str = "
+// What joining a frame to the ones before goes by.
+struct Taa {
+    // from this frame's clip space to the one before's, neither with its jitter
+    clip_before_from_clip: mat4x4f,
+    // the picture's width and height in texels, and one over each
+    size: vec4f,
+    // how much of the picture is this frame's (x), whether nothing is remembered (y), what
+    // depth holds at the far plane (z), and which way nearer is: 1 greater, -1 less (w)
+    how: vec4f,
+    // how far what is remembered may be from the colours around, in their spreads (x)
+    more: vec4f,
+    // the width and height the scene was drawn at, and one over each: less than the
+    // picture's where it is made bigger
+    scene: vec4f,
+    // how far the scene was moved this frame, in its texels: to the right and down (xy)
+    jitter: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> taa: Taa;
+@group(0) @binding(1) var taa_now: texture_2d<f32>;
+@group(0) @binding(2) var taa_before: texture_2d<f32>;
+@group(0) @binding(3) var taa_sampler: sampler;
+@group(0) @binding(4) var taa_motion: texture_2d<f32>;
+@group(0) @binding(5) var taa_depth: texture_depth_2d;
+
+// one triangle over the whole target
+@vertex fn vs_taa(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+}
+
+// A colour as brightness and two differences: what is around a texel differs most in
+// brightness, so a box of these fits it closer than one of red, green and blue.
+fn taa_ycocg(c: vec3f) -> vec3f {
+    return vec3f(dot(c, vec3f(0.25, 0.5, 0.25)), dot(c, vec3f(0.5, 0.0, -0.5)), dot(c, vec3f(-0.25, 0.5, -0.25)));
+}
+
+fn taa_rgb(c: vec3f) -> vec3f {
+    let t = c.x - c.z;
+    return vec3f(t + c.y, c.x + c.z, t - c.y);
+}
+
+// light fitted under 1, so that one very bright texel does not outweigh all it is joined
+// with; and back
+fn taa_fitted(c: vec3f) -> vec3f {
+    return c / (1.0 + max(c.r, max(c.g, c.b)));
+}
+
+fn taa_light(c: vec3f) -> vec3f {
+    return c / max(1.0 - max(c.r, max(c.g, c.b)), 0.0001);
+}
+
+fn taa_texel(at: vec2i) -> vec3f {
+    return taa_ycocg(taa_fitted(max(textureLoad(taa_now, at, 0).rgb, vec3f(0.0))));
+}
+
+fn taa_read(uv: vec2f) -> vec3f {
+    return textureSampleLevel(taa_before, taa_sampler, uv, 0.0).rgb;
+}
+
+// What was remembered at `uv`, read between texels along a curve that keeps what is sharp
+// sharp (Catmull-Rom), where reading it smoothed would blur the picture a little more
+// each frame: sixteen texels in five reads, the sampler blending pairs of them and the
+// four corners left out.
+fn taa_remembered(uv: vec2f) -> vec3f {
+    let p = uv * taa.size.xy;
+    let c = floor(p - vec2f(0.5)) + vec2f(0.5);
+    let f = p - c;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let t0 = (c - vec2f(1.0)) * taa.size.zw;
+    let t3 = (c + vec2f(2.0)) * taa.size.zw;
+    let t12 = (c + w2 / w12) * taa.size.zw;
+    var sum = vec4f(taa_read(vec2f(t12.x, t0.y)), 1.0) * (w12.x * w0.y);
+    sum += vec4f(taa_read(vec2f(t0.x, t12.y)), 1.0) * (w0.x * w12.y);
+    sum += vec4f(taa_read(t12), 1.0) * (w12.x * w12.y);
+    sum += vec4f(taa_read(vec2f(t3.x, t12.y)), 1.0) * (w3.x * w12.y);
+    sum += vec4f(taa_read(vec2f(t12.x, t3.y)), 1.0) * (w12.x * w3.y);
+    return max(sum.rgb / sum.a, vec3f(0.0));
+}
+
+@fragment fn fs_taa(@builtin(position) place: vec4f) -> @location(0) vec4f {
+    let at = vec2i(place.xy);
+    let last = vec2i(taa.size.xy) - vec2i(1);
+    let here = textureLoad(taa_now, at, 0);
+    if (taa.how.y > 0.5) {
+        return here;
+    }
+    // the nine texels around: the colours this frame has here, and which of them is
+    // nearest, whose motion is the motion of the edge that crosses them
+    var nearest = at;
+    var nearest_depth = textureLoad(taa_depth, at, 0);
+    var sum = vec3f(0.0);
+    var squares = vec3f(0.0);
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let q = clamp(at + vec2i(x, y), vec2i(0), last);
+            let c = taa_texel(q);
+            sum += c;
+            squares += c * c;
+            let d = textureLoad(taa_depth, q, 0);
+            if ((d - nearest_depth) * taa.how.w > 0.0) {
+                nearest = q;
+                nearest_depth = d;
+            }
+        }
+    }
+    let uv = (vec2f(at) + vec2f(0.5)) * taa.size.zw;
+    var moved = textureLoad(taa_motion, nearest, 0).xy;
+    if (nearest_depth == taa.how.z) {
+        // nothing solid: the sky, which only the camera moves
+        let was = taa.clip_before_from_clip * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, taa.how.z, 1.0);
+        if (was.w <= 0.0) {
+            return here;
+        }
+        moved = uv - (was.xy / was.w * vec2f(0.5, -0.5) + vec2f(0.5));
+    }
+    let then = uv - moved;
+    if (then.x < 0.0 || then.y < 0.0 || then.x > 1.0 || then.y > 1.0) {
+        // it was outside the picture
+        return here;
+    }
+    // what is remembered, pulled back towards the colours around where it is further from
+    // them than they are from each other: something else was here a frame ago
+    let mean = sum / 9.0;
+    let spread = sqrt(max(squares / 9.0 - mean * mean, vec3f(0.0)));
+    var kept = taa_ycocg(taa_fitted(taa_remembered(then)));
+    let off = (kept - mean) / (spread * taa.more.x + vec3f(0.0001));
+    let most = max(abs(off.x), max(abs(off.y), abs(off.z)));
+    if (most > 1.0) {
+        kept = mean + (kept - mean) / most;
+    }
+    // what moves fast takes more of this frame, which keeps it from smearing
+    let speed = length(moved * taa.size.xy);
+    let part = max(taa.how.x, mix(taa.how.x, 0.25, clamp(speed * 0.05, 0.0, 1.0)));
+    let joined = taa_light(max(taa_rgb(mix(kept, taa_texel(at), part)), vec3f(0.0)));
+    return vec4f(joined, here.a);
+}
+
+// A scene drawn smaller joined into the bigger picture. Each texel of this frame was
+// taken where its middle was, moved by the jitter, so it stands for a place of the
+// picture that is another one each frame: a texel of the picture takes this frame's
+// texels around it each for how near its place is, and takes more of this frame the
+// nearer the nearest of them is, which over a few frames fills in every texel.
+@fragment fn fs_taa_up(@builtin(position) place: vec4f) -> @location(0) vec4f {
+    let uv = place.xy * taa.size.zw;
+    // where the middle of this texel is among the scene's texels, the jitter undone
+    let p = uv * taa.scene.xy;
+    let middle = vec2i(floor(p + taa.jitter.xy));
+    let last = vec2i(taa.scene.xy) - vec2i(1);
+    var sum = vec3f(0.0);
+    var squares = vec3f(0.0);
+    var light = vec3f(0.0);
+    var weight = 0.0;
+    var nearest_weight = 0.0;
+    var alpha = 1.0;
+    var nearest = clamp(middle, vec2i(0), last);
+    var nearest_depth = textureLoad(taa_depth, nearest, 0);
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let q = clamp(middle + vec2i(x, y), vec2i(0), last);
+            let c = taa_texel(q);
+            sum += c;
+            squares += c * c;
+            // how far the place this texel was taken at is from here, in texels of the scene
+            let d = vec2f(middle + vec2i(x, y)) + vec2f(0.5) - taa.jitter.xy - p;
+            let w = exp(-2.0 * dot(d, d));
+            light += c * w;
+            weight += w;
+            if (w > nearest_weight) {
+                nearest_weight = w;
+                alpha = textureLoad(taa_now, q, 0).a;
+            }
+            let depth = textureLoad(taa_depth, q, 0);
+            if ((depth - nearest_depth) * taa.how.w > 0.0) {
+                nearest = q;
+                nearest_depth = depth;
+            }
+        }
+    }
+    let now = light / max(weight, 0.0001);
+    if (taa.how.y > 0.5) {
+        return vec4f(taa_light(max(taa_rgb(now), vec3f(0.0))), alpha);
+    }
+    var moved = textureLoad(taa_motion, nearest, 0).xy;
+    if (nearest_depth == taa.how.z) {
+        let was = taa.clip_before_from_clip * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, taa.how.z, 1.0);
+        if (was.w <= 0.0) {
+            return vec4f(taa_light(max(taa_rgb(now), vec3f(0.0))), alpha);
+        }
+        moved = uv - (was.xy / was.w * vec2f(0.5, -0.5) + vec2f(0.5));
+    }
+    let then = uv - moved;
+    if (then.x < 0.0 || then.y < 0.0 || then.x > 1.0 || then.y > 1.0) {
+        return vec4f(taa_light(max(taa_rgb(now), vec3f(0.0))), alpha);
+    }
+    let mean = sum / 9.0;
+    let spread = sqrt(max(squares / 9.0 - mean * mean, vec3f(0.0)));
+    var kept = taa_ycocg(taa_fitted(taa_remembered(then)));
+    let off = (kept - mean) / (spread * taa.more.x + vec3f(0.0001));
+    let most = max(abs(off.x), max(abs(off.y), abs(off.z)));
+    if (most > 1.0) {
+        kept = mean + (kept - mean) / most;
+    }
+    // as much of this frame as a texel of the picture would take, times how near the
+    // nearest place taken this frame is; more where it moves fast
+    let speed = length(moved * taa.size.xy);
+    let base = taa.how.x * nearest_weight;
+    let part = max(base, mix(base, 0.25, clamp(speed * 0.05, 0.0, 1.0)));
+    return vec4f(taa_light(max(taa_rgb(mix(kept, now, part)), vec3f(0.0))), alpha);
+}
+";

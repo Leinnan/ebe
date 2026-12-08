@@ -1,0 +1,412 @@
+// The hall the showcase draws: made here of boxes, columns and balls, so that the example
+// needs no file. It is as long, as wide and as high as the atrium of the Sponza palace
+// that renderers are tried on, and what is in it is there to be looked at as the engine
+// learns to draw more: a polished floor of tiles with sunk joints for mirrored light and
+// relief, a brass emblem on it and soot on the far end wall laid as decals, walls of three
+// colours for light that bounces, beams that let the sun through in stripes, a pile of
+// crates and the feet of columns for the dark of corners, two rows of balls from
+// mirror-smooth to chalky, a pane of glass, three lamps far brighter than white, two spots
+// under the beams, two rows of small lights along the feet of the long walls, and a panel
+// that glows under the beams.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Gpu, SamplerDesc, Texture};
+use ebegine::render;
+use ebegine::render::{AreaLight, Decal, DecalDesc, DrawList, Environment, EnvironmentFilter, Instance, IrradianceVolume, Material, MaterialDesc, Mesh, MeshBuilder, Pbr, Probe, Queue, Renderer, Sky, unlit_params};
+use gfx_core::{Color, Image};
+
+/// How long the hall is along X, how wide along Z and how high its walls are.
+const LENGTH: f32 = 24.0;
+const WIDTH: f32 = 12.0;
+const HEIGHT: f32 = 5.0;
+
+/// How many balls are in each of the two rows.
+const BALLS: usize = 7;
+
+/// How many lamps hang in the hall.
+const LAMPS: usize = 3;
+
+/// How many spots shine down from under the beams.
+const SPOTS: usize = 2;
+
+/// How many small lights stand along the feet of the long walls: more than a renderer
+/// that loops over its lights takes.
+const CANDLES: usize = 24;
+
+/// The meshes and materials of the hall.
+struct Hall {
+    floor: Mesh,
+    block: Mesh,
+    column: Mesh,
+    ball: Mesh,
+    bulb: Mesh,
+    pane: Mesh,
+    stone: Material,
+    plaster: Material,
+    marble: Material,
+    glass: Material,
+    metals: Vec<Material>,
+    plastics: Vec<Material>,
+    bulbs: Vec<Material>,
+    // what the panel under the beams is drawn with: its colour, tinted as bright as it is
+    panel: Material,
+    // what the small lights are drawn with, and one of them each
+    flame: Material,
+    candles: Vec<Instance>,
+    blocks: Vec<Instance>,
+    columns: Vec<Instance>,
+    // kept for as long as the floor's material reads them
+    tiles: Texture,
+    relief: Texture,
+    // a brass emblem laid on the floor and soot on the far end wall, and their pictures
+    emblem: Decal,
+    soot: Decal,
+    pictures: Vec<Texture>,
+}
+
+/// Tiles of two greys with dark joints between them, 128 texels across, as sRGB bytes.
+fn tiles(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(128 * 128 * 4);
+    for y in 0..128 {
+        for x in 0..128 {
+            let joint = x % 64 < 2 || y % 64 < 2;
+            let light = (x / 64 + y / 64) % 2 == 0;
+            let grey = if joint { 60u8 } else if light { 180 } else { 120 };
+            texels.extend_from_slice([grey, grey, (grey as u32 * 96 / 100) as u8, 255].as_slice());
+        }
+    }
+    gpu.texture_from_rgba("tiles", 128, 128, texels.as_slice(), true, true)
+}
+
+/// How deep the joints between the tiles are sunk, in the world's units.
+const JOINTS: f32 = 0.02;
+
+/// How high the tiles stand at texel `c` along one axis of [tiles]: 0 in the joints, rising
+/// over three texels to 1.
+fn tile_height(c: i32) -> f32 {
+    let m = c.rem_euclid(64);
+    if m < 2 {
+        return 0.0;
+    }
+    let t = ((m - 1).min(64 - m) as f32 / 3.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The relief of [tiles]: a normal map with the height in alpha, the joints sunk
+/// [JOINTS] below the tiles, whose edges are rounded.
+fn tile_relief(gpu: &Gpu) -> Texture {
+    let height = |x: i32, y: i32| -> f32 { tile_height(x).min(tile_height(y)) };
+    // a texel is a 64th of the world's unit: the texture covers two tiles of one unit
+    let steep = JOINTS * 64.0 / 2.0;
+    let mut texels: Vec<u8> = Vec::with_capacity(128 * 128 * 4);
+    for y in 0..128 {
+        for x in 0..128 {
+            let along_u = (height(x + 1, y) - height(x - 1, y)) * steep;
+            let along_v = (height(x, y + 1) - height(x, y - 1)) * steep;
+            let n = Vec3::new(-along_u, -along_v, 1.0).normalize();
+            let byte = |f: f32| -> u8 { ((f * 0.5 + 0.5) * 255.0 + 0.5) as u8 };
+            texels.extend_from_slice([byte(n.x), byte(n.y), byte(n.z), (height(x, y) * 255.0 + 0.5) as u8].as_slice());
+        }
+    }
+    gpu.texture_from_rgba("tile relief", 128, 128, texels.as_slice(), false, true)
+}
+
+/// How high the emblem's ring stands at `r` from its middle, the picture's edge at 0.5: a
+/// rounded band from 0.32 to 0.44, and the points of a star of eight inside it.
+fn emblem_height(x: f32, y: f32) -> f32 {
+    let r = (x * x + y * y).sqrt();
+    let band = (1.0 - ((r - 0.38) / 0.06).abs()).clamp(0.0, 1.0);
+    let turn = y.atan2(x) * 4.0 / 3.1415927;
+    let point = (1.0 - (turn - turn.round()).abs() * 2.0).clamp(0.0, 1.0);
+    let star = if r < 0.3 { (point - r / 0.3).clamp(0.0, 1.0) } else { 0.0 };
+    (band * (2.0 - band)).max(star)
+}
+
+/// The emblem laid on the floor: its picture (brass where it stands up, a dark disc
+/// behind it, nothing past the ring) and its normal map, 128 texels across each.
+fn emblem(gpu: &Gpu) -> (Texture, Texture) {
+    let (mut picture, mut bumps): (Vec<u8>, Vec<u8>) = (Vec::with_capacity(128 * 128 * 4), Vec::with_capacity(128 * 128 * 4));
+    let texel = 1.0 / 128.0;
+    for y in 0..128 {
+        for x in 0..128 {
+            let (u, v) = ((x as f32 + 0.5) * texel - 0.5, (y as f32 + 0.5) * texel - 0.5);
+            let r = (u * u + v * v).sqrt();
+            let h = emblem_height(u, v);
+            let cover = (1.0 - (r - 0.45) / 0.01).clamp(0.0, 1.0);
+            let brass = [212.0, 170.0, 92.0];
+            let dark = [40.0, 34.0, 30.0];
+            let mut texel_bytes = [0u8, 0, 0, (cover * 255.0) as u8];
+            for c in 0..3 {
+                texel_bytes[c] = (dark[c] + (brass[c] - dark[c]) * h) as u8;
+            }
+            picture.extend_from_slice(texel_bytes.as_slice());
+            // rises towards +u and +v show as normals leaning back from them
+            let along_u = (emblem_height(u + texel, v) - emblem_height(u - texel, v)) * 4.0;
+            let along_v = (emblem_height(u, v + texel) - emblem_height(u, v - texel)) * 4.0;
+            let n = Vec3::new(-along_u, -along_v, 1.0).normalize();
+            bumps.extend_from_slice([((n.x * 0.5 + 0.5) * 255.0) as u8, ((n.y * 0.5 + 0.5) * 255.0) as u8, ((n.z * 0.5 + 0.5) * 255.0) as u8, 255].as_slice());
+        }
+    }
+    (gpu.texture_from_rgba("emblem", 128, 128, picture.as_slice(), true, true), gpu.texture_from_rgba("emblem bumps", 128, 128, bumps.as_slice(), false, true))
+}
+
+/// Soot on a wall: dark, thinning out to nothing at the edge, 64 texels across.
+fn soot(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let (u, v) = ((x as f32 + 0.5) / 64.0 - 0.5, (y as f32 + 0.5) / 64.0 - 0.5);
+            // taller than wide, and thicker low down where the flame was
+            let r = (u * u * 4.0 + (v - 0.1) * (v - 0.1) * 1.6).sqrt();
+            let streaks = 0.85 + 0.15 * (u * 40.0).sin();
+            let cover = ((1.0 - r / 0.5).clamp(0.0, 1.0) * streaks).clamp(0.0, 1.0);
+            texels.extend_from_slice([22u8, 18, 16, (cover * 245.0) as u8].as_slice());
+        }
+    }
+    gpu.texture_from_rgba("soot", 64, 64, texels.as_slice(), true, true)
+}
+
+/// A box of `size` centred on `center`, tinted.
+fn block(center: Vec3, size: Vec3, tint: Vec4) -> Instance {
+    Instance::new(Mat4::from_translation(center) * Mat4::from_scale(size)).with_tint(tint)
+}
+
+/// Where lamp `index` hangs at `time`: the ones at the ends swing a little.
+fn lamp_at(index: usize, time: f32) -> Vec3 {
+    if index == 0 {
+        Vec3::new(-7.5 + 0.6 * (time * 0.6).sin(), 2.6, 1.2)
+    } else if index == 1 {
+        Vec3::new(0.0, 3.2, -3.8)
+    } else {
+        Vec3::new(7.5 + 0.6 * (time * 0.5).cos(), 2.4, 0.8)
+    }
+}
+
+/// Where spot `index` hangs and what it is pointed at: one at the first of the balls
+/// from behind them, one at the balls further along through the pane of glass.
+fn spot_at(index: usize) -> (Vec3, Vec3) {
+    if index == 0 {
+        (Vec3::new(-9.5, 4.7, 0.0), Vec3::new(-5.0, 1.0, 0.0))
+    } else {
+        (Vec3::new(6.5, 4.7, 4.2), Vec3::new(3.0, 0.9, 0.0))
+    }
+}
+
+/// Where small light `index` stands: one every two units, the first half of them at the
+/// back wall and the rest at the low one in front.
+fn candle_at(index: usize) -> Vec3 {
+    let along = (index % (CANDLES / 2)) as f32 * 2.0 - LENGTH / 2.0 + 1.0;
+    Vec3::new(along, 0.35, if index < CANDLES / 2 { -WIDTH / 2.0 + 0.6 } else { WIDTH / 2.0 - 0.6 })
+}
+
+/// The colour of small light `index`: six around the wheel of colours, in turn.
+fn candle_color(index: usize) -> Color {
+    let wheel = [Color::rgb(255, 90, 60), Color::rgb(255, 200, 70), Color::rgb(110, 255, 110), Color::rgb(70, 230, 255), Color::rgb(110, 120, 255), Color::rgb(255, 90, 230)];
+    wheel[index % 6]
+}
+
+/// The panel under the beams as a light: a rectangle over the balls further along that
+/// shines down, its face `power` bright.
+fn panel_light(power: f32) -> AreaLight {
+    AreaLight::facing(Vec3::new(2.0, HEIGHT - 0.06, 0.0), Vec3::NEG_Y, 4.0, 1.4, Color::rgb(190, 225, 255), power, 14.0)
+}
+
+/// The bars of a window, for a spot to shine through: three panes across and three down.
+fn window_bars() -> Image {
+    let mut image = Image::filled(96, 96, Color::rgb(255, 250, 240));
+    for y in 0..96 {
+        for x in 0..96 {
+            if x % 32 < 3 || x % 32 > 28 || y % 32 < 3 || y % 32 > 28 {
+                image.set(x, y, Color::rgb(0, 0, 0));
+            }
+        }
+    }
+    image
+}
+
+/// The colour of lamp `index`: warm, cold, and one between red and blue.
+fn lamp_color(index: usize) -> Color {
+    if index == 0 {
+        Color::rgb(255, 170, 90)
+    } else if index == 1 {
+        Color::rgb(120, 170, 255)
+    } else {
+        Color::rgb(255, 110, 200)
+    }
+}
+
+/// Where the hall is looked at from for what is in it to mirror: from over the balls, a
+/// little towards the open side, and the hall from wall to wall is what the image stands
+/// for.
+fn hall_probe() -> Probe {
+    Probe::room(Vec3::new(0.0, HEIGHT / 2.0, 0.0), Vec3::new(LENGTH, HEIGHT, WIDTH)).from(Vec3::new(0.0, 2.4, 1.8))
+}
+
+/// The places in the hall where the light that arrives from every side is kept: one about
+/// every two units, the hall from wall to wall.
+fn hall_volume() -> IrradianceVolume {
+    IrradianceVolume::room(Vec3::new(0.0, HEIGHT / 2.0, 0.0), Vec3::new(LENGTH, HEIGHT, WIDTH), 2.0)
+}
+
+/// What is around the hall, for surfaces to mirror and be lit by: six small images of the
+/// colours of `sky` above, at and below the horizon, which `filter` makes an environment
+/// of.
+fn surroundings(gpu: &Gpu, filter: &EnvironmentFilter, sky: &Sky) -> Option<Environment> {
+    let size = 32u32;
+    let mut faces: Vec<Image> = Vec::new();
+    for face in 0..6 {
+        let mut pixels: Vec<u8> = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let up = render::cube_texel_direction(face as u32, x, y, size).y;
+                let (from, to, part) = if up >= 0.0 { (sky.horizon, sky.zenith, up.sqrt()) } else { (sky.horizon, sky.ground, (-up).sqrt()) };
+                let mix = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * part) as u8 };
+                pixels.extend_from_slice([mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b), 255].as_slice());
+            }
+        }
+        faces.push(Image::from_rgba(size as i32, size as i32, pixels));
+    }
+    // the faces as they are, then blurred as each roughness mirrors them, with the soft
+    // light they give
+    match Environment::from_faces(gpu, "sky", faces.as_slice()) {
+        Some(plain) => Some(filter.of_cube(gpu, "surroundings", plain.texture(), 64)),
+        None => None,
+    }
+}
+
+impl Hall {
+    fn new(gpu: &Gpu, renderer: &Renderer) -> Hall {
+        let pbr = renderer.pbr();
+        let lit = |look: Pbr| -> MaterialDesc { MaterialDesc::new(pbr).with_params(gpu::bytes_of(look.params().as_slice())) };
+        let tiles = tiles(gpu);
+        let repeating = gpu.sampler(&SamplerDesc { anisotropy: 8, ..SamplerDesc::repeat() });
+        let relief = tile_relief(gpu);
+        let polished = Pbr::new(Color::white()).with_metal(0.0, 0.28).with_uv(Vec2::new(LENGTH / 2.0, WIDTH / 2.0), Vec2::ZERO).with_normal_map(1.0).with_parallax(JOINTS, true);
+        let stone = renderer.material(gpu, &lit(polished).with_texture(0, tiles.view(), &repeating).with_texture(2, relief.view(), &repeating));
+        let (emblem_picture, emblem_bumps) = emblem(gpu);
+        let soot_picture = soot(gpu);
+        let clamped = gpu.sampler(&SamplerDesc { anisotropy: 8, ..SamplerDesc::linear() });
+        let laid_emblem = renderer.decal(gpu, &DecalDesc::new(Color::white()).with_normal_map(1.0).with_roughness(0.35), emblem_picture.view(), Some(emblem_bumps.view()), &clamped);
+        let laid_soot = renderer.decal(gpu, &DecalDesc::new(Color::white()).with_steepest(0.6).with_fade(0.3), soot_picture.view(), None, &clamped);
+        let mut pictures: Vec<Texture> = Vec::new();
+        pictures.push(emblem_picture);
+        pictures.push(emblem_bumps);
+        pictures.push(soot_picture);
+        let plaster = renderer.material(gpu, &lit(Pbr::new(Color::white()).with_metal(0.0, 0.85)));
+        let marble = renderer.material(gpu, &lit(Pbr::new(Color::rgb(232, 226, 214)).with_metal(0.0, 0.45)));
+        let glass = renderer.material(gpu, &lit(Pbr::new(Color::rgba(150, 200, 230, 70)).with_metal(0.0, 0.05)).with_queue(Queue::Transparent).with_cull(Cull::None));
+        let (mut metals, mut plastics, mut bulbs): (Vec<Material>, Vec<Material>, Vec<Material>) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..BALLS {
+            let rough = 0.05 + 0.95 * i as f32 / (BALLS - 1) as f32;
+            metals.push(renderer.material(gpu, &lit(Pbr::new(Color::rgb(255, 200, 110)).with_metal(1.0, rough))));
+            plastics.push(renderer.material(gpu, &lit(Pbr::new(Color::rgb(190, 40, 50)).with_metal(0.0, rough))));
+        }
+        for i in 0..LAMPS {
+            // twelve times as bright as the colour: light that only half floats hold
+            let color = gpu::linear(lamp_color(i)) * 12.0;
+            bulbs.push(renderer.material(gpu, &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::new(color.x, color.y, color.z, 1.0)).as_slice())).without_shadows()));
+        }
+
+        let face = gpu::linear(panel_light(1.0).color);
+        let panel = renderer.material(gpu, &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::new(face.x, face.y, face.z, 1.0)).as_slice())).without_shadows());
+
+        // the small lights are one material, each tinted its colour
+        let flame = renderer.material(gpu, &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::new(6.0, 6.0, 6.0, 1.0)).as_slice())).without_shadows());
+        let mut candles: Vec<Instance> = Vec::new();
+        for i in 0..CANDLES {
+            let color = gpu::linear(candle_color(i));
+            candles.push(Instance::new(Mat4::from_translation(candle_at(i)) * Mat4::from_scale(Vec3::new(0.5, 0.5, 0.5))).with_tint(Vec4::new(color.x, color.y, color.z, 1.0)));
+        }
+
+        let mut builder = MeshBuilder::new();
+        builder.plane(Vec3::ZERO, Vec2::new(LENGTH, WIDTH));
+        builder.compute_tangents();
+        let floor = builder.build(gpu, "floor");
+        builder.clear();
+        builder.cuboid(Vec3::ZERO, Vec3::ONE);
+        let block_mesh = builder.build(gpu, "block");
+        builder.clear();
+        builder.cylinder(Vec3::ZERO, Vec3::new(0.0, HEIGHT, 0.0), 0.32, 24);
+        let column = builder.build(gpu, "column");
+        builder.clear();
+        builder.sphere(Vec3::ZERO, 0.42, 24, 32);
+        let ball = builder.build(gpu, "ball");
+        builder.clear();
+        builder.sphere(Vec3::ZERO, 0.12, 12, 16);
+        let bulb = builder.build(gpu, "bulb");
+        builder.clear();
+        builder.cuboid(Vec3::ZERO, Vec3::new(0.06, 2.2, 2.6));
+        let pane = builder.build(gpu, "pane");
+
+        let (half_length, half_width) = (LENGTH / 2.0, WIDTH / 2.0);
+        let white = Vec4::new(0.82, 0.8, 0.76, 1.0);
+        let mut blocks: Vec<Instance> = Vec::new();
+        // the long wall at the back is red, the ends green and blue; the long side at the
+        // front is open above a low wall, and the sun comes in over it
+        blocks.push(block(Vec3::new(0.0, HEIGHT / 2.0, -half_width - 0.15), Vec3::new(LENGTH + 0.6, HEIGHT, 0.3), Vec4::new(0.75, 0.2, 0.16, 1.0)));
+        blocks.push(block(Vec3::new(-half_length - 0.15, HEIGHT / 2.0, 0.0), Vec3::new(0.3, HEIGHT, WIDTH), Vec4::new(0.2, 0.62, 0.24, 1.0)));
+        blocks.push(block(Vec3::new(half_length + 0.15, HEIGHT / 2.0, 0.0), Vec3::new(0.3, HEIGHT, WIDTH), Vec4::new(0.2, 0.3, 0.72, 1.0)));
+        blocks.push(block(Vec3::new(0.0, 0.45, half_width + 0.15), Vec3::new(LENGTH + 0.6, 0.9, 0.3), white));
+        // beams across the top, a gap as wide as a beam between each two
+        let mut x = -half_length + 0.5;
+        while x < half_length {
+            blocks.push(block(Vec3::new(x, HEIGHT + 0.15, 0.0), Vec3::new(1.0, 0.3, WIDTH + 0.6), white));
+            x += 2.0;
+        }
+        // the plinth the balls stand on, and a pile of crates in the corner
+        blocks.push(block(Vec3::new(0.0, 0.3, 0.0), Vec3::new(14.0, 0.6, 2.2), white));
+        let crate = Vec4::new(0.62, 0.45, 0.28, 1.0);
+        blocks.push(Instance::new(Mat4::from_translation(Vec3::new(-10.2, 0.5, -4.6)) * Mat4::from_rotation_y(0.2)).with_tint(crate));
+        blocks.push(Instance::new(Mat4::from_translation(Vec3::new(-9.0, 0.5, -4.9)) * Mat4::from_rotation_y(-0.3)).with_tint(crate));
+        blocks.push(Instance::new(Mat4::from_translation(Vec3::new(-9.7, 1.5, -4.7)) * Mat4::from_rotation_y(0.6)).with_tint(crate));
+        blocks.push(Instance::new(Mat4::from_translation(Vec3::new(-10.6, 0.35, -3.3)) * Mat4::from_rotation_y(0.9) * Mat4::from_scale(Vec3::new(0.7, 0.7, 0.7))).with_tint(crate));
+
+        // two rows of columns along the hall
+        let mut columns: Vec<Instance> = Vec::new();
+        let mut x = -half_length + 2.0;
+        while x < half_length {
+            columns.push(Instance::at(Vec3::new(x, 0.0, -half_width + 2.2)));
+            columns.push(Instance::at(Vec3::new(x, 0.0, half_width - 2.2)));
+            x += 4.0;
+        }
+        Hall { floor, block: block_mesh, column, ball, bulb, pane, stone, plaster, marble, glass, metals, plastics, bulbs, panel, flame, candles, blocks, columns, tiles, relief, emblem: laid_emblem, soot: laid_soot, pictures }
+    }
+
+    /// Adds the hall to `list` as it is at `time`: with its walls, or the balls, the pane
+    /// and the lamps alone, to stand in a scene read from a file. The panel under the
+    /// beams glows `panel` bright, and is not there at 0.
+    fn draw(&self, list: &mut DrawList, time: f32, walls: bool, glass: bool, decals: bool, candles: bool, panel: f32) {
+        if walls {
+            list.draw(&self.floor, &self.stone, Mat4::IDENTITY);
+            if decals {
+                // on the floor beside X                // the crates
+                list.decal(&self.emblem, Mat4::from_translation(Vec3::new(-0.2, 0.0, 2.45)) * Mat4::from_rotation_y(0.3) * Mat4::from_scale(Vec3::new(2.4, 0.3, 2.4)));
+                list.decal(&self.soot, Mat4::from_translation(Vec3::new(LENGTH / 2.0, 1.6, -3.4)) * Mat4::from_rotation_z(1.5707964) * Mat4::from_rotation_y(-1.5707964) * Mat4::from_scale(Vec3::new(1.8, 0.4, 2.6)));
+            }
+            list.draw_instances(&self.block, &self.plaster, self.blocks.as_slice());
+            list.draw_instances(&self.column, &self.marble, self.columns.as_slice());
+        }
+        for i in 0..BALLS {
+            let x = (i as f32 - (BALLS - 1) as f32 / 2.0) * 2.0;
+            list.draw(&self.ball, &self.metals[i], Mat4::from_translation(Vec3::new(x, 1.02, -0.55)));
+            list.draw(&self.ball, &self.plastics[i], Mat4::from_translation(Vec3::new(x, 1.02, 0.55)));
+        }
+        for i in 0..LAMPS {
+            list.draw(&self.bulb, &self.bulbs[i], Mat4::from_translation(lamp_at(i, time)));
+        }
+        if candles {
+            list.draw_instances(&self.bulb, &self.flame, self.candles.as_slice());
+        }
+        if panel > 0.0 {
+            // a thin box whose underside is where the light is
+            let light = panel_light(panel);
+            let size = Vec3::new(light.right.length() * 2.0, 0.04, light.up.length() * 2.0);
+            let place = Instance::new(Mat4::from_translation(light.center + Vec3::new(0.0, 0.02, 0.0)) * Mat4::from_scale(size)).with_tint(Vec4::new(panel, panel, panel, 1.0));
+            list.draw_instances(&self.block, &self.panel, [place].as_slice());
+        }
+        if glass {
+            list.draw(&self.pane, &self.glass, Mat4::from_translation(Vec3::new(4.0, 1.1, 3.4)));
+        }
+    }
+}

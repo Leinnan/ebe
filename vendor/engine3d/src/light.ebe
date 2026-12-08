@@ -1,0 +1,1374 @@
+//! Light and materials: a sun with cascaded shadow maps, point lights, a sky that lights
+//! the scene from above and below, fog, and physically based materials, with hooks for a
+//! game's own surface shading.
+
+use core::math3d::{Frustum, Mat4, Vec3, Vec4};
+use raylib;
+use raylib::{Color, Material, Matrix, Mesh, RenderTexture, Shader, Texture, Vector3};
+
+/// The most point lights a frame uses; the nearest the camera are kept.
+pub const MAX_POINT_LIGHTS: usize = 16;
+/// The most shadow cascades the sun has.
+pub const MAX_CASCADES: usize = 4;
+/// The most bones [Renderer::draw_model] skins a model with on the GPU; [Pose::apply] skins a
+/// model with more on the CPU instead. Kept low so the lit shader fits in the uniforms WebGL 2
+/// promises.
+pub const MAX_BONES: usize = 64;
+
+/// The texture unit of the shadow-map atlas, above the units raylib gives material maps.
+const SHADOW_UNIT: i32 = 12;
+/// The texture units of a surface's own textures.
+const SURFACE_UNIT: i32 = 13;
+/// The most textures of its own a surface has.
+pub const MAX_SURFACE_TEXTURES: usize = 3;
+
+/// The sun: light from far away along `direction`, the same everywhere.
+#[copy]
+#[reflect]
+pub struct Sun {
+    /// The direction the light travels in, from the sun down to the scene; any length.
+    pub direction: Vec3,
+    /// Its colour.
+    pub color: Color,
+    /// How bright it is: 1 lights a surface facing it with its colour, before exposure.
+    pub intensity: f32,
+    /// Whether it casts shadows.
+    pub shadows: bool,
+}
+
+impl Sun {
+    /// A white sun of intensity 3 shining down `direction`, with shadows.
+    pub fn new(direction: Vec3) -> Sun {
+        Sun { direction, color: Color::rgb(255, 250, 240), intensity: 3.0, shadows: true }
+    }
+}
+
+/// Light from a point, fading with distance and gone at `range`.
+#[copy]
+#[reflect]
+pub struct PointLight {
+    /// Where it is.
+    pub position: Vec3,
+    /// Its colour.
+    pub color: Color,
+    /// How bright it is a unit away.
+    pub intensity: f32,
+    /// How far it reaches.
+    pub range: f32,
+}
+
+impl PointLight {
+    /// A light at `position`.
+    pub fn new(position: Vec3, color: Color, intensity: f32, range: f32) -> PointLight {
+        PointLight { position, color, intensity, range }
+    }
+}
+
+/// The sky's colours, which also light the scene: from above with `zenith`, from the sides
+/// with `horizon` and from below with `ground`, as light bounced around would.
+#[copy]
+#[reflect]
+pub struct Sky {
+    /// The colour straight up.
+    pub zenith: Color,
+    /// The colour at the horizon.
+    pub horizon: Color,
+    /// The colour below the horizon, and of the light bounced up from the ground.
+    pub ground: Color,
+    /// How much the sky lights the scene: 0 not at all, 1 as bright as it looks.
+    pub ambient: f32,
+    /// How big the sun's disc is in the sky, 0 for none; about 0.01 looks right.
+    pub sun_size: f32,
+}
+
+impl Sky {
+    /// A clear day's sky.
+    pub fn day() -> Sky {
+        Sky { zenith: Color::rgb(70, 120, 200), horizon: Color::rgb(185, 205, 225), ground: Color::rgb(90, 85, 80), ambient: 0.6, sun_size: 0.01 }
+    }
+}
+
+/// Fog: what is far away fades into `color` from `start` to `end`, and fog that lies low
+/// thickens towards `height_base`.
+#[copy]
+#[reflect]
+pub struct Fog {
+    /// The colour things fade into.
+    pub color: Color,
+    /// The distance from the camera the fog begins at.
+    pub start: f32,
+    /// The distance past which the fog hides everything.
+    pub end: f32,
+    /// How thick the low fog is at `height_base`; 0 for none.
+    pub height_density: f32,
+    /// The height the low fog is thickest at, thinning upwards.
+    pub height_base: f32,
+    /// How fast the low fog thins with height.
+    pub height_falloff: f32,
+    /// How much the fog glows towards the sun when looking at it; 0 not at all.
+    pub sun_scatter: f32,
+}
+
+impl Fog {
+    /// No fog: it begins 100,000 units away.
+    pub fn none() -> Fog {
+        Fog { color: Color::rgb(185, 205, 225), start: 100000.0, end: 100001.0, height_density: 0.0, height_base: 0.0, height_falloff: 0.5, sun_scatter: 0.0 }
+    }
+
+    /// Fog from `start` to `end`, in `color`.
+    pub fn distance(color: Color, start: f32, end: f32) -> Fog {
+        Fog { color, start, end, ..Fog::none() }
+    }
+}
+
+/// How the sun's shadows are made: the view is cut into `cascades` slices by distance, each
+/// with a shadow map of `size` pixels, so near shadows are sharp and far ones still there.
+#[copy]
+#[reflect]
+pub struct Shadows {
+    /// How many slices, 1 to 4.
+    pub cascades: u32,
+    /// Pixels on a side of each slice's shadow map.
+    pub size: i32,
+    /// How far from the camera shadows reach.
+    pub distance: f32,
+    /// How the slices are cut, from 0 (all as deep) to 1 (each much deeper than the one in
+    /// front, so the near ones are sharper).
+    pub split: f32,
+    /// How much nearer than the shadow map a surface must be to count as lit, in depth.
+    pub bias: f32,
+    /// How far along its normal a surface is moved, in shadow-map pixels, before it is looked
+    /// up: against shadows a surface casts on itself.
+    pub normal_bias: f32,
+    /// How soft the edges are, in shadow-map pixels.
+    pub softness: f32,
+}
+
+impl Shadows {
+    /// Four slices of 1024 pixels reaching 120 units.
+    pub fn new() -> Shadows {
+        Shadows { cascades: 4, size: 1024, distance: 120.0, split: 0.75, bias: 0.0015, normal_bias: 1.5, softness: 1.0 }
+    }
+}
+
+/// How the light of the scene is turned into the colours of the screen.
+#[copy]
+#[reflect]
+pub enum Tonemap {
+    /// Clamped, for a scene lit to look right as it is.
+    Clamp,
+    /// AgX, which keeps bright colours from going flat, as film does.
+    AgX,
+    /// ACES filmic, with more contrast.
+    Filmic,
+}
+
+/// Which shading a material uses: [SURFACE_DEFAULT], or one of the game's own from
+/// [Renderer::add_surface].
+#[copy]
+#[reflect]
+pub struct SurfaceId {
+    index: u32,
+}
+
+/// The shading of a material that changes nothing.
+pub const SURFACE_DEFAULT: SurfaceId = SurfaceId { index: 0 };
+
+/// A physically based material, as glTF has them: a base colour, how metallic and how rough
+/// it is, a normal map, light it gives off, and what shading it uses. Textures are optional:
+/// one that is given is multiplied by the colour or factor beside it.
+#[copy]
+pub struct PbrMaterial {
+    /// The colour, in sRGB as colours are given.
+    pub base_color: Color,
+    /// The colour's texture, in sRGB, its alpha the material's.
+    pub base_texture: Option<Texture>,
+    /// 0 for a dielectric such as plastic or snow, 1 for metal.
+    pub metallic: f32,
+    /// 0 for a mirror, 1 for chalk.
+    pub roughness: f32,
+    /// Metalness in blue and roughness in green, as glTF has them.
+    pub metallic_roughness_texture: Option<Texture>,
+    /// A normal map in tangent space; meshes drawn with it need tangents.
+    pub normal_texture: Option<Texture>,
+    /// Whether the normal map keeps only X and Y, in red and green (BC5), Z worked out.
+    pub normal_two_channel: bool,
+    /// How much the normal map bends the light.
+    pub normal_scale: f32,
+    /// Shadowing of the sky's light in creases, in red.
+    pub occlusion_texture: Option<Texture>,
+    /// Light the material gives off, in sRGB.
+    pub emissive: Color,
+    /// How bright `emissive` is.
+    pub emissive_strength: f32,
+    /// The texture of the light given off, in sRGB.
+    pub emissive_texture: Option<Texture>,
+    /// Pixels of less alpha than this are not drawn, as for leaves; 0 draws them all.
+    pub alpha_cutoff: f32,
+    /// Not lit: drawn in its own colours.
+    pub unlit: bool,
+    /// Drawn from both sides, as leaves and cloth.
+    pub double_sided: bool,
+    /// Which shading it uses.
+    pub surface: SurfaceId,
+}
+
+impl PbrMaterial {
+    /// A plain material of `color`, not metallic, of roughness 0.8.
+    pub fn new(color: Color) -> PbrMaterial {
+        PbrMaterial {
+            base_color: color,
+            base_texture: None,
+            metallic: 0.0,
+            roughness: 0.8,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_two_channel: false,
+            normal_scale: 1.0,
+            occlusion_texture: None,
+            emissive: Color::rgb(0, 0, 0),
+            emissive_strength: 1.0,
+            emissive_texture: None,
+            alpha_cutoff: 0.0,
+            unlit: false,
+            double_sided: false,
+            surface: SURFACE_DEFAULT,
+        }
+    }
+
+    /// The material with `metallic` and `roughness` instead.
+    pub fn with_metal(self, metallic: f32, roughness: f32) -> PbrMaterial {
+        PbrMaterial { metallic, roughness, ..self }
+    }
+
+    /// The material with `texture` as its colour's texture.
+    pub fn with_texture(self, texture: Texture) -> PbrMaterial {
+        PbrMaterial { base_texture: Some(texture), ..self }
+    }
+
+    /// The material with `surface` shading it.
+    pub fn with_surface(self, surface: SurfaceId) -> PbrMaterial {
+        PbrMaterial { surface, ..self }
+    }
+}
+
+#[copy]
+struct Locs {
+    view_pos: i32,
+    cam_forward: i32,
+    sun_dir: i32,
+    sun_color: i32,
+    sun_shadows: i32,
+    cascade_count: i32,
+    cascade_splits: i32,
+    cascade_texel: i32,
+    light_vp: [i32; 4],
+    shadow_map: i32,
+    shadow_texel: i32,
+    shadow_bias: i32,
+    shadow_normal_bias: i32,
+    shadow_softness: i32,
+    point_count: i32,
+    point_pos: i32,
+    point_color: i32,
+    point_range: i32,
+    sky_zenith: i32,
+    sky_horizon: i32,
+    sky_ground: i32,
+    ambient: i32,
+    has_env: i32,
+    fog_color: i32,
+    fog_start: i32,
+    fog_end: i32,
+    fog_height_density: i32,
+    fog_height_base: i32,
+    fog_height_falloff: i32,
+    fog_sun_scatter: i32,
+    exposure: i32,
+    tonemap: i32,
+    output_linear: i32,
+    time: i32,
+    metallic: i32,
+    roughness: i32,
+    emissive: i32,
+    has_normal_map: i32,
+    normal_two_channel: i32,
+    normal_scale: i32,
+    alpha_cutoff: i32,
+    unlit: i32,
+    instanced: i32,
+    skinned: i32,
+    bones: i32,
+}
+
+struct Program {
+    shader: Shader,
+    depth: Shader,
+    locs: Locs,
+    depth_alpha_cutoff: i32,
+    depth_time: i32,
+    depth_instanced: i32,
+    depth_skinned: i32,
+    depth_bones: i32,
+    textures: Vec<(i32, u32)>,
+}
+
+/// Draws lit scenes: holds the sun, the point lights, the sky, the fog and the shadow
+/// settings, and the shaders that use them.
+///
+/// Each frame: set the lights, call [Renderer::prepare] with the camera, draw the shadow
+/// casters into each cascade between [Renderer::begin_shadow] and [Renderer::end_shadow]
+/// with [Renderer::draw_shadow], then between [Camera::begin] and [Camera::end] call
+/// [Renderer::draw_sky] and [Renderer::draw] each mesh.
+pub struct Renderer {
+    /// The sun.
+    pub sun: Sun,
+    /// The point lights; the [MAX_POINT_LIGHTS] nearest the camera are used.
+    pub lights: Vec<PointLight>,
+    /// The sky, drawn by [Renderer::draw_sky] and lighting the scene.
+    pub sky: Sky,
+    /// A cube map drawn as the sky instead of its colours, and reflected by smooth surfaces.
+    pub skybox: Option<Texture>,
+    /// The fog.
+    pub fog: Fog,
+    /// How the sun's shadows are made.
+    pub shadows: Shadows,
+    /// How bright the picture is: the light is multiplied by it before the tone map.
+    pub exposure: f32,
+    /// How light becomes colours on the screen.
+    pub tonemap: Tonemap,
+    /// Leave the light as it is, unmapped and in linear light, for post-processing that maps
+    /// it later, as `PostProcess` does.
+    pub output_linear: bool,
+    /// Seconds, for surfaces that move; it goes back to 0 every hour, keeping its precision.
+    pub time: f32,
+    library: ShaderLibrary,
+    programs: Vec<Program>,
+    shadow_target: Option<RenderTexture>,
+    shadow_target_size: i32,
+    cascade_view: [Mat4; 4],
+    cascade_projection: [Mat4; 4],
+    cascade_splits: [f32; 4],
+    cascade_texel: [f32; 4],
+    cascade_count: u32,
+    material: Material,
+    white: Texture,
+    sky_shader: Shader,
+    sky_mesh: Mesh,
+    sky_locs: [i32; 6],
+    saved: (Matrix, Matrix),
+    eye: Vec3,
+    view_frustum: Frustum,
+    cascade_frustum: Frustum,
+    particles: ParticleProgram,
+}
+
+impl Renderer {
+    /// Compiles the shaders. Call after `init_window`.
+    pub fn new() -> Result<Renderer, String> {
+        let mut library = ShaderLibrary::new();
+        library.add("engine3d/lighting", LIGHTING);
+        library.add("engine3d/tonemap", TONEMAP);
+        let sky_shader = library.load(SKY_VS, SKY_FS)?;
+        let particles = ParticleProgram::new(&library)?;
+        let sky_locs = [
+            raylib::shader_location(sky_shader, "skyZenith"),
+            raylib::shader_location(sky_shader, "skyHorizon"),
+            raylib::shader_location(sky_shader, "skyGround"),
+            raylib::shader_location(sky_shader, "sunDir"),
+            raylib::shader_location(sky_shader, "sunSize"),
+            raylib::shader_location(sky_shader, "hasEnv"),
+        ];
+        sky_shader.set_loc(raylib::SHADER_LOC_MAP_CUBEMAP, raylib::shader_location(sky_shader, "envMap"));
+        raylib::set_shader_value_i32(sky_shader, raylib::shader_location(sky_shader, "envMap"), raylib::MATERIAL_MAP_CUBEMAP);
+        // raylib's generated meshes are uploaded already
+        let sky_mesh = raylib::gen_mesh_cube(2.0, 2.0, 2.0);
+        let white = Texture { id: unchecked { raylib::rlGetTextureIdDefault() }, width: 1, height: 1, mipmaps: 1, format: raylib::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+        let mut r = Renderer {
+            sun: Sun::new(Vec3::new(-0.4, -1.0, -0.3)),
+            lights: Vec::new(),
+            sky: Sky::day(),
+            skybox: None,
+            fog: Fog::none(),
+            shadows: Shadows::new(),
+            exposure: 1.0,
+            tonemap: Tonemap::AgX,
+            output_linear: false,
+            time: 0.0,
+            library,
+            programs: Vec::new(),
+            shadow_target: None,
+            shadow_target_size: 0,
+            cascade_view: [Mat4::IDENTITY; 4],
+            cascade_projection: [Mat4::IDENTITY; 4],
+            cascade_splits: [0.0; 4],
+            cascade_texel: [0.0; 4],
+            cascade_count: 0,
+            material: raylib::load_material_default(),
+            white,
+            sky_shader,
+            sky_mesh,
+            sky_locs,
+            saved: (Matrix::identity(), Matrix::identity()),
+            eye: Vec3::ZERO,
+            view_frustum: Frustum::from_view_proj_gl(Mat4::IDENTITY),
+            cascade_frustum: Frustum::from_view_proj_gl(Mat4::IDENTITY),
+            particles,
+        };
+        r.add_surface_with_vertex(DEFAULT_SURFACE, DEFAULT_VERTEX)?;
+        Ok(r)
+    }
+
+    /// The shader library the renderer composes its shaders with: add snippets to it that
+    /// surfaces include. It has `engine3d/lighting` and `engine3d/tonemap` already.
+    pub fn library(&mut self) -> &mut ShaderLibrary {
+        &mut self.library
+    }
+
+    /// Adds a shading of the game's own: GLSL that defines `void surface(inout Surface s)`,
+    /// called for each pixel before the light, with whatever uniforms and functions it needs
+    /// and `#include`s from [Renderer::library]. See `Surface` in the shader below for what it
+    /// may read and change.
+    pub fn add_surface(&mut self, source: str) -> Result<SurfaceId, String> {
+        self.add_surface_with_vertex(source, DEFAULT_VERTEX)
+    }
+
+    /// Adds a shading of the game's own that also moves vertices: `vertex` defines
+    /// `void displace(inout vec3 position, inout vec3 normal, vec2 uv, vec4 color)`, in world
+    /// space, as wind sways grass; the shadows move with it.
+    pub fn add_surface_with_vertex(&mut self, source: str, vertex: str) -> Result<SurfaceId, String> {
+        let mut vs = String::from("uniform float time;\n");
+        vs.push_str(vertex);
+        vs.push_str(LIT_VS);
+        let mut fs = String::from(LIT_FS_HEAD);
+        fs.push_str(source);
+        fs.push_str("\n#include \"engine3d/lighting\"\n#include \"engine3d/tonemap\"\n");
+        fs.push_str(LIT_FS_MAIN);
+        let shader = self.library.load(vs.as_str(), fs.as_str())?;
+        let depth = match self.library.load(vs.as_str(), DEPTH_FS) {
+            Ok(d) => d,
+            Err(e) => {
+                raylib::unload_shader(shader);
+                return Err(e);
+            }
+        };
+        let program = make_program(shader, depth);
+        self.programs.push(program);
+        Ok(SurfaceId { index: (self.programs.len() - 1) as u32 })
+    }
+
+    /// The shader of a surface, to set its own uniforms on with raylib's
+    /// `set_shader_value_` functions.
+    pub fn shader(&self, surface: SurfaceId) -> Shader {
+        self.programs[surface.index as usize].shader
+    }
+
+    /// A texture of a surface's own, read through its `uniform sampler2D` named `uniform`;
+    /// giving another for the same name replaces it. At most [MAX_SURFACE_TEXTURES] a surface.
+    pub fn set_texture(&mut self, surface: SurfaceId, uniform: str, texture: Texture) -> Result<(), String> {
+        let p = &mut self.programs[surface.index as usize];
+        let location = raylib::shader_location(p.shader, uniform);
+        if location < 0 {
+            return Err(format("the surface's shader has no sampler `{}`", uniform));
+        }
+        for t in p.textures.iter_mut() {
+            if t.0 == location {
+                t.1 = texture.id;
+                return Ok(());
+            }
+        }
+        if p.textures.len() == MAX_SURFACE_TEXTURES {
+            return Err(format("a surface has at most {} textures of its own", MAX_SURFACE_TEXTURES));
+        }
+        raylib::set_shader_value_i32(p.shader, location, SURFACE_UNIT + p.textures.len() as i32);
+        p.textures.push((location, texture.id));
+        Ok(())
+    }
+
+    /// Works out this frame's shadow cascades for `camera` drawing into a view `aspect` times
+    /// wider than tall, and sends the lights, the sky and the fog to the shaders. Call once a
+    /// frame, before the shadows and the drawing.
+    pub fn prepare(&mut self, camera: Camera, aspect: f32) {
+        self.update_cascades(camera, aspect);
+        let eye = camera.position();
+        self.eye = eye;
+        self.view_frustum = camera.frustum(aspect);
+        let forward = camera.forward();
+        // the nearest point lights
+        let mut order: Vec<usize> = (0..self.lights.len()).collect();
+        let lights = &self.lights;
+        order.sort_by_key(|i: &usize| -> i64 { ((lights[*i].position - eye).length() - lights[*i].range) as i64 });
+        let n = order.len().min(MAX_POINT_LIGHTS);
+        let mut pos = Vec::with_capacity(n);
+        let mut color = Vec::with_capacity(n);
+        let mut range = Vec::with_capacity(n);
+        for k in 0..n {
+            let l = self.lights[order[k]];
+            pos.push(Vector3::from_math3d(l.position));
+            color.push(Vector3::from_math3d(linear(l.color) * l.intensity));
+            range.push(l.range);
+        }
+        let sun_dir = -self.sun.direction.normalize_or(Vec3::NEG_Y);
+        let texel = 1.0 / (self.shadow_target_size.max(1) as f32);
+        let shadows_on = self.sun.shadows && self.cascade_count > 0;
+        for p in self.programs.iter() {
+            let s = p.shader;
+            let l = p.locs;
+            raylib::set_shader_value_vec3(s, l.view_pos, Vector3::from_math3d(eye));
+            raylib::set_shader_value_vec3(s, l.cam_forward, Vector3::from_math3d(forward));
+            raylib::set_shader_value_vec3(s, l.sun_dir, Vector3::from_math3d(sun_dir));
+            raylib::set_shader_value_vec3(s, l.sun_color, Vector3::from_math3d(linear(self.sun.color) * self.sun.intensity));
+            raylib::set_shader_value_i32(s, l.sun_shadows, if shadows_on { 1 } else { 0 });
+            raylib::set_shader_value_i32(s, l.cascade_count, self.cascade_count as i32);
+            raylib::set_shader_value_f32s(s, l.cascade_splits, self.cascade_splits.as_slice());
+            raylib::set_shader_value_f32s(s, l.cascade_texel, self.cascade_texel.as_slice());
+            for c in 0..MAX_CASCADES {
+                let vp = self.cascade_projection[c] * self.cascade_view[c];
+                raylib::set_shader_value_matrix(s, l.light_vp[c], Matrix::from_math3d(vp));
+            }
+            raylib::set_shader_value_f32(s, l.shadow_texel, texel);
+            raylib::set_shader_value_f32(s, l.shadow_bias, self.shadows.bias);
+            raylib::set_shader_value_f32(s, l.shadow_normal_bias, self.shadows.normal_bias);
+            raylib::set_shader_value_f32(s, l.shadow_softness, self.shadows.softness);
+            raylib::set_shader_value_i32(s, l.point_count, n as i32);
+            if n > 0 {
+                raylib::set_shader_value_vec3s(s, l.point_pos, pos.as_slice());
+                raylib::set_shader_value_vec3s(s, l.point_color, color.as_slice());
+                raylib::set_shader_value_f32s(s, l.point_range, range.as_slice());
+            }
+            raylib::set_shader_value_vec3(s, l.sky_zenith, Vector3::from_math3d(linear(self.sky.zenith)));
+            raylib::set_shader_value_vec3(s, l.sky_horizon, Vector3::from_math3d(linear(self.sky.horizon)));
+            raylib::set_shader_value_vec3(s, l.sky_ground, Vector3::from_math3d(linear(self.sky.ground)));
+            raylib::set_shader_value_f32(s, l.ambient, self.sky.ambient);
+            raylib::set_shader_value_i32(s, l.has_env, if self.skybox.is_some() { 1 } else { 0 });
+            let f = self.fog;
+            raylib::set_shader_value_vec3(s, l.fog_color, Vector3::from_math3d(linear(f.color)));
+            raylib::set_shader_value_f32(s, l.fog_start, f.start);
+            raylib::set_shader_value_f32(s, l.fog_end, f.end.max(f.start + 0.001));
+            raylib::set_shader_value_f32(s, l.fog_height_density, f.height_density.max(0.0));
+            raylib::set_shader_value_f32(s, l.fog_height_base, f.height_base);
+            raylib::set_shader_value_f32(s, l.fog_height_falloff, f.height_falloff.max(0.001));
+            raylib::set_shader_value_f32(s, l.fog_sun_scatter, f.sun_scatter.max(0.0));
+            raylib::set_shader_value_f32(s, l.exposure, self.exposure);
+            raylib::set_shader_value_i32(s, l.tonemap, tonemap_code(self.tonemap));
+            raylib::set_shader_value_i32(s, l.output_linear, if self.output_linear { 1 } else { 0 });
+            let time = self.time % 3600.0;
+            raylib::set_shader_value_f32(s, l.time, time);
+            raylib::set_shader_value_f32(p.depth, p.depth_time, time);
+        }
+        let ss = self.sky_shader;
+        let sl = self.sky_locs;
+        raylib::set_shader_value_vec3(ss, sl[0], Vector3::from_math3d(linear(self.sky.zenith)));
+        raylib::set_shader_value_vec3(ss, sl[1], Vector3::from_math3d(linear(self.sky.horizon)));
+        raylib::set_shader_value_vec3(ss, sl[2], Vector3::from_math3d(linear(self.sky.ground)));
+        raylib::set_shader_value_vec3(ss, sl[3], Vector3::from_math3d(sun_dir));
+        raylib::set_shader_value_f32(ss, sl[4], self.sky.sun_size);
+        raylib::set_shader_value_i32(ss, sl[5], if self.skybox.is_some() { 1 } else { 0 });
+        let sky_programs_tonemap = raylib::shader_location(ss, "tonemap");
+        raylib::set_shader_value_i32(ss, sky_programs_tonemap, tonemap_code(self.tonemap));
+        raylib::set_shader_value_f32(ss, raylib::shader_location(ss, "exposure"), self.exposure);
+        raylib::set_shader_value_i32(ss, raylib::shader_location(ss, "outputLinear"), if self.output_linear { 1 } else { 0 });
+        raylib::set_shader_value_vec3(ss, raylib::shader_location(ss, "sunColor"), Vector3::from_math3d(linear(self.sun.color) * self.sun.intensity));
+    }
+
+    fn update_cascades(&mut self, camera: Camera, aspect: f32) {
+        if !self.sun.shadows {
+            self.cascade_count = 0;
+            return;
+        }
+        let n = (self.shadows.cascades.clamp(1, MAX_CASCADES as u32)) as usize;
+        let size = self.shadows.size.max(16);
+        let atlas = if n == 1 { size } else { size * 2 };
+        if self.shadow_target_size != atlas {
+            if let Some(t) = self.shadow_target {
+                raylib::unload_render_texture(t);
+            }
+            self.shadow_target = match raylib::load_render_texture_depth(atlas, atlas) {
+                Ok(t) => Some(t),
+                Err(_) => None,
+            };
+            self.shadow_target_size = atlas;
+        }
+        if self.shadow_target.is_none() {
+            self.cascade_count = 0;
+            return;
+        }
+        let near = camera.projection.near();
+        let far = camera.projection.far().min(self.shadows.distance).max(near + 0.01);
+        let light_dir = self.sun.direction.normalize_or(Vec3::NEG_Y);
+        let up = if light_dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let light_view = Mat4::look_to_rh(Vec3::ZERO, light_dir, up);
+        let view = camera.view();
+        let lambda = self.shadows.split.clamp(0.0, 1.0);
+        let mut prev = near;
+        for c in 0..n {
+            let p = (c + 1) as f32 / n as f32;
+            let log = near * (far / near).powf(p);
+            let uniform = near + (far - near) * p;
+            let split = lambda * log + (1.0 - lambda) * uniform;
+            self.cascade_splits[c] = split;
+            // the corners of this slice of the camera's view, in the world
+            let slice = match camera.projection {
+                Projection::Perspective { fov_y, .. } => Mat4::perspective_rh_gl(fov_y, aspect, prev, split),
+                Projection::Orthographic { height, .. } => {
+                    let h = height * 0.5;
+                    Mat4::orthographic_rh_gl(-h * aspect, h * aspect, -h, h, prev, split)
+                }
+            };
+            let inv = (slice * view).inverse();
+            let mut corners = [Vec3::ZERO; 8];
+            let mut center = Vec3::ZERO;
+            for k in 0..8 {
+                let ndc = Vec4::new(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { -1.0 } else { 1.0 }, 1.0);
+                let w = inv * ndc;
+                corners[k] = w.xyz() / w.w;
+                center = center + corners[k];
+            }
+            center = center / 8.0;
+            let mut radius = 0.0f32;
+            for k in 0..8 {
+                radius = radius.max((corners[k] - center).length());
+            }
+            // a radius that changes in steps keeps the shadows from shimmering as the camera turns
+            radius = (radius * 16.0).ceil() / 16.0;
+            let texel = 2.0 * radius / size as f32;
+            self.cascade_texel[c] = texel;
+            let mut c_ls = light_view.transform_point3(center);
+            // keep the map on whole pixels as the camera moves, for the same reason
+            c_ls.x = (c_ls.x / texel).floor() * texel;
+            c_ls.y = (c_ls.y / texel).floor() * texel;
+            // casters up to 500 units towards the sun from the slice still cast into it
+            let near_plane = -c_ls.z - radius - 500.0;
+            let far_plane = -c_ls.z + radius;
+            self.cascade_view[c] = light_view;
+            self.cascade_projection[c] = Mat4::orthographic_rh_gl(c_ls.x - radius, c_ls.x + radius, c_ls.y - radius, c_ls.y + radius, near_plane, far_plane);
+            prev = split;
+        }
+        for c in n..MAX_CASCADES {
+            self.cascade_splits[c] = far;
+        }
+        self.cascade_count = n as u32;
+    }
+
+    /// How many shadow cascades this frame has: 0 when the sun casts no shadows.
+    pub fn shadow_cascades(&self) -> u32 {
+        self.cascade_count
+    }
+
+    /// What the sun sees for cascade `cascade`, to leave out casters outside it.
+    pub fn shadow_frustum(&self, cascade: u32) -> Frustum {
+        let c = cascade as usize;
+        Frustum::from_view_proj_gl(self.cascade_projection[c] * self.cascade_view[c])
+    }
+
+    /// Starts drawing the shadow casters of cascade `cascade` with [Renderer::draw_shadow],
+    /// outside `begin_drawing`... `end_drawing` or before the scene's camera begins. Ends
+    /// with [Renderer::end_shadow].
+    pub fn begin_shadow(&mut self, cascade: u32) {
+        let target = match self.shadow_target {
+            Some(t) => t,
+            None => return,
+        };
+        let c = cascade as usize;
+        self.cascade_frustum = self.shadow_frustum(cascade);
+        let size = if self.cascade_count == 1 { self.shadow_target_size } else { self.shadow_target_size / 2 };
+        let (x, y) = ((c % 2) as i32 * size, (c / 2) as i32 * size);
+        unchecked {
+            self.saved = (raylib::rlGetMatrixProjection(), raylib::rlGetMatrixModelview());
+            raylib::rlDrawRenderBatchActive();
+            raylib::rlEnableFramebuffer(target.id);
+            if c == 0 {
+                raylib::rlViewport(0, 0, self.shadow_target_size, self.shadow_target_size);
+                raylib::rlClearScreenBuffers();
+            }
+            raylib::rlViewport(x, y, size, size);
+            raylib::rlSetMatrixProjection(Matrix::from_math3d(self.cascade_projection[c]));
+            raylib::rlSetMatrixModelview(Matrix::from_math3d(self.cascade_view[c]));
+            raylib::rlEnableDepthTest();
+        }
+    }
+
+    /// Draws `mesh`, placed by `transform`, into the shadow map as a caster; `material` gives
+    /// its alpha cut-off and texture, and its surface's vertex movement.
+    pub fn draw_shadow(&self, mesh: &GpuMesh, material: &PbrMaterial, transform: Mat4) {
+        let m = self.depth_material(material);
+        begin_sides(material);
+        mesh.draw(m, transform);
+        end_sides(material);
+    }
+
+    /// Draws the copies of `batch` in the shadow map's slice whose middle is `near` to `far`
+    /// from the camera, as [Renderer::draw_instanced] picks them; how many it drew.
+    pub fn draw_shadow_instanced(&self, mesh: &GpuMesh, material: &PbrMaterial, batch: &mut InstancedBatch, near: f32, far: f32) -> usize {
+        let n = batch.gather(self.cascade_frustum, self.eye, near, far);
+        if n == 0 {
+            return 0;
+        }
+        let p = &self.programs[material.surface.index as usize];
+        let m = self.depth_material(material);
+        raylib::set_shader_value_i32(p.depth, p.depth_instanced, 1);
+        begin_sides(material);
+        draw_instances(mesh, m, batch.visible.as_slice());
+        end_sides(material);
+        raylib::set_shader_value_i32(p.depth, p.depth_instanced, 0);
+        n
+    }
+
+    /// The material that draws `material`'s casters into the shadow map.
+    fn depth_material(&self, material: &PbrMaterial) -> Material {
+        let p = &self.programs[material.surface.index as usize];
+        raylib::set_shader_value_f32(p.depth, p.depth_alpha_cutoff, material.alpha_cutoff);
+        let mut m = self.material;
+        m.shader = p.depth;
+        raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_ALBEDO, material.base_texture.unwrap_or(self.white));
+        m.set_map_color(raylib::MATERIAL_MAP_ALBEDO, material.base_color);
+        m
+    }
+
+    /// Ends what [Renderer::begin_shadow] started.
+    pub fn end_shadow(&mut self) {
+        unchecked {
+            raylib::rlDrawRenderBatchActive();
+            raylib::rlDisableFramebuffer();
+            raylib::rlViewport(0, 0, raylib::rlGetFramebufferWidth(), raylib::rlGetFramebufferHeight());
+            raylib::rlSetMatrixProjection(self.saved.0);
+            raylib::rlSetMatrixModelview(self.saved.1);
+        }
+    }
+
+    /// Draws the sky behind everything: the skybox if there is one, else the sky's colours
+    /// and the sun's disc. Call first, between [Camera::begin] and [Camera::end]. It covers
+    /// the colours but leaves the depths, so clear the screen before, as each frame should.
+    pub fn draw_sky(&self, camera: Camera) {
+        let mut m = self.material;
+        m.shader = self.sky_shader;
+        if let Some(sky) = self.skybox {
+            raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_CUBEMAP, sky);
+        }
+        unchecked {
+            raylib::rlDrawRenderBatchActive();
+            raylib::rlDisableBackfaceCulling();
+            raylib::rlDisableDepthMask();
+        }
+        raylib::draw_mesh(self.sky_mesh, m, Matrix::from_math3d(Mat4::from_translation(camera.position())));
+        unchecked {
+            raylib::rlDrawRenderBatchActive();
+            raylib::rlEnableDepthMask();
+            raylib::rlEnableBackfaceCulling();
+        }
+    }
+
+    /// Sets [Renderer::output_linear] and tells the shaders at once, so it holds for what is
+    /// drawn next even after [Renderer::prepare].
+    fn set_output_linear(&mut self, on: bool) {
+        self.output_linear = on;
+        let value = if on { 1 } else { 0 };
+        for p in self.programs.iter() {
+            raylib::set_shader_value_i32(p.shader, p.locs.output_linear, value);
+        }
+        raylib::set_shader_value_i32(self.sky_shader, raylib::shader_location(self.sky_shader, "outputLinear"), value);
+        raylib::set_shader_value_i32(self.particles.shader, raylib::shader_location(self.particles.shader, "outputLinear"), value);
+    }
+
+    /// Draws `mesh` with `material`, placed by `transform`, lit. Call between
+    /// [Camera::begin] and [Camera::end], after [Renderer::prepare].
+    pub fn draw(&self, mesh: &GpuMesh, material: &PbrMaterial, transform: Mat4) {
+        let m = self.lit_material(material);
+        begin_sides(material);
+        mesh.draw(m, transform);
+        end_sides(material);
+    }
+
+    /// Draws the copies of `batch` the camera may see whose middle is from `near` up to `far`
+    /// from it, lit, in one call for each part of `mesh`; how many it drew. Call between
+    /// [Camera::begin] and [Camera::end], after [Renderer::prepare].
+    pub fn draw_instanced(&self, mesh: &GpuMesh, material: &PbrMaterial, batch: &mut InstancedBatch, near: f32, far: f32) -> usize {
+        let n = batch.gather(self.view_frustum, self.eye, near, far);
+        if n == 0 {
+            return 0;
+        }
+        let p = &self.programs[material.surface.index as usize];
+        let m = self.lit_material(material);
+        raylib::set_shader_value_i32(p.shader, p.locs.instanced, 1);
+        begin_sides(material);
+        draw_instances(mesh, m, batch.visible.as_slice());
+        end_sides(material);
+        raylib::set_shader_value_i32(p.shader, p.locs.instanced, 0);
+        n
+    }
+
+    /// Sets the uniforms of `material`'s surface and binds the shadow map and the surface's
+    /// textures; the material to draw with.
+    fn lit_material(&self, material: &PbrMaterial) -> Material {
+        let p = &self.programs[material.surface.index as usize];
+        let s = p.shader;
+        let l = p.locs;
+        raylib::set_shader_value_f32(s, l.metallic, material.metallic.clamp(0.0, 1.0));
+        raylib::set_shader_value_f32(s, l.roughness, material.roughness.clamp(0.03, 1.0));
+        raylib::set_shader_value_vec3(s, l.emissive, Vector3::from_math3d(linear(material.emissive) * material.emissive_strength));
+        raylib::set_shader_value_i32(s, l.has_normal_map, if material.normal_texture.is_some() { 1 } else { 0 });
+        raylib::set_shader_value_i32(s, l.normal_two_channel, if material.normal_two_channel { 1 } else { 0 });
+        raylib::set_shader_value_f32(s, l.normal_scale, material.normal_scale);
+        raylib::set_shader_value_f32(s, l.alpha_cutoff, material.alpha_cutoff);
+        raylib::set_shader_value_i32(s, l.unlit, if material.unlit { 1 } else { 0 });
+        let mut m = self.material;
+        m.shader = s;
+        raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_ALBEDO, material.base_texture.unwrap_or(self.white));
+        m.set_map_color(raylib::MATERIAL_MAP_ALBEDO, material.base_color);
+        raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_METALNESS, material.metallic_roughness_texture.unwrap_or(self.white));
+        raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_NORMAL, material.normal_texture.unwrap_or(self.white));
+        raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_OCCLUSION, material.occlusion_texture.unwrap_or(self.white));
+        raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_EMISSION, material.emissive_texture.unwrap_or(self.white));
+        let env = match self.skybox {
+            Some(t) => t,
+            None => Texture { id: 0, ..self.white },
+        };
+        raylib::set_material_texture(&mut m, raylib::MATERIAL_MAP_CUBEMAP, env);
+        let shadow = match self.shadow_target {
+            Some(t) => t.depth.id,
+            None => self.white.id,
+        };
+        unchecked {
+            raylib::rlActiveTextureSlot(SHADOW_UNIT);
+            raylib::rlEnableTexture(shadow);
+            for i in 0..p.textures.len() {
+                raylib::rlActiveTextureSlot(SURFACE_UNIT + i as i32);
+                raylib::rlEnableTexture(p.textures[i].1);
+            }
+            raylib::rlActiveTextureSlot(0);
+        }
+        m
+    }
+
+    /// Frees the shaders and the shadow maps. Call before `close_window`.
+    pub fn unload(self) {
+        for p in self.programs.iter() {
+            raylib::unload_shader(p.shader);
+            raylib::unload_shader(p.depth);
+        }
+        if let Some(t) = self.shadow_target {
+            raylib::unload_render_texture(t);
+        }
+        raylib::unload_shader(self.sky_shader);
+        raylib::unload_mesh(self.sky_mesh);
+        self.particles.unload();
+    }
+}
+
+fn begin_sides(material: &PbrMaterial) {
+    if material.double_sided {
+        unchecked {
+            raylib::rlDisableBackfaceCulling();
+        }
+    }
+}
+
+fn end_sides(material: &PbrMaterial) {
+    if material.double_sided {
+        unchecked {
+            raylib::rlDrawRenderBatchActive();
+            raylib::rlEnableBackfaceCulling();
+        }
+    }
+}
+
+fn tonemap_code(t: Tonemap) -> i32 {
+    match t {
+        Tonemap::Clamp => 0,
+        Tonemap::AgX => 1,
+        Tonemap::Filmic => 2,
+    }
+}
+
+fn make_program(shader: Shader, depth: Shader) -> Program {
+    let loc = |name: str| -> i32 { raylib::shader_location(shader, name) };
+    shader.set_loc(raylib::SHADER_LOC_MATRIX_MODEL, loc("matModel"));
+    shader.set_loc(raylib::SHADER_LOC_MATRIX_NORMAL, loc("matNormal"));
+    shader.set_loc(raylib::SHADER_LOC_MAP_ALBEDO, loc("albedoMap"));
+    shader.set_loc(raylib::SHADER_LOC_MAP_METALNESS, loc("metallicRoughnessMap"));
+    shader.set_loc(raylib::SHADER_LOC_MAP_NORMAL, loc("normalMap"));
+    shader.set_loc(raylib::SHADER_LOC_MAP_ROUGHNESS, -1);
+    shader.set_loc(raylib::SHADER_LOC_MAP_OCCLUSION, loc("occlusionMap"));
+    shader.set_loc(raylib::SHADER_LOC_MAP_EMISSION, loc("emissiveMap"));
+    shader.set_loc(raylib::SHADER_LOC_MAP_CUBEMAP, loc("envMap"));
+    depth.set_loc(raylib::SHADER_LOC_MATRIX_MODEL, raylib::shader_location(depth, "matModel"));
+    depth.set_loc(raylib::SHADER_LOC_MATRIX_NORMAL, raylib::shader_location(depth, "matNormal"));
+    depth.set_loc(raylib::SHADER_LOC_MAP_ALBEDO, raylib::shader_location(depth, "albedoMap"));
+    let locs = Locs {
+        view_pos: loc("viewPos"),
+        cam_forward: loc("camForward"),
+        sun_dir: loc("sunDir"),
+        sun_color: loc("sunColor"),
+        sun_shadows: loc("sunShadows"),
+        cascade_count: loc("cascadeCount"),
+        cascade_splits: loc("cascadeSplits"),
+        cascade_texel: loc("cascadeTexel"),
+        light_vp: [loc("lightVP[0]"), loc("lightVP[1]"), loc("lightVP[2]"), loc("lightVP[3]")],
+        shadow_map: loc("shadowMap"),
+        shadow_texel: loc("shadowTexel"),
+        shadow_bias: loc("shadowBias"),
+        shadow_normal_bias: loc("shadowNormalBias"),
+        shadow_softness: loc("shadowSoftness"),
+        point_count: loc("pointCount"),
+        point_pos: loc("pointPos"),
+        point_color: loc("pointColor"),
+        point_range: loc("pointRange"),
+        sky_zenith: loc("skyZenith"),
+        sky_horizon: loc("skyHorizon"),
+        sky_ground: loc("skyGround"),
+        ambient: loc("ambientStrength"),
+        has_env: loc("hasEnv"),
+        fog_color: loc("fogColor"),
+        fog_start: loc("fogStart"),
+        fog_end: loc("fogEnd"),
+        fog_height_density: loc("fogHeightDensity"),
+        fog_height_base: loc("fogHeightBase"),
+        fog_height_falloff: loc("fogHeightFalloff"),
+        fog_sun_scatter: loc("fogSunScatter"),
+        exposure: loc("exposure"),
+        tonemap: loc("tonemap"),
+        output_linear: loc("outputLinear"),
+        time: loc("time"),
+        metallic: loc("metallic"),
+        roughness: loc("roughness"),
+        emissive: loc("emissiveColor"),
+        has_normal_map: loc("hasNormalMap"),
+        normal_two_channel: loc("normalTwoChannel"),
+        normal_scale: loc("normalScale"),
+        alpha_cutoff: loc("alphaCutoff"),
+        unlit: loc("unlit"),
+        instanced: loc("instanced"),
+        skinned: loc("skinned"),
+        bones: loc("boneMatrices"),
+    };
+    // raylib sets a map's sampler only when the map has a texture; a sampler left on unit 0
+    // beside one of another type (the cube map beside the colour's) makes the draw fail
+    let units = [("albedoMap", raylib::MATERIAL_MAP_ALBEDO), ("metallicRoughnessMap", raylib::MATERIAL_MAP_METALNESS), ("normalMap", raylib::MATERIAL_MAP_NORMAL), ("occlusionMap", raylib::MATERIAL_MAP_OCCLUSION), ("emissiveMap", raylib::MATERIAL_MAP_EMISSION), ("envMap", raylib::MATERIAL_MAP_CUBEMAP)];
+    for u in units.iter() {
+        raylib::set_shader_value_i32(shader, loc(u.0), u.1);
+    }
+    raylib::set_shader_value_i32(depth, raylib::shader_location(depth, "albedoMap"), raylib::MATERIAL_MAP_ALBEDO);
+    raylib::set_shader_value_i32(shader, locs.shadow_map, SHADOW_UNIT);
+    Program { shader, depth, locs, depth_alpha_cutoff: raylib::shader_location(depth, "alphaCutoff"), depth_time: raylib::shader_location(depth, "time"), depth_instanced: raylib::shader_location(depth, "instanced"), depth_skinned: raylib::shader_location(depth, "skinned"), depth_bones: raylib::shader_location(depth, "boneMatrices"), textures: Vec::new() }
+}
+
+/// A colour in linear light, from the sRGB colours are given in.
+pub fn linear(c: Color) -> Vec3 {
+    let f = |v: u8| -> f32 { (v as f32 / 255.0).powf(2.2) };
+    Vec3::new(f(c.r), f(c.g), f(c.b))
+}
+
+/// The vertex movement of a surface that has none.
+const DEFAULT_VERTEX: str = "
+void displace(inout vec3 position, inout vec3 normal, vec2 uv, vec4 color) {}
+";
+
+/// The shading of [SURFACE_DEFAULT], which changes nothing.
+const DEFAULT_SURFACE: str = "
+void surface(inout Surface s) {}
+";
+
+const LIT_VS: str = "
+#define MAX_BONES 64
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+in vec4 vertexTangent;
+in vec4 vertexColor;
+
+in mat4 instanceTransform;
+in vec4 vertexBoneIndices;
+in vec4 vertexBoneWeights;
+
+uniform mat4 matModel;
+uniform mat4 matNormal;
+uniform mat4 matView;
+uniform mat4 matProjection;
+uniform int instanced;
+uniform int skinned;
+uniform mat4 boneMatrices[MAX_BONES];
+
+out vec3 fragPosition;
+out vec2 fragTexCoord;
+out vec4 fragColor;
+out vec3 fragNormal;
+out vec4 fragTangent;
+
+void main() {
+    mat4 model = matModel;
+    mat3 normalMatrix = mat3(matNormal);
+    if (instanced == 1) {
+        model = instanceTransform;
+        // the inverse transpose of a rotation and a scale: each column over its length squared
+        mat3 m = mat3(model);
+        normalMatrix = mat3(m[0] / dot(m[0], m[0]), m[1] / dot(m[1], m[1]), m[2] / dot(m[2], m[2]));
+    }
+    vec3 local = vertexPosition;
+    vec3 localNormal = vertexNormal;
+    vec3 localTangent = vertexTangent.xyz;
+    if (skinned == 1) {
+        ivec4 b = ivec4(vertexBoneIndices);
+        vec4 w = vertexBoneWeights;
+        mat4 skin = w.x * boneMatrices[b.x] + w.y * boneMatrices[b.y] + w.z * boneMatrices[b.z] + w.w * boneMatrices[b.w];
+        local = (skin * vec4(vertexPosition, 1.0)).xyz;
+        localNormal = mat3(skin) * vertexNormal;
+        localTangent = mat3(skin) * vertexTangent.xyz;
+    }
+    vec3 position = (model * vec4(local, 1.0)).xyz;
+    vec3 normal = normalize(normalMatrix * localNormal);
+    displace(position, normal, vertexTexCoord, vertexColor);
+    fragPosition = position;
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    fragNormal = normal;
+    fragTangent = vec4(mat3(model) * localTangent, vertexTangent.w);
+    gl_Position = matProjection * matView * vec4(position, 1.0);
+}
+";
+
+const LIT_FS_HEAD: str = "
+in vec3 fragPosition;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+in vec3 fragNormal;
+in vec4 fragTangent;
+
+uniform float time;
+uniform vec3 viewPos;
+
+out vec4 finalColor;
+
+// What a surface shader reads and may change, before the light. Colours are in linear
+// light. `normal` is in the world and of length 1; `occlusion` dims the sky's light.
+struct Surface {
+    vec3 albedo;
+    float alpha;
+    float metallic;
+    float roughness;
+    float occlusion;
+    vec3 normal;
+    vec3 emissive;
+    vec3 position;
+    vec2 uv;
+    vec4 tint;
+    vec3 viewDir;
+};
+";
+
+/// The light: the sun with its cascades, point lights, the sky and fog, as GLSL functions.
+const LIGHTING: str = "
+#define MAX_POINT_LIGHTS 16
+#define PI 3.14159265
+uniform vec3 camForward;
+uniform vec3 sunDir;
+uniform vec3 sunColor;
+uniform int sunShadows;
+uniform int cascadeCount;
+uniform float cascadeSplits[4];
+uniform float cascadeTexel[4];
+uniform mat4 lightVP[4];
+uniform sampler2D shadowMap;
+uniform float shadowTexel;
+uniform float shadowBias;
+uniform float shadowNormalBias;
+uniform float shadowSoftness;
+uniform int pointCount;
+uniform vec3 pointPos[MAX_POINT_LIGHTS];
+uniform vec3 pointColor[MAX_POINT_LIGHTS];
+uniform float pointRange[MAX_POINT_LIGHTS];
+uniform vec3 skyZenith;
+uniform vec3 skyHorizon;
+uniform vec3 skyGround;
+uniform float ambientStrength;
+uniform samplerCube envMap;
+uniform int hasEnv;
+uniform vec3 fogColor;
+uniform float fogStart;
+uniform float fogEnd;
+uniform float fogHeightDensity;
+uniform float fogHeightBase;
+uniform float fogHeightFalloff;
+uniform float fogSunScatter;
+
+// the sky's colour in a direction
+vec3 skyColor(vec3 d) {
+    float y = d.y;
+    vec3 up = mix(skyHorizon, skyZenith, pow(clamp(y, 0.0, 1.0), 0.6));
+    vec3 down = mix(skyHorizon, skyGround, pow(clamp(-y, 0.0, 1.0), 0.4));
+    return y >= 0.0 ? up : down;
+}
+
+// how much of the sun reaches p, 0 to 1
+float sunShadow(vec3 p, vec3 n) {
+    if (sunShadows == 0 || cascadeCount == 0) return 1.0;
+    float depth = dot(p - viewPos, camForward);
+    int c = cascadeCount;
+    for (int i = 0; i < 4; i++) {
+        if (i < cascadeCount && depth <= cascadeSplits[i]) { c = i; break; }
+    }
+    if (c >= cascadeCount) return 1.0;
+    // the size of a shadow-map pixel in this cascade, in the world
+    float worldTexel = cascadeTexel[c];
+    float slope = 1.0 - clamp(dot(n, sunDir), 0.0, 1.0);
+    vec4 lp = lightVP[c] * vec4(p + n * worldTexel * shadowNormalBias * (0.5 + slope), 1.0);
+    vec3 ndc = lp.xyz / lp.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    float z = ndc.z * 0.5 + 0.5;
+    if (z > 1.0) return 1.0;
+    float scale = cascadeCount == 1 ? 1.0 : 0.5;
+    vec2 offset = cascadeCount == 1 ? vec2(0.0) : vec2(float(c - (c / 2) * 2), float(c / 2)) * 0.5;
+    vec2 lo = offset + shadowTexel;
+    vec2 hi = offset + scale - shadowTexel;
+    float lit = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 suv = clamp(offset + uv * scale + vec2(float(x), float(y)) * shadowTexel * shadowSoftness, lo, hi);
+            float closest = texture(shadowMap, suv).r;
+            lit += (z - shadowBias * (1.0 + slope * 2.0) > closest) ? 0.0 : 1.0;
+        }
+    }
+    lit /= 9.0;
+    // the last cascade fades out at the shadows' reach
+    float last = cascadeSplits[cascadeCount - 1];
+    float fade = clamp((depth - last * 0.9) / (last * 0.1), 0.0, 1.0);
+    return mix(lit, 1.0, fade);
+}
+
+float distributionGGX(float nh, float r) {
+    float a = r * r;
+    float a2 = a * a;
+    float d = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+float geometrySmith(float nv, float nl, float r) {
+    float k = (r + 1.0) * (r + 1.0) / 8.0;
+    return (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+}
+
+vec3 fresnel(float c, vec3 f0) {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0);
+}
+
+// the light a direct light of radiance `radiance` from direction l reflects towards v
+vec3 brdf(Surface s, vec3 l, vec3 v, vec3 radiance) {
+    vec3 n = s.normal;
+    vec3 h = normalize(l + v);
+    float nl = max(dot(n, l), 0.0);
+    if (nl <= 0.0) return vec3(0.0);
+    float nv = max(dot(n, v), 0.001);
+    float nh = max(dot(n, h), 0.0);
+    vec3 f0 = mix(vec3(0.04), s.albedo, s.metallic);
+    vec3 f = fresnel(max(dot(h, v), 0.0), f0);
+    vec3 spec = distributionGGX(nh, s.roughness) * geometrySmith(nv, nl, s.roughness) * f / (4.0 * nv * nl + 0.0001);
+    vec3 diffuse = (1.0 - f) * (1.0 - s.metallic) * s.albedo / PI;
+    return (diffuse + spec) * radiance * nl;
+}
+
+// the light of everything around: the sky from above and the ground from below
+vec3 ambientLight(Surface s, vec3 v) {
+    vec3 n = s.normal;
+    vec3 f0 = mix(vec3(0.04), s.albedo, s.metallic);
+    float nv = max(dot(n, v), 0.0);
+    vec3 f = f0 + (max(vec3(1.0 - s.roughness), f0) - f0) * pow(1.0 - nv, 5.0);
+    vec3 diffuse = skyColor(n) * s.albedo * (1.0 - f) * (1.0 - s.metallic);
+    vec3 r = reflect(-v, n);
+    vec3 env = hasEnv == 1 ? pow(texture(envMap, r).rgb, vec3(2.2)) : skyColor(r);
+    // rough surfaces see a blur of everything: the sky's light all round
+    env = mix(env, skyColor(n), s.roughness * s.roughness);
+    vec3 spec = env * f * (1.0 - s.roughness * 0.7);
+    return (diffuse + spec) * ambientStrength * s.occlusion;
+}
+
+// the sun, the point lights and the sky on the surface
+vec3 shade(Surface s) {
+    vec3 v = s.viewDir;
+    vec3 color = ambientLight(s, v);
+    color += brdf(s, sunDir, v, sunColor) * sunShadow(s.position, s.normal);
+    for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
+        if (i >= pointCount) break;
+        vec3 toLight = pointPos[i] - s.position;
+        float d = length(toLight);
+        if (d > pointRange[i]) continue;
+        float window = clamp(1.0 - pow(d / pointRange[i], 4.0), 0.0, 1.0);
+        float falloff = window * window / (d * d + 1.0);
+        color += brdf(s, toLight / d, v, pointColor[i] * falloff);
+    }
+    return color + s.emissive;
+}
+
+// the colour fogged by distance and by the low fog
+vec3 applyFog(vec3 color, vec3 p) {
+    vec3 r = p - viewPos;
+    float dist = length(r);
+    vec3 dir = r / max(dist, 0.0001);
+    float amount = clamp((dist - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
+    if (fogHeightDensity > 0.0) {
+        float k = fogHeightFalloff;
+        float atEye = exp(clamp(-k * (viewPos.y - fogHeightBase), -30.0, 30.0));
+        float atP = exp(clamp(-k * (p.y - fogHeightBase), -30.0, 30.0));
+        float along = abs(r.y) > 0.001 ? (atEye - atP) / (k * r.y) : atEye;
+        amount = max(amount, 1.0 - exp(-fogHeightDensity * dist * along));
+    }
+    vec3 fog = fogColor + sunColor * fogSunScatter * pow(max(dot(dir, sunDir), 0.0), 8.0);
+    return mix(color, fog, amount);
+}
+";
+
+/// The tone maps, as GLSL functions.
+const TONEMAP: str = "
+uniform float exposure;
+uniform int tonemap;
+uniform int outputLinear;
+
+vec3 agxContrast(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+vec3 agx(vec3 v) {
+    const mat3 m = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                        0.0784335999999992, 0.878468636469772, 0.0784336,
+                        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+    v = m * v;
+    v = clamp(log2(max(v, vec3(1e-10))), minEv, maxEv);
+    v = (v - minEv) / (maxEv - minEv);
+    return agxContrast(v);
+}
+
+vec3 filmic(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+// the light as the screen shows it, or as it is for post-processing
+vec3 toScreen(vec3 color) {
+    if (outputLinear == 1) return color;
+    color *= exposure;
+    if (tonemap == 1) return agx(color);
+    if (tonemap == 2) color = filmic(color);
+    return pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+";
+
+const LIT_FS_MAIN: str = "
+uniform sampler2D albedoMap;
+uniform sampler2D metallicRoughnessMap;
+uniform sampler2D normalMap;
+uniform sampler2D occlusionMap;
+uniform sampler2D emissiveMap;
+uniform vec4 colDiffuse;
+uniform float metallic;
+uniform float roughness;
+uniform vec3 emissiveColor;
+uniform int hasNormalMap;
+uniform int normalTwoChannel;
+uniform float normalScale;
+uniform float alphaCutoff;
+uniform int unlit;
+
+void main() {
+    vec4 base = texture(albedoMap, fragTexCoord) * colDiffuse * fragColor;
+    if (base.a < alphaCutoff) discard;
+    vec3 n = normalize(fragNormal);
+    if (!gl_FrontFacing) n = -n;
+    if (hasNormalMap == 1 && dot(fragTangent.xyz, fragTangent.xyz) > 0.0001) {
+        vec3 t = normalize(fragTangent.xyz - n * dot(n, fragTangent.xyz));
+        vec3 b = cross(n, t) * (fragTangent.w < 0.0 ? -1.0 : 1.0);
+        vec3 tn;
+        if (normalTwoChannel == 1) {
+            tn.xy = texture(normalMap, fragTexCoord).rg * 2.0 - 1.0;
+            tn.z = sqrt(max(1.0 - dot(tn.xy, tn.xy), 0.0));
+        } else {
+            tn = texture(normalMap, fragTexCoord).rgb * 2.0 - 1.0;
+        }
+        tn.xy *= normalScale;
+        n = normalize(mat3(t, b, n) * tn);
+    }
+    vec4 mr = texture(metallicRoughnessMap, fragTexCoord);
+    Surface s;
+    s.albedo = pow(base.rgb, vec3(2.2));
+    s.alpha = base.a;
+    s.metallic = metallic * mr.b;
+    s.roughness = roughness * mr.g;
+    s.occlusion = texture(occlusionMap, fragTexCoord).r;
+    s.normal = n;
+    s.emissive = emissiveColor * pow(texture(emissiveMap, fragTexCoord).rgb, vec3(2.2));
+    s.position = fragPosition;
+    s.uv = fragTexCoord;
+    s.tint = fragColor;
+    s.viewDir = normalize(viewPos - fragPosition);
+    surface(s);
+    s.normal = normalize(s.normal);
+    s.roughness = clamp(s.roughness, 0.03, 1.0);
+    vec3 color = unlit == 1 ? s.albedo + s.emissive : shade(s);
+    color = applyFog(color, s.position);
+    finalColor = vec4(toScreen(color), s.alpha);
+}
+";
+
+const DEPTH_FS: str = "
+in vec3 fragPosition;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+in vec3 fragNormal;
+in vec4 fragTangent;
+
+uniform sampler2D albedoMap;
+uniform vec4 colDiffuse;
+uniform float alphaCutoff;
+
+out vec4 finalColor;
+
+void main() {
+    if (alphaCutoff > 0.0 && (texture(albedoMap, fragTexCoord) * colDiffuse * fragColor).a < alphaCutoff) discard;
+    finalColor = vec4(1.0);
+}
+";
+
+const SKY_VS: str = "
+in vec3 vertexPosition;
+uniform mat4 mvp;
+out vec3 dir;
+
+void main() {
+    dir = vertexPosition;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+";
+
+const SKY_FS: str = "
+in vec3 dir;
+uniform vec3 skyZenith;
+uniform vec3 skyHorizon;
+uniform vec3 skyGround;
+uniform vec3 sunDir;
+uniform vec3 sunColor;
+uniform float sunSize;
+uniform samplerCube envMap;
+uniform int hasEnv;
+out vec4 finalColor;
+
+#include \"engine3d/tonemap\"
+
+void main() {
+    vec3 d = normalize(dir);
+    vec3 color;
+    if (hasEnv == 1) {
+        color = pow(texture(envMap, d).rgb, vec3(2.2));
+    } else {
+        float y = d.y;
+        vec3 up = mix(skyHorizon, skyZenith, pow(clamp(y, 0.0, 1.0), 0.6));
+        vec3 down = mix(skyHorizon, skyGround, pow(clamp(-y, 0.0, 1.0), 0.4));
+        color = y >= 0.0 ? up : down;
+        if (sunSize > 0.0) {
+            float c = dot(d, sunDir);
+            float disc = smoothstep(1.0 - sunSize, 1.0 - sunSize * 0.7, c);
+            color += sunColor * (disc * 4.0 + pow(max(c, 0.0), 64.0) * 0.3);
+        }
+    }
+    finalColor = vec4(toScreen(color), 1.0);
+}
+";

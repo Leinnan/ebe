@@ -1,0 +1,582 @@
+//! Sleds on a Box3D field, played over the netcode packages: the server simulates everything
+//! at 64 ticks a second and sends snapshots 21 times a second; each client predicts its own
+//! sled and the crates it pushes about, rolls back when the server disagrees, and shows the
+//! other sleds a moment in the past. Players are bots that drive in circles; it prints how it goes.
+//!
+//!     ebe run --example sleds                   a server and two clients in this process, over a
+//!                                               network that delays, jitters, loses and doubles
+//!     ebe run --example sleds -- serve 7777     a server on UDP port 7777
+//!     ebe run --example sleds -- serve iroh     a server on iroh; it prints a ticket to join with
+//!     ebe run --example sleds -- join 192.168.1.20:7777 a client, over UDP
+//!     ebe run --example sleds -- join <ticket>  a client, over iroh
+//!
+//! A number at the end says how many seconds to run: 20 for `local`, forever for the others.
+//!
+//! vendor/iroh builds iroh from Rust source, which needs Rust and takes a minute the first
+//! time.
+
+use box3d::{Body, BodyDef, KINEMATIC_BODY, ShapeDef, Sphere, Vec3, World, WorldDef};
+use core::net::SocketAddr;
+use core::process::ExitCode;
+use core::time::{Duration, Instant};
+use iroh::{Endpoint, Error};
+use iroh::ticket::EndpointTicket;
+use netcode::{Client, ClientEvent, ClientId, CodecError, Conditions, Config, Delivery, FixedTicks, InputQueue, InputSender};
+use netcode::{InterpolationClock, LoopbackNet, NetInput, PeerId, Reader, Server, ServerEvent, Tick, TickSync, Transport};
+use netcode::{UdpTransport, Writer};
+use netcode_box3d::{CorrectionBlend, Mirror, NetId, Replicator, Rewinder, Role, StateFormat, Tolerance};
+use netcode_iroh::IrohTransport;
+
+const RATE: f64 = 64.0;
+const STEP: f32 = 1.0 / 64.0;
+const SNAPSHOT_EVERY: u32 = 3;
+const ALPN: str = "netcode-sleds/0";
+
+const USAGE: str = "usage: netcode-sleds [local | serve <port> | serve iroh | join <host:port> | join <ticket>] [seconds]";
+
+const MSG_WELCOME: u8 = 1;
+const MSG_SPAWN: u8 = 2;
+const MSG_DESPAWN: u8 = 3;
+const MSG_SNAPSHOT: u8 = 4;
+const MSG_INPUT: u8 = 5;
+
+const KIND_SLED: u8 = 1;
+const KIND_CRATE: u8 = 2;
+
+fn config() -> Config {
+    let mut c = Config::named("netcode-sleds/1");
+    c.max_clients = 5;
+    c
+}
+
+// ---------------------------------------------------------------------------------------
+// The game, the same on both sides
+
+/// A player's controls on one tick.
+#[copy]
+struct Steer {
+    x: i8,
+    z: i8,
+    jump: bool,
+}
+
+impl NetInput for Steer {
+    fn write(&self, w: &mut Writer) {
+        w.write_i8(self.x);
+        w.write_i8(self.z);
+        w.write_bool(self.jump);
+    }
+
+    fn read(r: &mut Reader) -> Result<Steer, CodecError> {
+        Ok(Steer { x: r.read_i8()?, z: r.read_i8()?, jump: r.read_bool()? })
+    }
+}
+
+/// A bot's controls: round and round, a different circle for each, and a hop now and then.
+fn bot(seed: u32, tick: Tick) -> Steer {
+    let angle = (tick as f32 * 0.02 + seed as f32 * 2.1) * if seed % 2 == 0 { 1.0 } else { -1.0 };
+    Steer { x: (angle.cos() * 127.0) as i8, z: (angle.sin() * 127.0) as i8, jump: (tick + seed * 37) % 300 == 0 }
+}
+
+fn field() -> World {
+    let mut def = WorldDef::new();
+    def.workers = 1;
+    let world = World::new(&def).unwrap();
+    let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+    ground.add_box(&ShapeDef::new(), Vec3::new(20.0, 0.5, 20.0));
+    for (x, z, hx, hz) in [(20.5f32, 0.0f32, 0.5f32, 20.0f32), (-20.5, 0.0, 0.5, 20.0), (0.0, 20.5, 20.0, 0.5), (0.0, -20.5, 20.0, 0.5)].iter() {
+        let wall = world.create_body(&BodyDef::fixed(Vec3::new(*x, 1.0, *z)));
+        wall.add_box(&ShapeDef::new(), Vec3::new(*hx, 1.0, *hz));
+    }
+    world
+}
+
+/// A sled or a crate at `at`; a kinematic one when only placed, never simulated.
+fn spawn(world: World, kind: u8, at: Vec3, kinematic: bool) -> Body {
+    let mut def = BodyDef::dynamic(at);
+    if kinematic {
+        def.body_type = KINEMATIC_BODY;
+    }
+    let body = world.create_body(&def);
+    if kind == KIND_SLED {
+        body.add_sphere(&ShapeDef::new(), Sphere::new(Vec3::zero(), 0.5));
+    } else {
+        body.add_box(&ShapeDef::new(), Vec3::new(0.6, 0.6, 0.6));
+    }
+    body
+}
+
+fn drive(body: Body, steer: Steer) {
+    let m = body.mass();
+    let push = Vec3::new(steer.x as f32, 0.0, steer.z as f32) * (12.0 * m / 127.0);
+    body.apply_force_to_center(push, true);
+    if steer.jump && body.position().y < 0.55 {
+        body.apply_linear_impulse_to_center(Vec3::new(0.0, 5.0 * m, 0.0), true);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The server
+
+struct Player {
+    client: ClientId,
+    id: NetId,
+    body: Body,
+    queue: InputQueue<Steer>,
+}
+
+struct GameServer {
+    net: Server,
+    world: World,
+    ticks: FixedTicks,
+    replicator: Replicator,
+    kinds: Vec<(NetId, u8)>,
+    players: Vec<Player>,
+}
+
+impl GameServer {
+    fn new(transport: Box<dyn Transport>) -> GameServer {
+        let world = field();
+        let mut replicator = Replicator::new(StateFormat::DEFAULT);
+        let mut kinds = Vec::new();
+        for i in 0..8 {
+            let at = Vec3::new(-6.0 + (i % 4) as f32 * 4.0, 0.6, -2.0 + (i / 4) as f32 * 4.0);
+            let id = replicator.add(spawn(world, KIND_CRATE, at, false));
+            kinds.push((id, KIND_CRATE));
+        }
+        GameServer { net: Server::new(transport, config()), world, ticks: FixedTicks::new(RATE), replicator, kinds, players: Vec::new() }
+    }
+
+    fn player(&mut self, client: ClientId) -> Option<usize> {
+        for i in 0..self.players.len() {
+            if self.players[i].client == client {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn frame(&mut self, now: f64, seconds: f64) {
+        self.net.update(now);
+        for e in self.net.events().into_iter() {
+            match e {
+                ServerEvent::Connected(client, name) => self.join(client, String::from_utf8_lossy(name.as_slice())),
+                ServerEvent::Disconnected(client, reason) => {
+                    if let Some(i) = self.player(client) {
+                        let p = self.players.remove(i);
+                        println("server: player {} left: {}", p.id, reason);
+                        self.replicator.remove(p.id);
+                        p.body.destroy();
+                        let gone = p.id;
+                        self.kinds.retain(|k: &(NetId, u8)| -> bool { k.0 != gone });
+                        let mut w = Writer::new();
+                        w.write_u8(MSG_DESPAWN);
+                        w.write_u32(p.id);
+                        let _ = self.net.broadcast(Delivery::Reliable, w.bytes());
+                    }
+                }
+                ServerEvent::Message(client, bytes) => {
+                    let tick = self.ticks.tick();
+                    if let Some(i) = self.player(client) {
+                        let mut r = Reader::new(bytes.as_slice());
+                        if r.read_u8() == Ok(MSG_INPUT) {
+                            // a broken input packet is one more lost one
+                            let _ = self.players[i].queue.read(&mut r, tick);
+                        }
+                    }
+                }
+            }
+        }
+        self.ticks.add_time(seconds);
+        while let Some(tick) = self.ticks.next() {
+            for p in self.players.iter_mut() {
+                if let Some(steer) = p.queue.take(tick) {
+                    drive(p.body, steer);
+                }
+            }
+            self.world.step(STEP, 4);
+            if tick % SNAPSHOT_EVERY == 0 {
+                self.send_snapshots(tick);
+            }
+        }
+        self.net.flush(now);
+    }
+
+    fn join(&mut self, client: ClientId, name: String) {
+        let n = self.players.len() as f32;
+        let body = spawn(self.world, KIND_SLED, Vec3::new(-8.0 + n * 4.0, 0.5, 8.0), false);
+        let id = self.replicator.add(body);
+        println("server: {} joined as player {}", name, id);
+        let mut spawn_msg = Writer::new();
+        spawn_msg.write_u8(MSG_SPAWN);
+        spawn_msg.write_u32(id);
+        spawn_msg.write_u8(KIND_SLED);
+        let _ = self.net.broadcast_except(client, Delivery::Reliable, spawn_msg.bytes());
+        self.kinds.push((id, KIND_SLED));
+        self.players.push(Player { client, id, body, queue: InputQueue::new() });
+
+        let mut w = Writer::new();
+        w.write_u8(MSG_WELCOME);
+        w.write_u32(id);
+        w.write_u32(self.ticks.tick());
+        w.write_varint(self.kinds.len() as u64);
+        for (id, kind) in self.kinds.iter() {
+            w.write_u32(*id);
+            w.write_u8(*kind);
+        }
+        let _ = self.net.send(client, Delivery::Reliable, w.bytes());
+    }
+
+    fn send_snapshots(&mut self, tick: Tick) {
+        let most = self.net.max_unreliable();
+        for i in 0..self.players.len() {
+            // each player hears how early its inputs come
+            let mut header = Writer::new();
+            header.write_u8(MSG_SNAPSHOT);
+            header.write_f32(self.players[i].queue.lead() as f32);
+            let client = self.players[i].client;
+            for m in self.replicator.snapshots(tick, header.bytes(), most).iter() {
+                let _ = self.net.send(client, Delivery::Unreliable, m.as_slice());
+            }
+        }
+    }
+
+    fn report(&self) {
+        let mut line = format("server: tick {}", self.ticks.tick());
+        for p in self.players.iter() {
+            format_into(&mut line, ", player {} late inputs {}", p.id, p.queue.missed());
+        }
+        println("{}", line);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A client
+
+struct GameClient {
+    name: String,
+    seed: u32,
+    net: Client,
+    world: World,
+    ticks: FixedTicks,
+    sync: TickSync,
+    sender: InputSender<Steer>,
+    mirror: Mirror,
+    rewinder: Rewinder,
+    blend: CorrectionBlend,
+    me: Option<Body>,
+    started: bool,
+    rollbacks_reported: u32,
+    gone: bool,
+}
+
+impl GameClient {
+    fn new(name: str, seed: u32, transport: Box<dyn Transport>, server: PeerId, now: f64) -> GameClient {
+        let step = 1.0 / RATE;
+        let delay = InterpolationClock::delay_for(step * SNAPSHOT_EVERY as f64, 0.015);
+        GameClient {
+            name: String::from(name),
+            seed,
+            net: Client::new(transport, server, config(), name.bytes(), now),
+            world: field(),
+            ticks: FixedTicks::new(RATE),
+            sync: TickSync::new(2.0),
+            sender: InputSender::new(2, 6),
+            mirror: Mirror::new(StateFormat::DEFAULT, step, delay),
+            rewinder: Rewinder::new(Tolerance::DEFAULT),
+            blend: CorrectionBlend::new(),
+            me: None,
+            started: false,
+            rollbacks_reported: 0,
+            gone: false,
+        }
+    }
+
+    fn frame(&mut self, now: f64, seconds: f64) {
+        self.net.update(now);
+        for e in self.net.events().into_iter() {
+            match e {
+                ClientEvent::Connected => println("{}: connected", self.name),
+                ClientEvent::Disconnected(reason) => {
+                    println("{}: disconnected: {}", self.name, reason);
+                    self.gone = true;
+                }
+                ClientEvent::Message(bytes) => {
+                    if let Err(e) = self.message(bytes.as_slice(), now) {
+                        println("{}: a bad message from the server: {}", self.name, e);
+                    }
+                }
+            }
+        }
+        if self.started {
+            let jump = self.sync.jump();
+            if jump != 0 {
+                self.ticks.set_tick((self.ticks.tick() as i64 + jump as i64) as Tick);
+            }
+            self.ticks.add_time(seconds * self.sync.time_scale());
+            while let Some(tick) = self.ticks.next() {
+                self.sender.push(tick, bot(self.seed, tick));
+                self.simulate(tick);
+                let mut w = Writer::new();
+                w.write_u8(MSG_INPUT);
+                self.sender.write(&mut w);
+                let _ = self.net.send(Delivery::Unreliable, w.bytes());
+            }
+            self.mirror.place_interpolated(now);
+            self.blend.update(seconds);
+        }
+        self.net.flush(now);
+    }
+
+    fn simulate(&mut self, tick: Tick) {
+        if let (Some(me), Some(steer)) = (self.me, self.sender.get(tick)) {
+            drive(me, steer);
+        }
+        self.world.step(STEP, 4);
+        self.rewinder.record(tick);
+    }
+
+    fn message(&mut self, bytes: [u8], now: f64) -> Result<(), CodecError> {
+        let mut r = Reader::new(bytes);
+        match r.read_u8()? {
+            MSG_WELCOME => {
+                let me = r.read_u32()?;
+                let tick = r.read_u32()?;
+                let count = r.read_varint()?;
+                for _ in 0..count {
+                    let id = r.read_u32()?;
+                    let kind = r.read_u8()?;
+                    self.add(id, kind, id == me);
+                }
+                let rtt = match self.net.stats() {
+                    Some(s) if s.rtt > 0.0 => s.rtt,
+                    _ => 0.1,
+                };
+                self.ticks.set_tick(TickSync::start_tick(tick, rtt, 1.0 / RATE, self.sync.target()));
+                self.started = true;
+            }
+            MSG_SPAWN => {
+                let id = r.read_u32()?;
+                let kind = r.read_u8()?;
+                self.add(id, kind, false);
+            }
+            MSG_DESPAWN => {
+                if let Some(body) = self.mirror.remove(r.read_u32()?) {
+                    body.destroy();
+                }
+            }
+            MSG_SNAPSHOT => {
+                let lead = r.read_f32()?;
+                let snapshot = self.mirror.read_snapshot(&mut r, now)?;
+                if !self.started {
+                    return Ok(());
+                }
+                self.sync.report(lead as f64);
+                // the first word of where a predicted body is: put it there, and predict
+                // from there on
+                let mut placed = false;
+                for (body, state) in snapshot.predicted.iter() {
+                    if !self.rewinder.is_tracked(*body) {
+                        body.apply_state(state);
+                        self.rewinder.track(*body);
+                        placed = true;
+                    }
+                }
+                if placed {
+                    return Ok(());
+                }
+                self.blend.before_rollback(self.rewinder.bodies());
+                if let Some(from) = self.rewinder.confirm(snapshot.tick, snapshot.predicted.as_slice()) {
+                    let mut tick = from + 1;
+                    while tick < self.ticks.tick() {
+                        self.simulate(tick);
+                        tick += 1;
+                    }
+                }
+                self.blend.after_rollback();
+                self.sender.forget_before(snapshot.tick);
+            }
+            other => return Err(CodecError::Invalid(format("message {}", other))),
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, id: NetId, kind: u8, mine: bool) {
+        // the client simulates its own sled and the crates it may push; the other sleds are
+        // only placed, where the server had them a moment ago
+        let predicted = mine || kind == KIND_CRATE;
+        let body = spawn(self.world, kind, Vec3::new(0.0, -10.0 - id as f32 * 2.0, 0.0), !predicted);
+        if predicted {
+            // tracked by the rewinder once the first snapshot has placed it
+            self.mirror.add(id, body, Role::Predicted);
+        } else {
+            self.mirror.add(id, body, Role::Interpolated);
+        }
+        if mine {
+            self.me = Some(body);
+        }
+    }
+
+    fn report(&mut self) {
+        let mut line = format("{}:", self.name);
+        if let Some(s) = self.net.stats() {
+            format_into(&mut line, " rtt {:.0} ms, loss {:.0}%, down {:.1} kB/s", s.rtt * 1000.0, s.loss * 100.0, s.received_per_second / 1000.0);
+        }
+        let rollbacks = self.rewinder.rollbacks();
+        format_into(&mut line, ", lead {:.1} ticks, rollbacks {}", self.sync.lead(), rollbacks - self.rollbacks_reported);
+        self.rollbacks_reported = rollbacks;
+        format_into(&mut line, ", worst error {:.1} cm", self.rewinder.take_worst_error() * 100.0);
+        if let Some(me) = self.me {
+            format_into(&mut line, ", drawn {:.1} cm off", self.blend.offset(me) * 100.0);
+        }
+        println("{}", line);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Running it
+
+/// A server and two clients in this process, on a made-up clock, over a poor network.
+fn local(seconds: f64) -> ExitCode {
+    let net = LoopbackNet::new(Conditions::poor(), 1);
+    let server_end = net.endpoint();
+    let server_id = server_end.id();
+    let mut server = GameServer::new(Box::new(server_end));
+    let mut clients = Vec::new();
+    for i in 0..2u32 {
+        let name = format("bot{}", i + 1);
+        clients.push(GameClient::new(name.as_str(), i, Box::new(net.endpoint()), server_id, 0.0));
+    }
+    let frame = 1.0 / 60.0;
+    let mut now = 0.0;
+    let mut next_report = 1.0;
+    while now < seconds {
+        now += frame;
+        server.frame(now, frame);
+        for c in clients.iter_mut() {
+            c.frame(now, frame);
+        }
+        if now >= next_report {
+            next_report += 1.0;
+            server.report();
+            for c in clients.iter_mut() {
+                c.report();
+            }
+        }
+    }
+    let (sent, lost) = net.counts();
+    println("{} datagrams sent, {} lost on the way", sent, lost);
+    for c in clients.iter() {
+        if c.gone || !c.net.is_connected() {
+            return ExitCode::failure();
+        }
+    }
+    ExitCode::success()
+}
+
+/// Run `step` about 120 times a second, in real time, for `seconds` (forever if 0), with the
+/// time, the seconds since the last call, whether to report, and whether it is the last
+/// call. It stops early when `step` says false.
+fn real_time(seconds: f64, step: |f64, f64, bool, bool| -> bool) {
+    let start = Instant::now();
+    let mut last = 0.0;
+    let mut next_report = 1.0;
+    loop {
+        let now = start.elapsed().as_secs_f64();
+        let report = now >= next_report;
+        if report {
+            next_report += 1.0;
+        }
+        let end = seconds > 0.0 && now > seconds;
+        if !step(now, now - last, report, end) || end {
+            return;
+        }
+        last = now;
+        core::time::sleep(Duration::from_millis(8));
+    }
+}
+
+fn serve(on: str, seconds: f64) -> Result<(), String> {
+    let transport: Box<dyn Transport> = if on == "iroh" {
+        let endpoint = Endpoint::builder().alpn(ALPN).bind().map_err(|e: Error| -> String { format("{}", e) })?;
+        endpoint.online().map_err(|e: Error| -> String { format("{}", e) })?;
+        println("join with:\n\n    ebe run --example sleds -- join {}\n", EndpointTicket::new(endpoint.addr()));
+        Box::new(IrohTransport::listen(endpoint))
+    } else {
+        let port = match on.parse_int() {
+            Ok(p) if p > 0 && p < 65536 => p as u16,
+            _ => return Err(format("not a port: {}", on)),
+        };
+        let udp = UdpTransport::bind("0.0.0.0", port).map_err(|e: core::io::Error| -> String { format("{}", e) })?;
+        println("serving on UDP port {}", port);
+        Box::new(udp)
+    };
+    let mut server = GameServer::new(transport);
+    real_time(seconds, |now: f64, seconds: f64, report: bool, _end: bool| -> bool {
+        server.frame(now, seconds);
+        if report {
+            server.report();
+        }
+        true
+    });
+    Ok(())
+}
+
+fn join(to: str, seconds: f64) -> Result<(), String> {
+    let mut client = match SocketAddr::parse(to) {
+        Some(addr) => {
+            let mut udp = UdpTransport::bind("0.0.0.0", 0).map_err(|e: core::io::Error| -> String { format("{}", e) })?;
+            let server = udp.peer(addr);
+            GameClient::new("player", 7, Box::new(udp), server, 0.0)
+        }
+        None => {
+            let addr = EndpointTicket::parse(to).map_err(|e: Error| -> String { format("{}", e) })?.endpoint_addr();
+            let endpoint = Endpoint::bind().map_err(|e: Error| -> String { format("{}", e) })?;
+            let (transport, server) = IrohTransport::connect(endpoint, addr, ALPN).map_err(|e: Error| -> String { format("{}", e) })?;
+            GameClient::new("player", 7, Box::new(transport), server, 0.0)
+        }
+    };
+    real_time(seconds, |now: f64, seconds: f64, report: bool, end: bool| -> bool {
+        client.frame(now, seconds);
+        if report {
+            client.report();
+        }
+        if end {
+            // tell the server, rather than leaving it to time out
+            client.net.disconnect(now);
+        }
+        !client.gone
+    });
+    Ok(())
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    // an optional last argument: how many seconds to run
+    let mut words: Vec<str> = Vec::new();
+    for a in args.iter().skip(1) {
+        words.push(a.as_str());
+    }
+    let mut seconds = 0.0;
+    if words.len() > 0 {
+        if let Ok(s) = words[words.len() - 1].parse_float() {
+            seconds = s;
+            words.pop();
+        }
+    }
+    let result = if words.is_empty() || words.len() == 1 && words[0] == "local" {
+        return local(if seconds > 0.0 { seconds } else { 20.0 });
+    } else if words.len() == 2 && words[0] == "serve" {
+        serve(words[1], seconds)
+    } else if words.len() == 2 && words[0] == "join" {
+        join(words[1], seconds)
+    } else {
+        Err(USAGE.to_string())
+    };
+    match result {
+        Ok(_) => ExitCode::success(),
+        Err(e) => {
+            eprintln("netcode-sleds: {}", e);
+            ExitCode::failure()
+        }
+    }
+}

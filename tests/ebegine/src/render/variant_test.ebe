@@ -1,0 +1,228 @@
+// The table of a kind's shaders: which defines each variant is composed with, and how the
+// shaders that only materials with features need come to be compiled.
+
+use core::math3d::Mat4;
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{DrawList, KindDesc, MaterialDesc, Queue, Variant};
+
+#[test]
+fn a_variants_defines_come_in_one_order() {
+    let none: Vec<str> = Vec::new();
+    assert_eq(Variant::new().defines(), none);
+    assert_eq(Variant::of(Variant::MASKED).defines(), ["MASKED"].to_vec());
+    // whatever order the switches were set in
+    let a = Variant::new().with(Variant::ADDITIVE).with(Variant::SKINNED).with(Variant::BLENDED);
+    let b = Variant::of(Variant::BLENDED | Variant::SKINNED).with(Variant::ADDITIVE);
+    assert_eq(a.bits, b.bits);
+    assert_eq(a.defines(), ["SKINNED", "BLENDED", "ADDITIVE"].to_vec());
+    assert(a.has(Variant::BLENDED | Variant::ADDITIVE) && !a.has(Variant::BLENDED | Variant::MASKED));
+    let all = Variant::of(1023);
+    assert_eq(all.defines(), ["SKINNED", "DEPTH", "PREPASS", "MASKED", "BLENDED", "ADDITIVE", "CLUSTERED", "STORAGE_INSTANCES", "LIGHTMAP", "BINDLESS"].to_vec());
+    // a kind's features are apart from the switches every kind has
+    let with = Variant::of(Variant::DEPTH).with_features(5);
+    assert_eq((with.features(), with.has(Variant::DEPTH), with.defines()), (5, true, ["DEPTH"].to_vec()));
+    assert_eq(with.with_features(2).features(), 2);
+    assert_eq(Variant::new().with_features(1 << 12).features(), 0);
+}
+
+fn strings(names: [str]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for name in names.iter() {
+        all.push(String::from(*name));
+    }
+    all
+}
+
+/// The shaders every kind has had since the renderer was written, and the defines each was
+/// composed with: the same defines give the same WGSL, so these lists are what keeps the
+/// portable renderer's shaders what they were.
+#[test]
+fn the_shaders_of_a_kind_are_composed_with_the_defines_they_always_were() {
+    let stage = stage(Format::Rgba8);
+    let renderer = &stage.renderer;
+    let pbr = renderer.pbr();
+    assert_eq(renderer.defines(pbr, Variant::new()), strings(["LIT"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::MASKED)), strings(["LIT", "MASKED"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::BLENDED)), strings(["LIT", "BLENDED"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::BLENDED | Variant::ADDITIVE)), strings(["LIT", "BLENDED", "ADDITIVE"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::DEPTH)), strings(["LIT", "DEPTH"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::DEPTH | Variant::MASKED)), strings(["LIT", "DEPTH", "MASKED"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED)), strings(["LIT", "SKINNED"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED | Variant::MASKED)), strings(["LIT", "SKINNED", "MASKED"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED | Variant::BLENDED)), strings(["LIT", "SKINNED", "BLENDED"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED | Variant::BLENDED | Variant::ADDITIVE)), strings(["LIT", "SKINNED", "BLENDED", "ADDITIVE"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED | Variant::DEPTH)), strings(["LIT", "SKINNED", "DEPTH"].as_slice()));
+    assert_eq(renderer.defines(pbr, Variant::of(Variant::SKINNED | Variant::DEPTH | Variant::MASKED)), strings(["LIT", "SKINNED", "DEPTH", "MASKED"].as_slice()));
+    assert_eq(renderer.defines(renderer.unlit(), Variant::of(Variant::SKINNED | Variant::DEPTH)), strings(["SKINNED", "DEPTH"].as_slice()));
+    // all twelve are compiled with the kind, and nothing else
+    for bones in [0u32, Variant::SKINNED] {
+        for bits in [0u32, Variant::MASKED, Variant::BLENDED, Variant::BLENDED | Variant::ADDITIVE, Variant::DEPTH, Variant::DEPTH | Variant::MASKED] {
+            assert(renderer.has_variant(pbr, Variant::of(bits | bones)));
+        }
+    }
+    // but for what a view's prepass draws them with, where views have one
+    let high = stage.gpu.tier().at_least(Tier::High);
+    assert_eq(renderer.has_variant(pbr, Variant::of(Variant::PREPASS)), high);
+    assert_eq(renderer.has_variant(pbr, Variant::of(Variant::PREPASS | Variant::MASKED | Variant::SKINNED)), high);
+    assert(!renderer.has_variant(pbr, Variant::of(Variant::LIGHTMAP)));
+    assert_eq(renderer.pending(), 0);
+    // the text of one is a function of its module and those defines
+    let defines = renderer.defines(pbr, Variant::of(Variant::DEPTH | Variant::MASKED));
+    let mut names: Vec<str> = Vec::new();
+    for define in defines.iter() {
+        names.push(define.as_str());
+    }
+    let composed = stage.library.compose("render with pbr", names.as_slice()).unwrap();
+    assert(composed.source().contains("fn fs_depth") && !composed.source().contains("sun_shadow_map"));
+    assert_eq(composed.source(), stage.library.compose("render with pbr", ["LIT", "DEPTH", "MASKED"].as_slice()).unwrap().source());
+}
+
+/// A kind whose colour its features choose: red without any.
+const SWITCHED: str = "
+fn displace(v: Vertex) -> Vertex {
+    var moved = v;
+#ifdef RAISED
+    moved.position.y += 0.5;
+#endif
+    return moved;
+}
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = vec3f(1.0, 0.0, 0.0);
+#ifdef GREEN
+    s.color = vec3f(0.0, 1.0, 0.0);
+#endif
+#ifdef BLUE
+    s.color.b = 1.0;
+#endif
+#ifdef WRONG
+    s.color = no_such_colour;
+#endif
+    return s;
+}
+";
+
+#[test]
+fn a_kinds_features_are_bits_in_the_order_they_were_named() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("switched", SWITCHED);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("switched").displaced().with_features("GREEN  BLUE RAISED WRONG")).unwrap();
+    let renderer = &stage.renderer;
+    assert_eq((renderer.feature(kind, "GREEN"), renderer.feature(kind, "BLUE"), renderer.feature(kind, "RAISED"), renderer.feature(kind, "WRONG")), (1, 2, 4, 8));
+    assert_eq(renderer.feature(kind, "PURPLE"), 0);
+    assert_eq(renderer.feature(renderer.pbr(), "GREEN"), 0);
+    assert_eq(renderer.defines(kind, Variant::of(Variant::MASKED).with_features(5)), strings(["DISPLACE", "MASKED", "GREEN", "RAISED"].as_slice()));
+    // a material keeps the ones its kind has
+    let material = renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_features(2).with_features(4 | 64));
+    assert_eq(material.features(), 6);
+    assert_eq(renderer.material(&stage.gpu, &MaterialDesc::new(renderer.unlit()).with_features(1)).features(), 0);
+    assert_eq(material.in_queue(Queue::Masked).features(), 6);
+    // more than a kind can have
+    let many = "A B C D E F G H I J K L M";
+    match stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("switched").with_features(many)) {
+        Ok(_) => assert(false),
+        Err(error) => assert(error.message().contains("12 at most")),
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_material_with_features_is_drawn_without_them_until_they_are_prepared() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("switched", SWITCHED);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("switched").displaced().with_features("GREEN BLUE RAISED WRONG")).unwrap();
+    let green = stage.renderer.feature(kind, "GREEN");
+    let blue = stage.renderer.feature(kind, "BLUE");
+    let plate = plate(&stage, 1.0);
+    let plain = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    let turned = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_features(green));
+    let mut list = DrawList::new();
+    list.draw(&plate, &turned, Mat4::IDENTITY);
+    // nothing to prepare for a material without features, or before anything asked
+    stage.renderer.want(&plain);
+    assert_eq(stage.renderer.pending(), 0);
+    assert_eq(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap_or(99), 0);
+    // the frame that first needs the shader cannot wait for it: red, and the shader asked for
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(stage.renderer.pending(), 1);
+    // asked for once, however many frames
+    let _ = show(&mut stage, &front(), &list);
+    assert_eq(stage.renderer.pending(), 1);
+    assert(!stage.renderer.has_variant(kind, Variant::new().with_features(green)));
+    assert_eq(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap_or(99), 1);
+    assert_eq(stage.renderer.pending(), 0);
+    assert(stage.renderer.has_variant(kind, Variant::new().with_features(green)));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    // the material without features is as it was, beside it
+    list.clear();
+    list.draw(&plate, &plain, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+
+    // said ahead of its first frame: its colours and its shadow map's depth, and where
+    // views are drawn after a prepass what that draws it with; the first frame has the
+    // features
+    let more = if stage.gpu.tier().at_least(Tier::High) { 1 } else { 0 };
+    let both = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_features(green | blue));
+    stage.renderer.want(&both);
+    stage.renderer.want(&both);
+    assert_eq(stage.renderer.pending(), 2 + more);
+    assert_eq(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap_or(99), 2 + more);
+    assert(stage.renderer.has_variant(kind, Variant::of(Variant::DEPTH).with_features(green | blue)));
+    list.clear();
+    list.draw(&plate, &both, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 255));
+    assert_eq(stage.renderer.pending(), 0);
+    // see-through things cast no shadows: one shader
+    let glass = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_features(blue).with_queue(Queue::Transparent));
+    stage.renderer.want(&glass);
+    assert_eq(stage.renderer.pending(), 1);
+    assert_eq(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap_or(99), 1);
+    assert(stage.renderer.has_variant(kind, Variant::of(Variant::BLENDED).with_features(blue)));
+
+    // a feature moves vertices too
+    let raised = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_features(stage.renderer.feature(kind, "RAISED")));
+    stage.renderer.want(&raised);
+    assert_eq(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap_or(99), 2 + more);
+    list.clear();
+    list.draw(&plate, &raised, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq((at(texels.as_slice(), 32, 8), at(texels.as_slice(), 32, 40)), ((255, 0, 0), (0, 0, 0)));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_feature_that_does_not_compile_says_why_and_is_drawn_without() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("switched", SWITCHED);
+    // the kind itself compiles: what is wrong is behind a feature
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("switched").displaced().with_features("GREEN BLUE RAISED WRONG")).unwrap();
+    let wrong = stage.renderer.feature(kind, "WRONG");
+    let plate = plate(&stage, 1.0);
+    let broken = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_features(wrong));
+    stage.renderer.want(&broken);
+    let more = if stage.gpu.tier().at_least(Tier::High) { 1 } else { 0 };
+    assert_eq(stage.renderer.pending(), 2 + more);
+    match stage.renderer.prepare(&stage.gpu, &stage.library) {
+        Ok(_) => assert(false),
+        // the module and the line in it
+        Err(error) => assert(error.message().contains("no_such_colour") && error.message().contains("switched:20:")),
+    }
+    // the other shaders' errors are kept for whoever asks
+    let others = stage.renderer.take_errors();
+    assert_eq(others.len(), 1 + more);
+    assert(others[0].contains("no_such_colour"));
+    // it is not tried again, and the material is drawn as the kind without features
+    assert_eq(stage.renderer.pending(), 0);
+    let mut list = DrawList::new();
+    list.draw(&plate, &broken, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(stage.renderer.pending(), 0);
+    assert_eq(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap_or(99), 0);
+    assert(clean(&mut stage));
+}

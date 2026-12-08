@@ -5,10 +5,14 @@
 
 use box3d::sys;
 
-/// A point where two shapes touch.
+/// A point where two shapes touch. Box3D makes contacts a little before shapes touch, so a
+/// point may be apart (`separation` above zero); `total_normal_impulse` above zero says the
+/// solver pushed on it in the last step.
 #[copy]
 #[reflect]
 pub struct ManifoldPoint {
+    /// The point in the world, as of the last step.
+    pub point: Vec3,
     /// The point relative to the first body's center of mass, in world axes.
     pub anchor_a: Vec3,
     /// The point relative to the second body's center of mass, in world axes.
@@ -19,10 +23,24 @@ pub struct ManifoldPoint {
     pub normal_impulse: f32,
     /// The normal impulse over all sub-steps, including what pushed the shapes apart.
     pub total_normal_impulse: f32,
-    /// The relative speed of the shapes along the normal, negative when they approach.
+    /// The relative speed of the shapes along the normal before the step, negative when they
+    /// approach. Box3D works it out only when one of the shapes has
+    /// [ShapeDef::enable_hit_events]; it is zero otherwise.
     pub normal_velocity: f32,
     /// Whether the point was there in the step before.
     pub persisted: bool,
+    /// The triangle touched, when one of the shapes is a mesh or a height field.
+    pub triangle_index: i32,
+}
+
+impl ManifoldPoint {
+    /// The point seen with the shapes swapped.
+    fn flipped(self) -> ManifoldPoint {
+        let mut p = self;
+        p.anchor_a = self.anchor_b;
+        p.anchor_b = self.anchor_a;
+        p
+    }
 }
 
 /// Where two shapes touch: up to four points sharing one normal.
@@ -47,6 +65,8 @@ pub struct ContactData {
 
 impl ContactData {
     fn from_c(c: &sys::b3ContactData) -> ContactData {
+        // the anchors are from the first body's center of mass
+        let center = Vec3::from_c(unchecked { sys::b3Body_GetWorldCenter(sys::b3Shape_GetBody(c.shapeIdA)) });
         let mut manifolds = Vec::new();
         let mut i = 0;
         while i < c.manifoldCount {
@@ -56,20 +76,82 @@ impl ContactData {
             while j < m.pointCount {
                 let p = m.points[j as usize];
                 points.push(ManifoldPoint {
-                        anchor_a: Vec3::from_c(p.anchorA),
-                        anchor_b: Vec3::from_c(p.anchorB),
-                        separation: p.separation,
-                        normal_impulse: p.normalImpulse,
-                        total_normal_impulse: p.totalNormalImpulse,
-                        normal_velocity: p.normalVelocity,
-                        persisted: p.persisted,
-                    });
+                    point: center + Vec3::from_c(p.anchorA),
+                    anchor_a: Vec3::from_c(p.anchorA),
+                    anchor_b: Vec3::from_c(p.anchorB),
+                    separation: p.separation,
+                    normal_impulse: p.normalImpulse,
+                    total_normal_impulse: p.totalNormalImpulse,
+                    normal_velocity: p.normalVelocity,
+                    persisted: p.persisted,
+                    triangle_index: p.triangleIndex,
+                });
                 j += 1;
             }
             manifolds.push(Manifold { normal: Vec3::from_c(m.normal), points });
             i += 1;
         }
         ContactData { contact: Contact { id: c.contactId }, shape_a: Shape { id: c.shapeIdA }, shape_b: Shape { id: c.shapeIdB }, manifolds }
+    }
+
+    /// The same contact with its shapes swapped: the normals point the other way and the
+    /// anchors trade places.
+    pub fn flipped(&self) -> ContactData {
+        let mut manifolds = Vec::new();
+        for m in self.manifolds.iter() {
+            let mut points = Vec::new();
+            for p in m.points.iter() {
+                points.push(p.flipped());
+            }
+            manifolds.push(Manifold { normal: -m.normal, points });
+        }
+        ContactData { contact: self.contact, shape_a: self.shape_b, shape_b: self.shape_a, manifolds }
+    }
+
+    /// The contact seen from `body`: `shape_a` is the body's shape and `shape_b` the other,
+    /// and the normals point from the body toward the other shape.
+    pub fn seen_from(&self, body: Body) -> ContactData {
+        if self.shape_a.body() == body { self.clone() } else { self.flipped() }
+    }
+
+    /// The contact seen from `shape`, which is one of its two: as [ContactData::seen_from].
+    pub fn seen_from_shape(&self, shape: Shape) -> ContactData {
+        if self.shape_a == shape { self.clone() } else { self.flipped() }
+    }
+
+    /// The shape of the contact that is not on `body`.
+    pub fn other(&self, body: Body) -> Shape {
+        if self.shape_a.body() == body { self.shape_b } else { self.shape_a }
+    }
+
+    /// The deepest point of the contact (the least separation) and its manifold's normal,
+    /// from the first shape to the second; `None` when it has no points.
+    pub fn deepest(&self) -> Option<(ManifoldPoint, Vec3)> {
+        let mut best: Option<(ManifoldPoint, Vec3)> = None;
+        for m in self.manifolds.iter() {
+            for p in m.points.iter() {
+                let deeper = match &best {
+                    Some((b, _)) => p.separation < b.separation,
+                    None => true,
+                };
+                if deeper {
+                    best = Some((*p, m.normal));
+                }
+            }
+        }
+        best
+    }
+
+    /// The largest total normal impulse of its points in the last step: above zero when the
+    /// solver pushed the shapes apart.
+    pub fn total_normal_impulse(&self) -> f32 {
+        let mut most: f32 = 0.0;
+        for m in self.manifolds.iter() {
+            for p in m.points.iter() {
+                most = most.max(p.total_normal_impulse);
+            }
+        }
+        most
     }
 }
 
@@ -181,12 +263,12 @@ impl World {
         while i < c.hitCount {
             let e = unchecked { c.hitEvents.add(i as usize).read() };
             events.hit.push(ContactHit {
-                    shape_a: Shape { id: e.shapeIdA },
-                    shape_b: Shape { id: e.shapeIdB },
-                    point: Vec3::from_c(e.point),
-                    normal: Vec3::from_c(e.normal),
-                    approach_speed: e.approachSpeed,
-                });
+                shape_a: Shape { id: e.shapeIdA },
+                shape_b: Shape { id: e.shapeIdB },
+                point: Vec3::from_c(e.point),
+                normal: Vec3::from_c(e.normal),
+                approach_speed: e.approachSpeed,
+            });
             i += 1;
         }
         events
@@ -219,11 +301,11 @@ impl World {
         while i < c.moveCount {
             let e = unchecked { c.moveEvents.add(i as usize).read() };
             moves.push(BodyMove {
-                    body: Body { id: e.bodyId },
-                    transform: Transform::from_c(e.transform),
-                    fell_asleep: e.fellAsleep,
-                    user_data: e.userData as usize,
-                });
+                body: Body { id: e.bodyId },
+                transform: Transform::from_c(e.transform),
+                fell_asleep: e.fellAsleep,
+                user_data: e.userData as usize,
+            });
             i += 1;
         }
         moves

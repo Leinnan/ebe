@@ -1,0 +1,628 @@
+// The debug allocator: where the blocks of [alloc_bytes], [grow_bytes] and [dealloc_bytes]
+// come from in a development build, unless `EBE_ALLOC=system` asks for the C allocator as
+// it is. A release build never gets here: the test of `development_build()` folds away.
+//
+// Every block has a header in front of it, with the size, a serial number and the stack it
+// was allocated from, and sixteen bytes of a known pattern behind it. Fresh memory is
+// filled with 0xA5 so that what was never written is recognisable, and freed memory with
+// 0xDD. A freed block is not given back at once: it waits in a quarantine of 32 MiB, and
+// when it leaves it is checked to still be all 0xDD. So these are found, and reported with
+// the stacks the block was allocated and freed from:
+//
+// - a block freed twice, or resized after it was freed;
+// - a pointer freed that no allocation handed out (memory from C, or into a block);
+// - writing past the end of a block, found when it is freed or resized;
+// - writing to a block after it was freed, found when it leaves the quarantine.
+//
+// Reading freed memory is not trapped, but reads 0xDD bytes. A resized block always moves,
+// so a pointer kept into the old one reads 0xDD too.
+//
+// `EBE_ALLOC=guard` lays blocks out with pages of their own instead (`mem_guard.ebe`), so
+// that a read or write past a block's end or through a pointer to a freed block stops the
+// program where it happens.
+//
+// `EBE_ALLOC_BREAK=<n>` stops the program at the allocation with serial number `n`, as a
+// report shows it, with a breakpoint trap that a debugger stops at.
+
+/// How memory is handed out, decided at the first allocation.
+const HEAP_UNDECIDED: usize = 0;
+const HEAP_SYSTEM: usize = 1;
+const HEAP_DEBUG: usize = 2;
+const HEAP_GUARD: usize = 3;
+
+/// The header in front of a block, in words: what is known about it.
+const HEADER_BYTES: usize = 192;
+/// The pattern behind a block.
+const TAIL_BYTES: usize = 16;
+/// How much freed memory waits before it is given back.
+const QUARANTINE_BYTES: usize = 32 << 20;
+
+/// The header of a block that is in use, and of one that was freed. A word is half as wide
+/// in a browser.
+#[cfg(not(arch = "wasm32"))]
+const BLOCK_LIVE: usize = 0x4ebe_a110_c0de_11fe;
+#[cfg(not(arch = "wasm32"))]
+const BLOCK_FREED: usize = 0x4ebe_f4ee_dead_dd00;
+#[cfg(arch = "wasm32")]
+const BLOCK_LIVE: usize = 0x4ebe_a110;
+#[cfg(arch = "wasm32")]
+const BLOCK_FREED: usize = 0x4ebe_dd00;
+
+const FRESH_BYTE: i32 = 0xA5;
+const FREED_BYTE: i32 = 0xDD;
+const TAIL_BYTE: i32 = 0xFD;
+
+// The words of a header.
+const AT_MAGIC: usize = 0;
+const AT_SIZE: usize = 1;
+const AT_SERIAL: usize = 2;
+/// The alignment in the low 32 bits, and flags above them.
+const AT_ALIGN: usize = 3;
+/// How far the block is from the start of what `malloc` gave.
+const AT_OFFSET: usize = 4;
+/// The next and the previous block in the list of blocks in use; a freed block's next in
+/// the quarantine.
+const AT_NEXT: usize = 5;
+const AT_PREV: usize = 6;
+const AT_ALLOCATED: usize = 7;
+const ALLOCATED_FRAMES: usize = 12;
+const AT_FREED: usize = 19;
+const FREED_FRAMES: usize = 5;
+
+/// The bits of the alignment word that are the alignment.
+#[cfg(not(arch = "wasm32"))]
+const ALIGN_BITS: usize = 0xFFFF_FFFF;
+/// The flags: a block marked as referred to from where the check for leaks cannot look, and
+/// one the check found while it runs.
+#[cfg(not(arch = "wasm32"))]
+const FLAG_ROOT: usize = 1 << 32;
+#[cfg(not(arch = "wasm32"))]
+const FLAG_REACHED: usize = 1 << 33;
+// the same in the 32 bits of a word in a browser
+#[cfg(arch = "wasm32")]
+const ALIGN_BITS: usize = 0x0FFF_FFFF;
+#[cfg(arch = "wasm32")]
+const FLAG_ROOT: usize = 1 << 28;
+#[cfg(arch = "wasm32")]
+const FLAG_REACHED: usize = 1 << 29;
+
+struct DebugHeap {
+    lock: usize,
+    mode: usize,
+    /// The serial number of the last allocation.
+    serial: usize,
+    /// The allocation `EBE_ALLOC_BREAK` stops at, or 0.
+    break_at: usize,
+    /// The headers of the first and last block in the quarantine, and how many bytes wait.
+    oldest: usize,
+    newest: usize,
+    quarantined: usize,
+    /// The header of the newest block in use, and how many are in use.
+    live: usize,
+    live_count: usize,
+}
+
+static DEBUG_HEAP: DebugHeap = DebugHeap {
+    lock: 0,
+    mode: HEAP_UNDECIDED,
+    serial: 0,
+    break_at: 0,
+    oldest: 0,
+    newest: 0,
+    quarantined: 0,
+    live: 0,
+    live_count: 0,
+};
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+extern "C" {
+    fn raise(signal: i32) -> i32;
+}
+
+/// Whether this system has the debug allocator. Not a browser yet: the headers and their
+/// checks are laid out for words of 64 bits, and blocks read as overrun with words of 32.
+#[cfg(arch = "wasm32")]
+fn debug_heap_here() -> bool {
+    false
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn debug_heap_here() -> bool {
+    true
+}
+
+/// Whether blocks come from the debug allocator, in either of its layouts: in a development
+/// build, unless `EBE_ALLOC=system`. A profile that turns debug assertions off for core does
+/// not turn it off.
+fn debug_heap() -> bool {
+    if !development_build() || !debug_heap_here() {
+        return false;
+    }
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    let mode = unchecked { atomic_load(&(*heap).mode as *usize) };
+    if mode != HEAP_UNDECIDED {
+        return mode >= HEAP_DEBUG;
+    }
+    decide_heap() >= HEAP_DEBUG
+}
+
+/// Read `EBE_ALLOC` and `EBE_ALLOC_BREAK`, at the first allocation. Threads that get here at
+/// once all come to the same answer.
+fn decide_heap() -> usize {
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    let mode = match env_text("EBE_ALLOC\0") {
+        None => HEAP_DEBUG,
+        Some(name) => {
+            if name == "system" {
+                HEAP_SYSTEM
+            } else if name == "debug" || name == "" {
+                HEAP_DEBUG
+            } else if name == "guard" && guard_supported() {
+                HEAP_GUARD
+            } else if name == "guard" {
+                write_whole(2, "ebe: EBE_ALLOC=guard needs macOS or Linux; using `debug`\n".bytes());
+                HEAP_DEBUG
+            } else {
+                write_whole(2, "ebe: EBE_ALLOC is `debug`, `guard` or `system`; using `debug`\n".bytes());
+                HEAP_DEBUG
+            }
+        }
+    };
+    let mut break_at: usize = 0;
+    if let Some(number) = env_text("EBE_ALLOC_BREAK\0") {
+        for b in number.bytes() {
+            if b < b'0' || b > b'9' {
+                break_at = 0;
+                break;
+            }
+            break_at = break_at * 10 + (b - b'0') as usize;
+        }
+    }
+    unchecked {
+        atomic_store(&(*heap).break_at as *usize, break_at);
+        // the first thread to decide asks for the faults of closed pages
+        if atomic_cas(&(*heap).mode as *usize, HEAP_UNDECIDED, mode) == HEAP_UNDECIDED && mode == HEAP_GUARD {
+            catch_guard_faults();
+        }
+    }
+    mode
+}
+
+/// An environment variable read without allocating, which the allocator cannot do.
+fn env_text(name: str) -> Option<str> {
+    unchecked {
+        let value = getenv(name.ptr());
+        if value.is_null() {
+            return None;
+        }
+        Some(str_from_raw(value, strlen(value)))
+    }
+}
+
+unchecked fn heap_lock(heap: *DebugHeap) {
+    while atomic_cas(&(*heap).lock as *usize, 0, 1) != 0 {
+        sched_yield();
+    }
+}
+
+unchecked fn heap_unlock(heap: *DebugHeap) {
+    atomic_store(&(*heap).lock as *usize, 0);
+}
+
+/// A block of `size` bytes from the debug allocator. `skip` is how many of the innermost
+/// frames of the caller's stack are the allocator's own and are left out of the record.
+unchecked fn debug_alloc(size: usize, align: usize, zeroed: bool, skip: usize) -> *u8 {
+    if guard_heap() {
+        return guard_alloc(size, align, zeroed, skip + 1);
+    }
+    let align = if align > SYSTEM_ALIGN { align } else { SYSTEM_ALIGN };
+    let padding = align - SYSTEM_ALIGN;
+    if size > isize::MAX as usize - HEADER_BYTES - padding - TAIL_BYTES {
+        panic("out of memory");
+    }
+    let raw = malloc(HEADER_BYTES + padding + size + TAIL_BYTES);
+    if raw.is_null() {
+        panic("out of memory");
+    }
+    let user = (raw as usize + HEADER_BYTES + align - 1) & !(align - 1);
+    let header = (user - HEADER_BYTES) as *usize;
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    let serial = atomic_add(&(*heap).serial as *usize, 1) + 1;
+    memset(header as *u8, 0, HEADER_BYTES);
+    header.add(AT_MAGIC).write(BLOCK_LIVE);
+    header.add(AT_SIZE).write(size);
+    header.add(AT_SERIAL).write(serial);
+    header.add(AT_ALIGN).write(align);
+    header.add(AT_OFFSET).write(user - raw as usize);
+    capture_stack(slice_from_raw_mut(header.add(AT_ALLOCATED), ALLOCATED_FRAMES), skip + 1);
+    memset(user as *u8, if zeroed { 0 } else { FRESH_BYTE }, size);
+    memset((user + size) as *u8, TAIL_BYTE, TAIL_BYTES);
+    register_block(header, serial);
+    user as *u8
+}
+
+/// Put a block that was just made into the list of blocks in use, and stop there when
+/// `EBE_ALLOC_BREAK` says so.
+unchecked fn register_block(header: *usize, serial: usize) {
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    heap_lock(heap);
+    let newest = (*heap).live;
+    header.add(AT_NEXT).write(newest);
+    if newest != 0 {
+        (newest as *usize).add(AT_PREV).write(header as usize);
+    }
+    (*heap).live = header as usize;
+    (*heap).live_count += 1;
+    heap_unlock(heap);
+    if serial == atomic_load(&(*heap).break_at as *usize) {
+        allocation_break(serial);
+    }
+}
+
+/// Where the header of the block at `ptr` is: right before it, or with guard pages, at the
+/// start of the page before the page it starts in.
+unchecked fn header_of(ptr: *u8) -> *usize {
+    if guard_heap() {
+        let page = page_bytes();
+        return ((ptr as usize & !(page - 1)) - page) as *usize;
+    }
+    (ptr as usize - HEADER_BYTES) as *usize
+}
+
+/// Where the block of a header starts.
+unchecked fn user_of(header: *usize) -> usize {
+    if guard_heap() {
+        return header as usize + header.add(AT_OFFSET).read();
+    }
+    header as usize + HEADER_BYTES
+}
+
+/// Resize a block of the debug allocator: always to a new place, so that pointers into the
+/// old one read freed memory.
+unchecked fn debug_grow(ptr: *u8, new_size: usize, align: usize, skip: usize) -> *u8 {
+    let header = checked_header(ptr, "resized", align);
+    let size = header.add(AT_SIZE).read();
+    let moved = debug_alloc(new_size, align, false, skip + 1);
+    memcpy(moved, ptr, if size < new_size { size } else { new_size });
+    quarantine_block(header, skip + 1);
+    moved
+}
+
+/// Free a block of the debug allocator. `size` is its size as the caller knows it, or 0.
+unchecked fn debug_free(ptr: *u8, size: usize, align: usize, skip: usize) {
+    let header = checked_header(ptr, "freed", align);
+    let known = header.add(AT_SIZE).read();
+    if size != 0 && size != known {
+        let mut line = Line::new();
+        line.put("a block of ").number(known).put(" bytes was freed as one of ").number(size).put(" bytes");
+        heap_failure(line, header, false);
+    }
+    quarantine_block(header, skip + 1);
+}
+
+/// The header of the block at `ptr`, which is being `doing` (freed, resized) with `align`,
+/// after checking that the block is one the allocator handed out and that it is intact.
+unchecked fn checked_header(ptr: *u8, doing: str, align: usize) -> *usize {
+    let header = header_of(ptr);
+    let magic = header.add(AT_MAGIC).read();
+    if magic == BLOCK_FREED {
+        let mut line = Line::new();
+        line.put("a block of ").number(header.add(AT_SIZE).read()).put(" bytes was ").put(doing).put(" after it was freed");
+        heap_failure(line, header, true);
+    }
+    if magic != BLOCK_LIVE {
+        let mut line = Line::new();
+        line.put("memory at ").hex(ptr as usize).put(" was ").put(doing);
+        line.put(" but did not come from `core::alloc_bytes`: it is from C's allocator, or");
+        line.put(" points into a block rather than at its start, or the block's header was overwritten");
+        heap_failure(line, null(), false);
+    }
+    let size = header.add(AT_SIZE).read();
+    if !tail_intact(header, ptr, size) {
+        let mut line = Line::new();
+        line.put("a block of ").number(size).put(" bytes was written past its end");
+        heap_failure(line, header, false);
+    }
+    // 0: the caller does not know it
+    let known = header.add(AT_ALIGN).read() & ALIGN_BITS;
+    let align = if align > SYSTEM_ALIGN || align == 0 { align } else { SYSTEM_ALIGN };
+    if align != 0 && align != known {
+        let mut line = Line::new();
+        line.put("a block allocated aligned to ").number(known).put(" bytes was ").put(doing);
+        line.put(" as one aligned to ").number(align);
+        heap_failure(line, header, false);
+    }
+    header
+}
+
+/// Whether the pattern behind a block of `size` bytes at `ptr` is as it was written: up to
+/// the closed page with guard pages.
+unchecked fn tail_intact(header: *usize, ptr: *u8, size: usize) -> bool {
+    let length = if guard_heap() { guard_end(header) - (ptr as usize + size) } else { TAIL_BYTES };
+    all_bytes(ptr.add(size), length, TAIL_BYTE)
+}
+
+/// Mark a checked block freed, fill it, and put it in the quarantine; give back what leaves
+/// the quarantine, after checking that it was not written to.
+unchecked fn quarantine_block(header: *usize, skip: usize) {
+    let guard = guard_heap();
+    let user = user_of(header);
+    let size = header.add(AT_SIZE).read();
+    capture_stack(slice_from_raw_mut(header.add(AT_FREED), FREED_FRAMES), skip + 1);
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    heap_lock(heap);
+    // out of the list of blocks in use
+    let (next, prev) = (header.add(AT_NEXT).read(), header.add(AT_PREV).read());
+    if prev != 0 {
+        (prev as *usize).add(AT_NEXT).write(next);
+    } else {
+        (*heap).live = next;
+    }
+    if next != 0 {
+        (next as *usize).add(AT_PREV).write(prev);
+    }
+    (*heap).live_count -= 1;
+    header.add(AT_MAGIC).write(BLOCK_FREED);
+    header.add(AT_NEXT).write(0);
+    heap_unlock(heap);
+    if guard {
+        close_block(header);
+    } else {
+        memset(user as *u8, FREED_BYTE, size);
+    }
+    heap_lock(heap);
+    if (*heap).newest != 0 {
+        ((*heap).newest as *usize).add(AT_NEXT).write(header as usize);
+    } else {
+        (*heap).oldest = header as usize;
+    }
+    (*heap).newest = header as usize;
+    // with guard pages, what waits is counted in blocks
+    let (weight, limit) = if guard { (1, GUARD_QUARANTINE_BLOCKS) } else { (size, QUARANTINE_BYTES) };
+    (*heap).quarantined += weight;
+    // what leaves, chained through the same word, to be checked outside the lock
+    let mut leaving: usize = 0;
+    while (*heap).quarantined > limit && (*heap).oldest != 0 {
+        let oldest = (*heap).oldest as *usize;
+        (*heap).oldest = oldest.add(AT_NEXT).read();
+        if (*heap).oldest == 0 {
+            (*heap).newest = 0;
+        }
+        (*heap).quarantined -= if guard { 1 } else { oldest.add(AT_SIZE).read() };
+        oldest.add(AT_NEXT).write(leaving);
+        leaving = oldest as usize;
+    }
+    heap_unlock(heap);
+    while leaving != 0 {
+        let block = leaving as *usize;
+        leaving = block.add(AT_NEXT).read();
+        leave_quarantine(block);
+    }
+}
+
+/// Give a block that leaves the quarantine back to the C allocator, once it is known that
+/// nothing wrote to it while it waited.
+unchecked fn leave_quarantine(header: *usize) {
+    if guard_heap() {
+        // closed while it waited: nothing could write to it
+        unmap_block(header);
+        return;
+    }
+    let user = (header as usize + HEADER_BYTES) as *u8;
+    let size = header.add(AT_SIZE).read();
+    if !all_bytes(user, size, FREED_BYTE) || !tail_intact(header, user, size) {
+        let mut line = Line::new();
+        line.put("a block of ").number(size).put(" bytes was written to after it was freed");
+        heap_failure(line, header, true);
+    }
+    free((header as usize + HEADER_BYTES - header.add(AT_OFFSET).read()) as *u8);
+}
+
+/// Whether the `size` bytes at `ptr` are all `byte`: the first is, and each is the same as
+/// the one after it, which `memcmp` finds far faster than a loop of a development build.
+unchecked fn all_bytes(ptr: *u8, size: usize, byte: i32) -> bool {
+    size == 0 || (ptr.read() as i32 == byte && memcmp(ptr, ptr.add(1), size - 1) == 0)
+}
+
+/// Stop at the allocation `EBE_ALLOC_BREAK` names: in a debugger, at a breakpoint trap.
+unchecked fn allocation_break(serial: usize) {
+    let mut line = Line::new();
+    line.put("ebe: allocation #").number(serial).put(", where EBE_ALLOC_BREAK stops\n");
+    write_whole(2, line.text());
+    write_whole(2, "  allocated at:\n".bytes());
+    let mut frames: [usize; 16] = [0; 16];
+    let count = capture_stack(frames.as_mut_slice(), 1);
+    write_frames(frames.as_slice()[0..count]);
+    trap();
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+unchecked fn trap() {
+    // SIGTRAP
+    raise(5);
+}
+
+#[cfg(any(os = "windows", arch = "wasm32"))]
+unchecked fn trap() {
+    quiet_abort();
+    abort();
+}
+
+/// Report what is wrong with the heap and end the program. `header` is the block it is
+/// about, or null; `freed` says whether the block's stack of freeing is worth showing.
+unchecked fn heap_failure(line: Line, header: *usize, freed: bool) -> ! {
+    let mut frames: [usize; 16] = [0; 16];
+    let count = capture_stack(frames.as_mut_slice(), 1);
+    report_heap_failure(line, header, freed, frames.as_slice()[0..count])
+}
+
+/// Report what is wrong with the heap, as [heap_failure] says, with the stack it was found
+/// at, and end the program.
+unchecked fn report_heap_failure(line: Line, header: *usize, freed: bool, found: [usize]) -> ! {
+    flush_before_panic();
+    let mut line = line;
+    write_whole(2, "ebe: ".bytes());
+    line.put("\n");
+    write_whole(2, line.text());
+    if !header.is_null() {
+        let mut about = Line::new();
+        about.put("  allocation #").number(header.add(AT_SERIAL).read()).put(", at ");
+        about.hex(user_of(header)).put("\n  allocated at:\n");
+        write_whole(2, about.text());
+        write_frames(slice_from_raw(header.add(AT_ALLOCATED), ALLOCATED_FRAMES));
+        if freed {
+            write_whole(2, "  freed at:\n".bytes());
+            write_frames(slice_from_raw(header.add(AT_FREED), FREED_FRAMES));
+        }
+    }
+    write_whole(2, "  found at:\n".bytes());
+    write_frames(found);
+    quiet_abort();
+    abort()
+}
+
+/// Write the functions of a captured stack, one a line, leaving out the allocator's own.
+fn write_frames(frames: [usize]) {
+    let mut shown = 0;
+    for address in frames {
+        if address == 0 {
+            break;
+        }
+        let mut line = Line::new();
+        line.put("    ");
+        put_frame_name(&mut line, address);
+        let name = str_of(line.text()[4..]);
+        let (allocator, main) = (is_allocator_frame(name), name == "main");
+        if shown == 0 && allocator {
+            continue;
+        }
+        line.put("\n");
+        write_whole(2, line.text());
+        shown += 1;
+        // the C `main` and what the system called it from
+        if main {
+            break;
+        }
+    }
+    if shown == 0 {
+        write_whole(2, "    (no stack: this system has no frame pointers to follow)\n".bytes());
+    }
+}
+
+/// The text of bytes known to be text.
+fn str_of(bytes: [u8]) -> str {
+    unchecked { str_from_raw(bytes.ptr(), bytes.len()) }
+}
+
+/// The functions that hand out and take back memory, and the debug allocator's own under
+/// them, which are in every stack it records or reports and say nothing.
+fn is_allocator_frame(name: str) -> bool {
+    name == "alloc" || name == "grow" || name == "dealloc" || name == "alloc_bytes"
+        || name == "alloc_zeroed_bytes" || name == "grow_bytes" || name == "dealloc_bytes"
+        || name == "debug_alloc" || name == "debug_grow" || name == "debug_free"
+        || name == "checked_header" || name == "quarantine_block" || name == "leave_quarantine"
+        || name == "guard_alloc" || name == "register_block"
+}
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn put_frame_name(line: &mut Line, address: usize) {
+    let mut info: [usize; 4] = [0; 4];
+    let found = unchecked { dladdr(address as *u8, info.as_mut_slice().ptr()) } != 0;
+    let symbol = info[2] as *u8;
+    if !found || symbol.is_null() {
+        line.hex(address);
+        return;
+    }
+    line.put(source_name(unchecked { str_from_raw(symbol, strlen(symbol)) }));
+}
+
+#[cfg(any(os = "windows", arch = "wasm32"))]
+fn put_frame_name(line: &mut Line, address: usize) {
+    line.hex(address);
+}
+
+/// The start of the function a return address is in, so that two calls from different
+/// lines of one function are the same place; the address itself where that is not known.
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn function_of(address: usize) -> usize {
+    let mut info: [usize; 4] = [0; 4];
+    if address == 0 || unchecked { dladdr(address as *u8, info.as_mut_slice().ptr()) } == 0 || info[3] == 0 {
+        return address;
+    }
+    info[3]
+}
+
+#[cfg(any(os = "windows", arch = "wasm32"))]
+fn function_of(address: usize) -> usize {
+    address
+}
+
+/// A line of a report, put together without allocating: what does not fit is cut off.
+struct Line {
+    bytes: [u8; 512],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Line {
+        Line { bytes: [0; 512], len: 0 }
+    }
+
+    fn put(&mut self, text: str) -> &mut Line {
+        for b in text.bytes() {
+            if self.len < 512 {
+                self.bytes[self.len] = b;
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    fn number(&mut self, value: usize) -> &mut Line {
+        let mut digits: [u8; 20] = [0; 20];
+        let mut n = value;
+        let mut count = 0;
+        loop {
+            digits[count] = b'0' + (n % 10) as u8;
+            count += 1;
+            n = n / 10;
+            if n == 0 {
+                break;
+            }
+        }
+        while count > 0 {
+            count -= 1;
+            if self.len < 512 {
+                self.bytes[self.len] = digits[count];
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    fn hex(&mut self, value: usize) -> &mut Line {
+        self.put("0x");
+        let mut shift = 60;
+        let mut started = false;
+        loop {
+            let digit = (value >> shift) & 15;
+            if digit != 0 || started || shift == 0 {
+                started = true;
+                let b = if digit < 10 { b'0' + digit as u8 } else { b'a' + (digit - 10) as u8 };
+                if self.len < 512 {
+                    self.bytes[self.len] = b;
+                    self.len += 1;
+                }
+            }
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+        self
+    }
+
+    fn text(&self) -> [u8] {
+        self.bytes.as_slice()[0..self.len]
+    }
+}

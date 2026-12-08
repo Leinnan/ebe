@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Stable identifier of a source file. Allocated by the cache and never reused, so it stays
-/// valid across daemon restarts.
+/// Stable identifier of a source file: made from its logical path (`core/vec.ebe`), so it
+/// stays valid across daemon restarts and is the same in every project that has the file
+/// there, which is what lets projects share what was made from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FileId(pub u32);
 
@@ -49,6 +50,8 @@ pub enum Code {
     NoMethod,
     /// An item that is not public where it is used.
     Private,
+    /// A use of a `#[deprecated]` definition.
+    Deprecated,
 }
 
 impl Code {
@@ -65,6 +68,7 @@ impl Code {
             Code::MismatchedTypes => "mismatched-types",
             Code::NoMethod => "no-method",
             Code::Private => "private",
+            Code::Deprecated => "deprecated",
         }
     }
 }

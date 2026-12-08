@@ -1,0 +1,164 @@
+//! What a game lays over the sky ([Renderer::set_sky_layer]): clouds, stars, the moon's
+//! glow, drawn with the sky, behind everything see-through.
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorTarget, Compare, Cull, DepthState, Gpu, LayoutEntry, Pipeline, PipelineDesc, RenderPass, Shader, VertexLayout};
+use ebegine::shader::Library;
+
+/// The module `sky_layer`: what a layer over the sky is drawn with. A layer's module
+/// imports it and has a function `sky_layer(d: vec3f, in: SkyLayerIn) -> vec4f` that gives
+/// the light it lays over the sky looking the way `d` (of length 1, in the world), with
+/// its colour already multiplied by how much of the sky it hides, which is the alpha:
+/// the sky behind is kept times `1 - alpha` and the colour added. Its values are a
+/// uniform at binding 0 of group 2; groups 0 and 1 are the view's and the scene's, as a
+/// kind's (`view`, `scene`, `sky_color`, `fog_color`).
+pub const SKY_LAYER_WGSL: str = "
+#import scene
+
+struct SkyLayerIn {
+    @builtin(position) clip: vec4f,
+    @location(0) ndc: vec2f,
+}
+
+@vertex fn vs_sky_layer(@builtin(vertex_index) index: u32) -> SkyLayerIn {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u)) * 2.0 - vec2f(1.0);
+    var out: SkyLayerIn;
+    out.clip = vec4f(p, view.depth.y, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment fn fs_sky_layer(in: SkyLayerIn) -> @location(0) vec4f {
+    let far = view.world_from_clip * vec4f(in.ndc, view.depth.y, 1.0);
+    let near = view.world_from_clip * vec4f(in.ndc, view.depth.x, 1.0);
+    let d = normalize(far.xyz / far.w - near.xyz / near.w);
+    return sky_layer(d, in);
+}
+";
+
+/// The most bytes a layer's values take.
+pub const SKY_LAYER_BYTES: u64 = 256;
+
+// what the renderer keeps of a game's layer over the sky
+struct SkyLayer {
+    module: String,
+    shader: Shader,
+    layout: BindLayout,
+    values: Buffer,
+    group: BindGroup,
+    places: Map<u64, i64>,
+    pipelines: Vec<Pipeline>,
+}
+
+impl Renderer {
+    /// Lays the light of `module`, a module of `library` the game added that imports
+    /// `sky_layer` (see [SKY_LAYER_WGSL]; added to `library` here if it is not there),
+    /// over the sky from the next view on: drawn after the sky in the same pass, where
+    /// nothing solid is, and before what is see-through. In place of any layer before.
+    pub fn set_sky_layer(&mut self, gpu: &Gpu, library: &mut Library, module: str) -> Result<(), Error> {
+        if !library.has("scene") {
+            library.add("scene", SCENE_WGSL);
+        }
+        if !library.has("sky_layer") {
+            library.add("sky_layer", SKY_LAYER_WGSL);
+        }
+        let root = format("sky layer {}", module);
+        library.add(root.as_str(), format("#import sky_layer\n#import {}\n", module).as_str());
+        let mut defines: Vec<str> = Vec::new();
+        if self.sky_clustered {
+            defines.push("CLUSTERED");
+        }
+        let shader = match library.build(gpu, root.as_str(), defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let layout = gpu.bind_layout("sky layer", [LayoutEntry::uniform(0, gpu::FRAGMENT)].as_slice());
+        let values = gpu.buffer("sky layer", BufferKind::Uniform, SKY_LAYER_BYTES);
+        let group = gpu.bind_group("sky layer", &layout, [Bind::uniform(0, &values)].as_slice());
+        self.sky_layer = Some(SkyLayer { module: String::from(module), shader, layout, values, group, places: Map::new(), pipelines: Vec::new() });
+        Ok(())
+    }
+
+    /// Sets the values of the layer over the sky, at most [SKY_LAYER_BYTES]: those the
+    /// views drawn after the frame's work is sent see.
+    pub fn set_sky_layer_values(&mut self, gpu: &Gpu, values: [u8]) {
+        match &self.sky_layer {
+            Some(layer) => {
+                let count = (values.len() as u64).min(SKY_LAYER_BYTES) as usize;
+                if count > 0 {
+                    gpu.write_buffer(&layer.values, 0, values[0..count]);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Takes the layer over the sky away.
+    pub fn clear_sky_layer(&mut self) {
+        self.sky_layer = None;
+    }
+
+    /// The module of the layer over the sky, if there is one.
+    pub fn sky_layer(&self) -> Option<str> {
+        match &self.sky_layer {
+            Some(layer) => Some(layer.module.as_str()),
+            None => None,
+        }
+    }
+
+    // draws the layer over the sky the view in `slot` sees, into a pass of `target`
+    // (`key` names the target and whether depth is reversed, as the sky's pipelines are)
+    fn draw_sky_layer(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, slot: u32, key: u64) {
+        let reversed = key & (1u64 << 40) != 0;
+        let scene_group = self.scene_now();
+        let layer = match &mut self.sky_layer {
+            Some(layer) => layer,
+            None => return,
+        };
+        let known = match layer.places.get(&key) {
+            Some(place) => Some(*place),
+            None => None,
+        };
+        let place = match known {
+            Some(place) => place,
+            None => {
+                let depth = match target.depth {
+                    Some(format) => Some(DepthState { write: false, compare: if reversed { Compare::GreaterEqual } else { Compare::LessEqual }, ..DepthState::new(format) }),
+                    None => None,
+                };
+                let no_buffers: Vec<VertexLayout> = Vec::new();
+                let made = gpu.pipeline_now(&PipelineDesc {
+                    label: "sky layer",
+                    vertex_entry: "vs_sky_layer",
+                    fragment_entry: "fs_sky_layer",
+                    depth,
+                    cull: Cull::None,
+                    samples: target.samples,
+                    ..PipelineDesc::new(&layer.shader, [&self.view_layout, &self.scene_layout, &layer.layout].as_slice(), no_buffers.as_slice(), [ColorTarget::blended(target.format, Blend::Premultiplied)].as_slice())
+                });
+                let place = match made {
+                    Ok(pipeline) => {
+                        layer.pipelines.push(pipeline);
+                        layer.pipelines.len() as i64 - 1
+                    }
+                    Err(error) => {
+                        self.errors.push(format("the pipeline of the layer over the sky: {}", error.message()));
+                        -1
+                    }
+                };
+                layer.places.insert(key, place);
+                place
+            }
+        };
+        if place < 0 {
+            return;
+        }
+        pass.pipeline(&layer.pipelines[place as usize]);
+        pass.bind_at(0, &self.view_group, [slot * VIEW_STRIDE].as_slice());
+        pass.bind(1, &self.scenes[scene_group].group);
+        pass.bind(2, &layer.group);
+        pass.draw(3, 1);
+        self.stats.draws += 1;
+    }
+}

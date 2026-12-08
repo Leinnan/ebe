@@ -1,0 +1,806 @@
+//! Four numbers worked on at once: [F32x4], [I32x4] and [U32x4] hold four lanes of one
+//! 32-bit type, and arithmetic on them is one instruction of the processor's 128-bit vector
+//! unit (NEON on ARM, SSE on x86-64, simd128 in the browser) for all four lanes.
+//!
+//! Comparisons give a [Mask32x4], a lane of all ones where the lanes compare so and of zeros
+//! where they do not, which `select` uses to pick lanes from two values without branching:
+//!
+//! ```
+//! use core::simd::F32x4;
+//!
+//! let v = F32x4::new(-1.0, 2.0, -3.0, 4.0);
+//! let positive = F32x4::select(v.cmp_gt(F32x4::ZERO), v, F32x4::ZERO);
+//! positive.to_array()     // => [0.0, 2.0, 0.0, 4.0]
+//! ```
+//!
+//! The lanes are fields named `x`, `y`, `z` and `w`, so a value reads and writes one lane as
+//! any struct does, and reflection, `core::json` and `core::ron` see four plain fields. In
+//! memory a value is four lanes side by side, aligned to 16 bytes.
+//!
+//! Lane arithmetic on integers wraps around, as the vector unit does it, rather than
+//! stopping the program.
+
+/// Four `f32` lanes.
+#[copy]
+#[reflect]
+#[simd]
+pub struct F32x4 {
+    /// The first lane.
+    pub x: f32,
+    /// The second lane.
+    pub y: f32,
+    /// The third lane.
+    pub z: f32,
+    /// The fourth lane.
+    pub w: f32,
+}
+
+/// Four `i32` lanes.
+#[copy]
+#[reflect]
+#[simd]
+pub struct I32x4 {
+    /// The first lane.
+    pub x: i32,
+    /// The second lane.
+    pub y: i32,
+    /// The third lane.
+    pub z: i32,
+    /// The fourth lane.
+    pub w: i32,
+}
+
+/// Four `u32` lanes.
+#[copy]
+#[reflect]
+#[simd]
+pub struct U32x4 {
+    /// The first lane.
+    pub x: u32,
+    /// The second lane.
+    pub y: u32,
+    /// The third lane.
+    pub z: u32,
+    /// The fourth lane.
+    pub w: u32,
+}
+
+/// What a comparison of four lanes gives: a lane of all ones where it holds, of zeros where
+/// it does not. Other lane values are not made by this package; `select` picks bit by bit.
+#[copy]
+#[reflect]
+#[simd]
+pub struct Mask32x4 {
+    /// The first lane.
+    pub x: u32,
+    /// The second lane.
+    pub y: u32,
+    /// The third lane.
+    pub z: u32,
+    /// The fourth lane.
+    pub w: u32,
+}
+
+const ALL_ONES: u32 = 4294967295;
+
+fn lane_index(i: u32) {
+    if i > 3 {
+        panic("lane {} of a value of four lanes", i);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// F32x4
+
+impl F32x4 {
+    /// All lanes zero.
+    pub const ZERO: F32x4 = F32x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
+    /// All lanes one.
+    pub const ONE: F32x4 = F32x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 };
+
+    /// A value from its lanes.
+    pub fn new(x: f32, y: f32, z: f32, w: f32) -> F32x4 {
+        F32x4 { x, y, z, w }
+    }
+
+    /// All four lanes set to `v`.
+    pub fn splat(v: f32) -> F32x4 {
+        simd_splat::<F32x4>(v)
+    }
+
+    /// The lanes of an array, in order.
+    pub fn from_array(a: [f32; 4]) -> F32x4 {
+        F32x4 { x: a[0], y: a[1], z: a[2], w: a[3] }
+    }
+
+    /// The lanes as an array.
+    pub fn to_array(self) -> [f32; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    /// The first four numbers of `s`, which must have at least four.
+    pub fn from_slice(s: [f32]) -> F32x4 {
+        F32x4 { x: s[0], y: s[1], z: s[2], w: s[3] }
+    }
+
+    /// Writes the lanes to the first four places of `s`, which must have at least four.
+    pub fn write_to(self, s: [mut f32]) {
+        s[0] = self.x;
+        s[1] = self.y;
+        s[2] = self.z;
+        s[3] = self.w;
+    }
+
+    /// Lane `i`, from 0 to 3.
+    pub fn lane(self, i: u32) -> f32 {
+        lane_index(i);
+        match i {
+            0 => self.x,
+            1 => self.y,
+            2 => self.z,
+            _ => self.w,
+        }
+    }
+
+    /// The value with lane `i`, from 0 to 3, set to `v`.
+    pub fn with_lane(self, i: u32, v: f32) -> F32x4 {
+        lane_index(i);
+        let mut out = self;
+        match i {
+            0 => out.x = v,
+            1 => out.y = v,
+            2 => out.z = v,
+            _ => out.w = v,
+        }
+        out
+    }
+
+    /// The lanes in another order: lane `i` of the result is lane `a`, `b`, `c` or `d` of
+    /// `self` for `i` from 0 to 3. `v.permute(2, 0, 1, 3)` rotates the first three.
+    pub fn permute(self, a: u32, b: u32, c: u32, d: u32) -> F32x4 {
+        F32x4 { x: self.lane(a), y: self.lane(b), z: self.lane(c), w: self.lane(d) }
+    }
+
+    /// The smaller of each pair of lanes; a lane that is NaN gives NaN.
+    pub fn min(self, other: F32x4) -> F32x4 {
+        simd_min::<F32x4>(self, other)
+    }
+
+    /// The larger of each pair of lanes; a lane that is NaN gives NaN.
+    pub fn max(self, other: F32x4) -> F32x4 {
+        simd_max::<F32x4>(self, other)
+    }
+
+    /// Each lane kept between the lanes of `lo` and `hi`.
+    pub fn clamp(self, lo: F32x4, hi: F32x4) -> F32x4 {
+        self.max(lo).min(hi)
+    }
+
+    /// The size of each lane, without its sign.
+    pub fn abs(self) -> F32x4 {
+        simd_abs::<F32x4>(self)
+    }
+
+    /// The square root of each lane.
+    pub fn sqrt(self) -> F32x4 {
+        simd_sqrt::<F32x4>(self)
+    }
+
+    /// One divided by each lane.
+    pub fn recip(self) -> F32x4 {
+        F32x4::ONE / self
+    }
+
+    /// Each lane rounded down.
+    pub fn floor(self) -> F32x4 {
+        simd_floor::<F32x4>(self)
+    }
+
+    /// Each lane rounded up.
+    pub fn ceil(self) -> F32x4 {
+        simd_ceil::<F32x4>(self)
+    }
+
+    /// Each lane without its fraction.
+    pub fn trunc(self) -> F32x4 {
+        simd_trunc::<F32x4>(self)
+    }
+
+    /// Each lane rounded to the nearest whole number, halves to the even one: 0.5 gives 0,
+    /// 1.5 gives 2.
+    pub fn round_even(self) -> F32x4 {
+        simd_round_even::<F32x4>(self)
+    }
+
+    /// The fraction of each lane, with the lane's sign, as `f32::fract` gives it:
+    /// `self - self.trunc()`.
+    pub fn fract(self) -> F32x4 {
+        self - self.trunc()
+    }
+
+    /// `self * a + b`, lane by lane, in one step where the processor has one.
+    pub fn mul_add(self, a: F32x4, b: F32x4) -> F32x4 {
+        simd_mul_add::<F32x4>(self, a, b)
+    }
+
+    /// Each lane of `self` moved the fraction `t` of the way to the lane of `to`.
+    pub fn lerp(self, to: F32x4, t: f32) -> F32x4 {
+        (to - self).mul_add(F32x4::splat(t), self)
+    }
+
+    /// The sum of the products of the lanes.
+    pub fn dot(self, other: F32x4) -> f32 {
+        (self * other).reduce_sum()
+    }
+
+    /// The sum of the lanes.
+    pub fn reduce_sum(self) -> f32 {
+        (self.x + self.y) + (self.z + self.w)
+    }
+
+    /// The smallest lane.
+    pub fn reduce_min(self) -> f32 {
+        let m = self.min(self.permute(2, 3, 0, 1));
+        m.x.min(m.y)
+    }
+
+    /// The largest lane.
+    pub fn reduce_max(self) -> f32 {
+        let m = self.max(self.permute(2, 3, 0, 1));
+        m.x.max(m.y)
+    }
+
+    /// Where the lanes are equal.
+    pub fn cmp_eq(self, other: F32x4) -> Mask32x4 {
+        simd_eq::<F32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes differ; a NaN differs from everything.
+    pub fn cmp_ne(self, other: F32x4) -> Mask32x4 {
+        simd_ne::<F32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are smaller.
+    pub fn cmp_lt(self, other: F32x4) -> Mask32x4 {
+        simd_lt::<F32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are smaller or equal.
+    pub fn cmp_le(self, other: F32x4) -> Mask32x4 {
+        simd_le::<F32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are larger.
+    pub fn cmp_gt(self, other: F32x4) -> Mask32x4 {
+        simd_gt::<F32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are larger or equal.
+    pub fn cmp_ge(self, other: F32x4) -> Mask32x4 {
+        simd_ge::<F32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes are NaN.
+    pub fn is_nan(self) -> Mask32x4 {
+        self.cmp_ne(self)
+    }
+
+    /// The lanes of `a` where `mask` holds, of `b` where it does not.
+    pub fn select(mask: Mask32x4, a: F32x4, b: F32x4) -> F32x4 {
+        simd_select::<F32x4, Mask32x4>(mask, a, b)
+    }
+
+    /// Each lane converted to an `i32`, its fraction dropped; numbers out of range give the
+    /// largest or smallest `i32`, NaN gives 0.
+    pub fn to_i32x4(self) -> I32x4 {
+        simd_cast::<F32x4, I32x4>(self)
+    }
+
+    /// Each lane converted to a `u32`, its fraction dropped; numbers out of range give 0 or
+    /// the largest `u32`, NaN gives 0.
+    pub fn to_u32x4(self) -> U32x4 {
+        simd_cast::<F32x4, U32x4>(self)
+    }
+
+    /// The bits of the lanes, as `u32`s.
+    pub fn to_bits(self) -> U32x4 {
+        simd_bits::<F32x4, U32x4>(self)
+    }
+
+    /// The lanes whose bits are those of `bits`.
+    pub fn from_bits(bits: U32x4) -> F32x4 {
+        simd_bits::<U32x4, F32x4>(bits)
+    }
+}
+
+impl Add<F32x4> for F32x4 {
+    type Output = F32x4;
+    fn add(self, other: F32x4) -> F32x4 {
+        simd_add::<F32x4>(self, other)
+    }
+}
+
+impl Sub<F32x4> for F32x4 {
+    type Output = F32x4;
+    fn sub(self, other: F32x4) -> F32x4 {
+        simd_sub::<F32x4>(self, other)
+    }
+}
+
+impl Mul<F32x4> for F32x4 {
+    type Output = F32x4;
+    fn mul(self, other: F32x4) -> F32x4 {
+        simd_mul::<F32x4>(self, other)
+    }
+}
+
+impl Mul<f32> for F32x4 {
+    type Output = F32x4;
+    fn mul(self, by: f32) -> F32x4 {
+        simd_mul::<F32x4>(self, simd_splat::<F32x4>(by))
+    }
+}
+
+impl Div<F32x4> for F32x4 {
+    type Output = F32x4;
+    fn div(self, other: F32x4) -> F32x4 {
+        simd_div::<F32x4>(self, other)
+    }
+}
+
+impl Div<f32> for F32x4 {
+    type Output = F32x4;
+    fn div(self, by: f32) -> F32x4 {
+        simd_div::<F32x4>(self, simd_splat::<F32x4>(by))
+    }
+}
+
+impl Neg for F32x4 {
+    type Output = F32x4;
+    fn neg(self) -> F32x4 {
+        simd_neg::<F32x4>(self)
+    }
+}
+
+impl Default for F32x4 {
+    fn default() -> F32x4 {
+        F32x4::ZERO
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// I32x4
+
+impl I32x4 {
+    /// All lanes zero.
+    pub const ZERO: I32x4 = I32x4 { x: 0, y: 0, z: 0, w: 0 };
+    /// All lanes one.
+    pub const ONE: I32x4 = I32x4 { x: 1, y: 1, z: 1, w: 1 };
+
+    /// A value from its lanes.
+    pub fn new(x: i32, y: i32, z: i32, w: i32) -> I32x4 {
+        I32x4 { x, y, z, w }
+    }
+
+    /// All four lanes set to `v`.
+    pub fn splat(v: i32) -> I32x4 {
+        simd_splat::<I32x4>(v)
+    }
+
+    /// The lanes of an array, in order.
+    pub fn from_array(a: [i32; 4]) -> I32x4 {
+        I32x4 { x: a[0], y: a[1], z: a[2], w: a[3] }
+    }
+
+    /// The lanes as an array.
+    pub fn to_array(self) -> [i32; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    /// Lane `i`, from 0 to 3.
+    pub fn lane(self, i: u32) -> i32 {
+        lane_index(i);
+        match i {
+            0 => self.x,
+            1 => self.y,
+            2 => self.z,
+            _ => self.w,
+        }
+    }
+
+    /// The value with lane `i`, from 0 to 3, set to `v`.
+    pub fn with_lane(self, i: u32, v: i32) -> I32x4 {
+        lane_index(i);
+        let mut out = self;
+        match i {
+            0 => out.x = v,
+            1 => out.y = v,
+            2 => out.z = v,
+            _ => out.w = v,
+        }
+        out
+    }
+
+    /// The smaller of each pair of lanes.
+    pub fn min(self, other: I32x4) -> I32x4 {
+        simd_min::<I32x4>(self, other)
+    }
+
+    /// The larger of each pair of lanes.
+    pub fn max(self, other: I32x4) -> I32x4 {
+        simd_max::<I32x4>(self, other)
+    }
+
+    /// Each lane kept between the lanes of `lo` and `hi`.
+    pub fn clamp(self, lo: I32x4, hi: I32x4) -> I32x4 {
+        self.max(lo).min(hi)
+    }
+
+    /// The size of each lane, without its sign; the smallest `i32` stays as it is.
+    pub fn abs(self) -> I32x4 {
+        simd_abs::<I32x4>(self)
+    }
+
+    /// The bits both lanes have.
+    pub fn and(self, other: I32x4) -> I32x4 {
+        simd_and::<I32x4>(self, other)
+    }
+
+    /// The bits either lane has.
+    pub fn or(self, other: I32x4) -> I32x4 {
+        simd_or::<I32x4>(self, other)
+    }
+
+    /// The bits one lane has and the other does not.
+    pub fn xor(self, other: I32x4) -> I32x4 {
+        simd_xor::<I32x4>(self, other)
+    }
+
+    /// Each lane with its bits flipped.
+    pub fn not(self) -> I32x4 {
+        simd_xor::<I32x4>(self, simd_splat::<I32x4>(-1))
+    }
+
+    /// The sum of the lanes, wrapping around.
+    pub fn reduce_sum(self) -> i32 {
+        self.x.wrapping_add(self.y).wrapping_add(self.z.wrapping_add(self.w))
+    }
+
+    /// The smallest lane.
+    pub fn reduce_min(self) -> i32 {
+        self.x.min(self.y).min(self.z.min(self.w))
+    }
+
+    /// The largest lane.
+    pub fn reduce_max(self) -> i32 {
+        self.x.max(self.y).max(self.z.max(self.w))
+    }
+
+    /// Where the lanes are equal.
+    pub fn cmp_eq(self, other: I32x4) -> Mask32x4 {
+        simd_eq::<I32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes differ.
+    pub fn cmp_ne(self, other: I32x4) -> Mask32x4 {
+        simd_ne::<I32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are smaller.
+    pub fn cmp_lt(self, other: I32x4) -> Mask32x4 {
+        simd_lt::<I32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are smaller or equal.
+    pub fn cmp_le(self, other: I32x4) -> Mask32x4 {
+        simd_le::<I32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are larger.
+    pub fn cmp_gt(self, other: I32x4) -> Mask32x4 {
+        simd_gt::<I32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are larger or equal.
+    pub fn cmp_ge(self, other: I32x4) -> Mask32x4 {
+        simd_ge::<I32x4, Mask32x4>(self, other)
+    }
+
+    /// The lanes of `a` where `mask` holds, of `b` where it does not.
+    pub fn select(mask: Mask32x4, a: I32x4, b: I32x4) -> I32x4 {
+        simd_select::<I32x4, Mask32x4>(mask, a, b)
+    }
+
+    /// Each lane converted to an `f32`, rounded to the nearest one where it has no exact
+    /// `f32`.
+    pub fn to_f32x4(self) -> F32x4 {
+        simd_cast::<I32x4, F32x4>(self)
+    }
+
+    /// The same bits, as `u32` lanes.
+    pub fn to_u32x4(self) -> U32x4 {
+        simd_bits::<I32x4, U32x4>(self)
+    }
+}
+
+impl Add<I32x4> for I32x4 {
+    type Output = I32x4;
+    fn add(self, other: I32x4) -> I32x4 {
+        simd_add::<I32x4>(self, other)
+    }
+}
+
+impl Sub<I32x4> for I32x4 {
+    type Output = I32x4;
+    fn sub(self, other: I32x4) -> I32x4 {
+        simd_sub::<I32x4>(self, other)
+    }
+}
+
+impl Mul<I32x4> for I32x4 {
+    type Output = I32x4;
+    fn mul(self, other: I32x4) -> I32x4 {
+        simd_mul::<I32x4>(self, other)
+    }
+}
+
+impl Neg for I32x4 {
+    type Output = I32x4;
+    fn neg(self) -> I32x4 {
+        simd_neg::<I32x4>(self)
+    }
+}
+
+impl Default for I32x4 {
+    fn default() -> I32x4 {
+        I32x4::ZERO
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// U32x4
+
+impl U32x4 {
+    /// All lanes zero.
+    pub const ZERO: U32x4 = U32x4 { x: 0, y: 0, z: 0, w: 0 };
+    /// All lanes one.
+    pub const ONE: U32x4 = U32x4 { x: 1, y: 1, z: 1, w: 1 };
+
+    /// A value from its lanes.
+    pub fn new(x: u32, y: u32, z: u32, w: u32) -> U32x4 {
+        U32x4 { x, y, z, w }
+    }
+
+    /// All four lanes set to `v`.
+    pub fn splat(v: u32) -> U32x4 {
+        simd_splat::<U32x4>(v)
+    }
+
+    /// The lanes of an array, in order.
+    pub fn from_array(a: [u32; 4]) -> U32x4 {
+        U32x4 { x: a[0], y: a[1], z: a[2], w: a[3] }
+    }
+
+    /// The lanes as an array.
+    pub fn to_array(self) -> [u32; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    /// Lane `i`, from 0 to 3.
+    pub fn lane(self, i: u32) -> u32 {
+        lane_index(i);
+        match i {
+            0 => self.x,
+            1 => self.y,
+            2 => self.z,
+            _ => self.w,
+        }
+    }
+
+    /// The value with lane `i`, from 0 to 3, set to `v`.
+    pub fn with_lane(self, i: u32, v: u32) -> U32x4 {
+        lane_index(i);
+        let mut out = self;
+        match i {
+            0 => out.x = v,
+            1 => out.y = v,
+            2 => out.z = v,
+            _ => out.w = v,
+        }
+        out
+    }
+
+    /// The smaller of each pair of lanes.
+    pub fn min(self, other: U32x4) -> U32x4 {
+        simd_min::<U32x4>(self, other)
+    }
+
+    /// The larger of each pair of lanes.
+    pub fn max(self, other: U32x4) -> U32x4 {
+        simd_max::<U32x4>(self, other)
+    }
+
+    /// Each lane kept between the lanes of `lo` and `hi`.
+    pub fn clamp(self, lo: U32x4, hi: U32x4) -> U32x4 {
+        self.max(lo).min(hi)
+    }
+
+    /// The bits both lanes have.
+    pub fn and(self, other: U32x4) -> U32x4 {
+        simd_and::<U32x4>(self, other)
+    }
+
+    /// The bits either lane has.
+    pub fn or(self, other: U32x4) -> U32x4 {
+        simd_or::<U32x4>(self, other)
+    }
+
+    /// The bits one lane has and the other does not.
+    pub fn xor(self, other: U32x4) -> U32x4 {
+        simd_xor::<U32x4>(self, other)
+    }
+
+    /// Each lane with its bits flipped.
+    pub fn not(self) -> U32x4 {
+        simd_xor::<U32x4>(self, simd_splat::<U32x4>(ALL_ONES))
+    }
+
+    /// The sum of the lanes, wrapping around.
+    pub fn reduce_sum(self) -> u32 {
+        self.x.wrapping_add(self.y).wrapping_add(self.z.wrapping_add(self.w))
+    }
+
+    /// The smallest lane.
+    pub fn reduce_min(self) -> u32 {
+        self.x.min(self.y).min(self.z.min(self.w))
+    }
+
+    /// The largest lane.
+    pub fn reduce_max(self) -> u32 {
+        self.x.max(self.y).max(self.z.max(self.w))
+    }
+
+    /// Where the lanes are equal.
+    pub fn cmp_eq(self, other: U32x4) -> Mask32x4 {
+        simd_eq::<U32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes differ.
+    pub fn cmp_ne(self, other: U32x4) -> Mask32x4 {
+        simd_ne::<U32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are smaller.
+    pub fn cmp_lt(self, other: U32x4) -> Mask32x4 {
+        simd_lt::<U32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are smaller or equal.
+    pub fn cmp_le(self, other: U32x4) -> Mask32x4 {
+        simd_le::<U32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are larger.
+    pub fn cmp_gt(self, other: U32x4) -> Mask32x4 {
+        simd_gt::<U32x4, Mask32x4>(self, other)
+    }
+
+    /// Where the lanes of `self` are larger or equal.
+    pub fn cmp_ge(self, other: U32x4) -> Mask32x4 {
+        simd_ge::<U32x4, Mask32x4>(self, other)
+    }
+
+    /// The lanes of `a` where `mask` holds, of `b` where it does not.
+    pub fn select(mask: Mask32x4, a: U32x4, b: U32x4) -> U32x4 {
+        simd_select::<U32x4, Mask32x4>(mask, a, b)
+    }
+
+    /// Each lane converted to an `f32`, rounded to the nearest one where it has no exact
+    /// `f32`.
+    pub fn to_f32x4(self) -> F32x4 {
+        simd_cast::<U32x4, F32x4>(self)
+    }
+
+    /// The same bits, as `i32` lanes.
+    pub fn to_i32x4(self) -> I32x4 {
+        simd_bits::<U32x4, I32x4>(self)
+    }
+}
+
+impl Add<U32x4> for U32x4 {
+    type Output = U32x4;
+    fn add(self, other: U32x4) -> U32x4 {
+        simd_add::<U32x4>(self, other)
+    }
+}
+
+impl Sub<U32x4> for U32x4 {
+    type Output = U32x4;
+    fn sub(self, other: U32x4) -> U32x4 {
+        simd_sub::<U32x4>(self, other)
+    }
+}
+
+impl Mul<U32x4> for U32x4 {
+    type Output = U32x4;
+    fn mul(self, other: U32x4) -> U32x4 {
+        simd_mul::<U32x4>(self, other)
+    }
+}
+
+impl Default for U32x4 {
+    fn default() -> U32x4 {
+        U32x4::ZERO
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Mask32x4
+
+impl Mask32x4 {
+    /// No lane holds.
+    pub const NONE: Mask32x4 = Mask32x4 { x: 0, y: 0, z: 0, w: 0 };
+    /// Every lane holds.
+    pub const ALL: Mask32x4 = Mask32x4 { x: ALL_ONES, y: ALL_ONES, z: ALL_ONES, w: ALL_ONES };
+
+    /// A mask from whether each lane holds.
+    pub fn new(x: bool, y: bool, z: bool, w: bool) -> Mask32x4 {
+        Mask32x4 { x: lane_of(x), y: lane_of(y), z: lane_of(z), w: lane_of(w) }
+    }
+
+    /// Whether lane `i`, from 0 to 3, holds.
+    pub fn test(self, i: u32) -> bool {
+        lane_index(i);
+        let lane = match i {
+            0 => self.x,
+            1 => self.y,
+            2 => self.z,
+            _ => self.w,
+        };
+        lane != 0
+    }
+
+    /// Whether every lane holds.
+    pub fn all(self) -> bool {
+        (self.x & self.y & self.z & self.w) != 0
+    }
+
+    /// Whether some lane holds.
+    pub fn any(self) -> bool {
+        (self.x | self.y | self.z | self.w) != 0
+    }
+
+    /// Whether no lane holds.
+    pub fn none(self) -> bool {
+        !self.any()
+    }
+
+    /// One bit for each lane, the first lane in the lowest bit: 1 where it holds.
+    pub fn bitmask(self) -> u32 {
+        (self.x & 1) | ((self.y & 1) << 1) | ((self.z & 1) << 2) | ((self.w & 1) << 3)
+    }
+
+    /// Where both masks hold.
+    pub fn and(self, other: Mask32x4) -> Mask32x4 {
+        simd_and::<Mask32x4>(self, other)
+    }
+
+    /// Where either mask holds.
+    pub fn or(self, other: Mask32x4) -> Mask32x4 {
+        simd_or::<Mask32x4>(self, other)
+    }
+
+    /// Where one mask holds and the other does not.
+    pub fn xor(self, other: Mask32x4) -> Mask32x4 {
+        simd_xor::<Mask32x4>(self, other)
+    }
+
+    /// Where the mask does not hold.
+    pub fn not(self) -> Mask32x4 {
+        simd_xor::<Mask32x4>(self, Mask32x4::ALL)
+    }
+}
+
+fn lane_of(holds: bool) -> u32 {
+    if holds { ALL_ONES } else { 0 }
+}

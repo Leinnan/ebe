@@ -1,0 +1,771 @@
+//! The small enumerations of the GPU layer: texture formats, filters, comparisons, blending,
+//! vertex formats. Each is the part of WebGPU's own that OpenGL ES 3.0 has too, but for the
+//! formats past [Format::Rgb9e5], which [Gpu::supports] answers for.
+
+use wgpu;
+
+/// What a texel holds. The first eleven are the portable ones: each can be sampled, and all
+/// but [Format::Rgb9e5] can be drawn to. The rest are there or not with the GPU: ask
+/// [Gpu::supports] before making a texture of one.
+#[copy]
+pub enum Format {
+    /// Four bytes, red first, stored as written.
+    Rgba8,
+    /// Four bytes, red first, sRGB: sampling gives linear light, drawing stores it encoded.
+    /// What colour images are.
+    Rgba8Srgb,
+    /// Four bytes, blue first: what most windows are.
+    Bgra8,
+    /// Four bytes, blue first, sRGB.
+    Bgra8Srgb,
+    /// One byte: masks, glyphs.
+    R8,
+    /// One half float.
+    R16Float,
+    /// Two half floats.
+    Rg16Float,
+    /// Four half floats: HDR colour.
+    Rgba16Float,
+    /// Depth of at least 24 bits.
+    Depth24,
+    /// Depth of at least 24 bits with an 8-bit stencil buffer. Portable across WebGPU and
+    /// OpenGL ES 3.0.
+    Depth24Stencil8,
+    /// Depth as a 32-bit float: what shadow maps that are sampled are.
+    Depth32,
+    /// Depth as a 32-bit float with an 8-bit stencil buffer. Only where
+    /// [Caps::depth32_stencil8] says so.
+    Depth32Stencil8,
+    /// 8-bit stencil buffer alone (no depth).
+    Stencil8,
+    /// Two bytes: masks, 2-channel data.
+    Rg8,
+    /// Two 32-bit floats. Filtered only where [Caps::float32_filterable] says so.
+    Rg32Float,
+    /// Four 32-bit floats: full-precision HDR/data. Filtered only where
+    /// [Caps::float32_filterable] says so.
+    Rgba32Float,
+    /// Three floats sharing an exponent, in four bytes: HDR images to sample, such as
+    /// environment maps. It cannot be drawn to.
+    Rgb9e5,
+    /// Three small floats without a sign, in four bytes: HDR colour at half the size of
+    /// [Format::Rgba16Float]. Drawn to only where [Caps::rg11b10_renderable] says so.
+    Rg11b10Float,
+    /// One 32-bit float: depth kept as a number, a pyramid of depths. Filtered only where
+    /// [Caps::float32_filterable] says so.
+    R32Float,
+    /// One 32-bit number, read with `textureLoad`: counts, ids.
+    R32Uint,
+    /// Two 16-bit numbers, read with `textureLoad`.
+    Rg16Uint,
+    /// BC1: colour in 4 bits a texel, alpha on or off. The BC formats are compressed in
+    /// blocks of 4 by 4 texels and are there where [Caps::bc] says so (desktops).
+    Bc1,
+    /// BC1, sRGB.
+    Bc1Srgb,
+    /// BC3: colour and a smooth alpha in 8 bits a texel.
+    Bc3,
+    /// BC3, sRGB.
+    Bc3Srgb,
+    /// BC4: one channel in 4 bits a texel: masks, heights.
+    Bc4,
+    /// BC5: two channels in 8 bits a texel: normal maps.
+    Bc5,
+    /// BC6H: HDR colour without a sign in 8 bits a texel: environment and light maps.
+    Bc6h,
+    /// BC7: colour and alpha in 8 bits a texel, the best of the BC formats.
+    Bc7,
+    /// BC7, sRGB.
+    Bc7Srgb,
+    /// ETC2 with alpha, in 8 bits a texel and blocks of 4 by 4. Where [Caps::etc2] says so
+    /// (phones, Apple's chips).
+    Etc2Rgba8,
+    /// ETC2 with alpha, sRGB.
+    Etc2Rgba8Srgb,
+    /// ASTC in blocks of 4 by 4, 8 bits a texel. Where [Caps::astc] says so (phones,
+    /// Apple's chips).
+    Astc4x4,
+    /// ASTC in blocks of 4 by 4, sRGB.
+    Astc4x4Srgb,
+}
+
+/// What a texture of a format is asked to do, for [Gpu::supports].
+#[copy]
+pub enum Use {
+    /// Shaders read it.
+    Sampled,
+    /// Shaders read it through a sampler that blends between texels.
+    Filtered,
+    /// Passes draw to it.
+    Target,
+    /// Compute shaders write it texel by texel ([LayoutEntry::StorageTexture]).
+    Storage,
+}
+
+impl Format {
+    /// Whether it is a depth (or depth-stencil) format.
+    pub fn is_depth(self) -> bool {
+        self == Format::Depth24 || self == Format::Depth24Stencil8 || self == Format::Depth32 || self == Format::Depth32Stencil8 || self == Format::Stencil8
+    }
+
+    /// Whether it holds an 8-bit stencil buffer.
+    pub fn has_stencil(self) -> bool {
+        self == Format::Depth24Stencil8 || self == Format::Depth32Stencil8 || self == Format::Stencil8
+    }
+
+    /// Whether it is sRGB-encoded.
+    pub fn is_srgb(self) -> bool {
+        match self {
+            Format::Rgba8Srgb => true,
+            Format::Bgra8Srgb => true,
+            Format::Bc1Srgb => true,
+            Format::Bc3Srgb => true,
+            Format::Bc7Srgb => true,
+            Format::Etc2Rgba8Srgb => true,
+            Format::Astc4x4Srgb => true,
+            _ => false,
+        }
+    }
+
+    /// Whether its texels are compressed in blocks ([Format::block]). Such a texture is
+    /// written a whole number of blocks at a time, and is neither drawn to nor read back.
+    pub fn is_compressed(self) -> bool {
+        let (width, _, _) = self.block();
+        width > 1
+    }
+
+    /// Whether its texels are whole numbers, which shaders read with `textureLoad` as
+    /// `texture_2d<u32>`.
+    pub fn is_uint(self) -> bool {
+        self == Format::R32Uint || self == Format::Rg16Uint
+    }
+
+    /// The width and height in texels of the blocks it is stored in, and the bytes of one
+    /// block: `(1, 1, bytes of a texel)` for a format that is not compressed.
+    pub fn block(self) -> (u32, u32, u32) {
+        match self {
+            Format::R8 => (1, 1, 1),
+            Format::Stencil8 => (1, 1, 1),
+            Format::Rg8 => (1, 1, 2),
+            Format::R16Float => (1, 1, 2),
+            Format::Rgba16Float => (1, 1, 8),
+            Format::Rg32Float => (1, 1, 8),
+            Format::Rgba32Float => (1, 1, 16),
+            Format::Depth32Stencil8 => (1, 1, 8),
+            Format::Bc1 => (4, 4, 8),
+            Format::Bc1Srgb => (4, 4, 8),
+            Format::Bc4 => (4, 4, 8),
+            Format::Bc3 => (4, 4, 16),
+            Format::Bc3Srgb => (4, 4, 16),
+            Format::Bc5 => (4, 4, 16),
+            Format::Bc6h => (4, 4, 16),
+            Format::Bc7 => (4, 4, 16),
+            Format::Bc7Srgb => (4, 4, 16),
+            Format::Etc2Rgba8 => (4, 4, 16),
+            Format::Etc2Rgba8Srgb => (4, 4, 16),
+            Format::Astc4x4 => (4, 4, 16),
+            Format::Astc4x4Srgb => (4, 4, 16),
+            _ => (1, 1, 4),
+        }
+    }
+
+    /// How many bytes a texel takes when it is written or read. For a format that is not
+    /// compressed: see [Format::block].
+    pub fn bytes_per_texel(self) -> u32 {
+        let (_, _, bytes) = self.block();
+        bytes
+    }
+
+    /// The format with the same bytes and sRGB encoding, where there is one.
+    pub fn to_srgb(self) -> Format {
+        match self {
+            Format::Rgba8 => Format::Rgba8Srgb,
+            Format::Bgra8 => Format::Bgra8Srgb,
+            Format::Bc1 => Format::Bc1Srgb,
+            Format::Bc3 => Format::Bc3Srgb,
+            Format::Bc7 => Format::Bc7Srgb,
+            Format::Etc2Rgba8 => Format::Etc2Rgba8Srgb,
+            Format::Astc4x4 => Format::Astc4x4Srgb,
+            other => other,
+        }
+    }
+
+    /// A small number of its own, below 64: for the keys that pipelines made for a target
+    /// are kept under.
+    pub fn number(self) -> u64 {
+        match self {
+            Format::Rgba8 => 0,
+            Format::Rgba8Srgb => 1,
+            Format::Bgra8 => 2,
+            Format::Bgra8Srgb => 3,
+            Format::R8 => 4,
+            Format::R16Float => 5,
+            Format::Rg16Float => 6,
+            Format::Rgba16Float => 7,
+            Format::Depth24 => 8,
+            Format::Depth32 => 9,
+            Format::Rgb9e5 => 10,
+            Format::Rg11b10Float => 11,
+            Format::R32Float => 12,
+            Format::R32Uint => 13,
+            Format::Rg16Uint => 14,
+            Format::Bc1 => 15,
+            Format::Bc1Srgb => 16,
+            Format::Bc3 => 17,
+            Format::Bc3Srgb => 18,
+            Format::Bc4 => 19,
+            Format::Bc5 => 20,
+            Format::Bc6h => 21,
+            Format::Bc7 => 22,
+            Format::Bc7Srgb => 23,
+            Format::Etc2Rgba8 => 24,
+            Format::Etc2Rgba8Srgb => 25,
+            Format::Astc4x4 => 26,
+            Format::Astc4x4Srgb => 27,
+            Format::Depth24Stencil8 => 28,
+            Format::Depth32Stencil8 => 29,
+            Format::Stencil8 => 30,
+            Format::Rg8 => 31,
+            Format::Rg32Float => 32,
+            Format::Rgba32Float => 33,
+        }
+    }
+
+    fn raw(self) -> wgpu::TextureFormat {
+        match self {
+            Format::Rgba8 => wgpu::TextureFormat::RGBA8Unorm,
+            Format::Rgba8Srgb => wgpu::TextureFormat::RGBA8UnormSrgb,
+            Format::Bgra8 => wgpu::TextureFormat::BGRA8Unorm,
+            Format::Bgra8Srgb => wgpu::TextureFormat::BGRA8UnormSrgb,
+            Format::R8 => wgpu::TextureFormat::R8Unorm,
+            Format::Rg8 => wgpu::TextureFormat::RG8Unorm,
+            Format::R16Float => wgpu::TextureFormat::R16Float,
+            Format::Rg16Float => wgpu::TextureFormat::RG16Float,
+            Format::Rgba16Float => wgpu::TextureFormat::RGBA16Float,
+            Format::Depth24 => wgpu::TextureFormat::Depth24Plus,
+            Format::Depth24Stencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
+            Format::Depth32 => wgpu::TextureFormat::Depth32Float,
+            Format::Depth32Stencil8 => wgpu::TextureFormat::Depth32FloatStencil8,
+            Format::Stencil8 => wgpu::TextureFormat::Stencil8,
+            Format::Rgb9e5 => wgpu::TextureFormat::RGB9E5Ufloat,
+            Format::Rg11b10Float => wgpu::TextureFormat::RG11B10Ufloat,
+            Format::R32Float => wgpu::TextureFormat::R32Float,
+            Format::Rg32Float => wgpu::TextureFormat::RG32Float,
+            Format::Rgba32Float => wgpu::TextureFormat::RGBA32Float,
+            Format::R32Uint => wgpu::TextureFormat::R32Uint,
+            Format::Rg16Uint => wgpu::TextureFormat::RG16Uint,
+            Format::Bc1 => wgpu::TextureFormat::BC1RGBAUnorm,
+            Format::Bc1Srgb => wgpu::TextureFormat::BC1RGBAUnormSrgb,
+            Format::Bc3 => wgpu::TextureFormat::BC3RGBAUnorm,
+            Format::Bc3Srgb => wgpu::TextureFormat::BC3RGBAUnormSrgb,
+            Format::Bc4 => wgpu::TextureFormat::BC4RUnorm,
+            Format::Bc5 => wgpu::TextureFormat::BC5RGUnorm,
+            Format::Bc6h => wgpu::TextureFormat::BC6HRGBUfloat,
+            Format::Bc7 => wgpu::TextureFormat::BC7RGBAUnorm,
+            Format::Bc7Srgb => wgpu::TextureFormat::BC7RGBAUnormSrgb,
+            Format::Etc2Rgba8 => wgpu::TextureFormat::ETC2RGBA8Unorm,
+            Format::Etc2Rgba8Srgb => wgpu::TextureFormat::ETC2RGBA8UnormSrgb,
+            Format::Astc4x4 => wgpu::TextureFormat::ASTC4x4Unorm,
+            Format::Astc4x4Srgb => wgpu::TextureFormat::ASTC4x4UnormSrgb,
+        }
+    }
+
+    /// The format of a window's surface, which is one of the four of 8 bits.
+    fn of_surface(raw: wgpu::TextureFormat) -> Format {
+        match raw {
+            wgpu::TextureFormat::RGBA8Unorm => Format::Rgba8,
+            wgpu::TextureFormat::RGBA8UnormSrgb => Format::Rgba8Srgb,
+            wgpu::TextureFormat::BGRA8UnormSrgb => Format::Bgra8Srgb,
+            _ => Format::Bgra8,
+        }
+    }
+}
+
+/// How a texture is read between its texels.
+#[copy]
+pub enum Filter {
+    /// The nearest texel: hard edges, for pixel art.
+    Nearest,
+    /// A blend of the neighbours.
+    Linear,
+}
+
+impl Filter {
+    fn raw(self) -> wgpu::FilterMode {
+        match self {
+            Filter::Nearest => wgpu::FilterMode::Nearest,
+            Filter::Linear => wgpu::FilterMode::Linear,
+        }
+    }
+
+    fn raw_mip(self) -> wgpu::MipmapFilterMode {
+        match self {
+            Filter::Nearest => wgpu::MipmapFilterMode::Nearest,
+            Filter::Linear => wgpu::MipmapFilterMode::Linear,
+        }
+    }
+}
+
+/// What a texture gives outside 0..1.
+#[copy]
+pub enum Address {
+    /// Its edge.
+    Clamp,
+    /// Itself again.
+    Repeat,
+    /// Itself again, turned around each time.
+    Mirror,
+}
+
+impl Address {
+    fn raw(self) -> wgpu::AddressMode {
+        match self {
+            Address::Clamp => wgpu::AddressMode::ClampToEdge,
+            Address::Repeat => wgpu::AddressMode::Repeat,
+            Address::Mirror => wgpu::AddressMode::MirrorRepeat,
+        }
+    }
+}
+
+/// A test of a new value against the one that is there: depth tests, shadow samplers.
+#[copy]
+pub enum Compare {
+    /// Never passes.
+    Never,
+    /// Passes when the new value is less.
+    Less,
+    /// Passes when the two are equal.
+    Equal,
+    /// Passes when the new value is less or equal.
+    LessEqual,
+    /// Passes when the new value is greater.
+    Greater,
+    /// Passes when the two differ.
+    NotEqual,
+    /// Passes when the new value is greater or equal.
+    GreaterEqual,
+    /// Always passes.
+    Always,
+}
+
+impl Compare {
+    fn raw(self) -> wgpu::CompareFunction {
+        match self {
+            Compare::Never => wgpu::CompareFunction::Never,
+            Compare::Less => wgpu::CompareFunction::Less,
+            Compare::Equal => wgpu::CompareFunction::Equal,
+            Compare::LessEqual => wgpu::CompareFunction::LessEqual,
+            Compare::Greater => wgpu::CompareFunction::Greater,
+            Compare::NotEqual => wgpu::CompareFunction::NotEqual,
+            Compare::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+            Compare::Always => wgpu::CompareFunction::Always,
+        }
+    }
+}
+
+/// Which side of a triangle is not drawn. The front is the side whose corners go
+/// counter-clockwise.
+#[copy]
+pub enum Cull {
+    /// Both sides are drawn.
+    None,
+    /// The front is left out.
+    Front,
+    /// The back is left out.
+    Back,
+}
+
+impl Cull {
+    fn raw(self) -> wgpu::CullMode {
+        match self {
+            Cull::None => wgpu::CullMode::None,
+            Cull::Front => wgpu::CullMode::Front,
+            Cull::Back => wgpu::CullMode::Back,
+        }
+    }
+}
+
+/// Which winding order is considered the front face of a triangle.
+#[copy]
+pub enum FrontFace {
+    /// Counter-clockwise corners face front (the default).
+    Ccw,
+    /// Clockwise corners face front (useful for mirrored cameras or imported CW meshes).
+    Cw,
+}
+
+impl FrontFace {
+    fn raw(self) -> wgpu::FrontFace {
+        match self {
+            FrontFace::Ccw => wgpu::FrontFace::CCW,
+            FrontFace::Cw => wgpu::FrontFace::CW,
+        }
+    }
+}
+
+/// How triangles are rasterised.
+#[copy]
+pub enum FillMode {
+    /// Filled triangles (the default).
+    Solid,
+    /// Triangle edges only (wireframe). Requires [Caps::wireframe].
+    Wireframe,
+}
+
+impl FillMode {
+    fn raw(self) -> wgpu::PolygonMode {
+        match self {
+            FillMode::Solid => wgpu::PolygonMode::Fill,
+            FillMode::Wireframe => wgpu::PolygonMode::Line,
+        }
+    }
+}
+
+/// What a stencil test does to the stored stencil value.
+#[copy]
+pub enum StencilOp {
+    /// Leaves the stored value as it is.
+    Keep,
+    /// Sets it to 0.
+    Zero,
+    /// Replaces it with the reference value ([RenderPass::set_stencil_reference]).
+    Replace,
+    /// Bitwise inverts it.
+    Invert,
+    /// Adds 1, clamping at 255.
+    IncrementClamp,
+    /// Subtracts 1, clamping at 0.
+    DecrementClamp,
+    /// Adds 1, wrapping from 255 to 0.
+    IncrementWrap,
+    /// Subtracts 1, wrapping from 0 to 255.
+    DecrementWrap,
+}
+
+impl StencilOp {
+    fn raw(self) -> wgpu::StencilOperation {
+        match self {
+            StencilOp::Keep => wgpu::StencilOperation::Keep,
+            StencilOp::Zero => wgpu::StencilOperation::Zero,
+            StencilOp::Replace => wgpu::StencilOperation::Replace,
+            StencilOp::Invert => wgpu::StencilOperation::Invert,
+            StencilOp::IncrementClamp => wgpu::StencilOperation::IncrementClamp,
+            StencilOp::DecrementClamp => wgpu::StencilOperation::DecrementClamp,
+            StencilOp::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+            StencilOp::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+        }
+    }
+}
+
+/// Colour channels a pipeline writes to a target: combine with `|`.
+pub struct ColorMask;
+
+impl ColorMask {
+    /// Write no channels (for depth/stencil-only passes).
+    pub const NONE: u64 = wgpu::COLOR_WRITE_MASK_NONE;
+    /// Write the red channel.
+    pub const RED: u64 = wgpu::COLOR_WRITE_MASK_RED;
+    /// Write the green channel.
+    pub const GREEN: u64 = wgpu::COLOR_WRITE_MASK_GREEN;
+    /// Write the blue channel.
+    pub const BLUE: u64 = wgpu::COLOR_WRITE_MASK_BLUE;
+    /// Write the alpha channel.
+    pub const ALPHA: u64 = wgpu::COLOR_WRITE_MASK_ALPHA;
+    /// Write red, green and blue without touching alpha.
+    pub const RGB: u64 = wgpu::COLOR_WRITE_MASK_RED | wgpu::COLOR_WRITE_MASK_GREEN | wgpu::COLOR_WRITE_MASK_BLUE;
+    /// Write all four channels (the default).
+    pub const ALL: u64 = wgpu::COLOR_WRITE_MASK_ALL;
+}
+
+/// What the vertices of a draw make.
+#[copy]
+pub enum Topology {
+    /// A triangle of every three.
+    Triangles,
+    /// A triangle of each vertex and the two before it.
+    TriangleStrip,
+    /// A line of every two.
+    Lines,
+    /// A line from each vertex to the next.
+    LineStrip,
+    /// A point each.
+    Points,
+}
+
+impl Topology {
+    fn raw(self) -> wgpu::PrimitiveTopology {
+        match self {
+            Topology::Triangles => wgpu::PrimitiveTopology::TriangleList,
+            Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+            Topology::Lines => wgpu::PrimitiveTopology::LineList,
+            Topology::LineStrip => wgpu::PrimitiveTopology::LineStrip,
+            Topology::Points => wgpu::PrimitiveTopology::PointList,
+        }
+    }
+}
+
+/// How what a pass draws is joined with what is there.
+#[copy]
+pub enum Blend {
+    /// It replaces it.
+    Replace,
+    /// It covers it by its alpha.
+    Alpha,
+    /// It covers it by its alpha, its colour already multiplied by it.
+    Premultiplied,
+    /// It is added to it, scaled by its alpha: light, fire.
+    Additive,
+    /// It multiplies it: shade, tint.
+    Multiply,
+    /// It is added to it, colour and alpha, whatever its alpha: sums.
+    Sum,
+    /// The larger of the two is kept, channel by channel, alpha too: coverage masks.
+    Max,
+    /// The smaller of the two is kept, channel by channel, alpha too.
+    Min,
+    /// It multiplies it twice over (`src·dst + dst·src`): a light map where 0.5 leaves the
+    /// colour as it is, darker values shade and brighter ones light; alpha is kept.
+    Multiply2x,
+    /// Factors and operations of the program's own, for colour and for alpha.
+    Custom(BlendTerm, BlendTerm),
+}
+
+/// What a blend multiplies a colour by.
+#[copy]
+pub enum BlendFactor {
+    /// 0: the colour counts for nothing.
+    Zero,
+    /// 1: the colour as it is.
+    One,
+    /// The colour drawn.
+    Src,
+    /// 1 minus the colour drawn, channel by channel.
+    OneMinusSrc,
+    /// The alpha of the colour drawn.
+    SrcAlpha,
+    /// 1 minus the alpha of the colour drawn.
+    OneMinusSrcAlpha,
+    /// The colour already there.
+    Dst,
+    /// 1 minus the colour already there, channel by channel.
+    OneMinusDst,
+    /// The alpha of the colour already there.
+    DstAlpha,
+    /// 1 minus the alpha of the colour already there.
+    OneMinusDstAlpha,
+    /// `min(src.a, 1 - dst.a)` for colour, `1` for alpha.
+    SrcAlphaSaturated,
+    /// The constant colour set by [RenderPass::set_blend_constant].
+    Constant,
+    /// 1 minus the constant colour set by [RenderPass::set_blend_constant].
+    OneMinusConstant,
+}
+
+/// How a blend joins the two scaled colours.
+#[copy]
+pub enum BlendOp {
+    /// `src·sf + dst·df`.
+    Add,
+    /// `src·sf - dst·df`.
+    Subtract,
+    /// `dst·df - src·sf`.
+    ReverseSubtract,
+    /// The smaller of `src` and `dst`; the factors must be `One`.
+    Min,
+    /// The larger of `src` and `dst`; the factors must be `One`.
+    Max,
+}
+
+/// One part of a [Blend::Custom]: `op(src · src_factor, dst · dst_factor)`.
+#[copy]
+pub struct BlendTerm {
+    /// How the two scaled colours are joined.
+    pub op: BlendOp,
+    /// What the colour drawn is multiplied by.
+    pub src_factor: BlendFactor,
+    /// What the colour already there is multiplied by.
+    pub dst_factor: BlendFactor,
+}
+
+impl BlendTerm {
+    /// `op(src · src_factor, dst · dst_factor)`.
+    pub fn new(op: BlendOp, src_factor: BlendFactor, dst_factor: BlendFactor) -> BlendTerm {
+        BlendTerm { op, src_factor, dst_factor }
+    }
+
+    fn raw(self) -> wgpu::BlendComponent {
+        let op = match self.op {
+            BlendOp::Add => wgpu::BlendOperation::Add,
+            BlendOp::Subtract => wgpu::BlendOperation::Subtract,
+            BlendOp::ReverseSubtract => wgpu::BlendOperation::ReverseSubtract,
+            BlendOp::Min => wgpu::BlendOperation::Min,
+            BlendOp::Max => wgpu::BlendOperation::Max,
+        };
+        wgpu::BlendComponent { operation: op, src_factor: factor_raw(self.src_factor), dst_factor: factor_raw(self.dst_factor) }
+    }
+}
+
+fn factor_raw(factor: BlendFactor) -> wgpu::BlendFactor {
+    match factor {
+        BlendFactor::Zero => wgpu::BlendFactor::Zero,
+        BlendFactor::One => wgpu::BlendFactor::One,
+        BlendFactor::Src => wgpu::BlendFactor::Src,
+        BlendFactor::OneMinusSrc => wgpu::BlendFactor::OneMinusSrc,
+        BlendFactor::SrcAlpha => wgpu::BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha => wgpu::BlendFactor::OneMinusSrcAlpha,
+        BlendFactor::Dst => wgpu::BlendFactor::Dst,
+        BlendFactor::OneMinusDst => wgpu::BlendFactor::OneMinusDst,
+        BlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
+        BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
+        BlendFactor::SrcAlphaSaturated => wgpu::BlendFactor::SrcAlphaSaturated,
+        BlendFactor::Constant => wgpu::BlendFactor::Constant,
+        BlendFactor::OneMinusConstant => wgpu::BlendFactor::OneMinusConstant,
+    }
+}
+
+impl Blend {
+    fn raw(self) -> Option<wgpu::BlendState> {
+        match self {
+            Blend::Replace => None,
+            Blend::Alpha => Some(wgpu::BlendState::alpha_blending()),
+            Blend::Premultiplied => Some(wgpu::BlendState::premultiplied_alpha_blending()),
+            Blend::Additive => Some(wgpu::BlendState::additive()),
+            Blend::Multiply => {
+                let by_color = wgpu::BlendComponent { operation: wgpu::BlendOperation::Add, src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero };
+                let keep_alpha = wgpu::BlendComponent { operation: wgpu::BlendOperation::Add, src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One };
+                Some(wgpu::BlendState { color: by_color, alpha: keep_alpha })
+            }
+            Blend::Sum => {
+                let both = wgpu::BlendComponent { operation: wgpu::BlendOperation::Add, src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One };
+                Some(wgpu::BlendState { color: both, alpha: both })
+            }
+            Blend::Max => {
+                let both = BlendTerm::new(BlendOp::Max, BlendFactor::One, BlendFactor::One).raw();
+                Some(wgpu::BlendState { color: both, alpha: both })
+            }
+            Blend::Min => {
+                let both = BlendTerm::new(BlendOp::Min, BlendFactor::One, BlendFactor::One).raw();
+                Some(wgpu::BlendState { color: both, alpha: both })
+            }
+            Blend::Multiply2x => {
+                let color = BlendTerm::new(BlendOp::Add, BlendFactor::Dst, BlendFactor::Src).raw();
+                let alpha = BlendTerm::new(BlendOp::Add, BlendFactor::Zero, BlendFactor::One).raw();
+                Some(wgpu::BlendState { color, alpha })
+            }
+            Blend::Custom(color, alpha) => Some(wgpu::BlendState { color: color.raw(), alpha: alpha.raw() }),
+        }
+    }
+}
+
+/// What one attribute of a vertex is in its buffer.
+#[copy]
+pub enum VertexFormat {
+    /// One float.
+    F32,
+    /// Two floats: a place in 2D, texture coordinates.
+    F32x2,
+    /// Three floats: a place, a normal.
+    F32x3,
+    /// Four floats.
+    F32x4,
+    /// Four bytes read as 0..1: a colour.
+    U8x4Norm,
+    /// Four signed bytes read as -1..1.
+    I8x4Norm,
+    /// Four bytes read as numbers: the bones of a skinned vertex.
+    U8x4,
+    /// Two signed 16-bit integers read as -1..1.
+    I16x2Norm,
+    /// Four signed 16-bit integers read as -1..1.
+    I16x4Norm,
+    /// Four 16-bit numbers.
+    U16x4,
+    /// Two 16-bit floats.
+    F16x2,
+    /// Four 16-bit floats.
+    F16x4,
+    /// One 32-bit unsigned integer.
+    U32,
+    /// One 32-bit signed integer.
+    I32,
+    /// Two 32-bit signed integers.
+    I32x2,
+    /// Three 32-bit signed integers.
+    I32x3,
+    /// Four 32-bit signed integers.
+    I32x4,
+}
+
+impl VertexFormat {
+    fn raw(self) -> wgpu::VertexFormat {
+        match self {
+            VertexFormat::F32 => wgpu::VertexFormat::Float32,
+            VertexFormat::F32x2 => wgpu::VertexFormat::Float32x2,
+            VertexFormat::F32x3 => wgpu::VertexFormat::Float32x3,
+            VertexFormat::F32x4 => wgpu::VertexFormat::Float32x4,
+            VertexFormat::U8x4Norm => wgpu::VertexFormat::Unorm8x4,
+            VertexFormat::I8x4Norm => wgpu::VertexFormat::Snorm8x4,
+            VertexFormat::U8x4 => wgpu::VertexFormat::Uint8x4,
+            VertexFormat::I16x2Norm => wgpu::VertexFormat::Snorm16x2,
+            VertexFormat::I16x4Norm => wgpu::VertexFormat::Snorm16x4,
+            VertexFormat::U16x4 => wgpu::VertexFormat::Uint16x4,
+            VertexFormat::F16x2 => wgpu::VertexFormat::Float16x2,
+            VertexFormat::F16x4 => wgpu::VertexFormat::Float16x4,
+            VertexFormat::U32 => wgpu::VertexFormat::Uint32,
+            VertexFormat::I32 => wgpu::VertexFormat::Sint32,
+            VertexFormat::I32x2 => wgpu::VertexFormat::Sint32x2,
+            VertexFormat::I32x3 => wgpu::VertexFormat::Sint32x3,
+            VertexFormat::I32x4 => wgpu::VertexFormat::Sint32x4,
+        }
+    }
+
+    /// How many bytes it takes.
+    pub fn size(self) -> u32 {
+        match self {
+            VertexFormat::F32 => 4,
+            VertexFormat::F32x2 => 8,
+            VertexFormat::F32x3 => 12,
+            VertexFormat::F32x4 => 16,
+            VertexFormat::U8x4Norm => 4,
+            VertexFormat::I8x4Norm => 4,
+            VertexFormat::U8x4 => 4,
+            VertexFormat::I16x2Norm => 4,
+            VertexFormat::I16x4Norm => 8,
+            VertexFormat::U16x4 => 8,
+            VertexFormat::F16x2 => 4,
+            VertexFormat::F16x4 => 8,
+            VertexFormat::U32 => 4,
+            VertexFormat::I32 => 4,
+            VertexFormat::I32x2 => 8,
+            VertexFormat::I32x3 => 12,
+            VertexFormat::I32x4 => 16,
+        }
+    }
+}
+
+/// What the indices of an indexed draw are.
+#[copy]
+pub enum IndexFormat {
+    /// 16-bit numbers: meshes of up to 65536 vertices.
+    U16,
+    /// 32-bit numbers.
+    U32,
+}
+
+impl IndexFormat {
+    fn raw(self) -> wgpu::IndexFormat {
+        match self {
+            IndexFormat::U16 => wgpu::IndexFormat::Uint16,
+            IndexFormat::U32 => wgpu::IndexFormat::Uint32,
+        }
+    }
+}
+
+/// The vertex stage of a pipeline, for the `stages` of a [LayoutEntry].
+pub const VERTEX: u32 = 1;
+/// The fragment stage.
+pub const FRAGMENT: u32 = 2;
+/// Both stages of a render pipeline.
+pub const BOTH: u32 = 3;
+/// The stage of a compute pipeline. Only where [Caps::compute] says so.
+pub const COMPUTE: u32 = 4;

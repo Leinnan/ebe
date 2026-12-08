@@ -1,0 +1,155 @@
+// Batches of quads: where their corners are, what part of a texture is on them, and how
+// they face a camera.
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Format, SamplerDesc};
+use ebegine::render::{Camera, DrawList, KindDesc, MaterialDesc, QuadBatch, Viewport};
+use gfx_core::{Color, Rect};
+
+fn whole() -> Rect {
+    Rect::new(0.0, 0.0, 1.0, 1.0)
+}
+
+#[test]
+fn a_batch_counts_its_quads_and_knows_the_box_around_them() {
+    let mut batch = QuadBatch::new("tiles");
+    assert(batch.is_empty());
+    assert_eq(batch.bounds().size(), Vec3::ZERO);
+    batch.push(Vec3::new(1.0, 2.0, 3.0), Quat::IDENTITY, Vec2::new(2.0, 4.0), whole(), Color::white());
+    // lying flat: turned a quarter about x, its front up
+    batch.push(Vec3::new(5.0, 0.0, 0.0), Quat::from_rotation_x(-f32::PI * 0.5), Vec2::new(2.0, 2.0), whole(), Color::white());
+    assert_eq(batch.len(), 2);
+    let bounds = batch.bounds();
+    assert(bounds.min.abs_diff_eq(Vec3::new(0.0, 0.0, -1.0), 0.001));
+    assert(bounds.max.abs_diff_eq(Vec3::new(6.0, 4.0, 3.0), 0.001));
+    batch.clear();
+    assert_eq(batch.len(), 0);
+}
+
+#[test]
+fn a_quad_has_its_part_of_the_texture_the_right_way_up() {
+    let mut stage = stage(Format::Rgba8);
+    // red and green above, blue and white below
+    let four = stage.gpu.texture_from_rgba("four", 2, 2, [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255].as_slice(), false, false);
+    let nearest = stage.gpu.sampler(&SamplerDesc::nearest());
+    let picture = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::ONE).with_texture(0, four.view(), &nearest));
+    let mut batch = QuadBatch::new("picture");
+    batch.push(Vec3::ZERO, Quat::IDENTITY, Vec2::new(1.0, 1.0), whole(), Color::white());
+    let mesh = batch.build(&stage.gpu);
+    assert_eq((mesh.vertex_count(), mesh.triangle_count()), (4, 2));
+    let mut list = DrawList::new();
+    list.draw(&mesh, &picture, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 24, 24), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 40, 24), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 24, 40), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 40, 40), (255, 255, 255));
+
+    // the right half of the texture, tinted: green above, white below, both less red
+    batch.clear();
+    batch.push(Vec3::ZERO, Quat::IDENTITY, Vec2::new(1.0, 1.0), Rect::new(0.5, 0.0, 0.5, 1.0), Color::rgb(0, 255, 255));
+    let mesh = batch.build(&stage.gpu);
+    list.clear();
+    list.draw(&mesh, &picture, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 24, 24), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 40, 40), (0, 255, 255));
+    assert(clean(&mut stage));
+}
+
+/// A kind that shows the two numbers quads carry.
+const CARRIED: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = vec3f(in.uv1, 0.0);
+    return s;
+}
+";
+
+#[test]
+fn quads_carry_two_numbers_for_their_material() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("carried", CARRIED);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("carried")).unwrap();
+    let shows = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    let mut batch = QuadBatch::new("sprites");
+    batch.set_data(Vec2::new(1.0, 0.0));
+    batch.push(Vec3::new(-0.5, 0.0, 0.0), Quat::IDENTITY, Vec2::new(0.5, 0.5), whole(), Color::white());
+    batch.set_data(Vec2::new(0.0, 1.0));
+    batch.push(Vec3::new(0.5, 0.0, 0.0), Quat::IDENTITY, Vec2::new(0.5, 0.5), whole(), Color::white());
+    assert(batch.mesh().is_none());
+    batch.upload(&stage.gpu);
+    let mut list = DrawList::new();
+    list.draw(batch.mesh().unwrap(), &shows, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 16, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 48, 32), (0, 255, 0));
+    assert_eq(stage.renderer.stats().draws, 1);
+
+    // the next frame's quads take the place of this one's; the numbers start at nought
+    batch.clear();
+    batch.push(Vec3::ZERO, Quat::IDENTITY, Vec2::new(0.5, 0.5), whole(), Color::white());
+    batch.upload(&stage.gpu);
+    assert_eq(batch.mesh().unwrap().triangle_count(), 2);
+    list.clear();
+    list.draw(batch.mesh().unwrap(), &shows, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 16, 32), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    assert_eq(stage.renderer.stats().draws, 1);
+    // and a frame without quads draws nothing
+    batch.clear();
+    batch.upload(&stage.gpu);
+    list.clear();
+    list.draw(batch.mesh().unwrap(), &shows, Mat4::IDENTITY);
+    assert(list.is_empty());
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn billboards_face_the_camera() {
+    let mut stage = stage(Format::Rgba8);
+    let red = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(1.0, 0.0, 0.0, 1.0)).with_cull(gpu::Cull::None));
+    // from the side, and from above at a slant
+    let side = Camera::orthographic(2.0).looking_at(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let above = Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 5.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+
+    // a quad that faces +z is seen edge on from the side: nothing of it
+    let mut batch = QuadBatch::new("sprites");
+    batch.push(Vec3::ZERO, Quat::IDENTITY, Vec2::new(1.0, 1.0), whole(), Color::white());
+    let mut list = DrawList::new();
+    let flat = batch.build(&stage.gpu);
+    list.draw(&flat, &red, Mat4::IDENTITY);
+    let texels = show(&mut stage, &side, &list);
+    assert_eq(at(texels.as_slice(), 24, 24), (0, 0, 0));
+
+    // a billboard is seen whole from anywhere
+    for view in [side, above] {
+        batch.clear();
+        batch.billboard(&view, Vec3::ZERO, Vec2::new(1.0, 1.0), 0.0, whole(), Color::white());
+        let facing = batch.build(&stage.gpu);
+        list.clear();
+        list.draw(&facing, &red, Mat4::IDENTITY);
+        let texels = show(&mut stage, &view, &list);
+        assert_eq(at(texels.as_slice(), 18, 18), (255, 0, 0));
+        assert_eq(at(texels.as_slice(), 46, 46), (255, 0, 0));
+        assert_eq(at(texels.as_slice(), 14, 32), (0, 0, 0));
+    }
+    // turned an eighth, its corners are where its sides were
+    batch.clear();
+    batch.billboard(&side, Vec3::ZERO, Vec2::new(1.0, 1.0), f32::PI * 0.25, whole(), Color::white());
+    let turned = batch.build(&stage.gpu);
+    list.clear();
+    list.draw(&turned, &red, Mat4::IDENTITY);
+    let texels = show(&mut stage, &side, &list);
+    assert_eq(at(texels.as_slice(), 32, 12), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 18, 18), (0, 0, 0));
+
+    // one that stands upright keeps its height in the world, and leans with nothing
+    batch.clear();
+    batch.billboard_upright(&above, Vec3::ZERO, Vec2::new(1.0, 1.0), whole(), Color::white());
+    let bounds = batch.bounds();
+    assert(bounds.size().abs_diff_eq(Vec3::new(1.0, 1.0, 0.0), 0.001));
+    assert(clean(&mut stage));
+}

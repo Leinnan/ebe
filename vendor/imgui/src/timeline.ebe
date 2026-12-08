@@ -1,0 +1,463 @@
+// A timeline of bars in lanes, drawn with the window's draw list: an editor's waves,
+// keyframes or cues.
+
+/// One bar of a [Timeline]: a span of time in a lane.
+pub struct TimelineBar {
+    /// Which row it is drawn in, from 0 at the top.
+    pub lane: i32,
+    /// When it starts, in the timeline's unit (milliseconds, seconds, frames).
+    pub start: f32,
+    /// How long it lasts, in the same unit.
+    pub length: f32,
+    /// Its fill, as [rgba] packs it.
+    pub color: u32,
+    /// The text drawn on it, cut at its ends.
+    pub label: String,
+}
+
+impl TimelineBar {
+    /// A bar in `lane` from `start` for `length`, filled with `color`.
+    pub fn new(lane: i32, start: f32, length: f32, color: u32, label: str) -> TimelineBar {
+        TimelineBar { lane, start, length, color, label: String::from(label) }
+    }
+
+    /// When it ends.
+    pub fn end(&self) -> f32 {
+        self.start + self.length
+    }
+}
+
+/// What a drag on the timeline is doing.
+#[copy]
+enum Grab {
+    Move,
+    Start,
+    End,
+}
+
+#[copy]
+struct Drag {
+    bar: usize,
+    grab: Grab,
+    start: f32,
+    length: f32,
+    lane: i32,
+}
+
+/// What [Timeline::show] saw in a frame. The timeline does not change the bars: a drag reports
+/// the bar's new start, length and lane in `changed` each frame it moves, and the editor writes
+/// them back (and records an undo step).
+pub struct TimelineResponse {
+    /// The bar edited in this frame and its new start, length and lane.
+    pub changed: Option<(usize, f32, f32, i32)>,
+    /// Whether a drag of a bar ended in this frame: the end of one undo step.
+    pub released: bool,
+    /// Whether [Timeline::selected] changed in this frame.
+    pub selection_changed: bool,
+    /// A double click on no bar: the time and the lane under the pointer, to add a bar there.
+    pub added: Option<(f32, i32)>,
+    /// The time under the pointer, when it is over the timeline.
+    pub hovered: Option<f32>,
+}
+
+/// A timeline's view and selection, kept across frames: which span of time is in view, how
+/// tall a lane is, which bar is selected and the drag going on. [Timeline::show] draws the bars
+/// with a ruler above them and lets the pointer select, move and stretch them:
+///
+/// ```ebe no_run
+/// # let mut timeline = imgui::Timeline::new(40.0);
+/// # let mut waves: Vec<imgui::TimelineBar> = Vec::new();
+/// # waves.push(imgui::TimelineBar::new(0, 0.0, 4.0, imgui::rgba(80, 160, 240, 255), "wave 1"));
+/// let r = timeline.show("waves", waves.as_slice(), imgui::vec2(0.0, 160.0));
+/// if let Some((i, start, length, lane)) = r.changed {
+///     waves[i].start = start;
+///     waves[i].length = length;
+///     waves[i].lane = lane;
+/// }
+/// ```
+///
+/// Dragging a bar moves it in time and between lanes, dragging either end stretches it, the
+/// wheel zooms about the pointer, and dragging with the right or middle button (or turning
+/// the wheel with Shift held) scrolls.
+pub struct Timeline {
+    /// The time at the left edge.
+    pub scroll: f32,
+    /// How many pixels a unit of time takes.
+    pub zoom: f32,
+    /// The least and most `zoom` the wheel goes to.
+    pub zoom_range: (f32, f32),
+    /// How tall a lane is, in pixels.
+    pub lane_height: f32,
+    /// What starts and lengths are rounded to while dragging; 0 rounds nothing.
+    pub snap: f32,
+    /// The shortest a bar is stretched to.
+    pub min_length: f32,
+    /// A time to mark with a line, such as where a preview is playing.
+    pub playhead: Option<f32>,
+    /// The selected bar, by its index in the slice [Timeline::show] is given.
+    pub selected: Option<usize>,
+    drag: Option<Drag>,
+    min: Vec2,
+    max: Vec2,
+    ruler: f32,
+}
+
+impl Timeline {
+    /// A view from time 0 at `zoom` pixels a unit, with lanes 22 pixels tall.
+    pub fn new(zoom: f32) -> Timeline {
+        Timeline {
+            scroll: 0.0,
+            zoom: zoom,
+            zoom_range: (zoom / 1000.0, zoom * 1000.0),
+            lane_height: 22.0,
+            snap: 0.0,
+            min_length: 0.0,
+            playhead: None,
+            selected: None,
+            drag: None,
+            min: Vec2::zero(),
+            max: Vec2::zero(),
+            ruler: 0.0,
+        }
+    }
+
+    /// The x on screen of time `t`, as last shown.
+    pub fn x_of(&self, t: f32) -> f32 {
+        self.min.x + (t - self.scroll) * self.zoom
+    }
+
+    /// The time at `x` on screen, as last shown.
+    pub fn time_at(&self, x: f32) -> f32 {
+        self.scroll + (x - self.min.x) / self.zoom
+    }
+
+    /// The y on screen of the top of `lane`, as last shown.
+    pub fn lane_top(&self, lane: i32) -> f32 {
+        self.min.y + self.ruler + lane as f32 * self.lane_height
+    }
+
+    /// The lane at `y` on screen, as last shown; below 0 over the ruler.
+    pub fn lane_at(&self, y: f32) -> i32 {
+        let below = y - self.min.y - self.ruler;
+        if below < 0.0 {
+            return -1;
+        }
+        (below / self.lane_height) as i32
+    }
+
+    /// The top left and bottom right corners on screen of the whole timeline, as last shown:
+    /// to draw more on it, such as a graph.
+    pub fn rect(&self) -> (Vec2, Vec2) {
+        (self.min, self.max)
+    }
+
+    /// Whether a bar is being dragged.
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Bring `from` to `to` into view, filling the width last shown.
+    pub fn frame(&mut self, from: f32, to: f32) {
+        let width = (self.max.x - self.min.x).max(1.0);
+        if to > from {
+            self.zoom = (width / (to - from)).max(self.zoom_range._0).min(self.zoom_range._1);
+        }
+        self.scroll = from;
+    }
+
+    /// Draw the timeline as a widget at the cursor and handle the pointer. `size` is in
+    /// pixels; a width of 0 or less takes the width left, and a height of 0 or less fits the
+    /// ruler and every lane in use.
+    pub fn show(&mut self, id: str, bars: [TimelineBar], size: Vec2) -> TimelineResponse {
+        let mut response = TimelineResponse { changed: None, released: false, selection_changed: false, added: None, hovered: None };
+        let mut lanes = 1;
+        for b in bars.iter() {
+            if b.lane + 1 > lanes {
+                lanes = b.lane + 1;
+            }
+        }
+        self.ruler = calc_text_size("0").y + 6.0;
+        let width = if size.x > 0.0 { size.x } else { content_region_avail().x.max(16.0) };
+        let height = if size.y > 0.0 { size.y } else { self.ruler + lanes as f32 * self.lane_height };
+        self.min = cursor_screen_pos();
+        self.max = Vec2::new(self.min.x + width, self.min.y + height);
+        invisible_button(id, Vec2::new(width, height), BUTTON_FLAGS_MOUSE_BUTTON_LEFT | BUTTON_FLAGS_MOUSE_BUTTON_RIGHT | BUTTON_FLAGS_MOUSE_BUTTON_MIDDLE);
+        let hovered = is_item_hovered();
+        let active = is_item_active();
+        let io = io();
+        let pointer = io.mouse_pos();
+        if self.selected.is_some() && self.selected.unwrap() >= bars.len() {
+            self.selected = None;
+            response.selection_changed = true;
+        }
+        if hovered {
+            response.hovered = Some(self.time_at(pointer.x));
+            let wheel = io.mouse_wheel();
+            if wheel != 0.0 {
+                if io.key_shift() {
+                    self.scroll -= wheel * 40.0 / self.zoom;
+                } else {
+                    let at = self.time_at(pointer.x);
+                    let by = if wheel > 0.0 { 1.25 } else { 0.8 };
+                    self.zoom = (self.zoom * by).max(self.zoom_range._0).min(self.zoom_range._1);
+                    self.scroll = at - (pointer.x - self.min.x) / self.zoom;
+                }
+            }
+        }
+        if active && (is_mouse_down(MOUSE_BUTTON_RIGHT) || is_mouse_down(MOUSE_BUTTON_MIDDLE)) {
+            self.scroll -= io.mouse_delta().x / self.zoom;
+        }
+        // where the pointer is, by bar
+        let mut over: Option<(usize, Grab)> = None;
+        if hovered && pointer.y >= self.min.y + self.ruler {
+            let lane = self.lane_at(pointer.y);
+            let mut i = bars.len();
+            while i > 0 {
+                i -= 1;
+                let b = &bars[i];
+                if b.lane != lane {
+                    continue;
+                }
+                let x0 = self.x_of(b.start);
+                let x1 = self.x_of(b.end()).max(x0 + 2.0);
+                let edge = 5.0f32.min((x1 - x0) / 3.0);
+                if pointer.x >= x0 - 2.0 && pointer.x <= x1 + 2.0 {
+                    let grab = if pointer.x <= x0 + edge {
+                        Grab::Start
+                    } else if pointer.x >= x1 - edge {
+                        Grab::End
+                    } else {
+                        Grab::Move
+                    };
+                    over = Some((i, grab));
+                    break;
+                }
+            }
+        }
+        if hovered && is_mouse_clicked(MOUSE_BUTTON_LEFT) {
+            let before = self.selected;
+            match over {
+                Some((i, grab)) => {
+                    self.selected = Some(i);
+                    self.drag = Some(Drag { bar: i, grab, start: bars[i].start, length: bars[i].length, lane: bars[i].lane });
+                }
+                None => {
+                    self.selected = None;
+                    if is_mouse_double_clicked(MOUSE_BUTTON_LEFT) && pointer.y >= self.min.y + self.ruler {
+                        response.added = Some((self.snapped(self.time_at(pointer.x)), self.lane_at(pointer.y)));
+                    }
+                }
+            }
+            if before != self.selected {
+                response.selection_changed = true;
+            }
+        }
+        match self.drag {
+            Some(d) => {
+                if d.bar >= bars.len() {
+                    self.drag = None;
+                } else if is_mouse_down(MOUSE_BUTTON_LEFT) {
+                    let dt = mouse_drag_delta(MOUSE_BUTTON_LEFT, 0.0).x / self.zoom;
+                    let mut start = d.start;
+                    let mut length = d.length;
+                    let mut lane = d.lane;
+                    match d.grab {
+                        Grab::Move => {
+                            start = self.snapped(d.start + dt);
+                            lane = self.lane_at(pointer.y).max(0);
+                        }
+                        Grab::Start => {
+                            let end = d.start + d.length;
+                            start = self.snapped(d.start + dt).min(end - self.min_length);
+                            length = end - start;
+                        }
+                        Grab::End => {
+                            let end = self.snapped(d.start + d.length + dt).max(d.start + self.min_length);
+                            length = end - d.start;
+                        }
+                    }
+                    let b = &bars[d.bar];
+                    if start != b.start || length != b.length || lane != b.lane {
+                        response.changed = Some((d.bar, start, length, lane));
+                    }
+                } else {
+                    self.drag = None;
+                    response.released = true;
+                }
+            }
+            None => {}
+        }
+        let grab = match self.drag {
+            Some(d) => Some(d.grab),
+            None => match over {
+                Some((_, g)) => Some(g),
+                None => None,
+            },
+        };
+        match grab {
+            Some(Grab::Start) => set_mouse_cursor(MOUSE_CURSOR_RESIZE_EW),
+            Some(Grab::End) => set_mouse_cursor(MOUSE_CURSOR_RESIZE_EW),
+            Some(Grab::Move) => set_mouse_cursor(MOUSE_CURSOR_HAND),
+            None => {}
+        }
+        let hot = match over {
+            Some((i, _)) => Some(i),
+            None => None,
+        };
+        self.draw(bars, hot);
+        response
+    }
+
+    fn snapped(&self, t: f32) -> f32 {
+        if self.snap > 0.0 {
+            (t / self.snap).round() * self.snap
+        } else {
+            t
+        }
+    }
+
+    fn draw(&self, bars: [TimelineBar], hot: Option<usize>) {
+        let list = window_draw_list();
+        list.push_clip_rect(self.min, self.max, true);
+        list.add_rect_filled(self.min, self.max, rgba(28, 30, 36, 255), 0.0);
+        let top = self.min.y + self.ruler;
+        list.add_rect_filled(self.min, Vec2::new(self.max.x, top), rgba(40, 43, 52, 255), 0.0);
+        // lanes in alternating shades
+        let mut lane = 0;
+        let mut y = top;
+        while y < self.max.y {
+            if lane % 2 == 1 {
+                list.add_rect_filled(Vec2::new(self.min.x, y), Vec2::new(self.max.x, y + self.lane_height), rgba(34, 36, 43, 255), 0.0);
+            }
+            y += self.lane_height;
+            lane += 1;
+        }
+        // the ruler: a tick at least 60 pixels apart, on 1, 2 or 5 times a power of ten
+        let step = tick_step(60.0 / self.zoom);
+        let first = (self.scroll / step).floor() * step;
+        let mut t = first;
+        let last = self.time_at(self.max.x);
+        while t <= last {
+            let x = self.x_of(t);
+            list.add_line(Vec2::new(x, self.min.y + self.ruler * 0.5), Vec2::new(x, self.max.y), rgba(70, 74, 86, 255), 1.0);
+            list.add_text(Vec2::new(x + 3.0, self.min.y + 2.0), rgba(170, 174, 186, 255), tick_label(t, step).as_str());
+            t += step;
+        }
+        let mut i = 0;
+        while i < bars.len() {
+            let b = &bars[i];
+            let x0 = self.x_of(b.start);
+            let x1 = self.x_of(b.end()).max(x0 + 2.0);
+            let y0 = self.lane_top(b.lane) + 1.0;
+            let y1 = y0 + self.lane_height - 2.0;
+            if x1 >= self.min.x && x0 <= self.max.x {
+                list.add_rect_filled(Vec2::new(x0, y0), Vec2::new(x1, y1), b.color, 3.0);
+                let selected = self.selected.is_some() && self.selected.unwrap() == i;
+                if selected {
+                    list.add_rect(Vec2::new(x0, y0), Vec2::new(x1, y1), rgba(255, 255, 255, 255), 3.0, 2.0);
+                } else if hot.is_some() && hot.unwrap() == i {
+                    list.add_rect(Vec2::new(x0, y0), Vec2::new(x1, y1), rgba(255, 255, 255, 140), 3.0, 1.0);
+                }
+                if b.label.len() > 0 {
+                    list.push_clip_rect(Vec2::new(x0 + 2.0, y0), Vec2::new(x1 - 2.0, y1), true);
+                    let text = calc_text_size(b.label.as_str());
+                    list.add_text(Vec2::new(x0.max(self.min.x) + 4.0, y0 + (y1 - y0 - text.y) * 0.5), rgba(255, 255, 255, 255), b.label.as_str());
+                    list.pop_clip_rect();
+                }
+            }
+            i += 1;
+        }
+        match self.playhead {
+            Some(t) => {
+                let x = self.x_of(t);
+                list.add_line(Vec2::new(x, self.min.y), Vec2::new(x, self.max.y), rgba(255, 90, 70, 255), 2.0);
+            }
+            None => {}
+        }
+        list.pop_clip_rect();
+    }
+}
+
+/// The smallest of 1, 2 or 5 times a power of ten that is at least `at_least`.
+fn tick_step(at_least: f32) -> f32 {
+    let mut p = 1.0f32;
+    while p > at_least {
+        p = p / 10.0;
+    }
+    while p * 10.0 <= at_least {
+        p = p * 10.0;
+    }
+    if p >= at_least {
+        p
+    } else if p * 2.0 >= at_least {
+        p * 2.0
+    } else if p * 5.0 >= at_least {
+        p * 5.0
+    } else {
+        p * 10.0
+    }
+}
+
+/// A tick's time, with as many decimals as its step needs.
+fn tick_label(t: f32, step: f32) -> String {
+    if step >= 1.0 {
+        format("{}", t.round() as i64)
+    } else {
+        let mut decimals = 0;
+        let mut s = step;
+        while s < 0.999 && decimals < 6 {
+            s = s * 10.0;
+            decimals += 1;
+        }
+        let scale = 10.0f32.powi(decimals);
+        let n = (t * scale).round() as i64;
+        let whole = n / (scale as i64);
+        let mut part = format("{}", (n % (scale as i64)).abs());
+        while part.len() < decimals as usize {
+            part = format("0{}", part);
+        }
+        let sign = if n < 0 && whole == 0 { "-" } else { "" };
+        format("{}{}.{}", sign, whole, part)
+    }
+}
+
+/// Lanes for spans that do not overlap within a lane, as an editor lays out waves: each span,
+/// in order of start, goes in the first lane whose last span has ended. `spans` are starts and
+/// lengths; the result has a lane for each, in the same order.
+pub fn pack_lanes(spans: [(f32, f32)]) -> Vec<i32> {
+    let mut order: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < spans.len() {
+        order.push(i);
+        i += 1;
+    }
+    // by start, keeping equal starts in order
+    let mut j = 1;
+    while j < order.len() {
+        let mut k = j;
+        while k > 0 && spans[order[k - 1]]._0 > spans[order[k]]._0 {
+            order.swap(k - 1, k);
+            k -= 1;
+        }
+        j += 1;
+    }
+    let mut ends: Vec<f32> = Vec::new();
+    let mut lanes: Vec<i32> = Vec::new();
+    for _ in 0..spans.len() {
+        lanes.push(0);
+    }
+    for k in order.iter() {
+        let (start, length) = spans[*k];
+        let mut lane = 0;
+        while lane < ends.len() && ends[lane] > start {
+            lane += 1;
+        }
+        if lane == ends.len() {
+            ends.push(start + length);
+        } else {
+            ends[lane] = start + length;
+        }
+        lanes[*k] = lane as i32;
+    }
+    lanes
+}

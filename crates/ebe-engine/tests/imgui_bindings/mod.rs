@@ -179,8 +179,8 @@ impl<'a> Cx<'a> {
                 for p in desc["parameters"].as_array().unwrap() {
                     params.push(self.ty(p)?);
                 }
-                if params.iter().chain([&ret]).any(|t| matches!(t, Ty::Struct(_) | Ty::Array(..))) {
-                    return None; // C calling Ebe passes no structs by value
+                if params.iter().chain([&ret]).any(|t| matches!(t, Ty::Array(..))) {
+                    return None; // C passes no arrays by value
                 }
                 Ty::Fn(params, Box::new(ret))
             }

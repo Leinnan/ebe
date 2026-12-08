@@ -1,0 +1,658 @@
+//! Dear ImGui on the engine: the tools of a game (an inspector, a console, sliders for what
+//! is being tuned) drawn into one of its passes.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec4;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::gpu::{ColorAttachment, PassDesc};
+//! # use ebegine::input::Input;
+//! # let mut app = App::new(&AppDesc::new("Tools", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut input = Input::new();
+//! # let mut speed = 4.0;
+//! # let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), Vec4::new(0.1, 0.1, 0.12, 1.0))].as_slice()));
+//! let mut tools = Imgui::new(&app)?;
+//! // each frame, after `app.frame()`:
+//! tools.begin(&app, &frame);
+//! if imgui::begin("Tuning") {
+//!     imgui::slider_f32("speed", &mut speed, 0.0, 10.0);
+//! }
+//! imgui::end();
+//! tools.claim(&mut input);
+//! // ... in the last pass of the frame, over everything else:
+//! tools.draw(app.gpu(), &pass);
+//! ```
+//!
+//! The windows and widgets are made with the `imgui` package between [Imgui::begin] and
+//! [Imgui::draw]. The window's events reach ImGui through its own SDL3 backend; what it draws
+//! is drawn here with `ebegine::gpu`, into a pass whose colour target has the format and the
+//! samples the [Imgui] was made for ([Imgui::new]: the frame's own view).
+//!
+//! ImGui's colours are sRGB. For a target that takes linear light they are decoded, so they
+//! look as ImGui means them to; what is see-through is then mixed in linear light, a little
+//! lighter than ImGui's own mixing.
+//!
+//! A game's textures are shown with [Imgui::texture] and [image]; a [Preview] is a texture
+//! the game draws into for a tool window, such as an editor's map. Keyboard and gamepad
+//! navigation are off, so that the keys stay the game's until a field is typed in: turn
+//! them on with `imgui::io().set_config_flags(..)`. No `imgui.ini` is kept unless the program
+//! names one (`imgui::io().set_ini_filename(Some(path))`); [Imgui::layout] and
+//! [Imgui::load_layout] keep the windows' arrangement where the program likes.
+//!
+//! With docking on (`imgui::enable_docking`), tools docked round the game in a dock space
+//! over the window leave it the room [Imgui::dock_view] gives, in pixels of the frame.
+
+use ebegine::app::{App, Frame};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorTarget, Cull, Filter, Format, Gpu, IndexFormat, LayoutEntry, Pipeline, PipelineDesc, RenderPass, Sampler, SamplerDesc, Texture, TextureView, VertexAttr, VertexFormat, VertexLayout};
+use core::fs;
+use ebegine::input::Input;
+use ebegine::render::Viewport;
+use imgui;
+use imgui::sys;
+use sdl3;
+
+extern "C" {
+    // ImGui's SDL3 platform backend, through dear_bindings' C API
+    fn cImGui_ImplSDL3_InitForOther(window: *sdl3::sys::SDL_Window) -> bool;
+    fn cImGui_ImplSDL3_Shutdown();
+    fn cImGui_ImplSDL3_NewFrame();
+    fn cImGui_ImplSDL3_ProcessEvent(event: *sdl3::sys::SDL_Event) -> bool;
+}
+
+const IMGUI_WGSL: str = "
+struct Screen {
+    // ImGui's units to clip space: a scale and what is added to it
+    transform: vec4f,
+    // x: 1 when the target takes linear light
+    flags: vec4f,
+}
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(1) @binding(0) var image: texture_2d<f32>;
+@group(1) @binding(1) var image_sampler: sampler;
+
+struct ImguiVertex {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex fn vs(@location(0) at: vec2f, @location(1) uv: vec2f, @location(2) color: vec4f) -> ImguiVertex {
+    var out: ImguiVertex;
+    out.position = vec4f(at * screen.transform.xy + screen.transform.zw, 0.0, 1.0);
+    out.uv = uv;
+    out.color = color;
+    return out;
+}
+
+fn decode(c: vec3f) -> vec3f {
+    let low = c / 12.92;
+    let high = pow((c + vec3f(0.055)) / 1.055, vec3f(2.4));
+    return select(high, low, c <= vec3f(0.04045));
+}
+
+@fragment fn fs(in: ImguiVertex) -> @location(0) vec4f {
+    var color = in.color;
+    if screen.flags.x > 0.5 {
+        color = vec4f(decode(color.rgb), color.a);
+    }
+    return color * textureSample(image, image_sampler, in.uv);
+}
+";
+
+/// The bytes of one of ImGui's vertices: a place, a place in the texture, a colour.
+const VERTEX: usize = 20;
+
+/// A texture ImGui draws with, and how it is bound.
+struct Slot {
+    /// ImGui's own (its fonts); a game's texture stays the game's.
+    own: Option<Texture>,
+    group: BindGroup,
+}
+
+/// A texture of the game that ImGui can show: what [Imgui::texture] gives and [image] takes.
+#[copy]
+pub struct Image {
+    id: u64,
+}
+
+impl Image {
+    /// The number ImGui knows it by (`ImTextureID`).
+    pub fn id(self) -> u64 {
+        self.id
+    }
+
+    /// As the functions of `imgui::sys` take a texture.
+    pub fn reference(self) -> sys::ImTextureRef {
+        sys::ImTextureRef { _TexData: null::<sys::ImTextureData>(), _TexID: self.id }
+    }
+}
+
+/// A widget that is `image`, `size` of ImGui's units big.
+pub fn image(image: Image, size: imgui::Vec2) {
+    unchecked {
+        sys::ImGui_Image(image.reference(), sys::ImVec2 { x: size.x, y: size.y });
+    }
+}
+
+/// A widget that is the part of `image` from `from` to `to`, both in parts of its width and
+/// height (0 to 1); swapped, they mirror it.
+pub fn image_part(image: Image, size: imgui::Vec2, from: imgui::Vec2, to: imgui::Vec2) {
+    unchecked {
+        sys::ImGui_ImageEx(image.reference(), sys::ImVec2 { x: size.x, y: size.y }, sys::ImVec2 { x: from.x, y: from.y }, sys::ImVec2 { x: to.x, y: to.y });
+    }
+}
+
+/// ImGui's context, its input from the window, and what draws it.
+///
+/// One at a time: ImGui's context is one for the program. Dropping it ends ImGui; drop it
+/// before the `App`.
+pub struct Imgui {
+    context: imgui::Context,
+    /// The window's events come through ImGui's SDL3 backend.
+    platform: bool,
+    pipeline: Pipeline,
+    texture_layout: BindLayout,
+    screen: Buffer,
+    screen_group: BindGroup,
+    smooth: Sampler,
+    blocky: Sampler,
+    slots: Vec<Option<Slot>>,
+    vertices: Option<Buffer>,
+    indices: Option<Buffer>,
+    /// The target takes linear light.
+    linear: bool,
+    /// The size of the target, in pixels.
+    width: u32,
+    height: u32,
+    in_frame: bool,
+    draws: u32,
+    /// A layout to read before the next frame.
+    pending_layout: Option<String>,
+}
+
+impl Imgui {
+    /// ImGui for the frames of `app`, drawn into a pass on `Frame::view`: the dark style,
+    /// sizes and fonts scaled as the display asks. Make it before the first frame.
+    pub fn new(app: &App) -> Result<Imgui, gpu::Error> {
+        Imgui::with(app, app.format(), 1)
+    }
+
+    /// ImGui for the frames of `app`, drawn into passes whose colour target has this format
+    /// and this many samples a texel: a target of the game's own, as big as the frame.
+    pub fn with(app: &App, format: Format, samples: u32) -> Result<Imgui, gpu::Error> {
+        let mut made = Imgui::without_window(app.gpu(), format, samples)?;
+        match app.window() {
+            Some(window) => {
+                let mut scale = sdl3::display_content_scale(sdl3::primary_display());
+                if scale <= 0.0 {
+                    scale = 1.0;
+                }
+                let style = imgui::style();
+                style.scale_all_sizes(scale);
+                unchecked {
+                    (*style.raw()).FontScaleDpi = scale;
+                    cImGui_ImplSDL3_InitForOther(window.raw());
+                }
+                made.platform = true;
+            }
+            None => {}
+        }
+        Ok(made)
+    }
+
+    /// ImGui with no window: the program says how big the target is each frame
+    /// ([Imgui::begin_sized]) and gives ImGui its input itself (`imgui::io().add_*_event`).
+    /// It keeps no `imgui.ini`.
+    pub fn without_window(gpu: &Gpu, format: Format, samples: u32) -> Result<Imgui, gpu::Error> {
+        let shader = gpu.shader("imgui", IMGUI_WGSL)?;
+        let screen_layout = gpu.bind_layout("imgui screen", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+        let texture_layout = gpu.bind_layout("imgui texture", [LayoutEntry::texture(0, 1)].as_slice());
+        let attrs = [VertexAttr::new(0, VertexFormat::F32x2, 0), VertexAttr::new(1, VertexFormat::F32x2, 8), VertexAttr::new(2, VertexFormat::U8x4Norm, 16)];
+        let layouts = [&screen_layout, &texture_layout];
+        let buffers = [VertexLayout::new(VERTEX as u32, attrs.as_slice())];
+        let targets = [ColorTarget::blended(format, Blend::Alpha)];
+        let pipeline = gpu.pipeline(&PipelineDesc { label: "imgui", cull: Cull::None, samples, ..PipelineDesc::new(&shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })?;
+        let screen = gpu.buffer("imgui screen", BufferKind::Uniform, 32);
+        let binds = [Bind::uniform(0, &screen)];
+        let screen_group = gpu.bind_group("imgui screen", &screen_layout, binds.as_slice());
+        let linear = match format {
+            Format::Rgba8 => false,
+            Format::Bgra8 => false,
+            _ => true,
+        };
+
+        let context = imgui::create_context();
+        let io = imgui::io();
+        io.set_backend_flags(io.backend_flags() | imgui::BACKEND_FLAGS_RENDERER_HAS_TEXTURES | imgui::BACKEND_FLAGS_RENDERER_HAS_VTX_OFFSET);
+        io.set_ini_filename(None);
+        imgui::style().colors_dark();
+        Ok(Imgui {
+            context,
+            platform: false,
+            pipeline,
+            texture_layout,
+            screen,
+            screen_group,
+            smooth: gpu.sampler(&SamplerDesc::linear()),
+            blocky: gpu.sampler(&SamplerDesc::nearest()),
+            slots: Vec::new(),
+            vertices: None,
+            indices: None,
+            linear,
+            width: 0,
+            height: 0,
+            in_frame: false,
+            draws: 0,
+            pending_layout: None,
+        })
+    }
+
+    /// Starts ImGui's frame: it is given the events `app.frame()` read, and the size of the
+    /// frame. Windows and widgets are made from here to [Imgui::draw].
+    pub fn begin(&mut self, app: &App, frame: &Frame) {
+        if !self.platform {
+            self.begin_sized(frame.width(), frame.height(), frame.dt);
+            return;
+        }
+        let events = app.raw_events();
+        let mut i = 0;
+        while i < events.len() {
+            unchecked {
+                cImGui_ImplSDL3_ProcessEvent(&events[i] as *sdl3::sys::SDL_Event);
+            }
+            i += 1;
+        }
+        unchecked {
+            cImGui_ImplSDL3_NewFrame();
+        }
+        self.width = frame.width();
+        self.height = frame.height();
+        self.read_pending_layout();
+        imgui::new_frame();
+        self.in_frame = true;
+    }
+
+    /// Starts ImGui's frame for a target of `width` by `height` pixels, `dt` seconds after
+    /// the frame before: for an [Imgui] with no window.
+    pub fn begin_sized(&mut self, width: u32, height: u32, dt: f32) {
+        let io = imgui::io();
+        io.set_display_size(imgui::vec2(width as f32, height as f32));
+        io.set_delta_time(dt.max(0.0001));
+        self.width = width;
+        self.height = height;
+        self.read_pending_layout();
+        imgui::new_frame();
+        self.in_frame = true;
+    }
+
+    fn read_pending_layout(&mut self) {
+        match self.pending_layout.take() {
+            Some(ini) => imgui::load_ini_settings_from_memory(ini.as_str()),
+            None => {}
+        }
+    }
+
+    /// Arranges the windows and dock spaces as `ini` says (text [Imgui::layout] gave) from
+    /// the next [Imgui::begin]: ImGui reads its settings only between frames. A dock space
+    /// the text holds is not laid out again (`imgui::dock_node_exists` is true for it).
+    pub fn load_layout(&mut self, ini: str) {
+        self.pending_layout = Some(String::from(ini));
+    }
+
+    /// How the windows and dock spaces are arranged now: the text of an ini file, for
+    /// [Imgui::load_layout]. A program that keeps several arrangements keeps these.
+    pub fn layout(&self) -> String {
+        imgui::save_ini_settings_to_memory()
+    }
+
+    /// Writes [Imgui::layout] to the file at `path`.
+    pub fn save_layout(&self, path: str) -> Result<(), String> {
+        let ini = self.layout();
+        fs::write(path, ini.as_str().bytes()).map_err(|e| format("cannot write {}: {}", path, e))
+    }
+
+    /// Reads a layout from the file at `path`, as [Imgui::load_layout] does. False when the
+    /// file cannot be read: the program lays its dock spaces out itself then.
+    pub fn load_layout_file(&mut self, path: str) -> bool {
+        match fs::read_to_string(path) {
+            Ok(ini) => {
+                self.load_layout(ini.as_str());
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Where the central node of dock space `id` is, in pixels of the frame: the room the
+    /// docked windows leave, for the game's camera (`Camera::viewport`) when it is drawn
+    /// round them. `None` before the dock space is first submitted, or when it is shut.
+    pub fn dock_view(&self, id: u32) -> Option<Viewport> {
+        let (at, size) = imgui::dock_central_rect(id)?;
+        let io = imgui::io();
+        let display = io.display_size();
+        let (sx, sy) = if display.x > 0.0 && display.y > 0.0 { (self.width as f32 / display.x, self.height as f32 / display.y) } else { (1.0, 1.0) };
+        let left = ((at.x * sx).round() as i32).clamp(0, self.width as i32);
+        let top = ((at.y * sy).round() as i32).clamp(0, self.height as i32);
+        let right = (((at.x + size.x) * sx).round() as i32).clamp(left, self.width as i32);
+        let bottom = (((at.y + size.y) * sy).round() as i32).clamp(top, self.height as i32);
+        if right - left < 1 || bottom - top < 1 {
+            return None;
+        }
+        Some(Viewport { x: left, y: top, width: right - left, height: bottom - top })
+    }
+
+    /// Whether the pointer is over one of ImGui's windows, or held by one: the game leaves
+    /// the mouse alone then.
+    pub fn wants_mouse(&self) -> bool {
+        imgui::io().want_capture_mouse()
+    }
+
+    /// Whether a field of ImGui's is typed in: the game leaves the keys alone then.
+    pub fn wants_keyboard(&self) -> bool {
+        imgui::io().want_capture_keyboard()
+    }
+
+    /// Tells `input` what ImGui uses this frame, so that the game's actions do not also
+    /// act on it ([Input::take_mouse], [Input::take_keyboard]). Call it after
+    /// `input.update(&app)` and [Imgui::begin].
+    pub fn claim(&self, input: &mut Input) {
+        if self.wants_mouse() {
+            input.take_mouse();
+        }
+        if self.wants_keyboard() {
+            input.take_keyboard();
+        }
+    }
+
+    /// Makes a texture of the game known to ImGui, to be shown with [image]: read smoothly
+    /// (`Filter::Linear`) or texel by texel. It is shown as it is sampled, which suits
+    /// targets that take linear light.
+    pub fn texture(&mut self, gpu: &Gpu, view: &TextureView, filter: Filter) -> Image {
+        let group = self.group_of(gpu, view, filter);
+        Image { id: self.keep(Slot { own: None, group }) }
+    }
+
+    /// Makes ImGui forget a texture of the game: nothing may show it afterwards.
+    pub fn forget(&mut self, image: Image) {
+        self.release(image.id);
+    }
+
+    /// How many textures ImGui draws with now: its own and the game's.
+    pub fn texture_count(&self) -> usize {
+        let mut count = 0;
+        for slot in self.slots.iter() {
+            if slot.is_some() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// How many draws the last [Imgui::draw] made.
+    pub fn draw_count(&self) -> u32 {
+        self.draws
+    }
+
+    /// Ends ImGui's frame without drawing it, for a frame that is not shown.
+    pub fn skip(&mut self) {
+        if self.in_frame {
+            imgui::end_frame();
+            self.in_frame = false;
+        }
+    }
+
+    /// Ends ImGui's frame and draws it into `pass`, over what is there. The pass has one
+    /// colour target, of the format and samples the [Imgui] was made for and the size of
+    /// the frame, and no depth target; afterwards its scissor is the whole target.
+    pub fn draw(&mut self, gpu: &Gpu, pass: &RenderPass) {
+        if !self.in_frame {
+            return;
+        }
+        self.in_frame = false;
+        self.draws = 0;
+        imgui::render();
+        let data = imgui::draw_data();
+        if data.is_null() {
+            return;
+        }
+        unchecked {
+            if !(*data).Valid {
+                return;
+            }
+            self.update_textures(gpu, (*data).Textures);
+            let (size, origin, scale) = ((*data).DisplaySize, (*data).DisplayPos, (*data).FramebufferScale);
+            if size.x <= 0.0 || size.y <= 0.0 || (*data).TotalVtxCount <= 0 || (*data).TotalIdxCount <= 0 {
+                return;
+            }
+
+            // every list's vertices and indices, one after the other
+            let lists = (*data).CmdLists;
+            let mut vertex_bytes: Vec<u8> = Vec::with_capacity((*data).TotalVtxCount as usize * VERTEX);
+            let mut index_bytes: Vec<u8> = Vec::with_capacity((*data).TotalIdxCount as usize * 2 + 2);
+            let mut n = 0;
+            while n < lists.Size as usize {
+                let list = *lists.Data.add(n);
+                vertex_bytes.extend_from_slice(slice_from_raw((*list).VtxBuffer.Data as *u8, (*list).VtxBuffer.Size as usize * VERTEX));
+                index_bytes.extend_from_slice(slice_from_raw((*list).IdxBuffer.Data as *u8, (*list).IdxBuffer.Size as usize * 2));
+                n += 1;
+            }
+            // buffers are written four bytes at a time
+            while index_bytes.len() % 4 != 0 {
+                index_bytes.push(0);
+            }
+            let fits = match &self.vertices {
+                Some(buffer) => buffer.size() >= vertex_bytes.len() as u64,
+                None => false,
+            };
+            if !fits {
+                self.vertices = Some(gpu.buffer("imgui vertices", BufferKind::Vertex, (vertex_bytes.len() as u64 * 2).max(65536)));
+            }
+            let fits = match &self.indices {
+                Some(buffer) => buffer.size() >= index_bytes.len() as u64,
+                None => false,
+            };
+            if !fits {
+                self.indices = Some(gpu.buffer("imgui indices", BufferKind::Index, (index_bytes.len() as u64 * 2).max(32768)));
+            }
+            let (vertices, indices) = match (&self.vertices, &self.indices) {
+                (Some(vertices), Some(indices)) => (vertices, indices),
+                _ => return,
+            };
+            gpu.write_buffer(vertices, 0, vertex_bytes.as_slice());
+            gpu.write_buffer(indices, 0, index_bytes.as_slice());
+
+            let (sx, sy) = (2.0 / size.x, -2.0 / size.y);
+            let screen = [sx, sy, -1.0 - origin.x * sx, 1.0 - origin.y * sy, if self.linear { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+            gpu.write_buffer(&self.screen, 0, gpu::bytes_of(screen.as_slice()));
+
+            pass.pipeline(&self.pipeline);
+            pass.bind(0, &self.screen_group);
+            pass.indices(indices, IndexFormat::U16);
+            // nothing is cut to more than the target has
+            let (most_x, most_y) = ((size.x * scale.x).min(self.width as f32), (size.y * scale.y).min(self.height as f32));
+            let mut bound = 0u64;
+            let (mut vertex_base, mut index_base) = (0usize, 0usize);
+            let mut draws = 0u32;
+            n = 0;
+            while n < lists.Size as usize {
+                let list = *lists.Data.add(n);
+                let commands = (*list).CmdBuffer;
+                let mut placed = usize::MAX;
+                let mut c = 0;
+                while c < commands.Size as usize {
+                    let command = *commands.Data.add(c);
+                    c += 1;
+                    // a command with nothing to draw is a callback: none are honoured
+                    if command.ElemCount == 0 {
+                        continue;
+                    }
+                    let clip = command.ClipRect;
+                    let (x0, y0) = (((clip.x - origin.x) * scale.x).max(0.0), ((clip.y - origin.y) * scale.y).max(0.0));
+                    let (x1, y1) = (((clip.z - origin.x) * scale.x).min(most_x), ((clip.w - origin.y) * scale.y).min(most_y));
+                    let (left, top, right, bottom) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
+                    if x1 <= x0 || y1 <= y0 || right <= left || bottom <= top {
+                        continue;
+                    }
+                    let reference = command.TexRef;
+                    let id = if reference._TexData.is_null() { reference._TexID } else { (*reference._TexData).TexID };
+                    if id != bound {
+                        match self.slot(id) {
+                            Some(slot) => pass.bind(1, &slot.group),
+                            None => continue,
+                        }
+                        bound = id;
+                    }
+                    let first = vertex_base + command.VtxOffset as usize;
+                    if first != placed {
+                        pass.vertices_from(0, vertices, (first * VERTEX) as u64);
+                        placed = first;
+                    }
+                    pass.scissor(left, top, right - left, bottom - top);
+                    pass.draw_indexed_from((index_base + command.IdxOffset as usize) as u32, command.ElemCount, 1);
+                    draws += 1;
+                }
+                vertex_base += (*list).VtxBuffer.Size as usize;
+                index_base += (*list).IdxBuffer.Size as usize;
+                n += 1;
+            }
+            pass.scissor(0, 0, self.width, self.height);
+            self.draws = draws;
+        }
+    }
+
+    fn slot(&self, id: u64) -> Option<&Slot> {
+        if id == 0 || id as usize > self.slots.len() {
+            return None;
+        }
+        self.slots[id as usize - 1].as_ref()
+    }
+
+    /// Keeps a texture's binding, giving the number ImGui knows it by: never 0.
+    fn keep(&mut self, slot: Slot) -> u64 {
+        let mut i = 0;
+        while i < self.slots.len() {
+            if self.slots[i].is_none() {
+                self.slots[i] = Some(slot);
+                return i as u64 + 1;
+            }
+            i += 1;
+        }
+        self.slots.push(Some(slot));
+        self.slots.len() as u64
+    }
+
+    fn release(&mut self, id: u64) {
+        if id != 0 && id as usize <= self.slots.len() {
+            self.slots[id as usize - 1] = None;
+        }
+    }
+
+    fn group_of(&self, gpu: &Gpu, view: &TextureView, filter: Filter) -> BindGroup {
+        let sampler = match filter {
+            Filter::Nearest => &self.blocky,
+            _ => &self.smooth,
+        };
+        let binds = [Bind::texture(0, view, 1, sampler)];
+        gpu.bind_group("imgui texture", &self.texture_layout, binds.as_slice())
+    }
+
+    /// Does what ImGui asks for its own textures: makes them, writes the parts that
+    /// changed (glyphs are added as they are first shown), lets them go.
+    fn update_textures(&mut self, gpu: &Gpu, list: *sys::ImVector_ImTextureDataPtr) {
+        if list.is_null() {
+            return;
+        }
+        unchecked {
+            let count = (*list).Size as usize;
+            let mut i = 0;
+            while i < count {
+                let texture = *(*list).Data.add(i);
+                if (*texture).Status != imgui::TEXTURE_STATUS_OK {
+                    self.update_texture(gpu, texture);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    fn update_texture(&mut self, gpu: &Gpu, texture: *sys::ImTextureData) {
+        unchecked {
+            let status = (*texture).Status;
+            if status == imgui::TEXTURE_STATUS_WANT_CREATE {
+                let (width, height) = ((*texture).Width as u32, (*texture).Height as u32);
+                let texels = texels_of(texture, 0, 0, width, height);
+                let made = gpu.texture_from_rgba("imgui", width, height, texels.as_slice(), false, false);
+                let group = self.group_of(gpu, made.view(), Filter::Linear);
+                let id = self.keep(Slot { own: Some(made), group });
+                sys::ImTextureData_SetTexID(texture, id);
+                sys::ImTextureData_SetStatus(texture, imgui::TEXTURE_STATUS_OK);
+            } else if status == imgui::TEXTURE_STATUS_WANT_UPDATES {
+                let part = (*texture).UpdateRect;
+                let texels = texels_of(texture, part.x as u32, part.y as u32, part.w as u32, part.h as u32);
+                match self.slot((*texture).TexID) {
+                    Some(slot) => match &slot.own {
+                        Some(own) => gpu.write_texture_part(own, 0, 0, part.x as u32, part.y as u32, part.w as u32, part.h as u32, texels.as_slice()),
+                        None => {}
+                    },
+                    None => {}
+                }
+                sys::ImTextureData_SetStatus(texture, imgui::TEXTURE_STATUS_OK);
+            } else if status == imgui::TEXTURE_STATUS_WANT_DESTROY && (*texture).UnusedFrames > 0 {
+                self.release((*texture).TexID);
+                sys::ImTextureData_SetTexID(texture, 0);
+                sys::ImTextureData_SetStatus(texture, imgui::TEXTURE_STATUS_DESTROYED);
+            }
+        }
+    }
+}
+
+/// A part of one of ImGui's textures as RGBA bytes, row after row.
+fn texels_of(texture: *sys::ImTextureData, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::with_capacity((width * height * 4) as usize);
+    unchecked {
+        let each = (*texture).BytesPerPixel as usize;
+        let mut row = 0;
+        while row < height {
+            let from = slice_from_raw(sys::ImTextureData_GetPixelsAt(texture, x as i32, (y + row) as i32), width as usize * each);
+            if each == 4 {
+                texels.extend_from_slice(from);
+            } else {
+                // only how much there is of white
+                for alpha in from.iter() {
+                    texels.push(255);
+                    texels.push(255);
+                    texels.push(255);
+                    texels.push(*alpha);
+                }
+            }
+            row += 1;
+        }
+    }
+    texels
+}
+
+impl Drop for Imgui {
+    fn drop(&mut self) {
+        unchecked {
+            // ImGui is told that its textures are gone, as it asks of what draws it
+            let textures = (*sys::ImGui_GetPlatformIO()).Textures;
+            let mut i = 0;
+            while i < textures.Size as usize {
+                let texture = *textures.Data.add(i);
+                if (*texture).RefCount == 1 {
+                    sys::ImTextureData_SetTexID(texture, 0);
+                    sys::ImTextureData_SetStatus(texture, imgui::TEXTURE_STATUS_DESTROYED);
+                }
+                i += 1;
+            }
+            if self.platform {
+                cImGui_ImplSDL3_Shutdown();
+            }
+        }
+        let io = imgui::io();
+        let ours = imgui::BACKEND_FLAGS_RENDERER_HAS_TEXTURES | imgui::BACKEND_FLAGS_RENDERER_HAS_VTX_OFFSET;
+        io.set_backend_flags(io.backend_flags() - (io.backend_flags() & ours));
+        self.context.destroy();
+    }
+}

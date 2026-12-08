@@ -1,0 +1,311 @@
+//! Ledger: a small expense tracker built on the libui package.
+//!
+//! A form adds expenses, a table lists them, and a chart the program draws itself totals
+//! them by category. The File menu saves the list as a CSV file and loads it back.
+
+use libui;
+use libui::{Area, AreaDrawParams, AreaHandler, Attribute, AttributedString, Brush, Button};
+use libui::{Combobox, Entry, FontDescriptor, Form, Group, Label, Menu, Path, Spinbox};
+use libui::{StrokeParams, Table, TableModel, TableModelHandler, TableValue, TextLayout, Window};
+
+#[cfg(os = "macos")]
+const FONT_FAMILY: str = "Helvetica";
+
+#[cfg(os = "linux")]
+const FONT_FAMILY: str = "Sans";
+
+#[cfg(os = "windows")]
+const FONT_FAMILY: str = "Segoe UI";
+
+fn category_name(category: i32) -> str {
+    match category {
+        0 => "Food",
+        1 => "Travel",
+        2 => "Home",
+        _ => "Other",
+    }
+}
+
+fn category_brush(category: i32) -> Brush {
+    match category {
+        0 => Brush::solid(0.90, 0.49, 0.13, 1.0),
+        1 => Brush::solid(0.16, 0.50, 0.73, 1.0),
+        2 => Brush::solid(0.15, 0.68, 0.38, 1.0),
+        _ => Brush::solid(0.56, 0.27, 0.68, 1.0),
+    }
+}
+
+/// The controls the program reads and updates after it has built the window.
+#[copy]
+struct Ui {
+    window: Window,
+    description: Entry,
+    amount: Spinbox,
+    category: Combobox,
+    model: TableModel,
+    chart: Area,
+    status: Label,
+}
+
+/// Bring the chart and the status line up to date with the data.
+fn refresh(ledger: &Ledger, ui: Ui) {
+    ui.chart.queue_redraw_all();
+    let status = format("{} expenses, {} in total", ledger.expenses.len(), ledger.total());
+    ui.status.set_text(status.as_str());
+}
+
+/// Add an expense to the data and tell the table, which then asks for the new row.
+fn insert(ledger: &mut Ledger, ui: Ui, expense: Expense) {
+    ledger.expenses.push(expense);
+    ui.model.row_inserted(ledger.expenses.len() as i32 - 1);
+}
+
+fn add_from_form(ledger: &mut Ledger, ui: Ui) {
+    let description = ui.description.text();
+    if description.as_str().trim().is_empty() {
+        libui::msg_box(ui.window, "Nothing to add", "Describe the expense first.");
+        return;
+    }
+    let expense = Expense {
+        description: description,
+        amount: ui.amount.value(),
+        category: ui.category.selected(),
+    };
+    insert(ledger, ui, expense);
+    ui.description.set_text("");
+    refresh(ledger, ui);
+}
+
+fn remove_last(ledger: &mut Ledger, ui: Ui) {
+    if ledger.expenses.is_empty() {
+        return;
+    }
+    ledger.expenses.pop();
+    ui.model.row_deleted(ledger.expenses.len() as i32);
+    refresh(ledger, ui);
+}
+
+fn load(ledger: &mut Ledger, ui: Ui, path: str) {
+    let mut loaded = match Ledger::open(path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            libui::msg_box_error(ui.window, "Could not open the file", format("{}", error).as_str());
+            return;
+        }
+    };
+    while !ledger.expenses.is_empty() {
+        ledger.expenses.pop();
+        ui.model.row_deleted(ledger.expenses.len() as i32);
+    }
+    loaded.expenses.reverse();
+    while let Some(expense) = loaded.expenses.pop() {
+        insert(ledger, ui, expense);
+    }
+    refresh(ledger, ui);
+}
+
+fn save(ledger: &Ledger, ui: Ui, path: str) {
+    if let Err(error) = ledger.save(path) {
+        libui::msg_box_error(ui.window, "Could not save the file", format("{}", error).as_str());
+    }
+}
+
+/// What the table shows at a row and a column of the model.
+fn cell(ledger: &Ledger, row: i32, column: i32) -> TableValue {
+    let expense = &ledger.expenses[row as usize];
+    match column {
+        0 => TableValue::new_string(expense.description.as_str()),
+        1 => TableValue::new_string(category_name(expense.category)),
+        _ => TableValue::new_string(format("{}", expense.amount).as_str()),
+    }
+}
+
+/// Draw one bar per category, as tall as its share of the largest total, with the category
+/// and its total underneath.
+fn draw_chart(ledger: &Ledger, params: AreaDrawParams) {
+    let context = params.context;
+    let width = params.area_width;
+    let height = params.area_height;
+
+    let paper = Brush::solid(0.97, 0.97, 0.96, 1.0);
+    let background = Path::new(libui::FILL_WINDING);
+    background.add_rectangle(0.0, 0.0, width, height);
+    background.end();
+    context.fill(background, &paper);
+    background.free();
+
+    let mut highest = 1;
+    for category in 0..CATEGORY_COUNT {
+        let total = ledger.total_of(category);
+        if total > highest {
+            highest = total;
+        }
+    }
+
+    let font = FontDescriptor::new(FONT_FAMILY, 11.0);
+    let slot = width / CATEGORY_COUNT as f64;
+    let top = 12.0;
+    let caption_height = 36.0;
+    let room = height - top - caption_height;
+    if room <= 0.0 {
+        return;
+    }
+    for category in 0..CATEGORY_COUNT {
+        let total = ledger.total_of(category);
+        let left = slot * category as f64;
+        if total > 0 {
+            let bar_height = room * total as f64 / highest as f64;
+            let brush = category_brush(category);
+            let bar = Path::new(libui::FILL_WINDING);
+            bar.add_rectangle(left + slot * 0.2, top + room - bar_height, slot * 0.6, bar_height);
+            bar.end();
+            context.fill(bar, &brush);
+            bar.free();
+        }
+
+        let caption = AttributedString::new(format("{}\n{}", category_name(category), total).as_str());
+        caption.set_attribute(Attribute::new_color(0.2, 0.2, 0.2, 1.0), 0, caption.len());
+        let layout = TextLayout::new(caption, &font, slot, libui::TEXT_ALIGN_CENTER);
+        // a layout is as wide as its longest line: centre it in the slot ourselves
+        let (caption_width, _) = layout.extents();
+        context.text(layout, left + (slot - caption_width) / 2.0, top + room + 4.0);
+        layout.free();
+        caption.free();
+    }
+
+    let ink = Brush::solid(0.4, 0.4, 0.4, 1.0);
+    let line = StrokeParams::new(1.0);
+    let baseline = Path::new(libui::FILL_WINDING);
+    baseline.new_figure(0.0, top + room + 0.5);
+    baseline.line_to(width, top + room + 0.5);
+    baseline.end();
+    context.stroke(baseline, &ink, &line);
+    baseline.free();
+}
+
+fn main() {
+    libui::init().unwrap();
+
+    // Everything below shares the data through this reference, which stays valid because
+    // `main` does not return before the event loop does.
+    let mut ledger = Ledger { expenses: Vec::new() };
+    let data = &mut ledger;
+
+    // menus come first: the menu bar is final once a window exists
+    let file_menu = Menu::new("File");
+    let open_item = file_menu.append_item("Open...");
+    let save_item = file_menu.append_item("Save As...");
+    file_menu.append_quit_item();
+
+    let window = Window::new("Ledger", 720, 520, true);
+    window.set_margined(true);
+
+    // the form
+    let description = Entry::new();
+    let amount = Spinbox::new(1, 100000);
+    amount.set_value(10);
+    let category = Combobox::new();
+    for index in 0..CATEGORY_COUNT {
+        category.append(category_name(index));
+    }
+    category.set_selected(0);
+    let form = Form::new();
+    form.set_padded(true);
+    form.append("Description", description.control(), false);
+    form.append("Amount", amount.control(), false);
+    form.append("Category", category.control(), false);
+
+    let add = Button::new("Add");
+    let remove = Button::new("Remove last");
+    let buttons = libui::Box::horizontal();
+    buttons.set_padded(true);
+    buttons.append(add.control(), false);
+    buttons.append(remove.control(), false);
+
+    let entry_column = libui::Box::vertical();
+    entry_column.set_padded(true);
+    entry_column.append(form.control(), false);
+    entry_column.append(buttons.control(), false);
+    let entry_group = Group::new("New expense");
+    entry_group.set_margined(true);
+    entry_group.set_child(entry_column.control());
+
+    // the chart
+    let chart = Area::new(AreaHandler::new(|_area, params| draw_chart(data, params)));
+
+    // the table: three text columns over the data, the first of which can be edited
+    let mut columns: Vec<u32> = Vec::new();
+    columns.push(libui::TABLE_VALUE_STRING);
+    columns.push(libui::TABLE_VALUE_STRING);
+    columns.push(libui::TABLE_VALUE_STRING);
+    let handler = TableModelHandler::new(
+        columns,
+        || -> i32 { data.expenses.len() as i32 },
+        |row, column| -> TableValue { cell(data, row, column) },
+    );
+    let model = TableModel::new(handler.on_set_cell_value(|row, column, value| {
+        if let Some(value) = value {
+            if column == 0 {
+                data.expenses[row as usize].description = value.string();
+            }
+        }
+    }));
+    let table = Table::new(model, -1);
+    table.append_text_column("Description", 0, libui::TABLE_COLUMN_ALWAYS_EDITABLE, -1);
+    table.append_text_column("Category", 1, libui::TABLE_COLUMN_NEVER_EDITABLE, -1);
+    table.append_text_column("Amount", 2, libui::TABLE_COLUMN_NEVER_EDITABLE, -1);
+
+    // the layout
+    let status = Label::new("");
+    let top = libui::Box::horizontal();
+    top.set_padded(true);
+    top.append(entry_group.control(), false);
+    top.append(chart.control(), true);
+    let content = libui::Box::vertical();
+    content.set_padded(true);
+    content.append(top.control(), true);
+    content.append(table.control(), true);
+    content.append(status.control(), false);
+    window.set_child(content.control());
+
+    let ui = Ui {
+        window: window,
+        description: description,
+        amount: amount,
+        category: category,
+        model: model,
+        chart: chart,
+        status: status,
+    };
+
+    // what the controls do
+    add.on_clicked(|| add_from_form(data, ui));
+    remove.on_clicked(|| remove_last(data, ui));
+    open_item.on_clicked(|_window| {
+        if let Some(path) = libui::open_file(ui.window) {
+            load(data, ui, path.as_str());
+        }
+    });
+    save_item.on_clicked(|_window| {
+        if let Some(path) = libui::save_file(ui.window) {
+            save(data, ui, path.as_str());
+        }
+    });
+    window.on_closing(|| -> bool {
+        libui::quit();
+        true
+    });
+    libui::on_should_quit(|| -> bool {
+        window.destroy();
+        true
+    });
+
+    // something to look at
+    insert(data, ui, Expense { description: String::from("Groceries"), amount: 64, category: 0 });
+    insert(data, ui, Expense { description: String::from("Train to the coast"), amount: 38, category: 1 });
+    insert(data, ui, Expense { description: String::from("Light bulbs"), amount: 12, category: 2 });
+    refresh(data, ui);
+
+    window.show();
+    libui::run();
+}

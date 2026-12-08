@@ -1,0 +1,214 @@
+// Steering a menu: the focus stepped with navigation made by hand, and navigation read
+// from an input and gamepad snapshots fed by hand.
+
+use core::math3d::Vec2;
+use ebegine::input::{Input, KEY_A, KEY_BACKSPACE, KEY_D, KEY_DOWN, KEY_ENTER, KEY_ESCAPE, KEY_S, KEY_SPACE, KEY_UP, KEY_W, PAD_AXES, PAD_AXIS_LEFT_X, PAD_AXIS_LEFT_Y, PAD_BUTTONS, PAD_BUTTON_LEFT_FACE_DOWN, PAD_BUTTON_LEFT_FACE_LEFT, PAD_BUTTON_RIGHT_FACE_DOWN, PAD_BUTTON_RIGHT_FACE_RIGHT, PadKind, PadSnapshot};
+use ebegine::ui::{Focus, Nav};
+
+/// A step down, up, left or right asked for outright.
+fn nav_step(dx: i32, dy: i32) -> Nav {
+    Nav { dx, dy, ..Nav::none() }
+}
+
+/// A stick held at `x`, `y`.
+fn nav_stick(x: f32, y: f32) -> Nav {
+    Nav { stick: Vec2::new(x, y), ..Nav::none() }
+}
+
+/// A pad with nothing pressed and its sticks in the middle.
+fn nav_pad() -> PadSnapshot {
+    PadSnapshot { id: 1, name: String::from("test pad"), vendor: None, product: None, kind: PadKind::Unknown, down: [false; PAD_BUTTONS], pressed: [false; PAD_BUTTONS], axes: [0.0; PAD_AXES], gyro: None, accel: None, touches: Vec::new() }
+}
+
+#[test]
+fn the_focus_steps_through_a_column_and_wraps() {
+    let mut focus = Focus::new();
+    assert((focus.index, focus.chosen, focus.back) == (0, -1, false));
+    focus.update(&Nav::none(), 3, 0.5);
+    assert_eq((focus.index, focus.count, focus.moved), (0, 3, 0.5));
+    focus.update(&nav_step(0, 1), 3, 0.1);
+    assert_eq((focus.index, focus.moved), (1, 0.0));
+    assert(focus.is(1) && !focus.is(0));
+    focus.update(&nav_step(0, 1), 3, 0.1);
+    focus.update(&nav_step(0, 1), 3, 0.1);
+    assert_eq(focus.index, 0);
+    focus.update(&nav_step(0, -1), 3, 0.1);
+    assert_eq(focus.index, 2);
+    // left and right mean nothing in a column
+    focus.update(&nav_step(1, 0), 3, 0.1);
+    assert_eq(focus.index, 2);
+    // a column that got shorter keeps the focus inside it, and an empty one is left alone
+    focus.update(&Nav::none(), 2, 0.1);
+    assert_eq(focus.index, 1);
+    focus.update(&nav_step(0, 1), 0, 0.1);
+    assert_eq((focus.index, focus.count), (1, 0));
+}
+
+#[test]
+fn choosing_and_going_back_last_one_frame() {
+    let mut focus = Focus::new();
+    focus.set(2);
+    focus.update(&Nav { choose: true, ..Nav::none() }, 4, 0.1);
+    assert_eq((focus.chosen, focus.back), (2, false));
+    focus.update(&Nav { back: true, ..Nav::none() }, 4, 0.1);
+    assert_eq((focus.chosen, focus.back), (-1, true));
+    focus.update(&Nav::none(), 4, 0.1);
+    assert_eq((focus.chosen, focus.back), (-1, false));
+    // a step and a choice in one frame choose where the step went
+    focus.update(&Nav { dy: 1, choose: true, ..Nav::none() }, 4, 0.1);
+    assert_eq((focus.index, focus.chosen), (3, 3));
+    // going back is heard even when there is nothing to choose from
+    focus.update(&Nav { back: true, choose: true, ..Nav::none() }, 0, 0.1);
+    assert_eq((focus.chosen, focus.back), (-1, true));
+}
+
+#[test]
+fn the_focus_steps_through_a_grid_by_rows_and_along_them() {
+    // seven buttons in rows of three: 0 1 2 / 3 4 5 / 6
+    let mut focus = Focus::new();
+    focus.update_grid(&nav_step(1, 0), 3, 7, 0.1);
+    focus.update_grid(&nav_step(1, 0), 3, 7, 0.1);
+    assert_eq(focus.index, 2);
+    focus.update_grid(&nav_step(1, 0), 3, 7, 0.1);
+    assert_eq(focus.index, 0);
+    focus.update_grid(&nav_step(-1, 0), 3, 7, 0.1);
+    assert_eq(focus.index, 2);
+    focus.update_grid(&nav_step(0, 1), 3, 7, 0.1);
+    assert_eq(focus.index, 5);
+    // the last row is short: down from the third column lands on its last button
+    focus.update_grid(&nav_step(0, 1), 3, 7, 0.1);
+    assert_eq(focus.index, 6);
+    // and that row is one button wide
+    focus.update_grid(&nav_step(1, 0), 3, 7, 0.1);
+    assert_eq(focus.index, 6);
+    focus.update_grid(&nav_step(0, 1), 3, 7, 0.1);
+    assert_eq(focus.index, 0);
+    focus.update_grid(&nav_step(0, -1), 3, 7, 0.1);
+    assert_eq(focus.index, 6);
+}
+
+#[test]
+fn a_stick_held_over_moves_at_once_and_then_again_and_again() {
+    let mut focus = Focus::new();
+    focus.update(&Nav::none(), 10, 0.1);
+    // a stick pushed less than half way does nothing
+    focus.update(&nav_stick(0.0, 0.4), 10, 0.1);
+    assert_eq(focus.index, 0);
+    // held down: at once, after 0.35 seconds, then every 0.18
+    let mut seen: Vec<i32> = Vec::new();
+    for _ in 0..7 {
+        focus.update(&nav_stick(0.1, 0.9), 10, 0.1);
+        seen.push(focus.index);
+    }
+    assert_eq(seen[0], 1);
+    assert_eq(seen[3], 1);
+    assert_eq(seen[4], 2);
+    assert_eq(seen[5], 2);
+    assert_eq(seen[6], 3);
+    // let go and pushed again: at once again
+    focus.update(&Nav::none(), 10, 0.1);
+    focus.update(&nav_stick(0.0, -1.0), 10, 0.1);
+    assert_eq(focus.index, 2);
+    // the stick moves along the axis it is pushed furthest on
+    let mut grid = Focus::new();
+    grid.update_grid(&Nav::none(), 3, 9, 0.1);
+    grid.update_grid(&nav_stick(0.9, 0.6), 3, 9, 0.1);
+    assert_eq(grid.index, 1);
+    // a key in the same frame as the stick's repeat is still one step
+    let mut both = Focus::new();
+    both.update(&Nav::none(), 10, 0.1);
+    both.update(&Nav { dy: 1, stick: Vec2::new(0.0, 1.0), ..Nav::none() }, 10, 0.1);
+    assert_eq(both.index, 1);
+}
+
+#[test]
+fn navigation_is_read_from_the_keys() {
+    let none: Vec<PadSnapshot> = Vec::new();
+    let mut input = Input::new();
+    input.begin_frame(64, 64, 1.0);
+    let rest = Nav::read(&input, none.as_slice());
+    assert((rest.dx, rest.dy, rest.choose, rest.back) == (0, 0, false, false));
+    assert_eq(rest.stick, Vec2::new(0.0, 0.0));
+
+    input.inject_key(KEY_DOWN, true);
+    input.inject_key(KEY_D, true);
+    let pressed = Nav::read(&input, none.as_slice());
+    assert_eq((pressed.dx, pressed.dy), (1, 1));
+    // a key that stays held asks once
+    input.begin_frame(64, 64, 1.0);
+    let held = Nav::read(&input, none.as_slice());
+    assert_eq((held.dx, held.dy), (0, 0));
+    input.inject_key(KEY_DOWN, false);
+    input.inject_key(KEY_D, false);
+
+    input.begin_frame(64, 64, 1.0);
+    input.inject_key(KEY_W, true);
+    input.inject_key(KEY_A, true);
+    input.inject_key(KEY_ENTER, true);
+    let up = Nav::read(&input, none.as_slice());
+    assert((up.dx, up.dy, up.choose, up.back) == (-1, -1, true, false));
+    input.inject_key(KEY_W, false);
+    input.inject_key(KEY_A, false);
+    input.inject_key(KEY_ENTER, false);
+
+    // opposite keys in one frame cancel out; two for the same way are one step
+    input.begin_frame(64, 64, 1.0);
+    input.begin_frame(64, 64, 1.0);
+    input.inject_key(KEY_UP, true);
+    input.inject_key(KEY_S, true);
+    input.inject_key(KEY_ESCAPE, true);
+    input.inject_key(KEY_SPACE, true);
+    let mixed = Nav::read(&input, none.as_slice());
+    assert((mixed.dy, mixed.choose, mixed.back) == (0, true, true));
+    input.inject_key(KEY_UP, false);
+    input.inject_key(KEY_S, false);
+    input.inject_key(KEY_ESCAPE, false);
+    input.inject_key(KEY_SPACE, false);
+    input.begin_frame(64, 64, 1.0);
+    input.begin_frame(64, 64, 1.0);
+    input.inject_key(KEY_UP, true);
+    input.inject_key(KEY_W, true);
+    input.inject_key(KEY_BACKSPACE, true);
+    let twice = Nav::read(&input, none.as_slice());
+    assert((twice.dy, twice.choose, twice.back) == (-1, false, true));
+}
+
+#[test]
+fn navigation_is_read_from_every_gamepad() {
+    let mut input = Input::new();
+    input.begin_frame(64, 64, 1.0);
+    let mut first = nav_pad();
+    first.pressed[PAD_BUTTON_LEFT_FACE_DOWN as usize] = true;
+    first.axes[PAD_AXIS_LEFT_Y as usize] = 0.2;
+    first.axes[PAD_AXIS_LEFT_X as usize] = -0.7;
+    let mut second = nav_pad();
+    second.pressed[PAD_BUTTON_LEFT_FACE_LEFT as usize] = true;
+    second.pressed[PAD_BUTTON_RIGHT_FACE_DOWN as usize] = true;
+    second.axes[PAD_AXIS_LEFT_Y as usize] = -0.9;
+    second.axes[PAD_AXIS_LEFT_X as usize] = 0.3;
+    let mut pads: Vec<PadSnapshot> = Vec::new();
+    pads.push(first);
+    pads.push(second);
+    let nav = Nav::read(&input, pads.as_slice());
+    assert((nav.dx, nav.dy, nav.choose, nav.back) == (-1, 1, true, false));
+    // each axis is that of the stick pushed furthest along it
+    assert_eq(nav.stick, Vec2::new(-0.7, -0.9));
+
+    let mut third = nav_pad();
+    third.pressed[PAD_BUTTON_RIGHT_FACE_RIGHT as usize] = true;
+    // a button that is only held asks for nothing
+    third.down[PAD_BUTTON_LEFT_FACE_DOWN as usize] = true;
+    let mut one: Vec<PadSnapshot> = Vec::new();
+    one.push(third);
+    let back = Nav::read(&input, one.as_slice());
+    assert((back.dx, back.dy, back.choose, back.back) == (0, 0, false, true));
+
+    // what Nav::read gives steers a focus: the d-pad's step down and the choice
+    let mut focus = Focus::new();
+    focus.update(&Nav { stick: Vec2::ZERO, ..nav }, 3, 0.1);
+    assert_eq((focus.index, focus.chosen), (1, 1));
+    // with the stick, which is held up, the two cancel out
+    let mut held = Focus::new();
+    held.update(&nav, 3, 0.1);
+    assert_eq((held.index, held.chosen), (0, 0));
+}

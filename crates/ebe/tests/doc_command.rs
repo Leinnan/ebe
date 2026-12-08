@@ -232,11 +232,86 @@ fn doc_writes_json_and_markdown_too() {
     assert_eq!(out.status.code(), Some(1));
     // told once, though both formats met it
     assert_eq!(stderr(&out).matches("warning: the link").count(), 1, "{}", stderr(&out));
-    assert!(stderr(&out).contains("1 link(s) in doc comments name nothing"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("1 warning(s) about doc comments"), "{}", stderr(&out));
 
     let out = p.ebe(&["doc", "--serve", "--format", "json"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("HTML pages only"), "{}", stderr(&out));
+}
+
+#[test]
+fn doc_comments_show_regions_of_example_files() {
+    let p = Project::new("snippets");
+    p.write("examples/blink.ebe", "//! Blinks.\nuse demo::open;\n\nfn main() {\n    // region: open\n    let w = open();\n    // endregion\n    println(\"{}\", w);\n}\n");
+    p.write("src/main.ebe", "/// Opens a window.\n///\n/// ```ebe file=\"examples/blink.ebe\" region=\"open\"\n/// ```\npub fn open() -> i32 { 1 }\n\nfn main() {}\n");
+    let out = p.ebe(&["doc", "--format", "markdown", "--format", "html", "--out", "d", "--deny-warnings"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let md = p.read("d/markdown/index.md");
+    assert!(md.contains("```ebe\nlet w = open();\n```\n\nFrom [`examples/blink.ebe`](example.blink.md)."), "{md}");
+    let html = p.read("d/html/index.html");
+    assert!(
+        html.contains("<p class=\"snippet-from\">from <a href=\"examples/blink.html\"><code>examples/blink.ebe</code></a></p>"),
+        "{html}"
+    );
+    assert!(!html.contains("region"), "{html}");
+    // the block is not a doc test: the example file is tested as itself
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(stdout(&out).contains("running 0 tests"), "{}{}", stdout(&out), stderr(&out));
+
+    // a region that is not there is a warning, and with `--deny-warnings` a failure
+    p.write("src/main.ebe", "/// ```ebe file=\"examples/blink.ebe\" region=\"shut\"\n/// ```\npub fn open() -> i32 { 1 }\n\nfn main() {}\n");
+    let out = p.ebe(&["doc", "--format", "json", "--out", "j", "--deny-warnings"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("warning: the example file `examples/blink.ebe` has no region `shut`"), "{}", stderr(&out));
+}
+
+#[test]
+fn every_example_has_a_page_in_the_docs() {
+    let p = Project::new("example-pages");
+    p.write("src/main.ebe", "/// Opens a window.\npub fn open() -> i32 { 1 }\n\nfn main() {}\n");
+    p.write(
+        "examples/blink.ebe",
+        "//! Blinks: see [open].\nuse demo::open;\n\nfn main() {\n    // region: open\n    let w = open();\n    // endregion\n    println(\"{}\", w);\n}\n\n// Output:\n// 1\n",
+    );
+    p.write("examples/garden/main.ebe", "//! Grows a garden.\nuse beds::Bed;\n\nfn main() {\n    let b = Bed { rows: 2 };\n    println(\"{}\", b.rows);\n}\n");
+    p.write("examples/garden/beds/beds.ebe", "pub struct Bed {\n    pub rows: i32,\n}\n");
+    let out = p.ebe(&["doc", "--format", "html", "--format", "markdown", "--format", "json", "--out", "d", "--deny-warnings"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // the package's page lists them, with the command that runs each
+    let index = p.read("d/html/index.html");
+    assert!(index.contains("<h2 id=\"examples\">Examples</h2>"), "{index}");
+    assert!(index.contains("<a href=\"examples/blink.html\">blink</a></td><td>Blinks: see open.<code class=\"command\">"), "{index}");
+    assert!(index.contains("<code class=\"command\">ebe run --example garden</code>"), "{index}");
+    assert!(index.contains("<h2>Examples</h2>\n<ul>\n<li><a href=\"examples/blink.html\">blink</a></li>"), "{index}");
+    // a page each: the description, the code with what it imports linked, what it prints
+    let blink = p.read("d/html/examples/blink.html");
+    assert!(blink.contains("<p>Blinks: see <a href=\"../index.html#fn.open\">open</a>.</p>"), "{blink}");
+    assert!(blink.contains("<pre class=\"command\"><code>ebe run --example blink</code></pre>"), "{blink}");
+    assert!(blink.contains("<span class=\"kw\">use</span> demo::<a href=\"../index.html#fn.open\">open</a>;"), "{blink}");
+    assert!(blink.contains("<pre class=\"printed\"><code>1\n</code></pre>"), "{blink}");
+    assert!(blink.contains("<li><a class=\"current\" href=\"../examples/blink.html\">blink</a></li>"), "{blink}");
+    assert!(blink.contains("href=\"../style.css\""), "{blink}");
+    assert!(!blink.contains("region") && !blink.contains("//!") && !blink.contains("// Output"), "{blink}");
+    // a directory's files, the one with `main` first
+    let garden = p.read("d/html/examples/garden.html");
+    let main = garden.find("<code>examples/garden/main.ebe</code></h2>").expect(&garden);
+    let beds = garden.find("<code>examples/garden/beds/beds.ebe</code></h2>").expect(&garden);
+    assert!(main < beds, "{garden}");
+    // search finds them
+    let search = p.read("d/html/search-index.js");
+    assert!(search.contains("\"k\":\"example\",\"n\":\"garden\",\"q\":\"examples::garden\",\"u\":\"examples/garden.html\""), "{search}");
+
+    let md = p.read("d/markdown/example.blink.md");
+    assert!(md.starts_with("# Example `blink`\n\nAn example of the project `demo`. Run it with `ebe run --example blink`."), "{md}");
+    assert!(md.contains("## Output\n\n```text\n1\n```"), "{md}");
+    assert!(p.read("d/markdown/index.md").contains("## Examples\n\n- [`blink`](example.blink.md): Blinks: see open."));
+    let manifest = p.read("d/json/manifest.json");
+    assert!(manifest.contains("\"id\": \"example.blink\""), "{manifest}");
+    assert!(p.read("d/json/symbols.json").contains("[\"blink\",\"examples::blink\",\"example\",\"example.blink\",0]"));
+
+    let out = p.ebe(&["doc", "show", "examples::garden"]);
+    assert!(stdout(&out).starts_with("# Example `garden`\n\nAn example of the project `demo`."), "{}{}", stdout(&out), stderr(&out));
 }
 
 #[test]
@@ -387,7 +462,7 @@ fn the_websites_api_reference_covers_every_package() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        let line = format!("{name} = {{ path = \"../../vendor/{name}\" }}");
+        let line = format!("{name} = {{ vendor = true }}");
         assert!(manifest.contains(&line), "site/api-workspace/ebe.toml does not depend on vendor/{name}: add `{line}`");
     }
 

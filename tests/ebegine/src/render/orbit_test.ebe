@@ -1,0 +1,110 @@
+// The camera that orbits what it follows: where it stands, what the mouse and the wheel do
+// to it, and the key that locks the pointer.
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::app::{App, AppDesc};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::render::{OrbitCamera, Viewport};
+
+#[test]
+fn an_orbit_camera_stands_where_it_was_said_to_look_from() {
+    let target = Vec3::new(5.0, 0.5, 3.0);
+    let orbit = OrbitCamera::looking_from(Vec3::new(5.0, 6.0, 9.0), target);
+    assert(about3(orbit.position(), Vec3::new(5.0, 6.0, 9.0)));
+    assert(about(orbit.yaw, 0.0));
+    assert(about(orbit.distance, (5.5f32 * 5.5 + 36.0).sqrt()));
+    assert(about(orbit.min_distance, orbit.distance * 0.5) && about(orbit.max_distance, orbit.distance * 2.0));
+    // what it follows is in the middle of what it draws
+    let port = Viewport::new(800, 600);
+    let middle = orbit.camera().world_to_screen(target, port).unwrap();
+    assert(about(middle.x, 400.0) && about(middle.y, 300.0));
+    assert(about3(orbit.camera().position(), orbit.position()));
+    // from the side: a quarter turn
+    let side = OrbitCamera::looking_from(Vec3::new(4.0, 3.0, 0.0), Vec3::ZERO);
+    assert(about(side.yaw, f32::FRAC_PI_2));
+    assert(about3(side.position(), Vec3::new(4.0, 3.0, 0.0)));
+    let plain = OrbitCamera::new(Vec3::ZERO, 10.0, 0.0);
+    assert(about3(plain.position(), Vec3::new(0.0, 0.0, 10.0)));
+}
+
+#[test]
+fn the_mouse_turns_an_orbit_camera_and_the_wheel_zooms_it() {
+    let mut orbit = OrbitCamera::new(Vec3::ZERO, 8.0, 0.5);
+    orbit.turn(Vec2::new(100.0, 50.0));
+    assert(about(orbit.yaw, -0.4) && about(orbit.pitch, 0.7));
+    // no lower than the horizon allows, no higher than nearly overhead
+    orbit.turn(Vec2::new(0.0, 10000.0));
+    assert(about(orbit.pitch, orbit.max_pitch));
+    orbit.turn(Vec2::new(0.0, -10000.0));
+    assert(about(orbit.pitch, orbit.min_pitch));
+    assert(about(orbit.position().length(), 8.0));
+    orbit.zoom(2.0);
+    assert(about(orbit.distance, 7.0));
+    orbit.zoom(100.0);
+    assert(about(orbit.distance, 4.0));
+    orbit.zoom(-100.0);
+    assert(about(orbit.distance, 16.0));
+    orbit.zoom(0.0);
+    assert(about(orbit.distance, 16.0));
+}
+
+#[test]
+fn an_orbit_camera_catches_up_with_what_it_follows() {
+    let mut orbit = OrbitCamera::new(Vec3::ZERO, 8.0, 0.5);
+    orbit.target = Vec3::new(10.0, 0.0, 0.0);
+    orbit.follow(1.0 / 60.0);
+    assert(about(orbit.focus().x, 2.0));
+    orbit.follow(1.0 / 60.0);
+    assert(about(orbit.focus().x, 3.6));
+    // a long frame goes no further than the target
+    orbit.follow(5.0);
+    assert(about3(orbit.focus(), orbit.target));
+    orbit.target = Vec3::new(0.0, 0.0, -4.0);
+    orbit.snap();
+    assert(about3(orbit.focus(), orbit.target));
+    orbit.smoothing = 0.0;
+    orbit.target = Vec3::new(1.0, 2.0, 3.0);
+    orbit.follow(0.0);
+    assert(about3(orbit.focus(), Vec3::new(1.0, 2.0, 3.0)));
+}
+
+#[test]
+fn a_key_locks_the_pointer_for_an_orbit_camera() {
+    let mut app = App::new(&AppDesc::headless(64, 48)).unwrap();
+    let mut keys = Input::new();
+    let mut orbit = OrbitCamera::new(Vec3::ZERO, 8.0, 0.5);
+    assert(!orbit.is_locked() && !app.is_mouse_locked());
+    keys.begin_frame(64, 48, 1.0);
+    keys.inject_key(input::KEY_SPACE, true);
+    orbit.update(&mut app, &keys, 0.0);
+    assert(orbit.is_locked() && app.is_mouse_locked());
+    // held, it does not free the pointer again
+    keys.begin_frame(64, 48, 1.0);
+    orbit.update(&mut app, &keys, 0.0);
+    assert(orbit.is_locked());
+    keys.inject_key(input::KEY_SPACE, false);
+    // a key that something else took is not the camera's
+    keys.begin_frame(64, 48, 1.0);
+    keys.inject_key(input::KEY_SPACE, true);
+    keys.take_keyboard();
+    orbit.update(&mut app, &keys, 0.0);
+    assert(orbit.is_locked());
+    keys.inject_key(input::KEY_SPACE, false);
+    // and with its input off it reads none
+    orbit.input = false;
+    keys.begin_frame(64, 48, 1.0);
+    keys.inject_key(input::KEY_SPACE, true);
+    orbit.update(&mut app, &keys, 0.0);
+    assert(orbit.is_locked());
+    keys.inject_key(input::KEY_SPACE, false);
+    orbit.set_locked(&mut app, false);
+    assert(!orbit.is_locked() && !app.is_mouse_locked());
+    // no key at all
+    orbit.input = true;
+    orbit.lock_key = input::KEY_NULL;
+    keys.begin_frame(64, 48, 1.0);
+    keys.inject_key(input::KEY_SPACE, true);
+    orbit.update(&mut app, &keys, 0.0);
+    assert(!orbit.is_locked());
+}

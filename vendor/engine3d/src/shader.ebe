@@ -1,0 +1,173 @@
+//! Shaders put together from GLSL snippets, and reloaded from their files while a game runs.
+
+use core::fs;
+use core::time::SystemTime;
+use gamekit;
+use raylib;
+use raylib::Shader;
+
+/// Named GLSL snippets that shader sources take in with `#include "name"` on a line of its
+/// own, as WESL's imports do. A snippet may include others; each is taken in once per
+/// shader, where it is first included.
+pub struct ShaderLibrary {
+    snippets: Map<String, String>,
+}
+
+impl ShaderLibrary {
+    /// No snippets.
+    pub fn new() -> ShaderLibrary {
+        ShaderLibrary { snippets: Map::new() }
+    }
+
+    /// Adds the snippet `source` as `name`, replacing one of the same name; as
+    /// `lib.add("noise", include_str!("shaders/noise.glsl"))`.
+    pub fn add(&mut self, name: str, source: str) {
+        self.snippets.insert(String::from(name), String::from(source));
+    }
+
+    /// Whether there is a snippet called `name`.
+    pub fn has(&self, name: str) -> bool {
+        self.snippets.contains_key(&String::from(name))
+    }
+
+    /// `source` with its includes replaced by their snippets and the `#version` line of the
+    /// platform in front (GLSL 3.30, or GLSL ES 3.00 in the browser), so `source` has none
+    /// of its own. An include of a snippet that is not there is an error.
+    pub fn compose(&self, source: str) -> Result<String, String> {
+        let mut out = String::new();
+        let mut seen = Vec::new();
+        self.expand(source, &mut out, &mut seen, 0)?;
+        Ok(gamekit::glsl(out.as_str()))
+    }
+
+    /// A shader from a vertex and a fragment source, each composed.
+    pub fn load(&self, vertex: str, fragment: str) -> Result<Shader, String> {
+        let vs = self.compose(vertex)?;
+        let fs = self.compose(fragment)?;
+        raylib::load_shader_from_memory(Some(vs.as_str()), Some(fs.as_str()))
+    }
+
+    fn expand(&self, source: str, out: &mut String, seen: &mut Vec<String>, depth: u32) -> Result<(), String> {
+        if depth > 32 {
+            return Err(String::from("includes nest more than 32 deep: one may include itself"));
+        }
+        for line in source.lines() {
+            match include_name(line) {
+                Some(name) => {
+                    let key = String::from(name);
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    let snippet = match self.snippets.get(&key) {
+                        Some(s) => s.clone(),
+                        None => return Err(format("no shader snippet is called `{}`", name)),
+                    };
+                    seen.push(key);
+                    self.expand(snippet.as_str(), out, seen, depth + 1)?;
+                }
+                None => {
+                    out.push_str(line);
+                    out.push_str("\n");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for ShaderLibrary {
+    fn default() -> ShaderLibrary {
+        ShaderLibrary::new()
+    }
+}
+
+/// The name in a line `#include "name"`, if the line is one.
+fn include_name(line: str) -> Option<str> {
+    let rest = line.trim().strip_prefix("#include")?;
+    let rest = rest.trim();
+    let inner = rest.strip_prefix("\"")?.strip_suffix("\"")?;
+    Some(inner)
+}
+
+/// A shader loaded from a vertex and a fragment file, composed with a [ShaderLibrary], that
+/// loads again when one of its files changes: [ShaderWatch::poll] each frame while
+/// developing. A change that does not compile keeps the last shader that did.
+pub struct ShaderWatch {
+    /// The vertex shader's file.
+    pub vertex_path: String,
+    /// The fragment shader's file.
+    pub fragment_path: String,
+    /// Seconds between looks at the files.
+    pub interval: f32,
+    shader: Shader,
+    stamps: (Option<SystemTime>, Option<SystemTime>),
+    wait: f32,
+}
+
+impl ShaderWatch {
+    /// Loads the shader of the two files.
+    pub fn load(library: &ShaderLibrary, vertex_path: str, fragment_path: str) -> Result<ShaderWatch, String> {
+        let shader = load_files(library, vertex_path, fragment_path)?;
+        Ok(ShaderWatch {
+            vertex_path: String::from(vertex_path),
+            fragment_path: String::from(fragment_path),
+            interval: 0.5,
+            shader,
+            stamps: (modified(vertex_path), modified(fragment_path)),
+            wait: 0.0,
+        })
+    }
+
+    /// The shader as last loaded.
+    pub fn shader(&self) -> Shader {
+        self.shader
+    }
+
+    /// Looks at the files every `interval` seconds of `dt`, and loads the shader again when
+    /// one changed: `Some(Ok(shader))` with the new shader (whose uniform locations are new
+    /// too), `Some(Err(why))` when it does not compile, and `None` when nothing changed.
+    pub fn poll(&mut self, library: &ShaderLibrary, dt: f32) -> Option<Result<Shader, String>> {
+        self.wait -= dt;
+        if self.wait > 0.0 {
+            return None;
+        }
+        self.wait = self.interval;
+        let stamps = (modified(self.vertex_path.as_str()), modified(self.fragment_path.as_str()));
+        if stamps == self.stamps {
+            return None;
+        }
+        self.stamps = stamps;
+        match load_files(library, self.vertex_path.as_str(), self.fragment_path.as_str()) {
+            Ok(shader) => {
+                raylib::unload_shader(self.shader);
+                self.shader = shader;
+                Some(Ok(shader))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Frees the shader.
+    pub fn unload(self) {
+        raylib::unload_shader(self.shader);
+    }
+}
+
+fn load_files(library: &ShaderLibrary, vertex_path: str, fragment_path: str) -> Result<Shader, String> {
+    let vs = match fs::read_to_string(vertex_path) {
+        Ok(s) => s,
+        Err(e) => return Err(format("cannot read {}: {}", vertex_path, e)),
+    };
+    let fs_src = match fs::read_to_string(fragment_path) {
+        Ok(s) => s,
+        Err(e) => return Err(format("cannot read {}: {}", fragment_path, e)),
+    };
+    library.load(vs.as_str(), fs_src.as_str())
+}
+
+fn modified(path: str) -> Option<SystemTime> {
+    match fs::metadata(path) {
+        Ok(m) => Some(m.modified()),
+        Err(_) => None,
+    }
+}

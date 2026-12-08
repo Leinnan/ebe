@@ -41,7 +41,7 @@ fn main() {
 
 While ImGui has the mouse or the keyboard (`imgui::io().want_capture_mouse()`,
 `want_capture_keyboard()`), the rest of the program should leave them alone: a click on a
-slider is not a click on the game. [`examples/particles`](../../examples/particles) does this.
+slider is not a click on the game. [`examples/particles`](examples/particles) does this.
 
 `setup(dark)` makes ImGui's context, with the dark or the light style. `begin_delta(seconds)`
 starts a frame with a time step of your own instead of raylib's frame time.
@@ -61,4 +61,5 @@ rlImGui has not set yet; ImGui 1.93 stops a program whose pick turns out wrong o
 frame, as it does on macOS without a Retina window. The shim loads the same font at the same
 size with the scale rlImGui then sets.
 
-The image functions of rlImGui are not bound: `vendor/raylib` has no textures yet.
+The image functions of rlImGui (`rlImGuiImage`, `rlImGuiImageSize`, `rlImGuiImageRect`, ...)
+are not bound yet, though `vendor/raylib`'s `Texture` is the struct they take.

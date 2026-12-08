@@ -1,0 +1,288 @@
+// The keyboard, the mouse and touches, fed by hand a frame at a time.
+
+use ebegine::app::{App, AppDesc};
+use ebegine::input::{Input, KEY_A, KEY_D, KEY_ENTER, KEY_ESCAPE, KEY_LEFT, KEY_SPACE, KEY_W, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT, TouchPhase};
+use sdl3;
+use sdl3::Event;
+
+fn key_down(scancode: i32, repeat: bool) -> Event {
+    Event::KeyDown { key: 0, scancode: scancode, mods: 0, repeat: repeat, window_id: 1 }
+}
+
+fn key_up(scancode: i32) -> Event {
+    Event::KeyUp { key: 0, scancode: scancode, mods: 0, window_id: 1 }
+}
+
+fn focus(kind: i32) -> Event {
+    Event::Window { kind: kind, window_id: 1, data1: 0, data2: 0 }
+}
+
+#[test]
+fn a_press_lasts_one_frame_and_a_hold_stays() {
+    let mut input = Input::new();
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.key_down(KEY_W) && input.last_key_pressed().is_none());
+    input.feed(&key_down(sdl3::SCANCODE_W, false));
+    assert(input.key_down(KEY_W) && input.key_pressed(KEY_W) && !input.key_released(KEY_W));
+    assert_eq(input.last_key_pressed(), Some(KEY_W));
+
+    input.begin_frame(800, 600, 1.0);
+    assert(input.key_down(KEY_W) && !input.key_pressed(KEY_W));
+    assert(input.last_key_pressed().is_none());
+    input.feed(&key_up(sdl3::SCANCODE_W));
+    assert(!input.key_down(KEY_W) && input.key_released(KEY_W));
+
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.key_down(KEY_W) && !input.key_released(KEY_W));
+}
+
+#[test]
+fn the_systems_repeats_are_told_from_presses() {
+    let mut input = Input::new();
+    input.feed(&key_down(sdl3::SCANCODE_LEFT, false));
+    assert(input.key_pressed(KEY_LEFT) && input.key_repeated(KEY_LEFT));
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.key_pressed(KEY_LEFT) && !input.key_repeated(KEY_LEFT));
+    input.feed(&key_down(sdl3::SCANCODE_LEFT, true));
+    assert(input.key_down(KEY_LEFT) && !input.key_pressed(KEY_LEFT) && input.key_repeated(KEY_LEFT));
+    assert(input.last_key_pressed().is_none());
+    input.begin_frame(800, 600, 1.0);
+    assert(input.key_down(KEY_LEFT) && !input.key_repeated(KEY_LEFT));
+}
+
+#[test]
+fn a_tap_within_one_frame_is_held_for_that_frame() {
+    let mut input = Input::new();
+    input.feed(&key_down(sdl3::SCANCODE_ESCAPE, false));
+    input.feed(&key_up(sdl3::SCANCODE_ESCAPE));
+    assert(input.key_down(KEY_ESCAPE) && input.key_pressed(KEY_ESCAPE) && !input.key_released(KEY_ESCAPE));
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.key_down(KEY_ESCAPE) && input.key_released(KEY_ESCAPE) && !input.key_pressed(KEY_ESCAPE));
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.key_released(KEY_ESCAPE));
+}
+
+#[test]
+fn a_key_tapped_and_then_held_in_one_frame_stays_down() {
+    let mut input = Input::new();
+    input.feed(&key_down(sdl3::SCANCODE_SPACE, false));
+    input.feed(&key_up(sdl3::SCANCODE_SPACE));
+    input.feed(&key_down(sdl3::SCANCODE_SPACE, false));
+    assert(input.key_down(KEY_SPACE) && input.key_pressed(KEY_SPACE));
+    input.begin_frame(800, 600, 1.0);
+    assert(input.key_down(KEY_SPACE) && !input.key_released(KEY_SPACE) && !input.key_pressed(KEY_SPACE));
+}
+
+#[test]
+fn the_last_key_pressed_is_the_latest_of_the_frame() {
+    let mut input = Input::new();
+    input.feed(&key_down(sdl3::SCANCODE_A, false));
+    input.feed(&key_down(sdl3::SCANCODE_D, false));
+    // a place on the keyboard that has no number is no key
+    input.feed(&key_down(500, false));
+    assert_eq(input.last_key_pressed(), Some(KEY_D));
+    assert(input.key_down(KEY_A) && input.key_down(KEY_D));
+}
+
+#[test]
+fn typed_text_is_gathered_for_a_frame() {
+    let mut input = Input::new();
+    assert_eq(input.text(), "");
+    input.feed(&Event::TextInput { text: String::from("hé"), window_id: 1 });
+    input.feed(&Event::TextInput { text: String::from("j"), window_id: 1 });
+    assert_eq(input.text(), "héj");
+    input.begin_frame(800, 600, 1.0);
+    assert_eq(input.text(), "");
+}
+
+#[test]
+fn the_mouse_adds_up_over_a_frame_in_the_frames_pixels() {
+    let mut input = Input::new();
+    // a dense screen: two pixels to each of the window's units
+    input.begin_frame(1600, 1200, 2.0);
+    input.feed(&Event::MouseMotion { x: 10.0, y: 20.0, xrel: 3.0, yrel: -1.0, buttons: 0, window_id: 1 });
+    input.feed(&Event::MouseMotion { x: 12.0, y: 22.0, xrel: 2.0, yrel: 2.0, buttons: 0, window_id: 1 });
+    input.feed(&Event::MouseWheel { x: 0.5, y: 1.0, mouse_x: 0.0, mouse_y: 0.0, window_id: 1 });
+    input.feed(&Event::MouseWheel { x: 0.0, y: 1.0, mouse_x: 0.0, mouse_y: 0.0, window_id: 1 });
+    input.feed(&Event::MouseButtonDown { button: 3, x: 13.0, y: 22.0, clicks: 1, window_id: 1 });
+    assert_eq((input.mouse().x, input.mouse().y), (26.0, 44.0));
+    assert_eq((input.mouse_delta().x, input.mouse_delta().y), (10.0, 2.0));
+    assert_eq((input.wheel().x, input.wheel().y), (0.5, 2.0));
+    assert(input.mouse_down(MOUSE_BUTTON_RIGHT) && input.mouse_pressed(MOUSE_BUTTON_RIGHT));
+    assert(!input.mouse_down(MOUSE_BUTTON_LEFT) && !input.mouse_down(MOUSE_BUTTON_MIDDLE));
+
+    input.begin_frame(1600, 1200, 2.0);
+    assert_eq((input.mouse().x, input.mouse().y), (26.0, 44.0));
+    assert_eq((input.mouse_delta().x, input.wheel().y), (0.0, 0.0));
+    assert(input.mouse_down(MOUSE_BUTTON_RIGHT) && !input.mouse_pressed(MOUSE_BUTTON_RIGHT));
+    input.feed(&Event::MouseButtonUp { button: 3, x: 13.0, y: 22.0, window_id: 1 });
+    assert(!input.mouse_down(MOUSE_BUTTON_RIGHT) && input.mouse_released(MOUSE_BUTTON_RIGHT));
+    input.begin_frame(1600, 1200, 2.0);
+    assert(!input.mouse_released(MOUSE_BUTTON_RIGHT));
+}
+
+#[test]
+fn a_click_within_one_frame_is_held_for_that_frame() {
+    let mut input = Input::new();
+    input.feed(&Event::MouseButtonDown { button: 1, x: 5.0, y: 5.0, clicks: 1, window_id: 1 });
+    input.feed(&Event::MouseButtonUp { button: 1, x: 5.0, y: 5.0, window_id: 1 });
+    assert(input.mouse_down(MOUSE_BUTTON_LEFT) && input.mouse_pressed(MOUSE_BUTTON_LEFT) && !input.mouse_released(MOUSE_BUTTON_LEFT));
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.mouse_down(MOUSE_BUTTON_LEFT) && !input.mouse_pressed(MOUSE_BUTTON_LEFT) && input.mouse_released(MOUSE_BUTTON_LEFT));
+    // buttons that have no number are no buttons
+    input.feed(&Event::MouseButtonDown { button: 9, x: 5.0, y: 5.0, clicks: 1, window_id: 1 });
+    assert(!input.mouse_down(-1) && !input.mouse_down(9) && !input.mouse_pressed(MOUSE_BUTTON_LEFT));
+}
+
+#[test]
+fn losing_the_focus_lets_go_of_the_keyboard_and_the_mouse() {
+    let mut input = Input::new();
+    assert(input.focused());
+    input.feed(&key_down(sdl3::SCANCODE_SPACE, false));
+    input.feed(&Event::MouseButtonDown { button: 1, x: 5.0, y: 5.0, clicks: 1, window_id: 1 });
+    input.inject_key(KEY_ENTER, true);
+    input.begin_frame(800, 600, 1.0);
+    input.feed(&focus(sdl3::EVENT_WINDOW_FOCUS_LOST));
+    assert(!input.focused());
+    assert(!input.key_down(KEY_SPACE) && input.key_released(KEY_SPACE));
+    assert(!input.mouse_down(MOUSE_BUTTON_LEFT) && input.mouse_released(MOUSE_BUTTON_LEFT));
+    // what a touch pad holds is its own to let go
+    assert(input.key_down(KEY_ENTER) && !input.key_released(KEY_ENTER));
+    // the key's own coming up, when the window is back, is not a second release
+    input.begin_frame(800, 600, 1.0);
+    input.feed(&focus(sdl3::EVENT_WINDOW_FOCUS_GAINED));
+    input.feed(&key_up(sdl3::SCANCODE_SPACE));
+    assert(input.focused() && !input.key_released(KEY_SPACE));
+}
+
+#[test]
+fn an_injected_key_is_heard_like_one_of_the_keyboard() {
+    let mut input = Input::new();
+    input.inject_key(KEY_W, true);
+    assert(input.key_down(KEY_W) && input.key_pressed(KEY_W));
+    assert_eq(input.last_key_pressed(), Some(KEY_W));
+    // held until it is injected up, however many frames and repeated calls
+    input.begin_frame(800, 600, 1.0);
+    input.inject_key(KEY_W, true);
+    assert(input.key_down(KEY_W) && !input.key_pressed(KEY_W));
+    input.begin_frame(800, 600, 1.0);
+    input.inject_key(KEY_W, false);
+    assert(!input.key_down(KEY_W) && input.key_released(KEY_W));
+    input.begin_frame(800, 600, 1.0);
+    input.inject_key(KEY_W, false);
+    assert(!input.key_down(KEY_W) && !input.key_released(KEY_W));
+}
+
+#[test]
+fn a_key_held_by_the_keyboard_and_a_pad_comes_up_when_both_let_go() {
+    let mut input = Input::new();
+    input.feed(&key_down(sdl3::SCANCODE_A, false));
+    input.begin_frame(800, 600, 1.0);
+    input.inject_key(KEY_A, true);
+    assert(input.key_down(KEY_A) && !input.key_pressed(KEY_A));
+    input.feed(&key_up(sdl3::SCANCODE_A));
+    assert(input.key_down(KEY_A) && !input.key_released(KEY_A));
+    input.inject_key(KEY_A, false);
+    assert(!input.key_down(KEY_A) && input.key_released(KEY_A));
+}
+
+#[test]
+fn an_injected_tap_within_one_frame_is_held_for_that_frame() {
+    let mut input = Input::new();
+    input.inject_key(KEY_ENTER, true);
+    input.inject_key(KEY_ENTER, false);
+    assert(input.key_down(KEY_ENTER) && input.key_pressed(KEY_ENTER) && !input.key_released(KEY_ENTER));
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.key_down(KEY_ENTER) && input.key_released(KEY_ENTER));
+    // a number that is no key's does nothing
+    input.inject_key(0, true);
+    input.inject_key(9999, true);
+    assert(!input.key_down(0) && !input.key_down(9999) && input.last_key_pressed().is_none());
+}
+
+#[test]
+fn a_touch_begins_moves_and_ends_in_the_frames_pixels() {
+    let mut input = Input::new();
+    input.begin_frame(800, 600, 2.0);
+    assert_eq(input.touches().len(), 0);
+    input.feed_touch(7, TouchPhase::Began, 0.5, 0.5);
+    input.feed_touch(7, TouchPhase::Moved, 0.25, 0.5);
+    assert_eq(input.touches().len(), 1);
+    let touch = input.touches()[0];
+    assert_eq(touch.id, 7);
+    assert_eq((touch.at.x, touch.at.y), (200.0, 300.0));
+    assert_eq(touch.phase, TouchPhase::Began);
+
+    input.begin_frame(800, 600, 2.0);
+    assert_eq(input.touches()[0].phase, TouchPhase::Moved);
+    input.feed_touch(9, TouchPhase::Began, 1.0, 1.0);
+    input.feed_touch(7, TouchPhase::Ended, 0.0, 1.0);
+    assert_eq(input.touches().len(), 2);
+    assert_eq(input.touches()[0].phase, TouchPhase::Ended);
+    assert_eq((input.touches()[0].at.x, input.touches()[0].at.y), (0.0, 600.0));
+    assert_eq((input.touches()[1].id, input.touches()[1].phase), (9, TouchPhase::Began));
+
+    // the ended touch stayed for the frame it ended in, and is gone
+    input.begin_frame(800, 600, 2.0);
+    assert_eq(input.touches().len(), 1);
+    assert_eq((input.touches()[0].id, input.touches()[0].phase), (9, TouchPhase::Moved));
+}
+
+#[test]
+fn a_touch_within_one_frame_begins_in_it_and_ends_in_the_next() {
+    let mut input = Input::new();
+    input.begin_frame(100, 100, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 0.1, 0.1);
+    input.feed_touch(1, TouchPhase::Ended, 0.2, 0.2);
+    // the same finger number, down again: another touch
+    input.feed_touch(1, TouchPhase::Began, 0.9, 0.9);
+    assert_eq(input.touches().len(), 2);
+    assert_eq((input.touches()[0].phase, input.touches()[1].phase), (TouchPhase::Began, TouchPhase::Began));
+    input.begin_frame(100, 100, 1.0);
+    assert_eq((input.touches()[0].phase, input.touches()[1].phase), (TouchPhase::Ended, TouchPhase::Moved));
+    assert_eq(input.touches()[0].at.x, 20.0);
+    input.begin_frame(100, 100, 1.0);
+    assert_eq(input.touches().len(), 1);
+    assert_eq(input.touches()[0].at.x, 90.0);
+}
+
+#[test]
+fn a_finger_first_seen_moving_begins_and_one_never_seen_does_not_end() {
+    let mut input = Input::new();
+    input.begin_frame(100, 100, 1.0);
+    input.feed_touch(3, TouchPhase::Ended, 0.5, 0.5);
+    assert_eq(input.touches().len(), 0);
+    input.feed_touch(3, TouchPhase::Moved, 0.5, 0.5);
+    assert_eq(input.touches().len(), 1);
+    assert_eq(input.touches()[0].phase, TouchPhase::Began);
+}
+
+#[test]
+fn what_a_ui_took_is_given_back_at_the_next_frame() {
+    let mut input = Input::new();
+    assert(!input.keyboard_taken() && !input.mouse_taken());
+    input.feed(&key_down(sdl3::SCANCODE_A, false));
+    input.take_keyboard();
+    assert(input.keyboard_taken() && !input.mouse_taken());
+    // the UI itself still reads the keys
+    assert(input.key_down(KEY_A) && input.key_pressed(KEY_A));
+    input.take_mouse();
+    assert(input.mouse_taken());
+    input.begin_frame(800, 600, 1.0);
+    assert(!input.keyboard_taken() && !input.mouse_taken());
+}
+
+#[test]
+fn update_starts_a_frame_of_the_apps_size() {
+    let app = App::new(&AppDesc::headless(64, 48)).unwrap();
+    let mut input = Input::new();
+    input.feed(&key_down(sdl3::SCANCODE_D, false));
+    input.take_keyboard();
+    input.update(&app);
+    assert(input.key_down(KEY_D) && !input.key_pressed(KEY_D) && !input.keyboard_taken());
+    input.feed_touch(1, TouchPhase::Began, 0.5, 0.5);
+    assert_eq((input.touches()[0].at.x, input.touches()[0].at.y), (32.0, 24.0));
+    // an app without a window has no screen to scale to
+    input.feed(&Event::MouseMotion { x: 10.0, y: 20.0, xrel: 1.0, yrel: 1.0, buttons: 0, window_id: 1 });
+    assert_eq((input.mouse().x, input.mouse().y), (10.0, 20.0));
+}

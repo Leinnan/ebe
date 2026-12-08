@@ -1,0 +1,125 @@
+//! Which of a kind's shaders a draw needs.
+//!
+//! A kind of material is one WGSL module, but it is compiled more than once: with holes
+//! cut or without, blended, for a shadow map, with bones. Each of those is a [Variant]: a
+//! set of switches, every one a `#define` the composed WGSL can ask about with `#ifdef`.
+//! A kind can add switches of its own ([KindDesc::with_features]) for parts of its
+//! shader that only some materials pay for.
+//!
+//! The renderer keeps a table from a kind and a variant to the compiled shader. What every
+//! kind is drawn as is compiled when the kind is made; a material's features are compiled
+//! by [Renderer::prepare], outside a frame.
+
+/// One way a kind of material is compiled: switches, each a `#define` of its shader.
+#[copy]
+pub struct Variant {
+    /// The switches: the constants of [Variant] and, from [Variant::FEATURE_SHIFT] up, the
+    /// kind's own features.
+    pub bits: u32,
+}
+
+impl Variant {
+    /// `MASKED`: fragments whose alpha is under a half are left out.
+    pub const MASKED: u32 = 1;
+    /// `BLENDED`: the fragment's alpha is written, for blending.
+    pub const BLENDED: u32 = 2;
+    /// `ADDITIVE`: with `BLENDED`, light that is added to what is behind.
+    pub const ADDITIVE: u32 = 4;
+    /// `DEPTH`: depth alone, as shadow maps are drawn; the scene's textures are not bound.
+    pub const DEPTH: u32 = 8;
+    /// `PREPASS`: depth, the normal and the motion of each texel, drawn before the colours.
+    pub const PREPASS: u32 = 16;
+    /// `SKINNED`: the vertices are moved by bones.
+    pub const SKINNED: u32 = 32;
+    /// `CLUSTERED`: lights are read from the cluster a fragment is in.
+    pub const CLUSTERED: u32 = 64;
+    /// `STORAGE_INSTANCES`: instances and bones are read from storage buffers, an instance
+    /// by its index. What [Tier::High] draws with ([Renderer::drawn_as]).
+    pub const STORAGE_INSTANCES: u32 = 128;
+    /// `LIGHTMAP`: baked light is read with the second texture coordinates.
+    pub const LIGHTMAP: u32 = 256;
+    /// `BINDLESS`: textures are read from one array by an index of the material.
+    pub const BINDLESS: u32 = 512;
+    /// `COVERAGE`: with `MASKED`, under several samples a texel: no fragment is left out,
+    /// and its alpha, sharpened to about a texel, says how many of the samples it covers.
+    pub const COVERAGE: u32 = 1024;
+    /// `WEIGHTED`: with `BLENDED`, the colour and how much it covers are added into sums,
+    /// each weighted by how near it is, for order not to matter
+    /// ([Transparency::Weighted]).
+    pub const WEIGHTED: u32 = 2048;
+    /// `DITHERED`: a level of detail that fades into another ([Renderer::set_lod_fade]):
+    /// fragments are left out by a pattern of the screen's pixels, as far as the place of
+    /// the instance says. Only with `STORAGE_INSTANCES`.
+    pub const DITHERED: u32 = 4096;
+    /// `CROWD`: copies of one mesh without instances of their own, each told apart by
+    /// `Vertex.copy` ([DrawList::draw_crowd]).
+    pub const CROWD: u32 = 8192;
+    /// The bit of a kind's first feature.
+    pub const FEATURE_SHIFT: u32 = 16;
+    /// How many features a kind can have.
+    pub const MAX_FEATURES: u32 = 12;
+
+    /// A solid surface drawn in colour: no switch set.
+    pub fn new() -> Variant {
+        Variant { bits: 0 }
+    }
+
+    /// The variant of these switches.
+    pub fn of(bits: u32) -> Variant {
+        Variant { bits }
+    }
+
+    /// With these switches set too.
+    pub fn with(self, bits: u32) -> Variant {
+        Variant { bits: self.bits | bits }
+    }
+
+    /// With the kind's features `features` ([Renderer::feature]) and no others.
+    pub fn with_features(self, features: u32) -> Variant {
+        let mask = (1u32 << Variant::MAX_FEATURES) - 1;
+        Variant { bits: (self.bits & ((1u32 << Variant::FEATURE_SHIFT) - 1)) | ((features & mask) << Variant::FEATURE_SHIFT) }
+    }
+
+    /// Whether every one of these switches is set.
+    pub fn has(self, bits: u32) -> bool {
+        self.bits & bits == bits
+    }
+
+    /// The kind's features that are set: bit 0 for its first.
+    pub fn features(self) -> u32 {
+        (self.bits >> Variant::FEATURE_SHIFT) & ((1u32 << Variant::MAX_FEATURES) - 1)
+    }
+
+    /// The defines of the switches that every kind has, always in the same order whatever
+    /// order they were set in. The kind's own (`LIT`, its features) are added by the
+    /// renderer: see [Renderer::defines].
+    pub fn defines(self) -> Vec<str> {
+        let mut names: Vec<str> = Vec::new();
+        for switch in SWITCHES.as_slice().iter() {
+            if self.bits & switch.0 != 0 {
+                names.push(switch.1);
+            }
+        }
+        names
+    }
+}
+
+// the switches in the order their defines are given in: a skin first, then what is drawn
+// (depth alone, the prepass), then how it meets what is behind, then where its numbers
+// come from
+const SWITCHES: [(u32, str); 14] = [
+    (Variant::SKINNED, "SKINNED"),
+    (Variant::DEPTH, "DEPTH"),
+    (Variant::PREPASS, "PREPASS"),
+    (Variant::MASKED, "MASKED"),
+    (Variant::COVERAGE, "COVERAGE"),
+    (Variant::BLENDED, "BLENDED"),
+    (Variant::ADDITIVE, "ADDITIVE"),
+    (Variant::WEIGHTED, "WEIGHTED"),
+    (Variant::CLUSTERED, "CLUSTERED"),
+    (Variant::STORAGE_INSTANCES, "STORAGE_INSTANCES"),
+    (Variant::LIGHTMAP, "LIGHTMAP"),
+    (Variant::BINDLESS, "BINDLESS"),
+    (Variant::DITHERED, "DITHERED"),
+    (Variant::CROWD, "CROWD"),
+];

@@ -1,0 +1,360 @@
+//! FBX files read with ufbx, which resolves what FBX keeps apart (Maya's pre- and
+//! post-rotations, pivots, rotation orders, scale inheritance, geometric transforms) into
+//! plain node transforms. OBJ files are read too.
+//!
+//! - [Scene::load] reads a file from its bytes as [LoadOptions] say: converted to Y up,
+//!   right-handed and metres by default, without its geometry for a rig alone.
+//! - [Scene::nodes]: the node tree, the root first (ufbx's own root, which holds the
+//!   file's top nodes), each with its name, parent, children and local transform;
+//!   [Scene::order] gives parents before children, [Scene::world] a node's place at rest.
+//! - [Scene::stacks]: the animation stacks (clips) with their start and end;
+//!   [Scene::evaluate] and [Scene::pose] give where nodes are at a time of one.
+//! - [Scene::to_document] gives the whole scene as a `gltf::Document`, so FBX models go
+//!   where glTF ones do: its meshes as triangles, one primitive per material, its skins,
+//!   materials, textures and animation stacks baked into keys. `Document::to_glb` writes
+//!   it as a `.glb`.
+//!
+//! ```ebe no_run
+//! use core::fs;
+//!
+//! let bytes = fs::read("character.fbx").unwrap();
+//! let scene = Scene::load(bytes.as_slice(), &LoadOptions::new()).unwrap();
+//! let walk = scene.stack_named("Walk").unwrap();
+//! let pose = scene.pose(walk, 0.5);
+//! let document = scene.to_document(30.0).unwrap();
+//! fs::write("character.glb", document.to_glb("ufbx").as_slice()).unwrap();
+//! ```
+
+use core::math3d::{Mat4, Quat, Transform, Vec3};
+
+/// What [Scene::load] reads and how.
+#[copy]
+pub struct LoadOptions {
+    /// Read meshes' vertices (and skins). Without them a rig and its animation load
+    /// faster; the meshes are there, empty.
+    pub geometry: bool,
+    /// Read animation curves.
+    pub animation: bool,
+    /// Read textures embedded in the file.
+    pub embedded: bool,
+    /// Convert the scene to Y up, right-handed and metres, in its nodes, geometry and
+    /// animation (no extra root node), as glTF and ebegine have it. Else it is as written,
+    /// in [Settings::unit_meters] and its own axes.
+    pub convert: bool,
+}
+
+impl LoadOptions {
+    /// Everything, converted to Y up and metres.
+    pub fn new() -> LoadOptions {
+        LoadOptions { geometry: true, animation: true, embedded: true, convert: true }
+    }
+
+    /// The node tree and animation without meshes, converted.
+    pub fn rig() -> LoadOptions {
+        LoadOptions { geometry: false, animation: true, embedded: false, convert: true }
+    }
+
+    /// These options with the scene as written: its own axes and units.
+    pub fn as_written(self) -> LoadOptions {
+        LoadOptions { convert: false, ..self }
+    }
+}
+
+/// One of the six directions along the axes, as FBX names a scene's up, front and right.
+#[copy]
+pub enum Axis {
+    /// Along +X.
+    PositiveX,
+    /// Along -X.
+    NegativeX,
+    /// Along +Y.
+    PositiveY,
+    /// Along -Y.
+    NegativeY,
+    /// Along +Z.
+    PositiveZ,
+    /// Along -Z.
+    NegativeZ,
+    /// The file does not say.
+    Unknown,
+}
+
+fn axis_of(code: f64) -> Axis {
+    match code as i64 {
+        0 => Axis::PositiveX,
+        1 => Axis::NegativeX,
+        2 => Axis::PositiveY,
+        3 => Axis::NegativeY,
+        4 => Axis::PositiveZ,
+        5 => Axis::NegativeZ,
+        _ => Axis::Unknown,
+    }
+}
+
+/// What the file says of itself, as written (before [LoadOptions::convert]).
+#[copy]
+pub struct Settings {
+    /// Which way is up.
+    pub up: Axis,
+    /// Which way is the front.
+    pub front: Axis,
+    /// Which way is right.
+    pub right: Axis,
+    /// How many metres one unit is: 0.01 for files in centimetres, as most are.
+    pub unit_meters: f64,
+    /// The frame rate the file was made at; 30 when it does not say.
+    pub frames_per_second: f64,
+}
+
+/// One node of the tree.
+pub struct SceneNode {
+    /// Its name; empty for the root.
+    pub name: String,
+    /// Its parent, `None` for the root.
+    pub parent: Option<usize>,
+    /// Its children, in the file's order.
+    pub children: Vec<usize>,
+    /// Where it is in its parent, at rest.
+    pub local: Transform,
+    /// The mesh it draws, by its place in [Scene::to_document]'s meshes.
+    pub mesh: Option<usize>,
+    /// Whether it is a bone (a limb node, as FBX calls them).
+    pub bone: bool,
+}
+
+/// An animation stack: one clip.
+pub struct Stack {
+    /// Its name.
+    pub name: String,
+    /// When it starts, in seconds.
+    pub start: f64,
+    /// When it ends.
+    pub end: f64,
+}
+
+/// A texture the file names: its file, and its bytes when they are embedded.
+pub struct TextureFile {
+    /// Its name.
+    pub name: String,
+    /// Its file, relative to the FBX file when the file says so, else as written.
+    pub file: String,
+    /// Its bytes when the FBX file holds them; empty when the file is beside it.
+    pub bytes: Vec<u8>,
+}
+
+/// A loaded FBX (or OBJ) file.
+pub struct Scene {
+    /// What the file says of itself.
+    pub settings: Settings,
+    /// Its nodes, the root (ufbx's, holding the file's top nodes) first.
+    pub nodes: Vec<SceneNode>,
+    /// Its animation stacks.
+    pub stacks: Vec<Stack>,
+    raw: *Scene_t,
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unchecked {
+                ebe_ufbx_free(self.raw);
+            }
+        }
+    }
+}
+
+// the text of a C buffer holding a message, up to its first zero
+fn message(buffer: [u8]) -> String {
+    let mut end = 0;
+    while end < buffer.len() && buffer[end] != 0 {
+        end += 1;
+    }
+    String::from_utf8_lossy(buffer[0..end])
+}
+
+fn transform_of(v: [f64; 10]) -> Transform {
+    let rotation = Quat::from_xyzw(v[3] as f32, v[4] as f32, v[5] as f32, v[6] as f32);
+    Transform { translation: Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32), rotation: rotation.normalize(), scale: Vec3::new(v[7] as f32, v[8] as f32, v[9] as f32) }
+}
+
+fn matrix_of(v: [f64; 16]) -> Mat4 {
+    let mut m: [f32; 16] = [0.0; 16];
+    for i in 0..16 {
+        m[i] = v[i] as f32;
+    }
+    Mat4::from_cols_array(m)
+}
+
+unchecked fn name_of(raw: *Scene_t, what: u32, index: usize) -> String {
+    let mut length: usize = 0;
+    let text = ebe_ufbx_name(raw, what, index, &mut length as *usize);
+    if length == 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(slice_from_raw(text, length))
+}
+
+fn index_of(id: i64) -> Option<usize> {
+    if id < 0 { None } else { Some(id as usize) }
+}
+
+impl Scene {
+    /// Reads the FBX or OBJ file `bytes` as `options` say. An error says why ufbx could not.
+    pub fn load(bytes: [u8], options: &LoadOptions) -> Result<Scene, String> {
+        let mut flags: u32 = 0;
+        if !options.geometry {
+            flags |= IGNORE_GEOMETRY;
+        }
+        if !options.animation {
+            flags |= IGNORE_ANIMATION;
+        }
+        if !options.embedded {
+            flags |= IGNORE_EMBEDDED;
+        }
+        if options.convert {
+            flags |= CONVERT;
+        }
+        let mut error: [u8; 512] = [0; 512];
+        let raw = unchecked { ebe_ufbx_load(bytes.ptr(), bytes.len(), flags, error.as_mut_slice().ptr(), 512) };
+        if raw.is_null() {
+            return Err(format("ufbx: {}", message(error.as_slice()).as_str().trim()));
+        }
+        let mut s: [f64; 5] = [0.0; 5];
+        unchecked {
+            ebe_ufbx_settings(raw, s.as_mut_slice().ptr());
+        }
+        let settings = Settings { up: axis_of(s[0]), front: axis_of(s[1]), right: axis_of(s[2]), unit_meters: if s[3] > 0.0 { s[3] } else { 1.0 }, frames_per_second: if s[4] > 0.0 { s[4] } else { 30.0 } };
+        let count = unchecked { ebe_ufbx_count(raw, WHAT_NODES) };
+        let mut nodes: Vec<SceneNode> = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut info: [i64; 3] = [0; 3];
+            let mut local: [f64; 10] = [0.0; 10];
+            unchecked {
+                ebe_ufbx_node(raw, i, info.as_mut_slice().ptr());
+                ebe_ufbx_node_local(raw, i, local.as_mut_slice().ptr());
+            }
+            nodes.push(SceneNode { name: unchecked { name_of(raw, WHAT_NODES, i) }, parent: index_of(info[0]), children: Vec::new(), local: transform_of(local), mesh: index_of(info[1]), bone: info[2] != 0 });
+        }
+        for i in 0..count {
+            match nodes[i].parent {
+                Some(p) if p < count => nodes[p].children.push(i),
+                _ => {}
+            }
+        }
+        let stack_count = unchecked { ebe_ufbx_count(raw, WHAT_STACKS) };
+        let mut stacks: Vec<Stack> = Vec::with_capacity(stack_count);
+        for i in 0..stack_count {
+            let mut times: [f64; 2] = [0.0; 2];
+            unchecked {
+                ebe_ufbx_stack_times(raw, i, times.as_mut_slice().ptr());
+            }
+            stacks.push(Stack { name: unchecked { name_of(raw, WHAT_STACKS, i) }, start: times[0], end: times[1] });
+        }
+        Ok(Scene { settings, nodes, stacks, raw })
+    }
+
+    /// The node named `name`, the first if several are.
+    pub fn find(&self, name: str) -> Option<usize> {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The animation stack named `name`.
+    pub fn stack_named(&self, name: str) -> Option<usize> {
+        for i in 0..self.stacks.len() {
+            if self.stacks[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Every node, each after its parent: depth first from the root, children in order.
+    pub fn order(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<usize> = Vec::new();
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].parent.is_none() {
+                stack.push(i);
+            }
+        }
+        stack.reverse();
+        while !stack.is_empty() {
+            let n = stack.pop().unwrap();
+            out.push(n);
+            let children = &self.nodes[n].children;
+            let mut k = children.len();
+            while k > 0 {
+                k -= 1;
+                stack.push(children[k]);
+            }
+        }
+        out
+    }
+
+    /// Where node `node` is in the world at rest; the identity for a node there is not.
+    pub fn world(&self, node: usize) -> Mat4 {
+        if node >= self.nodes.len() {
+            return Mat4::IDENTITY;
+        }
+        let mut m: [f64; 16] = [0.0; 16];
+        unchecked {
+            ebe_ufbx_node_world(self.raw, node, m.as_mut_slice().ptr());
+        }
+        matrix_of(m)
+    }
+
+    /// Where node `node` is in its parent at `time` seconds into stack `stack` (measured as
+    /// the file does: from 0, not from the stack's start).
+    pub fn evaluate(&self, stack: usize, node: usize, time: f64) -> Transform {
+        if stack >= self.stacks.len() || node >= self.nodes.len() {
+            return Transform::IDENTITY;
+        }
+        let mut t: [f64; 10] = [0.0; 10];
+        unchecked {
+            ebe_ufbx_evaluate(self.raw, stack, node, time, t.as_mut_slice().ptr());
+        }
+        transform_of(t)
+    }
+
+    /// Every node's place in its parent at `time` seconds into stack `stack`.
+    pub fn pose(&self, stack: usize, time: f64) -> Vec<Transform> {
+        let mut out: Vec<Transform> = Vec::with_capacity(self.nodes.len());
+        for i in 0..self.nodes.len() {
+            out.push(self.evaluate(stack, i, time));
+        }
+        out
+    }
+
+    /// How many meshes it has.
+    pub fn mesh_count(&self) -> usize {
+        unchecked { ebe_ufbx_count(self.raw, WHAT_MESHES) }
+    }
+
+    /// The textures it names, numbered as [Scene::to_document]'s images.
+    pub fn textures(&self) -> Vec<TextureFile> {
+        let count = unchecked { ebe_ufbx_count(self.raw, WHAT_TEXTURES) };
+        let mut out: Vec<TextureFile> = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut length: usize = 0;
+            let mut size: usize = 0;
+            let file = unchecked {
+                let text = ebe_ufbx_texture_file(self.raw, i, &mut length as *usize);
+                if length == 0 { String::new() } else { String::from_utf8_lossy(slice_from_raw(text, length)) }
+            };
+            let mut bytes: Vec<u8> = Vec::new();
+            unchecked {
+                let data = ebe_ufbx_texture_content(self.raw, i, &mut size as *usize);
+                if size > 0 && !data.is_null() {
+                    bytes.extend_from_slice(slice_from_raw(data, size));
+                }
+            }
+            out.push(TextureFile { name: unchecked { name_of(self.raw, WHAT_TEXTURES, i) }, file, bytes });
+        }
+        out
+    }
+}

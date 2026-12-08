@@ -1,0 +1,64 @@
+// The example's sounds, made in code as WAV files in memory: menu blips, an engine's loop and
+// two short pieces of music to crossfade between.
+
+use gamekit::wav_bytes;
+
+const RATE: u32 = 22050;
+
+/// A short blip at `frequency` hertz that falls in pitch a little and dies away.
+pub fn blip_wav(frequency: f32, seconds: f32) -> Vec<u8> {
+    let n = (seconds * RATE as f32) as usize;
+    let mut samples = Vec::with_capacity(n);
+    let mut phase = 0.0;
+    for i in 0..n {
+        let t = i as f32 / n as f32;
+        phase += frequency * (1.0 - 0.3 * t) / RATE as f32;
+        let wave = (phase * f32::TAU).sin() + 0.3 * (phase * f32::TAU * 2.0).sin();
+        samples.push(wave * 0.4 * (1.0 - t) * (1.0 - t));
+    }
+    wav_bytes(samples.as_slice(), RATE)
+}
+
+/// A second of an engine's drone, a whole number of cycles so it loops without a click.
+pub fn engine_wav() -> Vec<u8> {
+    let n = RATE as usize;
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / RATE as f32;
+        // 55 Hz and its harmonics, with a slower throb
+        let base = 55.0 * f32::TAU * t;
+        let wave = base.sin() * 0.5 + (base * 2.0).sin() * 0.3 + (base * 3.0).sin() * 0.15 + (base * 5.0).sin() * 0.08;
+        let throb = 0.8 + 0.2 * (11.0 * f32::TAU * t).sin();
+        samples.push(wave * throb * 0.5);
+    }
+    wav_bytes(samples.as_slice(), RATE)
+}
+
+/// Four seconds of music: a chord on each beat from `chords`, as frequencies of their roots,
+/// played as soft triads or, when `bright`, as quick arpeggios.
+pub fn music_wav(chords: [f32], bright: bool) -> Vec<u8> {
+    let n = RATE as usize * 4;
+    let beat = n / chords.len();
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let root = chords[i / beat];
+        let t = (i % beat) as f32 / RATE as f32;
+        let time = i as f32 / RATE as f32;
+        let mut value = 0.0;
+        if bright {
+            // a note of the triad every eighth of a beat
+            let step = ((i % beat) * 8 / beat) % 3;
+            let ratio = if step == 0 { 1.0 } else if step == 1 { 1.26 } else { 1.5 };
+            let note_t = ((i % beat) * 8 % beat) as f32 / RATE as f32;
+            value = (root * 2.0 * ratio * f32::TAU * time).sin() * (-note_t * 30.0).exp() * 0.5;
+            value += (root * 0.5 * f32::TAU * time).sin() * 0.3;
+        } else {
+            for ratio in [1.0, 1.26, 1.5].iter() {
+                value += (root * *ratio * f32::TAU * time).sin() * 0.2;
+            }
+            value *= (t * 4.0).min(1.0) * (1.0 - t * 0.3);
+        }
+        samples.push(value * 0.6);
+    }
+    wav_bytes(samples.as_slice(), RATE)
+}

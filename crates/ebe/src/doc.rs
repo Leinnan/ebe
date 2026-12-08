@@ -129,6 +129,11 @@ fn write_formats(
     default_dir: &dyn Fn(Format) -> PathBuf,
 ) -> Result<Written, String> {
     let mut warned = BTreeSet::new();
+    for warning in &docs.warnings {
+        if warned.insert(warning.clone()) {
+            eprintln!("warning: {warning}");
+        }
+    }
     let mut dirs = Vec::new();
     for &format in formats {
         let (pages, warnings) = match format {

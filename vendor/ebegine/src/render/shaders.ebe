@@ -1,0 +1,2559 @@
+//! The renderer's WGSL: the modules a [Renderer] adds to a library.
+
+/// The module `scene`: the camera and the scene's light as shaders have them, what a
+/// surface is, and how light falls on one. Every kind of material is put together with it.
+pub const SCENE_WGSL: str = "
+// The camera a pass is drawn for.
+struct View {
+    clip_from_world: mat4x4f,
+    view_from_world: mat4x4f,
+    world_from_clip: mat4x4f,
+    // where the camera is; w is the time in seconds
+    position: vec4f,
+    // the direction to the right of what it sees; w is the distance to the near plane
+    right: vec4f,
+    // the direction to the top of what it sees; w is the distance to the far plane
+    up: vec4f,
+    // the viewport: its width and height in pixels, and one over each
+    size: vec4f,
+    // from the world to clip space a frame ago, without that frame's jitter: the same as
+    // `clip_from_world_steady` for a view that has no frame before
+    clip_from_world_before: mat4x4f,
+    // this frame's without its jitter: `clip_from_world` unless the picture is moved by a
+    // part of a pixel each frame for the frames to be joined
+    clip_from_world_steady: mat4x4f,
+    clip_from_view: mat4x4f,
+    // how far the picture is moved in clip space this frame (xy) and the one before (zw)
+    jitter: vec4f,
+    // what a depth target holds at the near plane (x) and at the far plane (y): 0 and 1,
+    // or 1 and 0 where nearer is greater
+    depth: vec4f,
+    // the cells of the view's mist: how far from the camera they go (x) and how many
+    // deep they are (z, 0 for a view without mist)
+    cluster: vec4f,
+    // the number of the frame, from 1 and back to 0 after 65535 (x), and how many levels
+    // the picture of the solid things behind has in the third layer of `seen_pictures`
+    // (y, 0 for a view that has none), and 1 where its decals were laid in the fourth and
+    // fifth layers (z), and how far in front of the solid things see-through ones fade into
+    // them (w, 0 for not at all)
+    frame: vec4f,
+}
+@group(0) @binding(0) var<uniform> view: View;
+
+// A light at a point.
+struct PointLight {
+    // where it is; w is how far it reaches
+    position: vec4f,
+    // its light a unit away; w is which shadow maps are its, or -1
+    color: vec4f,
+}
+
+// A light at a point or a spot, as the lights' clusters and the list of spots have them.
+struct Light {
+    // where it is; w is how far it reaches
+    position: vec4f,
+    // its light a unit away; w is which of the atlas's shadow maps is its first, or -1
+    color: vec4f,
+    // the way a spot shines; w is 1 for a spot and 0 for a light to every side. For a
+    // rectangle that glows w is 2, and this is from its middle to the middle of its right
+    // edge
+    direction: vec4f,
+    // a spot's cone: what the cosine of the angle from its axis is multiplied by (x) and
+    // what is added (y), for how much of its light there is that way, 0 to 1; which
+    // picture it shines through, from 1 (z), and how far across the cone is a unit along
+    // its axis, turned over (w). For a rectangle, from its middle to the middle of its top
+    // edge, and w is 1 where its back shines too
+    cone: vec4f,
+}
+
+// What everything in a scene shares.
+struct Scene {
+    // light from everywhere, in linear light; w is how much the sky's colours light
+    ambient: vec4f,
+    // the sky straight up; w is the size of the sun's disc
+    sky_zenith: vec4f,
+    // the sky at the horizon; w is how bright the sky is drawn
+    sky_horizon: vec4f,
+    // the sky below the horizon; w is 1 when the environment is drawn as the sky
+    sky_ground: vec4f,
+    // the direction to the sun; w is how many slices its shadows have
+    sun_direction: vec4f,
+    sun_color: vec4f,
+    // where each slice of the sun's shadows ends, from the camera
+    cascade_splits: vec4f,
+    // the size of a texel of each slice's map, in the world
+    cascade_texels: vec4f,
+    // from the world to each slice's map
+    cascades: array<mat4x4f, 4>,
+    // the sun's shadows: the bias towards the sun, the bias along the normal and the
+    // softness, in texels, and one over the map's size
+    sun_shadow: vec4f,
+    // point lights' shadows: the near plane, bias, softness
+    point_shadow: vec4f,
+    // the fog's colour; w is how much it glows towards the sun
+    fog_color: vec4f,
+    // the fog's start and end, and the low fog's thickness and height
+    fog: vec4f,
+    // how fast the low fog thins, the number of point lights, how bright the environment
+    // is (0 without one) and its last mip level
+    more: vec4f,
+    // the environment's soft light; or, where the fourth number of the first is not 0,
+    // one more than the level of the environment's texture that holds it
+    sh: array<vec4f, 9>,
+    lights: array<PointLight, 16>,
+#ifdef CLUSTERED
+    // from the world to the clip space of the view the lights' clusters were cut in
+    cluster_from_world: mat4x4f,
+    // where that view's camera is; w is the distance the first slice of clusters ends before
+    cluster_eye: vec4f,
+    // the way it looks; w is how many slices the logarithm of a distance over that one is
+    cluster_forward: vec4f,
+    // how many clusters there are across, down and deep
+    cluster_grid: vec4f,
+    // the atlas of the lamps' shadows: one texel of it (x), and the bias towards the
+    // light, the bias along the normal and the softness, in texels of a map
+    atlas: vec4f,
+    // shadows whose edges widen with the distance to what casts them: how wide the sun's
+    // disc is (x, the tangent of half its angle; 0 for edges of one width) and a lamp
+    // (y, its radius). How far a texel looks towards the sun through what the view saw
+    // (z, 0 where that is not known), and how much of the end of each of the sun's
+    // slices is mixed with the next (w)
+    soft: vec4f,
+    // what was found in the picture itself before it is drawn: 1 where `seen_around` says
+    // how much of the light from all around reaches each texel (x), 1 where the first
+    // layer of `seen_pictures` says what each texel mirrors of the picture (y), and how
+    // much of the light its second layer says the picture throws back at each texel is
+    // added (z, 0 where it says nothing); and how many `probes` there are (w)
+    screen: vec4f,
+#endif
+}
+@group(1) @binding(0) var<uniform> scene: Scene;
+
+#ifndef DEPTH
+@group(1) @binding(1) var sun_shadow_map: texture_depth_2d_array;
+@group(1) @binding(2) var sun_shadow_sampler: sampler_comparison;
+#ifdef CLUSTERED
+// every lamp's shadow maps in one texture: six squares a light at a point, one a spot
+@group(1) @binding(3) var shadow_atlas: texture_depth_2d;
+@group(1) @binding(4) var shadow_atlas_sampler: sampler_comparison;
+#else
+@group(1) @binding(3) var point_shadow_map_0: texture_depth_cube;
+@group(1) @binding(4) var point_shadow_sampler_0: sampler_comparison;
+@group(1) @binding(5) var point_shadow_map_1: texture_depth_cube;
+@group(1) @binding(6) var point_shadow_sampler_1: sampler_comparison;
+@group(1) @binding(7) var point_shadow_map_2: texture_depth_cube;
+@group(1) @binding(8) var point_shadow_sampler_2: sampler_comparison;
+@group(1) @binding(9) var point_shadow_map_3: texture_depth_cube;
+@group(1) @binding(10) var point_shadow_sampler_3: sampler_comparison;
+#endif
+@group(1) @binding(11) var environment_map: texture_cube<f32>;
+@group(1) @binding(12) var environment_sampler: sampler;
+#ifdef CLUSTERED
+// layers: the table an environment is mirrored by, the two tables of rectangles that
+// glow, and from the fourth on the pictures spots shine through
+@group(1) @binding(13) var tables: texture_2d_array<f32>;
+#else
+@group(1) @binding(13) var brdf_table: texture_2d<f32>;
+#endif
+@group(1) @binding(14) var brdf_sampler: sampler;
+#ifdef CLUSTERED
+// One of the atlas's shadow maps.
+struct ShadowFace {
+    clip_from_world: mat4x4f,
+    // its square: the corner (xy) and the side (z), in parts of the atlas; w is the size
+    // of one of its texels a unit from the light
+    rect: vec4f,
+}
+// every lamp of the scene
+@group(1) @binding(15) var<storage, read> lights: array<Light>;
+@group(1) @binding(16) var<storage, read> shadow_faces: array<ShadowFace>;
+// two words a cluster (where its list begins, how many lamps it has), then the lists
+@group(1) @binding(17) var<storage, read> clusters: array<u32>;
+// how deep what the view's prepass saw is at each texel, as its depth target has it
+@group(1) @binding(18) var seen_depth: texture_2d<f32>;
+// the way the middle of the light from all around comes to each texel of the view, in the
+// world, and in alpha how much of that light comes: where `scene.screen.x` says so
+@group(1) @binding(19) var seen_around: texture_2d<f32>;
+// in the first layer the light each texel of the view mirrors of the picture itself,
+// times how sure of it the answer is, and how sure in alpha: where `scene.screen.y` says
+// so. In the second the light that what else is in the picture throws onto each texel,
+// times how much of all the ways the texel faces that is, and that part in alpha: where
+// `scene.screen.z` says so
+@group(1) @binding(20) var seen_pictures: texture_2d_array<f32>;
+// what the mist between the camera and each cell of what it sees adds to what is seen
+// through it, and in alpha how much of that it lets through: where `view.cluster.z` says
+// how many cells deep it is
+@group(1) @binding(21) var seen_mist: texture_3d<f32>;
+// A place the scene was looked at from, and the box of the scene it stands for.
+struct Probe {
+    // where it looked from, and how far beyond the box's sides it still answers: less
+    // than nothing for a probe that is not drawn
+    position: vec4f,
+    // the middle of the box, and the level of its image that is for the roughest surfaces
+    center: vec4f,
+    // from the middle of the box to its sides
+    extent: vec4f,
+}
+// the probes' images, six layers each, blurred in their levels as an environment's is
+@group(1) @binding(22) var probe_maps: texture_cube_array<f32>;
+@group(1) @binding(23) var<storage, read> probes: array<Probe>;
+@group(1) @binding(24) var probe_sampler: sampler;
+// A box of the scene with rows of places in it, at each of which the light that arrives
+// from every side is kept.
+struct Volume {
+    // the middle of the box, and how far beyond its sides it still lights
+    center: vec4f,
+    // from the middle of the box to its sides, and how far off a surface its light is read
+    extent: vec4f,
+    // how many places there are along each side, and the first of its slices
+    counts: vec4f,
+    more: vec4f,
+}
+// the volumes' light, a volume's slices after another's: in a slice the red is above the
+// green and that above the blue, and a texel is how much light there is at its place and
+// which way most of it comes from
+@group(1) @binding(25) var volume_light: texture_3d<f32>;
+@group(1) @binding(26) var<storage, read> volumes: array<Volume>;
+#else
+// The spots of a scene whose lights are not sorted into clusters.
+struct Spots {
+    // how many there are (x)
+    count: vec4f,
+    lights: array<Light, 8>,
+}
+@group(1) @binding(15) var<uniform> spots: Spots;
+#endif
+#endif
+
+#ifdef LIGHTMAP
+// The light baked for what a material is drawn on ([MaterialDesc::with_lightmap]): what
+// falls on a texel from all around, over pi, read with a mesh's second texture
+// coordinates.
+@group(2) @binding(30) var baked_light: texture_2d<f32>;
+@group(2) @binding(31) var baked_light_sampler: sampler;
+#endif
+
+#ifdef BINDLESS
+// The table of every material drawn bindless (`Renderer::set_bindless`): for each, a room
+// of 16 vectors; the first two hold the places of its textures among `material_textures`,
+// the next two those of their samplers among `material_samplers`, and its values follow.
+@group(2) @binding(0) var<storage, read> material_numbers: array<vec4f>;
+@group(2) @binding(1) var material_textures: binding_array<texture_2d<f32>, 1024>;
+@group(2) @binding(2) var material_samplers: binding_array<sampler, 16>;
+
+// where the values of a material start among `material_numbers`
+fn material_values(material: u32) -> u32 {
+    return material * 16u + 4u;
+}
+
+// the place among `material_textures` of a material's texture `slot`
+fn material_texture(material: u32, slot: u32) -> u32 {
+    return bitcast<u32>(material_numbers[material * 16u + slot / 4u][slot % 4u]);
+}
+
+// the place among `material_samplers` of the sampler of a material's texture `slot`
+fn material_sampler(material: u32, slot: u32) -> u32 {
+    return bitcast<u32>(material_numbers[material * 16u + 2u + slot / 4u][slot % 4u]);
+}
+#endif
+
+// A vertex in the world: what `displace` is given and gives back.
+struct Vertex {
+    position: vec3f,
+    normal: vec3f,
+    tangent: vec4f,
+    uv: vec2f,
+    uv1: vec2f,
+    color: vec4f,
+    custom: vec4f,
+    // which copy of a crowd it is of, from 0; 0 for what is not a crowd
+    copy: u32,
+}
+
+// What a mesh gives a fragment: see the notes of the package's materials.
+struct SurfaceIn {
+    position: vec3f,
+    normal: vec3f,
+    tangent: vec4f,
+    uv: vec2f,
+    uv1: vec2f,
+    color: vec4f,
+    custom: vec4f,
+    pixel: vec2f,
+    front: bool,
+#ifdef BINDLESS
+    // its material's place in the table of them
+    material: u32,
+#endif
+}
+
+// What a fragment is. A kind starts from `surface_of(in)` and sets what it knows, so it
+// keeps compiling when more is added here.
+struct Surface {
+    color: vec3f,
+    alpha: f32,
+    emissive: vec3f,
+    normal: vec3f,
+    roughness: f32,
+    metallic: f32,
+    occlusion: f32,
+    // how much of the sun the surface's own relief lets reach it (`relief_of`): 1 for all
+    relief_shadow: f32,
+    // What follows is read by the light of kinds with layers (`LAYERED`) alone; other
+    // kinds may set it and it is not seen.
+    // how much of a mirror dielectrics are: 0.5 is the 4% of most things
+    specular: f32,
+    // the index of refraction of what the surface is made of
+    ior: f32,
+    // a clear layer over the surface: how much of one, and how rough
+    clearcoat: f32,
+    clearcoat_roughness: f32,
+    // the soft light at the edges of cloth: its colour, and how rough
+    sheen: vec3f,
+    sheen_roughness: f32,
+    // how much highlights stretch along the tangent, -1 to 1
+    anisotropy: f32,
+    // how much light passes through instead of being scattered back, and how thick what
+    // it passes through is, in the world's units
+    transmission: f32,
+    thickness: f32,
+    // how much light scatters under the surface before it comes back: skin, wax
+    subsurface: f32,
+    // the colour of what dielectrics mirror, times `specular`
+    specular_color: vec3f,
+    // which way the clear layer faces: the mesh's own normal unless a map bends it
+    clearcoat_normal: vec3f,
+    // the way highlights stretch along when `anisotropy` is more than 0 (across it when
+    // less), in the world: the mesh's tangent unless a map turns it
+    anisotropy_direction: vec3f,
+    // what light passing through `thickness` keeps (rgb) after going `w` through it; 0 in
+    // w for all of it
+    attenuation: vec4f,
+    // how much of what is scattered comes out of the other side of a thin surface (w),
+    // tinted (rgb): leaves, paper, lampshades
+    diffuse_transmission: vec4f,
+    // the colour of the light that `subsurface` carries round past where the light reaches
+    subsurface_color: vec3f,
+}
+
+// The surface the mesh alone gives: its colour, rough, not metal.
+fn surface_of(in: SurfaceIn) -> Surface {
+    var s: Surface;
+    s.color = in.color.rgb;
+    s.alpha = in.color.a;
+    s.emissive = vec3f(0.0);
+    s.normal = in.normal;
+    s.roughness = 1.0;
+    s.metallic = 0.0;
+    s.occlusion = 1.0;
+    s.relief_shadow = 1.0;
+    s.specular = 0.5;
+    s.ior = 1.5;
+    s.clearcoat = 0.0;
+    s.clearcoat_roughness = 0.03;
+    s.sheen = vec3f(0.0);
+    s.sheen_roughness = 0.5;
+    s.anisotropy = 0.0;
+    s.transmission = 0.0;
+    s.thickness = 0.0;
+    s.subsurface = 0.0;
+    s.specular_color = vec3f(1.0);
+    s.clearcoat_normal = in.normal;
+    s.anisotropy_direction = in.tangent.xyz;
+    s.attenuation = vec4f(1.0, 1.0, 1.0, 0.0);
+    s.diffuse_transmission = vec4f(1.0, 1.0, 1.0, 0.0);
+    s.subsurface_color = vec3f(1.0);
+    return s;
+}
+
+// A colour of an image or a vertex (sRGB) as linear light.
+fn linear_of(srgb: vec3f) -> vec3f {
+    let low = srgb / 12.92;
+    let high = pow((srgb + vec3f(0.055)) / 1.055, vec3f(2.4));
+    return select(high, low, srgb <= vec3f(0.04045));
+}
+
+// Where the view meets the relief of a height map, and how much of the sun reaches it there.
+struct Relief {
+    uv: vec2f,
+    shadow: f32,
+}
+
+// Where along `uv` the view first meets the relief a height map stands for (the alpha of
+// `heights`: 1 at the surface, 0 `abs(depth)` below it in the world's units), found by
+// stepping down the view's ray through it; and, when `depth` is less than 0, how much of
+// the sun reaches that point past the relief between it and the sun. `dx` and `dy` are how
+// `uv` changes across a pixel, which every read of `heights` is given, so the steps may
+// stop where they like. Texture coordinates are followed across the surface by how they
+// change from pixel to pixel: meshes need no tangents for this.
+// Drawn bindless, the heights are the material's texture 2 (its normal map), read from the
+// table where they are wanted: a texture and a sampler of the arrays handed to a function
+// crash the shader compiler of NVIDIA's Vulkan driver.
+#ifdef BINDLESS
+fn relief_of(in: SurfaceIn, uv: vec2f, dx: vec2f, dy: vec2f, depth: f32) -> Relief {
+#else
+fn relief_of(in: SurfaceIn, uv: vec2f, dx: vec2f, dy: vec2f, depth: f32, heights: texture_2d<f32>, heights_sampler: sampler) -> Relief {
+#endif
+    var r = Relief(uv, 1.0);
+    let px = dpdx(in.position);
+    let py = dpdy(in.position);
+    let v = normalize(view.position.xyz - in.position);
+    var n = normalize(in.normal);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    // how u and v grow across the surface in the world
+    let det = dot(n, cross(px, py));
+    if (abs(det) < 1e-30) {
+        return r;
+    }
+    let across_x = cross(py, n);
+    let across_y = cross(n, px);
+    let grow_u = (across_x * dx.x + across_y * dy.x) / det;
+    let grow_v = (across_x * dx.y + across_y * dy.y) / det;
+    let deep = abs(depth);
+    let nv = max(dot(n, v), 0.1);
+    // down the ray from the surface to `deep` below it, in steps
+    let steps = i32(mix(32.0, 8.0, nv));
+    let layer = 1.0 / f32(steps);
+    let stride = -vec2f(dot(grow_u, v), dot(grow_v, v)) * (deep / nv) * layer;
+    var at = uv;
+    var ray = 1.0;
+#ifdef BINDLESS
+    var found = textureSampleGrad(material_textures[material_texture(in.material, 2u)], material_samplers[material_sampler(in.material, 2u)], at, dx, dy).a;
+#else
+    var found = textureSampleGrad(heights, heights_sampler, at, dx, dy).a;
+#endif
+    var before = at;
+    var above = 0.0;
+    for (var i = 0; i < steps && found < ray; i++) {
+        before = at;
+        above = found - ray;
+        at += stride;
+        ray -= layer;
+#ifdef BINDLESS
+        found = textureSampleGrad(material_textures[material_texture(in.material, 2u)], material_samplers[material_sampler(in.material, 2u)], at, dx, dy).a;
+#else
+        found = textureSampleGrad(heights, heights_sampler, at, dx, dy).a;
+#endif
+    }
+    // between the last step above the relief and the first below it
+    let below = found - ray;
+    let back = below / max(below - above, 0.00001);
+    at = mix(at, before, back);
+    let height = ray + layer * back;
+    r.uv = at;
+    if (depth >= 0.0) {
+        return r;
+    }
+    let l = scene.sun_direction.xyz;
+    let nl = dot(n, l);
+    if (nl <= 0.0) {
+        r.shadow = 0.0;
+        return r;
+    }
+    // up the ray to the sun until it leaves the relief, keeping how far the relief rises
+    // over it, less for what is further away
+    let climb = 1.0 - height;
+    if (climb <= 0.001) {
+        return r;
+    }
+    let rise = vec2f(dot(grow_u, l), dot(grow_v, l)) * (deep * climb / max(nl, 0.1));
+    var over = 0.0;
+    for (var i = 1; i <= 12; i++) {
+        let t = f32(i) / 12.0;
+#ifdef BINDLESS
+        let h = textureSampleGrad(material_textures[material_texture(in.material, 2u)], material_samplers[material_sampler(in.material, 2u)], at + rise * t, dx, dy).a;
+#else
+        let h = textureSampleGrad(heights, heights_sampler, at + rise * t, dx, dy).a;
+#endif
+        over = max(over, (h - (height + climb * t)) * (1.0 - t));
+    }
+    r.shadow = 1.0 - clamp(over * 8.0, 0.0, 1.0);
+    return r;
+}
+
+// The normal a texel of a normal map (0 to 1 a channel) stands for on this fragment,
+// bent `scale` times as much. Meshes without tangents keep their own normal.
+fn normal_of_map(in: SurfaceIn, texel: vec3f, scale: f32) -> vec3f {
+    let n = in.normal;
+    if (dot(in.tangent.xyz, in.tangent.xyz) < 0.0001) {
+        return n;
+    }
+    let t = normalize(in.tangent.xyz - n * dot(n, in.tangent.xyz));
+    let b = cross(n, t) * select(1.0, -1.0, in.tangent.w < 0.0);
+    var tn = texel * 2.0 - vec3f(1.0);
+    tn = vec3f(tn.xy * scale, tn.z);
+    return normalize(t * tn.x + b * tn.y + n * tn.z);
+}
+
+// The sky's colour in a direction.
+fn sky_color(d: vec3f) -> vec3f {
+    let up = mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, pow(clamp(d.y, 0.0, 1.0), 0.6));
+    let down = mix(scene.sky_horizon.rgb, scene.sky_ground.rgb, pow(clamp(-d.y, 0.0, 1.0), 0.4));
+    return select(down, up, d.y >= 0.0);
+}
+
+// How much of what is at `p` the fog hides, 0 to 1.
+fn fog_amount(p: vec3f) -> f32 {
+    let r = p - view.position.xyz;
+    let dist = length(r);
+    var amount = clamp((dist - scene.fog.x) / (scene.fog.y - scene.fog.x), 0.0, 1.0);
+    if (scene.fog.z > 0.0) {
+        let k = max(scene.more.x, 0.0001);
+        let at_eye = exp(clamp(-k * (view.position.y - scene.fog.w), -30.0, 30.0));
+        let at_p = exp(clamp(-k * (p.y - scene.fog.w), -30.0, 30.0));
+        var along = at_eye;
+        if (abs(r.y) > 0.001) {
+            along = (at_eye - at_p) / (k * r.y);
+        }
+        amount = max(amount, 1.0 - exp(-scene.fog.z * dist * along));
+    }
+    return amount;
+}
+
+// How far along the view the point `p` of the world is.
+fn view_distance(p: vec3f) -> f32 {
+    return -(view.view_from_world * vec4f(p, 1.0)).z;
+}
+
+// How far along the view the solid thing behind the texel `pixel` (`in.pixel`) is, as
+// the view's prepass saw it; less than 0 where the view has no such depth: on the
+// Baseline tier, and in views that draw no see-through kind made `reading_depth` (nor
+// soft edges, nor contact shadows). For see-through kinds.
+fn solid_distance(pixel: vec2f) -> f32 {
+#ifdef CLUSTERED
+#ifndef DEPTH
+    if ((u32(view.frame.z) & 2u) != 0u) {
+        return distance_of_depth(textureLoad(seen_depth, vec2i(pixel), 0).r);
+    }
+#endif
+#endif
+    return -1.0;
+}
+
+// How much lies between the fragment `in` and the solid thing behind it, along the view:
+// the depth of water seen through it. Less than 0 where it is not known
+// (`solid_distance`).
+fn depth_behind(in: SurfaceIn) -> f32 {
+    let solid = solid_distance(in.pixel);
+    if (solid < 0.0) {
+        return -1.0;
+    }
+    return max(solid - view_distance(in.position), 0.0);
+}
+
+// The fog's colour looking towards `p`.
+fn fog_color(p: vec3f) -> vec3f {
+    let dir = normalize(p - view.position.xyz + vec3f(0.0, 0.000001, 0.0));
+    return scene.fog_color.rgb + scene.sun_color.rgb * scene.fog_color.w * pow(max(dot(dir, scene.sun_direction.xyz), 0.0), 8.0);
+}
+
+// A colour at `p` seen through the scene's fog.
+fn scene_fog(color: vec3f, p: vec3f) -> vec3f {
+    return mix(color, fog_color(p), fog_amount(p));
+}
+
+#ifdef CLUSTERED
+#ifndef DEPTH
+// What the mist between the camera and `p` adds to what is seen there, and in alpha how
+// much of that it lets through: nothing and all of it for a view without mist.
+fn mist_before(p: vec3f) -> vec4f {
+    let deep = view.cluster.z;
+    if (deep < 0.5) {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    let clip = view.clip_from_world_steady * vec4f(p, 1.0);
+    let uv = clip.xy / max(clip.w, 0.0001) * vec2f(0.5, -0.5) + vec2f(0.5);
+    let forward = -vec3f(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z);
+    let ahead = dot(p - view.position.xyz, forward);
+    // the nearer cells are the thinner, and a cell holds what there is up to its far side
+    let s = sqrt(clamp(ahead / view.cluster.x, 0.0, 1.0)) * deep;
+    let edge = vec3f(0.5) / vec3f(textureDimensions(seen_mist));
+    let found = textureSampleLevel(seen_mist, probe_sampler, clamp(vec3f(uv, (s - 0.5) / deep), edge, vec3f(1.0) - edge), 0.0);
+    // short of where the first cell ends there is less of it
+    let whole = view.cluster.x / (deep * deep);
+    return mix(vec4f(0.0, 0.0, 0.0, 1.0), found, clamp(ahead / whole, 0.0, 1.0));
+}
+#endif
+#endif
+
+fn sun_shadow_lookup(uv: vec2f, slice: i32, reference: f32) -> f32 {
+#ifdef DEPTH
+    return 1.0;
+#else
+    return textureSampleCompareLevel(sun_shadow_map, sun_shadow_sampler, uv, slice, reference);
+#endif
+}
+
+fn point_shadow_lookup(slot: i32, d: vec3f, reference: f32) -> f32 {
+#ifdef DEPTH
+    return 1.0;
+#else
+#ifdef CLUSTERED
+    return 1.0;
+#else
+    switch (slot) {
+        case 0: {
+            return textureSampleCompareLevel(point_shadow_map_0, point_shadow_sampler_0, d, reference);
+        }
+        case 1: {
+            return textureSampleCompareLevel(point_shadow_map_1, point_shadow_sampler_1, d, reference);
+        }
+        case 2: {
+            return textureSampleCompareLevel(point_shadow_map_2, point_shadow_sampler_2, d, reference);
+        }
+        default: {
+            return textureSampleCompareLevel(point_shadow_map_3, point_shadow_sampler_3, d, reference);
+        }
+    }
+#endif
+#endif
+}
+
+fn environment_lookup(d: vec3f, level: f32) -> vec3f {
+#ifdef DEPTH
+    return vec3f(0.0);
+#else
+    return textureSampleLevel(environment_map, environment_sampler, d, level).rgb;
+#endif
+}
+
+fn brdf_lookup(nv: f32, roughness: f32) -> vec2f {
+#ifdef DEPTH
+    return vec2f(1.0, 0.0);
+#else
+#ifdef CLUSTERED
+    return textureSampleLevel(tables, brdf_sampler, vec2f(nv, roughness), 0, 0.0).rg;
+#else
+    return textureSampleLevel(brdf_table, brdf_sampler, vec2f(nv, roughness), 0.0).rg;
+#endif
+#endif
+}
+
+// A place on a disc of radius 1: number `i` of `count` spread evenly over it, the whole
+// turned by `turn` radians.
+fn disc(i: i32, count: i32, turn: f32) -> vec2f {
+    let r = sqrt((f32(i) + 0.5) / f32(count));
+    let a = f32(i) * 2.39996323 + turn;
+    return vec2f(cos(a), sin(a)) * r;
+}
+
+// An angle that differs from texel to texel of what the view draws, for lookups spread
+// over a disc: neighbours look in different places, and where the picture is moved from
+// frame to frame for its frames to be joined, so does each frame.
+fn turn_at(p: vec3f) -> f32 {
+    let clip = view.clip_from_world * vec4f(p, 1.0);
+    var pixel = floor((clip.xy / max(clip.w, 0.0001) * vec2f(0.5, -0.5) + 0.5) * view.size.xy);
+    if (view.jitter.x != 0.0 || view.jitter.y != 0.0) {
+        pixel += vec2f(5.588238 * f32(i32(view.frame.x) % 64));
+    }
+    return fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715)))) * 6.2831853;
+}
+
+// How much of the sun reaches `p` on a surface facing `n`, by slice `c` of its shadows.
+fn sun_shadow_in(c: i32, p: vec3f, n: vec3f) -> f32 {
+    // the size of a texel of this slice's map, in the world
+    let texel = scene.cascade_texels[c];
+    let slope = 1.0 - clamp(dot(n, scene.sun_direction.xyz), 0.0, 1.0);
+    // looked up a little off the surface, along its normal and towards the sun, against
+    // shadows of its own
+    let off = n * (scene.sun_shadow.y * (0.5 + slope)) + scene.sun_direction.xyz * (scene.sun_shadow.x * (1.0 + slope * 2.0));
+    let lp = scene.cascades[c] * vec4f(p + off * texel, 1.0);
+    let ndc = lp.xyz / lp.w;
+    if (ndc.z > 1.0) {
+        return 1.0;
+    }
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let reference = ndc.z;
+#ifdef CLUSTERED
+#ifndef DEPTH
+    if (scene.soft.x > 0.0) {
+        // an edge as wide as the sun's disc makes it: what is in the way is looked for
+        // first, as far around as a thing eight units off could shade from
+        let turn = turn_at(p);
+        let size = 1.0 / scene.sun_shadow.w;
+        let around = clamp(scene.soft.x * 8.0 / texel, 1.5, 24.0);
+        var sum = 0.0;
+        var found = 0.0;
+        for (var i = 0; i < 8; i++) {
+            let at = uv + disc(i, 8, turn) * (around * scene.sun_shadow.w);
+            let stored = textureLoad(sun_shadow_map, clamp(vec2i(at * size), vec2i(0), vec2i(i32(size) - 1)), c, 0);
+            if (stored < reference) {
+                sum += stored;
+                found += 1.0;
+            }
+        }
+        if (found == 0.0) {
+            return 1.0;
+        }
+        // how deep the slice's map is in the world: its matrix makes one of that
+        let m = scene.cascades[c];
+        let deep = 1.0 / max(length(vec3f(m[0].z, m[1].z, m[2].z)), 0.000001);
+        // the further what casts the shadow is from where it falls, the wider its edge
+        let apart = (reference - sum / found) * deep;
+        let wide = clamp(apart * scene.soft.x / texel, max(scene.sun_shadow.z, 0.5), around);
+        var soft = 0.0;
+        for (var i = 0; i < 16; i++) {
+            soft += sun_shadow_lookup(uv + disc(i, 16, turn) * (wide * scene.sun_shadow.w), c, reference);
+        }
+        return soft / 16.0;
+    }
+#endif
+#endif
+    // nine lookups, each compared and blended over four texels by the GPU: a soft edge
+    // four texels wide (wider with the softness)
+    let spread = scene.sun_shadow.w * scene.sun_shadow.z;
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            lit += sun_shadow_lookup(uv + vec2f(f32(x), f32(y)) * spread, c, reference);
+        }
+    }
+    return lit / 9.0;
+}
+
+// How much of the sun reaches `p` on a surface facing `n` (or facing nothing: zero), 0 to 1.
+fn sun_shadow(p: vec3f, n: vec3f) -> f32 {
+    let count = i32(scene.sun_direction.w);
+    if (count == 0) {
+        return 1.0;
+    }
+    let forward = -vec3f(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z);
+    let depth = dot(p - view.position.xyz, forward);
+    var c = count;
+    for (var i = 0; i < count; i++) {
+        if (depth <= scene.cascade_splits[i]) {
+            c = i;
+            break;
+        }
+    }
+    if (c >= count) {
+        return 1.0;
+    }
+    var lit = sun_shadow_in(c, p, n);
+#ifdef CLUSTERED
+    // towards the end of a slice the next is mixed in, so that no line shows where the
+    // maps change
+    let band = scene.cascade_splits[c] * scene.soft.w;
+    if (band > 0.0 && c + 1 < count && depth > scene.cascade_splits[c] - band) {
+        lit = mix(lit, sun_shadow_in(c + 1, p, n), (depth - (scene.cascade_splits[c] - band)) / band);
+    }
+#endif
+    // the last slice fades out at the shadows' reach
+    let last = scene.cascade_splits[count - 1];
+    let fade = clamp((depth - last * 0.9) / (last * 0.1), 0.0, 1.0);
+    return mix(lit, 1.0, fade);
+}
+
+// How much of a point light reaches `p`, 0 to 1: `slot` says which shadow maps are the
+// light's, `reach` how far it shines.
+fn point_shadow(slot: i32, light: vec3f, reach: f32, p: vec3f, n: vec3f) -> f32 {
+    if (slot < 0) {
+        return 1.0;
+    }
+    let near = scene.point_shadow.x;
+    let far = max(reach, near * 2.0);
+    // from the light to the surface, moved a little off it against shadows of its own
+    let d = p + n * scene.point_shadow.y - light;
+    let along = max(abs(d.x), max(abs(d.y), abs(d.z)));
+    let nearer = max(along - scene.point_shadow.y, near);
+    // the depth a map has for something that far along the axis of its face
+    let reference = far / (far - near) - far * near / ((far - near) * nearer);
+    let spread = scene.point_shadow.z * length(d);
+    var lit = point_shadow_lookup(slot, d, reference);
+    lit += point_shadow_lookup(slot, d + vec3f(spread, spread, spread), reference);
+    lit += point_shadow_lookup(slot, d + vec3f(-spread, -spread, spread), reference);
+    lit += point_shadow_lookup(slot, d + vec3f(-spread, spread, -spread), reference);
+    lit += point_shadow_lookup(slot, d + vec3f(spread, -spread, -spread), reference);
+    return lit / 5.0;
+}
+
+const PI: f32 = 3.14159265;
+
+fn distribution_ggx(nh: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+fn geometry_smith(nv: f32, nl: f32, roughness: f32) -> f32 {
+    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    return (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+}
+
+fn fresnel(c: f32, f0: vec3f) -> vec3f {
+    return f0 + (vec3f(1.0) - f0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0);
+}
+
+// How much of a mirror the surface is straight on, of each colour.
+fn surface_f0(s: Surface) -> vec3f {
+#ifdef LAYERED
+    // a dielectric mirrors as its index of refraction says, scaled by `specular` (0.5
+    // keeps it) and tinted
+    let r = (s.ior - 1.0) / (s.ior + 1.0);
+    let dielectric = min(vec3f(r * r * 2.0 * s.specular) * s.specular_color, vec3f(1.0));
+    return mix(dielectric, s.color, s.metallic);
+#else
+    return mix(vec3f(0.04), s.color, s.metallic);
+#endif
+}
+
+#ifdef LAYERED
+// The normal the surroundings are mirrored about: where highlights stretch, it is bent
+// towards the way they stretch, as the mirrored image is smeared along it (McAuley's
+// bent normal, as Filament has it).
+fn mirror_normal(s: Surface, v: vec3f) -> vec3f {
+    let n = s.normal;
+    if (abs(s.anisotropy) < 0.001 || dot(n, n) < 0.25) {
+        return n;
+    }
+    let t = layered_tangent(s);
+    let along = select(cross(n, t), t, s.anisotropy >= 0.0);
+    let across = cross(along, v);
+    let bent = cross(across, along);
+    let bend = abs(s.anisotropy) * clamp(5.0 * s.roughness, 0.0, 1.0);
+    let way = normalize(mix(n, bent, bend));
+    return select(n, way, dot(way, way) > 0.25);
+}
+
+// The way highlights stretch, made square to the normal.
+fn layered_tangent(s: Surface) -> vec3f {
+    let n = s.normal;
+    var t = s.anisotropy_direction - n * dot(n, s.anisotropy_direction);
+    if (dot(t, t) < 0.000001) {
+        t = cross(n, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n.x) > 0.9));
+    }
+    return normalize(t);
+}
+
+// The distribution of anisotropic GGX: `at` and `ab` are how rough along `t` and `b`.
+fn distribution_ggx_aniso(nh: f32, th: f32, bh: f32, at: f32, ab: f32) -> f32 {
+    let a2 = at * ab;
+    let d = vec3f(ab * th, at * bh, a2 * nh);
+    let d2 = dot(d, d);
+    let b2 = a2 / max(d2, 0.0000001);
+    return a2 * b2 * b2 / PI;
+}
+
+// Its visibility, height-correlated (Heitz 2014), with the 4 nl nv of the brdf in it.
+fn visibility_ggx_aniso(at: f32, ab: f32, tv: f32, bv: f32, nv: f32, tl: f32, bl: f32, nl: f32) -> f32 {
+    let lv = nl * length(vec3f(at * tv, ab * bv, nv));
+    let ll = nv * length(vec3f(at * tl, ab * bl, nl));
+    return 0.5 / max(lv + ll, 0.0000001);
+}
+
+// The soft light at the edges of cloth: Charlie's distribution (Estevez and Kulla 2017).
+fn distribution_charlie(nh: f32, roughness: f32) -> f32 {
+    let a = max(roughness * roughness, 0.0001);
+    let inv = 1.0 / a;
+    let sin2 = max(1.0 - nh * nh, 0.0);
+    return (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * PI);
+}
+
+// Neubelt and Pettineo's visibility for it, with the 4 nl nv in it.
+fn visibility_neubelt(nl: f32, nv: f32) -> f32 {
+    return 1.0 / (4.0 * (nl + nv - nl * nv));
+}
+
+// How much of the light the sheen sends back from all around, seen at `nv`: a fit made
+// for this engine of the integral of the two above (to within 0.03 on the whole).
+fn sheen_albedo(nv: f32, roughness: f32) -> f32 {
+    let r = roughness;
+    let a = 2.3105 - 3.9040 * r + 2.1609 * r * r;
+    let b = 1.6239 / (r + 0.0735) + 0.3629;
+    let c = 0.0596 * r + 0.0081 * r * r;
+    return clamp(a * exp(-b * nv) + c, 0.0, 1.0);
+}
+
+fn max_of(c: vec3f) -> f32 {
+    return max(c.x, max(c.y, c.z));
+}
+
+// The brdf of a surface with layers: highlights that stretch, the colour of what
+// dielectrics mirror, sheen over it, and a clear coat over all.
+fn layered_brdf(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+    let n = s.normal;
+    let nl = dot(n, l);
+    let h = normalize(l + v);
+    let lh = max(dot(l, h), 0.0);
+    var lit = vec3f(0.0);
+    let through = s.diffuse_transmission.w * (1.0 - s.metallic);
+    // light that scatters under the surface comes out a little way round past where the
+    // light reaches (wrapped lighting), in its own colour
+    var reach = vec3f(max(nl, 0.0));
+    if (s.subsurface > 0.0) {
+        let wrapped = max((nl + s.subsurface) / (1.0 + s.subsurface), 0.0);
+        reach += max(wrapped - max(nl, 0.0), 0.0) * s.subsurface_color;
+    }
+    if (nl <= 0.0 && max_of(reach) > 0.0) {
+        let f = fresnel(max(dot(n, v), 0.0), surface_f0(s));
+        lit = (vec3f(1.0) - f) * (1.0 - s.metallic) * (1.0 - through) * s.color * reach;
+    }
+    // and a thin surface lets what is scattered through to its other side
+    if (nl < 0.0 && through > 0.0) {
+        lit += through * s.diffuse_transmission.rgb * s.color * -nl;
+    }
+    if (nl > 0.0) {
+        let nv = max(dot(n, v), 0.001);
+        let nh = max(dot(n, h), 0.0);
+        let f0 = surface_f0(s);
+        let f = fresnel(max(dot(h, v), 0.0), f0);
+        var spec: vec3f;
+        if (abs(s.anisotropy) >= 0.001) {
+            let t = layered_tangent(s);
+            let b = cross(n, t);
+            let a = s.roughness * s.roughness;
+            let at = max(a * (1.0 + s.anisotropy), 0.001);
+            let ab = max(a * (1.0 - s.anisotropy), 0.001);
+            spec = distribution_ggx_aniso(nh, dot(t, h), dot(b, h), at, ab) * visibility_ggx_aniso(at, ab, dot(t, v), dot(b, v), nv, dot(t, l), dot(b, l), nl) * f;
+        } else {
+            spec = distribution_ggx(nh, s.roughness) * geometry_smith(nv, nl, s.roughness) * f / (4.0 * nv * nl + 0.0001);
+        }
+        let diffuse = (vec3f(1.0) - f) * (1.0 - s.metallic) * (1.0 - through) * s.color;
+        var base = diffuse * reach + spec * (PI * nl);
+        if (max_of(s.sheen) > 0.0) {
+            let sheen_rough = clamp(s.sheen_roughness, 0.07, 1.0);
+            let sheen = s.sheen * (distribution_charlie(nh, sheen_rough) * visibility_neubelt(nl, nv) * PI * nl);
+            base = base * (1.0 - max_of(s.sheen) * sheen_albedo(nv, sheen_rough)) + sheen;
+        }
+        lit = base;
+    }
+    if (s.clearcoat > 0.0) {
+        let c = normalize(s.clearcoat_normal);
+        let cl = dot(c, l);
+        let fc = fresnel(lh, vec3f(0.04)).x * s.clearcoat;
+        lit *= 1.0 - fc;
+        if (cl > 0.0) {
+            let rough = clamp(s.clearcoat_roughness, 0.03, 1.0);
+            let coat = distribution_ggx(max(dot(c, h), 0.0), rough) * 0.25 / max(lh * lh, 0.0001) * fc;
+            lit += vec3f(coat * PI * cl);
+        }
+    }
+    return lit * radiance;
+}
+#else
+fn mirror_normal(s: Surface, v: vec3f) -> vec3f {
+    return s.normal;
+}
+#endif
+
+// The light a surface sends towards `v` of a light of `radiance` that comes from `l`: the
+// kind's own `fn light` where it has one (`LIGHT`), else `standard_light`.
+fn brdf(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+#ifdef LIGHT
+    return light(s, l, v, radiance);
+#else
+    return standard_light(s, l, v, radiance);
+#endif
+}
+
+// The light a surface sends towards `v` of a light of `radiance` that comes from `l`, as
+// every lit kind has it unless it has `fn light` of its own. A light of radiance 1
+// straight onto a rough surface gives the surface's colour. A surface whose normal is zero
+// faces every light: sprites, smoke.
+fn standard_light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+    let n = s.normal;
+    if (dot(n, n) < 0.25) {
+        return s.color * (1.0 - s.metallic) * radiance;
+    }
+#ifdef LAYERED
+    return layered_brdf(s, l, v, radiance);
+#else
+    let nl = dot(n, l);
+    if (nl <= 0.0) {
+        return vec3f(0.0);
+    }
+    let h = normalize(l + v);
+    let nv = max(dot(n, v), 0.001);
+    let nh = max(dot(n, h), 0.0);
+    let f0 = mix(vec3f(0.04), s.color, s.metallic);
+    let f = fresnel(max(dot(h, v), 0.0), f0);
+    let spec = distribution_ggx(nh, s.roughness) * geometry_smith(nv, nl, s.roughness) * f / (4.0 * nv * nl + 0.0001);
+    let diffuse = (vec3f(1.0) - f) * (1.0 - s.metallic) * s.color;
+    return (diffuse + spec * PI) * radiance * nl;
+#endif
+}
+
+// The highlight of a light from `l` seen from `v`, without the scattered light: what
+// `standard_light` adds to the colour, for kinds of their own light.
+fn highlight_light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+    let n = s.normal;
+    let nl = dot(n, l);
+    if (dot(n, n) < 0.25 || nl <= 0.0) {
+        return vec3f(0.0);
+    }
+    let h = normalize(l + v);
+    let nv = max(dot(n, v), 0.001);
+    let nh = max(dot(n, h), 0.0);
+    let f = fresnel(max(dot(h, v), 0.0), surface_f0(s));
+    return distribution_ggx(nh, s.roughness) * geometry_smith(nv, nl, s.roughness) * f / (4.0 * nv * nl + 0.0001) * PI * radiance * nl;
+}
+
+// Light on skin and wax, for a kind's `fn light`. The scattered light wraps past where the
+// light stops reaching, as far as `s.subsurface` says (0 not at all, 1 round to the back),
+// tinted `s.subsurface_color` where only the wrap lights it; thin parts lit from behind
+// glow towards an eye that looks into the light (ears, fingers: `s.diffuse_transmission`,
+// its tint in rgb and how much in w); the highlight is `highlight_light`.
+fn wrapped_light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+    let n = s.normal;
+    if (dot(n, n) < 0.25) {
+        return standard_light(s, l, v, radiance);
+    }
+    let nl = dot(n, l);
+    let w = clamp(s.subsurface, 0.0, 1.0);
+    // as much light in all as without the wrap
+    let wrapped = max(nl + w, 0.0) / ((1.0 + w) * (1.0 + w));
+    let tint = mix(s.subsurface_color, vec3f(1.0), clamp(nl, 0.0, 1.0));
+    let soft = s.color * (1.0 - s.metallic) * wrapped * tint;
+    let through = s.diffuse_transmission;
+    let behind = pow(clamp(dot(v, -normalize(l + n * 0.4)), 0.0, 1.0), 4.0);
+    let back = s.color * through.rgb * (through.w * behind);
+    return (soft + back) * radiance + highlight_light(s, l, v, radiance);
+}
+
+// One highlight of hair along `t`, its tangent moved towards the normal `n` by `shift`: a
+// stripe across the strands, `sharp` the power of its fall.
+fn strand_highlight(t: vec3f, n: vec3f, h: vec3f, shift: f32, sharp: f32) -> f32 {
+    let moved = normalize(t + n * shift);
+    let th = dot(moved, h);
+    let across = sqrt(max(1.0 - th * th, 0.0));
+    return pow(across, sharp) * (sharp + 2.0) / 8.0 * smoothstep(-1.0, 0.0, th);
+}
+
+// Light on hair, for a kind's `fn light`: Kajiya and Kay's, with Scheuermann's two
+// highlights. The strands run along `s.anisotropy_direction` (the mesh's tangent unless the
+// kind turns it); the first highlight, white, is moved along the normal by `shift`, the
+// second, tinted by the hair's colour and wider, the other way. `s.roughness` makes both
+// wider. The scattered light is soft, as through many strands.
+fn strand_light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f, shift: f32) -> vec3f {
+    let n = select(l, s.normal, dot(s.normal, s.normal) > 0.25);
+    var t = s.anisotropy_direction - n * dot(n, s.anisotropy_direction);
+    if (dot(t, t) < 0.000001) {
+        t = cross(n, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n.x) > 0.9));
+    }
+    t = normalize(t);
+    let soft = clamp(0.75 * dot(n, l) + 0.25, 0.0, 1.0);
+    let h = normalize(l + v);
+    let r = clamp(s.roughness, 0.05, 1.0);
+    let sharp = clamp(2.0 / (r * r * r * r) - 2.0, 1.0, 1024.0);
+    let first = strand_highlight(t, n, h, shift, sharp);
+    let second = strand_highlight(t, n, h, -shift, max(sharp * 0.25, 1.0));
+    let f0 = surface_f0(s);
+    let shine = f0 * first + s.color * f0 * second;
+    return (s.color * (1.0 - s.metallic) + shine) * soft * radiance;
+}
+
+// The environment's soft light on a surface facing `n`, over pi.
+fn environment_irradiance(n: vec3f) -> vec3f {
+    if (scene.sh[0].w > 0.5) {
+        return environment_lookup(n, scene.sh[0].w - 1.0);
+    }
+    let e = scene.sh[0].rgb * 0.282095
+        + scene.sh[1].rgb * (0.488603 * n.y) + scene.sh[2].rgb * (0.488603 * n.z) + scene.sh[3].rgb * (0.488603 * n.x)
+        + scene.sh[4].rgb * (1.092548 * n.x * n.y) + scene.sh[5].rgb * (1.092548 * n.y * n.z)
+        + scene.sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0)) + scene.sh[7].rgb * (1.092548 * n.x * n.z)
+        + scene.sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+    return max(e, vec3f(0.0));
+}
+
+// How much of the mirrored surroundings a crease hides (Lagarde, Moving Frostbite to PBR).
+fn specular_occlusion(nv: f32, ao: f32, roughness: f32) -> f32 {
+    return clamp(pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+// How much of the light from all around a surface of the colour `color` gets where `open`
+// of it comes straight: what does not is partly made up by the light the surface throws
+// into its own crease, the more the lighter it is (Jimenez et al. 2016).
+fn light_in_a_crease(open: f32, color: vec3f) -> vec3f {
+    let a = 2.0404 * color - vec3f(0.3324);
+    let b = -4.7951 * color + vec3f(0.6417);
+    let c = 2.7552 * color + vec3f(0.6903);
+    return min(max(vec3f(open), ((open * a + b) * open + c) * open), vec3f(1.0));
+}
+
+// The light of everything around: the plain ambient light, the sky's colours from above
+// and below, and the environment, with the energy rough metals lose to single scattering
+// given back (Fdez-Aguera 2019).
+fn ambient_light(s: Surface, v: vec3f) -> vec3f {
+    return ambient_light_in(s, v, s.normal, 1.0, vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));
+}
+
+#ifdef CLUSTERED
+#ifndef DEPTH
+// The light that falls on a surface facing `n`, over pi, where `kept` is how much light
+// there is and which way most of it comes from (Geomerics: reconstructing diffuse
+// lighting from spherical harmonic data). Never less than nothing, and as much towards
+// the light as a lamp in that direction would give.
+fn light_kept_facing(kept: vec4f, n: vec3f) -> f32 {
+    let much = max(kept.x, 0.0);
+    let pull = length(kept.yzw);
+    if (much <= 0.000001 || pull <= 0.000001) {
+        return much;
+    }
+    let lean = min(pull / much, 1.0);
+    let q = 0.5 * (1.0 + dot(kept.yzw / pull, n));
+    let p = 1.0 + 2.0 * lean;
+    let a = (1.0 - lean) / (1.0 + lean);
+    return much * (a + (1.0 - a) * (p + 1.0) * pow(q, p));
+}
+
+// The light the volumes around a surface at `p` that faces `n` keep for it, over pi, times
+// how much of the light from all around the volumes answer for, and that part in alpha.
+fn light_kept_at(p: vec3f, n: vec3f) -> vec4f {
+    var sum = vec4f(0.0);
+    let count = arrayLength(&volumes);
+    let size = vec3f(textureDimensions(volume_light));
+    for (var i = 0u; i < count; i++) {
+        let volume = volumes[i];
+        // all of it in the box and on its sides, less and less beyond them
+        let outside = abs(p - volume.center.xyz) - volume.extent.xyz;
+        let beyond = max(max(outside.x, max(outside.y, outside.z)), 0.0);
+        if (beyond >= volume.center.w) {
+            continue;
+        }
+        // a little way off the surface, to its own side of a wall; and between the
+        // outermost places and the sides of the box the light is the outermost places'
+        let from_corner = (p + n * volume.extent.w - volume.center.xyz + volume.extent.xyz) / (2.0 * volume.extent.xyz);
+        let at = clamp(from_corner * volume.counts.xyz, vec3f(0.5), volume.counts.xyz - vec3f(0.5));
+        let u = at.x / size.x;
+        let w = (at.z + volume.counts.w) / size.z;
+        let red = textureSampleLevel(volume_light, probe_sampler, vec3f(u, at.y / size.y, w), 0.0);
+        let green = textureSampleLevel(volume_light, probe_sampler, vec3f(u, (at.y + volume.counts.y) / size.y, w), 0.0);
+        let blue = textureSampleLevel(volume_light, probe_sampler, vec3f(u, (at.y + 2.0 * volume.counts.y) / size.y, w), 0.0);
+        let light = vec3f(light_kept_facing(red, n), light_kept_facing(green, n), light_kept_facing(blue, n));
+        sum += vec4f(light, 1.0) * (1.0 - beyond / volume.center.w);
+    }
+    if (sum.a > 1.0) {
+        sum = sum / sum.a;
+    }
+    return sum;
+}
+
+// What a surface at `p` mirrors along `r` of the images the probes around it drew, from
+// the level for a surface as rough as `roughness`: the light, times how much of what is
+// mirrored the probes answer for, and that part in alpha.
+fn mirrored_by_probes(p: vec3f, r: vec3f, roughness: f32) -> vec4f {
+    var sum = vec4f(0.0);
+    let count = u32(scene.screen.w);
+    // a ray along a side of a box never leaves by it
+    let along = select(r, vec3f(0.00001), abs(r) < vec3f(0.00001));
+    for (var i = 0u; i < count; i++) {
+        let probe = probes[i];
+        // all of it in the box and on its sides, less and less beyond them
+        let outside = abs(p - probe.center.xyz) - probe.extent.xyz;
+        let beyond = max(max(outside.x, max(outside.y, outside.z)), 0.0);
+        if (beyond >= probe.position.w) {
+            continue;
+        }
+        // where the ray leaves the probe's box is what the probe saw that way: a wall
+        // is mirrored where it stands, and not as if it were endlessly far
+        let ahead = (probe.center.xyz + probe.extent.xyz * sign(along) - p) / along;
+        let leaves = p + r * max(min(ahead.x, min(ahead.y, ahead.z)), 0.0);
+        let light = textureSampleLevel(probe_maps, probe_sampler, leaves - probe.position.xyz, i, roughness * probe.center.w).rgb;
+        sum += vec4f(light, 1.0) * (1.0 - beyond / probe.position.w);
+    }
+    if (sum.a > 1.0) {
+        sum = sum / sum.a;
+    }
+    return sum;
+}
+#endif
+#endif
+
+// As `ambient_light`, where of the light from all around that `s.occlusion` lets in only
+// `open` reaches the surface, 0 to 1, and the middle of what does comes from the
+// direction `way`; where the surface mirrors `picture.rgb` of the picture itself, in
+// place of `picture.a` of what it would mirror of the sky and the environment; and where
+// what else is in the picture throws `thrown.rgb` onto it, and stands in the way of
+// `thrown.a` of the light from all around. Where `place.w` is 1 the surface is at
+// `place.xyz` of the world: it mirrors what the probes around it saw before it mirrors
+// the environment, and the light the volumes around it keep is its light from all around.
+// Where `baked.a` is 1, `baked.rgb` is that light instead, as it was found ahead of time.
+fn ambient_light_in(s: Surface, v: vec3f, way: vec3f, open: f32, picture: vec4f, thrown: vec4f, place: vec4f, baked: vec4f) -> vec3f {
+    let n = s.normal;
+    let f0 = surface_f0(s);
+    let facing = dot(n, n) >= 0.25;
+    // what is mirrored, about the normal bent where highlights stretch
+    let r = reflect(-v, mirror_normal(s, v));
+    let nv = select(1.0, max(dot(n, v), 0.0), facing);
+    let rough_f0 = max(vec3f(1.0 - s.roughness), f0);
+    let f = f0 + (rough_f0 - f0) * pow(1.0 - nv, 5.0);
+    // what is scattered loses less in a crease than what is mirrored
+    // and no more than what the picture does not stand in the way of
+    let soft = min(light_in_a_crease(open, s.color * (1.0 - s.metallic)), vec3f(1.0 - thrown.a));
+    // of what is mirrored, the part the picture does not answer for
+    let rest = 1.0 - picture.a;
+    let hard = specular_occlusion(max(nv, 0.0001), open, s.roughness) * rest;
+    let diffuse = s.color * (vec3f(1.0) - f) * (1.0 - s.metallic) * soft;
+    // the light kept for where the surface is, which the light that is the same from
+    // every side and the sky's only stand in for
+    var kept = vec4f(0.0);
+#ifdef CLUSTERED
+#ifndef DEPTH
+    if (place.w > 0.5 && baked.a < 0.5) {
+        kept = light_kept_at(place.xyz, select(vec3f(0.0, 1.0, 0.0), way, facing));
+    }
+#endif
+#endif
+    let unkept = 1.0 - max(kept.a, baked.a);
+    // the same from every side, and the sky: mirrored where the surface is smooth
+    var color = (diffuse * unkept + f * ((1.0 - s.roughness * 0.7) * hard)) * scene.ambient.rgb + diffuse * baked.rgb;
+    if (scene.ambient.w > 0.0) {
+        var mirrored = sky_color(n);
+        if (facing) {
+            mirrored = mix(sky_color(r), mirrored, s.roughness * s.roughness);
+        }
+        color += (diffuse * sky_color(way) * unkept + mirrored * f * ((1.0 - s.roughness * 0.7) * hard)) * scene.ambient.w;
+    }
+    var nearby = vec4f(0.0);
+#ifdef CLUSTERED
+#ifndef DEPTH
+    if (scene.screen.w > 0.5 && place.w > 0.5 && facing) {
+        nearby = mirrored_by_probes(place.xyz, r, s.roughness);
+    }
+#endif
+#endif
+    if (scene.more.z > 0.0 || nearby.a > 0.0 || kept.a > 0.0) {
+        let cnv = max(nv, 0.0001);
+        let ab = brdf_lookup(cnv, s.roughness);
+        let ks = f0 + (rough_f0 - f0) * pow(1.0 - cnv, 5.0);
+        let fss_ess = ks * ab.x + ab.y;
+        let ems = 1.0 - (ab.x + ab.y);
+        let favg = f0 + (vec3f(1.0) - f0) / 21.0;
+        let fms_ems = ems * fss_ess * favg / (vec3f(1.0) - favg * ems);
+        let kd = s.color * (1.0 - s.metallic) * (vec3f(1.0) - fss_ess - fms_ems);
+        let up = select(vec3f(0.0, 1.0, 0.0), way, facing);
+        let irradiance = environment_irradiance(up) * (scene.more.z * unkept) + kept.rgb;
+        var around = (fms_ems + kd) * (irradiance * soft + thrown.rgb);
+        if (facing) {
+            let radiance = environment_lookup(r, s.roughness * scene.more.w) * (scene.more.z * (1.0 - nearby.a)) + nearby.rgb;
+            around += fss_ess * (radiance * (specular_occlusion(cnv, s.occlusion * open, s.roughness) * rest) + picture.rgb);
+        }
+        color += around;
+    } else {
+        color += f * (1.0 - s.roughness * 0.7) * picture.rgb + s.color * (vec3f(1.0) - f) * (1.0 - s.metallic) * thrown.rgb;
+    }
+#ifdef LAYERED
+    if (facing) {
+        // the soft light all around catches the sheen at the edges, and takes from what is
+        // under it what the sheen sends back
+        if (max_of(s.sheen) > 0.0) {
+            let sheen_rough = clamp(s.sheen_roughness, 0.07, 1.0);
+            let albedo = sheen_albedo(nv, sheen_rough);
+            var around_light = scene.ambient.rgb + sky_color(way) * scene.ambient.w;
+            if (scene.more.z > 0.0 || kept.a > 0.0) {
+                around_light = scene.ambient.rgb * unkept + sky_color(way) * (scene.ambient.w * unkept) + environment_irradiance(way) * (scene.more.z * unkept) + kept.rgb;
+            }
+            color = color * (1.0 - max_of(s.sheen) * albedo) + s.sheen * (albedo * open) * around_light;
+        }
+        // the clear coat mirrors the surroundings, and takes from what is under it what
+        // it mirrors
+        if (s.clearcoat > 0.0) {
+            let c = normalize(s.clearcoat_normal);
+            let cv = max(dot(c, v), 0.0001);
+            let rough = clamp(s.clearcoat_roughness, 0.03, 1.0);
+            let fc = fresnel(cv, vec3f(0.04)).x * s.clearcoat;
+            let cr = reflect(-v, c);
+            var coat = mix(sky_color(cr), sky_color(c), rough * rough) * scene.ambient.w + scene.ambient.rgb;
+            if (scene.more.z > 0.0) {
+                coat = environment_lookup(cr, rough * scene.more.w) * scene.more.z;
+            }
+            color = color * (1.0 - fc) + coat * (fc * specular_occlusion(cv, open, rough) * rest);
+        }
+    }
+#endif
+    return color * s.occlusion;
+}
+
+// How much of a lamp's light there is towards `l`, the direction from a surface to it: all
+// of a light at a point, and of a spot what its cone lets out that way.
+fn cone_of(light: Light, l: vec3f) -> f32 {
+    if (light.direction.w < 0.5) {
+        return 1.0;
+    }
+    let t = clamp(dot(-l, light.direction.xyz) * light.cone.x + light.cone.y, 0.0, 1.0);
+    return t * t;
+}
+
+#ifdef CLUSTERED
+#ifndef DEPTH
+// What the picture a spot shines through lets out towards `l`, the way to the spot: the
+// picture stands across the spot's axis with its top upwards, and spans the cone.
+fn cookie_of(light: Light, l: vec3f) -> vec3f {
+    let along = light.direction.xyz;
+    var up = vec3f(0.0, 1.0, 0.0);
+    if (abs(along.y) > 0.99) {
+        up = vec3f(0.0, 0.0, 1.0);
+    }
+    let right = normalize(cross(along, up));
+    let above = cross(right, along);
+    let ahead = max(dot(-l, along), 0.0001);
+    let at = vec2f(dot(-l, right), -dot(-l, above)) * (light.cone.w / ahead);
+    return textureSampleLevel(tables, brdf_sampler, at * 0.5 + vec2f(0.5), i32(light.cone.z) + 2, 0.0).rgb;
+}
+
+// One edge of a polygon, as seen from the middle of a ball of radius 1, from `a` to `b`
+// on the ball: its share of the light the polygon gives a surface there that faces +Z,
+// as a vector. The angle between the two over its sine is Hill's fit of it (Heitz, Dupuy,
+// Hill and Neubelt, Real-Time Polygonal-Light Shading with Linearly Transformed Cosines,
+// 2016, and Hill and Heitz, Real-Time Area Lighting: a Journey from Research to
+// Production, 2016).
+fn area_edge(a: vec3f, b: vec3f) -> vec3f {
+    let x = dot(a, b);
+    let y = abs(x);
+    let top = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    let bottom = 3.4175940 + (4.1616724 + y) * y;
+    let near = top / bottom;
+    var angle = near;
+    if (x <= 0.0) {
+        angle = 0.5 * inverseSqrt(max(1.0 - x * x, 0.0000001)) - near;
+    }
+    return cross(a, b) * angle;
+}
+
+// How much of a cosine lobe around +Z the rectangle with the corners `c0` to `c3` fills
+// once `m` has bent them, 0 to 1: `turned` is -1 where the corners are seen going round
+// against the clock. Where the horizon cuts the rectangle, what it leaves is taken to be
+// what it would leave of a ball that lights as much from the same way.
+fn area_filled(m: mat3x3f, c0: vec3f, c1: vec3f, c2: vec3f, c3: vec3f, turned: f32) -> f32 {
+    let a = normalize(m * c0);
+    let b = normalize(m * c1);
+    let c = normalize(m * c2);
+    let d = normalize(m * c3);
+    let sum = (area_edge(a, b) + area_edge(b, c) + area_edge(c, d) + area_edge(d, a)) * turned;
+    let whole = length(sum);
+    if (whole < 0.00001) {
+        return 0.0;
+    }
+    let uv = vec2f(sum.z / whole * 0.5 + 0.5, whole) * (63.0 / 64.0) + vec2f(0.5 / 64.0);
+    return whole * textureSampleLevel(tables, brdf_sampler, uv, 2, 0.0).a;
+}
+
+// The light of a rectangle that glows on the surface `s` at `p`, seen from `v`: all of
+// its face at once, by linearly transformed cosines. It casts no shadow.
+fn area_light(s: Surface, light: Light, p: vec3f, v: vec3f) -> vec3f {
+    let middle = light.position.xyz - p;
+    let d = length(middle);
+    if (d > light.position.w) {
+        return vec3f(0.0);
+    }
+    let right = light.direction.xyz;
+    let up = light.cone.xyz;
+    // out of the face it shines from, and as long as a quarter of the face is big
+    let facing = cross(right, up);
+    let side = dot(facing, -middle);
+    if (side <= 0.0 && light.cone.w < 0.5) {
+        return vec3f(0.0);
+    }
+    let window = clamp(1.0 - pow(d / light.position.w, 4.0), 0.0, 1.0);
+    let radiance = light.color.rgb * (window * window);
+    let n = s.normal;
+    if (dot(n, n) < 0.25) {
+        // what faces every light: as much as a point as bright as all of the face gives
+        let towards = abs(side) / max(d, 0.0001) * 4.0;
+        return s.color * (1.0 - s.metallic) * radiance * (towards / (PI * (d * d + 4.0 * length(facing))));
+    }
+    // from in front its corners go round against the clock
+    let turned = select(1.0, -1.0, side > 0.0);
+    let c0 = middle - right - up;
+    let c1 = middle + right - up;
+    let c2 = middle + right + up;
+    let c3 = middle - right + up;
+    // the surface's own axes, the eye over the first
+    let nv = clamp(dot(n, v), 0.0, 1.0);
+    var across = v - n * dot(n, v);
+    if (dot(across, across) < 0.000001) {
+        across = cross(n, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n.x) > 0.9));
+    }
+    across = normalize(across);
+    let axes = transpose(mat3x3f(across, cross(n, across), n));
+    let f0 = surface_f0(s);
+    // the tables have no lobe for a mirror, nor for an eye in the surface
+    let uv = vec2f(max(s.roughness, 0.04), min(sqrt(1.0 - nv), 0.98)) * (63.0 / 64.0) + vec2f(0.5 / 64.0);
+    let bend = textureSampleLevel(tables, brdf_sampler, uv, 1, 0.0);
+    let lobe = textureSampleLevel(tables, brdf_sampler, uv, 2, 0.0);
+    let m = mat3x3f(vec3f(bend.x, 0.0, bend.y), vec3f(0.0, 1.0, 0.0), vec3f(bend.z, 0.0, bend.w));
+    let mirrored = (f0 * lobe.x + (vec3f(1.0) - f0) * lobe.y) * area_filled(m * axes, c0, c1, c2, c3, turned);
+    let soft = (vec3f(1.0) - fresnel(nv, f0)) * (1.0 - s.metallic) * s.color * area_filled(axes, c0, c1, c2, c3, turned);
+    return (soft + mirrored) * radiance;
+}
+#endif
+#endif
+
+#ifdef CLUSTERED
+#ifndef DEPTH
+// The light of a rectangle that glows on the surface `s` at `p` as a point in its middle
+// as bright as all of its face: for kinds with `fn light` of their own, which the tables
+// of `area_light` know nothing of.
+fn area_as_point(s: Surface, light: Light, p: vec3f, v: vec3f) -> vec3f {
+    let middle = light.position.xyz - p;
+    let d = length(middle);
+    if (d > light.position.w) {
+        return vec3f(0.0);
+    }
+    let facing = cross(light.direction.xyz, light.cone.xyz);
+    let side = dot(facing, -middle);
+    if (side <= 0.0 && light.cone.w < 0.5) {
+        return vec3f(0.0);
+    }
+    let window = clamp(1.0 - pow(d / light.position.w, 4.0), 0.0, 1.0);
+    let towards = abs(side) / max(d, 0.0001) * 4.0;
+    let radiance = light.color.rgb * (window * window) * (towards / (PI * (d * d + 4.0 * length(facing))));
+    return brdf(s, middle / max(d, 0.0001), v, radiance);
+}
+#endif
+#endif
+
+// The light of a lamp on the surface `s` at `p`, seen from `v`, before its shadow.
+fn lamp_light(s: Surface, light: Light, p: vec3f, v: vec3f) -> vec3f {
+#ifdef CLUSTERED
+#ifndef DEPTH
+    if (light.direction.w > 1.5) {
+#ifdef LIGHT
+        return area_as_point(s, light, p, v);
+#else
+        return area_light(s, light, p, v);
+#endif
+    }
+#endif
+#endif
+    let to_light = light.position.xyz - p;
+    let d = length(to_light);
+    if (d > light.position.w) {
+        return vec3f(0.0);
+    }
+    let l = to_light / max(d, 0.0001);
+    let window = clamp(1.0 - pow(d / light.position.w, 4.0), 0.0, 1.0);
+    let falloff = window * window / (d * d + 1.0) * cone_of(light, l);
+    if (falloff <= 0.0) {
+        return vec3f(0.0);
+    }
+#ifdef CLUSTERED
+#ifndef DEPTH
+    if (light.cone.z > 0.5) {
+        return brdf(s, l, v, light.color.rgb * falloff * cookie_of(light, l));
+    }
+#endif
+#endif
+    return brdf(s, l, v, light.color.rgb * falloff);
+}
+
+#ifdef CLUSTERED
+// Which cluster the point `p` of the world is in: where its two words are.
+fn cluster_at(p: vec3f) -> u32 {
+    let clip = scene.cluster_from_world * vec4f(p, 1.0);
+    let w = max(clip.w, 0.0001);
+    let grid = scene.cluster_grid.xyz;
+    let x = clamp((clip.x / w * 0.5 + 0.5) * grid.x, 0.0, grid.x - 1.0);
+    let y = clamp((0.5 - clip.y / w * 0.5) * grid.y, 0.0, grid.y - 1.0);
+    let near = scene.cluster_eye.w;
+    let distance = max(dot(p - scene.cluster_eye.xyz, scene.cluster_forward.xyz), near);
+    let slice = clamp(log(distance / near) * scene.cluster_forward.w, 0.0, grid.z - 1.0);
+    return ((u32(slice) * u32(grid.y) + u32(y)) * u32(grid.x) + u32(x)) * 2u;
+}
+
+#ifndef DEPTH
+fn atlas_lookup(uv: vec2f, reference: f32) -> f32 {
+    return textureSampleCompareLevel(shadow_atlas, shadow_atlas_sampler, uv, reference);
+}
+
+// How much of a lamp reaches `p` on a surface facing `n`, 0 to 1: read from the one of
+// its shadow maps that looks towards `p`.
+fn lamp_shadow(light: Light, p: vec3f, n: vec3f) -> f32 {
+    var face = i32(light.color.w);
+    if (face < 0) {
+        return 1.0;
+    }
+    let d = p - light.position.xyz;
+    if (light.direction.w < 0.5) {
+        // a light at a point has six: the one along the axis `p` is furthest out on
+        let a = abs(d);
+        if (a.x >= a.y && a.x >= a.z) {
+            face += select(1, 0, d.x > 0.0);
+        } else if (a.y >= a.z) {
+            face += select(3, 2, d.y > 0.0);
+        } else {
+            face += select(5, 4, d.z > 0.0);
+        }
+    }
+    let map = shadow_faces[face];
+    let far = length(d);
+    let to_light = -d / max(far, 0.0001);
+    // looked up a little off the surface, along its normal and towards the light, by
+    // texels of the map as large as they are out here
+    let texel = map.rect.w * far;
+    let slope = 1.0 - clamp(dot(n, to_light), 0.0, 1.0);
+    let off = n * (scene.atlas.z * (0.5 + slope)) + to_light * (scene.atlas.y * (1.0 + slope * 2.0));
+    let clip = map.clip_from_world * vec4f(p + off * texel, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    if (ndc.z > 1.0) {
+        return 1.0;
+    }
+    // no lookup leaves the map's own square
+    let lo = map.rect.xy + vec2f(scene.atlas.x * 0.5);
+    let hi = map.rect.xy + vec2f(map.rect.z - scene.atlas.x * 0.5);
+    let uv = map.rect.xy + vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * map.rect.z;
+    if (scene.soft.y > 0.0) {
+        // an edge as wide as the lamp's size makes it: how far along the map's own axis
+        // this is, and what is in the way
+        let turn = turn_at(p);
+        let near = scene.point_shadow.x;
+        let reach = max(light.position.w, near * 2.0);
+        let here = near * reach / (reach - ndc.z * (reach - near));
+        let side = 1.0 / scene.atlas.x;
+        // a texel of the map out here, in the world
+        let size = max(map.rect.w * here, 0.000001);
+        let around = clamp(scene.soft.y / size, 1.5, 24.0);
+        var sum = 0.0;
+        var found = 0.0;
+        for (var i = 0; i < 8; i++) {
+            let at = clamp(uv + disc(i, 8, turn) * (around * scene.atlas.x), lo, hi);
+            let stored = textureLoad(shadow_atlas, vec2i(at * side), 0);
+            if (stored < ndc.z) {
+                sum += near * reach / (reach - stored * (reach - near));
+                found += 1.0;
+            }
+        }
+        if (found == 0.0) {
+            return 1.0;
+        }
+        let blocker = sum / found;
+        let wide = clamp(scene.soft.y * (here - blocker) / blocker / size, max(scene.atlas.w, 0.5), around);
+        var soft = 0.0;
+        for (var i = 0; i < 16; i++) {
+            soft += atlas_lookup(clamp(uv + disc(i, 16, turn) * (wide * scene.atlas.x), lo, hi), ndc.z);
+        }
+        return soft / 16.0;
+    }
+    let spread = scene.atlas.x * scene.atlas.w;
+    var lit = atlas_lookup(clamp(uv, lo, hi), ndc.z);
+    lit += atlas_lookup(clamp(uv + vec2f(spread, spread), lo, hi), ndc.z);
+    lit += atlas_lookup(clamp(uv + vec2f(-spread, spread), lo, hi), ndc.z);
+    lit += atlas_lookup(clamp(uv + vec2f(spread, -spread), lo, hi), ndc.z);
+    lit += atlas_lookup(clamp(uv + vec2f(-spread, -spread), lo, hi), ndc.z);
+    return lit / 5.0;
+}
+
+// How far in front of the camera what a depth target holds as `stored` is.
+fn distance_of_depth(stored: f32) -> f32 {
+    let near = view.right.w;
+    let far = view.up.w;
+    // 1 at the near plane and 0 at the far one, whichever way the target runs
+    let d = (stored - view.depth.y) / (view.depth.x - view.depth.y);
+    if (view.clip_from_view[3][3] == 0.0) {
+        return near * far / (near + d * (far - near));
+    }
+    return far - d * (far - near);
+}
+
+
+// Whether something the view saw is between `p`, on a surface facing `n`, and a light
+// in the direction `l`, a little way off: 0 where there is, 1 where there is not. The
+// small shadows that maps are too coarse for, of things lying on other things.
+fn contact_shadow(p: vec3f, n: vec3f, l: vec3f) -> f32 {
+    let reach = scene.soft.z;
+    if (reach <= 0.0 || dot(n, l) <= 0.0) {
+        return 1.0;
+    }
+    let forward = -vec3f(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z);
+    let size = vec2f(textureDimensions(seen_depth));
+    let start = turn_at(p) * 0.15915494;
+    let here = dot(p - view.position.xyz, forward);
+    // what is nearer than the ray by more than this is in front of it, not in its way
+    let thick = max(reach * 0.5, here * 0.01);
+    let bias = here * 0.002 + reach * 0.02;
+    for (var i = 0; i < 12; i++) {
+        let t = (f32(i) + 0.25 + start) / 12.25;
+        let at = p + l * (reach * t);
+        let clip = view.clip_from_world * vec4f(at, 1.0);
+        if (clip.w <= 0.0) {
+            break;
+        }
+        let ndc = clip.xy / clip.w;
+        if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0) {
+            break;
+        }
+        let seen = distance_of_depth(textureLoad(seen_depth, vec2i((ndc * vec2f(0.5, -0.5) + 0.5) * size), 0).r);
+        let behind = dot(at - view.position.xyz, forward) - seen;
+        if (behind > bias && behind < thick) {
+            // less sure of what is found at the end of the way
+            return smoothstep(0.7, 1.0, t);
+        }
+    }
+    return 1.0;
+}
+#endif
+#endif
+
+// The surface as the scene's light shows it at `in`: the light from all around, the sun
+// and the lamps with their shadows, and what the surface gives off itself.
+fn shade(surface: Surface, in: SurfaceIn) -> vec3f {
+    var color = shade_light(surface, in);
+#ifdef LAYERED
+    // of what passes through, what it mirrors is lit as it is, and in place of what it
+    // would scatter is what comes through it from behind
+    let passing = clamp(surface.transmission, 0.0, 1.0) * (1.0 - surface.metallic);
+    if (passing > 0.0) {
+        var mirror = surface;
+        mirror.color = vec3f(0.0);
+        let v = normalize(view.position.xyz - in.position);
+        color = mix(color, shade_light(mirror, in) + transmitted_light(surface, in, v), passing);
+    }
+#endif
+    return color + surface.emissive;
+}
+
+#ifdef LAYERED
+// The light that comes through the surface `s` at `in` from what is behind it, towards
+// `v`: bent by its index of refraction through its thickness, blurred by its roughness,
+// tinted by its colour and by what its volume keeps of it. What is behind is the picture
+// of the solid things drawn before it where the view has one (the High tier draws it for
+// materials made `with_refraction`), and the surroundings, bent the same way, elsewhere.
+fn transmitted_light(s: Surface, in: SurfaceIn, v: vec3f) -> vec3f {
+    let size = length(s.normal);
+    let n = select(v, s.normal / max(size, 0.0001), size >= 0.5);
+    let rough = clamp(s.roughness, 0.03, 1.0);
+    var way = refract(-v, n, 1.0 / max(s.ior, 1.0));
+    if (dot(way, way) < 0.0001) {
+        way = -v;
+    }
+    way = normalize(way);
+    let thick = max(s.thickness, 0.0);
+    var light = scene.ambient.rgb + sky_color(way) * scene.ambient.w;
+    if (scene.more.z > 0.0) {
+        light = environment_lookup(way, rough * scene.more.w) * scene.more.z;
+    }
+#ifdef CLUSTERED
+#ifndef DEPTH
+    if (view.frame.y > 0.5) {
+        // where the light leaves the back of the volume, in the picture: thin surfaces
+        // bend nothing
+        let out = in.position + way * thick;
+        let clip = view.clip_from_world * vec4f(out, 1.0);
+        let uv = clamp(clip.xy / max(clip.w, 0.0001) * vec2f(0.5, -0.5) + vec2f(0.5), vec2f(0.0), vec2f(1.0));
+        let width = f32(textureDimensions(seen_pictures).x);
+        let blur = log2(width) * rough * clamp(s.ior * 2.0 - 2.0, 0.0, 1.0);
+        light = textureSampleLevel(seen_pictures, probe_sampler, uv, 2, min(blur, view.frame.y - 1.0)).rgb;
+    }
+#endif
+#endif
+    var kept = vec3f(1.0);
+    if (s.attenuation.w > 0.0 && thick > 0.0) {
+        kept = pow(max(s.attenuation.rgb, vec3f(0.0001)), vec3f(thick / s.attenuation.w));
+    }
+    let f = fresnel(max(dot(n, v), 0.0), surface_f0(s));
+    return light * s.color * kept * (vec3f(1.0) - f);
+}
+#endif
+
+// The surface as the light of the scene shows it, without what it gives off itself.
+fn shade_light(surface: Surface, in: SurfaceIn) -> vec3f {
+    var s = surface;
+    let size = length(s.normal);
+    if (size >= 0.5) {
+        s.normal = s.normal / size;
+    } else {
+        s.normal = vec3f(0.0);
+    }
+    s.roughness = clamp(s.roughness, 0.03, 1.0);
+    let v = normalize(view.position.xyz - in.position);
+    // how much of the light from all around comes, and from where: all of it, from the
+    // side the surface faces, unless the picture itself says less
+    var open = 1.0;
+    var way = s.normal;
+    var picture = vec4f(0.0);
+    var thrown = vec4f(0.0);
+    var baked = vec4f(0.0);
+#ifdef LIGHTMAP
+    // the whole of the image where the draw's numbers are zeros, or the part they name
+    let part = select(in.custom.xy, vec2f(1.0), all(in.custom.xy == vec2f(0.0)));
+    baked = vec4f(textureSample(baked_light, baked_light_sampler, in.uv1 * part + in.custom.zw).rgb, 1.0);
+#endif
+#ifdef CLUSTERED
+#ifndef DEPTH
+#ifndef BLENDED
+#ifndef ADDITIVE
+    if (scene.screen.x > 0.5) {
+        let found = textureLoad(seen_around, vec2i(in.pixel), 0);
+        let bent = found.rgb * 2.0 - vec3f(1.0);
+        if (size >= 0.5 && dot(bent, bent) > 0.25) {
+            // what the surface's own occlusion takes is not taken twice
+            open = min(found.a / max(s.occlusion, 0.0001), 1.0);
+            way = normalize(bent);
+        }
+    }
+    if (scene.screen.y > 0.5 && size >= 0.5) {
+        picture = textureLoad(seen_pictures, vec2i(in.pixel), 0, 0);
+    }
+    if (scene.screen.z > 0.0 && size >= 0.5) {
+        thrown = textureLoad(seen_pictures, vec2i(in.pixel), 1, 0);
+        thrown = vec4f(thrown.rgb * scene.screen.z, thrown.a * min(scene.screen.z, 1.0));
+    }
+#endif
+#endif
+#endif
+#endif
+    var color = ambient_light_in(s, v, way, open, picture, thrown, vec4f(in.position, 1.0), baked);
+    if (dot(scene.sun_color.rgb, scene.sun_color.rgb) > 0.0) {
+        let lit = brdf(s, scene.sun_direction.xyz, v, scene.sun_color.rgb) * s.relief_shadow;
+        if (dot(lit, lit) > 0.0) {
+#ifdef CLUSTERED
+#ifndef DEPTH
+            color += lit * min(sun_shadow(in.position, s.normal), contact_shadow(in.position, s.normal, scene.sun_direction.xyz));
+#else
+            color += lit * sun_shadow(in.position, s.normal);
+#endif
+#else
+            color += lit * sun_shadow(in.position, s.normal);
+#endif
+        }
+    }
+#ifdef CLUSTERED
+#ifndef DEPTH
+    // the lamps that reach the cluster this is in
+    let cluster = cluster_at(in.position);
+    let first = clusters[cluster];
+    let lamps = clusters[cluster + 1u];
+    for (var i = 0u; i < lamps; i += 1u) {
+        let light = lights[clusters[first + i]];
+        let lit = lamp_light(s, light, in.position, v);
+        if (dot(lit, lit) > 0.0) {
+            color += lit * lamp_shadow(light, in.position, s.normal);
+        }
+    }
+#endif
+#else
+    let count = i32(scene.more.y);
+    for (var i = 0; i < count; i++) {
+        let light = scene.lights[i];
+        let to_light = light.position.xyz - in.position;
+        let d = length(to_light);
+        if (d > light.position.w) {
+            continue;
+        }
+        let window = clamp(1.0 - pow(d / light.position.w, 4.0), 0.0, 1.0);
+        let falloff = window * window / (d * d + 1.0);
+        let lit = brdf(s, to_light / max(d, 0.0001), v, light.color.rgb * falloff);
+        if (dot(lit, lit) > 0.0) {
+            color += lit * point_shadow(i32(light.color.w), light.position.xyz, light.position.w, in.position, s.normal);
+        }
+    }
+#ifndef DEPTH
+    let spot_count = i32(spots.count.x);
+    for (var i = 0; i < spot_count; i++) {
+        color += lamp_light(s, spots.lights[i], in.position, v);
+    }
+#endif
+#endif
+    return color;
+}
+";
+
+/// The module `render`: the vertex and fragment stages every kind of material is drawn
+/// with. It imports `scene` and calls the kind's `surface`.
+pub const RENDER_WGSL: str = "
+#import scene
+
+struct MeshVertex {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) color: vec4f,
+    @location(4) tangent: vec4f,
+    @location(5) uv1: vec2f,
+#ifdef CROWD
+    // which copy of the crowd
+    @builtin(instance_index) instance: u32,
+#else
+#ifdef STORAGE_INSTANCES
+    // which of the pass's instances: its place among `visible`
+    @builtin(instance_index) instance: u32,
+    // which of the mesh's vertices, for its morph targets
+    @builtin(vertex_index) vertex: u32,
+#else
+    // the rows of the matrix from the mesh to the world, the tint and the custom numbers
+    // of the instance
+    @location(6) world0: vec4f,
+    @location(7) world1: vec4f,
+    @location(8) world2: vec4f,
+    @location(9) tint: vec4f,
+    @location(10) custom: vec4f,
+#endif
+#endif
+#ifdef SKINNED
+    // four bones and how much each moves the vertex
+    @location(11) joints: vec4<u32>,
+    @location(12) weights: vec4f,
+#endif
+}
+
+#ifdef STORAGE_INSTANCES
+// An instance as the renderer keeps it where the GPU has storage buffers: once a frame,
+// whichever views and passes draw it.
+struct InstanceRecord {
+    world0: vec4f,
+    world1: vec4f,
+    world2: vec4f,
+    tint: vec4f,
+    custom: vec4f,
+    // x: where it was a frame ago, y: the first bone of its skin among `bones`, z: that
+    // bone a frame ago, w: where among `bones` what moves its morph targets is;
+    // 0xffffffff where there is none
+    more: vec4<u32>,
+    // x: the place of its material in the table of them, where it is drawn bindless
+    material: vec4<u32>,
+}
+
+@group(3) @binding(0) var<storage, read> instances: array<InstanceRecord>;
+// the places among `instances` of what the pass draws, in the order it draws them
+@group(3) @binding(1) var<storage, read> visible: array<u32>;
+// the bones of every skin of the frame, one after the other, and after them what moves
+// each morphed instance: a matrix's room of where its targets are among `morphs` (x), how
+// many (y) and of how many vertices (z), then its weights, sixteen a room
+@group(3) @binding(2) var<storage, read> bones: array<mat4x4f>;
+// how far each vertex of each morphed mesh moves with each target, and how its normal
+// turns
+@group(3) @binding(5) var<storage, read> morphs: array<vec4f>;
+#ifdef PREPASS
+// the instances and the bones of the frame before, for how far things moved
+@group(3) @binding(3) var<storage, read> instances_before: array<InstanceRecord>;
+#ifdef SKINNED
+@group(3) @binding(4) var<storage, read> bones_before: array<mat4x4f>;
+#endif
+#endif
+#else
+#ifdef SKINNED
+struct Skin {
+    bones: array<mat4x4f, 128>,
+}
+
+@group(3) @binding(0) var<uniform> skin: Skin;
+#endif
+#endif
+
+struct Varyings {
+#ifdef STORAGE_INSTANCES
+    // the same in every pass that draws a vertex, to the last bit: the pass of colours
+    // draws what is exactly as deep as the prepass left it
+    @builtin(position) @invariant clip: vec4f,
+#else
+    @builtin(position) clip: vec4f,
+#endif
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) tangent: vec4f,
+    @location(3) uvs: vec4f,
+    @location(4) color: vec4f,
+    @location(5) @interpolate(flat) custom: vec4f,
+#ifdef PREPASS
+    // where the vertex is and where it was a frame ago, in clip space as the picture
+    // would be without its jitter
+    @location(6) clip_now: vec4f,
+    @location(7) clip_before: vec4f,
+#endif
+#ifdef BINDLESS
+    @location(8) @interpolate(flat) material: u32,
+#endif
+#ifdef DITHERED
+    // how a level of detail fades: how far in the low seven bits, and in the eighth
+    // whether it is the one coming
+    @location(9) @interpolate(flat) fade: u32,
+#endif
+}
+
+@vertex fn vs(in: MeshVertex) -> Varyings {
+    var local = vec4f(in.position, 1.0);
+    var normal = in.normal;
+    var tangent = in.tangent.xyz;
+#ifdef CROWD
+    // a copy has no instance: where the mesh was modelled, white
+    let world0 = vec4f(1.0, 0.0, 0.0, 0.0);
+    let world1 = vec4f(0.0, 1.0, 0.0, 0.0);
+    let world2 = vec4f(0.0, 0.0, 1.0, 0.0);
+    let tint = vec4f(1.0);
+    let custom = vec4f(0.0);
+#else
+#ifdef STORAGE_INSTANCES
+    // a level of detail that fades says how in the top eight bits of its place, which a
+    // shader that does not fade it draws whole
+    let placed_at = visible[in.instance];
+    let record = instances[placed_at & 0xffffffu];
+    let world0 = record.world0;
+    let world1 = record.world1;
+    let world2 = record.world2;
+    let tint = record.tint;
+    let custom = record.custom;
+#else
+    let world0 = in.world0;
+    let world1 = in.world1;
+    let world2 = in.world2;
+    let tint = in.tint;
+    let custom = in.custom;
+#endif
+#endif
+#ifdef STORAGE_INSTANCES
+#ifndef CROWD
+    // moved towards its morph targets by its weights, before its bones bend it (and as far
+    // a frame ago, which is not known)
+    let moving = record.more.w;
+    if (moving != 0xffffffffu) {
+        let head = bones[moving];
+        let first = bitcast<u32>(head[0][0]);
+        let targets = bitcast<u32>(head[0][1]);
+        let vertices = bitcast<u32>(head[0][2]);
+        for (var t = 0u; t < targets; t += 1u) {
+            let w = bones[moving + 1u + t / 16u][(t % 16u) / 4u][t % 4u];
+            if (w != 0.0) {
+                let at = first + (t * vertices + in.vertex) * 2u;
+                local = vec4f(local.xyz + morphs[at].xyz * w, 1.0);
+                normal += morphs[at + 1u].xyz * w;
+            }
+        }
+    }
+#endif
+#endif
+#ifdef PREPASS
+    // the vertex as the frame before had it: where the instance was then, bent by the
+    // bones it had then, for an instance the renderer knows from one frame to the next
+    var before0 = world0;
+    var before1 = world1;
+    var before2 = world2;
+#ifndef CROWD
+    if (record.more.x != 0xffffffffu) {
+        let was = instances_before[record.more.x];
+        before0 = was.world0;
+        before1 = was.world1;
+        before2 = was.world2;
+    }
+#endif
+    var local_before = local;
+#endif
+#ifdef SKINNED
+    // a vertex no bone holds stays where it was modelled
+    let held = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
+    if (held > 0.0001) {
+        let w = in.weights / held;
+#ifdef STORAGE_INSTANCES
+        let first = record.more.y;
+        let bone = bones[first + in.joints.x] * w.x + bones[first + in.joints.y] * w.y + bones[first + in.joints.z] * w.z + bones[first + in.joints.w] * w.w;
+#else
+        let bone = skin.bones[in.joints.x] * w.x + skin.bones[in.joints.y] * w.y + skin.bones[in.joints.z] * w.z + skin.bones[in.joints.w] * w.w;
+#endif
+#ifdef PREPASS
+        local_before = vec4f((bone * local).xyz, 1.0);
+        if (record.more.z != 0xffffffffu) {
+            let first_before = record.more.z;
+            let bone_before = bones_before[first_before + in.joints.x] * w.x + bones_before[first_before + in.joints.y] * w.y + bones_before[first_before + in.joints.z] * w.z + bones_before[first_before + in.joints.w] * w.w;
+            local_before = vec4f((bone_before * local).xyz, 1.0);
+        }
+#endif
+        local = vec4f((bone * local).xyz, 1.0);
+        normal = (bone * vec4f(normal, 0.0)).xyz;
+        tangent = (bone * vec4f(tangent, 0.0)).xyz;
+    }
+#endif
+    // the columns of the matrix's 3 by 3
+    let c0 = vec3f(world0.x, world1.x, world2.x);
+    let c1 = vec3f(world0.y, world1.y, world2.y);
+    let c2 = vec3f(world0.z, world1.z, world2.z);
+    // a mirrored mesh has its normals turned with it
+    let flip = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
+    var v: Vertex;
+    v.position = vec3f(dot(world0, local), dot(world1, local), dot(world2, local));
+    // by the inverse transpose, so that a squashed mesh keeps its normals upright
+    v.normal = (cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z) * flip;
+    v.tangent = vec4f(c0 * tangent.x + c1 * tangent.y + c2 * tangent.z, in.tangent.w * flip);
+    v.uv = in.uv;
+    v.uv1 = in.uv1;
+    v.color = vec4f(linear_of(in.color.rgb), in.color.a) * tint;
+    v.custom = custom;
+#ifdef CROWD
+    v.copy = in.instance;
+#else
+    v.copy = 0u;
+#endif
+#ifdef PREPASS
+    let placed = v.position;
+#endif
+#ifdef DISPLACE
+    v = displace(v);
+#endif
+    var out: Varyings;
+    out.clip = view.clip_from_world * vec4f(v.position, 1.0);
+#ifdef PREPASS
+    // a kind that moves its vertices is taken to have moved them as far a frame ago
+    let before = vec3f(dot(before0, local_before), dot(before1, local_before), dot(before2, local_before)) + (v.position - placed);
+    out.clip_now = view.clip_from_world_steady * vec4f(v.position, 1.0);
+    out.clip_before = view.clip_from_world_before * vec4f(before, 1.0);
+#endif
+    out.position = v.position;
+    out.normal = v.normal;
+    out.tangent = v.tangent;
+    out.uvs = vec4f(v.uv, v.uv1);
+    out.color = v.color;
+    out.custom = v.custom;
+#ifdef BINDLESS
+    out.material = record.material.x;
+#endif
+#ifdef DITHERED
+    out.fade = placed_at >> 24u;
+#endif
+    return out;
+}
+
+#ifdef DITHERED
+// whether a fragment of a level of detail that fades is left out: by a 4 by 4 Bayer
+// pattern of the screen's pixels, the level coming drawn where the pattern is under how
+// far it faded, and the one going where it is not, so that the two never overlap
+fn faded_out(fade: u32, pixel: vec2f) -> bool {
+    let p = vec2u(pixel);
+    let small = ((p.x ^ p.y) & 1u) * 2u + (p.y & 1u);
+    let large = (((p.x ^ p.y) >> 1u) & 1u) * 2u + ((p.y >> 1u) & 1u);
+    let pattern = (f32(small * 4u + large) + 0.5) / 16.0;
+    let far = f32(fade & 127u) / 127.0;
+    let under = pattern < far;
+    // the one coming is left out where the pattern is not under, the one going where it is
+    return under != ((fade & 128u) != 0u);
+}
+#endif
+
+fn given_of(in: Varyings, front: bool) -> SurfaceIn {
+    var given: SurfaceIn;
+    given.position = in.position;
+    let length_of_normal = length(in.normal);
+    given.normal = select(vec3f(0.0, 1.0, 0.0), in.normal / max(length_of_normal, 0.000001), length_of_normal > 0.0);
+    if (!front) {
+        given.normal = -given.normal;
+    }
+    given.tangent = in.tangent;
+    given.uv = in.uvs.xy;
+    given.uv1 = in.uvs.zw;
+    given.color = in.color;
+    given.custom = in.custom;
+    given.pixel = in.clip.xy;
+    given.front = front;
+#ifdef BINDLESS
+    given.material = in.material;
+#endif
+    return given;
+}
+
+#ifdef DEPTH
+// what a shadow map is drawn with where a material has holes
+@fragment fn fs_depth(in: Varyings, @builtin(front_facing) front: bool) {
+    let s = surface(given_of(in, front));
+    if (s.alpha < 0.5) {
+        discard;
+    }
+}
+#else
+#ifdef PREPASS
+// What a view's prepass leaves beside depth.
+struct Prepass {
+    // the normal in the world, and how rough the surface is
+    @location(0) normal: vec4f,
+    // how far the texel moved since the frame before, in parts of the target: to the
+    // right and down
+    @location(1) motion: vec4f,
+}
+
+@fragment fn fs_prepass(in: Varyings, @builtin(front_facing) front: bool) -> Prepass {
+#ifdef DITHERED
+    if (faded_out(in.fade, in.clip.xy)) {
+        discard;
+    }
+#endif
+    let s = surface(given_of(in, front));
+#ifdef MASKED
+    if (s.alpha < 0.5) {
+        discard;
+    }
+#endif
+    let now = in.clip_now.xy / in.clip_now.w;
+    let before = in.clip_before.xy / in.clip_before.w;
+    var out: Prepass;
+    out.normal = vec4f(normalize(s.normal), s.roughness);
+    out.motion = vec4f((now - before) * vec2f(0.5, -0.5), 0.0, 0.0);
+    return out;
+}
+#else
+#ifdef CLUSTERED
+#ifndef DEPTH
+// `s` with what the view's decals laid on the texel `pixel` (the fourth and fifth layers of
+// `seen_pictures`, where the view's frame says they were laid): their colour over its own,
+// and the way they face mixed into its. What passes light through is drawn after them and
+// is not what they were laid on.
+fn decaled(s: Surface, pixel: vec2f) -> Surface {
+    var out = s;
+    if ((u32(view.frame.z) & 1u) == 0u || s.transmission > 0.0) {
+        return out;
+    }
+    let laid = textureLoad(seen_pictures, vec2i(pixel), 3, 0);
+    out.color = s.color * (1.0 - laid.a) + laid.rgb;
+    let way = textureLoad(seen_pictures, vec2i(pixel), 4, 0);
+    if (way.a > 0.0) {
+        out.normal = normalize(s.normal * (1.0 - way.a) + way.xyz);
+    }
+    return out;
+}
+#endif
+#endif
+
+// What a fragment of a view's colours is: its light, and how much it covers.
+fn colored(in: Varyings, front: bool) -> vec4f {
+#ifdef DITHERED
+    if (faded_out(in.fade, in.clip.xy)) {
+        discard;
+    }
+#endif
+    let given = given_of(in, front);
+    var s = surface(given);
+#ifdef MASKED
+#ifdef COVERAGE
+    // how many of the texel's samples it covers: how far past a half its alpha is,
+    // sharpened to about a texel
+    let cover = clamp((s.alpha - 0.5) / max(fwidth(s.alpha), 0.0001) + 0.5, 0.0, 1.0);
+#else
+    if (s.alpha < 0.5) {
+        discard;
+    }
+#endif
+#endif
+#ifdef CLUSTERED
+#ifndef DEPTH
+#ifndef BLENDED
+#ifndef ADDITIVE
+    s = decaled(s, given.pixel);
+#endif
+#endif
+#endif
+#endif
+#ifdef LIT
+    var color = shade(s, given);
+#else
+    var color = s.color + s.emissive;
+#endif
+#ifdef FOG
+    color = fog(color, given);
+#else
+#ifdef ADDITIVE
+    // light that is added fades to nothing in fog
+    color = color * (1.0 - fog_amount(given.position));
+#else
+    color = scene_fog(color, given.position);
+#endif
+#endif
+#ifdef CLUSTERED
+#ifndef DEPTH
+    let misted = mist_before(given.position);
+#ifdef ADDITIVE
+    color = color * misted.a;
+#else
+    color = color * misted.a + misted.rgb;
+#endif
+#endif
+#endif
+#ifdef BLENDED
+    var alpha = s.alpha;
+#ifdef CLUSTERED
+#ifndef DEPTH
+    // where the view's solid things are near behind it, it fades into them
+    if (view.frame.w > 0.0) {
+        let behind = distance_of_depth(textureLoad(seen_depth, vec2i(given.pixel), 0).r);
+        let here = -(view.view_from_world * vec4f(given.position, 1.0)).z;
+        alpha *= clamp((behind - here) / view.frame.w, 0.0, 1.0);
+    }
+#endif
+#endif
+    return vec4f(color, alpha);
+#else
+#ifdef COVERAGE
+    return vec4f(color, cover);
+#else
+    return vec4f(color, 1.0);
+#endif
+#endif
+}
+
+#ifdef WEIGHTED
+// What a see-through fragment adds to the sums of a view's see-through things: its light
+// times how much it covers, and that, weighted by how near it is (McGuire and Bavoil
+// 2013); and what it leaves of what is behind.
+struct Weighted {
+    @location(0) sum: vec4f,
+    @location(1) left: vec4f,
+}
+
+@fragment fn fs(in: Varyings, @builtin(front_facing) front: bool) -> Weighted {
+    let c = colored(in, front);
+    let a = clamp(c.a, 0.0, 1.0);
+    let far = -(view.view_from_world * vec4f(given_of(in, front).position, 1.0)).z;
+    let weight = a * clamp(0.03 / (0.00001 + pow(max(far, 0.0) / 200.0, 4.0)), 0.01, 300.0);
+    var out: Weighted;
+    out.sum = vec4f(c.rgb * a, a) * weight;
+    out.left = vec4f(1.0 - a);
+    return out;
+}
+#else
+@fragment fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return colored(in, front);
+}
+#endif
+#endif
+#endif
+";
+
+/// The built-in kind `unlit`: a colour times a texture times the mesh's colours, drawn as
+/// it is whatever the light. Its values are [unlit_params].
+pub const UNLIT_WGSL: str = "
+struct Unlit {
+    color: vec4f,
+    // texture coordinates are scaled by xy, then moved by zw
+    uv: vec4f,
+}
+#ifdef BINDLESS
+fn unlit_of(material: u32) -> Unlit {
+    let at = material_values(material);
+    return Unlit(material_numbers[at], material_numbers[at + 1u]);
+}
+#else
+@group(2) @binding(0) var<uniform> unlit: Unlit;
+@group(2) @binding(1) var unlit_image: texture_2d<f32>;
+@group(2) @binding(2) var unlit_sampler: sampler;
+#endif
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+#ifdef BINDLESS
+    let unlit = unlit_of(in.material);
+    let texel = textureSample(material_textures[material_texture(in.material, 0u)], material_samplers[material_sampler(in.material, 0u)], in.uv * unlit.uv.xy + unlit.uv.zw);
+#else
+    let texel = textureSample(unlit_image, unlit_sampler, in.uv * unlit.uv.xy + unlit.uv.zw);
+#endif
+    s.color = in.color.rgb * unlit.color.rgb * texel.rgb;
+    s.alpha = in.color.a * unlit.color.a * texel.a;
+    return s;
+}
+";
+
+/// The built-in kind `pbr`: a lit surface as glTF describes one. Its values are those of
+/// a [Pbr], its textures the colour, metalness (blue) with roughness (green), a normal
+/// map with the relief's height in alpha ([Pbr::with_parallax]), occlusion (red) and the
+/// light given off.
+pub const PBR_WGSL: str = "
+struct Pbr {
+    color: vec4f,
+    // the light given off, and in w how deep the relief in the normal map's alpha goes (0:
+    // none; less than 0: it shades itself from the sun)
+    emissive: vec4f,
+    // metalness, roughness, how much the normal map bends (0: there is none), how much
+    // the occlusion texture dims
+    factors: vec4f,
+    // texture coordinates are scaled by xy, then moved by zw
+    uv: vec4f,
+}
+#ifdef BINDLESS
+fn pbr_of(material: u32) -> Pbr {
+    let at = material_values(material);
+    return Pbr(material_numbers[at], material_numbers[at + 1u], material_numbers[at + 2u], material_numbers[at + 3u]);
+}
+
+// texture `slot` of a material, read at `uv` with how it changes from texel to texel
+fn pbr_read(material: u32, slot: u32, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+    return textureSampleGrad(material_textures[material_texture(material, slot)], material_samplers[material_sampler(material, slot)], uv, dx, dy);
+}
+#else
+@group(2) @binding(0) var<uniform> pbr: Pbr;
+@group(2) @binding(1) var pbr_color: texture_2d<f32>;
+@group(2) @binding(2) var pbr_color_sampler: sampler;
+@group(2) @binding(3) var pbr_metal_rough: texture_2d<f32>;
+@group(2) @binding(4) var pbr_metal_rough_sampler: sampler;
+@group(2) @binding(5) var pbr_normal: texture_2d<f32>;
+@group(2) @binding(6) var pbr_normal_sampler: sampler;
+@group(2) @binding(7) var pbr_occlusion: texture_2d<f32>;
+@group(2) @binding(8) var pbr_occlusion_sampler: sampler;
+@group(2) @binding(9) var pbr_emissive: texture_2d<f32>;
+@group(2) @binding(10) var pbr_emissive_sampler: sampler;
+#endif
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+#ifdef BINDLESS
+    let pbr = pbr_of(in.material);
+#endif
+    var uv = in.uv * pbr.uv.xy + pbr.uv.zw;
+    // every texture is read with how the coordinates change before the relief moves them
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    if (pbr.emissive.w != 0.0) {
+#ifdef BINDLESS
+        let relief = relief_of(in, uv, dx, dy, pbr.emissive.w);
+#else
+        let relief = relief_of(in, uv, dx, dy, pbr.emissive.w, pbr_normal, pbr_normal_sampler);
+#endif
+        uv = relief.uv;
+        s.relief_shadow = relief.shadow;
+    }
+#ifdef BINDLESS
+    let base = pbr_read(in.material, 0u, uv, dx, dy) * pbr.color * in.color;
+    let mr = pbr_read(in.material, 1u, uv, dx, dy);
+    let bump = pbr_read(in.material, 2u, uv, dx, dy).rgb;
+    let creases = pbr_read(in.material, 3u, uv, dx, dy).r;
+    let glow = pbr_read(in.material, 4u, uv, dx, dy).rgb;
+#else
+    let base = textureSampleGrad(pbr_color, pbr_color_sampler, uv, dx, dy) * pbr.color * in.color;
+    let mr = textureSampleGrad(pbr_metal_rough, pbr_metal_rough_sampler, uv, dx, dy);
+    let bump = textureSampleGrad(pbr_normal, pbr_normal_sampler, uv, dx, dy).rgb;
+    let creases = textureSampleGrad(pbr_occlusion, pbr_occlusion_sampler, uv, dx, dy).r;
+    let glow = textureSampleGrad(pbr_emissive, pbr_emissive_sampler, uv, dx, dy).rgb;
+#endif
+    s.color = base.rgb;
+    s.alpha = base.a;
+    s.metallic = pbr.factors.x * mr.b;
+    s.roughness = pbr.factors.y * mr.g;
+    if (pbr.factors.z > 0.0) {
+        s.normal = normal_of_map(in, bump, pbr.factors.z);
+    }
+    s.occlusion = mix(1.0, creases, pbr.factors.w);
+    s.emissive = pbr.emissive.rgb * glow;
+    return s;
+}
+";
+
+/// The built-in kind `layered`, made by [Renderer::add_layered]: a lit surface as glTF
+/// describes one with its newer layers (`KHR_materials_clearcoat`, `_sheen`,
+/// `_anisotropy`, `_specular`, `_ior`, `_transmission`, `_volume`,
+/// `_diffuse_transmission`, and `KHR_texture_transform` whole), and light carried round
+/// under the surface. Its values are those of a [Layered]. Its six textures are the
+/// colour; occlusion (red), roughness (green), metalness (blue) and thickness (alpha) in
+/// one; a normal map, with the relief's height in alpha; the light given off, with how much passes through in alpha; the
+/// clear coat (red), its roughness (green), the sheen's roughness (blue) and how much
+/// dielectrics mirror (alpha) in one; and a sixth that [Layered::lobe] says what it
+/// holds: the way highlights stretch (red and green, from 0.5 for none, and how much in
+/// blue), or the sheen's colour.
+pub const LAYERED_WGSL: str = "
+struct Layered {
+    color: vec4f,
+    // the light given off, and in w how deep the relief in the normal map's alpha goes (0:
+    // none; less than 0: it shades itself from the sun)
+    emissive: vec4f,
+    // metalness, roughness, how much the normal map bends (0: there is none), how much
+    // the occlusion dims
+    factors: vec4f,
+    // texture coordinates are scaled by xy, turned, then moved by zw
+    uv: vec4f,
+    // the cosine and sine of the turn, and 1 in z to read the second texture coordinates
+    turn: vec4f,
+    // the clear coat and its roughness, and in w how much dielectrics mirror (0.5 keeps
+    // the 4% of an index of refraction of 1.5)
+    coat: vec4f,
+    // the sheen's colour, and its roughness
+    sheen: vec4f,
+    // how much highlights stretch (-1 to 1), the cosine and sine of the way they stretch
+    // from the tangent, and what the sixth texture holds: 0 nothing, 1 that way, 2 the
+    // sheen's colour
+    anisotropy: vec4f,
+    // the colour of what dielectrics mirror, and the index of refraction
+    specular: vec4f,
+    // how much light passes through, how thick what it passes through is, how far light
+    // goes through it before only the colour below is left of it (0 for no end), and how
+    // far round light is carried under the surface
+    volume: vec4f,
+    // the colour left of light that goes that far through, and how much of what is
+    // scattered comes out of the other side
+    attenuation: vec4f,
+    // the colour of what is scattered out of the other side
+    through: vec4f,
+    // the colour of what is carried round under the surface
+    subsurface: vec4f,
+}
+@group(2) @binding(0) var<uniform> layered: Layered;
+@group(2) @binding(1) var layered_color: texture_2d<f32>;
+@group(2) @binding(2) var layered_color_sampler: sampler;
+@group(2) @binding(3) var layered_orm: texture_2d<f32>;
+@group(2) @binding(4) var layered_orm_sampler: sampler;
+@group(2) @binding(5) var layered_normal: texture_2d<f32>;
+@group(2) @binding(6) var layered_normal_sampler: sampler;
+@group(2) @binding(7) var layered_emissive: texture_2d<f32>;
+@group(2) @binding(8) var layered_emissive_sampler: sampler;
+@group(2) @binding(9) var layered_coat: texture_2d<f32>;
+@group(2) @binding(10) var layered_coat_sampler: sampler;
+@group(2) @binding(11) var layered_lobe: texture_2d<f32>;
+@group(2) @binding(12) var layered_lobe_sampler: sampler;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let raw = select(in.uv, in.uv1, layered.turn.z > 0.5) * layered.uv.xy;
+    let c = layered.turn.x;
+    let t = layered.turn.y;
+    var uv = vec2f(c * raw.x - t * raw.y, t * raw.x + c * raw.y) + layered.uv.zw;
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    if (layered.emissive.w != 0.0) {
+        let relief = relief_of(in, uv, dx, dy, layered.emissive.w, layered_normal, layered_normal_sampler);
+        uv = relief.uv;
+        s.relief_shadow = relief.shadow;
+    }
+    let base = textureSampleGrad(layered_color, layered_color_sampler, uv, dx, dy) * layered.color * in.color;
+    let orm = textureSampleGrad(layered_orm, layered_orm_sampler, uv, dx, dy);
+    let bump = textureSampleGrad(layered_normal, layered_normal_sampler, uv, dx, dy).rgb;
+    let glow = textureSampleGrad(layered_emissive, layered_emissive_sampler, uv, dx, dy);
+    let coat = textureSampleGrad(layered_coat, layered_coat_sampler, uv, dx, dy);
+    let lobe = textureSampleGrad(layered_lobe, layered_lobe_sampler, uv, dx, dy);
+    s.color = base.rgb;
+    s.alpha = base.a;
+    s.metallic = layered.factors.x * orm.b;
+    s.roughness = layered.factors.y * orm.g;
+    if (layered.factors.z > 0.0) {
+        s.normal = normal_of_map(in, bump, layered.factors.z);
+    }
+    s.occlusion = mix(1.0, orm.r, layered.factors.w);
+    s.emissive = layered.emissive.rgb * glow.rgb;
+    s.transmission = layered.volume.x * glow.a;
+    s.thickness = layered.volume.y * orm.a;
+    s.attenuation = vec4f(layered.attenuation.rgb, layered.volume.z);
+    s.diffuse_transmission = vec4f(layered.through.rgb, layered.attenuation.w);
+    s.subsurface = layered.volume.w;
+    s.subsurface_color = layered.subsurface.rgb;
+    s.clearcoat = layered.coat.x * coat.r;
+    s.clearcoat_roughness = layered.coat.y * coat.g;
+    s.specular = layered.coat.w * coat.a;
+    s.specular_color = layered.specular.rgb;
+    s.ior = layered.specular.w;
+    s.sheen = layered.sheen.rgb;
+    s.sheen_roughness = layered.sheen.w * coat.b;
+    if (layered.anisotropy.w > 1.5) {
+        s.sheen *= lobe.rgb;
+    }
+    s.anisotropy = layered.anisotropy.x;
+    // the way highlights stretch, in the frame of the tangent, turned
+    var d = vec2f(1.0, 0.0);
+    if (layered.anisotropy.w > 0.5 && layered.anisotropy.w < 1.5) {
+        let found = lobe.rg * 2.0 - vec2f(1.0);
+        if (dot(found, found) > 0.000001) {
+            d = normalize(found);
+        }
+        s.anisotropy *= lobe.b;
+    }
+    let ac = layered.anisotropy.y;
+    let at = layered.anisotropy.z;
+    d = vec2f(ac * d.x - at * d.y, at * d.x + ac * d.y);
+    let n = select(in.normal, s.normal, dot(s.normal, s.normal) > 0.25);
+    if (dot(in.tangent.xyz, in.tangent.xyz) > 0.0001) {
+        let tangent = normalize(in.tangent.xyz - n * dot(n, in.tangent.xyz));
+        let bitangent = cross(n, tangent) * select(1.0, -1.0, in.tangent.w < 0.0);
+        s.anisotropy_direction = tangent * d.x + bitangent * d.y;
+    }
+    return s;
+}
+";
+
+/// The module `seen_depth`: a view's depth target copied into a texture of floats, which
+/// shaders that draw into that depth target can read.
+pub const SEEN_WGSL: str = "
+@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(1) var floats: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8) fn cs_seen(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(floats);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    textureStore(floats, vec2i(id.xy), vec4f(textureLoad(depth, vec2i(id.xy), 0), 0.0, 0.0, 1.0));
+}
+";
+
+/// The module `seen_levels`: each smaller level of a view's depth as floats made of the one
+/// above it, a texel the nearest of those it covers. What looks far through what a view
+/// saw reads a small level in place of many texels of the first.
+pub const SEEN_LEVELS_WGSL: str = "
+@group(0) @binding(0) var above: texture_2d<f32>;
+@group(0) @binding(1) var below: texture_storage_2d<r32float, write>;
+
+// nearer is greater in what a prepass leaves
+@compute @workgroup_size(8, 8) fn cs_levels(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(below);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    let over = vec2i(textureDimensions(above));
+    let last = over - vec2i(1);
+    let p = vec2i(id.xy) * 2;
+    // where the level above has an odd size its last row and column belong to no four:
+    // each four takes the row and the column after it as well
+    let wide = 2 + (over.x & 1);
+    let high = 2 + (over.y & 1);
+    var nearest = 0.0;
+    for (var y = 0; y < high; y++) {
+        for (var x = 0; x < wide; x++) {
+            nearest = max(nearest, textureLoad(above, min(p + vec2i(x, y), last), 0).r);
+        }
+    }
+    textureStore(below, vec2i(id.xy), vec4f(nearest, 0.0, 0.0, 1.0));
+}
+";
+
+/// The module `sky`: the sky's colours with the sun's disc, or the environment, drawn
+/// behind everything ([Renderer::draw_sky]).
+pub const SKY_WGSL: str = "
+#import scene
+
+struct SkyOut {
+    @builtin(position) clip: vec4f,
+    @location(0) ndc: vec2f,
+}
+
+// one triangle over the whole target, at the far plane
+@vertex fn vs_sky(@builtin(vertex_index) index: u32) -> SkyOut {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u)) * 2.0 - vec2f(1.0);
+    var out: SkyOut;
+    out.clip = vec4f(p, view.depth.y, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment fn fs_sky(in: SkyOut) -> @location(0) vec4f {
+    let far = view.world_from_clip * vec4f(in.ndc, view.depth.y, 1.0);
+    let near = view.world_from_clip * vec4f(in.ndc, view.depth.x, 1.0);
+    let d = normalize(far.xyz / far.w - near.xyz / near.w);
+    var color: vec3f;
+    if (scene.sky_ground.w > 0.5) {
+        color = environment_lookup(d, 0.0) * scene.more.z;
+        if (scene.sky_ground.w > 1.5 && scene.sky_zenith.w > 0.0) {
+            // an image of the sky without its sun: the disc, as bright as the sun's light
+            // is here
+            let size = scene.sky_zenith.w;
+            color += scene.sun_color.rgb * (smoothstep(1.0 - size, 1.0 - size * 0.7, dot(d, scene.sun_direction.xyz)) * 4.0);
+        }
+    } else {
+        color = sky_color(d);
+        if (scene.sky_zenith.w > 0.0) {
+            let c = dot(d, scene.sun_direction.xyz);
+            let size = scene.sky_zenith.w;
+            let disc = smoothstep(1.0 - size, 1.0 - size * 0.7, c);
+            color += scene.sun_color.rgb * (disc * 4.0 + pow(max(c, 0.0), 64.0) * 0.3);
+        }
+    }
+    color *= scene.sky_horizon.w;
+    // where fog hides what is far, it hides the sky down at the horizon too
+    if (scene.fog.y < 50000.0) {
+        let low = pow(1.0 - clamp(d.y, 0.0, 1.0), 6.0);
+        color = mix(color, fog_color(view.position.xyz + d), low);
+    }
+#ifdef CLUSTERED
+    if (view.cluster.z > 0.5) {
+        // and it is seen through all the mist there is that way
+        let size = vec3f(textureDimensions(seen_mist));
+        let uv = clamp(in.ndc * vec2f(0.5, -0.5) + vec2f(0.5), vec2f(0.5) / size.xy, vec2f(1.0) - vec2f(0.5) / size.xy);
+        let found = textureSampleLevel(seen_mist, probe_sampler, vec3f(uv, 1.0 - 0.5 / view.cluster.z), 0.0);
+        color = color * found.a + found.rgb;
+    }
+#endif
+    return vec4f(color, 1.0);
+}
+";

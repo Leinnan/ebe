@@ -1,0 +1,66 @@
+// Tests of the mixer's arithmetic, which needs no audio device.
+
+use core::math3d::Vec3;
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+#[test]
+fn sounds_fade_with_distance() {
+    let f = Falloff { near: 2.0, far: 20.0, spread: 1.0 };
+    assert_eq(attenuation(f, 1.0), 1.0);
+    assert_eq(attenuation(f, 2.0), 1.0);
+    assert_eq(attenuation(f, 20.0), 0.0);
+    assert_eq(attenuation(f, 50.0), 0.0);
+    // half the distance's share, and a little faded towards far
+    assert(near(attenuation(f, 4.0), 0.5 * (1.0 - 2.0 / 18.0)));
+    assert(attenuation(f, 8.0) < attenuation(f, 4.0));
+}
+
+#[test]
+fn sounds_to_the_side_pan_that_way() {
+    let f = Falloff { near: 2.0, far: 60.0, spread: 1.0 };
+    let l = Listener::new();
+    let (volume, pan) = spatialize(l, f, Vec3::new(5.0, 0.0, 0.0));
+    assert(near(pan, 1.0) && volume > 0.0);
+    let (_, left) = spatialize(l, f, Vec3::new(-5.0, 0.0, 0.0));
+    assert(near(left, -1.0));
+    let (_, ahead) = spatialize(l, f, Vec3::new(0.0, 0.0, -5.0));
+    assert(near(ahead, 0.0));
+    // turned to face +x, a sound at +x is ahead and one at +z is on the right
+    let turned = Listener::looking_at(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::Y);
+    let (_, front) = spatialize(turned, f, Vec3::new(5.0, 0.0, 0.0));
+    let (_, right) = spatialize(turned, f, Vec3::new(0.0, 0.0, 5.0));
+    assert(near(front, 0.0) && near(right, 1.0));
+}
+
+#[test]
+fn crossfades_keep_their_power() {
+    let (a, b) = crossfade_gains(0.0, 2.0);
+    assert_eq((a, b), (1.0, 0.0));
+    let (c, d) = crossfade_gains(1.0, 2.0);
+    assert(near(c * c + d * d, 1.0) && near(c, d));
+    let (e, f) = crossfade_gains(3.0, 2.0);
+    assert(near(e, 0.0) && near(f, 1.0));
+    assert_eq(crossfade_gains(0.0, 0.0), (0.0, 1.0));
+}
+
+#[test]
+fn voices_are_free_first_then_oldest() {
+    assert_eq(pick_voice([true, false, true].as_slice(), [3, 1, 2].as_slice()), 1);
+    assert_eq(pick_voice([true, true, true].as_slice(), [3, 1, 2].as_slice()), 1);
+    assert_eq(pick_voice([true, true].as_slice(), [5, 9].as_slice()), 0);
+}
+
+#[test]
+fn wav_bytes_have_a_header_and_samples() {
+    let bytes = wav_bytes([0.0, 1.0, -1.0].as_slice(), 22050);
+    assert_eq(bytes.len(), 44 + 6);
+    assert_eq((bytes[0], bytes[1], bytes[8], bytes[12]), (82, 73, 87, 102));
+    // the sample rate, little-endian
+    assert_eq((bytes[24], bytes[25], bytes[26]), (0x22, 0x56, 0));
+    // 1.0 is 32767 and -1.0 is -32767
+    assert_eq((bytes[46], bytes[47]), (0xFF, 0x7F));
+    assert_eq((bytes[48], bytes[49]), (0x01, 0x80));
+}

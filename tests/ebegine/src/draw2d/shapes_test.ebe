@@ -1,0 +1,118 @@
+// Shapes drawn by their distances: where they cover, their strokes, fills and soft edges,
+// one draw call with the rest, and a shape program of a test's own.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::draw2d::{Facing, Fill, Shape, ShapeStyle};
+use ebegine::gpu::{Format, Gpu};
+use ebegine::shader::Library;
+use gfx_core::{Color, Rect};
+
+fn white() -> ShapeStyle {
+    ShapeStyle::solid(Color::white())
+}
+
+#[test]
+fn shapes_cover_what_is_inside_them() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    // a diamond, a triangle facing up, a ring, a box with one round corner
+    draw.shape(Rect::new(0.0, 0.0, 32.0, 32.0), Shape::Diamond, white());
+    draw.shape(Rect::new(32.0, 0.0, 32.0, 32.0), Shape::Triangle(Facing::Up), white());
+    draw.shape(Rect::new(0.0, 32.0, 32.0, 32.0), Shape::ring(6.0), white());
+    draw.shape(Rect::new(32.0, 32.0, 32.0, 32.0), Shape::Box(16.0, 0.0, 0.0, 0.0), white());
+    let texels = show(&gpu, &mut draw, &target);
+    let t = texels.as_slice();
+    // the diamond's middle, not its rectangle's corner
+    assert_eq(at(t, 16, 16), (255, 255, 255));
+    assert_eq(at(t, 3, 3), (0, 0, 0));
+    // the triangle: low in the middle, not high at the sides
+    assert_eq(at(t, 48, 28), (255, 255, 255));
+    assert_eq(at(t, 35, 4), (0, 0, 0));
+    // the ring's band, and its hole
+    assert_eq(at(t, 16, 34), (255, 255, 255));
+    assert_eq(at(t, 16, 48), (0, 0, 0));
+    // the box: its square corners, not its round one
+    assert_eq(at(t, 62, 33), (255, 255, 255));
+    assert_eq(at(t, 33, 62), (255, 255, 255));
+    assert_eq(at(t, 33, 33), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_stroke_goes_inside_the_edge_and_a_fill_can_be_left_out() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    let framed = ShapeStyle::solid(Color::rgb(0, 0, 255)).with_stroke(4.0, Color::rgb(255, 0, 0));
+    draw.shape(Rect::new(0.0, 0.0, 32.0, 32.0), Shape::rounded(4.0), framed);
+    draw.shape(Rect::new(32.0, 0.0, 32.0, 32.0), Shape::Ellipse, ShapeStyle::outline(3.0, Color::rgb(0, 255, 0)));
+    let texels = show(&gpu, &mut draw, &target);
+    let t = texels.as_slice();
+    assert_eq(at(t, 16, 1), (255, 0, 0));
+    assert_eq(at(t, 16, 16), (0, 0, 255));
+    assert_eq(at(t, 33, 16), (0, 255, 0));
+    assert_eq(at(t, 48, 16), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_linear_fill_runs_across_the_shape_and_a_soft_edge_fades() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    // red at the top to blue at the bottom
+    draw.shape(Rect::new(0.0, 0.0, 32.0, 64.0), Shape::rounded(0.0), ShapeStyle::filled(Fill::Linear(Color::rgb(255, 0, 0), Color::rgb(0, 0, 255), 1.5707964)));
+    draw.shape(Rect::new(40.0, 16.0, 16.0, 32.0), Shape::rounded(0.0), white().soft(8.0));
+    let texels = show(&gpu, &mut draw, &target);
+    let t = texels.as_slice();
+    let (top, middle, bottom) = (at(t, 16, 1), at(t, 16, 32), at(t, 16, 62));
+    assert(top.0 > 240 && top.2 < 15);
+    assert(bottom.2 > 240 && bottom.0 < 15);
+    assert(middle.0 > 110 && middle.0 < 145 && middle.2 > 110 && middle.2 < 145);
+    // the soft box: full in its middle, half at its edge, a little past it
+    assert_eq(at(t, 48, 32), (255, 255, 255));
+    let edge = at(t, 40, 32).0;
+    assert(edge > 100 && edge < 160);
+    let past = at(t, 37, 32).0;
+    assert(past > 0 && past < edge);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn shapes_are_in_the_same_draw_call_as_the_rest() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut draw) = stage(&gpu, Format::Rgba8);
+    draw.rect(Rect::new(0.0, 0.0, 8.0, 8.0), Color::white());
+    draw.shape(Rect::new(0.0, 0.0, 20.0, 20.0), Shape::Star(5, 0.5), white());
+    draw.circle(Vec2::new(20.0, 20.0), 6.0, Color::white());
+    draw.shape(Rect::new(0.0, 0.0, 20.0, 20.0), Shape::Check(3.0), white().with_stroke(1.0, Color::black()));
+    assert_eq(draw.batch_count(), 1);
+}
+
+/// A shape program: a box as wide as its first parameter says, in the colour of its stroke.
+const BAR: str = "
+fn shape_sdf(s: Shape2d) -> f32 {
+    return sd_box(s.p, vec2f(s.half.x * s.params.x, s.half.y));
+}
+
+fn shape_fill(s: Shape2d, d: f32) -> vec4f {
+    return s.aux;
+}
+";
+
+#[test]
+fn a_shape_program_draws_shapes_of_its_own() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    let mut library = Library::new();
+    library.add("bar", BAR);
+    let bar = draw.shape_program(&gpu, &mut library, "bar", 0, 0).unwrap();
+    draw.set_effect(Some(bar));
+    draw.shape(Rect::new(0.0, 0.0, 64.0, 32.0), Shape::Custom(Vec4::new(0.5, 0.0, 0.0, 0.0)), white().with_stroke(1.0, Color::rgb(255, 128, 0)));
+    draw.set_effect(None);
+    let texels = show(&gpu, &mut draw, &target);
+    let t = texels.as_slice();
+    assert(close(at(t, 32, 16), (255, 128, 0)));
+    assert(close(at(t, 20, 16), (255, 128, 0)));
+    assert_eq(at(t, 10, 16), (0, 0, 0));
+    assert_eq(at(t, 32, 48), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}

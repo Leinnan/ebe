@@ -4,54 +4,132 @@ import { ebeLanguage } from '../../lib/ebe-language';
 import { withBase } from '../../lib/url';
 
 const shikiThemes = { dark: 'github-dark-high-contrast', light: 'github-light-high-contrast' } as const;
+
 const examples = [
   {
     id: 'result',
     label: 'Result & ?',
-    file: 'src/main.ebe',
-    caption: 'If reading the manifest fails, ? returns the I/O error from main.',
+    file: 'src/parse.ebe',
+    caption: '? automatically wraps single-variant error types into AppError—no From boilerplate needed.',
     code: `use core::{fs, io};
 
-fn main() -> Result<(), io::Error> {
-    let manifest = fs::read_to_string("ebe.toml")?;
-    println("Read {} bytes", manifest.len());
+enum AppError { Parse(ParseError), Io(io::Error) }
+enum ParseError { Empty, BadDigit(u8) }
+
+fn parse(s: str) -> Result<i32, ParseError> {
+    if s.len() == 0 { return Err(ParseError::Empty); }
+    let mut n = 0;
+    for b in s.bytes() {
+        if b < 48 || b > 57 { return Err(ParseError::BadDigit(b)); }
+        n = n * 10 + (b - 48) as i32;
+    }
+    Ok(n)
+}
+
+fn main() -> Result<(), AppError> {
+    let n = parse("123")?;               // ParseError -> AppError::Parse
+    fs::write_str("/tmp/out.txt", "hi")?; // io::Error  -> AppError::Io
+    println("parsed = {}", n);
     Ok(())
 }`,
   },
   {
     id: 'ownership',
     label: 'Moves & defer',
-    file: 'src/main.ebe',
-    caption: 'The vector now belongs to queued. The deferred expression runs when main exits.',
-    code: `fn main() {
+    file: 'src/cleanup.ebe',
+    caption: 'Single ownership catches use-after-move at compile time; Drop and defer run deterministically without lifetimes.',
+    code: `fn process(batch: Vec<i32>) {
+    defer println("finished {} item(s)", batch.len());
+    for item in batch.iter() {
+        if *item < 0 { return; } // defer still runs on early return
+    }
+}
+
+fn main() {
     let mut items: Vec<i32> = Vec::new();
     items.push(7);
     let queued = items;
-    // items.len() would be a use-after-move error.
-    defer println("Processed {} item(s)", queued.len());
+    // items.len() is a compile-time use-after-move error.
+    process(queued);
+}`,
+  },
+  {
+    id: 'reflect',
+    label: '#[reflect] & JSON',
+    file: 'src/config.ebe',
+    caption: 'The compiler emits read-only type tables for #[reflect] types. core::json and vendor/mcp use nothing else—zero proc macros.',
+    code: `use core::json;
+
+#[reflect]
+struct Server {
+    host: String,
+    port: u16,
+    workers: i32,
+}
+
+fn main() -> Result<(), json::Error> {
+    let raw = "{\\"host\\": \\"127.0.0.1\\", \\"port\\": 8080, \\"workers\\": 4}";
+    let cfg: Server = json::from_str(raw)?;
+    println("{}", json::to_string(&cfg));
+    Ok(())
+}`,
+  },
+  {
+    id: 'hot',
+    label: 'Hot Reload',
+    file: 'src/game.ebe',
+    caption: 'ebe watch --hot patches edited functions in ~48 ms. On full restarts, hot::keep preserves state field-by-field via #[reflect].',
+    code: `use core::hot;
+
+#[reflect]
+struct Game { level: i32, score: i32, gravity: f32 }
+
+fn update(game: &mut Game, dt: f32) {
+    // Edit this body while running: ebe watch --hot swaps it live
+    game.score += (dt * 60.0) as i32;
+}
+
+fn run_frame(game: &mut Game, dt: f32) {
+    hot::keep("game", game);
+    if hot::poll() { println("live code patch applied"); }
+    update(game, dt);
 }`,
   },
   {
     id: 'generics',
-    label: 'Generics',
-    file: 'src/main.ebe',
-    caption: 'The compiler generates an instance of first for each concrete item type used.',
-    code: `fn first<T>(items: &Vec<T>) -> Option<&T> {
-    items.get(0)
+    label: 'Generics & Traits',
+    file: 'src/shapes.ebe',
+    caption: 'Monomorphised generics, trait bounds, dyn Trait dispatch, and structural == / hash / {} formatting derived automatically.',
+    code: `trait Area {
+    fn area(&self) -> f64;
 }
 
-fn main() {
-    let mut numbers: Vec<i32> = Vec::new();
-    numbers.push(7);
-    println("First value = {}", first(&numbers));
+#[copy]
+struct Rect { w: f64, h: f64 }
+
+impl Area for Rect {
+    fn area(&self) -> f64 { self.w * self.h }
+}
+
+fn total<T: Area>(items: &Vec<T>) -> f64 {
+    let mut sum = 0.0;
+    for item in items.iter() { sum += item.area(); }
+    sum
 }`,
   },
   {
     id: 'cabi',
-    label: 'C ABI',
+    label: 'Native C ABI',
     file: 'vendor/raylib/src/draw.ebe',
-    caption: 'This excerpt from the Raylib bindings passes Vector2 and Color to C by value.',
-    code: `pub fn draw_circle_v(center: Vector2, radius: f32, color: Color) {
+    caption: 'Pass #[copy] structs to C by value using the platform C ABI, with C sources compiled straight from ebe.toml.',
+    code: `#[copy]
+pub struct Vector2 { pub x: f32, pub y: f32 }
+
+extern "C" {
+    fn DrawCircleV(center: Vector2, radius: f32, color: Color);
+}
+
+pub fn draw_circle_v(center: Vector2, radius: f32, color: Color) {
     unchecked {
         DrawCircleV(center, radius, color);
     }
@@ -63,34 +141,57 @@ fn main() {
 <section class="landing-section" id="language" aria-labelledby="language-title">
   <div class="container">
     <div class="language-layout">
-      <div>
-        <h2 class="section-title" id="language-title">A first look at Ebe</h2>
+      <div class="language-copy">
+        <span class="section-kicker">Language Design</span>
+        <h2 class="section-title" id="language-title">Familiar syntax, zero ceremony</h2>
+        <p class="section-lead">
+          Write expressive systems code in minutes. Every type gets structural <code>==</code>,
+          hashing, <code>.clone()</code>, and compile-time-checked <code>{'{}'}</code> formatting
+          with zero macros.
+        </p>
+
         <dl class="language-choices">
           <div>
-            <dt>Move checking</dt>
-            <dd>Assigning a non-copy value to a new binding transfers ownership.</dd>
+            <dt>Moves without a borrow checker</dt>
+            <dd>Single ownership, <code>#[copy]</code> opt-in, <code>Drop</code>, and scoped <code>defer</code>—zero lifetime annotations.</dd>
           </div>
           <div>
-            <dt>Scoped cleanup</dt>
-            <dd><code>defer</code> runs on scope exit, including an early return.</dd>
+            <dt>Compiler-built <code>#[reflect]</code></dt>
+            <dd>Read-only reflection tables drive JSON serialization, hot state preservation, and MCP tool schemas.</dd>
           </div>
           <div>
-            <dt>Error propagation</dt>
-            <dd><code>?</code> unwraps success or returns the error to the caller.</dd>
+            <dt>Directory = package</dt>
+            <dd>All <code>.ebe</code> files in a folder share one namespace. No <code>mod.rs</code>, no orphan rules.</dd>
           </div>
         </dl>
-        <a href={withBase('/docs/language/')} class="landing-link">Explore the language reference</a>
+
+        <div class="language-links">
+          <a href={withBase('/why-ebe/')} class="landing-link">Compare with Rust, C &amp; Odin →</a>
+          <a href={withBase('/docs/language/')} class="landing-link">Read the 13-chapter reference →</a>
+        </div>
       </div>
 
       <div class="landing-panel tour" data-tabs>
         <div class="landing-tabs" role="tablist" aria-label="Language examples">
           {examples.map((example, index) => (
-            <button type="button" role="tab" id={`tour-tab-${example.id}`} aria-controls={`tour-panel-${example.id}`}
-              aria-selected={index === 0} tabindex={index === 0 ? 0 : -1}>{example.label}</button>
+            <button
+              type="button"
+              role="tab"
+              id={`tour-tab-${example.id}`}
+              aria-controls={`tour-panel-${example.id}`}
+              aria-selected={index === 0}
+              tabindex={index === 0 ? 0 : -1}
+            >{example.label}</button>
           ))}
         </div>
+
         {examples.map((example, index) => (
-          <div role="tabpanel" id={`tour-panel-${example.id}`} aria-labelledby={`tour-tab-${example.id}`} hidden={index !== 0}>
+          <div
+            role="tabpanel"
+            id={`tour-panel-${example.id}`}
+            aria-labelledby={`tour-tab-${example.id}`}
+            hidden={index !== 0}
+          >
             <div class="tour-file">
               <code>{example.file}</code>
               <span role="status" data-copy-feedback></span>
@@ -110,8 +211,8 @@ fn main() {
 <style>
   .language-layout {
     display: grid;
-    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.5fr);
-    gap: var(--space-12);
+    grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.32fr);
+    gap: clamp(var(--space-8), 4.5vw, var(--space-12));
     align-items: start;
   }
 
@@ -130,11 +231,24 @@ fn main() {
 
   dt {
     font-weight: 600;
+    margin-block-end: 2px;
   }
 
   dd {
     margin: 0;
+    font-size: var(--text-sm);
     color: var(--text-muted);
+  }
+
+  .language-links {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+  }
+
+  .tour {
+    overflow: hidden;
   }
 
   .tour-file {
@@ -147,24 +261,24 @@ fn main() {
 
   .tour-file code {
     flex: 1 1 auto;
-    font-size: var(--text-caption);
+    font-size: var(--text-micro);
     color: var(--text-muted);
   }
 
   .tour .landing-code {
-    margin-inline: var(--space-2);
+    margin-inline: var(--space-3);
   }
 
   .tour-note {
     margin: 0;
     padding: var(--space-4);
+    font-size: var(--text-sm);
     color: var(--text-muted);
   }
 
-  @media (max-width: 800px) {
+  @media (max-width: 900px) {
     .language-layout {
       grid-template-columns: minmax(0, 1fr);
-      gap: var(--space-6);
     }
   }
 </style>

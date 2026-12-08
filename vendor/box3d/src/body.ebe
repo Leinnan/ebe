@@ -178,6 +178,44 @@ impl Body {
         out
     }
 
+    /// The contacts of the body's shapes that touch, each seen from the body
+    /// ([ContactData::seen_from]): `shape_a` is the body's own shape, `shape_b` what it
+    /// touches, and normals point away from the body.
+    pub fn contacts_seen_from_here(self) -> Vec<ContactData> {
+        let mut out = Vec::new();
+        for c in self.contacts().iter() {
+            out.push(c.seen_from(self));
+        }
+        out
+    }
+
+    /// The position, rotation, velocities and sleep of the body, to put back with
+    /// [Body::apply_state].
+    pub fn capture_state(self) -> BodyState {
+        BodyState {
+            position: self.position(),
+            rotation: self.rotation(),
+            linear_velocity: self.linear_velocity(),
+            angular_velocity: self.angular_velocity(),
+            awake: self.is_awake(),
+        }
+    }
+
+    /// Put the body back as `state` says: teleport it there, give it the velocities, and
+    /// wake it or put it to sleep. Putting it to sleep puts its island to sleep (the bodies
+    /// touching it and joined to it), which Box3D does only when the island may sleep.
+    pub fn apply_state(self, state: &BodyState) {
+        if state.awake {
+            self.set_awake(true);
+        }
+        self.set_transform(state.position, state.rotation);
+        self.set_linear_velocity(state.linear_velocity);
+        self.set_angular_velocity(state.angular_velocity);
+        if !state.awake {
+            self.set_awake(false);
+        }
+    }
+
     /// The contacts of the body's shapes that touch, with their points.
     pub fn contacts(self) -> Vec<ContactData> {
         let capacity = unchecked { sys::b3Body_GetContactCapacity(self.id) };
@@ -192,4 +230,27 @@ impl Body {
         }
         out
     }
+}
+
+/// Where a body is and how it moves, as [Body::capture_state] takes it and
+/// [Body::apply_state] puts it back: for a respawn or a teleport, or to step again from a
+/// moment for rollback.
+///
+/// It is the body alone. Box3D's contacts keep what they learned in the steps before (the
+/// impulses that start the next solve), and a sleeping body's timer, so stepping again from
+/// a state is the same to the bit for a body in the air, and close to it for one resting
+/// or sliding on something.
+#[copy]
+#[reflect]
+pub struct BodyState {
+    /// Where the body's origin is.
+    pub position: Vec3,
+    /// How it is turned.
+    pub rotation: Quat,
+    /// The velocity of its center of mass.
+    pub linear_velocity: Vec3,
+    /// Its angular velocity, in radians per second.
+    pub angular_velocity: Vec3,
+    /// Whether it is awake.
+    pub awake: bool,
 }

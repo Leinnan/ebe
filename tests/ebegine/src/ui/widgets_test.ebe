@@ -1,0 +1,435 @@
+// What is drawn with a UI: meters, the vignette, floating texts, banners and transitions.
+// Their timing needs no GPU; their drawing goes through the stage of `ui_test.ebe`.
+
+use core::math3d::{Mat4, Vec2, Vec3};
+use ebegine::gpu::Gpu;
+use ebegine::input::Input;
+use ebegine::kit::Meter;
+use ebegine::text::Font;
+use ebegine::ui::{Anchor, Banner, MeterStyle, Phase, Popup, Popups, Transition, TransitionKind, draw_meter, project};
+use gfx_core::{Color, Rect};
+
+/// Whether two numbers are within a thousandth of each other.
+fn ui_near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+#[test]
+fn a_meter_is_drawn_as_fill_ghost_and_track_with_its_lines_and_frame() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let plain = MeterStyle::new(Color::rgb(0, 200, 0));
+    assert_eq((plain.border, plain.segments, plain.low_below), (1.0, 0, 0.0));
+    assert_eq((plain.with_segments(5).segments, plain.with_low(0.3).low_below), (5, 0.3));
+    let coloured = MeterStyle { track: Color::rgb(10, 10, 10), ghost: Color::rgb(200, 200, 0), border: 2.0, border_color: Color::rgb(0, 0, 255), ..plain };
+    let style = coloured.with_segments(4);
+    // half full, with the ghost of a loss from full drained down to 0.7
+    let mut meter = Meter::new(1.0);
+    meter.set(0.5);
+    meter.update(0.5);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.meter(Rect::new(4.0, 20.0, 40.0, 8.0), &meter, style);
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    // the fill, lighter at the top than at the bottom
+    let (top, bottom) = (ui_at(texels.as_slice(), 8, 20), ui_at(texels.as_slice(), 8, 27));
+    assert(top.1 > 195 && top.0 > 30 && top.0 < 60);
+    assert(bottom.1 > 140 && bottom.1 < 165 && bottom.0 < 12);
+    assert(ui_close(ui_at(texels.as_slice(), 22, 24), ui_at(texels.as_slice(), 8, 24)));
+    // the ghost from the fill's end to 0.7, the track beyond
+    assert_eq(ui_at(texels.as_slice(), 26, 24), (200, 200, 0));
+    assert_eq(ui_at(texels.as_slice(), 31, 24), (200, 200, 0));
+    assert_eq(ui_at(texels.as_slice(), 32, 24), (10, 10, 10));
+    assert_eq(ui_at(texels.as_slice(), 43, 24), (10, 10, 10));
+    // a line at each quarter, one pixel wide
+    assert_eq(ui_at(texels.as_slice(), 14, 24), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 24, 24), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 34, 24), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 35, 24), (10, 10, 10));
+    // the frame, two pixels thick around the bar
+    assert_eq(ui_at(texels.as_slice(), 2, 24), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 45, 24), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 20, 18), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 20, 29), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 1, 24), (0, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 46, 24), (0, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 20, 30), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_low_meter_pulses_brighter_with_the_time() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let style = MeterStyle::new(Color::rgb(0, 200, 0)).with_low(0.6);
+    let meter = Meter::new(0.5);
+    let rect = Rect::new(4.0, 20.0, 40.0, 8.0);
+    // the pulse is a sine of six times the time: at its top, then at its bottom
+    let mut reds: Vec<u8> = Vec::new();
+    for time in [f32::PI / 12.0, f32::PI / 4.0] {
+        ui.begin(&gpu, &input, 64, 64, 0.016);
+        draw_meter(&mut ui.draw, rect, &meter, style, time);
+        // a meter that is not low does not pulse
+        draw_meter(&mut ui.draw, Rect::new(4.0, 40.0, 40.0, 8.0), &Meter::new(0.9), style, time);
+        ui.end();
+        let texels = ui_show(&gpu, &mut ui, &target);
+        reds.push(ui_at(texels.as_slice(), 8, 24).0);
+        reds.push(ui_at(texels.as_slice(), 8, 44).0);
+    }
+    assert(reds[0] > 100);
+    assert(reds[2] < 40);
+    assert_eq(reds[1], reds[3]);
+    assert(reds[1] < 40);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn the_vignette_shades_the_edges_of_the_screen() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.vignette(Color::rgb(255, 0, 0), 0.0);
+    ui.end();
+    let none = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_ink_box(none.as_slice()), (0, 0, 0, 0));
+
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.vignette(Color::rgb(255, 0, 0), 1.0);
+    ui.end();
+    let full = ui_show(&gpu, &mut ui, &target);
+    // the colour at the very edge, gone a quarter of the screen in
+    assert(ui_at(full.as_slice(), 0, 32).0 > 230);
+    assert(ui_at(full.as_slice(), 63, 32).0 > 230);
+    assert(ui_at(full.as_slice(), 32, 0).0 > 230);
+    assert(ui_at(full.as_slice(), 32, 63).0 > 230);
+    let part = ui_at(full.as_slice(), 8, 32).0;
+    assert(part > 90 && part < 150);
+    assert_eq(ui_at(full.as_slice(), 16, 32), (0, 0, 0));
+    assert_eq(ui_at(full.as_slice(), 32, 32), (0, 0, 0));
+
+    // half as strong, and a UI of twice the scale shades the same share of the target
+    ui.set_scale(2.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.vignette(Color::rgb(255, 0, 0), 0.5);
+    ui.end();
+    let half = ui_show(&gpu, &mut ui, &target);
+    let edge = ui_at(half.as_slice(), 0, 32).0;
+    assert(edge > 110 && edge < 130);
+    assert(ui_at(half.as_slice(), 63, 32).0 > 110);
+    assert_eq(ui_at(half.as_slice(), 32, 32), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_popup_pops_in_rises_fades_and_goes() {
+    let mut popups = Popups::new(16.0);
+    assert_eq((popups.size, popups.life, popups.rise, popups.len()), (16.0, 1.25, 80.0, 0));
+    popups.push(Anchor::Screen(Vec2::new(32.0, 40.0)), "7", Color::white());
+    popups.push_big(Anchor::World(Vec3::ZERO), "99", Color::red());
+    assert_eq(popups.len(), 2);
+    // they drift to either side in turn
+    assert_eq((popups.items[0].drift, popups.items[1].drift), (0.6, -0.5));
+    assert(!popups.items[0].big && popups.items[1].big);
+    // at first: small, transparent, on its anchor
+    assert_eq((popups.items[0].progress(), popups.items[0].alpha()), (0.0, 0.0));
+    assert(ui_near(popups.items[0].scale(), 0.4));
+    assert_eq(popups.items[0].offset(80.0), Vec2::new(0.0, 0.0));
+    // a fifth of the way: opaque, past its size and settling, risen and drifting right
+    popups.update(0.25);
+    assert(ui_near(popups.items[0].progress(), 0.2));
+    assert_eq(popups.items[0].alpha(), 1.0);
+    let (small, big) = (popups.items[0].scale(), popups.items[1].scale());
+    assert(small > 1.0 && small < 1.6 && big > small && big < 2.1);
+    let moved = popups.items[0].offset(80.0);
+    assert(moved.y < -20.0 && moved.x > 0.0);
+    assert(popups.items[1].offset(80.0).x < 0.0);
+    // in its last third it fades, a little smaller than its size
+    popups.update(0.75);
+    assert(ui_near(popups.items[0].alpha(), 0.6));
+    assert(popups.items[0].scale() < 1.0 && popups.items[0].scale() > 0.85);
+    // past its life it is gone
+    popups.update(0.3);
+    assert_eq(popups.len(), 0);
+    popups.push(Anchor::Screen(Vec2::ZERO), "1", Color::white());
+    assert_eq(popups.items[0].drift, 0.25);
+    popups.clear();
+    assert_eq(popups.len(), 0);
+
+    // at the end of its life: all the way up, a third of that sideways, transparent
+    let done = Popup { text: String::from("x"), anchor: Anchor::Screen(Vec2::ZERO), color: Color::white(), big: false, age: 2.0, life: 1.0, drift: 0.5 };
+    assert_eq(done.progress(), 1.0);
+    assert(ui_near(done.alpha(), 0.0) && ui_near(done.scale(), 0.85));
+    assert(ui_near(done.offset(100.0).x, 15.0) && ui_near(done.offset(100.0).y, -100.0));
+    let instant = Popup { text: String::from("x"), anchor: Anchor::Screen(Vec2::ZERO), color: Color::white(), big: false, age: 0.0, life: 0.0, drift: 0.0 };
+    assert_eq(instant.progress(), 1.0);
+}
+
+#[test]
+fn a_point_of_the_world_is_put_where_the_camera_sees_it() {
+    // a camera five units back from the origin, looking at it
+    let clip_from_world = Mat4::perspective_rh(1.0, 1.0, 0.1, 100.0) * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+    let screen = Rect::new(0.0, 0.0, 64.0, 64.0);
+    let middle = project(Vec3::ZERO, clip_from_world, screen).unwrap();
+    assert(ui_near(middle.x, 32.0) && ui_near(middle.y, 32.0));
+    let right = project(Vec3::new(1.0, 0.0, 0.0), clip_from_world, screen).unwrap();
+    assert(right.x > 40.0 && right.x < 64.0 && ui_near(right.y, 32.0));
+    // up in the world is up on the screen
+    let above = project(Vec3::new(0.0, 1.0, 0.0), clip_from_world, screen).unwrap();
+    assert(above.y < 24.0 && above.y > 0.0 && ui_near(above.x, 32.0));
+    // a point behind the camera is nowhere
+    assert(project(Vec3::new(0.0, 0.0, 10.0), clip_from_world, screen).is_none());
+    assert(project(Vec3::new(0.0, 0.0, 5.0), clip_from_world, screen).is_none());
+    // the screen it is put on is the UI's, in its units
+    let scaled = project(Vec3::new(1.0, 0.0, 0.0), clip_from_world, Rect::new(0.0, 0.0, 32.0, 32.0)).unwrap();
+    assert(ui_near(scaled.x * 2.0, right.x) && ui_near(scaled.y, 16.0));
+}
+
+#[test]
+fn popups_are_drawn_over_their_anchors() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let clip_from_world = Mat4::perspective_rh(1.0, 1.0, 0.1, 100.0) * Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+    let mut popups = Popups::new(16.0);
+    popups.rise = 10.0;
+    popups.push(Anchor::Screen(Vec2::new(16.0, 50.0)), "8", Color::white());
+    popups.update(0.5);
+    let risen = popups.items[0].offset(10.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    popups.draw(&mut ui, clip_from_world);
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    // the text's middle is over the anchor, as far up as the popup has risen
+    let (x0, y0, x1, y1) = ui_ink_box(texels.as_slice());
+    assert(x1 > x0);
+    assert(((x0 + x1) as f32 * 0.5 - (16.0 + risen.x)).abs() <= 3.0);
+    assert(((y0 + y1) as f32 * 0.5 - (50.0 + risen.y)).abs() <= 4.0);
+    assert(risen.y < -5.0);
+
+    // one anchored in the world is where the camera sees its point; one behind the camera
+    // is not drawn
+    popups.clear();
+    popups.push(Anchor::World(Vec3::new(0.0, 0.0, 10.0)), "8", Color::white());
+    popups.update(0.5);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    popups.draw(&mut ui, clip_from_world);
+    ui.end();
+    let behind = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_ink_box(behind.as_slice()), (0, 0, 0, 0));
+    popups.clear();
+    popups.push(Anchor::World(Vec3::ZERO), "8", Color::white());
+    popups.update(0.5);
+    let risen = popups.items[0].offset(10.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    popups.draw(&mut ui, clip_from_world);
+    ui.end();
+    let seen = ui_show(&gpu, &mut ui, &target);
+    let (x0, y0, x1, y1) = ui_ink_box(seen.as_slice());
+    assert(x1 > x0);
+    assert(((x0 + x1) as f32 * 0.5 - (32.0 + risen.x)).abs() <= 3.0);
+    assert(((y0 + y1) as f32 * 0.5 - (32.0 + risen.y)).abs() <= 4.0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn banners_show_one_at_a_time_for_as_long_as_they_hold() {
+    let mut banner = Banner::new(20.0, 10.0);
+    assert(!banner.is_showing());
+    banner.update(1.0);
+    assert(!banner.is_showing());
+    banner.push("One", "", Color::white(), 1.0);
+    banner.push("Two", "the second", Color::red(), 0.5);
+    assert(!banner.is_showing());
+    assert_eq(banner.queue.len(), 2);
+    // the first comes on at the next update
+    banner.update(0.016);
+    assert(banner.is_showing());
+    assert_eq((banner.age, banner.queue.len()), (0.0, 1));
+    match &banner.current {
+        Some(line) => assert_eq(line.title.as_str(), "One"),
+        None => assert(false),
+    }
+    // it stays for its sweep in, its hold and its sweep out: 0.35 + 1 + 0.35 seconds
+    banner.update(1.0);
+    banner.update(0.6);
+    match &banner.current {
+        Some(line) => assert_eq(line.title.as_str(), "One"),
+        None => assert(false),
+    }
+    banner.update(0.2);
+    match &banner.current {
+        Some(line) => assert_eq((line.title.as_str(), line.subtitle.as_str(), line.hold), ("Two", "the second", 0.5)),
+        None => assert(false),
+    }
+    assert_eq(banner.age, 0.0);
+    banner.update(1.1);
+    assert(banner.is_showing());
+    banner.update(0.2);
+    assert(!banner.is_showing() && banner.queue.is_empty());
+    // clearing drops the one showing and those waiting
+    banner.push("Three", "", Color::white(), 1.0);
+    banner.push("Four", "", Color::white(), 1.0);
+    banner.update(0.016);
+    banner.clear();
+    assert(!banner.is_showing() && banner.queue.is_empty());
+}
+
+#[test]
+fn a_banner_is_a_band_across_the_screen_with_its_title_on_it() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let mut banner = Banner::new(16.0, 8.0);
+    banner.band = Color::rgb(0, 0, 255);
+    // none showing: nothing drawn
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    banner.draw(&mut ui);
+    ui.end();
+    let nothing = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(nothing.as_slice(), 32, 20), (0, 0, 0));
+
+    banner.push("Hi", "", Color::rgb(255, 0, 0), 1.0);
+    banner.update(0.0);
+    // sweeping in: the band is there but not yet opaque
+    banner.update(0.1);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    banner.draw(&mut ui);
+    ui.end();
+    let coming = ui_show(&gpu, &mut ui, &target);
+    let faint = ui_at(coming.as_slice(), 32, 29).2;
+    assert(faint > 60 && faint < 250);
+
+    // holding: the band is 24 high (one and a half of the title) about 0.3 of the way
+    // down, from 7 to 31, full in the middle and fading towards its ends
+    banner.update(0.4);
+    let wide = ui.add_family(Font::new(&gpu, UI_FONT.to_vec()).unwrap());
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.use_family(wide);
+    banner.draw(&mut ui);
+    // the family the UI was drawing in is put back
+    assert_eq(ui.family().index, 1);
+    ui.end();
+    let held = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(held.as_slice(), 32, 29), (0, 0, 255));
+    assert_eq(ui_at(held.as_slice(), 32, 6), (0, 0, 0));
+    assert_eq(ui_at(held.as_slice(), 32, 31), (0, 0, 0));
+    assert(ui_at(held.as_slice(), 1, 20).2 < 40);
+    assert(ui_at(held.as_slice(), 62, 20).2 < 40);
+    let part = ui_at(held.as_slice(), 10, 29).2;
+    assert(part > 100 && part < 170);
+    // thin lines in the title's colour along its top and its bottom
+    assert(ui_close(ui_at(held.as_slice(), 32, 7), (204, 0, 51)));
+    assert(ui_close(ui_at(held.as_slice(), 32, 30), (204, 0, 51)));
+    // the title, in its colour, in the middle of the band
+    let (x0, y0, x1, y1) = ui_ink_box(held.as_slice());
+    assert(y0 == 7 && y1 == 31);
+    let mut red = (64usize, 0usize);
+    for y in 9..29 {
+        for x in 0..64 {
+            let (r, _, b) = ui_at(held.as_slice(), x, y);
+            if r > 200 && b < 60 {
+                red = (red.0.min(x), red.1.max(x + 1));
+            }
+        }
+    }
+    assert(red.1 > red.0);
+    assert(((red.0 + red.1) as f32 * 0.5 - 32.0).abs() <= 3.0);
+    assert(x0 <= red.0 && x1 >= red.1);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_transition_covers_the_screen_says_so_once_and_uncovers_it() {
+    let mut transition = Transition::new(Color::black());
+    assert(!transition.is_active() && !transition.is_closing());
+    assert_eq(transition.coverage(), 0.0);
+    assert(!transition.update(1.0));
+    transition.start(TransitionKind::Fade, Vec2::ZERO, 0.2, 0.4);
+    assert(transition.is_active() && transition.is_closing());
+    assert(transition.phase == Phase::Out);
+    assert_eq(transition.coverage(), 0.0);
+    // half way out: it speeds up, so a quarter covered
+    assert(!transition.update(0.1));
+    assert(ui_near(transition.coverage(), 0.25));
+    // fully covered: true in this frame only, and from here it uncovers
+    assert(transition.update(0.15));
+    assert(transition.is_active() && !transition.is_closing());
+    assert_eq(transition.coverage(), 1.0);
+    assert(!transition.update(0.2));
+    assert(ui_near(transition.coverage(), 0.25));
+    assert(!transition.update(0.25));
+    assert(!transition.is_active());
+    assert_eq(transition.coverage(), 0.0);
+    assert(!transition.update(1.0));
+
+    // a reveal starts covered
+    transition.reveal(TransitionKind::Iris, Vec2::new(10.0, 20.0), 0.5);
+    assert(transition.is_active() && !transition.is_closing());
+    assert(transition.kind == TransitionKind::Iris);
+    assert_eq((transition.coverage(), transition.center), (1.0, Vec2::new(10.0, 20.0)));
+    assert(!transition.update(0.6));
+    assert(!transition.is_active());
+}
+
+#[test]
+fn a_fade_tints_the_whole_screen_and_an_iris_leaves_a_hole() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let mut transition = Transition::new(Color::rgb(255, 0, 0));
+    // idle: nothing
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    transition.draw(&mut ui);
+    ui.end();
+    let idle = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_ink_box(idle.as_slice()), (0, 0, 0, 0));
+
+    // a quarter covered, at twice the scale: a quarter of the colour over all of the target
+    transition.start(TransitionKind::Fade, Vec2::ZERO, 0.2, 0.4);
+    let _ = transition.update(0.1);
+    ui.set_scale(2.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    transition.draw(&mut ui);
+    ui.end();
+    let faded = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(faded.as_slice(), 0, 0), (64, 0, 0)));
+    assert(ui_close(ui_at(faded.as_slice(), 63, 63), (64, 0, 0)));
+    ui.set_scale(1.0);
+
+    // an iris about to open: all covered
+    transition.reveal(TransitionKind::Iris, Vec2::new(32.0, 32.0), 1.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    transition.draw(&mut ui);
+    ui.end();
+    let closed = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(closed.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(ui_at(closed.as_slice(), 0, 0), (255, 0, 0));
+    // half way through its time it is a quarter covered: the hole has three quarters of
+    // its reach, 37 pixels from the middle, so only the corners are left
+    let _ = transition.update(0.5);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    transition.draw(&mut ui);
+    ui.end();
+    let open = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(open.as_slice(), 32, 32), (0, 0, 0));
+    assert_eq(ui_at(open.as_slice(), 32, 1), (0, 0, 0));
+    assert_eq(ui_at(open.as_slice(), 55, 55), (0, 0, 0));
+    assert_eq(ui_at(open.as_slice(), 1, 1), (255, 0, 0));
+    assert_eq(ui_at(open.as_slice(), 62, 62), (255, 0, 0));
+    assert_eq(ui_at(open.as_slice(), 62, 1), (255, 0, 0));
+
+    // an iris about a corner covers the corner across from it last
+    transition.reveal(TransitionKind::Iris, Vec2::new(0.0, 0.0), 1.0);
+    let _ = transition.update(0.5);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    transition.draw(&mut ui);
+    ui.end();
+    let corner = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(corner.as_slice(), 1, 1), (0, 0, 0));
+    assert_eq(ui_at(corner.as_slice(), 40, 40), (0, 0, 0));
+    assert_eq(ui_at(corner.as_slice(), 62, 62), (255, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}

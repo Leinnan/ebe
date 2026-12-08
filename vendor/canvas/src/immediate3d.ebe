@@ -1,0 +1,186 @@
+//! Debug 3D between [begin_3d] and [end_3d]: lines and solids for gizmos and physics
+//! drawing, as rlgl's immediate `DrawLine3D`, `DrawCube`, `DrawSphere` and the rest drew
+//! them (the same segment counts).
+
+use core::math3d::{Quat, Vec3};
+use gfx_core::Color;
+
+/// A line from `from` to `to`.
+pub fn draw_line_3d(from: Vec3, to: Vec3, color: Color) {
+    line_vertices(from, to, color);
+}
+
+/// A triangle.
+pub fn draw_triangle_3d(a: Vec3, b: Vec3, c: Vec3, color: Color) {
+    triangle_vertices(a, b, c, color);
+}
+
+fn box_corners(center: Vec3, size: Vec3) -> [Vec3; 8] {
+    let h = size * 0.5;
+    let c = center;
+    [
+        Vec3::new(c.x - h.x, c.y - h.y, c.z - h.z),
+        Vec3::new(c.x + h.x, c.y - h.y, c.z - h.z),
+        Vec3::new(c.x + h.x, c.y + h.y, c.z - h.z),
+        Vec3::new(c.x - h.x, c.y + h.y, c.z - h.z),
+        Vec3::new(c.x - h.x, c.y - h.y, c.z + h.z),
+        Vec3::new(c.x + h.x, c.y - h.y, c.z + h.z),
+        Vec3::new(c.x + h.x, c.y + h.y, c.z + h.z),
+        Vec3::new(c.x - h.x, c.y + h.y, c.z + h.z),
+    ]
+}
+
+const BOX_FACES: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [3, 7, 6, 2], [0, 4, 7, 3], [1, 2, 6, 5]];
+const BOX_EDGES: [[usize; 2]; 12] = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+
+/// A solid box of `size` about `center`.
+pub fn draw_cube_v(center: Vec3, size: Vec3, color: Color) {
+    let p = box_corners(center, size);
+    for f in BOX_FACES {
+        triangle_vertices(p[f[0]], p[f[1]], p[f[2]], color);
+        triangle_vertices(p[f[0]], p[f[2]], p[f[3]], color);
+    }
+}
+
+/// A solid box `width` by `height` by `length` about `center`.
+pub fn draw_cube(center: Vec3, width: f32, height: f32, length: f32, color: Color) {
+    draw_cube_v(center, Vec3::new(width, height, length), color);
+}
+
+/// The edges of a box of `size` about `center`.
+pub fn draw_cube_wires_v(center: Vec3, size: Vec3, color: Color) {
+    let p = box_corners(center, size);
+    for e in BOX_EDGES {
+        line_vertices(p[e[0]], p[e[1]], color);
+    }
+}
+
+/// The edges of a box `width` by `height` by `length` about `center`.
+pub fn draw_cube_wires(center: Vec3, width: f32, height: f32, length: f32, color: Color) {
+    draw_cube_wires_v(center, Vec3::new(width, height, length), color);
+}
+
+/// The edges of the box from `min` to `max`.
+pub fn draw_bounding_box(min: Vec3, max: Vec3, color: Color) {
+    draw_cube_wires_v((min + max) * 0.5, max - min, color);
+}
+
+fn sphere_point(center: Vec3, radius: f32, ring: f32, slice: f32) -> Vec3 {
+    let lat = ring.to_radians();
+    let lon = slice.to_radians();
+    center + Vec3::new(lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()) * radius
+}
+
+/// A solid sphere of `radius` about `center` (16 rings, 16 slices, as raylib's).
+pub fn draw_sphere(center: Vec3, radius: f32, color: Color) {
+    draw_sphere_ex(center, radius, 16, 16, color);
+}
+
+/// A solid sphere in `rings` and `slices`.
+pub fn draw_sphere_ex(center: Vec3, radius: f32, rings: i32, slices: i32, color: Color) {
+    let r = rings.max(2);
+    let s = slices.max(3);
+    for i in 0..r {
+        let a0 = -90.0 + 180.0 * i as f32 / r as f32;
+        let a1 = -90.0 + 180.0 * (i + 1) as f32 / r as f32;
+        for j in 0..s {
+            let b0 = 360.0 * j as f32 / s as f32;
+            let b1 = 360.0 * (j + 1) as f32 / s as f32;
+            let p00 = sphere_point(center, radius, a0, b0);
+            let p01 = sphere_point(center, radius, a0, b1);
+            let p10 = sphere_point(center, radius, a1, b0);
+            let p11 = sphere_point(center, radius, a1, b1);
+            triangle_vertices(p00, p11, p10, color);
+            triangle_vertices(p00, p01, p11, color);
+        }
+    }
+}
+
+/// The wireframe of a sphere in `rings` and `slices`.
+pub fn draw_sphere_wires(center: Vec3, radius: f32, rings: i32, slices: i32, color: Color) {
+    let r = rings.max(2);
+    let s = slices.max(3);
+    for i in 0..r {
+        let a0 = -90.0 + 180.0 * i as f32 / r as f32;
+        let a1 = -90.0 + 180.0 * (i + 1) as f32 / r as f32;
+        for j in 0..s {
+            let b0 = 360.0 * j as f32 / s as f32;
+            let b1 = 360.0 * (j + 1) as f32 / s as f32;
+            let p00 = sphere_point(center, radius, a0, b0);
+            line_vertices(p00, sphere_point(center, radius, a1, b0), color);
+            line_vertices(p00, sphere_point(center, radius, a0, b1), color);
+        }
+    }
+}
+
+/// Two directions square to `axis` and to each other.
+fn basis(axis: Vec3) -> (Vec3, Vec3) {
+    let a = axis.normalize_or_zero();
+    let helper = if a.y.abs() < 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let u = a.cross(helper).normalize_or_zero();
+    let v = a.cross(u);
+    (u, v)
+}
+
+/// A solid cylinder (or cone) from `from` to `to`, `start_radius` wide at `from` and
+/// `end_radius` at `to`, in `sides` sides.
+pub fn draw_cylinder_ex(from: Vec3, to: Vec3, start_radius: f32, end_radius: f32, sides: i32, color: Color) {
+    let n = sides.max(3);
+    let (u, v) = basis(to - from);
+    for i in 0..n {
+        let a0 = (2.0 * f32::PI) * i as f32 / n as f32;
+        let a1 = (2.0 * f32::PI) * (i + 1) as f32 / n as f32;
+        let d0 = u * a0.cos() + v * a0.sin();
+        let d1 = u * a1.cos() + v * a1.sin();
+        let s0 = from + d0 * start_radius;
+        let s1 = from + d1 * start_radius;
+        let e0 = to + d0 * end_radius;
+        let e1 = to + d1 * end_radius;
+        triangle_vertices(s0, s1, e1, color);
+        triangle_vertices(s0, e1, e0, color);
+        if start_radius > 0.0 {
+            triangle_vertices(from, s1, s0, color);
+        }
+        if end_radius > 0.0 {
+            triangle_vertices(to, e0, e1, color);
+        }
+    }
+}
+
+/// A solid capsule: a cylinder of `radius` from `from` to `to` with half spheres on its ends.
+pub fn draw_capsule(from: Vec3, to: Vec3, radius: f32, slices: i32, rings: i32, color: Color) {
+    draw_cylinder_ex(from, to, radius, radius, slices.max(3), color);
+    draw_sphere_ex(from, radius, rings.max(2) * 2, slices, color);
+    draw_sphere_ex(to, radius, rings.max(2) * 2, slices, color);
+}
+
+/// The wireframe of a capsule.
+pub fn draw_capsule_wires(from: Vec3, to: Vec3, radius: f32, slices: i32, rings: i32, color: Color) {
+    let n = slices.max(3);
+    let (u, v) = basis(to - from);
+    for i in 0..n {
+        let a = (2.0 * f32::PI) * i as f32 / n as f32;
+        let d = u * a.cos() + v * a.sin();
+        line_vertices(from + d * radius, to + d * radius, color);
+    }
+    draw_sphere_wires(from, radius, rings.max(2) * 2, n, color);
+    draw_sphere_wires(to, radius, rings.max(2) * 2, n, color);
+}
+
+/// A grid of `slices` by `slices` lines `spacing` apart on the ground about the origin, as
+/// raylib's `DrawGrid`.
+pub fn draw_grid(slices: i32, spacing: f32) {
+    let half = slices / 2;
+    for i in -half..=half {
+        let c = if i == 0 { Color::rgb(127, 127, 127) } else { Color::rgb(191, 191, 191) };
+        let at = i as f32 * spacing;
+        let edge = half as f32 * spacing;
+        line_vertices(Vec3::new(at, 0.0, -edge), Vec3::new(at, 0.0, edge), c);
+        line_vertices(Vec3::new(-edge, 0.0, at), Vec3::new(edge, 0.0, at), c);
+    }
+}
+
+/// `point` turned by `rotation` and moved to `translation`.
+pub fn transform_point(translation: Vec3, rotation: Quat, point: Vec3) -> Vec3 {
+    translation + rotation.mul_vec3(point)
+}

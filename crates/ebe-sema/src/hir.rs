@@ -42,6 +42,37 @@ pub struct ClosureBody {
     pub captures: Vec<LocalId>,
 }
 
+/// The type a closure's captured variables travel in: a core `TupleN` of them, and past
+/// [crate::scope::MAX_TUPLE] of them a `Tuple8` of the first seven and, last, the same of the
+/// rest. `core_type` finds a core type by name. `None` without the core library or captures.
+pub fn captures_ty(tys: &[Ty], core_type: &dyn Fn(&str) -> Option<DefId>) -> Option<Ty> {
+    let most = crate::scope::MAX_TUPLE;
+    if tys.is_empty() {
+        return None;
+    }
+    if tys.len() <= most {
+        return core_type(&format!("Tuple{}", tys.len())).map(|t| Ty::Adt(t, tys.to_vec()));
+    }
+    let rest = captures_ty(&tys[most - 1..], core_type)?;
+    let mut fields = tys[..most - 1].to_vec();
+    fields.push(rest);
+    core_type(&format!("Tuple{most}")).map(|t| Ty::Adt(t, fields))
+}
+
+/// The fields to follow from [captures_ty]'s tuple to captured variable `index` of `count`.
+pub fn capture_path(index: usize, count: usize) -> Vec<u32> {
+    let most = crate::scope::MAX_TUPLE;
+    let (mut index, mut count) = (index, count);
+    let mut path = Vec::new();
+    while count > most && index >= most - 1 {
+        path.push((most - 1) as u32);
+        index -= most - 1;
+        count -= most - 1;
+    }
+    path.push(index as u32);
+    path
+}
+
 /// The id a closure's body is compiled under: closure number `index` of function `parent`.
 pub fn closure_def(parent: DefId, index: u32) -> DefId {
     DefId { file: parent.file, index: 0x8000_0000 | (parent.index << 10) | (index & 0x3ff) }
@@ -119,8 +150,22 @@ pub enum UnOp {
 pub enum Builtin {
     /// `size_of::<T>() -> usize`
     SizeOf,
+    /// `debug_assertions() -> bool`: whether the code is built with debug assertions: in a
+    /// development build, unless its profile turns them off for its package.
+    DebugAssertions,
     /// `align_of::<T>() -> usize`
     AlignOf,
+    /// `needs_drop::<T>() -> bool`: whether dropping a `T` does anything, decided for each
+    /// type a generic function is compiled for.
+    NeedsDrop,
+    /// `is_copy::<T>() -> bool`: whether a `T` is copied rather than moved, so that copying its
+    /// bytes is a clone of it.
+    IsCopy,
+    /// `type_id::<T>() -> u64`: a number for the type, the same in every build and equal to
+    /// its `TypeInfo.id` when it is `#[reflect]`: the hash of its full path.
+    TypeId,
+    /// `type_name::<T>() -> str`: the type's full path, as `core::string::String`.
+    TypeName,
     /// `type_info::<T>() -> &core::reflect::TypeInfo`: the description of a `#[reflect]` type.
     TypeInfo,
     /// `null::<T>() -> *T`
@@ -137,6 +182,10 @@ pub enum Builtin {
     /// `caller_location() -> str`: `file:line` of the call of the `#[track_caller]` function
     /// it is written in, or of itself elsewhere.
     CallerLocation,
+    /// `frame_address() -> *u8`: the frame pointer of the function it is written in. Both
+    /// code generators keep frame pointers, so the saved frame pointer and return address
+    /// of the caller sit at the two words it points at.
+    FrameAddress,
     /// `drop_in_place::<T>(p: *T)`: drop the value `p` points at, where it is.
     DropInPlace,
     /// `fmt_into::<T>(value: &T, out: &mut String)`: append the formatted value.
@@ -169,12 +218,18 @@ pub enum Builtin {
     /// `int_add_overflows::<T>(a: T, b: T) -> bool` and the other operations on integers that
     /// the processor has an instruction for; `core` builds the integer methods on them.
     Int(IntOp),
+    /// `simd_add::<V>(a: V, b: V) -> V` and the other operations on all four lanes of a
+    /// `#[simd]` struct at once; `core::simd` builds its types on them.
+    Simd(SimdOp),
     /// `E::from_number(n) -> Option<E>` for an enum `E` whose variants hold nothing: the
     /// variant `n` is the number of, if there is one. The type argument is `E`.
     EnumFromNumber,
     /// `app_name() -> str` and the others: what `[metadata]` in `ebe.toml` says about the
     /// program being built, for `core::app`.
     AppInfo(AppField),
+    /// `development_build() -> bool`: whether the program is built with `dev` or a profile
+    /// that inherits from it, whatever its packages' settings say.
+    DevelopmentBuild,
 }
 
 /// What `core::app` can tell about the program it is in.
@@ -185,14 +240,17 @@ pub enum AppField {
     Version,
     /// The icon, as a PNG; empty when there is none.
     Icon,
+    /// Who makes the program; empty when `[metadata]` does not say.
+    Organization,
 }
 
 impl AppField {
-    pub const ALL: [(AppField, &'static str); 4] = [
+    pub const ALL: [(AppField, &'static str); 5] = [
         (AppField::Name, "app_name"),
         (AppField::Id, "app_id"),
         (AppField::Version, "app_version"),
         (AppField::Icon, "app_icon_png"),
+        (AppField::Organization, "app_organization"),
     ];
 
     /// The type of the value: `str`, or `[u8]` for the icon.
@@ -279,6 +337,183 @@ impl IntOp {
             Ty::Int(_) | Ty::Param(_) | Ty::Error | Ty::Never => None,
             _ => Some("an integer"),
         }
+    }
+}
+
+/// An operation on the four lanes of a `#[simd]` struct at once, which the processor does
+/// with one instruction where it has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum SimdOp {
+    Add,
+    Sub,
+    Mul,
+    /// Lanes of numbers with a fraction only.
+    Div,
+    /// A lane that is NaN gives NaN.
+    Min,
+    Max,
+    /// Lanes of integers only, as are `Or` and `Xor`.
+    And,
+    Or,
+    Xor,
+    Neg,
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    /// To the nearest whole number, halves to the even one.
+    RoundEven,
+    /// `simd_mul_add(a, b, c)`: `a * b + c`, in one step where the processor can.
+    MulAdd,
+    /// `simd_eq::<V, M>(a, b) -> M`: a lane of all ones where the lanes compare so, of zeros
+    /// where they do not, as do the other comparisons; `M` has lanes of integers.
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    /// `simd_select::<V, M>(mask: M, a: V, b: V) -> V`: the bits of `a` where `mask` has
+    /// ones, of `b` where it has zeros.
+    Select,
+    /// `simd_splat::<V>(lane) -> V`: four times the same value.
+    Splat,
+    /// `simd_cast::<V, R>(v) -> R`: each lane converted as `as` converts it; numbers too
+    /// big for an integer lane give its largest or smallest value, NaN gives zero.
+    Cast,
+    /// `simd_bits::<V, R>(v) -> R`: the same bits, seen as lanes of another type.
+    Bits,
+}
+
+/// Which lanes a SIMD operation works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdLanes {
+    Any,
+    Float,
+    Int,
+}
+
+/// What a SIMD operation gives: a value of the type it works on, or of a type of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdResult {
+    Same,
+    Other,
+}
+
+impl SimdOp {
+    pub const ALL: [SimdOp; 27] = [
+        SimdOp::Add,
+        SimdOp::Sub,
+        SimdOp::Mul,
+        SimdOp::Div,
+        SimdOp::Min,
+        SimdOp::Max,
+        SimdOp::And,
+        SimdOp::Or,
+        SimdOp::Xor,
+        SimdOp::Neg,
+        SimdOp::Abs,
+        SimdOp::Sqrt,
+        SimdOp::Floor,
+        SimdOp::Ceil,
+        SimdOp::Trunc,
+        SimdOp::RoundEven,
+        SimdOp::MulAdd,
+        SimdOp::Eq,
+        SimdOp::Ne,
+        SimdOp::Lt,
+        SimdOp::Le,
+        SimdOp::Gt,
+        SimdOp::Ge,
+        SimdOp::Select,
+        SimdOp::Splat,
+        SimdOp::Cast,
+        SimdOp::Bits,
+    ];
+
+    /// The name of the built-in function.
+    pub fn name(self) -> &'static str {
+        match self {
+            SimdOp::Add => "simd_add",
+            SimdOp::Sub => "simd_sub",
+            SimdOp::Mul => "simd_mul",
+            SimdOp::Div => "simd_div",
+            SimdOp::Min => "simd_min",
+            SimdOp::Max => "simd_max",
+            SimdOp::And => "simd_and",
+            SimdOp::Or => "simd_or",
+            SimdOp::Xor => "simd_xor",
+            SimdOp::Neg => "simd_neg",
+            SimdOp::Abs => "simd_abs",
+            SimdOp::Sqrt => "simd_sqrt",
+            SimdOp::Floor => "simd_floor",
+            SimdOp::Ceil => "simd_ceil",
+            SimdOp::Trunc => "simd_trunc",
+            SimdOp::RoundEven => "simd_round_even",
+            SimdOp::MulAdd => "simd_mul_add",
+            SimdOp::Eq => "simd_eq",
+            SimdOp::Ne => "simd_ne",
+            SimdOp::Lt => "simd_lt",
+            SimdOp::Le => "simd_le",
+            SimdOp::Gt => "simd_gt",
+            SimdOp::Ge => "simd_ge",
+            SimdOp::Select => "simd_select",
+            SimdOp::Splat => "simd_splat",
+            SimdOp::Cast => "simd_cast",
+            SimdOp::Bits => "simd_bits",
+        }
+    }
+
+    /// How many values it takes.
+    pub fn operands(self) -> usize {
+        match self {
+            SimdOp::Neg
+            | SimdOp::Abs
+            | SimdOp::Sqrt
+            | SimdOp::Floor
+            | SimdOp::Ceil
+            | SimdOp::Trunc
+            | SimdOp::RoundEven
+            | SimdOp::Splat
+            | SimdOp::Cast
+            | SimdOp::Bits => 1,
+            SimdOp::MulAdd | SimdOp::Select => 3,
+            _ => 2,
+        }
+    }
+
+    pub fn lanes(self) -> SimdLanes {
+        match self {
+            SimdOp::Div
+            | SimdOp::Sqrt
+            | SimdOp::Floor
+            | SimdOp::Ceil
+            | SimdOp::Trunc
+            | SimdOp::RoundEven
+            | SimdOp::MulAdd => SimdLanes::Float,
+            SimdOp::And | SimdOp::Or | SimdOp::Xor => SimdLanes::Int,
+            _ => SimdLanes::Any,
+        }
+    }
+
+    pub fn result(self) -> SimdResult {
+        match self {
+            SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge | SimdOp::Cast | SimdOp::Bits => {
+                SimdResult::Other
+            }
+            _ => SimdResult::Same,
+        }
+    }
+
+    /// Whether it names a second type: what it gives, or the mask `simd_select` takes.
+    pub fn two_types(self) -> bool {
+        self.result() == SimdResult::Other || self == SimdOp::Select
+    }
+
+    /// Whether it compares two values lane by lane.
+    pub fn is_comparison(self) -> bool {
+        matches!(self, SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge)
     }
 }
 
@@ -509,6 +744,10 @@ pub enum ExprKind {
     VariantCtor { adt: DefId, targs: Vec<Ty>, variant: u32 },
     /// Struct literal or enum variant construction; fields in declaration order.
     Adt { adt: DefId, targs: Vec<Ty>, variant: Option<u32>, fields: Vec<ExprId> },
+    /// `S { a: .., ..base }`: a struct literal whose fields not named (`None`, in declaration
+    /// order) are taken from `base`, a value of the same type. The named fields are made
+    /// first, then `base`.
+    AdtUpdate { adt: DefId, targs: Vec<Ty>, fields: Vec<Option<ExprId>>, base: ExprId },
     Block { stmts: Vec<Stmt>, tail: Option<ExprId> },
     If { cond: ExprId, then: ExprId, els: Option<ExprId> },
     Match { scrutinee: ExprId, arms: Vec<Arm> },

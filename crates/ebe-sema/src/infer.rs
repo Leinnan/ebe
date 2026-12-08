@@ -55,6 +55,14 @@ impl InferTable {
     }
 
     /// Follow bound variables at the top level without cloning.
+    /// What kind of variable `ty` is, if it is a variable still open.
+    pub fn open_kind(&self, ty: &Ty) -> Option<VarKind> {
+        match self.shallow(ty) {
+            Ty::Infer(v) => Some(self.vars[v as usize].0),
+            _ => None,
+        }
+    }
+
     pub fn shallow_ref<'a>(&'a self, ty: &'a Ty) -> &'a Ty {
         let mut cur = ty;
         loop {

@@ -1,0 +1,152 @@
+// Particles the GPU moves and draws: started as an emitter's settings say, moved in a
+// compute pass, drawn as quads the vertex shader places, and bounced off what a view's
+// prepass saw.
+
+use core::math3d::{Mat4, Vec2, Vec3};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{DrawList, EmitShape, FrameGraph, GpuParticles, Lighting, ParticleSettings, SceneSettings, ViewId};
+use gfx_core::Color;
+
+// settings that start particles nowhere but where the emitter is, still, for ten seconds
+fn still_settings() -> ParticleSettings {
+    ParticleSettings { rate: 0.0, shape: EmitShape::Point, speed: Vec2::new(0.0, 0.0), lifetime: Vec2::new(10.0, 10.0), size: Vec2::new(0.5, 0.5), color_start: Color::white(), color_end: Color::white(), ..ParticleSettings::new() }
+}
+
+// a step of `dt` seconds, submitted
+fn sparked_step(stage: &mut Stage, graph: &mut FrameGraph, particles: &mut GpuParticles, dt: f32) {
+    graph.begin();
+    let encoder = stage.gpu.encoder("step");
+    particles.simulate(&stage.gpu, &encoder, graph, dt);
+    stage.gpu.submit(encoder);
+}
+
+// the four vectors of each particle
+fn sparked_read(stage: &Stage, particles: &GpuParticles) -> Vec<f32> {
+    let bytes = stage.gpu.read_buffer(particles.buffer(), 0, particles.capacity() as u64 * 64).unwrap();
+    let mut numbers: Vec<f32> = Vec::with_capacity(bytes.len() / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        numbers.push(f32::from_bits(bytes[i] as u32 | (bytes[i + 1] as u32) << 8 | (bytes[i + 2] as u32) << 16 | (bytes[i + 3] as u32) << 24));
+        i += 4;
+    }
+    numbers
+}
+
+fn sparked_near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+#[test]
+fn particles_on_the_gpu_are_started_and_fall_as_their_settings_say() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        // they need storage buffers in vertex shaders
+        assert(GpuParticles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "none", still_settings(), 4, None, true).is_err());
+        return;
+    }
+    let settings = ParticleSettings { gravity: Vec3::new(0.0, -10.0, 0.0), ..still_settings() };
+    let mut particles = GpuParticles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "falling", settings, 64, None, true).unwrap();
+    particles.transform = Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0));
+    let mut graph = FrameGraph::new();
+    // nothing yet: every place holds a particle as old as it lives
+    sparked_step(&mut stage, &mut graph, &mut particles, 0.1);
+    let numbers = sparked_read(&stage, &particles);
+    assert(numbers[3] >= numbers[7]);
+    assert_eq(graph.passes()[0].as_str(), "particles falling");
+    // forty started where the emitter is, still and new
+    particles.burst(40);
+    sparked_step(&mut stage, &mut graph, &mut particles, 0.1);
+    let numbers = sparked_read(&stage, &particles);
+    for index in 0..40 {
+        let p = index * 16;
+        assert(sparked_near(numbers[p + 1], 5.0) && sparked_near(numbers[p + 3], 0.0) && sparked_near(numbers[p + 7], 10.0));
+    }
+    // the rest not
+    assert(numbers[40 * 16 + 3] >= numbers[40 * 16 + 7]);
+    // a tenth of a second later they go down at a unit a second, a tenth of a unit lower
+    sparked_step(&mut stage, &mut graph, &mut particles, 0.1);
+    let numbers = sparked_read(&stage, &particles);
+    for index in 0..40 {
+        let p = index * 16;
+        assert(sparked_near(numbers[p + 1], 4.9) && sparked_near(numbers[p + 5], -1.0) && sparked_near(numbers[p + 3], 0.1));
+    }
+    // and thirty more take the places after them, then the first ones'
+    particles.burst(30);
+    sparked_step(&mut stage, &mut graph, &mut particles, 0.1);
+    let numbers = sparked_read(&stage, &particles);
+    assert(sparked_near(numbers[50 * 16 + 1], 5.0) && sparked_near(numbers[5 * 16 + 1], 5.0));
+    assert(sparked_near(numbers[6 * 16 + 1], 4.7));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn particles_on_the_gpu_are_drawn_where_they_are_and_the_dead_not() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut particles = GpuParticles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "glow", still_settings(), 8, None, true).unwrap();
+    particles.transform = Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0));
+    particles.burst(1);
+    let mut graph = FrameGraph::new();
+    sparked_step(&mut stage, &mut graph, &mut particles, 0.016);
+    let mut list = DrawList::new();
+    particles.draw(&mut list);
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, &settings);
+    stage.gpu.submit(encoder);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    // a soft white dot half a unit wide at (0.5, 0): eight texels wide around (48, 32)
+    assert(at(texels.as_slice(), 48, 32).0 > 200);
+    assert(at(texels.as_slice(), 44, 32).0 > 0);
+    // and nothing where the dead are, at the middle
+    assert_eq((at(texels.as_slice(), 32, 32), at(texels.as_slice(), 56, 32)), ((0, 0, 0), (0, 0, 0)));
+    assert_eq(stage.renderer.stats().draws, 1);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn particles_on_the_gpu_bounce_off_what_the_prepass_saw() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    // a wall across the view, and the picture a prepass leaves of it
+    let (plate, red) = (plate(&stage, 2.0), red(&stage));
+    let mut wall = DrawList::new();
+    wall.draw(&plate, &red, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &wall, &settings);
+    stage.gpu.submit(encoder);
+    // particles a unit in front of it, flying at it two units a second
+    let towards = ParticleSettings { direction: Vec3::new(0.0, 0.0, -1.0), spread: 0.0, speed: Vec2::new(2.0, 2.0), ..still_settings() };
+    let mut stopped = GpuParticles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "stopped", towards, 16, None, true).unwrap();
+    let mut through = GpuParticles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "through", towards, 16, None, true).unwrap();
+    stopped.bounce = 0.0;
+    stopped.collide_with(&scene, &front());
+    for particles in [&mut stopped, &mut through] {
+        particles.transform = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0));
+        particles.burst(16);
+        let mut steps = FrameGraph::new();
+        for _step in 0..11 {
+            sparked_step(&mut stage, &mut steps, particles, 0.1);
+        }
+    }
+    // a second of flight: through the wall a unit behind it, or stopped on its face
+    let gone = sparked_read(&stage, &through);
+    assert(sparked_near(gone[2], -1.0));
+    let kept = sparked_read(&stage, &stopped);
+    for index in 0..16 {
+        let p = index * 16;
+        assert(kept[p + 2] > 0.0 && kept[p + 2] < 0.05);
+        assert(sparked_near(kept[p + 6], 0.0));
+    }
+    assert(clean(&mut stage));
+}

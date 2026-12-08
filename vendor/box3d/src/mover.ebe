@@ -1,0 +1,146 @@
+//! Moving a character by planes: what a move-and-slide controller does with the
+//! [MoverPlane]s that [World::collide_mover] finds.
+//!
+//! Each step the controller asks which planes its capsule touches, turns them into
+//! [CollisionPlane]s, and [solve_planes] finds how far the capsule can go of the way it
+//! wants to without passing through any of them: it slides along walls and floors.
+//! [clip_vector] then takes out of its velocity what would drive it into a plane it was
+//! pushed back from, so it does not keep pressing into the wall.
+//!
+//! ```ebe no_run
+//! let world = World::new(&WorldDef::new()).unwrap();
+//! let capsule = Capsule { center1: Vec3::new(0.0, 0.4, 0.0), center2: Vec3::new(0.0, 1.4, 0.0), radius: 0.4 };
+//! let filter = QueryFilter::new();
+//! let (mut position, mut velocity, dt) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), 1.0 / 60.0);
+//! let touching = world.collide_mover(position, capsule, filter);
+//! let mut planes: Vec<CollisionPlane> = Vec::new();
+//! for touch in touching.iter() {
+//!     planes.push(touch.rigid());
+//! }
+//! let solved = solve_planes(velocity * dt, &mut planes);
+//! position = position + solved.delta;
+//! velocity = clip_vector(velocity, planes.as_slice());
+//! ```
+
+use core::Map;
+use box3d::sys;
+
+/// A plane a mover is kept in front of: [MoverPlane::rigid] or [MoverPlane::soft] make one.
+#[copy]
+pub struct CollisionPlane {
+    /// The plane, relative to where the mover was when it was found, facing the mover.
+    pub plane: Plane,
+    /// How far the plane may push the mover at most: `f32::MAX` for a wall, less for one
+    /// that gives (a crowd of others, a bush).
+    pub push_limit: f32,
+    /// How far [solve_planes] pushed the mover off it: 0 for a plane it never reached.
+    pub push: f32,
+    /// Whether [clip_vector] takes what drives into it out of a velocity: false for a
+    /// soft plane.
+    pub clip_velocity: bool,
+}
+
+impl CollisionPlane {
+    /// A plane that pushes as far as it must and stops the velocity into it.
+    pub fn rigid(plane: Plane) -> CollisionPlane {
+        CollisionPlane { plane, push_limit: f32::MAX, push: 0.0, clip_velocity: true }
+    }
+
+    /// A plane that pushes at most `push_limit` a step and leaves the velocity alone.
+    pub fn soft(plane: Plane, push_limit: f32) -> CollisionPlane {
+        CollisionPlane { plane, push_limit, push: 0.0, clip_velocity: false }
+    }
+
+    fn to_c(self) -> sys::b3CollisionPlane {
+        sys::b3CollisionPlane { plane: self.plane.to_c(), pushLimit: self.push_limit, push: self.push, clipVelocity: self.clip_velocity }
+    }
+}
+
+impl MoverPlane {
+    /// The plane as a rigid [CollisionPlane].
+    pub fn rigid(self) -> CollisionPlane {
+        CollisionPlane::rigid(self.plane)
+    }
+
+    /// The plane as a soft [CollisionPlane] that pushes at most `push_limit`.
+    pub fn soft(self, push_limit: f32) -> CollisionPlane {
+        CollisionPlane::soft(self.plane, push_limit)
+    }
+}
+
+/// What [solve_planes] found.
+#[copy]
+pub struct PlaneSolution {
+    /// How far the mover goes: the way it wanted, bent along the planes.
+    pub delta: Vec3,
+    /// How many rounds over the planes it took, for diagnostics: 20 at most.
+    pub iterations: i32,
+}
+
+/// How far a mover that wants to go `target_delta` goes without passing through `planes`,
+/// which were found where it is now. Each plane's [CollisionPlane::push] is set to how far
+/// it pushed the mover back.
+pub fn solve_planes(target_delta: Vec3, planes: &mut Vec<CollisionPlane>) -> PlaneSolution {
+    let mut raw: Vec<sys::b3CollisionPlane> = Vec::with_capacity(planes.len());
+    for plane in planes.iter() {
+        raw.push(plane.to_c());
+    }
+    let result = unchecked { sys::b3SolvePlanes(target_delta.to_c(), raw.as_ptr(), raw.len() as i32) };
+    for i in 0..planes.len() {
+        planes[i].push = raw[i].push;
+    }
+    PlaneSolution { delta: Vec3::from_c(result.delta), iterations: result.iterationCount }
+}
+
+/// `vector` without what drives it into the planes that pushed in [solve_planes] and clip
+/// velocity: a velocity that slides along a wall instead of into it.
+pub fn clip_vector(vector: Vec3, planes: [CollisionPlane]) -> Vec3 {
+    let mut raw: Vec<sys::b3CollisionPlane> = Vec::with_capacity(planes.len());
+    for plane in planes.iter() {
+        raw.push(plane.to_c());
+    }
+    Vec3::from_c(unchecked { sys::b3ClipVector(vector.to_c(), raw.as_ptr(), raw.len() as i32) })
+}
+
+/// Hulls made once and kept, for the many shapes of one size: a shape copies its hull,
+/// so one hull serves every shape made of it.
+///
+/// ```ebe
+/// let world = World::new(&WorldDef::new()).unwrap();
+/// let posts = [Vec3::new(0.0, 1.0, 0.0), Vec3::new(3.0, 1.0, 0.0), Vec3::new(6.0, 1.0, 0.0)];
+/// let mut hulls = HullCache::new();
+/// for post in posts.iter() {
+///     let body = world.create_body(&BodyDef::fixed(*post));
+///     body.add_hull(&ShapeDef::new(), hulls.cylinder(2.0, 0.15, 0.0, 12).unwrap());
+/// }
+/// world.destroy();
+/// ```
+pub struct HullCache {
+    cylinders: Map<String, Hull>,
+}
+
+impl HullCache {
+    /// No hulls yet.
+    pub fn new() -> HullCache {
+        HullCache { cylinders: Map::new() }
+    }
+
+    /// The cylinder [Hull::cylinder] makes of these numbers, made the first time it is
+    /// asked for.
+    pub fn cylinder(&mut self, height: f32, radius: f32, y_offset: f32, sides: i32) -> Result<&Hull, String> {
+        let key = format("{} {} {} {}", height.to_bits(), radius.to_bits(), y_offset.to_bits(), sides);
+        if self.cylinders.get(&key).is_none() {
+            let hull = Hull::cylinder(height, radius, y_offset, sides)?;
+            self.cylinders.insert(key.clone(), hull);
+        }
+        match self.cylinders.get(&key) {
+            Some(hull) => Ok(hull),
+            None => Err("the cylinder was not kept".to_string()),
+        }
+    }
+
+    /// How many hulls it keeps.
+    pub fn len(&self) -> usize {
+        self.cylinders.len()
+    }
+}

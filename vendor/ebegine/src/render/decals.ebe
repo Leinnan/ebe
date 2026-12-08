@@ -1,0 +1,357 @@
+//! Pictures laid onto what is already there: [Decal].
+//!
+//! A decal is a picture (and, if it likes, a normal map) laid down a box onto whatever
+//! solid surfaces are inside it: a crack on a wall, a puddle or a painted mark on a floor,
+//! a poster, scorch marks. It changes the colour and the way the surfaces it lies on face
+//! before they are lit, so it is lit as they are.
+//!
+//! On [Tier::High], in a view drawn after a prepass ([Renderer::render_view]), the boxes
+//! are drawn in a pass of their own (`scene decals`) after the prepass: each finds where
+//! the surface seen at a texel is, and what of its picture lies there, and leaves the two
+//! in layers of the view's pictures that the scene's shaders read before they light what
+//! they draw. Elsewhere, on Baseline and in views drawn without a prepass, a decal is drawn
+//! as a flat picture across the middle of its box, lit on its own: right on a flat
+//! surface there, wrong on anything bent.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Sampler, Texture, TextureKind, TextureView, VertexLayout, ViewDesc};
+use ebegine::shader::Library;
+use gfx_core::Color;
+
+/// How far off the surface the flat drawing of a decal is lifted, in the world's units,
+/// where it is not laid in its own pass.
+pub const DECAL_LIFT: f32 = 0.002;
+
+/// How a [Decal] looks, made by [Renderer::decal].
+#[copy]
+pub struct DecalDesc {
+    /// The colour its picture is multiplied by, in linear light; alpha says how much of it
+    /// covers what is under it.
+    pub color: Vec4,
+    /// How much its normal map bends the light of what it lies on: 0 when it has none, and
+    /// what is under it keeps its own way of facing.
+    pub normal_scale: f32,
+    /// The steepest a surface may be to the box's y, in radians, for the decal to lie on
+    /// it; it fades over the last tenth of a radian.
+    pub steepest: f32,
+    /// How much of the box's height, at its top and its bottom, it fades over: 0 for an edge
+    /// as sharp as the box's.
+    pub fade: f32,
+    /// How rough the flat drawing is, where the decal is not laid in its own pass and is
+    /// lit as a surface of its own.
+    pub roughness: f32,
+}
+
+impl DecalDesc {
+    /// Its picture as it is, tinted by `color`, on surfaces up to 60 degrees from the box's
+    /// y, fading over the top and bottom tenth of the box.
+    pub fn new(color: Color) -> DecalDesc {
+        let c = color.linear();
+        DecalDesc { color: Vec4::new(c.x, c.y, c.z, color.a as f32 / 255.0), normal_scale: 0.0, steepest: 1.05, fade: 0.1, roughness: 0.7 }
+    }
+
+    /// With a normal map that bends the light `scale` times as much as it says.
+    pub fn with_normal_map(self, scale: f32) -> DecalDesc {
+        DecalDesc { normal_scale: scale, ..self }
+    }
+
+    /// Lying on surfaces up to `steepest` radians from the box's y.
+    pub fn with_steepest(self, steepest: f32) -> DecalDesc {
+        DecalDesc { steepest, ..self }
+    }
+
+    /// Fading over `part` of the box's height at its top and bottom.
+    pub fn with_fade(self, part: f32) -> DecalDesc {
+        DecalDesc { fade: part.clamp(0.0, 1.0), ..self }
+    }
+
+    /// The flat drawing `roughness` rough.
+    pub fn with_roughness(self, roughness: f32) -> DecalDesc {
+        DecalDesc { roughness, ..self }
+    }
+}
+
+/// A picture to lay onto surfaces with [DrawList::decal], made by [Renderer::decal]. Copies
+/// are the same decal.
+pub struct Decal {
+    id: u64,
+    // what its own pass binds, where there is one
+    group: Option<BindGroup>,
+    values: DecalDesc,
+    // its flat drawing
+    flat: Material,
+    quad: Mesh,
+}
+
+impl Decal {
+    /// How it looks.
+    pub fn desc(&self) -> DecalDesc {
+        self.values
+    }
+}
+
+// one decal laid in a DrawList
+struct Laid {
+    decal: u64,
+    group: Option<BindGroup>,
+    values: DecalDesc,
+    place: Mat4,
+}
+
+impl Renderer {
+    /// A decal that looks as `desc` has it: its picture is `color` (sRGB as the texture
+    /// has it, alpha how much covers), and its normal map `normal` where
+    /// [DecalDesc::normal_scale] is more than 0, both read through `sampler`.
+    pub fn decal(&self, gpu: &Gpu, desc: &DecalDesc, color: &TextureView, normal: Option<&TextureView>, sampler: &Sampler) -> Decal {
+        let normal = match normal {
+            Some(view) => view,
+            None => self.white.view(),
+        };
+        let bends = if desc.normal_scale > 0.0 { desc.normal_scale } else { 0.0 };
+        let c = desc.color;
+        let look = Pbr { color: c, ..Pbr::new(Color::white()) }.with_metal(0.0, desc.roughness).with_normal_map(bends);
+        let flat = self.material(gpu, &MaterialDesc::new(self.pbr()).with_params(gpu::bytes_of(look.params().as_slice())).with_queue(Queue::Transparent).with_texture(0, color, sampler).with_texture(2, normal, sampler));
+        let mut builder = MeshBuilder::new();
+        builder.plane(Vec3::ZERO, Vec2::ONE);
+        builder.compute_tangents();
+        let quad = builder.build(gpu, "decal");
+        let group = match &self.decaler {
+            Some(decaler) => Some(gpu.bind_group("decal", &decaler.decal_layout, [Bind::texture(0, color, 1, sampler), Bind::texture(2, normal, 3, sampler)].as_slice())),
+            None => None,
+        };
+        Decal { id: flat.id(), group, values: *desc, flat, quad }
+    }
+}
+
+// how many numbers the shader's Decals and Placed are
+const DECALS_NUMBERS: usize = 40;
+const PLACED_NUMBERS: usize = 40;
+
+// what is kept for one of a game's views: its values, the decals it lays and the group
+// that binds them with the textures they read
+struct DecalerView {
+    index: u32,
+    values: Buffer,
+    placed: Buffer,
+    room: usize,
+    ids: [u64; 2],
+    group: Option<BindGroup>,
+}
+
+// What lays decals in a view drawn after a prepass.
+struct Decaler {
+    view_layout: BindLayout,
+    decal_layout: BindLayout,
+    pipeline: Pipeline,
+    views: Vec<DecalerView>,
+}
+
+impl Decaler {
+    // its shader is put together in `library`, which gets the module `decals`
+    fn new(gpu: &Gpu, library: &mut Library) -> Result<Decaler, Error> {
+        let view_layout = gpu.bind_layout(
+            "decals",
+            [
+                LayoutEntry::uniform(0, gpu::VERTEX | gpu::FRAGMENT),
+                LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Depth),
+                LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::storage(3, gpu::VERTEX | gpu::FRAGMENT, true),
+            ]
+                .as_slice(),
+        );
+        let decal_layout = gpu.bind_layout("decal", [LayoutEntry::texture(0, 1), LayoutEntry::texture(2, 3)].as_slice());
+        if !library.has("decals") {
+            library.add("decals", DECALS_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "decals", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let laid = ColorTarget::blended(Format::Rgba16Float, Blend::Premultiplied);
+        let made = gpu.pipeline(&PipelineDesc {
+            label: "decals",
+            vertex_entry: "vs_decal",
+            fragment_entry: "fs_decal",
+            // the inside of each box, so that a camera in one still sees it
+            cull: Cull::Front,
+            ..PipelineDesc::new(&shader, [&view_layout, &decal_layout].as_slice(), no_buffers.as_slice(), [laid, laid].as_slice())
+        });
+        let pipeline = match made {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        Ok(Decaler { view_layout, decal_layout, pipeline, views: Vec::new() })
+    }
+
+    // Lays `laid` in the view number `index`, drawn as `view` has it, in pass `name`: what
+    // they leave on what its prepass saw (`depth`, `normal`) goes to layers 3 (their
+    // colour) and 4 (the way they face) of `pictures`. `far` is what the depth target
+    // holds where nothing was drawn.
+    fn lay(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, index: u32, view: &View, far: f32, depth: &Texture, normal: &Texture, pictures: &Texture, laid: [Laid]) {
+        let (width, height) = (view.viewport.width as f32, view.viewport.height as f32);
+        let mut numbers: Vec<f32> = Vec::with_capacity(DECALS_NUMBERS);
+        numbers.extend_from_slice(view.clip_from_world.to_cols_array().as_slice());
+        numbers.extend_from_slice(view.clip_from_world.inverse().to_cols_array().as_slice());
+        numbers.extend_from_slice([width, height, 1.0 / width, 1.0 / height].as_slice());
+        numbers.extend_from_slice([far, 0.0, 0.0, 0.0].as_slice());
+        let mut placed: Vec<f32> = Vec::with_capacity(laid.len() * PLACED_NUMBERS);
+        for one in laid.iter() {
+            let v = one.values;
+            placed.extend_from_slice(one.place.inverse().to_cols_array().as_slice());
+            placed.extend_from_slice(one.place.to_cols_array().as_slice());
+            placed.extend_from_slice([v.color.x, v.color.y, v.color.z, v.color.w].as_slice());
+            placed.extend_from_slice([v.normal_scale.max(0.0), v.steepest.clamp(0.0, 3.1).cos(), v.fade.clamp(0.0, 1.0), 0.0].as_slice());
+        }
+
+        let mut at = self.views.len();
+        for place in 0..self.views.len() {
+            if self.views[place].index == index {
+                at = place;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            self.views.push(DecalerView { index, values: gpu.buffer("decals", BufferKind::Uniform, DECALS_NUMBERS as u64 * 4), placed: gpu.buffer("decals placed", BufferKind::Storage, PLACED_NUMBERS as u64 * 4 * 16), room: 16, ids: [0, 0], group: None });
+        }
+        let kept = &mut self.views[at];
+        if laid.len() > kept.room {
+            let mut room = kept.room;
+            while room < laid.len() {
+                room *= 2;
+            }
+            kept.placed = gpu.buffer("decals placed", BufferKind::Storage, (PLACED_NUMBERS * 4 * room) as u64);
+            kept.room = room;
+            kept.group = None;
+        }
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of(numbers.as_slice()));
+        gpu.write_buffer(&kept.placed, 0, gpu::bytes_of(placed.as_slice()));
+        let ids = [depth.view().id(), normal.view().id()];
+        if kept.group.is_none() || kept.ids[0] != ids[0] || kept.ids[1] != ids[1] {
+            kept.group = Some(gpu.bind_group("decals", &self.view_layout, [Bind::uniform(0, &kept.values), Bind::view(1, depth.view()), Bind::view(2, normal.view()), Bind::storage(3, &kept.placed)].as_slice()));
+            kept.ids = ids;
+        }
+        let colors = pictures.view_of(&ViewDesc { kind: TextureKind::D2, first_mip: 0, mips: 1, first_layer: 3, layers: 1 });
+        let ways = pictures.view_of(&ViewDesc { kind: TextureKind::D2, first_mip: 0, mips: 1, first_layer: 4, layers: 1 });
+        let nothing = Vec4::ZERO;
+        let mut pass = graph.pass(encoder, name, &PassDesc::new([ColorAttachment::clear(&colors, nothing), ColorAttachment::clear(&ways, nothing)].as_slice()));
+        pass.pipeline(&self.pipeline);
+        match &kept.group {
+            Some(group) => pass.bind(0, group),
+            None => {}
+        }
+        // a draw for each run of the same decal
+        let mut first = 0;
+        while first < laid.len() {
+            let mut end = first + 1;
+            while end < laid.len() && laid[end].decal == laid[first].decal {
+                end += 1;
+            }
+            match &laid[first].group {
+                Some(group) => {
+                    pass.bind(1, group);
+                    pass.draw_instances_from(36, first as u32, (end - first) as u32);
+                }
+                None => {}
+            }
+            first = end;
+        }
+        pass.end();
+    }
+}
+
+/// The module `decals`: decals laid onto what a view's prepass saw, each a box drawn from
+/// the inside, left in two targets: their colour, its alpha how much covers, and the way
+/// they face, each multiplied by how much of it there is.
+pub const DECALS_WGSL: str = "
+struct Decals {
+    clip_from_world: mat4x4f,
+    world_from_clip: mat4x4f,
+    // the size of the target (xy) and one over it (zw)
+    size: vec4f,
+    // what the depth target holds where nothing was drawn (x)
+    more: vec4f,
+}
+struct Placed {
+    // from the world into the box from -0.5 to 0.5, and back
+    decal_from_world: mat4x4f,
+    world_from_decal: mat4x4f,
+    // what its picture is multiplied by
+    color: vec4f,
+    // how much its normal map bends (0: none), the cosine of the steepest a surface may be
+    // to the box's y, how much of the box's height it fades over at each end
+    how: vec4f,
+}
+@group(0) @binding(0) var<uniform> decals: Decals;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var normals: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read> placed: array<Placed>;
+@group(1) @binding(0) var decal_color: texture_2d<f32>;
+@group(1) @binding(1) var decal_color_sampler: sampler;
+@group(1) @binding(2) var decal_normal: texture_2d<f32>;
+@group(1) @binding(3) var decal_normal_sampler: sampler;
+
+struct DecalOut {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(flat) index: u32,
+}
+
+// the 36 corners of the 12 triangles of the box from -0.5 to 0.5, each facing out
+@vertex fn vs_decal(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> DecalOut {
+    var corners = array<u32, 36>(1u, 3u, 7u, 1u, 7u, 5u, 0u, 4u, 6u, 0u, 6u, 2u, 2u, 6u, 7u, 2u, 7u, 3u, 0u, 1u, 5u, 0u, 5u, 4u, 4u, 5u, 7u, 4u, 7u, 6u, 0u, 2u, 3u, 0u, 3u, 1u);
+    let c = corners[v];
+    let local = vec3f(f32(c & 1u), f32((c >> 1u) & 1u), f32((c >> 2u) & 1u)) - vec3f(0.5);
+    var out: DecalOut;
+    out.clip = decals.clip_from_world * (placed[i].world_from_decal * vec4f(local, 1.0));
+    out.index = i;
+    return out;
+}
+
+struct Laid {
+    @location(0) color: vec4f,
+    @location(1) way: vec4f,
+}
+
+@fragment fn fs_decal(in: DecalOut) -> Laid {
+    let p = placed[in.index];
+    let pixel = vec2i(in.clip.xy);
+    let stored = textureLoad(depth, pixel, 0);
+    let along = in.clip.xy * decals.size.zw;
+    let w = decals.world_from_clip * vec4f(along.x * 2.0 - 1.0, 1.0 - along.y * 2.0, stored, 1.0);
+    let world = w.xyz / w.w;
+    let local = (p.decal_from_world * vec4f(world, 1.0)).xyz;
+    let uv = local.xz + vec2f(0.5);
+    // how the picture's coordinates change across a pixel, found before anything is left out
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let picture = textureSampleGrad(decal_color, decal_color_sampler, uv, dx, dy) * p.color;
+    let bump = textureSampleGrad(decal_normal, decal_normal_sampler, uv, dx, dy).rgb;
+    let up = normalize(p.world_from_decal[1].xyz);
+    let found = textureLoad(normals, pixel, 0).xyz;
+    let n = select(up, normalize(found), dot(found, found) > 0.01);
+    // on what is in the box, faces up it closely enough, and is not the sky
+    let inside = abs(local.x) <= 0.5 && abs(local.y) <= 0.5 && abs(local.z) <= 0.5 && stored != decals.more.x;
+    var weight = select(0.0, picture.a, inside);
+    weight *= smoothstep(p.how.y, min(p.how.y + 0.1, 1.0), dot(n, up));
+    if (p.how.z > 0.0) {
+        weight *= 1.0 - smoothstep(0.5 - 0.5 * p.how.z, 0.5, abs(local.y));
+    }
+    var out: Laid;
+    out.color = vec4f(picture.rgb * weight, weight);
+    out.way = vec4f(0.0);
+    if (p.how.x > 0.0) {
+        // the picture's u along the box's x and v along its z, laid on the surface
+        let across = p.world_from_decal[0].xyz;
+        let down = p.world_from_decal[2].xyz;
+        let t = normalize(across - n * dot(n, across) + vec3f(1e-6));
+        let b = normalize(down - n * dot(n, down) + vec3f(1e-6));
+        var tn = bump * 2.0 - vec3f(1.0);
+        tn = vec3f(tn.xy * p.how.x, tn.z);
+        let bent = normalize(t * tn.x + b * tn.y + n * tn.z);
+        out.way = vec4f(bent * weight, weight);
+    }
+    return out;
+}
+";

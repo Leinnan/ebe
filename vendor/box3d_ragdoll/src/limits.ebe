@@ -1,0 +1,162 @@
+//! A joint's limits made into one of Box3D's joints.
+//!
+//! Box3D measures a joint in two frames, one on each body: a revolute joint turns about their
+//! common z axis between two angles, and a spherical joint keeps frame B's z axis in a cone
+//! about frame A's z axis and limits the twist about it between two angles. A profile's limits
+//! are three ranges in the joint's frame (see [JointLimits]), so:
+//!
+//! * a **hinge** puts the frames' z axis on the axis of the wider of swing and tilt, and keeps
+//!   that range exactly; the twist and the other range are held at their middles;
+//! * a **ball** puts the frames' z axis on the twist axis, turns frame A to the middle of the
+//!   swing and tilt ranges, and opens the cone to the larger of their half widths. Where the
+//!   two widths differ, the cone lets the narrower one go [MappedJoint::cone_covers] further
+//!   than the profile says; where both are wide, the corners of the two ranges are cut off.
+//!   Box3D measures the twist from the middle of the cone: the same as [JointAngles]' twist
+//!   at the bind pose, and apart from it by an angle that grows as the limb turns far from
+//!   both the twist axis and the cone's middle (shoulders, mostly). Moving the twist limits
+//!   each step to make up for it was tried; Box3D then fought the moving limits.
+
+use box3d::Quat;
+
+/// A twist or a range of swing or tilt at most this wide (5 degrees) counts as narrow when
+/// [JointKind::Auto] decides between a hinge and a ball.
+pub const HINGE_TOLERANCE: f32 = 0.0872665;
+
+/// The largest angle Box3D takes for a revolute joint's limits and a spherical joint's twist.
+const MAX_LIMIT: f32 = 3.110177;
+
+/// Which Box3D joint a joint became.
+#[copy]
+#[reflect]
+pub enum MappedKind {
+    /// A revolute joint.
+    Hinge,
+    /// A spherical joint.
+    Ball,
+}
+
+/// A joint's limits as a Box3D joint: the turn from the joint's frame to each Box3D frame,
+/// and the numbers for the joint's definition.
+#[copy]
+#[reflect]
+pub struct MappedJoint {
+    /// Which joint.
+    pub kind: MappedKind,
+    /// Frame A of the Box3D joint in the joint's frame, as the parent's body holds it.
+    pub frame_a: Quat,
+    /// Frame B of the Box3D joint in the joint's frame, as the child's body holds it.
+    pub frame_b: Quat,
+    /// A hinge's limits about its axis, or a ball's twist limits.
+    pub lower: f32,
+    /// See `lower`.
+    pub upper: f32,
+    /// Whether `lower` and `upper` limit anything.
+    pub limit_enabled: bool,
+    /// A ball's cone angle, from its middle.
+    pub cone_angle: f32,
+    /// Whether the cone limits anything.
+    pub cone_enabled: bool,
+    /// How much further than the profile's ranges the cone lets the narrower of swing and
+    /// tilt go, in radians; 0 for a hinge.
+    pub cone_covers: f32,
+    /// For a hinge, whether its axis is the tilt axis (else the swing axis).
+    pub hinge_on_tilt: bool,
+}
+
+/// The turn from a joint's frame (twist on x) to a spherical joint's frames (twist on z):
+/// x goes to y, y to z and z to x.
+pub fn ball_frame() -> Quat {
+    Quat { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }
+}
+
+/// The turn from a joint's frame to a hinge's frames: for swing the hinge axis is -y (a
+/// quarter turn about x), for tilt it is z (no turn).
+pub fn hinge_frame(on_tilt: bool) -> Quat {
+    if on_tilt { Quat::identity() } else { Quat { x: 0.70710678, y: 0.0, z: 0.0, w: 0.70710678 } }
+}
+
+/// Whether [JointKind::Auto] makes `limits` a hinge.
+pub fn is_hinge(limits: &JointLimits) -> bool {
+    match limits.kind {
+        JointKind::Hinge => true,
+        JointKind::Ball => false,
+        JointKind::Auto => limits.twist.width() <= HINGE_TOLERANCE && (limits.swing.width() <= HINGE_TOLERANCE || limits.tilt.width() <= HINGE_TOLERANCE),
+    }
+}
+
+/// `limits` as a Box3D joint.
+pub fn map_limits(limits: &JointLimits) -> MappedJoint {
+    if is_hinge(limits) {
+        // the hinge turns over the wider range; the others stay at their middles
+        let on_tilt = limits.tilt.width() > limits.swing.width();
+        let range = if on_tilt { limits.tilt } else { limits.swing };
+        let rest = if on_tilt {
+            JointAngles { twist: limits.twist.center(), swing: limits.swing.center(), tilt: 0.0 }
+        } else {
+            JointAngles { twist: limits.twist.center(), swing: 0.0, tilt: limits.tilt.center() }
+        };
+        let h = hinge_frame(on_tilt);
+        return MappedJoint {
+            kind: MappedKind::Hinge,
+            frame_a: rest.rotation() * h,
+            frame_b: h,
+            lower: range.min.max(-MAX_LIMIT),
+            upper: range.max.min(MAX_LIMIT),
+            limit_enabled: !range.is_free(),
+            cone_angle: 0.0,
+            cone_enabled: false,
+            cone_covers: 0.0,
+            hinge_on_tilt: on_tilt,
+        };
+    }
+    let half_swing = 0.5 * limits.swing.width();
+    let half_tilt = 0.5 * limits.tilt.width();
+    let cone = half_swing.max(half_tilt);
+    let middle = JointAngles { twist: 0.0, swing: limits.swing.center(), tilt: limits.tilt.center() };
+    let cone_enabled = cone < MAX_LIMIT;
+    let r = ball_frame();
+    MappedJoint {
+        kind: MappedKind::Ball,
+        frame_a: if cone_enabled { middle.rotation() * r } else { r },
+        frame_b: r,
+        lower: limits.twist.min.max(-MAX_LIMIT),
+        upper: limits.twist.max.min(MAX_LIMIT),
+        limit_enabled: !limits.twist.is_free(),
+        cone_angle: cone.max(0.001),
+        cone_enabled,
+        cone_covers: if cone_enabled { (half_swing - half_tilt).abs() } else { 0.0 },
+        hinge_on_tilt: false,
+    }
+}
+
+impl MappedJoint {
+    /// The rotation of the child's Box3D frame in the parent's for the joint rotation
+    /// `rotation` (the child's joint frame in the parent's): what Box3D compares with its
+    /// limits and its spring's target.
+    pub fn relative(self, rotation: Quat) -> Quat {
+        self.frame_a.conjugate() * rotation * self.frame_b
+    }
+
+    /// A hinge's angle for the joint rotation `rotation`, as Box3D measures it.
+    pub fn hinge_angle(self, rotation: Quat) -> f32 {
+        twist_about_z(self.relative(rotation))
+    }
+
+    /// Whether the joint rotation `rotation` is within the Box3D joint's limits, give or take
+    /// `slack` radians.
+    pub fn allows(self, rotation: Quat, slack: f32) -> bool {
+        let rel = self.relative(rotation);
+        match self.kind {
+            MappedKind::Hinge => {
+                let a = twist_about_z(rel);
+                !self.limit_enabled || (a >= self.lower - slack && a <= self.upper + slack)
+            }
+            MappedKind::Ball => {
+                let cone_ok = !self.cone_enabled || swing_from_z(rel) <= self.cone_angle + slack;
+                let t = twist_about_z(rel);
+                let twist_ok = !self.limit_enabled || (t >= self.lower - slack && t <= self.upper + slack);
+                cone_ok && twist_ok
+            }
+        }
+    }
+}

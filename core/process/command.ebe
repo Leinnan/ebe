@@ -14,13 +14,43 @@ use core::signal::Signal;
 use core::time;
 use core::time::{Duration, Instant};
 
+#[cfg(family = "unix", not(os = "android"))]
+extern "C" {
+    fn posix_spawn_file_actions_addchdir_np(actions: *u8, path: *u8) -> i32;
+}
+
+#[cfg(os = "android")]
+#[link(name = "dl")]
+extern "C" {
+    fn dlsym(handle: *u8, name: *u8) -> *u8;
+}
+
+/// Have the child change to the directory `dir`, a C string, before it starts: 0, or the
+/// error's code.
+#[cfg(family = "unix", not(os = "android"))]
+unchecked fn add_chdir(actions: *u8, dir: *u8) -> i32 {
+    posix_spawn_file_actions_addchdir_np(actions, dir)
+}
+
+/// Android's C library has this from Android 14 (API 34) on, and programs are built for
+/// older ones too: it is looked up when asked for. On an older Android a child cannot be
+/// started in another directory, and the error says the system has no such call (`ENOSYS`).
+#[cfg(os = "android")]
+unchecked fn add_chdir(actions: *u8, dir: *u8) -> i32 {
+    let found = dlsym(null(), "posix_spawn_file_actions_addchdir_np\0".ptr());
+    if found.is_null() {
+        return 38;
+    }
+    let add = found as fn(*u8, *u8) -> i32;
+    add(actions, dir)
+}
+
 #[cfg(family = "unix")]
 extern "C" {
     fn posix_spawn(pid: *i32, path: *u8, actions: *u8, attributes: *u8, argv: **u8, envp: **u8) -> i32;
     fn posix_spawn_file_actions_init(actions: *u8) -> i32;
     fn posix_spawn_file_actions_destroy(actions: *u8) -> i32;
     fn posix_spawn_file_actions_adddup2(actions: *u8, fd: i32, target: i32) -> i32;
-    fn posix_spawn_file_actions_addchdir_np(actions: *u8, path: *u8) -> i32;
     fn posix_spawnattr_init(attributes: *u8) -> i32;
     fn posix_spawnattr_destroy(attributes: *u8) -> i32;
     fn posix_spawnattr_setflags(attributes: *u8, flags: i16) -> i32;
@@ -81,7 +111,9 @@ pub trait IntoFd {
 /// A program to run, with its arguments, environment, working directory and standard
 /// streams, built a step at a time:
 ///
-/// ```
+/// ```no_run
+/// use core::process::Command;
+///
 /// let out = Command::new("git").arg("status").arg("--short").dir("repo").output()?;
 /// if out.status.success() { print("{}", out.stdout_text()); }
 ///
@@ -515,7 +547,7 @@ impl Command {
                 if c_dir.is_empty() {
                     failed = os::EINVAL;
                 } else {
-                    failed = posix_spawn_file_actions_addchdir_np(actions_at, c_dir.as_str().ptr());
+                    failed = add_chdir(actions_at, c_dir.as_str().ptr());
                 }
             }
             // signals this program ignores would stay ignored in the child; none is blocked
@@ -556,14 +588,14 @@ impl Command {
             return Err(Error::from_code(code, detail.as_str()));
         }
         Ok(Child {
-                pid,
-                handle: 0,
-                status: None,
-                name: self.describe(),
-                stdin: wrap_stdin(parent_stdin),
-                stdout: wrap_out(parent_stdout),
-                stderr: wrap_err(parent_stderr),
-            })
+            pid,
+            handle: 0,
+            status: None,
+            name: self.describe(),
+            stdin: wrap_stdin(parent_stdin),
+            stdout: wrap_out(parent_stdout),
+            stderr: wrap_err(parent_stderr),
+        })
     }
 }
 
@@ -916,7 +948,7 @@ impl Child {
 
 /// Wait until the process `pid` ends, or `limit` has passed, in the system's own way: a
 /// kqueue on macOS, a pidfd on Linux. When the system cannot, this returns at once.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn wait_for_exit(pid: i32, limit: Duration) {
     let queue = unchecked { kqueue() };
     if queue < 0 {
@@ -938,26 +970,26 @@ fn wait_for_exit(pid: i32, limit: Duration) {
     }
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 extern "C" {
     fn kqueue() -> i32;
     fn kevent(queue: i32, changes: *u8, count: i32, events: *u8, room: i32, timeout: *i64) -> i32;
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 extern "C" {
     fn syscall(number: i64, ...) -> i64;
 }
 
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const SYS_PIDFD_OPEN: i64 = 434;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const SYS_PIDFD_OPEN: i64 = 434;
 // Emscripten starts no processes; the number is Linux's, for the code to be well-formed.
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const SYS_PIDFD_OPEN: i64 = 434;
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 fn wait_for_exit(pid: i32, limit: Duration) {
     let fd = unchecked { syscall(SYS_PIDFD_OPEN, pid as i64, 0i64) };
     if fd < 0 {
@@ -1125,7 +1157,9 @@ impl IntoFd for PipeWriter {
 
 /// Commands run one after another's output, as `a | b | c` runs in a shell:
 ///
-/// ```
+/// ```no_run
+/// use core::process::{Command, Pipeline};
+///
 /// let sorted = Pipeline::new().then(Command::new("sort")).then(Command::new("uniq").arg("-c")).output()?;
 /// ```
 ///
@@ -1237,9 +1271,9 @@ fn wait_all(children: &mut Vec<Child>) -> Result<ExitStatus, Error> {
         i += 1;
     }
     Ok(match first_failure {
-            Some(status) => status,
-            None => last,
-        })
+        Some(status) => status,
+        None => last,
+    })
 }
 
 /// This program's process id.

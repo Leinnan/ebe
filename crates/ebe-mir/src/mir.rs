@@ -4,7 +4,7 @@
 //! representation stored in the cache. Monomorphisation substitutes type arguments at build
 //! time.
 
-use ebe_sema::hir::{AtomicOp, BinOp, IntOp, UnOp};
+use ebe_sema::hir::{AtomicOp, BinOp, IntOp, SimdOp, UnOp};
 use ebe_sema::scope::Env;
 use ebe_sema::ty::{DefId, Span, Ty};
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,20 @@ pub enum Const {
     Null(Ty),
     SizeOf(Ty),
     AlignOf(Ty),
+    /// `needs_drop::<T>()` and `is_copy::<T>()`: folded to a `Bool` once the type is known,
+    /// when a generic function is compiled for it.
+    NeedsDrop(Ty),
+    IsCopy(Ty),
+    /// `type_id::<T>()` and `type_name::<T>()` in a generic function: folded to an `Int` and a
+    /// `Str` when it is compiled for a known type.
+    TypeId(Ty),
+    TypeName(Ty),
+    /// Whether the function is built with debug assertions: decided when code is generated,
+    /// from its configuration, so that the front end's results serve every profile.
+    DebugAssertions,
+    /// Whether the program is built with a development profile, whatever its packages'
+    /// settings say: also decided when code is generated.
+    DevelopmentBuild,
     /// `&core::reflect::TypeInfo`: the address of the description of a type, which is a
     /// `Static` generated during monomorphisation.
     TypeInfo(Ty),
@@ -146,6 +160,10 @@ pub enum Const {
     /// `*str` or `*[u8]`: the address of what `[metadata]` says about the program being
     /// built, a `Static` of each program.
     AppInfo(ebe_sema::hir::AppField),
+    /// `*u64`: the address of the counters of a function built with coverage, a writable
+    /// `Static` of that symbol in the function's unit (see `passes::counter_symbol`). Only
+    /// `passes::prepare` makes it, after monomorphisation.
+    Counters(String),
 }
 
 /// A constant of any type, described without knowing how the type is laid out. The code
@@ -245,6 +263,11 @@ pub enum Rvalue {
     Atomic { op: AtomicOp, ty: Ty, ptr: Operand, args: Vec<Operand> },
     /// An operation on integers of type `ty` that arithmetic does not express; see `IntOp`.
     Int { op: IntOp, ty: Ty, args: Vec<Operand> },
+    /// An operation on all four lanes of values of the `#[simd]` struct `ty` at once; what
+    /// it gives has the type of the place it is assigned to. See `SimdOp`.
+    Simd { op: SimdOp, ty: Ty, args: Vec<Operand> },
+    /// The frame pointer of the function, as a `*u8`.
+    FrameAddress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -350,9 +373,10 @@ pub fn operand_ty(locals: &[LocalDecl], op: &Operand, env: &Env) -> Ty {
 pub fn const_ty(c: &Const, env: &Env) -> Ty {
     match c {
         Const::Int(_, ty) | Const::Float(_, ty) | Const::Null(ty) => ty.clone(),
-        Const::Bool(_) => Ty::Bool,
+        Const::Bool(_) | Const::DebugAssertions | Const::DevelopmentBuild | Const::NeedsDrop(_) | Const::IsCopy(_) => Ty::Bool,
         Const::Char(_) => Ty::Char,
-        Const::Str(_) => Ty::Str,
+        Const::Str(_) | Const::TypeName(_) => Ty::Str,
+        Const::TypeId(_) => Ty::U64,
         Const::CStr(_) => Ty::ptr(Ty::U8),
         Const::Include { text: true, .. } => Ty::Str,
         Const::Include { text: false, .. } => Ty::Slice(Box::new(Ty::U8), false),
@@ -363,6 +387,7 @@ pub fn const_ty(c: &Const, env: &Env) -> Ty {
             None => Ty::Error,
         },
         Const::Vtable(..) => Ty::ptr(Ty::U8),
+        Const::Counters(_) => Ty::ptr(Ty::U64),
         Const::StaticBlock(id) => match env.static_sig(*id) {
             Some(sig) => Ty::ptr(static_block_ty(env, &sig.ty)),
             None => Ty::Error,

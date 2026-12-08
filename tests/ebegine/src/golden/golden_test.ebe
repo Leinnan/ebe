@@ -1,0 +1,70 @@
+// Pictures kept beside tests: how far two images are from each other, and a directory of
+// pictures that a new one is compared with, or kept in.
+
+use core::fs;
+use core::testing::Test;
+use ebegine::golden;
+use ebegine::golden::Golden;
+use gfx_core::{Color, Image};
+
+/// An image of 10 by 10 of one grey.
+fn grey(value: u8) -> Image {
+    Image::filled(10, 10, Color::rgb(value, value, value))
+}
+
+#[test]
+fn two_images_are_as_far_apart_as_their_channels() {
+    let same = golden::difference(&grey(100), &grey(100), 8).unwrap();
+    assert_eq((same.mean, same.worst, same.share), (0.0, 0, 0.0));
+
+    // three of four channels differ by 4 everywhere: no pixel is past what is allowed
+    let near = golden::difference(&grey(100), &grey(104), 8).unwrap();
+    assert_eq((near.mean, near.worst, near.share), (3.0, 4, 0.0));
+
+    // one pixel of the hundred far off
+    let mut spot = grey(100);
+    spot.set(3, 4, Color::rgb(200, 100, 100));
+    let found = golden::difference(&grey(100), &spot, 8).unwrap();
+    assert_eq((found.worst, found.share), (100, 0.01));
+    assert(found.mean > 0.24 && found.mean < 0.26);
+
+    assert(golden::difference(&grey(100), &Image::filled(10, 9, Color::white()), 8).is_none());
+}
+
+#[test]
+fn a_picture_is_kept_and_what_is_drawn_later_compared_with_it(t: &mut Test) {
+    let dir = format("{}", t.temp_dir().join("pictures"));
+    let golden = Golden { update: false, ..Golden::new(dir.as_str()) };
+    assert_eq(golden.path("grey"), format("{}/grey.png", dir));
+    // nothing is kept yet, and the error says how to keep it
+    let none = golden.check("grey", &grey(100)).unwrap_err();
+    assert(none.contains("no picture is kept") && none.contains("UPDATE_GOLDEN=1"));
+
+    let keeping = Golden { update: true, ..Golden::new(dir.as_str()) };
+    keeping.check("grey", &grey(100)).unwrap();
+    assert(fs::exists(golden.path("grey").as_str()));
+
+    // the same, and one a little off, are the picture; one far off is not
+    golden.check("grey", &grey(100)).unwrap();
+    golden.check("grey", &grey(101)).unwrap();
+    assert_eq(golden.compare("grey", &grey(101)).unwrap().worst, 1);
+    let far = golden.check("grey", &grey(140)).unwrap_err();
+    assert(far.contains("is not what was drawn") && far.contains("what was drawn is in"));
+    // what was drawn is beside it to be looked at, and the picture kept is as it was
+    let drawn = far[far.find("what was drawn is in ").unwrap() + 21..];
+    let saved = Image::decode(fs::read(drawn).unwrap().as_slice()).unwrap();
+    assert_eq(saved.get(0, 0).r, 140);
+    let _ = fs::remove_file(drawn);
+    golden.check("grey", &grey(100)).unwrap();
+
+    // a spot is let through or not by the share of pixels allowed to be off
+    let mut spot = grey(100);
+    spot.set(3, 4, Color::rgb(200, 100, 100));
+    golden.check("grey", &spot).unwrap();
+    let strict = Golden { update: false, ..Golden::new(dir.as_str()) }.within(1.5, 0.001);
+    assert(strict.check("grey", &spot).is_err());
+
+    // another size is never the picture
+    let sized = golden.check("grey", &Image::filled(10, 9, Color::white())).unwrap_err();
+    assert(sized.contains("10x10") && sized.contains("10x9"));
+}

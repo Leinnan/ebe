@@ -1,0 +1,544 @@
+// The server's world mirrored in a client's over a loopback network.
+
+use core::reflect;
+use netcode::{rewind_tick, Client, Conditions, Delivery, Interpolate, LoopbackNet, NullTransport, Predicted, Server};
+use world::{Cursor, Entity, World};
+
+#[reflect]
+#[copy]
+struct Health {
+    hp: i32,
+}
+
+#[reflect]
+#[copy]
+struct DoorId {
+    id: u32,
+}
+
+#[reflect]
+#[copy]
+struct Pos {
+    x: f32,
+}
+
+impl Predicted for Pos {
+    fn error(&self, other: &Pos) -> f32 {
+        (self.x - other.x).abs()
+    }
+}
+
+impl Interpolate for Pos {
+    fn interpolate(&self, other: &Pos, t: f32) -> Pos {
+        Pos { x: self.x + (other.x - self.x) * t }
+    }
+}
+
+#[reflect]
+#[copy]
+struct Aim {
+    who: Entity,
+}
+
+#[reflect]
+struct Journal {
+    lines: Vec<String>,
+}
+
+#[reflect]
+struct Say {
+    text: String,
+    about: Entity,
+}
+
+fn protocol() -> Protocol {
+    Protocol::new("test/1")
+        .component::<Health>()
+        .component_once::<DoorId>()
+        .component::<Pos>().predict::<Pos>(0.001).interpolate::<Pos>()
+        .component::<Aim>()
+        .component::<Journal>()
+        .message::<Say>(Delivery::Reliable)
+}
+
+struct Pair {
+    loopback: LoopbackNet,
+    server: NetServer,
+    client: NetClient,
+    sw: World,
+    cw: World,
+    now: f64,
+    tick: u32,
+}
+
+impl Pair {
+    fn new(conditions: Conditions) -> Pair {
+        let loopback = LoopbackNet::new(conditions, 3);
+        let server_end = loopback.endpoint();
+        let server_id = server_end.id();
+        let p = protocol();
+        let cfg = p.config();
+        let server = NetServer::new(Server::new(Box::new(server_end), cfg), protocol());
+        let client = NetClient::new(Client::new(Box::new(loopback.endpoint()), server_id, cfg, "me".bytes(), 0.0), p, 1.0 / 60.0, 1.0 / 20.0);
+        Pair { loopback, server, client, sw: World::new(), cw: World::new(), now: 0.0, tick: 0 }
+    }
+
+    /// One tick of 1/60 s; a snapshot every third.
+    fn step(&mut self) {
+        self.now += 1.0 / 60.0;
+        self.tick += 1;
+        self.server.update(&mut self.sw, self.now);
+        if self.tick % 3 == 0 {
+            self.server.replicate(&mut self.sw, self.tick);
+        }
+        self.server.flush(self.now);
+        self.client.update(&mut self.cw, self.now);
+        self.client.flush(self.now);
+    }
+
+    fn run(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.step();
+        }
+    }
+
+    fn mirrored(&self, server: Entity) -> Entity {
+        match self.client.local(server) {
+            Some(e) => e,
+            None => panic("the client has no entity for {}", server),
+        }
+    }
+}
+
+#[test]
+fn the_protocol_numbers_agree() {
+    let a = protocol();
+    let b = protocol();
+    assert(a.id() == b.id());
+    let c = Protocol::new("test/1").component::<Health>();
+    assert(a.id() != c.id());
+    assert(a.component_number::<Pos>() == Some(2));
+}
+
+#[test]
+fn spawns_changes_removals_and_despawns_reach_a_client_over_a_poor_network() {
+    let mut p = Pair::new(Conditions::poor());
+    let door = p.sw.spawn();
+    p.sw.insert(door, DoorId { id: 7 });
+    p.sw.insert(door, Health { hp: 10 });
+    p.sw.insert(door, Replicate::all());
+    let hidden = p.sw.spawn();
+    p.sw.insert(hidden, Health { hp: 1 });
+    p.run(60);
+    let d = p.mirrored(door);
+    assert(p.cw.component::<DoorId>(d).unwrap().id == 7);
+    assert(p.cw.component::<Health>(d).unwrap().hp == 10);
+    assert(p.client.local(hidden).is_none());
+    assert(p.cw.component::<Replicated>(d).unwrap().server == door.to_bits());
+
+    p.sw.edit_component::<Health, ()>(door, |value| { value.hp = 4; }).unwrap();
+    p.run(60);
+    assert(p.cw.component::<Health>(d).unwrap().hp == 4);
+
+    // a once-component is not sent again
+    p.sw.edit_component::<DoorId, ()>(door, |value| { value.id = 99; }).unwrap();
+    p.run(60);
+    assert(p.cw.component::<DoorId>(d).unwrap().id == 7);
+
+    p.sw.remove::<Health>(door);
+    p.run(60);
+    assert(p.cw.component::<Health>(d).is_none());
+
+    p.sw.despawn(door);
+    p.run(60);
+    assert(!p.cw.is_alive(d));
+    assert(p.client.local(door).is_none());
+    assert(p.server.known_by(1).is_empty());
+}
+
+#[test]
+fn entity_references_point_at_the_clients_own_entities() {
+    let mut p = Pair::new(Conditions::poor());
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Health { hp: 5 });
+    p.sw.insert(wolf, Replicate::all());
+    let hunter = p.sw.spawn();
+    p.sw.insert(hunter, Aim { who: wolf });
+    p.sw.insert(hunter, Replicate::all());
+    p.run(60);
+    let h = p.mirrored(hunter);
+    let w = p.mirrored(wolf);
+    assert(p.cw.component::<Aim>(h).unwrap().who == w);
+    assert(p.client.remote(w) == Some(wolf));
+}
+
+#[test]
+fn a_component_too_large_for_a_snapshot_goes_reliably() {
+    let mut p = Pair::new(Conditions::poor());
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..400 {
+        lines.push(format("line {} of a long journal", i));
+    }
+    let book = p.sw.spawn();
+    p.sw.insert(book, Journal { lines });
+    p.sw.insert(book, Health { hp: 3 });
+    p.sw.insert(book, Replicate::all());
+    p.run(90);
+    let b = p.mirrored(book);
+    let journal = p.cw.component::<Journal>(b).unwrap();
+    assert(journal.lines.len() == 400);
+    assert(journal.lines[399].as_str() == "line 399 of a long journal");
+    assert(p.cw.component::<Health>(b).unwrap().hp == 3);
+}
+
+#[test]
+fn many_entities_wait_their_turn_and_all_arrive() {
+    let mut p = Pair::new(Conditions::PERFECT);
+    p.server.set_max_packets(1);
+    let mut all: Vec<Entity> = Vec::new();
+    for i in 0..600 {
+        let entity = p.sw.spawn();
+        p.sw.insert(entity, Health { hp: i });
+        p.sw.insert(entity, Replicate::all());
+        all.push(entity);
+    }
+    p.run(3);
+    let early = p.client.entities().len();
+    assert(early > 0 && early < 600);
+    p.run(120);
+    assert(p.client.entities().len() == 600);
+    assert(p.cw.component::<Health>(p.mirrored(all[599])).unwrap().hp == 599);
+}
+
+#[test]
+fn rooms_and_targets_choose_who_gets_what() {
+    let mut p = Pair::new(Conditions::PERFECT);
+    let inside = p.sw.spawn();
+    p.sw.insert(inside, Health { hp: 1 });
+    p.sw.insert(inside, Replicate::all().to(Target::Room(5)));
+    let others = p.sw.spawn();
+    p.sw.insert(others, Health { hp: 2 });
+    p.sw.insert(others, Replicate::all().to(Target::AllExcept(1)));
+    p.run(30);
+    assert(p.client.local(inside).is_none());
+    assert(p.client.local(others).is_none());
+    p.server.join_room(1, 5);
+    p.run(30);
+    let i = p.mirrored(inside);
+    p.server.leave_room(1, 5);
+    p.run(30);
+    assert(!p.cw.is_alive(i));
+    assert(p.client.local(inside).is_none());
+}
+
+#[test]
+fn messages_go_both_ways_with_their_entities_mapped() {
+    let mut p = Pair::new(Conditions::poor());
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Health { hp: 5 });
+    p.sw.insert(wolf, Replicate::all());
+    p.run(60);
+    let w = p.mirrored(wolf);
+    let _ = p.client.send_message(Say { text: String::from("look"), about: w });
+    p.server.send_message(&mut p.sw, Target::All, Say { text: String::from("a wolf"), about: wolf });
+    p.run(60);
+    let mut cursor = Cursor::new();
+    let mut heard = 0;
+    for m in p.sw.read::<FromClient<Say>>(&mut cursor) {
+        assert(m.client == 1);
+        assert(m.message.text.as_str() == "look");
+        assert(m.message.about == wolf);
+        heard += 1;
+    }
+    assert(heard == 1);
+    let mut cursor = Cursor::new();
+    let mut told = 0;
+    for m in p.cw.read::<Say>(&mut cursor) {
+        assert(m.text.as_str() == "a wolf");
+        assert(m.about == w);
+        told += 1;
+    }
+    assert(told == 1);
+}
+
+#[test]
+fn the_host_client_shares_the_world() {
+    let mut p = Pair::new(Conditions::PERFECT);
+    assert(p.server.add_host("host".bytes()) == HOST);
+    let mut joined = 0;
+    for e in p.server.events().into_iter() {
+        match e {
+            NetServerEvent::Connected(c, data) => {
+                if c == HOST {
+                    assert(data.as_slice() == "host".bytes());
+                    joined += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert(joined == 1);
+    p.server.send_message(&mut p.sw, Target::Only(HOST), Say { text: String::from("you"), about: Entity::placeholder() });
+    p.server.host_send(&mut p.sw, Say { text: String::from("me"), about: Entity::placeholder() });
+    let mut cursor = Cursor::new();
+    let mut to_host = 0;
+    for m in p.sw.read::<Say>(&mut cursor) {
+        assert(m.text.as_str() == "you");
+        to_host += 1;
+    }
+    assert(to_host == 1);
+    let mut cursor = Cursor::new();
+    let mut from_host = 0;
+    for m in p.sw.read::<FromClient<Say>>(&mut cursor) {
+        assert(m.client == HOST);
+        from_host += 1;
+    }
+    assert(from_host == 1);
+    p.run(30);
+    let clients = p.server.clients();
+    assert(clients.len() == 2 && clients[0] == HOST);
+}
+
+#[test]
+fn interpolated_entities_are_blended_in_the_past() {
+    let mut p = Pair::new(Conditions::PERFECT);
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Pos { x: 0.0 });
+    p.sw.insert(wolf, Replicate::interpolated());
+    let mut shown: Vec<f32> = Vec::new();
+    for i in 0..240 {
+        p.sw.edit_component::<Pos, ()>(wolf, |value| { value.x = i as f32 * 0.1; }).unwrap();
+        p.step();
+        p.client.interpolate(&mut p.cw, p.now);
+        if let Some(w) = p.client.local(wolf) {
+            shown.push(p.cw.component::<Pos>(w).unwrap().x);
+        }
+    }
+    assert(p.cw.component::<Replicated>(p.mirrored(wolf)).unwrap().role.bits() == Role::Interpolated.bits());
+    // smooth: never back, never a jump of a snapshot's worth
+    for i in 1..shown.len() {
+        assert(shown[i] >= shown[i - 1] - 0.0001);
+        assert(shown[i] - shown[i - 1] < 0.25);
+    }
+    // behind the server by about the delay (0.1 s = 6 ticks), not more than 12
+    let last = shown[shown.len() - 1];
+    assert(last < 23.9 && last > 23.9 - 1.3);
+}
+
+#[test]
+fn a_wrong_prediction_rolls_back_to_the_servers_value() {
+    let mut p = Pair::new(Conditions::delayed(0.03));
+    let me = p.sw.spawn();
+    p.sw.insert(me, Pos { x: 0.0 });
+    p.sw.insert(me, Replicate::predicted_by(1));
+    p.run(30);
+    let local = p.mirrored(me);
+    assert(p.cw.component::<Replicated>(local).unwrap().role.bits() == Role::Predicted.bits());
+    // the client predicts a step each tick, in step with the server: no rollbacks
+    for _ in 0..60 {
+        p.sw.edit_component::<Pos, ()>(me, |value| { value.x += 1.0; }).unwrap();
+        p.step();
+        let t = p.tick;
+        let x = p.sw.component::<Pos>(me).unwrap().x;
+        p.cw.edit_component::<Pos, ()>(local, |value| { value.x = x; }).unwrap();
+        p.client.record(&p.cw, t);
+    }
+    assert(p.client.rollbacks() == 0);
+
+    // now the server says the player stands still at 100 while the client thinks 1000
+    p.client.take_rollback();
+    let base = p.client.rollbacks();
+    p.sw.edit_component::<Pos, ()>(me, |value| { value.x = 100.0; }).unwrap();
+    for _ in 0..30 {
+        p.step();
+        let t = p.tick;
+        p.cw.edit_component::<Pos, ()>(local, |value| { value.x = 1000.0; }).unwrap();
+        p.client.record(&p.cw, t);
+    }
+    assert(p.client.rollbacks() > base);
+    // the next snapshot rolls the prediction back to the server's value for its tick
+    p.client.take_rollback();
+    let mut from: Option<u32> = None;
+    for _ in 0..6 {
+        p.step();
+        if from.is_none() {
+            from = p.client.take_rollback();
+        }
+    }
+    assert(from.is_some());
+    assert(p.cw.component::<Pos>(local).unwrap().x == 100.0);
+    // once the client predicts what the server says, no more rollbacks
+    let settled = p.client.rollbacks();
+    for _ in 0..30 {
+        p.step();
+        let t = p.tick;
+        p.client.record(&p.cw, t);
+    }
+    assert(p.client.rollbacks() == settled);
+}
+
+#[test]
+fn a_role_changed_on_the_server_reaches_the_client() {
+    let mut p = Pair::new(Conditions::poor());
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Pos { x: 1.0 });
+    p.sw.insert(wolf, Replicate::all());
+    p.run(60);
+    let w = p.mirrored(wolf);
+    assert(p.cw.component::<Replicated>(w).unwrap().role.bits() == Role::Plain.bits());
+    p.sw.insert(wolf, Replicate::interpolated());
+    p.run(60);
+    assert(p.cw.component::<Replicated>(w).unwrap().role.bits() == Role::Interpolated.bits());
+    assert(p.client.local(wolf) == Some(w));
+}
+
+#[test]
+fn a_game_played_alone_needs_no_network() {
+    let mut world = World::new();
+    let mut net = NetServer::new(Server::new(Box::new(NullTransport::new()), protocol().config()), protocol());
+    net.add_host("me".bytes());
+    let me = world.spawn();
+    world.insert(me, Pos { x: 0.0 });
+    world.insert(me, Replicate::predicted_by(HOST));
+    let mut now = 0.0;
+    for tick in 1..121u32 {
+        now += 1.0 / 60.0;
+        net.update(&mut world, now);
+        world.begin_system(0);
+        world.edit_component::<Pos, ()>(me, |value| { value.x += 1.0; }).unwrap();
+        net.replicate(&mut world, tick);
+        net.flush(now);
+    }
+    assert(world.component::<Pos>(me).unwrap().x == 120.0);
+    let clients = net.clients();
+    assert(clients.len() == 1 && clients[0] == HOST);
+}
+
+#[test]
+fn a_player_joining_mid_session_gets_the_world_as_it_is_now() {
+    let loopback = LoopbackNet::new(Conditions::poor(), 9);
+    let server_end = loopback.endpoint();
+    let server_id = server_end.id();
+    let cfg = protocol().config();
+    let mut server = NetServer::new(Server::new(Box::new(server_end), cfg), protocol());
+    server.add_host("host".bytes());
+    let mut sw = World::new();
+    let host_player = sw.spawn();
+    sw.insert(host_player, Pos { x: 1.0 });
+    sw.insert(host_player, Replicate::predicted_by(HOST));
+    let gone = sw.spawn();
+    sw.insert(gone, Health { hp: 1 });
+    sw.insert(gone, Replicate::all());
+    let mut first = NetClient::new(Client::new(Box::new(loopback.endpoint()), server_id, cfg, "a".bytes(), 0.0), protocol(), 1.0 / 60.0, 1.0 / 20.0);
+    let mut fw = World::new();
+    let mut late: Option<NetClient> = None;
+    let mut lw = World::new();
+    let mut now = 0.0;
+    let mut late_player = Entity::placeholder();
+    for tick in 1..361u32 {
+        now += 1.0 / 60.0;
+        server.update(&mut sw, now);
+        for e in server.events().into_iter() {
+            match e {
+                NetServerEvent::Connected(client, _) => {
+                    if client != HOST {
+                        let p = sw.spawn();
+                        sw.insert(p, Pos { x: client as f32 * 10.0 });
+                        sw.insert(p, Replicate::predicted_by(client));
+                        if client == 2 {
+                            late_player = p;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if tick == 60 {
+            sw.despawn(gone);
+        }
+        if tick == 120 {
+            late = Some(NetClient::new(Client::new(Box::new(loopback.endpoint()), server_id, cfg, "b".bytes(), now), protocol(), 1.0 / 60.0, 1.0 / 20.0));
+        }
+        if tick % 3 == 0 {
+            server.replicate(&mut sw, tick);
+        }
+        server.flush(now);
+        first.update(&mut fw, now);
+        first.flush(now);
+        if let Some(c) = &mut late {
+            c.update(&mut lw, now);
+            c.flush(now);
+        }
+    }
+    let late = late.unwrap();
+    // the late one has the host's player and its own, and never saw what went before it came
+    assert(late.local(host_player).is_some());
+    assert(late.local(gone).is_none());
+    let mine = late.local(late_player).unwrap();
+    assert(lw.component::<Replicated>(mine).unwrap().role.is_predicted());
+    assert(lw.component::<Pos>(mine).unwrap().x == 20.0);
+    // the first one sees the late one's player, interpolated
+    let theirs = first.local(late_player).unwrap();
+    assert(fw.component::<Replicated>(theirs).unwrap().role.is_interpolated());
+    assert(first.entities().len() == 3);
+    // and the host's world is the server's: the remote players are in it
+    assert(sw.count::<Pos>() == 3);
+}
+
+#[test]
+fn a_hit_is_judged_where_the_client_saw_its_target() {
+    let mut p = Pair::new(Conditions::delayed(0.05));
+    let wolf = p.sw.spawn();
+    p.sw.insert(wolf, Pos { x: 0.0 });
+    p.sw.insert(wolf, Replicate::interpolated());
+    let mut poses: ViewHistory<Pos> = ViewHistory::new(60);
+    for i in 0..180 {
+        p.sw.edit_component::<Pos, ()>(wolf, |value| { value.x = i as f32; }).unwrap();
+        p.step();
+        let t = p.tick;
+        poses.record(&mut p.sw, t);
+        p.client.interpolate(&mut p.cw, p.now);
+    }
+    // the client swings at what it shows: the wolf a moment ago
+    let shown = p.cw.component::<Pos>(p.mirrored(wolf)).unwrap().x;
+    let seen = p.client.view_tick();
+    let then = rewind_tick(p.tick, seen, 30);
+    assert(then < p.tick);
+    let judged = poses.at(wolf, then).unwrap().x;
+    let now = p.sw.component::<Pos>(wolf).unwrap().x;
+    // the server's past pose is near what the client showed, and far from the present
+    assert((judged - shown).abs() <= 1.0);
+    assert(now - judged >= 5.0);
+    assert(poses.len() == 1);
+    p.sw.despawn(wolf);
+    let t = p.tick + 1;
+    poses.record(&mut p.sw, t);
+    assert(poses.len() == 0);
+}
+
+#[test]
+fn a_small_snapshot_update_supersedes_an_oversized_value_with_a_large_ecs_stamp() {
+    let mut pair = Pair::new(Conditions::PERFECT);
+    let book = pair.sw.spawn();
+    pair.sw.insert(book, Replicate::all());
+    for n in 0..400 {
+        pair.sw.insert_resource(n);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for n in 0..400 {
+        lines.push(format("line {} of a long journal", n));
+    }
+    pair.sw.insert(book, Journal { lines });
+    assert(pair.sw.changed_tick(book, type_id::<Journal>()).unwrap() > 400);
+    pair.run(30);
+    let mirror = pair.mirrored(book);
+    assert_eq(pair.cw.component::<Journal>(mirror).unwrap().lines.len(), 400);
+    pair.sw.edit_component::<Journal, ()>(book, |journal| {
+        journal.lines.clear();
+        journal.lines.push(String::from("short"));
+    });
+    pair.run(30);
+    let journal = pair.cw.component::<Journal>(mirror).unwrap();
+    assert_eq(journal.lines.len(), 1);
+    assert_eq(journal.lines[0].as_str(), "short");
+}

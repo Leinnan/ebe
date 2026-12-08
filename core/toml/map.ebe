@@ -1,0 +1,875 @@
+// `#[reflect]` values to and from TOML.
+
+use core::reflect;
+use core::reflect::{Builder, Field, Kind, Mut, Ref, TypeInfo, Variant, VariantKind};
+
+// --- writing -----------------------------------------------------------------------------------
+
+/// The value as a TOML document laid out by [Style::new].
+///
+/// ```
+/// use core::toml;
+/// use core::reflect;
+///
+/// #[reflect]
+/// struct Window { width: i32, title: String }
+///
+/// let text = toml::to_string(&Window { width: 800, title: String::from("Zacisze") }).unwrap();
+/// assert(text.as_str() == "width = 800\ntitle = \"Zacisze\"\n");
+/// ```
+pub fn to_string<T>(value: &T) -> Result<String, Error> {
+    to_string_styled(value, &Style::new())
+}
+
+/// The value as a TOML document laid out by `style`.
+pub fn to_string_styled<T>(value: &T, style: &Style) -> Result<String, Error> {
+    let mut out = String::new();
+    write(reflect::of(value), style, &mut out)?;
+    Ok(out)
+}
+
+/// Append the value, a struct or a map, as a TOML document. An error leaves `out` as it was.
+pub fn write(value: Ref, style: &Style, out: &mut String) -> Result<(), Error> {
+    match to_value_of(value)? {
+        Some(Value::Table(table)) => {
+            out.push_str(write_table(&table, style).as_str());
+            Ok(())
+        }
+        _ => fail(format("a `{}` is not a table, which a TOML document is", value.info().name)),
+    }
+}
+
+/// The value as a TOML [Value]: a struct or a map as a table, and so on.
+pub fn to_value<T>(value: &T) -> Result<Value, Error> {
+    match to_value_of(reflect::of(value))? {
+        Some(v) => Ok(v),
+        None => fail(String::from("`None` has no TOML form")),
+    }
+}
+
+/// The TOML form of a value; `None` for a value left out, as an `Option` that is `None`.
+pub fn to_value_of(value: Ref) -> Result<Option<Value>, Error> {
+    tree_of(value, 1)
+}
+
+/// Values nested deeper than this are refused, so that no value can exhaust the stack.
+const MAX_NESTING: usize = 128;
+
+fn tree_of(value: Ref, depth: usize) -> Result<Option<Value>, Error> {
+    if depth > MAX_NESTING {
+        return fail(String::from("the value is nested too deeply"));
+    }
+    let next = depth + 1;
+    let info = value.info();
+    let out = match value.kind() {
+        Kind::Bool => Value::Boolean(value.as_bool().unwrap()),
+        Kind::Int => Value::Integer(value.as_i64().unwrap()),
+        Kind::Uint => {
+            let n = value.as_u64().unwrap();
+            if n > 9223372036854775807 {
+                return fail(format("{} is too large for a TOML integer", n));
+            }
+            Value::Integer(n as i64)
+        }
+        Kind::Float => {
+            let n = value.as_f64().unwrap();
+            Value::Float(if info.size == 4 { float32_value(n as f32) } else { n })
+        }
+        Kind::Char => {
+            let mut text = String::new();
+            text.push_char(value.as_char().unwrap());
+            Value::String(text)
+        }
+        Kind::Str | Kind::String => Value::String(String::from(value.as_str().unwrap())),
+        Kind::Unit => return fail(String::from("`()` has no TOML form")),
+        Kind::Struct => {
+            if toml_flag(info.attrs, "transparent") && info.fields.len() == 1 {
+                return tree_of(value.field_at(0), next);
+            }
+            let mut table = Table::new();
+            fields_into(value, info.attrs, &mut table, next)?;
+            Value::Table(table)
+        }
+        Kind::Tuple | Kind::Array | Kind::List | Kind::Slice => {
+            let count = match value.kind() {
+                Kind::Tuple => value.fields().len(),
+                _ => value.len(),
+            };
+            let mut items: Vec<Value> = Vec::with_capacity(count);
+            let mut i = 0;
+            while i < count {
+                let item = match value.kind() {
+                    Kind::Tuple => value.field_at(i),
+                    _ => value.at(i),
+                };
+                match tree_of(item, next)? {
+                    Some(v) => items.push(v),
+                    None => return fail(String::from("an array cannot hold a missing value (`None`)")),
+                }
+                i += 1;
+            }
+            Value::Array(items)
+        }
+        Kind::Option => match value.some() {
+            Some(inner) => return tree_of(inner, next),
+            None => return Ok(None),
+        },
+        Kind::Map => {
+            // a map has no order of its own; sorted, the same map is always the same text, with
+            // integer keys in the order of their numbers
+            // (negative numbers first, the number's bits, the text, where its value is)
+            let mut keyed: Vec<(u8, u64, String, usize)> = Vec::new();
+            let mut values: Vec<Value> = Vec::new();
+            for entry in value.entries().iter() {
+                let key = key_text(entry.key)?;
+                let (class, number) = match entry.key.kind() {
+                    Kind::Int => {
+                        let n = entry.key.as_i64().unwrap();
+                        (if n < 0 { 0 } else { 1 }, n as u64)
+                    }
+                    Kind::Uint => (1, entry.key.as_u64().unwrap()),
+                    _ => (1, 0),
+                };
+                match tree_of(entry.value, next)? {
+                    Some(v) => {
+                        keyed.push((class, number, key, values.len()));
+                        values.push(v);
+                    }
+                    None => {}
+                }
+            }
+            keyed.sort();
+            let mut table = Table::new();
+            for k in keyed.iter() {
+                table.insert(k._2.as_str(), values[k._3].clone());
+            }
+            Value::Table(table)
+        }
+        Kind::Enum => variant_tree(value, next)?,
+        Kind::Ref => return tree_of(value.deref(), next),
+        Kind::Pointer | Kind::Opaque => return fail(format("a `{}` cannot be written as TOML", info.name)),
+    };
+    Ok(Some(out))
+}
+
+/// The fields of a struct or of a record variant as keys of `table`.
+fn fields_into(value: Ref, owner: [reflect::Attr], table: &mut Table, depth: usize) -> Result<(), Error> {
+    let fields = value.fields();
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        i += 1;
+        if toml_flag(field.attrs, "skip") {
+            continue;
+        }
+        let item = value.field_at(i - 1);
+        if toml_flag(field.attrs, "skip_empty") && is_empty(item) {
+            continue;
+        }
+        let tree = match tree_of(item, depth)? {
+            Some(tree) => tree,
+            None => continue,
+        };
+        if toml_flag(field.attrs, "flatten") {
+            match tree {
+                Value::Table(inner) => {
+                    for e in inner.entries().iter() {
+                        table.insert(e.key.as_str(), e.value.clone());
+                    }
+                }
+                _ => return fail(format("field `{}` is `flatten`, but a `{}` is not a table", field.name, field.ty.name)),
+            }
+            continue;
+        }
+        let name = text_name(field.name, field.attrs, owner);
+        table.insert(name.as_str(), tree);
+    }
+    Ok(())
+}
+
+fn is_empty(value: Ref) -> bool {
+    match value.kind() {
+        Kind::List | Kind::Map | Kind::Slice => value.len() == 0,
+        Kind::Str | Kind::String => value.as_str().unwrap().len() == 0,
+        Kind::Option => value.some().is_none(),
+        _ => false,
+    }
+}
+
+fn key_text(key: Ref) -> Result<String, Error> {
+    match key.kind() {
+        Kind::Str | Kind::String => Ok(String::from(key.as_str().unwrap())),
+        Kind::Int => Ok(format("{}", key.as_i64().unwrap())),
+        Kind::Uint => Ok(format("{}", key.as_u64().unwrap())),
+        Kind::Char => {
+            let mut text = String::new();
+            text.push_char(key.as_char().unwrap());
+            Ok(text)
+        }
+        Kind::Enum => {
+            let variant = key.variant().unwrap();
+            match variant.kind {
+                VariantKind::Unit => Ok(text_name(variant.name, variant.attrs, key.info().attrs)),
+                _ => fail(format("only a variant without fields can be the key of a table, not `{}`", variant.name)),
+            }
+        }
+        _ => fail(format("a `{}` cannot be the key of a TOML table", key.info().name)),
+    }
+}
+
+fn variant_tree(value: Ref, depth: usize) -> Result<Value, Error> {
+    let info = value.info();
+    let variant = value.variant().unwrap();
+    let name = text_name(variant.name, variant.attrs, info.attrs);
+    // the variant's fields alone: nothing for a unit variant
+    let fields: Option<Value> = match variant.kind {
+        VariantKind::Unit => None,
+        VariantKind::Tuple => {
+            if variant.fields.len() == 1 {
+                tree_of(value.field_at(0), depth)?
+            } else {
+                let mut items: Vec<Value> = Vec::new();
+                let mut i = 0;
+                while i < variant.fields.len() {
+                    match tree_of(value.field_at(i), depth)? {
+                        Some(v) => items.push(v),
+                        None => return fail(String::from("an array cannot hold a missing value (`None`)")),
+                    }
+                    i += 1;
+                }
+                Some(Value::Array(items))
+            }
+        }
+        VariantKind::Record => {
+            let mut table = Table::new();
+            fields_into(value, variant.attrs, &mut table, depth)?;
+            Some(Value::Table(table))
+        }
+    };
+    match toml_arg(info.attrs, "tag") {
+        Some(tag) => {
+            let mut table = Table::new();
+            table.insert(tag, Value::String(name));
+            match fields {
+                Some(Value::Table(inner)) => {
+                    for e in inner.entries().iter() {
+                        table.insert(e.key.as_str(), e.value.clone());
+                    }
+                }
+                Some(_) => {
+                    let why = "only a variant whose fields make a table can be tagged";
+                    return fail(format("`{}::{}`: {}", info.name, variant.name, why));
+                }
+                None => {}
+            }
+            return Ok(Value::Table(table));
+        }
+        None => {}
+    }
+    if toml_flag(info.attrs, "untagged") {
+        return match fields {
+            Some(v) => Ok(v),
+            None => Ok(Value::String(name)),
+        };
+    }
+    match fields {
+        Some(v) => {
+            let mut table = Table::new();
+            table.insert(name.as_str(), v);
+            Ok(Value::Table(table))
+        }
+        None => Ok(Value::String(name)),
+    }
+}
+
+// --- reading -----------------------------------------------------------------------------------
+
+/// Read a `T` from TOML text.
+///
+/// ```
+/// use core::toml;
+/// use core::reflect;
+///
+/// #[reflect]
+/// struct Window { width: i32, title: String }
+///
+/// let window: Window = toml::from_str("width = 800\ntitle = \"Zacisze\"").unwrap();
+/// assert(window.width == 800);
+/// ```
+pub fn from_str<T>(text: str) -> Result<T, Error> {
+    let value = read(text, type_info::<T>())?;
+    take_value::<T>(value)
+}
+
+/// Read a `T` from a TOML [Value] already parsed.
+pub fn from_value<T>(value: &Value) -> Result<T, Error> {
+    let made = read_value(value, type_info::<T>())?;
+    take_value::<T>(made)
+}
+
+fn take_value<T>(value: reflect::Value) -> Result<T, Error> {
+    match value.take::<T>() {
+        Ok(v) => Ok(v),
+        Err(other) => fail(format("read a `{}` where a different type was asked for", other.info().name)),
+    }
+}
+
+/// Read a value of the described type from a TOML document.
+pub fn read(text: str, info: &TypeInfo) -> Result<reflect::Value, Error> {
+    let table = parse(text)?;
+    read_value(&Value::Table(table), info)
+}
+
+/// A value of the described type made from a TOML [Value].
+pub fn read_value(value: &Value, info: &TypeInfo) -> Result<reflect::Value, Error> {
+    reflected(value, info, "")
+}
+
+/// The failure of reading the key at `path` (empty for the whole document).
+fn at_path<T>(path: str, message: String) -> Result<T, Error> {
+    if path.len() == 0 { fail(message) } else { fail(format("{}: {}", path, message)) }
+}
+
+fn built<T>(result: Result<T, reflect::Error>, path: str) -> Result<T, Error> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => at_path(path, e.message()),
+    }
+}
+
+fn join(path: str, key: str) -> String {
+    if path.len() == 0 { String::from(key) } else { format("{}.{}", path, key) }
+}
+
+fn mismatch<T>(path: str, info: &TypeInfo, value: &Value) -> Result<T, Error> {
+    let article = match value {
+        Value::Integer(_) | Value::Array(_) => "an",
+        _ => "a",
+    };
+    at_path(path, format("expected `{}`, found {} {}", info.name, article, value.type_name()))
+}
+
+fn reflected(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+    match info.kind {
+        Kind::Bool => match value {
+            Value::Boolean(b) => built(reflect::Value::from_bool(info, *b), path),
+            _ => mismatch(path, info, value),
+        },
+        Kind::Int => match value {
+            Value::Integer(n) => built(reflect::Value::from_i64(info, *n), path),
+            _ => mismatch(path, info, value),
+        },
+        Kind::Uint => match value {
+            Value::Integer(n) => {
+                if *n < 0 {
+                    return at_path(path, format("{} is negative, which a `{}` cannot be", *n, info.name));
+                }
+                built(reflect::Value::from_u64(info, *n as u64), path)
+            }
+            _ => mismatch(path, info, value),
+        },
+        Kind::Float => match value.as_float() {
+            Some(n) => {
+                if info.size == 4 && n == n && n - n == 0.0 && (n > f32::MAX as f64 || n < -(f32::MAX as f64)) {
+                    return at_path(path, format("{} does not fit in an `f32`", n));
+                }
+                let stored = if info.size == 4 { (n as f32) as f64 } else { n };
+                built(reflect::Value::from_f64(info, stored), path)
+            }
+            None => mismatch(path, info, value),
+        },
+        Kind::Char => match value {
+            Value::String(s) => {
+                let chars = s.as_str().chars().collect::<Vec<_>>();
+                if chars.len() != 1 {
+                    return at_path(path, String::from("expected a string of one character"));
+                }
+                built(reflect::Value::from_char(info, chars[0]), path)
+            }
+            _ => mismatch(path, info, value),
+        },
+        Kind::String => match value {
+            Value::String(s) => Ok(reflect::Value::of(s.clone())),
+            Value::Datetime(s) => Ok(reflect::Value::of(s.clone())),
+            _ => mismatch(path, info, value),
+        },
+        Kind::Struct => {
+            if toml_flag(info.attrs, "transparent") && info.fields.len() == 1 {
+                let mut builder = built(Builder::new(info), path)?;
+                let inner = reflected(value, info.fields[0].ty, path)?;
+                built(builder.set(0, inner), path)?;
+                return built(builder.finish(), path);
+            }
+            let table = match value {
+                Value::Table(t) => t,
+                _ => return mismatch(path, info, value),
+            };
+            let mut builder = built(Builder::new(info), path)?;
+            let mut used: Vec<bool> = Vec::new();
+            for _ in table.entries().iter() {
+                used.push(false);
+            }
+            fill_fields(table, &mut used, &mut builder, info, info.attrs, info.name, path)?;
+            if toml_flag(info.attrs, "deny_unknown_fields") {
+                deny_unknown(table, used.as_slice(), info.name, path)?;
+            }
+            built(builder.finish(), path)
+        }
+        Kind::Tuple | Kind::Array => {
+            let items = match value {
+                Value::Array(items) => items,
+                _ => return mismatch(path, info, value),
+            };
+            let mut builder = built(Builder::new(info), path)?;
+            if items.len() != builder.len() {
+                return at_path(path, format("expected {} elements, found {}", builder.len(), items.len()));
+            }
+            let mut i = 0;
+            while i < items.len() {
+                let inner = reflected(&items[i], builder.info_of(i), format("{}[{}]", path, i).as_str())?;
+                built(builder.set(i, inner), path)?;
+                i += 1;
+            }
+            built(builder.finish(), path)
+        }
+        Kind::List => {
+            let items = match value {
+                Value::Array(items) => items,
+                _ => return mismatch(path, info, value),
+            };
+            let mut list = built(reflect::Value::list(info), path)?;
+            let mut i = 0;
+            while i < items.len() {
+                let inner = reflected(&items[i], info.args[0], format("{}[{}]", path, i).as_str())?;
+                built(list.as_mut().push(inner), path)?;
+                i += 1;
+            }
+            Ok(list)
+        }
+        Kind::Option => {
+            let inner = reflected(value, info.args[0], path)?;
+            built(reflect::Value::some(info, inner), path)
+        }
+        Kind::Map => {
+            let table = match value {
+                Value::Table(t) => t,
+                _ => return mismatch(path, info, value),
+            };
+            let mut map = built(reflect::Value::map(info), path)?;
+            for e in table.entries().iter() {
+                let inner_path = join(path, e.key.as_str());
+                let key = key_value(e.key.as_str(), info.args[0], inner_path.as_str())?;
+                let inner = reflected(&e.value, info.args[1], inner_path.as_str())?;
+                built(map.as_mut().insert(key, inner), inner_path.as_str())?;
+            }
+            Ok(map)
+        }
+        Kind::Enum => variant_value(value, info, path),
+        Kind::Unit | Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
+            at_path(path, format("a `{}` cannot be read from TOML", info.name))
+        }
+    }
+}
+
+/// The key of a map, from the key of a table.
+fn key_value(text: str, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+    match info.kind {
+        Kind::String => Ok(reflect::Value::of(String::from(text))),
+        Kind::Int => match text.parse_int() {
+            Ok(n) => built(reflect::Value::from_i64(info, n), path),
+            Err(_) => at_path(path, format("the key is not a `{}`", info.name)),
+        },
+        Kind::Uint => match text.parse_uint() {
+            Ok(n) => built(reflect::Value::from_u64(info, n), path),
+            Err(_) => at_path(path, format("the key is not a `{}`", info.name)),
+        },
+        Kind::Char | Kind::Enum => reflected(&Value::String(String::from(text)), info, path),
+        _ => at_path(path, format("a `{}` cannot be the key of a TOML table", info.name)),
+    }
+}
+
+/// The fields of `builder` (the struct or variant `owner`, named `name`) from the keys of
+/// `table`, marking in `used` the keys taken. Fields the table does not have get their
+/// defaults.
+fn fill_fields(
+    table: &Table,
+    used: &mut Vec<bool>,
+    builder: &mut Builder,
+    owner: &TypeInfo,
+    owner_attrs: [reflect::Attr],
+    name: str,
+    path: str,
+) -> Result<(), Error> {
+    let fields = builder.fields();
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        if toml_flag(field.attrs, "skip") {
+            i += 1;
+            continue;
+        }
+        if toml_flag(field.attrs, "flatten") {
+            let inner = flattened(table, used, field.ty, path)?;
+            built(builder.set(i, inner), path)?;
+            i += 1;
+            continue;
+        }
+        let key = text_name(field.name, field.attrs, owner_attrs);
+        let mut j = 0;
+        while j < table.entries().len() {
+            let e = &table.entries()[j];
+            if e.key.as_str() == key.as_str() {
+                used[j] = true;
+                let inner = reflected(&e.value, field.ty, join(path, key.as_str()).as_str())?;
+                built(builder.set(i, inner), path)?;
+                break;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    fill_missing(builder, owner, name, path)
+}
+
+/// A `flatten` field: a struct made from the keys of the table around it.
+fn flattened(table: &Table, used: &mut Vec<bool>, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+    match info.kind {
+        Kind::Struct => {
+            let mut builder = built(Builder::new(info), path)?;
+            fill_fields(table, used, &mut builder, info, info.attrs, info.name, path)?;
+            built(builder.finish(), path)
+        }
+        Kind::Map => {
+            // the keys nothing else took
+            let mut rest = Table::new();
+            let mut j = 0;
+            while j < table.entries().len() {
+                if !used[j] {
+                    let e = &table.entries()[j];
+                    rest.insert(e.key.as_str(), e.value.clone());
+                    used[j] = true;
+                }
+                j += 1;
+            }
+            reflected(&Value::Table(rest), info, path)
+        }
+        _ => at_path(path, format("a `flatten` field must be a struct or a map, not a `{}`", info.name)),
+    }
+}
+
+fn deny_unknown(table: &Table, used: [bool], name: str, path: str) -> Result<(), Error> {
+    let mut j = 0;
+    while j < table.entries().len() {
+        if !used[j] {
+            let key = table.entries()[j].key.as_str();
+            return at_path(path, format("`{}` has no field `{}`", name, key));
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+/// The value a missing field gets from its `#[default]`, if it has one.
+fn field_default(field: Field, path: str) -> Result<Option<reflect::Value>, Error> {
+    let attr = match field.attr("default") {
+        Some(attr) => attr,
+        None => return Ok(None),
+    };
+    if attr.args.len() == 0 {
+        if !field.ty.has_default() {
+            let why = format("`{}` does not implement `Default`", field.ty.name);
+            return at_path(path, format("field `{}` is `#[default]`, but {}", field.name, why));
+        }
+        return Ok(Some(built(reflect::Value::default_of(field.ty), path)?));
+    }
+    let arg = attr.args[0];
+    let text = if arg.value.is_empty() { arg.key } else { arg.value };
+    match field.ty.kind {
+        Kind::String => return Ok(Some(reflect::Value::of(String::from(text)))),
+        _ => {}
+    }
+    let what = format("the default `{}` of field `{}`", text, field.name);
+    let value = match parse_value(text) {
+        Ok(v) => v,
+        // `#[default(Medium)]`: a bare name is the name of a variant
+        Err(_) => Value::String(String::from(text)),
+    };
+    match reflected(&value, field.ty, "") {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => at_path(path, format("{} is not a `{}`: {}", what, field.ty.name, e.message)),
+    }
+}
+
+/// Give the fields the table left out what their attributes or their type say.
+fn fill_missing(builder: &mut Builder, owner: &TypeInfo, name: str, path: str) -> Result<(), Error> {
+    let fields = builder.fields();
+    let whole_default = match owner.kind {
+        Kind::Struct => owner.attr("default").is_some(),
+        _ => false,
+    };
+    let mut whole: Option<reflect::Value> = None;
+    let mut i = 0;
+    while i < fields.len() {
+        if builder.is_set(i) {
+            i += 1;
+            continue;
+        }
+        let field = fields[i];
+        let value = match field_default(field, path)? {
+            Some(value) => value,
+            None => {
+                if whole_default {
+                    if whole.is_none() {
+                        if !owner.has_default() {
+                            let why = format("`{}` does not implement `Default`", owner.name);
+                            return at_path(path, format("`{}` is `#[default]`, but {}", owner.name, why));
+                        }
+                        whole = Some(built(reflect::Value::default_of(owner), path)?);
+                    }
+                    let copy = match &whole {
+                        Some(made) => made.as_ref().field_at(i).to_value(),
+                        None => None,
+                    };
+                    match copy {
+                        Some(value) => value,
+                        None => {
+                            let why = format("a `{}` cannot be copied", field.ty.name);
+                            return at_path(path, format("missing field `{}` of `{}`: {}", field.name, name, why));
+                        }
+                    }
+                } else if toml_flag(field.attrs, "skip") && field.ty.has_default() {
+                    built(reflect::Value::default_of(field.ty), path)?
+                } else {
+                    match field.ty.kind {
+                        Kind::Option => built(reflect::Value::none(field.ty), path)?,
+                        _ => {
+                            let shown = text_name(field.name, field.attrs, owner.attrs);
+                            return at_path(path, format("missing field `{}` of `{}`", shown, name));
+                        }
+                    }
+                }
+            }
+        };
+        built(builder.set(i, value), path)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The variant whose name in the text is `name`.
+fn find_variant(info: &TypeInfo, name: str) -> Option<Variant> {
+    for variant in info.variants {
+        if text_name(variant.name, variant.attrs, info.attrs).as_str() == name {
+            return Some(variant);
+        }
+    }
+    None
+}
+
+fn variant_value(value: &Value, info: &TypeInfo, path: str) -> Result<reflect::Value, Error> {
+    match toml_arg(info.attrs, "tag") {
+        Some(tag) => return tagged_variant(value, info, tag, path),
+        None => {}
+    }
+    if toml_flag(info.attrs, "untagged") {
+        for variant in info.variants {
+            match variant_from_fields(value, info, variant, path) {
+                Ok(v) => return Ok(v),
+                Err(_) => {}
+            }
+        }
+        return at_path(path, format("the {} fits no variant of `{}`", value.type_name(), info.name));
+    }
+    match value {
+        Value::String(name) => {
+            let variant = match find_variant(info, name.as_str()) {
+                Some(v) => v,
+                None => return at_path(path, format("`{}` has no variant `{}`", info.name, name)),
+            };
+            match variant.kind {
+                VariantKind::Unit => built(built(Builder::variant(info, variant.name), path)?.finish(), path),
+                _ => at_path(path, format("variant `{}` has fields: write `{{ {} = .. }}`", name, name)),
+            }
+        }
+        Value::Table(table) => {
+            if table.len() != 1 {
+                return at_path(path, format("expected a table with one key, the name of a variant of `{}`", info.name));
+            }
+            let e = &table.entries()[0];
+            let variant = match find_variant(info, e.key.as_str()) {
+                Some(v) => v,
+                None => return at_path(path, format("`{}` has no variant `{}`", info.name, e.key)),
+            };
+            variant_from_fields(&e.value, info, variant, join(path, e.key.as_str()).as_str())
+        }
+        _ => mismatch(path, info, value),
+    }
+}
+
+/// A variant from the value its fields are written as: a string (its name) for a unit
+/// variant, the field itself for a tuple variant of one field, an array for one of more, a
+/// table for a record variant.
+fn variant_from_fields(value: &Value, info: &TypeInfo, variant: Variant, path: str) -> Result<reflect::Value, Error> {
+    let mut builder = built(Builder::variant(info, variant.name), path)?;
+    match variant.kind {
+        VariantKind::Unit => match value {
+            Value::String(s) => {
+                if s.as_str() != text_name(variant.name, variant.attrs, info.attrs).as_str() {
+                    return at_path(path, format("expected `{}`", variant.name));
+                }
+            }
+            Value::Table(t) => {
+                if !t.is_empty() {
+                    return at_path(path, format("variant `{}` has no fields", variant.name));
+                }
+            }
+            _ => return at_path(path, format("variant `{}` has no fields", variant.name)),
+        },
+        VariantKind::Tuple => {
+            if variant.fields.len() == 1 {
+                let inner = reflected(value, variant.fields[0].ty, path)?;
+                built(builder.set(0, inner), path)?;
+            } else {
+                let items = match value {
+                    Value::Array(items) => items,
+                    _ => return at_path(path, format("variant `{}` is written as an array", variant.name)),
+                };
+                if items.len() != variant.fields.len() {
+                    return at_path(path, format("expected {} elements, found {}", variant.fields.len(), items.len()));
+                }
+                let mut i = 0;
+                while i < items.len() {
+                    let inner = reflected(&items[i], variant.fields[i].ty, format("{}[{}]", path, i).as_str())?;
+                    built(builder.set(i, inner), path)?;
+                    i += 1;
+                }
+            }
+        }
+        VariantKind::Record => {
+            let table = match value {
+                Value::Table(t) => t,
+                _ => return at_path(path, format("variant `{}` is written as a table", variant.name)),
+            };
+            let mut used: Vec<bool> = Vec::new();
+            for _ in table.entries().iter() {
+                used.push(false);
+            }
+            fill_fields(table, &mut used, &mut builder, info, variant.attrs, variant.name, path)?;
+            if toml_flag(info.attrs, "deny_unknown_fields") {
+                deny_unknown(table, used.as_slice(), variant.name, path)?;
+            }
+        }
+    }
+    built(builder.finish(), path)
+}
+
+fn tagged_variant(value: &Value, info: &TypeInfo, tag: str, path: str) -> Result<reflect::Value, Error> {
+    let table = match value {
+        Value::Table(t) => t,
+        _ => return mismatch(path, info, value),
+    };
+    let name = match table.get(tag) {
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return at_path(path, format("`{}` must be the name of a variant", tag)),
+        None => return at_path(path, format("missing `{}`, the variant of `{}`", tag, info.name)),
+    };
+    let variant = match find_variant(info, name) {
+        Some(v) => v,
+        None => return at_path(path, format("`{}` has no variant `{}`", info.name, name)),
+    };
+    let mut rest = Table::new();
+    for e in table.entries().iter() {
+        if e.key.as_str() != tag {
+            rest.insert(e.key.as_str(), e.value.clone());
+        }
+    }
+    match variant.kind {
+        VariantKind::Unit => {
+            if toml_flag(info.attrs, "deny_unknown_fields") && !rest.is_empty() {
+                return at_path(path, format("variant `{}` has no fields", name));
+            }
+            built(built(Builder::variant(info, variant.name), path)?.finish(), path)
+        }
+        VariantKind::Tuple => {
+            if variant.fields.len() != 1 {
+                return at_path(path, format("variant `{}` of a tagged enum must have one field, or named fields", name));
+            }
+            let mut builder = built(Builder::variant(info, variant.name), path)?;
+            let inner = reflected(&Value::Table(rest), variant.fields[0].ty, path)?;
+            built(builder.set(0, inner), path)?;
+            built(builder.finish(), path)
+        }
+        VariantKind::Record => variant_from_fields(&Value::Table(rest), info, variant, path),
+    }
+}
+
+// --- reading into a value ----------------------------------------------------------------------
+
+/// Read TOML text into a value that is already there, changing only what the text mentions.
+///
+/// The keys of a table go into the fields of the same names, into a struct field by field, so
+/// a field the text leaves out keeps what it holds and a key the value has no field for is
+/// skipped. Anything else is read whole and replaces what was there. A key whose value does
+/// not fit its field leaves the field as it was; what is returned says which, as `key: why`.
+/// Text that is not TOML is an error.
+pub fn read_into(text: str, target: Mut) -> Result<Vec<String>, Error> {
+    let table = parse(text)?;
+    let mut skipped: Vec<String> = Vec::new();
+    match target.kind() {
+        Kind::Struct => {}
+        _ => return fail(format("a TOML document is a table, which a `{}` is not", target.info().name)),
+    }
+    into(target, &Value::Table(table), "", &mut skipped)?;
+    Ok(skipped)
+}
+
+fn into(target: Mut, value: &Value, path: str, skipped: &mut Vec<String>) -> Result<(), Error> {
+    let info = target.info();
+    let table = match (target.kind(), value) {
+        (Kind::Struct, Value::Table(t)) => {
+            if toml_flag(info.attrs, "transparent") {
+                let made = reflected(value, info, path)?;
+                return built(target.set(made), path);
+            }
+            t
+        }
+        _ => {
+            let made = reflected(value, info, path)?;
+            return built(target.set(made), path);
+        }
+    };
+    let fields = info.fields;
+    for e in table.entries().iter() {
+        let mut found = fields.len();
+        let mut i = 0;
+        while i < fields.len() {
+            let f = fields[i];
+            let usable = !toml_flag(f.attrs, "skip") && !toml_flag(f.attrs, "flatten");
+            if usable && text_name(f.name, f.attrs, info.attrs).as_str() == e.key.as_str() {
+                found = i;
+            }
+            i += 1;
+        }
+        if found == fields.len() {
+            continue;
+        }
+        let inner = join(path, e.key.as_str());
+        match into(target.field_at(found), &e.value, inner.as_str(), skipped) {
+            Ok(_) => {}
+            Err(err) => skipped.push(format("{}", err)),
+        }
+    }
+    // a flattened struct takes the keys it has fields for from the same table
+    let mut i = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        if toml_flag(f.attrs, "flatten") && !toml_flag(f.attrs, "skip") {
+            match f.ty.kind {
+                Kind::Struct => into(target.field_at(i), value, path, skipped)?,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}

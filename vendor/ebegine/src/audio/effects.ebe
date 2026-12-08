@@ -1,0 +1,741 @@
+// The effects a bus of the mixer's graph runs its sound through: a reverb, a low-pass
+// filter and a limiter. Each works on interleaved floats, so a game can run them on
+// samples of its own too.
+
+/// Freeverb's numbers, from Jezar's public domain original.
+const COMBS: usize = 8;
+const ALLPASSES: usize = 4;
+const FIXED_GAIN: f32 = 0.015;
+const SCALE_WET: f32 = 3.0;
+const SCALE_DRY: f32 = 2.0;
+const SCALE_DAMP: f32 = 0.4;
+const SCALE_ROOM: f32 = 0.28;
+const OFFSET_ROOM: f32 = 0.7;
+const STEREO_SPREAD: usize = 23;
+const COMB_TUNING: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+const ALLPASS_TUNING: [usize; 4] = [556, 441, 341, 225];
+
+/// The most channels a filter keeps a state for; channels past these pass through.
+pub const MAX_CHANNELS: usize = 8;
+
+/// How a [Freeverb] sounds: the size of the room, how dark its walls are, how wide it is
+/// and how much of the reverberation and of the sound going in come out.
+#[copy]
+#[reflect]
+pub struct Reverb {
+    /// From 0 (a cupboard) to 1 (a cathedral): how long the tail rings.
+    pub room_size: f32,
+    /// From 0 to 1: how much the walls swallow the highs. Higher is darker.
+    pub damping: f32,
+    /// From 0 (mono) to 1: how wide the reverberation is.
+    pub width: f32,
+    /// How much reverberation comes out, from 0 to 1.
+    pub wet: f32,
+    /// How much of the sound going in comes out as it was, from 0 to 1.
+    pub dry: f32,
+}
+
+impl Reverb {
+    /// A middling room that gives reverberation only: what a send bus of a graph has, so
+    /// that the dry sound is heard once, through its own bus.
+    pub fn new() -> Reverb {
+        Reverb { room_size: 0.5, damping: 0.5, width: 1.0, wet: 1.0, dry: 0.0 }
+    }
+
+    /// A room of `room_size`, `damping` and `width`, giving reverberation only.
+    pub fn room(room_size: f32, damping: f32, width: f32) -> Reverb {
+        Reverb { room_size, damping, width, wet: 1.0, dry: 0.0 }
+    }
+
+    /// This reverb with `wet` reverberation and `dry` of the sound going in.
+    pub fn mix(self, wet: f32, dry: f32) -> Reverb {
+        Reverb { wet, dry, ..self }
+    }
+}
+
+/// Freeverb: Schroeder and Moorer's reverberator of eight comb filters and four all-pass
+/// filters a side, as Jezar wrote it, at any sample rate.
+pub struct Freeverb {
+    settings: Reverb,
+    rate: f32,
+    buffer: Vec<f32>,
+    comb_start: [usize; 16],
+    comb_len: [usize; 16],
+    comb_at: [usize; 16],
+    comb_store: [f32; 16],
+    pass_start: [usize; 8],
+    pass_len: [usize; 8],
+    pass_at: [usize; 8],
+    feedback: f32,
+    damp: f32,
+    wet1: f32,
+    wet2: f32,
+    dry: f32,
+}
+
+impl Freeverb {
+    /// A reverberator at `rate` frames a second, sounding as `settings` say, silent.
+    pub fn new(settings: Reverb, rate: f32) -> Freeverb {
+        let mut verb = Freeverb {
+            settings,
+            rate: 0.0,
+            buffer: Vec::new(),
+            comb_start: [0; 16],
+            comb_len: [1; 16],
+            comb_at: [0; 16],
+            comb_store: [0.0; 16],
+            pass_start: [0; 8],
+            pass_len: [1; 8],
+            pass_at: [0; 8],
+            feedback: 0.0,
+            damp: 0.0,
+            wet1: 0.0,
+            wet2: 0.0,
+            dry: 0.0,
+        };
+        verb.set_rate(rate);
+        verb.set(settings);
+        verb
+    }
+
+    /// How it sounds.
+    pub fn settings(&self) -> Reverb {
+        self.settings
+    }
+
+    /// Changes how it sounds, keeping the tail that rings now.
+    pub fn set(&mut self, settings: Reverb) {
+        self.settings = settings;
+        self.feedback = settings.room_size.clamp(0.0, 1.0) * SCALE_ROOM + OFFSET_ROOM;
+        self.damp = settings.damping.clamp(0.0, 1.0) * SCALE_DAMP;
+        let wet = settings.wet.max(0.0) * SCALE_WET;
+        let width = settings.width.clamp(0.0, 1.0);
+        self.wet1 = wet * (width * 0.5 + 0.5);
+        self.wet2 = wet * ((1.0 - width) * 0.5);
+        self.dry = settings.dry.max(0.0) * SCALE_DRY;
+    }
+
+    /// The frames a second it works at.
+    pub fn rate(&self) -> f32 {
+        self.rate
+    }
+
+    /// Works at `rate` frames a second from now: its delays are made again, silent.
+    pub fn set_rate(&mut self, rate: f32) {
+        let rate = rate.max(8000.0);
+        if rate == self.rate {
+            return;
+        }
+        self.rate = rate;
+        let scale = rate / 44100.0;
+        let mut total = 0;
+        for side in 0..2 {
+            for i in 0..COMBS {
+                let k = side * COMBS + i;
+                let len = ((((COMB_TUNING[i] + side * STEREO_SPREAD) as f32) * scale) as usize).max(1);
+                self.comb_start[k] = total;
+                self.comb_len[k] = len;
+                self.comb_at[k] = 0;
+                self.comb_store[k] = 0.0;
+                total += len;
+            }
+            for i in 0..ALLPASSES {
+                let k = side * ALLPASSES + i;
+                let len = ((((ALLPASS_TUNING[i] + side * STEREO_SPREAD) as f32) * scale) as usize).max(1);
+                self.pass_start[k] = total;
+                self.pass_len[k] = len;
+                self.pass_at[k] = 0;
+                total += len;
+            }
+        }
+        self.buffer.clear();
+        for _ in 0..total {
+            self.buffer.push(0.0);
+        }
+    }
+
+    /// Silences the tail.
+    pub fn clear(&mut self) {
+        for i in 0..self.buffer.len() {
+            self.buffer[i] = 0.0;
+        }
+        for k in 0..16 {
+            self.comb_store[k] = 0.0;
+        }
+    }
+
+    /// One frame: the left and right of what goes in, and of what comes out.
+    pub fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let input = (left + right) * FIXED_GAIN;
+        let mut out = [0.0, 0.0];
+        for side in 0..2 {
+            let mut sum: f32 = 0.0;
+            for i in 0..COMBS {
+                let k = side * COMBS + i;
+                let at = self.comb_start[k] + self.comb_at[k];
+                let output = self.buffer[at];
+                self.comb_store[k] = output * (1.0 - self.damp) + self.comb_store[k] * self.damp;
+                self.buffer[at] = input + self.comb_store[k] * self.feedback;
+                self.comb_at[k] += 1;
+                if self.comb_at[k] >= self.comb_len[k] {
+                    self.comb_at[k] = 0;
+                }
+                sum += output;
+            }
+            for i in 0..ALLPASSES {
+                let k = side * ALLPASSES + i;
+                let at = self.pass_start[k] + self.pass_at[k];
+                let held = self.buffer[at];
+                let output = held - sum;
+                self.buffer[at] = sum + held * 0.5;
+                self.pass_at[k] += 1;
+                if self.pass_at[k] >= self.pass_len[k] {
+                    self.pass_at[k] = 0;
+                }
+                sum = output;
+            }
+            out[side] = sum;
+        }
+        (out[0] * self.wet1 + out[1] * self.wet2 + left * self.dry, out[1] * self.wet1 + out[0] * self.wet2 + right * self.dry)
+    }
+
+    /// Runs `samples` of `channels` interleaved channels through it in place: the first two
+    /// channels are its left and right (one channel is both), and any others pass through.
+    pub fn process_buffer(&mut self, samples: [mut f32], channels: usize) {
+        if channels == 0 {
+            return;
+        }
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            let at = f * channels;
+            let left = samples[at];
+            let right = if channels > 1 { samples[at + 1] } else { left };
+            let (l, r) = self.process(left, right);
+            if channels > 1 {
+                samples[at] = l;
+                samples[at + 1] = r;
+            } else {
+                samples[at] = (l + r) * 0.5;
+            }
+        }
+    }
+}
+
+/// A low-pass filter of two poles (12 dB an octave): what is heard through a wall, under
+/// water or from far away. Its cutoff can move while it plays.
+#[copy]
+pub struct LowPass {
+    cutoff: f32,
+    rate: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 8],
+    z2: [f32; 8],
+}
+
+impl LowPass {
+    /// A filter that lets everything through until [LowPass::set] gives it a cutoff.
+    pub fn new() -> LowPass {
+        LowPass { cutoff: 0.0, rate: 0.0, b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: [0.0; 8], z2: [0.0; 8] }
+    }
+
+    /// The cutoff in hertz, 0 for none.
+    pub fn cutoff(&self) -> f32 {
+        self.cutoff
+    }
+
+    /// Whether it changes what goes through: it has a cutoff below the highest frequency
+    /// `rate` can carry.
+    pub fn is_active(&self) -> bool {
+        self.cutoff > 0.0 && self.rate > 0.0 && self.cutoff < self.rate * 0.45
+    }
+
+    /// Lets through what is below `cutoff` hertz at `rate` frames a second; a cutoff of 0, or
+    /// at or above half the rate, lets everything through.
+    pub fn set(&mut self, cutoff: f32, rate: f32) {
+        if cutoff == self.cutoff && rate == self.rate {
+            return;
+        }
+        let was = self.is_active();
+        self.cutoff = cutoff.max(0.0);
+        self.rate = rate;
+        if !self.is_active() {
+            return;
+        }
+        if !was {
+            self.z1 = [0.0; 8];
+            self.z2 = [0.0; 8];
+        }
+        let w = f32::TAU * self.cutoff / rate;
+        let (s, c) = (w.sin(), w.cos());
+        let alpha = s / (2.0 * 0.70710677);
+        let a0 = 1.0 + alpha;
+        self.b0 = (1.0 - c) * 0.5 / a0;
+        self.b1 = (1.0 - c) / a0;
+        self.b2 = self.b0;
+        self.a1 = -2.0 * c / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
+    /// Runs `samples` of `channels` interleaved channels through it in place.
+    pub fn process_buffer(&mut self, samples: [mut f32], channels: usize) {
+        if !self.is_active() || channels == 0 {
+            return;
+        }
+        let kept = channels.min(MAX_CHANNELS);
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            for ch in 0..kept {
+                let at = f * channels + ch;
+                let x = samples[at];
+                let y = self.b0 * x + self.z1[ch];
+                self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+                self.z2[ch] = self.b2 * x - self.a2 * y;
+                samples[at] = y;
+            }
+        }
+    }
+}
+
+/// How a [PeakLimiter] keeps a bus under a level.
+#[copy]
+#[reflect]
+pub struct Limiter {
+    /// The highest a sample may be, as a gain (1 is full scale).
+    pub ceiling: f32,
+    /// Seconds the gain takes to come back up after a peak.
+    pub release: f32,
+}
+
+impl Limiter {
+    /// A ceiling a little under full scale and a tenth of a second's release: what keeps a
+    /// master bus from clipping.
+    pub fn new() -> Limiter {
+        Limiter { ceiling: 0.98, release: 0.1 }
+    }
+}
+
+/// A limiter with an instant attack: no sample comes out above its ceiling, and the gain
+/// it took away comes back over its release.
+#[copy]
+pub struct PeakLimiter {
+    settings: Limiter,
+    envelope: f32,
+    least: f32,
+}
+
+impl PeakLimiter {
+    /// A limiter as `settings` say, at rest.
+    pub fn new(settings: Limiter) -> PeakLimiter {
+        PeakLimiter { settings, envelope: 0.0, least: 1.0 }
+    }
+
+    /// How it limits.
+    pub fn settings(&self) -> Limiter {
+        self.settings
+    }
+
+    /// Changes how it limits.
+    pub fn set(&mut self, settings: Limiter) {
+        self.settings = settings;
+    }
+
+    /// The least gain it gave since the last time this was asked, from 0 to 1: 1 when it
+    /// did not limit.
+    pub fn take_reduction(&mut self) -> f32 {
+        let least = self.least;
+        self.least = 1.0;
+        least
+    }
+
+    /// Runs `samples` of `channels` interleaved channels at `rate` frames a second through
+    /// it in place.
+    pub fn process_buffer(&mut self, samples: [mut f32], channels: usize, rate: f32) {
+        if channels == 0 {
+            return;
+        }
+        let ceiling = self.settings.ceiling.max(0.0001);
+        let fall = (-1.0 / (self.settings.release.max(0.0001) * rate.max(1.0))).exp();
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            let at = f * channels;
+            let mut peak: f32 = 0.0;
+            for ch in 0..channels {
+                peak = peak.max(samples[at + ch].abs());
+            }
+            self.envelope = peak.max(self.envelope * fall);
+            if self.envelope > ceiling {
+                let gain = ceiling / self.envelope;
+                self.least = self.least.min(gain);
+                for ch in 0..channels {
+                    samples[at + ch] = samples[at + ch] * gain;
+                }
+            }
+        }
+    }
+}
+
+/// The gain of `db` decibels: 0 dB is 1, -6 dB about a half.
+pub fn db_to_gain(db: f32) -> f32 {
+    (10.0 as f32).powf(db / 20.0)
+}
+
+/// The decibels of `gain`, very low for silence.
+pub fn gain_to_db(gain: f32) -> f32 {
+    20.0 * gain.max(0.000001).log10()
+}
+
+/// The gain of a volume slider at `value`, from 0 to 1, on a curve that sounds even: the
+/// cube of it, so a half way slider is about -18 dB, and 0 is silence.
+pub fn slider_gain(value: f32) -> f32 {
+    let v = value.clamp(0.0, 1.0);
+    v * v * v
+}
+
+/// Second-order biquad high-pass filter (12 dB/oct): removes low rumble below `cutoff` Hz.
+#[copy]
+pub struct HighPass {
+    cutoff: f32,
+    q: f32,
+    rate: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 8],
+    z2: [f32; 8],
+}
+
+impl HighPass {
+    /// Inactive high-pass filter (`cutoff == 0`).
+    pub fn new() -> HighPass {
+        HighPass { cutoff: 0.0, q: 0.70710677, rate: 0.0, b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: [0.0; 8], z2: [0.0; 8] }
+    }
+
+    /// Whether the filter is currently attenuating low frequencies.
+    pub fn is_active(&self) -> bool {
+        self.cutoff > 0.0 && self.rate > 0.0 && self.cutoff < self.rate * 0.49
+    }
+
+    /// Configures cutoff in Hz (0 disables) and Q factor (default ~0.707) at `rate` Hz.
+    pub fn set(&mut self, cutoff: f32, q: f32, rate: f32) {
+        let q_clamped = q.clamp(0.1, 20.0);
+        if cutoff == self.cutoff && q_clamped == self.q && rate == self.rate {
+            return;
+        }
+        let was = self.is_active();
+        self.cutoff = cutoff.max(0.0);
+        self.q = q_clamped;
+        self.rate = rate;
+        if !self.is_active() {
+            return;
+        }
+        if !was {
+            self.z1 = [0.0; 8];
+            self.z2 = [0.0; 8];
+        }
+        let w = f32::TAU * self.cutoff / rate;
+        let (s, c) = (w.sin(), w.cos());
+        let alpha = s / (2.0 * self.q);
+        let a0 = 1.0 + alpha;
+        self.b0 = (1.0 + c) * 0.5 / a0;
+        self.b1 = -(1.0 + c) / a0;
+        self.b2 = self.b0;
+        self.a1 = -2.0 * c / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
+    /// Runs interleaved `samples` of `channels` channels in place.
+    pub fn process_buffer(&mut self, samples: [mut f32], channels: usize) {
+        if !self.is_active() || channels == 0 {
+            return;
+        }
+        let kept = channels.min(MAX_CHANNELS);
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            for ch in 0..kept {
+                let at = f * channels + ch;
+                let x = samples[at];
+                let y = self.b0 * x + self.z1[ch];
+                self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+                self.z2[ch] = self.b2 * x - self.a2 * y;
+                samples[at] = y;
+            }
+        }
+    }
+}
+
+/// Second-order biquad band-pass filter (constant 0 dB peak gain at `center` Hz): radio,
+/// walkie-talkie, or telephone effects.
+#[copy]
+pub struct BandPass {
+    center: f32,
+    q: f32,
+    rate: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 8],
+    z2: [f32; 8],
+}
+
+impl BandPass {
+    /// Inactive band-pass filter (`center == 0`).
+    pub fn new() -> BandPass {
+        BandPass { center: 0.0, q: 1.0, rate: 0.0, b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: [0.0; 8], z2: [0.0; 8] }
+    }
+
+    /// Whether the filter is currently active.
+    pub fn is_active(&self) -> bool {
+        self.center > 0.0 && self.rate > 0.0 && self.center < self.rate * 0.49
+    }
+
+    /// Configures center frequency in Hz (0 disables) and bandwidth quality `q` at `rate` Hz.
+    pub fn set(&mut self, center: f32, q: f32, rate: f32) {
+        let q_clamped = q.clamp(0.1, 20.0);
+        if center == self.center && q_clamped == self.q && rate == self.rate {
+            return;
+        }
+        let was = self.is_active();
+        self.center = center.max(0.0);
+        self.q = q_clamped;
+        self.rate = rate;
+        if !self.is_active() {
+            return;
+        }
+        if !was {
+            self.z1 = [0.0; 8];
+            self.z2 = [0.0; 8];
+        }
+        let w = f32::TAU * self.center / rate;
+        let (s, c) = (w.sin(), w.cos());
+        let alpha = s / (2.0 * self.q);
+        let a0 = 1.0 + alpha;
+        self.b0 = alpha / a0;
+        self.b1 = 0.0;
+        self.b2 = -alpha / a0;
+        self.a1 = -2.0 * c / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
+    /// Runs interleaved `samples` of `channels` channels in place.
+    pub fn process_buffer(&mut self, samples: [mut f32], channels: usize) {
+        if !self.is_active() || channels == 0 {
+            return;
+        }
+        let kept = channels.min(MAX_CHANNELS);
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            for ch in 0..kept {
+                let at = f * channels + ch;
+                let x = samples[at];
+                let y = self.b0 * x + self.z1[ch];
+                self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+                self.z2[ch] = self.b2 * x - self.a2 * y;
+                samples[at] = y;
+            }
+        }
+    }
+}
+
+/// Settings for a [StereoDelay] echo effect.
+#[copy]
+#[reflect]
+pub struct Delay {
+    /// Delay time in seconds (clamped to `0.001..2.0`).
+    pub seconds: f32,
+    /// Echo feedback amount (`0.0..0.95`).
+    pub feedback: f32,
+    /// Wet echo mix (`0.0..1.0`).
+    pub wet: f32,
+    /// Dry signal mix (`0.0..1.0`).
+    pub dry: f32,
+    /// When true on stereo buses, echoes alternate left and right channels.
+    pub ping_pong: bool,
+}
+
+impl Delay {
+    /// Slapback/echo preset: 250 ms, 35% feedback, 35% wet, 100% dry.
+    pub fn new(seconds: f32, feedback: f32, wet: f32) -> Delay {
+        Delay { seconds, feedback, wet, dry: 1.0, ping_pong: false }
+    }
+
+    /// Enables stereo ping-pong feedback.
+    pub fn with_ping_pong(self, ping_pong: bool) -> Delay {
+        Delay { ping_pong, ..self }
+    }
+}
+
+/// Stereo feedback / ping-pong delay line.
+pub struct StereoDelay {
+    settings: Delay,
+    rate: f32,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    pos: usize,
+}
+
+impl StereoDelay {
+    /// Creates a delay line at `rate` Hz.
+    pub fn new(settings: Delay, rate: f32) -> StereoDelay {
+        let mut d = StereoDelay { settings, rate: 0.0, left: Vec::new(), right: Vec::new(), pos: 0 };
+        d.set_rate(rate);
+        d
+    }
+
+    /// Current settings.
+    pub fn settings(&self) -> Delay {
+        self.settings
+    }
+
+    /// Updates delay settings (resizing the ring buffer if `seconds` changed).
+    pub fn set(&mut self, settings: Delay) {
+        let old_len = self.left.len();
+        self.settings = settings;
+        let want = ((self.settings.seconds.clamp(0.001, 2.0) * self.rate.max(1.0)).round() as usize).max(1);
+        if want != old_len {
+            self.resize(want);
+        }
+    }
+
+    /// Updates the sample rate.
+    pub fn set_rate(&mut self, rate: f32) {
+        let r = rate.max(1.0);
+        if r == self.rate && !self.left.is_empty() {
+            return;
+        }
+        self.rate = r;
+        let want = ((self.settings.seconds.clamp(0.001, 2.0) * r).round() as usize).max(1);
+        self.resize(want);
+    }
+
+    fn resize(&mut self, len: usize) {
+        self.left.clear();
+        self.right.clear();
+        for _ in 0..len {
+            self.left.push(0.0);
+            self.right.push(0.0);
+        }
+        self.pos = 0;
+    }
+
+    /// Processes interleaved `samples` of `channels` channels in place.
+    pub fn process_buffer(&mut self, samples: [mut f32], channels: usize) {
+        if channels == 0 || self.left.is_empty() {
+            return;
+        }
+        let len = self.left.len();
+        let fb = self.settings.feedback.clamp(0.0, 0.95);
+        let wet = self.settings.wet.clamp(0.0, 1.0);
+        let dry = self.settings.dry.clamp(0.0, 1.0);
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            let at = f * channels;
+            let dl = self.left[self.pos];
+            let dr = self.right[self.pos];
+            if channels == 1 {
+                let x = samples[at];
+                self.left[self.pos] = x + dl * fb;
+                samples[at] = x * dry + dl * wet;
+            } else {
+                let xl = samples[at];
+                let xr = samples[at + 1];
+                if self.settings.ping_pong {
+                    self.left[self.pos] = xl + dr * fb;
+                    self.right[self.pos] = xr + dl * fb;
+                } else {
+                    self.left[self.pos] = xl + dl * fb;
+                    self.right[self.pos] = xr + dr * fb;
+                }
+                samples[at] = xl * dry + dl * wet;
+                samples[at + 1] = xr * dry + dr * wet;
+            }
+            self.pos += 1;
+            if self.pos >= len {
+                self.pos = 0;
+            }
+        }
+    }
+}
+
+/// Settings for a bus [Compressor] (dynamic range compression).
+#[copy]
+#[reflect]
+pub struct CompressorSettings {
+    /// Level in dB above which gain reduction begins (e.g. `-12.0`).
+    pub threshold_db: f32,
+    /// Compression ratio above threshold (`1.0` none, `4.0` = 4:1, `20.0` near-limiter).
+    pub ratio: f32,
+    /// Attack time in seconds (e.g. `0.01`).
+    pub attack: f32,
+    /// Release time in seconds (e.g. `0.15`).
+    pub release: f32,
+    /// Post-compression makeup gain in dB (e.g. `0.0` or `3.0`).
+    pub makeup_db: f32,
+}
+
+impl CompressorSettings {
+    /// Standard bus compressor (`-12 dB`, `4:1`, 10 ms attack, 150 ms release).
+    pub fn new(threshold_db: f32, ratio: f32) -> CompressorSettings {
+        CompressorSettings { threshold_db, ratio, attack: 0.01, release: 0.15, makeup_db: 0.0 }
+    }
+}
+
+/// Feed-forward RMS/peak bus compressor with attack/release envelope and makeup gain.
+#[copy]
+pub struct Compressor {
+    settings: CompressorSettings,
+    envelope_db: f32,
+}
+
+impl Compressor {
+    /// Creates a compressor at rest.
+    pub fn new(settings: CompressorSettings) -> Compressor {
+        Compressor { settings, envelope_db: -96.0 }
+    }
+
+    /// Current settings.
+    pub fn settings(&self) -> CompressorSettings {
+        self.settings
+    }
+
+    /// Updates settings without resetting the envelope.
+    pub fn set(&mut self, settings: CompressorSettings) {
+        self.settings = settings;
+    }
+
+    /// Processes interleaved `samples` of `channels` channels at `rate` Hz in place.
+    pub fn process_buffer(&mut self, samples: [mut f32], channels: usize, rate: f32) {
+        if channels == 0 {
+            return;
+        }
+        let r = rate.max(1.0);
+        let ratio = self.settings.ratio.max(1.0);
+        let atk = (-1.0 / (self.settings.attack.max(0.0005) * r)).exp();
+        let rel = (-1.0 / (self.settings.release.max(0.001) * r)).exp();
+        let makeup = db_to_gain(self.settings.makeup_db);
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            let at = f * channels;
+            let mut peak = 0.0f32;
+            for ch in 0..channels {
+                peak = peak.max(samples[at + ch].abs());
+            }
+            let level_db = gain_to_db(peak);
+            let coeff = if level_db > self.envelope_db { atk } else { rel };
+            self.envelope_db = level_db + coeff * (self.envelope_db - level_db);
+            let over = self.envelope_db - self.settings.threshold_db;
+            let reduction_db = if over > 0.0 { over * (1.0 - 1.0 / ratio) } else { 0.0 };
+            let gain = db_to_gain(-reduction_db) * makeup;
+            for ch in 0..channels {
+                samples[at + ch] = samples[at + ch] * gain;
+            }
+        }
+    }
+}

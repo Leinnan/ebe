@@ -1,0 +1,417 @@
+//! Bytes for the wire: a [Writer] that appends numbers, text and quantized values to a
+//! buffer, and a [Reader] that takes them back out and fails, rather than panicking, on a
+//! message that is short or malformed, as one from the network may be.
+
+/// Why a [Reader] could not read what was asked of it.
+pub enum CodecError {
+    /// The bytes ended before the value did.
+    Truncated,
+    /// The bytes do not hold a value of the kind asked for.
+    Invalid(String),
+}
+
+impl Fmt for CodecError {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            CodecError::Truncated => out.push_str("the message ended too soon"),
+            CodecError::Invalid(why) => out.push_str(why.as_str()),
+        }
+    }
+}
+
+/// Appends values to a buffer of bytes, little-endian.
+///
+/// ```
+/// let mut w = Writer::new();
+/// w.write_u16(7);
+/// w.write_ranged(0.25, -1.0, 1.0, 16);
+/// let mut r = Reader::new(w.bytes());
+/// assert_eq(r.read_u16(), Ok(7));
+/// ```
+pub struct Writer {
+    buffer: Vec<u8>,
+}
+
+impl Writer {
+    /// An empty writer.
+    pub fn new() -> Writer {
+        Writer { buffer: Vec::new() }
+    }
+
+    /// An empty writer with room for `capacity` bytes.
+    pub fn with_capacity(capacity: usize) -> Writer {
+        Writer { buffer: Vec::with_capacity(capacity) }
+    }
+
+    /// How many bytes are written.
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Whether nothing is written.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// The bytes written so far.
+    pub fn bytes(&self) -> [u8] {
+        self.buffer.as_slice()
+    }
+
+    /// The bytes written, given up.
+    pub fn into_bytes(self) -> Vec<u8> {
+        let Writer { buffer } = self;
+        buffer
+    }
+
+    /// Forget what was written, keeping the room.
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+    }
+
+    /// A byte.
+    pub fn write_u8(&mut self, v: u8) {
+        self.buffer.push(v);
+    }
+
+    /// Two bytes.
+    pub fn write_u16(&mut self, v: u16) {
+        self.buffer.extend_from_slice(v.to_le_bytes().as_slice());
+    }
+
+    /// Four bytes.
+    pub fn write_u32(&mut self, v: u32) {
+        self.buffer.extend_from_slice(v.to_le_bytes().as_slice());
+    }
+
+    /// Eight bytes.
+    pub fn write_u64(&mut self, v: u64) {
+        self.buffer.extend_from_slice(v.to_le_bytes().as_slice());
+    }
+
+    /// A signed byte.
+    pub fn write_i8(&mut self, v: i8) {
+        self.write_u8(v as u8);
+    }
+
+    /// Two bytes, signed.
+    pub fn write_i16(&mut self, v: i16) {
+        self.write_u16(v as u16);
+    }
+
+    /// Four bytes, signed.
+    pub fn write_i32(&mut self, v: i32) {
+        self.write_u32(v as u32);
+    }
+
+    /// Eight bytes, signed.
+    pub fn write_i64(&mut self, v: i64) {
+        self.write_u64(v as u64);
+    }
+
+    /// An `f32`, exactly: its four bytes.
+    pub fn write_f32(&mut self, v: f32) {
+        self.write_u32(v.to_bits());
+    }
+
+    /// An `f64`, exactly: its eight bytes.
+    pub fn write_f64(&mut self, v: f64) {
+        self.write_u64(v.to_bits());
+    }
+
+    /// A byte, 1 or 0.
+    pub fn write_bool(&mut self, v: bool) {
+        self.write_u8(if v { 1 } else { 0 });
+    }
+
+    /// An unsigned number in as few bytes as it needs: seven bits a byte, the high bit set
+    /// on all but the last (LEB128). Numbers below 128 take one byte.
+    pub fn write_varint(&mut self, v: u64) {
+        let mut rest = v;
+        while rest >= 0x80 {
+            self.write_u8(((rest & 0x7f) | 0x80) as u8);
+            rest = rest >> 7;
+        }
+        self.write_u8(rest as u8);
+    }
+
+    /// A signed number in as few bytes as it needs: small negative numbers are short too
+    /// (zigzag, then [Writer::write_varint]).
+    pub fn write_varint_signed(&mut self, v: i64) {
+        self.write_varint(((v << 1) ^ (v >> 63)) as u64);
+    }
+
+    /// Bytes as they are, with nothing to say how many.
+    pub fn write_raw(&mut self, bytes: [u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// Bytes, after their count.
+    pub fn write_bytes(&mut self, bytes: [u8]) {
+        self.write_varint(bytes.len() as u64);
+        self.write_raw(bytes);
+    }
+
+    /// Text, as its UTF-8 bytes after their count.
+    pub fn write_str(&mut self, text: str) {
+        self.write_bytes(text.bytes());
+    }
+
+    /// `v`, kept between `min` and `max`, in `bits` bits (1 to 32) rounded up to whole
+    /// bytes: 8 bits is one byte, 16 two. The value read back is within
+    /// `(max - min) / (2^bits - 1) / 2` of `v`.
+    pub fn write_ranged(&mut self, v: f32, min: f32, max: f32, bits: u32) {
+        let steps = steps_of(bits);
+        let t = ((v - min) / (max - min)).clamp(0.0, 1.0);
+        let q = (t as f64 * steps as f64 + 0.5).floor() as u64;
+        self.write_bits_whole(q, bits);
+    }
+
+    /// A rotation as a unit quaternion in four bytes: the largest component is left out
+    /// and worked out again, the other three take ten bits each. The rotation read back is
+    /// within about 0.1 degrees of this one. `q` and `-q` are the same rotation; the one
+    /// read back may be either.
+    pub fn write_quat(&mut self, x: f32, y: f32, z: f32, w: f32) {
+        let c = [x, y, z, w];
+        let mut largest = 0usize;
+        for i in 1..4usize {
+            if c[i].abs() > c[largest].abs() {
+                largest = i;
+            }
+        }
+        let sign = if c[largest] < 0.0 { -1.0f32 } else { 1.0f32 };
+        let mut packed = largest as u32;
+        for i in 0..4usize {
+            if i != largest {
+                let v = (c[i] * sign * SQRT_2).clamp(-1.0, 1.0);
+                let q = ((v + 1.0) * 0.5 * 1023.0 + 0.5).floor() as u32;
+                packed = (packed << 10) | q.min(1023);
+            }
+        }
+        self.write_u32(packed);
+    }
+
+    fn write_bits_whole(&mut self, q: u64, bits: u32) {
+        let bytes = (bits + 7) / 8;
+        let mut rest = q;
+        for _ in 0..bytes {
+            self.write_u8((rest & 0xff) as u8);
+            rest = rest >> 8;
+        }
+    }
+}
+
+const SQRT_2: f32 = 1.41421356;
+
+fn steps_of(bits: u32) -> u64 {
+    if bits < 1 || bits > 32 {
+        panic("a ranged value takes 1 to 32 bits, not {}", bits);
+    }
+    (1u64 << bits) - 1
+}
+
+/// Takes values out of bytes as a [Writer] put them in. Every read checks that the bytes
+/// hold what it asks for.
+pub struct Reader {
+    bytes: [u8],
+    pos: usize,
+}
+
+impl Reader {
+    /// A reader at the start of `bytes`.
+    pub fn new(bytes: [u8]) -> Reader {
+        Reader { bytes, pos: 0 }
+    }
+
+    /// How many bytes are left.
+    pub fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    /// Whether every byte has been read.
+    pub fn is_empty(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    /// How many bytes have been read.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// The bytes not read yet, all of them; the reader is then at the end.
+    pub fn read_rest(&mut self) -> [u8] {
+        let rest = self.bytes[self.pos..];
+        self.pos = self.bytes.len();
+        rest
+    }
+
+    /// `n` bytes as they are.
+    pub fn read_raw(&mut self, n: usize) -> Result<[u8], CodecError> {
+        if self.remaining() < n {
+            return Err(CodecError::Truncated);
+        }
+        let out = self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    /// A byte.
+    pub fn read_u8(&mut self) -> Result<u8, CodecError> {
+        if self.remaining() < 1 {
+            return Err(CodecError::Truncated);
+        }
+        let v = self.bytes[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    /// Two bytes.
+    pub fn read_u16(&mut self) -> Result<u16, CodecError> {
+        let b = self.read_raw(2)?;
+        Ok(b[0] as u16 | ((b[1] as u16) << 8))
+    }
+
+    /// Four bytes.
+    pub fn read_u32(&mut self) -> Result<u32, CodecError> {
+        let b = self.read_raw(4)?;
+        Ok(b[0] as u32 | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24))
+    }
+
+    /// Eight bytes.
+    pub fn read_u64(&mut self) -> Result<u64, CodecError> {
+        let low = self.read_u32()? as u64;
+        let high = self.read_u32()? as u64;
+        Ok(low | (high << 32))
+    }
+
+    /// A signed byte.
+    pub fn read_i8(&mut self) -> Result<i8, CodecError> {
+        Ok(self.read_u8()? as i8)
+    }
+
+    /// Two bytes, signed.
+    pub fn read_i16(&mut self) -> Result<i16, CodecError> {
+        Ok(self.read_u16()? as i16)
+    }
+
+    /// Four bytes, signed.
+    pub fn read_i32(&mut self) -> Result<i32, CodecError> {
+        Ok(self.read_u32()? as i32)
+    }
+
+    /// Eight bytes, signed.
+    pub fn read_i64(&mut self) -> Result<i64, CodecError> {
+        Ok(self.read_u64()? as i64)
+    }
+
+    /// An `f32`.
+    pub fn read_f32(&mut self) -> Result<f32, CodecError> {
+        Ok(f32::from_bits(self.read_u32()?))
+    }
+
+    /// An `f64`.
+    pub fn read_f64(&mut self) -> Result<f64, CodecError> {
+        Ok(f64::from_bits(self.read_u64()?))
+    }
+
+    /// A byte that must be 0 or 1.
+    pub fn read_bool(&mut self) -> Result<bool, CodecError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(CodecError::Invalid(format("{} is no bool", other))),
+        }
+    }
+
+    /// A number written by [Writer::write_varint].
+    pub fn read_varint(&mut self) -> Result<u64, CodecError> {
+        let mut v = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = self.read_u8()?;
+            if shift == 63 && b > 1 {
+                return Err(CodecError::Invalid("a variable-length number longer than 64 bits".to_string()));
+            }
+            v = v | (((b & 0x7f) as u64) << shift);
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(CodecError::Invalid("a variable-length number longer than 64 bits".to_string()));
+            }
+        }
+    }
+
+    /// A number written by [Writer::write_varint_signed].
+    pub fn read_varint_signed(&mut self) -> Result<i64, CodecError> {
+        let z = self.read_varint()?;
+        Ok(((z >> 1) as i64) ^ -((z & 1) as i64))
+    }
+
+    /// Bytes written by [Writer::write_bytes], at most `limit` of them.
+    pub fn read_bytes(&mut self, limit: usize) -> Result<[u8], CodecError> {
+        let n = self.read_varint()?;
+        if n > limit as u64 {
+            return Err(CodecError::Invalid(format("{} bytes where at most {} are allowed", n, limit)));
+        }
+        self.read_raw(n as usize)
+    }
+
+    /// Text written by [Writer::write_str], at most `limit` bytes of it.
+    pub fn read_str(&mut self, limit: usize) -> Result<String, CodecError> {
+        let bytes = self.read_bytes(limit)?;
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(CodecError::Invalid("text that is not UTF-8".to_string())),
+        }
+    }
+
+    /// A value written by [Writer::write_ranged] with the same `min`, `max` and `bits`.
+    pub fn read_ranged(&mut self, min: f32, max: f32, bits: u32) -> Result<f32, CodecError> {
+        let steps = steps_of(bits);
+        let bytes = (bits + 7) / 8;
+        let mut q = 0u64;
+        for i in 0..bytes {
+            q = q | ((self.read_u8()? as u64) << (8 * i));
+        }
+        if q > steps {
+            return Err(CodecError::Invalid(format("{} is beyond the {} steps of a ranged value", q, steps)));
+        }
+        Ok(min + (max - min) * (q as f64 / steps as f64) as f32)
+    }
+
+    /// A rotation written by [Writer::write_quat], as `(x, y, z, w)` of unit length.
+    pub fn read_quat(&mut self) -> Result<(f32, f32, f32, f32), CodecError> {
+        let packed = self.read_u32()?;
+        let largest = (packed >> 30) as usize;
+        let mut c = [0.0f32; 4];
+        let mut shift = 20u32;
+        let mut sum = 0.0f32;
+        for i in 0..4usize {
+            if i != largest {
+                let q = (packed >> shift) & 1023;
+                let v = (q as f32 / 1023.0 * 2.0 - 1.0) / SQRT_2;
+                c[i] = v;
+                sum += v * v;
+                if shift >= 10 {
+                    shift -= 10;
+                }
+            }
+        }
+        c[largest] = (1.0 - sum).max(0.0).sqrt();
+        Ok((c[0], c[1], c[2], c[3]))
+    }
+}
+
+/// Whether the sequence number `a` comes after `b`, where numbers wrap around after 65535:
+/// 2 comes after 65530.
+pub fn seq_newer(a: u16, b: u16) -> bool {
+    a != b && a.wrapping_sub(b) < 32768
+}
+
+/// How far the sequence number `a` is after `b`, negative where it is before, for numbers
+/// that wrap around after 65535.
+pub fn seq_diff(a: u16, b: u16) -> i32 {
+    (a.wrapping_sub(b) as i16) as i32
+}

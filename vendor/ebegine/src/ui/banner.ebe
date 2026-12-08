@@ -1,0 +1,154 @@
+// Banners: a large line across the screen, with a smaller one under it, that sweeps in,
+// holds and sweeps out, as for "Level 2" or "Area cleared". One shows at a time; the rest
+// wait their turn.
+
+use core::math3d::Vec2;
+use ebegine::kit::Ease;
+use gfx_core::{Color, Rect};
+
+/// One banner: its two lines and how long it stays.
+#[reflect]
+pub struct BannerLine {
+    /// The large line.
+    pub title: String,
+    /// The smaller line under it; empty for none.
+    pub subtitle: String,
+    /// The colour of the title and of the thin lines along the band.
+    pub color: Color,
+    /// Seconds it stays fully in.
+    pub hold: f32,
+}
+
+/// How banners look, and the ones to show.
+#[reflect]
+pub struct Banner {
+    /// The banners waiting their turn.
+    pub queue: Deque<BannerLine>,
+    /// The banner showing now, if any.
+    pub current: Option<BannerLine>,
+    /// Seconds since the current one came.
+    pub age: f32,
+    /// The size of the title's text.
+    pub title_size: f32,
+    /// The size of the subtitle's text.
+    pub subtitle_size: f32,
+    /// The typeface of the title, one of those added to the [Ui].
+    pub title_family: Family,
+    /// The typeface of the subtitle.
+    pub subtitle_family: Family,
+    /// The band behind the text.
+    pub band: Color,
+    /// The colour of the subtitle.
+    pub subtitle_color: Color,
+    /// Where its middle is, as a fraction of the screen's height.
+    pub y: f32,
+}
+
+/// Seconds a banner takes to sweep in.
+const IN_TIME: f32 = 0.35;
+/// Seconds a banner takes to sweep out.
+const OUT_TIME: f32 = 0.35;
+
+impl Banner {
+    /// No banners, with text of these sizes in the first typeface, on a dark translucent
+    /// band a third of the way down the screen.
+    pub fn new(title_size: f32, subtitle_size: f32) -> Banner {
+        Banner {
+            queue: Deque::new(),
+            current: None,
+            age: 0.0,
+            title_size,
+            subtitle_size,
+            title_family: Family::new(0),
+            subtitle_family: Family::new(0),
+            band: Color::rgba(0, 0, 0, 170),
+            subtitle_color: Color::rgb(200, 200, 200),
+            y: 0.3,
+        }
+    }
+
+    /// Show `title` in `color` with `subtitle` under it (may be empty) once those before it
+    /// have gone. It sweeps in over 0.35 seconds, stays for `hold` and sweeps out over 0.35.
+    pub fn push(&mut self, title: str, subtitle: str, color: Color, hold: f32) {
+        self.queue.push_back(BannerLine { title: String::from(title), subtitle: String::from(subtitle), color, hold });
+    }
+
+    /// Drop the banner showing and those waiting.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.current = None;
+    }
+
+    /// Whether a banner is on the screen.
+    pub fn is_showing(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// Move on by `dt` seconds, bringing on the next banner when the current one has gone.
+    /// Call it every frame.
+    pub fn update(&mut self, dt: f32) {
+        self.age += dt;
+        let done = match &self.current {
+            Some(line) => self.age >= IN_TIME + line.hold + OUT_TIME,
+            None => true,
+        };
+        if done {
+            self.current = self.queue.pop_front();
+            self.age = 0.0;
+        }
+    }
+
+    /// Draw the current banner across the screen with `ui`'s typefaces, between its `begin`
+    /// and `end`. Draws nothing when none is showing. The family the UI was drawing in is
+    /// put back.
+    pub fn draw(&self, ui: &mut Ui) {
+        let Some(line) = &self.current else { return };
+        let screen = ui.screen_rect();
+        let t = self.age;
+        // 0 to 1 coming in, 1 holding, 1 to 2 going out
+        let (slide, alpha) = if t < IN_TIME {
+            let u = Ease::CubicOut.apply(t / IN_TIME);
+            (1.0 - u, u)
+        } else if t < IN_TIME + line.hold {
+            (0.0, 1.0)
+        } else {
+            let u = Ease::CubicIn.apply(((t - IN_TIME - line.hold) / OUT_TIME).min(1.0));
+            (-u, 1.0 - u)
+        };
+        let has_sub = !line.subtitle.is_empty();
+        let height = self.title_size * 1.5 + if has_sub { self.subtitle_size * 1.3 } else { 0.0 };
+        let mid = screen.height * self.y;
+        let band = Rect::new(0.0, ui.snap(mid - height * 0.5), screen.width, ui.snap(height));
+        // the band fades at its ends
+        let edge = ui.snap(screen.width * 0.3);
+        let c = self.band.with_alpha(alpha * self.band.a as f32 / 255.0);
+        let clear = c.with_alpha(0.0);
+        ui.draw.rect_gradient_h(Rect::new(band.x, band.y, edge, band.height), clear, c);
+        ui.draw.rect(Rect::new(band.x + edge, band.y, screen.width - 2.0 * edge, band.height), c);
+        ui.draw.rect_gradient_h(Rect::new(screen.width - edge, band.y, edge, band.height), c, clear);
+        // thin lines in the title's colour along the band's edges, drawn out from the middle
+        let line_w = ui.snap(screen.width * 0.5 * (1.0 - slide.abs()));
+        let lc = line.color.with_alpha(alpha * 0.8);
+        let cx = screen.width * 0.5;
+        let lx = ui.snap(cx - line_w * 0.5);
+        ui.draw.rect(Rect::new(lx, band.y, line_w, 1.0), lc);
+        ui.draw.rect(Rect::new(lx, band.y + band.height - 1.0, line_w, 1.0), lc);
+        let before = ui.family();
+        let shift = slide * screen.width * 0.15;
+        ui.use_family(self.title_family);
+        let title = line.title.as_str();
+        let m = ui.measure(title, self.title_size);
+        let ty = band.y + self.title_size * 0.25;
+        let at = Vec2::new(ui.snap(cx - m.x * 0.5 + shift), ui.snap(ty));
+        ui.text_shadowed(title, at, self.title_size, line.color.with_alpha(alpha), Color::black().with_alpha(alpha * 0.8));
+        if has_sub {
+            ui.use_family(self.subtitle_family);
+            let sub = line.subtitle.as_str();
+            let ms = ui.measure(sub, self.subtitle_size);
+            let sy = ty + self.title_size * 1.1;
+            let at = Vec2::new(ui.snap(cx - ms.x * 0.5 - shift * 0.6), ui.snap(sy));
+            ui.text(sub, at, self.subtitle_size, self.subtitle_color.with_alpha(alpha));
+        }
+        ui.use_family(before);
+    }
+}

@@ -1,0 +1,554 @@
+//! Opt-in 2D rigid-body dynamics solver ([Physics2d]) and Godot-style
+//! [Physics2d::move_and_slide] character controller built on top of [Space].
+
+use core::math3d::Vec2;
+
+/// Simulation kind of a body in [Physics2d].
+#[copy]
+pub enum BodyKind {
+    /// Immovable world geometry (walls, floors, platforms).
+    Static,
+    /// Script-driven body (moving platforms, `move_and_slide` characters).
+    Kinematic,
+    /// Simulated rigid body driven by gravity, forces, impulses, and collisions.
+    Dynamic,
+}
+
+/// Description for adding a body to [Physics2d].
+#[copy]
+pub struct RigidBodyDesc {
+    /// Collision shape.
+    pub shape: Shape,
+    /// Simulation kind.
+    pub kind: BodyKind,
+    /// Initial world position.
+    pub position: Vec2,
+    /// Initial linear velocity.
+    pub velocity: Vec2,
+    /// Mass in kg (ignored for Static/Kinematic).
+    pub mass: f32,
+    /// Bounciness (`0.0` inelastic, `1.0` perfectly elastic).
+    pub restitution: f32,
+    /// Surface friction coefficient (`0.0..1.0`).
+    pub friction: f32,
+    /// Linear velocity damping per second.
+    pub linear_damping: f32,
+    /// Gravity multiplier (`0.0` for top-down games, `1.0` for platformers).
+    pub gravity_scale: f32,
+    /// Collision layers.
+    pub layers: Layers,
+    /// Optional user tag (e.g. `Entity::to_bits()`).
+    pub user: u64,
+}
+
+impl RigidBodyDesc {
+    /// Dynamic rigid body (`mass = 1.0`, `restitution = 0.2`, `friction = 0.4`).
+    pub fn dynamic(shape: Shape) -> RigidBodyDesc {
+        RigidBodyDesc {
+            shape,
+            kind: BodyKind::Dynamic,
+            position: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            mass: 1.0,
+            restitution: 0.2,
+            friction: 0.4,
+            linear_damping: 0.02,
+            gravity_scale: 1.0,
+            layers: Layers::all(),
+            user: 0,
+        }
+    }
+
+    /// Static world collider.
+    pub fn static_body(shape: Shape) -> RigidBodyDesc {
+        RigidBodyDesc { kind: BodyKind::Static, mass: 0.0, restitution: 0.2, friction: 0.5, ..RigidBodyDesc::dynamic(shape) }
+    }
+
+    /// Kinematic body (characters, moving platforms).
+    pub fn kinematic(shape: Shape) -> RigidBodyDesc {
+        RigidBodyDesc { kind: BodyKind::Kinematic, mass: 0.0, gravity_scale: 0.0, ..RigidBodyDesc::dynamic(shape) }
+    }
+
+    /// Initial position.
+    pub fn at(self, position: Vec2) -> RigidBodyDesc {
+        RigidBodyDesc { position, ..self }
+    }
+
+    /// Initial velocity.
+    pub fn with_velocity(self, velocity: Vec2) -> RigidBodyDesc {
+        RigidBodyDesc { velocity, ..self }
+    }
+
+    /// Mass in kg (clamped > 0 for dynamic bodies).
+    pub fn with_mass(self, mass: f32) -> RigidBodyDesc {
+        RigidBodyDesc { mass: mass.max(0.001), ..self }
+    }
+
+    /// Bounciness (`0..=1`).
+    pub fn with_restitution(self, restitution: f32) -> RigidBodyDesc {
+        RigidBodyDesc { restitution: restitution.clamp(0.0, 1.0), ..self }
+    }
+
+    /// Coulomb surface friction (`>= 0`).
+    pub fn with_friction(self, friction: f32) -> RigidBodyDesc {
+        RigidBodyDesc { friction: friction.max(0.0), ..self }
+    }
+
+    /// Gravity scale (`0` disables gravity for this body).
+    pub fn with_gravity_scale(self, gravity_scale: f32) -> RigidBodyDesc {
+        RigidBodyDesc { gravity_scale, ..self }
+    }
+
+    /// Collision layers.
+    pub fn with_layers(self, layers: Layers) -> RigidBodyDesc {
+        RigidBodyDesc { layers, ..self }
+    }
+
+    /// User data tag.
+    pub fn with_user(self, user: u64) -> RigidBodyDesc {
+        RigidBodyDesc { user, ..self }
+    }
+}
+
+/// Outcome of [Physics2d::move_and_slide] (Godot `CharacterBody2D` parity).
+#[copy]
+pub struct SlideResult {
+    /// Final character position after sliding along contacts.
+    pub position: Vec2,
+    /// Remaining velocity projected onto contacted surfaces.
+    pub velocity: Vec2,
+    /// True if a contacted surface normal aligned with `up` (floor).
+    pub on_floor: bool,
+    /// True if a contacted surface normal opposed `up` (ceiling).
+    pub on_ceiling: bool,
+    /// True if a contacted surface was roughly vertical (wall).
+    pub on_wall: bool,
+    /// Number of slide contacts resolved this step.
+    pub hits: u32,
+}
+
+#[copy]
+struct DynBody {
+    id: BodyId,
+    shape: Shape,
+    kind: BodyKind,
+    position: Vec2,
+    velocity: Vec2,
+    force: Vec2,
+    inv_mass: f32,
+    restitution: f32,
+    friction: f32,
+    linear_damping: f32,
+    gravity_scale: f32,
+    layers: Layers,
+    alive: bool,
+}
+
+#[copy]
+struct Manifold {
+    normal: Vec2, // points from A to B
+    depth: f32,
+}
+
+/// 2D rigid-body physics world backed by a [Space] for broadphase, sensors, and queries.
+pub struct Physics2d {
+    /// Global gravity acceleration vector (e.g. `Vec2::new(0.0, -980.0)` for y-up or
+    /// `Vec2::new(0.0, 980.0)` for y-down).
+    pub gravity: Vec2,
+    space: Space,
+    bodies: Vec<DynBody>,
+    by_slot: Vec<i32>,
+}
+
+impl Physics2d {
+    /// Creates an empty 2D physics world with spatial cell size `cell_size` and `gravity`.
+    pub fn new(cell_size: f32, gravity: Vec2) -> Physics2d {
+        Physics2d { gravity, space: Space::new(cell_size), bodies: Vec::new(), by_slot: Vec::new() }
+    }
+
+    /// Borrows the underlying [Space] for ray casts, shape casts, and sensor queries.
+    pub fn space(&self) -> &Space {
+        &self.space
+    }
+
+    /// Mutably borrows the underlying [Space].
+    pub fn space_mut(&mut self) -> &mut Space {
+        &mut self.space
+    }
+
+    /// Adds a rigid/static/kinematic body and returns its [BodyId].
+    pub fn add(&mut self, desc: RigidBodyDesc) -> BodyId {
+        let mut bdesc = BodyDesc::new(desc.shape).at(desc.position).layers(desc.layers).user(desc.user);
+        match desc.kind {
+            BodyKind::Dynamic => bdesc = bdesc.collecting(),
+            _ => {}
+        }
+        let id = self.space.add(bdesc);
+        let inv_mass = match desc.kind {
+            BodyKind::Dynamic => 1.0 / desc.mass.max(0.001),
+            _ => 0.0,
+        };
+        let slot = id.index() as usize;
+        while self.by_slot.len() <= slot {
+            self.by_slot.push(-1);
+        }
+        let b_idx = self.bodies.len();
+        self.bodies.push(DynBody {
+            id,
+            shape: desc.shape,
+            kind: desc.kind,
+            position: desc.position,
+            velocity: desc.velocity,
+            force: Vec2::ZERO,
+            inv_mass,
+            restitution: desc.restitution,
+            friction: desc.friction,
+            linear_damping: desc.linear_damping,
+            gravity_scale: desc.gravity_scale,
+            layers: desc.layers,
+            alive: true,
+        });
+        self.by_slot[slot] = b_idx as i32;
+        id
+    }
+
+    /// Removes a body from the simulation.
+    pub fn remove(&mut self, id: BodyId) -> bool {
+        if let Some(i) = self.body_index(id) {
+            self.bodies[i].alive = false;
+            self.by_slot[id.index() as usize] = -1;
+            return self.space.remove(id);
+        }
+        false
+    }
+
+    /// Current world position of `id`.
+    pub fn position(&self, id: BodyId) -> Vec2 {
+        match self.body_index(id) {
+            Some(i) => self.bodies[i].position,
+            None => Vec2::ZERO,
+        }
+    }
+
+    /// Moves `id` directly to `position`.
+    pub fn set_position(&mut self, id: BodyId, position: Vec2) {
+        if let Some(i) = self.body_index(id) {
+            self.bodies[i].position = position;
+            self.space.set_position(id, position);
+        }
+    }
+
+    /// Current linear velocity of `id`.
+    pub fn velocity(&self, id: BodyId) -> Vec2 {
+        match self.body_index(id) {
+            Some(i) => self.bodies[i].velocity,
+            None => Vec2::ZERO,
+        }
+    }
+
+    /// Sets linear velocity of `id`.
+    pub fn set_velocity(&mut self, id: BodyId, velocity: Vec2) {
+        if let Some(i) = self.body_index(id) {
+            self.bodies[i].velocity = velocity;
+        }
+    }
+
+    /// Accumulates a continuous force applied during the next [Physics2d::step].
+    pub fn apply_force(&mut self, id: BodyId, force: Vec2) {
+        if let Some(i) = self.body_index(id) {
+            self.bodies[i].force = self.bodies[i].force + force;
+        }
+    }
+
+    /// Applies an instantaneous velocity impulse (`impulse * inv_mass`) to a dynamic body.
+    pub fn apply_impulse(&mut self, id: BodyId, impulse: Vec2) {
+        if let Some(i) = self.body_index(id) {
+            let im = self.bodies[i].inv_mass;
+            if im > 0.0 {
+                self.bodies[i].velocity = self.bodies[i].velocity + impulse * im;
+            }
+        }
+    }
+
+    /// Advances the simulation by `dt` seconds divided into `substeps` (e.g. `4`).
+    pub fn step(&mut self, dt: f32, substeps: u32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let steps = substeps.max(1);
+        let h = dt / steps as f32;
+
+        for _ in 0..steps {
+            // 1. Integrate forces & velocities
+            for i in 0..self.bodies.len() {
+                if !self.bodies[i].alive {
+                    continue;
+                }
+                match self.bodies[i].kind {
+                    BodyKind::Dynamic => {
+                        let b = &mut self.bodies[i];
+                        let accel = self.gravity * b.gravity_scale + b.force * b.inv_mass;
+                        b.velocity = b.velocity + accel * h;
+                        let damp = (1.0 - b.linear_damping * h).clamp(0.0, 1.0);
+                        b.velocity = b.velocity * damp;
+                        b.position = b.position + b.velocity * h;
+                        self.space.set_position(b.id, b.position);
+                    }
+                    BodyKind::Kinematic => {
+                        let b = &mut self.bodies[i];
+                        if b.velocity.length_squared() > 0.0 {
+                            b.position = b.position + b.velocity * h;
+                            self.space.set_position(b.id, b.position);
+                        }
+                    }
+                    BodyKind::Static => {}
+                }
+            }
+
+            // 2. Broadphase overlap detection via Space
+            self.space.step();
+
+            // 3. Narrow-phase manifold + impulse & positional resolution
+            for i in 0..self.bodies.len() {
+                if !self.bodies[i].alive || self.bodies[i].inv_mass <= 0.0 {
+                    continue;
+                }
+                let id_a = self.bodies[i].id;
+                // Copy colliding neighbor ids so we can mutably resolve pairs
+                let hits = self.space.colliding(id_a);
+                let mut neighbors: Vec<BodyId> = Vec::with_capacity(hits.len());
+                for nb in hits.iter() {
+                    neighbors.push(*nb);
+                }
+                for nb_id in neighbors.iter() {
+                    let j = match self.body_index(*nb_id) {
+                        Some(idx) => idx,
+                        None => continue,
+                    };
+                    if j == i || !self.bodies[j].alive {
+                        continue;
+                    }
+                    // Resolve dynamic-dynamic pairs only once (i < j)
+                    if self.bodies[j].inv_mass > 0.0 && j < i {
+                        continue;
+                    }
+                    let a = self.bodies[i];
+                    let b = self.bodies[j];
+                    if !a.layers.meet(b.layers) {
+                        continue;
+                    }
+                    let m = match compute_manifold(a.shape, a.position, b.shape, b.position) {
+                        Some(m) => m,
+                        None => continue,
+                    };
+                    let inv_sum = a.inv_mass + b.inv_mass;
+                    if inv_sum <= 0.0 {
+                        continue;
+                    }
+
+                    // Positional separation (Baumgarte-style)
+                    let slop = 0.002f32;
+                    let percent = 0.8f32;
+                    let corr = (m.depth - slop).max(0.0) / inv_sum * percent;
+                    let push = m.normal * corr;
+                    self.bodies[i].position = self.bodies[i].position - push * a.inv_mass;
+                    self.bodies[j].position = self.bodies[j].position + push * b.inv_mass;
+
+                    // Normal impulse with restitution
+                    let rv = self.bodies[j].velocity - self.bodies[i].velocity;
+                    let vel_along_normal = rv.dot(m.normal);
+                    if vel_along_normal < 0.0 {
+                        let e = a.restitution.min(b.restitution);
+                        let jn = -(1.0 + e) * vel_along_normal / inv_sum;
+                        let impulse = m.normal * jn;
+                        self.bodies[i].velocity = self.bodies[i].velocity - impulse * a.inv_mass;
+                        self.bodies[j].velocity = self.bodies[j].velocity + impulse * b.inv_mass;
+
+                        // Coulomb tangent friction
+                        let rv2 = self.bodies[j].velocity - self.bodies[i].velocity;
+                        let tangent_raw = rv2 - m.normal * rv2.dot(m.normal);
+                        let t_len = tangent_raw.length();
+                        if t_len > 1e-5 {
+                            let t_dir = tangent_raw * (1.0 / t_len);
+                            let jt = -rv2.dot(t_dir) / inv_sum;
+                            let mu = (a.friction * b.friction).sqrt();
+                            let max_f = jn * mu;
+                            let clamped_jt = jt.clamp(-max_f, max_f);
+                            let f_imp = t_dir * clamped_jt;
+                            self.bodies[i].velocity = self.bodies[i].velocity - f_imp * a.inv_mass;
+                            self.bodies[j].velocity = self.bodies[j].velocity + f_imp * b.inv_mass;
+                        }
+                    }
+
+                    self.space.set_position(self.bodies[i].id, self.bodies[i].position);
+                    self.space.set_position(self.bodies[j].id, self.bodies[j].position);
+                }
+            }
+        }
+
+        // Clear per-step forces
+        for b in self.bodies.iter_mut() {
+            b.force = Vec2::ZERO;
+        }
+    }
+
+    /// Moves kinematic/character body `id` by `velocity * dt`, sliding cleanly along floors,
+    /// walls, and ceilings (Godot `CharacterBody2D.move_and_slide` parity).
+    pub fn move_and_slide(&mut self, id: BodyId, velocity: Vec2, dt: f32, up: Vec2) -> SlideResult {
+        let idx = match self.body_index(id) {
+            Some(i) => i,
+            None => return SlideResult { position: Vec2::ZERO, velocity, on_floor: false, on_ceiling: false, on_wall: false, hits: 0 },
+        };
+        let shape = self.bodies[idx].shape;
+        let layers = self.bodies[idx].layers;
+        let filter = Filter::mask(layers.filters).excluding(id).without_sensors();
+        let up_dir = if up.length_squared() > 1e-6 { up * (1.0 / up.length()) } else { Vec2::new(0.0, 1.0) };
+
+        let mut pos = self.bodies[idx].position;
+        let mut vel = velocity;
+        let mut rem_t = dt.max(0.0);
+        let mut on_floor = false;
+        let mut on_ceiling = false;
+        let mut on_wall = false;
+        let mut hits = 0u32;
+        let skin = 0.01f32;
+
+        for _ in 0..4 {
+            let move_vec = vel * rem_t;
+            let dist = move_vec.length();
+            if dist < 1e-5 || rem_t <= 1e-6 {
+                break;
+            }
+            let dir = move_vec * (1.0 / dist);
+            match self.space.cast_shape(shape, pos, 0.0, dir, dist + skin, &filter) {
+                Some(hit) => {
+                    let travel = (hit.distance - skin).max(0.0);
+                    pos = pos + dir * travel;
+                    let frac = (travel / dist).clamp(0.0, 1.0);
+                    rem_t = rem_t * (1.0 - frac);
+
+                    let n = hit.normal;
+                    let dot_up = n.dot(up_dir);
+                    if dot_up > 0.55 {
+                        on_floor = true;
+                    } else if dot_up < -0.55 {
+                        on_ceiling = true;
+                    } else {
+                        on_wall = true;
+                    }
+                    // Project remaining velocity onto the surface plane
+                    let vn = vel.dot(n);
+                    if vn < 0.0 {
+                        vel = vel - n * vn;
+                    }
+                    hits += 1;
+                }
+                None => {
+                    pos = pos + move_vec;
+                    break;
+                }
+            }
+        }
+
+        self.bodies[idx].position = pos;
+        self.bodies[idx].velocity = vel;
+        self.space.set_position(id, pos);
+        SlideResult { position: pos, velocity: vel, on_floor, on_ceiling, on_wall, hits }
+    }
+
+    fn body_index(&self, id: BodyId) -> Option<usize> {
+        let s = id.index() as usize;
+        if s >= self.by_slot.len() {
+            return None;
+        }
+        let idx = self.by_slot[s];
+        if idx < 0 || (idx as usize) >= self.bodies.len() {
+            return None;
+        }
+        let b = &self.bodies[idx as usize];
+        if b.alive && b.id == id { Some(idx as usize) } else { None }
+    }
+}
+
+/// Computes minimum translation vector manifold pointing from shape A toward shape B.
+fn compute_manifold(sa: Shape, pa: Vec2, sb: Shape, pb: Vec2) -> Option<Manifold> {
+    match sa {
+        Shape::Circle(ra) => match sb {
+            Shape::Circle(rb) => {
+                let d = pb - pa;
+                let dist = d.length();
+                let sum = ra + rb;
+                if dist >= sum {
+                    return None;
+                }
+                let normal = if dist > 1e-5 { d * (1.0 / dist) } else { Vec2::new(0.0, 1.0) };
+                Some(Manifold { normal, depth: sum - dist })
+            }
+            Shape::Rect(hb) => circle_vs_rect(pa, ra, pb, hb),
+            Shape::Capsule(b0, b1, rb) => {
+                let center = pb + (b0 + b1) * 0.5;
+                let eff_r = rb + ((b1 - b0).length() * 0.5);
+                compute_manifold(Shape::Circle(ra), pa, Shape::Circle(eff_r), center)
+            }
+        },
+        Shape::Rect(ha) => match sb {
+            Shape::Rect(hb) => {
+                let d = pb - pa;
+                let ox = (ha.x + hb.x) - d.x.abs();
+                if ox <= 0.0 {
+                    return None;
+                }
+                let oy = (ha.y + hb.y) - d.y.abs();
+                if oy <= 0.0 {
+                    return None;
+                }
+                if ox < oy {
+                    let sx = if d.x < 0.0 { -1.0 } else { 1.0 };
+                    Some(Manifold { normal: Vec2::new(sx, 0.0), depth: ox })
+                } else {
+                    let sy = if d.y < 0.0 { -1.0 } else { 1.0 };
+                    Some(Manifold { normal: Vec2::new(0.0, sy), depth: oy })
+                }
+            }
+            Shape::Circle(rb) => match circle_vs_rect(pb, rb, pa, ha) {
+                Some(m) => Some(Manifold { normal: Vec2::new(-m.normal.x, -m.normal.y), depth: m.depth }),
+                None => None,
+            },
+            Shape::Capsule(b0, b1, rb) => {
+                let center = pb + (b0 + b1) * 0.5;
+                let eff_r = rb + ((b1 - b0).length() * 0.5);
+                compute_manifold(Shape::Rect(ha), pa, Shape::Circle(eff_r), center)
+            }
+        },
+        Shape::Capsule(a0, a1, ra) => {
+            let center = pa + (a0 + a1) * 0.5;
+            let eff_r = ra + ((a1 - a0).length() * 0.5);
+            compute_manifold(Shape::Circle(eff_r), center, sb, pb)
+        }
+    }
+}
+
+fn circle_vs_rect(pc: Vec2, radius: f32, pr: Vec2, half: Vec2) -> Option<Manifold> {
+    let rel = pc - pr;
+    let clamped = Vec2::new(rel.x.clamp(-half.x, half.x), rel.y.clamp(-half.y, half.y));
+    let closest = pr + clamped;
+    let diff = closest - pc; // points from circle A toward rect B
+    let dist = diff.length();
+    if dist >= radius {
+        return None;
+    }
+    if dist > 1e-5 {
+        Some(Manifold { normal: diff * (1.0 / dist), depth: radius - dist })
+    } else {
+        // Circle center is inside rect: push out along nearest face
+        let dx = half.x - rel.x.abs();
+        let dy = half.y - rel.y.abs();
+        if dx < dy {
+            let sx = if rel.x >= 0.0 { -1.0 } else { 1.0 };
+            Some(Manifold { normal: Vec2::new(sx, 0.0), depth: dx + radius })
+        } else {
+            let sy = if rel.y >= 0.0 { -1.0 } else { 1.0 };
+            Some(Manifold { normal: Vec2::new(0.0, sy), depth: dy + radius })
+        }
+    }
+}

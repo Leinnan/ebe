@@ -1,0 +1,254 @@
+// The retained UI steered without the pointer: focus moved by direction, gamepads, pages of
+// tabs, and what is chosen by holding it.
+
+use core::math3d::Vec2;
+use ebegine::input::{KEY_DOWN, KEY_ENTER, KEY_LEFT, KEY_RIGHT, KEY_UP, PAD_BUTTON_LEFT_TRIGGER_1, PAD_BUTTON_MIDDLE_LEFT, PAD_BUTTON_MIDDLE_RIGHT, PAD_BUTTON_RIGHT_FACE_DOWN, PAD_BUTTON_RIGHT_FACE_RIGHT, PAD_BUTTON_RIGHT_TRIGGER_1, PAD_BUTTON_RIGHT_TRIGGER_2, PAD_BUTTON_UNKNOWN, PadKind};
+use ebegine::gpu::Gpu;
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::layout::{NodeId, Style};
+use ebegine::ui::{Event, Nav, Paint, Tree};
+use gfx_core::{Color, Rect};
+use sdl3;
+
+/// A grid of three by three buttons, 60 apart, and one wide button under it.
+fn grid(s: &mut Stage) -> (Vec<NodeId>, NodeId) {
+    let screen = s.tree.add_screen(css("flex-direction: column; padding: 10px; row-gap: 10px"));
+    let cells = s.tree.add(screen, css("display: grid; grid-template-columns: repeat(3, 50px); grid-auto-rows: 50px; gap: 10px"));
+    let mut buttons: Vec<NodeId> = Vec::new();
+    for k in 0..9 {
+        buttons.push(s.tree.button(cells, Style::new(), format("{}", k).as_str()));
+    }
+    let wide = s.tree.button(screen, css("width: 170px; height: 40px"), "wide");
+    s.idle();
+    (buttons, wide)
+}
+
+fn step(dx: i32, dy: i32) -> Nav {
+    Nav { dx, dy, ..Nav::none() }
+}
+
+#[test]
+fn the_focus_moves_to_the_nearest_node_that_way() {
+    let mut s = Stage::new();
+    let (b, wide) = grid(&mut s);
+    // with no focus a step goes to the first node
+    assert(s.tree.move_focus(1, 0));
+    assert(s.tree.focused() == Some(b[0]));
+    assert(s.tree.move_focus(1, 0) && s.tree.focused() == Some(b[1]));
+    assert(s.tree.move_focus(0, 1) && s.tree.focused() == Some(b[4]));
+    assert(s.tree.move_focus(-1, 0) && s.tree.focused() == Some(b[3]));
+    // nothing further left: the focus stays
+    assert(!s.tree.move_focus(-1, 0));
+    assert(s.tree.focused() == Some(b[3]));
+    // down past the grid to the wide button, and up from it to the cell above its middle
+    s.tree.move_focus(0, 1);
+    s.tree.move_focus(0, 1);
+    assert(s.tree.focused() == Some(wide));
+    s.tree.focus(Some(wide));
+    assert(s.tree.move_focus(0, -1) && s.tree.focused() == Some(b[7]));
+    // the arrows do the same while something has the focus
+    s.key(KEY_RIGHT);
+    assert(s.tree.focused() == Some(b[8]));
+    s.key(KEY_UP);
+    assert(s.tree.focused() == Some(b[5]));
+    s.key(KEY_LEFT);
+    s.key(KEY_DOWN);
+    assert(s.tree.focused() == Some(b[7]));
+}
+
+#[test]
+fn sliders_and_lists_take_the_steps_along_them() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let top = s.tree.button(col, css("width: 100px; height: 30px"), "top");
+    let slider = s.tree.slider(col, css("width: 200px; height: 20px"), 0.0, 10.0, 5.0);
+    s.tree.set_step(slider, 1.0);
+    let list = s.tree.list(col, css("width: 200px; height: 120px"), ["one", "two", "three"].as_slice());
+    let bottom = s.tree.button(col, css("width: 100px; height: 30px"), "bottom");
+    s.idle();
+    s.tree.focus(Some(slider));
+    assert(s.tree.move_focus(1, 0));
+    assert_eq(s.tree.value(slider), 6.0);
+    s.key(KEY_LEFT);
+    s.key(KEY_LEFT);
+    assert_eq(s.tree.value(slider), 4.0);
+    assert(s.tree.move_focus(0, -1) && s.tree.focused() == Some(top));
+    s.tree.move_focus(0, 1);
+    s.tree.move_focus(0, 1);
+    assert(s.tree.focused() == Some(list));
+    // down through the lines, then out at the last one
+    assert(s.tree.choice(list).is_none());
+    s.tree.move_focus(0, 1);
+    assert(s.tree.choice(list) == Some(0));
+    s.tree.move_focus(0, 1);
+    s.tree.move_focus(0, 1);
+    assert(s.tree.choice(list) == Some(2) && s.tree.focused() == Some(list));
+    s.tree.move_focus(0, 1);
+    assert(s.tree.focused() == Some(bottom));
+    let events = s.idle();
+    assert(!Tree::happened(events.as_slice(), slider, Event::Changed));
+}
+
+#[test]
+fn a_gamepad_steers_the_tree() {
+    let mut s = Stage::new();
+    let (b, _) = grid(&mut s);
+    s.tree.navigate(&step(0, 1), 1.0 / 60.0);
+    assert(s.tree.focused() == Some(b[0]));
+    s.tree.navigate(&step(0, 1), 1.0 / 60.0);
+    assert(s.tree.focused() == Some(b[3]));
+    // a stick held right moves at once, then again a third of a second later
+    let right = Nav { stick: Vec2::new(0.9, 0.0), ..Nav::none() };
+    s.tree.navigate(&right, 1.0 / 60.0);
+    assert(s.tree.focused() == Some(b[4]));
+    for _ in 0..10 {
+        s.tree.navigate(&right, 1.0 / 60.0);
+    }
+    assert(s.tree.focused() == Some(b[4]));
+    for _ in 0..15 {
+        s.tree.navigate(&right, 1.0 / 60.0);
+    }
+    assert(s.tree.focused() == Some(b[5]));
+    s.tree.navigate(&Nav::none(), 1.0 / 60.0);
+    // choosing clicks the focused button
+    s.tree.navigate(&Nav { choose: true, ..Nav::none() }, 1.0 / 60.0);
+    let events = s.idle();
+    assert(Tree::happened(events.as_slice(), b[5], Event::Clicked));
+    // going back takes the focus away when no dialog is open
+    s.tree.navigate(&Nav { back: true, ..Nav::none() }, 1.0 / 60.0);
+    assert(s.tree.focused().is_none());
+}
+
+#[test]
+fn the_shoulder_buttons_turn_the_pages_of_tabs() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let tabs = s.tree.tabs(col, css("width: 300px; height: 200px"), ["A", "B", "C"].as_slice());
+    let first = s.tree.button(s.tree.tab_page(tabs, 0), css("width: 80px; height: 30px"), "in A");
+    let second = s.tree.button(s.tree.tab_page(tabs, 1), css("width: 80px; height: 30px"), "in B");
+    s.idle();
+    // with no focus, the first tabs shown turn
+    s.tree.navigate(&Nav { page: 1, ..Nav::none() }, 1.0 / 60.0);
+    assert(s.tree.choice(tabs) == Some(1));
+    s.tree.focus(Some(second));
+    // the focus on the page that closes goes to the new page
+    assert(s.tree.turn_page(-1));
+    assert(s.tree.choice(tabs) == Some(0));
+    assert(s.tree.focused() == Some(first));
+    s.tree.turn_page(1);
+    assert(s.tree.focused() == Some(second));
+    // to its header when it has nothing to focus
+    assert(s.tree.turn_page(1));
+    assert(s.tree.choice(tabs) == Some(2));
+    assert(s.tree.focused().is_some() && s.tree.focused() != Some(second));
+    assert(!s.tree.turn_page(1));
+    let events = s.idle();
+    assert(Tree::happened(events.as_slice(), tabs, Event::Changed));
+}
+
+#[test]
+fn a_node_chosen_by_holding_fills_and_then_clicks() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let drop = s.tree.button(col, css("width: 120px; height: 40px"), "Drop");
+    s.tree.set_hold(drop, 0.5);
+    s.idle();
+    let at = center(&s.tree, drop);
+    // a click is not enough
+    let clicked = s.click(at.x, at.y);
+    assert(!Tree::happened(clicked.as_slice(), drop, Event::Clicked));
+    // held: it fills, and clicks once when full
+    let mut events = s.down(at.x, at.y);
+    for _ in 0..14 {
+        for e in s.idle().iter() {
+            events.push(*e);
+        }
+    }
+    assert(s.tree.hold_progress(drop) > 0.4 && s.tree.hold_progress(drop) < 0.6);
+    for _ in 0..30 {
+        for e in s.idle().iter() {
+            events.push(*e);
+        }
+    }
+    assert_eq(s.tree.hold_progress(drop), 1.0);
+    let mut clicks = 0;
+    for e in events.iter() {
+        if e.node == drop && e.event == Event::Clicked {
+            clicks += 1;
+        }
+    }
+    assert_eq(clicks, 1);
+    // let go, it empties
+    s.up(at.x, at.y);
+    for _ in 0..30 {
+        s.idle();
+    }
+    assert_eq(s.tree.hold_progress(drop), 0.0);
+    // the gamepad's choose button held does the same while it has the focus
+    s.tree.focus(Some(drop));
+    let mut padded = false;
+    for _ in 0..40 {
+        s.tree.navigate(&Nav { hold: true, ..Nav::none() }, 1.0 / 60.0);
+        if Tree::happened(s.idle().as_slice(), drop, Event::Clicked) {
+            padded = true;
+        }
+    }
+    assert(padded);
+    // Return pressed once does nothing
+    s.tree.navigate(&Nav::none(), 1.0 / 60.0);
+    s.idle();
+    let pressed = s.key(KEY_ENTER);
+    assert(!Tree::happened(pressed.as_slice(), drop, Event::Clicked));
+}
+
+#[test]
+fn pads_say_what_their_buttons_are_called() {
+    let xbox = input::pad_kind(sdl3::GAMEPAD_TYPE_XBOXONE, None, None);
+    assert(xbox == PadKind::XboxOne);
+    assert_eq(xbox.button_name(PAD_BUTTON_RIGHT_FACE_DOWN), "A");
+    assert_eq(xbox.button_name(PAD_BUTTON_RIGHT_TRIGGER_1), "RB");
+    let ps5 = input::pad_kind(sdl3::GAMEPAD_TYPE_PS5, None, None);
+    assert_eq(ps5.button_name(PAD_BUTTON_RIGHT_FACE_DOWN), "Cross");
+    assert_eq(ps5.button_name(PAD_BUTTON_RIGHT_FACE_RIGHT), "Circle");
+    assert_eq(ps5.button_name(PAD_BUTTON_MIDDLE_LEFT), "Create");
+    assert_eq(input::pad_kind(sdl3::GAMEPAD_TYPE_PS4, None, None).button_name(PAD_BUTTON_MIDDLE_LEFT), "Share");
+    assert_eq(input::pad_kind(sdl3::GAMEPAD_TYPE_PS3, None, None).button_name(PAD_BUTTON_MIDDLE_RIGHT), "Start");
+    let switch = input::pad_kind(sdl3::GAMEPAD_TYPE_NINTENDO_SWITCH_PRO, None, None);
+    assert(switch.glyphs() == input::Glyphs::Nintendo);
+    assert_eq(switch.button_name(PAD_BUTTON_RIGHT_FACE_DOWN), "B");
+    assert_eq(switch.button_name(PAD_BUTTON_RIGHT_FACE_RIGHT), "A");
+    assert_eq(switch.button_name(PAD_BUTTON_RIGHT_TRIGGER_2), "ZR");
+    // the Deck is known by its ids, whatever SDL calls it
+    let deck = input::pad_kind(sdl3::GAMEPAD_TYPE_STANDARD, Some(0x28de), Some(0x1205));
+    assert(deck == PadKind::SteamDeck && deck.glyphs() == input::Glyphs::SteamDeck);
+    assert_eq(deck.button_name(PAD_BUTTON_LEFT_TRIGGER_1), "L1");
+    let unknown = input::pad_kind(99, None, None);
+    assert(unknown == PadKind::Unknown && unknown.glyphs() == input::Glyphs::Xbox);
+    assert_eq(unknown.button_name(PAD_BUTTON_UNKNOWN), "");
+}
+
+#[test]
+fn a_held_node_is_drawn_filling_from_the_left() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut tree = Tree::for_ui(&ui);
+    tree.theme.hold_fill = Color::rgb(255, 255, 255);
+    let screen = tree.add_screen(css("width: 100%; height: 100%; padding: 8px"));
+    let b = tree.button_with(screen, css("width: 48px; height: 48px"), Paint::flat(Color::rgb(0, 0, 255)));
+    tree.set_hold(b, 1.0);
+    tree.focus(Some(b));
+    let mut input = Input::new();
+    // half a second of the choose button held: half full
+    for _ in 0..30 {
+        input.begin_frame(64, 64, 1.0);
+        tree.navigate(&Nav { hold: true, ..Nav::none() }, 1.0 / 60.0);
+        tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 1.0 / 60.0);
+    }
+    assert((tree.hold_progress(b) - 0.5).abs() < 0.02);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(texels.as_slice(), 14, 30), (255, 255, 255)), "filled on the left");
+    assert(ui_close(ui_at(texels.as_slice(), 50, 30), (0, 0, 255)), "not yet on the right");
+}

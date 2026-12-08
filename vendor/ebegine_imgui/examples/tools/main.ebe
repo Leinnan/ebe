@@ -1,0 +1,366 @@
+//! Tools over a game, on the ebegine engine: a pyramid of crates and a few balls stepped by
+//! Box3D and drawn as the engine's gizmos (`ebegine_box3d`), under a panel of Dear ImGui
+//! that says what is drawn and how hard things fall (`ebegine_imgui`). The names Box3D
+//! writes beside the balls are written with ImGui's own font.
+//!
+//!   ebegine-tools                      a window; Escape quits, a click throws a ball
+//!   ebegine-tools --frames 60          draw 60 frames and quit
+//!   ebegine-tools --still              the clock is not read: a frame is a sixtieth of a second
+//!   ebegine-tools --headless           no window: draw to a texture
+//!   ebegine-tools --screenshot a.png   save the frame before the last
+//!   ebegine-tools --docked             the panel and a list of the balls docked round the
+//!                                      world, which is drawn in the room they leave
+//!   ebegine-tools --docked --layout f  the docked windows arranged as file f says, and f
+//!                                      written with their arrangement on quitting
+
+use box3d;
+use box3d::{Body, BodyDef, DrawOptions, ShapeDef, World, WorldDef};
+use core::math3d::{Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::gizmos::Gizmos;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Filter, Format, PassDesc, Texture, TextureDesc};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::render::{Camera, Viewport};
+use ebegine_box3d::PhysicsDraw;
+use ebegine_imgui;
+use ebegine_imgui::Imgui;
+use gfx_core::Color;
+use imgui;
+use phosphor;
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    headless: bool,
+    screenshot: Option<String>,
+    docked: bool,
+    layout: Option<String>,
+}
+
+/// What the panel changes.
+struct Settings {
+    shapes: bool,
+    bounds: bool,
+    names: bool,
+    contacts: bool,
+    filled: bool,
+    gravity: f32,
+}
+
+/// The world, and the balls thrown into it.
+struct Scene {
+    world: World,
+    bodies: u32,
+    balls: Vec<Body>,
+}
+
+/// A floor, a pyramid of crates and three balls over it.
+fn build() -> Scene {
+    let world = World::new(&WorldDef::new()).unwrap();
+    let floor = world.create_body(&BodyDef::fixed(box3d::Vec3::new(0.0, -0.5, 0.0)));
+    floor.add_box(&ShapeDef::new(), box3d::Vec3::new(8.0, 0.5, 8.0));
+    let mut scene = Scene { world, bodies: 1, balls: Vec::new() };
+    // light wood: Box3D's own density is water's
+    let mut wood = ShapeDef::new();
+    wood.density = 300.0;
+    let rows = 5;
+    for row in 0..rows {
+        for i in 0..(rows - row) {
+            let x = (i as f32 - (rows - row) as f32 * 0.5 + 0.5) * 0.82;
+            let crate_body = scene.world.create_body(&BodyDef::dynamic(box3d::Vec3::new(x, 0.4 + row as f32 * 0.8, 0.0)));
+            crate_body.add_box(&wood, box3d::Vec3::splat(0.4));
+            scene.bodies += 1;
+        }
+    }
+    for i in 0..3 {
+        throw(&mut scene, Vec3::new(-2.0 + i as f32 * 2.0, 5.0 + i as f32, 1.5), Vec3::new(0.0, 0.0, 0.0));
+    }
+    scene
+}
+
+/// A ball at `from`, moving at `velocity`.
+fn throw(scene: &mut Scene, from: Vec3, velocity: Vec3) {
+    let ball = scene.world.create_body(&BodyDef::dynamic(box3d::Vec3::from_math3d(from)));
+    let mut bouncy = ShapeDef::new();
+    bouncy.material.restitution = 0.5;
+    ball.add_sphere(&bouncy, box3d::Sphere::new(box3d::Vec3::zero(), 0.35));
+    ball.set_linear_velocity(box3d::Vec3::from_math3d(velocity));
+    ball.set_name(format("ball {}", scene.balls.len() + 1).as_str());
+    scene.balls.push(ball);
+    scene.bodies += 1;
+}
+
+/// A checkerboard of 4 by 4 texels.
+fn checker() -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::with_capacity(64);
+    for i in 0..16 {
+        let light = (i % 4 + i / 4) % 2 == 0;
+        texels.push(if light { 255 } else { 40 });
+        texels.push(if light { 220 } else { 90 });
+        texels.push(if light { 120 } else { 200 });
+        texels.push(255);
+    }
+    texels
+}
+
+/// The panel; what its buttons ask for is `(a ball, a new world)`.
+fn panel(settings: &mut Settings, scene: &Scene, picture: ebegine_imgui::Image, fps: f32) -> (bool, bool) {
+    let mut asked = (false, false);
+    imgui::set_next_window_pos(imgui::vec2(20.0, 20.0), imgui::COND_FIRST_USE_EVER);
+    imgui::set_next_window_size(imgui::vec2(280.0, 0.0), imgui::COND_FIRST_USE_EVER);
+    if imgui::begin("Physics") {
+        imgui::text(format("{} bodies, {} awake", scene.bodies, scene.world.awake_body_count()).as_str());
+        imgui::text_disabled(format("{} frames a second", fps as i32).as_str());
+        imgui::separator_text("Shown");
+        imgui::checkbox("shapes", &mut settings.shapes);
+        imgui::same_line();
+        imgui::checkbox("filled", &mut settings.filled);
+        imgui::same_line();
+        imgui::checkbox("names", &mut settings.names);
+        imgui::checkbox("bounds", &mut settings.bounds);
+        imgui::same_line();
+        imgui::checkbox("contacts", &mut settings.contacts);
+        imgui::separator_text("World");
+        imgui::slider_f32("gravity", &mut settings.gravity, 0.0, 20.0);
+        if imgui::button(format("{} Throw a ball", phosphor::BASKETBALL).as_str()) {
+            asked.0 = true;
+        }
+        imgui::same_line();
+        if imgui::button(format("{} Start again", phosphor::ARROW_COUNTER_CLOCKWISE).as_str()) {
+            asked.1 = true;
+        }
+        imgui::separator_text("A texture of the game");
+        ebegine_imgui::image(picture, imgui::vec2(48.0, 48.0));
+    }
+    imgui::end();
+    asked
+}
+
+/// The balls, where they are and how fast they go: a pane to dock below the world.
+fn balls_pane(scene: &Scene) {
+    if imgui::begin("Balls") {
+        for ball in scene.balls.iter() {
+            let at = ball.position();
+            let speed = ball.linear_velocity().length();
+            imgui::text(format("{} {}  at {:.1} {:.1} {:.1}, {:.1} m/s", phosphor::BASKETBALL, ball.name(), at.x, at.y, at.z, speed).as_str());
+        }
+    }
+    imgui::end();
+}
+
+/// The docked arrangement the program starts with: the panel left, the balls below the
+/// world, the world in the rest.
+fn lay_out(id: u32) {
+    let layout = imgui::DockLayout::over_viewport(id);
+    let (left, world) = layout.split(layout.root(), imgui::DIR_LEFT, 0.36);
+    let (below, _world) = layout.split(world, imgui::DIR_DOWN, 0.25);
+    layout.dock("Physics", left);
+    layout.dock("Balls", below);
+    layout.finish();
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine tools", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+    let mut gizmos = Gizmos::new(app.gpu(), app.format(), Some(Format::Depth24), 1).map_err(|e| String::from(e.message()))?;
+    let mut tools = Imgui::new(&app).map_err(|e| String::from(e.message()))?;
+    // the panel starts where the program puts it every time
+    imgui::io().set_ini_filename(None);
+    // ImGui's font with Phosphor's icons in it, for the buttons
+    let fonts = imgui::io().fonts();
+    fonts.add_font_default_sized(13.0);
+    phosphor::add_to(fonts, 13.0).ok_or(String::from("the icon font was refused"))?;
+    // docked: one dock space over the window, its middle left clear for the world
+    let mut spaces = imgui::Workspaces::new(["tools"].as_slice());
+    if options.docked {
+        imgui::enable_docking(true);
+        match &options.layout {
+            Some(path) => {
+                tools.load_layout_file(path.as_str());
+            }
+            None => {}
+        }
+    }
+    let checker = app.gpu().texture_from_rgba("checker", 4, 4, checker().as_slice(), true, false);
+    let picture = tools.texture(app.gpu(), checker.view(), Filter::Nearest);
+
+    let mut scene = build();
+    let mut physics_draw = PhysicsDraw::new();
+    let mut settings = Settings { shapes: true, bounds: false, names: true, contacts: false, filled: true, gravity: 10.0 };
+    let eye = Vec3::new(1.5, 4.5, 10.5);
+    let camera = Camera::perspective(0.8).looking_at(eye, Vec3::new(-2.2, 1.2, 0.0), Vec3::Y);
+
+    let mut depth: Option<Texture> = None;
+    let mut owed = 0.0;
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        let mut viewport = Viewport::new(frame.width(), frame.height());
+        keys.update(&app);
+        tools.begin(&app, &frame);
+        if options.docked {
+            match spaces.needs_layout() {
+                Some(id) => lay_out(id),
+                None => {}
+            }
+            let id = spaces.submit();
+            match tools.dock_view(id) {
+                Some(view) => viewport = view,
+                None => {}
+            }
+        }
+        // what ImGui uses is not the game's
+        tools.claim(&mut keys);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.mouse_pressed(input::MOUSE_BUTTON_LEFT) && !keys.mouse_taken() {
+            let ray = camera.ray_through(keys.mouse(), viewport);
+            throw(&mut scene, ray.origin + ray.direction, ray.direction * 22.0);
+        }
+
+        let (ball, again) = panel(&mut settings, &scene, picture, app.fps());
+        if options.docked {
+            balls_pane(&scene);
+        }
+        if ball {
+            throw(&mut scene, Vec3::new(1.5, 3.0, 8.0), Vec3::new(-3.0, 4.0, -18.0));
+        }
+        if again {
+            scene.world.destroy();
+            scene = build();
+        }
+
+        // the world moves a sixtieth of a second at a time
+        scene.world.set_gravity(box3d::Vec3::new(0.0, -settings.gravity, 0.0));
+        let mut steps = 1;
+        if !options.still {
+            owed += frame.dt;
+            steps = ((owed * 60.0) as i32).min(4);
+            owed -= steps as f32 / 60.0;
+        }
+        for _ in 0..steps {
+            scene.world.step(1.0 / 60.0, 4);
+        }
+
+        gizmos.begin();
+        gizmos.grid(16, 1.0, Color::rgb(60, 70, 90), Color::rgb(120, 130, 150));
+        physics_draw.eye = eye;
+        physics_draw.fill_alpha = if settings.filled { 0.5 } else { 0.0 };
+        let mut shown = DrawOptions::around(box3d::Vec3::new(0.0, 2.0, 0.0), 40.0);
+        shown.shapes = settings.shapes;
+        shown.shape_bounds = settings.bounds;
+        shown.body_names = settings.names;
+        shown.contacts = settings.contacts;
+        physics_draw.draw(scene.world, &mut gizmos, &shown);
+        let vertices = gizmos.vertex_count();
+        // the names, behind ImGui's windows, in ImGui's units
+        let names = imgui::background_draw_list();
+        for label in physics_draw.labels().iter() {
+            match camera.world_to_screen(label.at, viewport) {
+                Some(at) => names.add_text(imgui::vec2(at.x / app.scale(), at.y / app.scale()), imgui::rgba(label.color.r, label.color.g, label.color.b, 255), label.text.as_str()),
+                None => {}
+            }
+        }
+
+        let fits = match &depth {
+            Some(texture) => texture.width() == frame.width() && texture.height() == frame.height(),
+            None => false,
+        };
+        if !fits {
+            depth = Some(app.gpu().texture(&TextureDesc::depth(frame.width(), frame.height())));
+        }
+        match &depth {
+            Some(depth) => {
+                // the world, with a depth buffer
+                let sky = [ColorAttachment::clear(frame.view(), Vec4::new(0.02, 0.03, 0.06, 1.0))];
+                let mut pass = frame.encoder().render_pass(&PassDesc::with_depth(sky.as_slice(), DepthAttachment::clear(depth.view())));
+                pass.viewport(viewport.x as f32, viewport.y as f32, viewport.width as f32, viewport.height as f32);
+                gizmos.flush(app.gpu(), &pass, camera.seen_in(viewport).clip_from_world);
+                pass.end();
+            }
+            None => {}
+        }
+        {
+            // the tools, over it
+            let over = [ColorAttachment::keep(frame.view())];
+            let mut pass = frame.encoder().render_pass(&PassDesc::new(over.as_slice()));
+            tools.draw(app.gpu(), &pass);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+
+        drawn += 1;
+        let last = match options.frames {
+            Some(most) => drawn >= most,
+            None => false,
+        };
+        if drawn == 3 {
+            println("drawing {}x{}, {} errors", width, height, app.gpu().error_count());
+            println("{} bodies as {} vertices, {} names, {} textures", scene.bodies, vertices, physics_draw.labels().len(), tools.texture_count());
+        }
+        if !last && options.frames == Some(drawn + 1) {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if last {
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the sky, the panel's title bar and its body
+                let (sky, title, body) = if options.docked { (image.get(796, 4), image.get(60, 9), image.get(150, 300)) } else { (image.get(796, 4), image.get(250, 30), image.get(296, 60)) };
+                println("sky {} {} {}, title {} {} {}, body {} {} {}", sky.r, sky.g, sky.b, title.r, title.g, title.b, body.r, body.g, body.b);
+                if options.docked {
+                    println("the world in {}x{} at {}, {}", viewport.width, viewport.height, viewport.x, viewport.y);
+                }
+            }
+            println("{} draws of the tools, {} errors", tools.draw_count(), app.gpu().error_count());
+            app.quit();
+        }
+    }
+    if options.docked {
+        match &options.layout {
+            Some(path) => tools.save_layout(path.as_str())?,
+            None => {}
+        }
+    }
+    scene.world.destroy();
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, headless: false, screenshot: None, docked: false, layout: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--docked" {
+            options.docked = true;
+        } else if arg == "--layout" && i + 1 < args.len() {
+            i += 1;
+            options.layout = Some(args[i].clone());
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-tools: {}", why),
+    }
+    println("done");
+}

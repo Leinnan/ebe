@@ -1,0 +1,919 @@
+// The server: a registry of tools and resources, an HTTP thread that speaks MCP's
+// streamable HTTP transport, and `drain`, which runs the calls on the program's own thread.
+
+use core::encoding::base64_encode;
+use core::http::{serve_connection, Limits, Request, Response};
+use core::net::TcpListener;
+use core::net::TcpStream;
+use core::rand::Rng;
+use core::sync::{channel, Arc, Atomic, Mutex, Receiver, Sender};
+use core::thread;
+use core::time::{Duration, Instant};
+
+/// The protocol versions the server speaks, newest first.
+pub const PROTOCOL_VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// How long a call waits for [Mcp::drain] by default, in seconds: a tool that waits for
+/// frames or for a picture to be taken needs a while.
+pub const DEFAULT_CALL_TIMEOUT: f64 = 60.0;
+
+/// The path the server answers on.
+pub const ENDPOINT: str = "/mcp";
+
+/// One piece of what a tool gives back.
+pub enum Content {
+    /// Text.
+    Text(String),
+    /// A value, given to the client as indented JSON text.
+    Json(Json),
+    /// A PNG picture's bytes.
+    Image(Vec<u8>),
+}
+
+impl Content {
+    /// Text.
+    pub fn text(text: str) -> Content {
+        Content::Text(String::from(text))
+    }
+
+    /// The JSON of a `#[reflect]` value; text saying why when it cannot be written.
+    pub fn value<T>(value: &T) -> Content {
+        match Json::from_value(value) {
+            Ok(json) => Content::Json(json),
+            Err(e) => Content::Text(format("(cannot write the value: {})", e)),
+        }
+    }
+
+    fn to_json(&self) -> Json {
+        match self {
+            Content::Text(text) => Json::object().with("type", Json::str("text")).with("text", Json::str(text.as_str())),
+            Content::Json(value) => Json::object().with("type", Json::str("text")).with("text", Json::Str(value.to_pretty())),
+            Content::Image(png) => Json::object().with("type", Json::str("image")).with("data", Json::Str(base64_encode(png.as_slice()))).with("mimeType", Json::str("image/png")),
+        }
+    }
+}
+
+/// A tool: its name, what it does, and the JSON Schema of its arguments.
+pub struct Tool {
+    /// The name agents call it by.
+    pub name: String,
+    /// What it does, for the agent.
+    pub description: String,
+    /// The JSON Schema of its arguments.
+    pub schema: Json,
+}
+
+impl Clone for Tool {
+    fn clone(&self) -> Tool {
+        Tool { name: self.name.clone(), description: self.description.clone(), schema: self.schema.clone() }
+    }
+}
+
+impl Tool {
+    /// A tool with the arguments `schema` describes (see [object_schema], [property]).
+    pub fn new(name: str, description: str, schema: Json) -> Tool {
+        Tool { name: String::from(name), description: String::from(description), schema }
+    }
+
+    /// A tool whose arguments are a `#[reflect]` type `T`, its schema made from the type:
+    /// the handler reads them with [Call::decode].
+    pub fn of<T>(name: str, description: str) -> Tool {
+        Tool::new(name, description, schema_of::<T>())
+    }
+
+    /// A tool that takes no arguments.
+    pub fn plain(name: str, description: str) -> Tool {
+        Tool::new(name, description, no_arguments())
+    }
+
+    fn to_json(&self) -> Json {
+        Json::object().with("name", Json::str(self.name.as_str())).with("description", Json::str(self.description.as_str())).with("inputSchema", self.schema.clone())
+    }
+}
+
+/// A call of a tool: which, and its arguments (an object).
+pub struct Call {
+    /// The name of the tool called.
+    pub tool: String,
+    /// The arguments, an object.
+    pub args: Json,
+}
+
+impl Call {
+    /// The arguments as a `#[reflect]` type, as [Tool::of] described them.
+    pub fn decode<T>(&self) -> Result<T, String> {
+        match self.args.decode::<T>() {
+            Ok(value) => Ok(value),
+            Err(e) => Err(format("bad arguments for {}: {}", self.tool, e)),
+        }
+    }
+
+    /// The string argument `name`, which must be there.
+    pub fn str_arg(&self, name: str) -> Result<String, String> {
+        match self.opt_str(name) {
+            Some(s) => Ok(s),
+            None => Err(format("{} needs the string `{}`", self.tool, name)),
+        }
+    }
+
+    /// The string argument `name`, if it is there.
+    pub fn opt_str(&self, name: str) -> Option<String> {
+        match self.args.get(name) {
+            Some(v) => match v.as_str() {
+                Some(s) => Some(String::from(s)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The whole number argument `name`, which must be there.
+    pub fn i64_arg(&self, name: str) -> Result<i64, String> {
+        match self.opt_i64(name) {
+            Some(n) => Ok(n),
+            None => Err(format("{} needs the integer `{}`", self.tool, name)),
+        }
+    }
+
+    /// The whole number argument `name`, if it is there.
+    pub fn opt_i64(&self, name: str) -> Option<i64> {
+        match self.args.get(name) {
+            Some(v) => v.as_i64(),
+            None => None,
+        }
+    }
+
+    /// The whole argument `name` that is not negative, if it is there: an id or a count,
+    /// exactly, whatever its size.
+    pub fn opt_u64(&self, name: str) -> Option<u64> {
+        match self.args.get(name) {
+            Some(v) => v.as_u64(),
+            None => None,
+        }
+    }
+
+    /// The number argument `name`, if it is there.
+    pub fn opt_f64(&self, name: str) -> Option<f64> {
+        match self.args.get(name) {
+            Some(v) => v.as_f64(),
+            None => None,
+        }
+    }
+
+    /// The boolean argument `name`, if it is there.
+    pub fn opt_bool(&self, name: str) -> Option<bool> {
+        match self.args.get(name) {
+            Some(v) => v.as_bool(),
+            None => None,
+        }
+    }
+}
+
+/// Where the result of a call answered later goes ([Handler::Later]): a program keeps it
+/// until the result is ready (frames have passed, a picture is saved) and sends it then.
+pub struct Reply {
+    sender: Sender<Answer>,
+}
+
+impl Reply {
+    /// Answers the call. Nothing happens when the client stopped waiting.
+    pub fn send(self, result: Result<Vec<Content>, String>) {
+        let _ = self.sender.send(Answer::Tool(result));
+    }
+}
+
+/// How a tool is run on the program's state `C`.
+pub enum Handler<C> {
+    /// Answers at once. It is handed the call, with the tool's name, so one function can
+    /// serve several tools.
+    Now(fn(&mut C, &Call) -> Result<Vec<Content>, String>),
+    /// Answers later through the [Reply]; gives back a note for the agent log, or an error
+    /// (the reply is then answered with it).
+    Later(fn(&mut C, &Call, Reply) -> Result<String, String>),
+}
+
+/// A resource a server lists.
+pub struct Resource {
+    /// The URI that reads it.
+    pub uri: String,
+    /// A short name for it.
+    pub name: String,
+    /// What it holds.
+    pub description: String,
+    /// The MIME type of its text: `text/plain`, `text/markdown`.
+    pub mime_type: String,
+}
+
+impl Clone for Resource {
+    fn clone(&self) -> Resource {
+        Resource { uri: self.uri.clone(), name: self.name.clone(), description: self.description.clone(), mime_type: self.mime_type.clone() }
+    }
+}
+
+impl Resource {
+    /// A resource at `uri` with its name, description and MIME type.
+    pub fn new(uri: str, name: str, description: str, mime_type: str) -> Resource {
+        Resource { uri: String::from(uri), name: String::from(name), description: String::from(description), mime_type: String::from(mime_type) }
+    }
+}
+
+/// A family of resources: what it lists, and how it reads one. `read` answers `None` for
+/// a URI that is not of the family.
+pub struct Resources<C> {
+    /// The resources of the family there are now.
+    pub list: fn(&C) -> Vec<Resource>,
+    /// The text of the resource at a URI, or an error; `None` when the URI is not of the family.
+    pub read: fn(&mut C, str) -> Option<Result<String, String>>,
+}
+
+/// A call as the agent log keeps it.
+pub struct LogEntry {
+    /// Seconds since the registry was made.
+    pub time: f64,
+    /// The name of the tool called.
+    pub tool: String,
+    /// The tool and its arguments, cut short, and the error of a call that failed.
+    pub summary: String,
+    /// Whether the call succeeded.
+    pub ok: bool,
+    /// How long running it took on the program's thread.
+    pub millis: u64,
+}
+
+/// What the server thread asks the program's thread.
+enum Ask {
+    Call(Call),
+    List,
+    Read(String),
+}
+
+enum Answer {
+    Tool(Result<Vec<Content>, String>),
+    Listed(Vec<Resource>),
+    Read(Option<Result<(String, String), String>>),
+}
+
+struct Pending {
+    ask: Ask,
+    reply: Sender<Answer>,
+}
+
+/// What the server thread knows without asking the program's thread.
+struct Catalog {
+    name: String,
+    version: String,
+    instructions: Vec<String>,
+    tools: Vec<Tool>,
+    resources: bool,
+    sessions: Vec<String>,
+    timeout: f64,
+    last: Instant,
+    rng: Rng,
+}
+
+/// What the server thread holds.
+struct Shared {
+    catalog: Arc<Mutex<Catalog>>,
+    sender: Arc<Mutex<Sender<Pending>>>,
+}
+
+impl Clone for Shared {
+    fn clone(&self) -> Shared {
+        Shared { catalog: self.catalog.clone(), sender: self.sender.clone() }
+    }
+}
+
+/// A server running on its thread.
+struct Serving {
+    stop: Arc<Atomic<bool>>,
+    port: u16,
+    url: String,
+}
+
+/// What a program offers over MCP, and the server that offers it: tools and resources run
+/// on the program's state `C` when it calls [Mcp::drain], once a frame, so an agent sees and
+/// changes what the program shows.
+///
+/// ```ebe no_run
+/// # struct Arena { units: u32 }
+/// # #[reflect]
+/// # struct SpawnArgs { kind: String }
+/// # fn status(arena: &mut Arena, call: &Call) -> Result<Vec<Content>, String> {
+/// #     Ok([Content::Text(format("{} units", arena.units))].to_vec())
+/// # }
+/// # fn spawn_unit(arena: &mut Arena, call: &Call) -> Result<Vec<Content>, String> {
+/// #     let args: SpawnArgs = call.decode()?;
+/// #     arena.units += 1;
+/// #     Ok([Content::text(args.kind.as_str())].to_vec())
+/// # }
+/// # let mut arena = Arena { units: 0 };
+/// let mut mcp: Mcp<Arena> = Mcp::new("my-game");
+/// mcp.add_instructions("The running game. `status` reads it; `spawn` adds a unit.");
+/// mcp.add_tool(Tool::plain("status", "The game's state."), Handler::Now(status));
+/// mcp.add_tool(Tool::of::<SpawnArgs>("spawn", "Adds a unit."), Handler::Now(spawn_unit));
+/// let url = mcp.serve("127.0.0.1", 15704)?;
+/// loop {
+///     // .. the frame ..
+///     mcp.drain(&mut arena, 16);
+/// }
+/// ```
+pub struct Mcp<C> {
+    catalog: Arc<Mutex<Catalog>>,
+    handlers: Vec<Handler<C>>,
+    resources: Vec<Resources<C>>,
+    sender: Sender<Pending>,
+    receiver: Receiver<Pending>,
+    log: Vec<LogEntry>,
+    log_tool: bool,
+    started: Instant,
+    serving: Option<Serving>,
+}
+
+/// The most entries the agent log keeps.
+const LOG_LIMIT: usize = 500;
+
+impl<C> Mcp<C> {
+    /// A registry for a server called `name`, with nothing in it and no server running.
+    pub fn new(name: str) -> Mcp<C> {
+        let (sender, receiver) = channel::<Pending>();
+        let catalog = Catalog {
+            name: String::from(name),
+            version: String::from("0.1.0"),
+            instructions: Vec::new(),
+            tools: Vec::new(),
+            resources: false,
+            sessions: Vec::new(),
+            timeout: DEFAULT_CALL_TIMEOUT,
+            last: Instant::now(),
+            rng: Rng::from_entropy(),
+        };
+        Mcp { catalog: Arc::new(Mutex::new(catalog)), handlers: Vec::new(), resources: Vec::new(), sender, receiver, log: Vec::new(), log_tool: false, started: Instant::now(), serving: None }
+    }
+
+    /// Sets the version the server says it is.
+    pub fn set_version(&mut self, version: str) {
+        self.catalog.lock().version = String::from(version);
+    }
+
+    /// Adds a paragraph to the instructions a client gets when it connects: what the
+    /// program is and how its tools go together.
+    pub fn add_instructions(&mut self, text: str) {
+        self.catalog.lock().instructions.push(String::from(text));
+    }
+
+    /// Adds a tool run by `handler`. A tool of the same name as one added before replaces
+    /// it.
+    pub fn add_tool(&mut self, tool: Tool, handler: Handler<C>) {
+        let mut catalog = self.catalog.lock();
+        for i in 0..catalog.tools.len() {
+            if catalog.tools[i].name == tool.name {
+                catalog.tools[i] = tool;
+                self.handlers[i] = handler;
+                return;
+            }
+        }
+        catalog.tools.push(tool);
+        self.handlers.push(handler);
+    }
+
+    /// Adds `agent_log`, a tool that answers with the latest calls ([Mcp::log]).
+    pub fn add_agent_log_tool(&mut self) {
+        let tool = Tool::new("agent_log", "The latest MCP calls, as the program's agent log records them.", object_schema(Json::object().with("last", property("integer", "How many (default 50).")), [].as_slice()));
+        let mut catalog = self.catalog.lock();
+        for t in catalog.tools.iter() {
+            if t.name.as_str() == "agent_log" {
+                return;
+            }
+        }
+        catalog.tools.push(tool);
+        self.log_tool = true;
+    }
+
+    /// The tools, in the order they were added.
+    pub fn tools(&self) -> Vec<Tool> {
+        let catalog = self.catalog.lock();
+        let mut out: Vec<Tool> = Vec::new();
+        for t in catalog.tools.iter() {
+            out.push(t.clone());
+        }
+        out
+    }
+
+    /// Adds a family of resources.
+    pub fn add_resources(&mut self, resources: Resources<C>) {
+        self.resources.push(resources);
+        self.catalog.lock().resources = true;
+    }
+
+    /// How long a call waits for [Mcp::drain] before the client is told it timed out.
+    pub fn set_call_timeout(&mut self, seconds: f64) {
+        self.catalog.lock().timeout = seconds.max(0.01);
+    }
+
+    /// Serves MCP at `http://host:port/mcp` from a thread of its own, and gives that URL;
+    /// port 0 takes a free port. Only a loopback address is served: the tools change the
+    /// program and nothing checks who calls them ([Mcp::serve_anywhere] for others).
+    pub fn serve(&mut self, host: str, port: u16) -> Result<String, String> {
+        if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+            return Err(format("refusing to serve MCP on {} (only loopback addresses)", host));
+        }
+        self.serve_anywhere(host, port)
+    }
+
+    /// [Mcp::serve] on any address, for a machine on a trusted network.
+    pub fn serve_anywhere(&mut self, host: str, port: u16) -> Result<String, String> {
+        self.stop();
+        let listener = match TcpListener::bind(host, port) {
+            Ok(l) => l,
+            Err(e) => return Err(format("binding {}:{}: {}", host, port, e)),
+        };
+        let bound = listener.port();
+        let shared = Shared { catalog: self.catalog.clone(), sender: Arc::new(Mutex::new(self.sender.clone())) };
+        let stop: Arc<Atomic<bool>> = Arc::new(Atomic::new(false));
+        let stopping = stop.clone();
+        thread::spawn_with((listener, shared, stopping), |job| {
+            let (listener, shared, stopping) = job;
+            accept_loop(listener, shared, stopping)
+        }).detach();
+        let shown = if host == "::1" { String::from("[::1]") } else { String::from(host) };
+        let url = format("http://{}:{}{}", shown, bound, ENDPOINT);
+        self.serving = Some(Serving { stop, port: bound, url: url.clone() });
+        Ok(url)
+    }
+
+    /// The URL being served, while a server runs.
+    pub fn url(&self) -> Option<String> {
+        match &self.serving {
+            Some(s) => Some(s.url.clone()),
+            None => None,
+        }
+    }
+
+    /// Stops the server. Calls it had not answered are told the program went away.
+    pub fn stop(&mut self) {
+        if let Some(s) = &self.serving {
+            s.stop.store(true);
+            // wake the thread waiting for a connection
+            let _ = TcpStream::connect_timeout("127.0.0.1", s.port, Duration::from_millis(200));
+        }
+        self.serving = None;
+    }
+
+    /// Seconds since a client last asked anything: for a program that quits when no agent
+    /// has used it for a while.
+    pub fn idle_seconds(&self) -> f64 {
+        self.catalog.lock().last.elapsed().as_secs_f64()
+    }
+
+    /// The latest calls, oldest first.
+    pub fn log(&self) -> [LogEntry] {
+        self.log.as_slice()
+    }
+
+    /// Runs up to `max` calls and resource requests that wait, in order, on `ctx`: once a
+    /// frame, from the program's own thread. Gives how many tool calls ran.
+    pub fn drain(&mut self, ctx: &mut C, max: usize) -> usize {
+        let mut calls = 0;
+        for _ in 0..max {
+            let pending = match self.receiver.try_recv() {
+                Some(p) => p,
+                None => break,
+            };
+            let Pending { ask, reply } = pending;
+            match ask {
+                Ask::Call(call) => {
+                    calls += 1;
+                    self.run(ctx, call, reply);
+                }
+                Ask::List => {
+                    let mut all: Vec<Resource> = Vec::new();
+                    for r in self.resources.iter() {
+                        let found = (r.list)(ctx);
+                        for item in found.iter() {
+                            all.push(item.clone());
+                        }
+                    }
+                    let _ = reply.send(Answer::Listed(all));
+                }
+                Ask::Read(uri) => {
+                    let mut answer: Option<Result<(String, String), String>> = None;
+                    for r in self.resources.iter() {
+                        match (r.read)(ctx, uri.as_str()) {
+                            Some(Ok(text)) => {
+                                let mut mime = String::from("text/plain");
+                                for item in (r.list)(ctx).iter() {
+                                    if item.uri == uri {
+                                        mime = item.mime_type.clone();
+                                    }
+                                }
+                                answer = Some(Ok((mime, text)));
+                                break;
+                            }
+                            Some(Err(e)) => {
+                                answer = Some(Err(e));
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                    let _ = reply.send(Answer::Read(answer));
+                }
+            }
+        }
+        calls
+    }
+
+    fn run(&mut self, ctx: &mut C, call: Call, reply: Sender<Answer>) {
+        let started = Instant::now();
+        let mut summary = format("{} {}", call.tool, call.args.to_text());
+        if summary.len() > 160 {
+            let mut cut = 157;
+            while !summary.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            summary.truncate(cut);
+            summary.push_str("...");
+        }
+        let mut index: Option<usize> = None;
+        {
+            let catalog = self.catalog.lock();
+            for i in 0..catalog.tools.len() {
+                if catalog.tools[i].name == call.tool {
+                    index = Some(i);
+                }
+            }
+        }
+        let ok = if self.log_tool && call.tool.as_str() == "agent_log" {
+            let last = match call.opt_i64("last") {
+                Some(n) => n.max(0) as usize,
+                None => 50,
+            };
+            let _ = reply.send(Answer::Tool(Ok(self.log_contents(last))));
+            true
+        } else {
+            match index {
+                Some(i) if i < self.handlers.len() => match &self.handlers[i] {
+                    Handler::Now(f) => {
+                        let result = f(ctx, &call);
+                        let ok = match &result {
+                            Ok(_) => true,
+                            Err(e) => {
+                                summary = format("{}: {}", summary, e);
+                                false
+                            }
+                        };
+                        let _ = reply.send(Answer::Tool(result));
+                        ok
+                    }
+                    Handler::Later(f) => {
+                        let keep = reply.clone();
+                        match f(ctx, &call, Reply { sender: reply }) {
+                            Ok(note) => {
+                                if !note.is_empty() {
+                                    summary = format("{} {}", summary, note);
+                                }
+                                true
+                            }
+                            Err(e) => {
+                                summary = format("{}: {}", summary, e);
+                                let _ = keep.send(Answer::Tool(Err(e)));
+                                false
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    let error = format("unknown tool '{}'", call.tool);
+                    summary = format("{}: {}", summary, error);
+                    let _ = reply.send(Answer::Tool(Err(error)));
+                    false
+                }
+            }
+        };
+        let entry = LogEntry { time: self.started.elapsed().as_secs_f64(), tool: call.tool.clone(), summary, ok, millis: started.elapsed().as_millis() as u64 };
+        self.log.push(entry);
+        if self.log.len() > LOG_LIMIT {
+            let _ = self.log.remove(0);
+        }
+    }
+
+    fn log_contents(&self, last: usize) -> Vec<Content> {
+        let from = if self.log.len() > last { self.log.len() - last } else { 0 };
+        let mut entries = Json::array();
+        for i in from..self.log.len() {
+            let e = &self.log[i];
+            let entry = Json::object().with("time", Json::num(e.time)).with("tool", Json::str(e.tool.as_str())).with("summary", Json::str(e.summary.as_str())).with("ok", Json::Bool(e.ok)).with("millis", Json::num(e.millis as f64));
+            entries = entries.push(entry);
+        }
+        let mut out: Vec<Content> = Vec::new();
+        out.push(Content::Json(entries));
+        out
+    }
+}
+
+/// Accepts connections until stopped, each answered on a thread of its own.
+fn accept_loop(listener: TcpListener, shared: Shared, stop: Arc<Atomic<bool>>) {
+    loop {
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(_) => {
+                if stop.load() {
+                    return;
+                }
+                core::time::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        if stop.load() {
+            return;
+        }
+        let job = (stream, shared.clone());
+        thread::spawn_with(job, |job| {
+            let (stream, shared) = job;
+            let _ = stream.set_timeout(Some(Duration::from_secs(30)));
+            let handler: sync |&Request| -> Response = |request| answer(&shared, request);
+            let _ = serve_connection(stream, Limits::standard(), &handler);
+        }).detach();
+    }
+}
+
+/// Whether a browser page from `origin` may call: only pages of this machine, against DNS
+/// rebinding.
+fn local_origin(origin: str) -> bool {
+    let rest = if origin.starts_with("http://") {
+        origin[7..]
+    } else if origin.starts_with("https://") {
+        origin[8..]
+    } else {
+        return false;
+    };
+    rest.starts_with("localhost") || rest.starts_with("127.0.0.1") || rest.starts_with("[::1]")
+}
+
+fn rpc_error(id: Json, code: i64, message: str) -> Json {
+    let error = Json::object().with("code", Json::num(code as f64)).with("message", Json::str(message));
+    Json::object().with("jsonrpc", Json::str("2.0")).with("id", id).with("error", error)
+}
+
+fn rpc_result(id: Json, result: Json) -> Json {
+    Json::object().with("jsonrpc", Json::str("2.0")).with("id", id).with("result", result)
+}
+
+/// The HTTP side: checks the request and answers each JSON-RPC message in it.
+fn answer(shared: &Shared, request: &Request) -> Response {
+    if request.path() != ENDPOINT {
+        return Response::text(404, "not found");
+    }
+    if let Some(origin) = request.headers.get("Origin") {
+        if !local_origin(origin) {
+            return Response::text(403, "forbidden origin");
+        }
+    }
+    let session = request.headers.get("Mcp-Session-Id");
+    let method = format("{}", request.method);
+    let method = method.as_str();
+    if method == "GET" {
+        // no stream of the server's own messages: it sends none
+        return Response::new(405).header("Allow", "POST, DELETE");
+    }
+    if method == "DELETE" {
+        return match session {
+            Some(id) => {
+                let mut catalog = shared.catalog.lock();
+                let mut found = false;
+                for i in 0..catalog.sessions.len() {
+                    if catalog.sessions[i].as_str() == id {
+                        let _ = catalog.sessions.remove(i);
+                        found = true;
+                        break;
+                    }
+                }
+                if found { Response::new(200) } else { Response::text(404, "no such session") }
+            }
+            None => Response::text(400, "no session"),
+        };
+    }
+    if method != "POST" {
+        return Response::new(405).header("Allow", "POST, DELETE");
+    }
+    shared.catalog.lock().last = Instant::now();
+    let text = match request.text() {
+        Ok(t) => t,
+        Err(_) => return Response::json(400, rpc_error(Json::Null, -32700, "the body is not UTF-8").to_text().as_str()),
+    };
+    let message = match Json::parse(text.as_str()) {
+        Ok(m) => m,
+        Err(e) => return Response::json(400, rpc_error(Json::Null, -32700, format("parse error: {}", e).as_str()).to_text().as_str()),
+    };
+    let batch = match &message {
+        Json::Array(_) => true,
+        _ => false,
+    };
+    let mut messages: Vec<Json> = Vec::new();
+    if batch {
+        for m in message.items().iter() {
+            messages.push(m.clone());
+        }
+    } else {
+        messages.push(message);
+    }
+    let mut new_session: Option<String> = None;
+    let mut initializing = false;
+    for m in messages.iter() {
+        if m.get("method").is_some() && m.get("method").unwrap().as_str() == Some("initialize") {
+            initializing = true;
+        }
+    }
+    if initializing {
+        let mut catalog = shared.catalog.lock();
+        let id = format("{:016x}{:016x}", catalog.rng.next_u64(), catalog.rng.next_u64());
+        catalog.sessions.push(id.clone());
+        new_session = Some(id);
+    } else if let Some(id) = session {
+        let catalog = shared.catalog.lock();
+        let mut known = false;
+        for s in catalog.sessions.iter() {
+            if s.as_str() == id {
+                known = true;
+            }
+        }
+        if !known {
+            return Response::json(404, rpc_error(Json::Null, -32001, "no such session: initialize again").to_text().as_str());
+        }
+    }
+    let mut replies: Vec<Json> = Vec::new();
+    for m in messages.iter() {
+        if let Some(r) = respond(shared, m) {
+            replies.push(r);
+        }
+    }
+    let mut response = if replies.is_empty() {
+        Response::new(202)
+    } else if batch {
+        Response::json(200, Json::Array(replies).to_text().as_str())
+    } else {
+        Response::json(200, replies[0].to_text().as_str())
+    };
+    if let Some(id) = new_session {
+        response = response.header("Mcp-Session-Id", id.as_str());
+    }
+    response
+}
+
+/// The answer to one JSON-RPC message; `None` for a notification or a client's response.
+fn respond(shared: &Shared, message: &Json) -> Option<Json> {
+    let method = match message.get("method") {
+        Some(m) => match m.as_str() {
+            Some(s) => String::from(s),
+            None => return Some(rpc_error(Json::Null, -32600, "the method is not a string")),
+        },
+        None => return None,
+    };
+    let id = match message.get("id") {
+        Some(id) => id.clone(),
+        None => return None,
+    };
+    let params = match message.get("params") {
+        Some(p) => p.clone(),
+        None => Json::object(),
+    };
+    let m = method.as_str();
+    if m == "initialize" {
+        return Some(rpc_result(id, initialize_result(shared, &params)));
+    }
+    if m == "ping" {
+        return Some(rpc_result(id, Json::object()));
+    }
+    if m == "tools/list" {
+        let catalog = shared.catalog.lock();
+        let mut tools = Json::array();
+        for t in catalog.tools.iter() {
+            tools = tools.push(t.to_json());
+        }
+        return Some(rpc_result(id, Json::object().with("tools", tools)));
+    }
+    if m == "tools/call" {
+        let name = match params.get("name") {
+            Some(n) => match n.as_str() {
+                Some(s) => String::from(s),
+                None => return Some(rpc_error(id, -32602, "the tool's name is not a string")),
+            },
+            None => return Some(rpc_error(id, -32602, "no tool named")),
+        };
+        let mut known = false;
+        for t in shared.catalog.lock().tools.iter() {
+            if t.name == name {
+                known = true;
+            }
+        }
+        if !known {
+            return Some(rpc_error(id, -32602, format("unknown tool: {}", name).as_str()));
+        }
+        let args = match params.get("arguments") {
+            Some(a) if !a.is_null() => a.clone(),
+            _ => Json::object(),
+        };
+        let result = match ask(shared, Ask::Call(Call { tool: name, args })) {
+            Ok(Answer::Tool(Ok(contents))) => {
+                let mut items = Json::array();
+                for c in contents.iter() {
+                    items = items.push(c.to_json());
+                }
+                Json::object().with("content", items).with("isError", Json::Bool(false))
+            }
+            Ok(Answer::Tool(Err(e))) => tool_error(e.as_str()),
+            Ok(_) => tool_error("a wrong answer from the program"),
+            Err(e) => tool_error(e.as_str()),
+        };
+        return Some(rpc_result(id, result));
+    }
+    if m == "resources/list" {
+        return Some(match ask(shared, Ask::List) {
+            Ok(Answer::Listed(list)) => {
+                let mut items = Json::array();
+                for r in list.iter() {
+                    items = items.push(Json::object().with("uri", Json::str(r.uri.as_str())).with("name", Json::str(r.name.as_str())).with("description", Json::str(r.description.as_str())).with("mimeType", Json::str(r.mime_type.as_str())));
+                }
+                rpc_result(id, Json::object().with("resources", items))
+            }
+            Ok(_) => rpc_error(id, -32603, "a wrong answer from the program"),
+            Err(e) => rpc_error(id, -32603, e.as_str()),
+        });
+    }
+    if m == "resources/templates/list" {
+        return Some(rpc_result(id, Json::object().with("resourceTemplates", Json::array())));
+    }
+    if m == "resources/read" {
+        let uri = match params.get("uri") {
+            Some(u) => match u.as_str() {
+                Some(s) => String::from(s),
+                None => return Some(rpc_error(id, -32602, "the uri is not a string")),
+            },
+            None => return Some(rpc_error(id, -32602, "no uri")),
+        };
+        return Some(match ask(shared, Ask::Read(uri.clone())) {
+            Ok(Answer::Read(Some(Ok((mime, text))))) => {
+                let one = Json::object().with("uri", Json::str(uri.as_str())).with("mimeType", Json::str(mime.as_str())).with("text", Json::str(text.as_str()));
+                rpc_result(id, Json::object().with("contents", Json::array().push(one)))
+            }
+            Ok(Answer::Read(Some(Err(e)))) => rpc_error(id, -32603, e.as_str()),
+            Ok(Answer::Read(None)) => rpc_error(id, -32002, format("resource not found: {}", uri).as_str()),
+            Ok(_) => rpc_error(id, -32603, "a wrong answer from the program"),
+            Err(e) => rpc_error(id, -32603, e.as_str()),
+        });
+    }
+    Some(rpc_error(id, -32601, format("method not found: {}", m).as_str()))
+}
+
+fn tool_error(text: str) -> Json {
+    let item = Json::object().with("type", Json::str("text")).with("text", Json::str(text));
+    Json::object().with("content", Json::array().push(item)).with("isError", Json::Bool(true))
+}
+
+fn initialize_result(shared: &Shared, params: &Json) -> Json {
+    let asked = match params.get("protocolVersion") {
+        Some(v) => match v.as_str() {
+            Some(s) => String::from(s),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
+    let mut version = PROTOCOL_VERSIONS[0];
+    for v in PROTOCOL_VERSIONS {
+        if asked.as_str() == v {
+            version = v;
+        }
+    }
+    let catalog = shared.catalog.lock();
+    let mut capabilities = Json::object().with("tools", Json::object().with("listChanged", Json::Bool(false)));
+    if catalog.resources {
+        capabilities.set("resources", Json::object());
+    }
+    let info = Json::object().with("name", Json::str(catalog.name.as_str())).with("version", Json::str(catalog.version.as_str()));
+    let mut result = Json::object().with("protocolVersion", Json::str(version)).with("capabilities", capabilities).with("serverInfo", info);
+    if !catalog.instructions.is_empty() {
+        let mut text = String::new();
+        for i in 0..catalog.instructions.len() {
+            if i > 0 {
+                text.push_str("\n\n");
+            }
+            text.push_str(catalog.instructions[i].as_str());
+        }
+        result.set("instructions", Json::Str(text));
+    }
+    result
+}
+
+/// Hands `what` to the program's thread and waits for its answer.
+fn ask(shared: &Shared, what: Ask) -> Result<Answer, String> {
+    let (reply, answer) = channel::<Answer>();
+    let timeout = shared.catalog.lock().timeout;
+    let sent = shared.sender.lock().send(Pending { ask: what, reply });
+    if sent.is_err() {
+        return Err(String::from("the program has gone away"));
+    }
+    match answer.recv_timeout(Duration::from_secs_f64(timeout)) {
+        Some(a) => Ok(a),
+        None => Err(format("timed out after {} s (is the program calling drain?)", timeout)),
+    }
+}

@@ -1,0 +1,429 @@
+// The instanced sprite scene without a window: it draws into a texture of 64 by 64, whose
+// texels are read back.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Blend, ColorAttachment, Filter, Format, Gpu, PassDesc, Texture, TextureDesc, TextureKind};
+use ebegine::shader::Library;
+use ebegine::sprite::{KindDesc, Mesh2d, Scene2d, Shape2d, Sprite, Text2d, View2d, WorldTarget};
+use ebegine::text::Font;
+use gfx_core::{Color, Rect};
+
+fn stage(gpu: &Gpu, format: Format, view: View2d) -> (Texture, Scene2d) {
+    let target = gpu.texture(&TextureDesc::target(64, 64, format));
+    let mut scene = Scene2d::new(gpu, format, 1).unwrap();
+    scene.begin(gpu, 64, 64, view, 0.0);
+    (target, scene)
+}
+
+fn show(gpu: &Gpu, scene: &mut Scene2d, target: &Texture) -> Vec<u8> {
+    let encoder = gpu.encoder("sprites");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    gpu.read_texture(target, 0, 0).unwrap()
+}
+
+fn at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 64 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+fn close(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    let near = |a: u8, b: u8| -> bool {
+        let (a, b) = (a as i32, b as i32);
+        a - b <= 2 && b - a <= 2
+    };
+    near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2)
+}
+
+#[test]
+fn a_sprite_in_pixels_fills_its_rectangle_on_either_kind_of_target() {
+    let gpu = Gpu::headless().unwrap();
+    for format in [Format::Rgba8, Format::Rgba8Srgb] {
+        let (target, mut scene) = stage(&gpu, format, View2d::pixels(64, 64));
+        let white = scene.white();
+        scene.add(Sprite::new(white, Vec2::new(8.0, 8.0), Vec2::new(16.0, 16.0)).anchored(Vec2::new(0.0, 0.0)).tinted(Color::rgb(200, 80, 40)));
+        let texels = show(&gpu, &mut scene, &target);
+        assert(close(at(texels.as_slice(), 8, 8), (200, 80, 40)));
+        assert(close(at(texels.as_slice(), 23, 23), (200, 80, 40)));
+        assert_eq(at(texels.as_slice(), 7, 8), (0, 0, 0));
+        assert_eq(at(texels.as_slice(), 24, 23), (0, 0, 0));
+        assert_eq((scene.sprite_count(), scene.call_count()), (1, 1));
+    }
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_view_with_y_up_puts_a_sprite_on_its_feet_above_the_middle() {
+    let gpu = Gpu::headless().unwrap();
+    // 64 units high about (100, 100): a unit a pixel, y up
+    let view = View2d::fixed_height(Vec2::new(100.0, 100.0), 64.0);
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, view);
+    let white = scene.white();
+    scene.add(Sprite::new(white, Vec2::new(100.0, 100.0), Vec2::new(8.0, 16.0)).anchored(Vec2::new(0.5, 1.0)).tinted(Color::rgb(255, 0, 0)));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 32, 20), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 31), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 33), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 15), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn views_take_points_to_the_screen_and_back() {
+    let view = View2d { center: Vec2::new(10.0, -4.0), height: 660.0, rotation: 0.3, y_down: false };
+    let p = Vec2::new(57.0, 12.5);
+    let screen = view.to_screen(p, 1280, 720);
+    let back = view.to_world(screen, 1280, 720);
+    assert((back - p).length() < 0.001);
+    let flat = View2d::fixed_height(Vec2::new(0.0, 0.0), 720.0);
+    assert_eq(flat.to_screen(Vec2::new(0.0, 100.0), 1280, 720), Vec2::new(640.0, 260.0));
+    let (low, high) = flat.visible(1280, 720);
+    assert_eq((low, high), (Vec2::new(-640.0, -360.0), Vec2::new(640.0, 360.0)));
+    // the matrix agrees with to_screen
+    let clip = view.clip_from_world(1280, 720).transform_point3(core::math3d::Vec3::new(p.x, p.y, 0.0));
+    let x = (clip.x + 1.0) * 0.5 * 1280.0;
+    let y = (1.0 - clip.y) * 0.5 * 720.0;
+    assert((Vec2::new(x, y) - screen).length() < 0.01);
+}
+
+#[test]
+fn a_higher_z_covers_a_lower_whatever_the_order_they_came_in() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let white = scene.white();
+    let plate = Sprite::new(white, Vec2::new(32.0, 32.0), Vec2::new(20.0, 20.0));
+    scene.add(plate.at_z(2.0).tinted(Color::rgb(0, 0, 255)));
+    scene.add(plate.at_z(1.0).tinted(Color::rgb(0, 255, 0)));
+    scene.add(plate.at_z(-1.0).tinted(Color::rgb(255, 0, 0)).scaled(Vec2::new(2.0, 2.0)));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 26, 26), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 18, 32), (255, 0, 0));
+    // one material and texture: one call
+    assert_eq(scene.call_count(), 1);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn sprites_of_one_depth_are_grouped_by_texture() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let red = gpu.texture_from_rgba("red", 1, 1, [255u8, 0, 0, 255].as_slice(), false, false);
+    let red = scene.texture(red.view(), Filter::Nearest, false);
+    let white = scene.white();
+    let mut i = 0;
+    while i < 8 {
+        let at = Vec2::new(4.0 + 8.0 * i as f32, 4.0);
+        scene.add(Sprite::new(if i % 2 == 0 { red } else { white }, at, Vec2::new(6.0, 6.0)));
+        i += 1;
+    }
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 4, 4), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 12, 4), (255, 255, 255));
+    assert_eq((scene.sprite_count(), scene.call_count()), (8, 2));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn y_sort_draws_the_lower_sprite_in_front() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::fixed_height(Vec2::new(0.0, 0.0), 64.0));
+    scene.set_y_sort(true);
+    let white = scene.white();
+    // the lower one (y = -4) came first but is in front
+    scene.add(Sprite::new(white, Vec2::new(0.0, -4.0), Vec2::new(20.0, 20.0)).tinted(Color::rgb(0, 255, 0)));
+    scene.add(Sprite::new(white, Vec2::new(0.0, 4.0), Vec2::new(20.0, 20.0)).tinted(Color::rgb(255, 0, 0)));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 32, 20), (255, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_sprite_shows_a_part_of_its_texture_and_mirrors_it() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    // red on the left, blue on the right
+    let strip = gpu.texture_from_rgba("strip", 2, 1, [255u8, 0, 0, 255, 0, 0, 255, 255].as_slice(), false, false);
+    let strip = scene.texture(strip.view(), Filter::Nearest, false);
+    let left = scene.uv_of(strip, Rect::new(0.0, 0.0, 1.0, 1.0));
+    scene.add(Sprite::new(strip, Vec2::new(16.0, 16.0), Vec2::new(16.0, 16.0)).showing(left));
+    scene.add(Sprite::new(strip, Vec2::new(48.0, 16.0), Vec2::new(16.0, 16.0)).flipped(true, false));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 10, 16), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 22, 16), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 42, 16), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 54, 16), (255, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_turned_sprite_lies_on_its_side() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let white = scene.white();
+    scene.add(Sprite::new(white, Vec2::new(32.0, 32.0), Vec2::new(4.0, 40.0)).turned(1.5707964));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 15, 32), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 32, 15), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+const TINTED_WGSL: str = "
+struct Tinted { color: vec4f, lift: f32 }
+@group(2) @binding(0) var<uniform> params: Tinted;
+@group(2) @binding(1) var layers: texture_2d_array<f32>;
+@group(2) @binding(2) var layers_sampler: sampler;
+
+fn vertex2d(v: SpriteVertex) -> SpriteVertex {
+    var out = v;
+    out.local.y += params.lift + v.custom.x;
+    out.extra0 = vec4f(0.0, 1.0, 0.0, 1.0);
+    return out;
+}
+
+fn fragment2d(in: Sprite2d) -> vec4f {
+    let layer = textureSample(layers, layers_sampler, in.uv, 0);
+    return params.color * in.extra0.g * layer;
+}
+";
+
+#[test]
+fn a_material_moves_corners_and_colours_with_its_own_parameters() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let mut library = Library::new();
+    library.add("tinted", TINTED_WGSL);
+    let kinds = [TextureKind::Array];
+    let kind = scene.kind(&gpu, &mut library, &KindDesc { vertex: true, fragment: true, params_size: 32, textures: kinds.as_slice(), ..KindDesc::new("tinted") }).unwrap();
+    let material = scene.material(&gpu, kind);
+    // magenta, lifted 10 units: in a view with y down that is down the screen
+    scene.set_params(&gpu, material, gpu::bytes_of([1.0f32, 0.0, 1.0, 1.0, 10.0, 0.0, 0.0, 0.0].as_slice()));
+    let white = scene.white();
+    scene.add(Sprite::new(white, Vec2::new(16.0, 16.0), Vec2::new(8.0, 8.0)).in_material(material).with_custom(Vec4::new(2.0, 0.0, 0.0, 0.0)));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 16, 16), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 16, 28), (255, 0, 255));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn plain_materials_blend_their_own_ways() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let add = scene.plain(&gpu, Blend::Additive).unwrap();
+    let most = scene.plain(&gpu, Blend::Max).unwrap();
+    let white = scene.white();
+    let base = Sprite::new(white, Vec2::new(16.0, 16.0), Vec2::new(16.0, 16.0));
+    scene.add(base.tinted(Color::rgb(100, 0, 0)));
+    scene.add(base.at_z(1.0).in_material(add).tinted(Color::rgb(0, 0, 100)));
+    let right = Sprite::new(white, Vec2::new(48.0, 16.0), Vec2::new(16.0, 16.0));
+    scene.add(right.tinted(Color::rgb(200, 0, 0)));
+    scene.add(right.at_z(1.0).in_material(most).tinted(Color::rgb(100, 0, 150)));
+    let texels = show(&gpu, &mut scene, &target);
+    assert(close(at(texels.as_slice(), 16, 16), (100, 0, 100)));
+    assert(close(at(texels.as_slice(), 48, 16), (200, 0, 150)));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn shapes_and_meshes_are_drawn_in_order_among_the_sprites() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let white = scene.white();
+    let mut band = Shape2d::new();
+    band.rect(Rect::new(0.0, 0.0, 40.0, 8.0), Vec4::new(0.0, 1.0, 0.0, 1.0));
+    let floor = Mesh2d::new(&gpu, &band);
+    // a mesh below a sprite, a shape above it
+    scene.add(Sprite::new(white, Vec2::new(32.0, 32.0), Vec2::new(16.0, 16.0)).at_z(1.0).tinted(Color::rgb(255, 0, 0)));
+    scene.add_mesh(&floor, Sprite::placing(white, Vec2::new(12.0, 26.0)));
+    scene.add_shape(&band, Sprite::placing(white, Vec2::new(12.0, 34.0)).at_z(2.0).tinted(Color::rgb(0, 0, 255)));
+    // sprites after a shape of the same look still draw
+    scene.add(Sprite::new(white, Vec2::new(4.0, 4.0), Vec2::new(4.0, 4.0)).at_z(3.0));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 32, 28), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 20, 28), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 32, 36), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 25), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 4, 4), (255, 255, 255));
+    assert_eq((scene.sprite_count(), scene.call_count()), (4, 4));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_ribbon_follows_its_points_and_a_disc_is_round() {
+    let mut band = Shape2d::new();
+    band.ribbon([Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)].as_slice(), [2.0].as_slice(), [Vec4::new(1.0, 1.0, 1.0, 1.0)].as_slice());
+    assert_eq((band.len(), band.index_count()), (6, 12));
+    let mut disc = Shape2d::new();
+    disc.disc(Vec2::new(0.0, 0.0), 5.0, 12, Vec4::new(1.0, 1.0, 1.0, 1.0), Vec4::new(1.0, 1.0, 1.0, 0.0));
+    assert_eq((disc.len(), disc.index_count()), (14, 36));
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let white = scene.white();
+    let mut line = Shape2d::new();
+    line.ribbon([Vec2::new(8.0, 8.0), Vec2::new(56.0, 8.0), Vec2::new(56.0, 56.0)].as_slice(), [4.0].as_slice(), [Vec4::new(1.0, 1.0, 0.0, 1.0)].as_slice());
+    scene.add_shape(&line, Sprite::placing(white, Vec2::new(0.0, 0.0)));
+    let texels = show(&gpu, &mut scene, &target);
+    assert_eq(at(texels.as_slice(), 30, 8), (255, 255, 0));
+    assert_eq(at(texels.as_slice(), 56, 30), (255, 255, 0));
+    assert_eq(at(texels.as_slice(), 30, 12), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+static WORLD_FONT: [u8] = include_bytes("../../../../vendor/ebegine/examples/2d/assets/DroidSans.ttf");
+
+/// The lowest and highest rows and columns where the red channel is over 128.
+fn lit(texels: [u8], channel: usize) -> (usize, usize, usize, usize) {
+    let (mut x0, mut y0, mut x1, mut y1) = (64usize, 64usize, 0usize, 0usize);
+    let mut y = 0;
+    while y < 64 {
+        let mut x = 0;
+        while x < 64 {
+            if texels[(y * 64 + x) * 4 + channel] > 128 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    (x0, y0, x1, y1)
+}
+
+#[test]
+fn text_in_a_world_with_y_up_stands_upright_about_its_anchor_with_a_shadow() {
+    let gpu = Gpu::headless().unwrap();
+    let font = Font::new(&gpu, WORLD_FONT.to_vec()).unwrap();
+    // a unit a pixel, y up, the world's origin in the middle
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::fixed_height(Vec2::new(0.0, 0.0), 64.0));
+    scene.add_text(&gpu, &font, "11", Text2d::new(Vec2::new(0.0, 0.0), 20.0).colored(Color::rgb(255, 0, 0)).with_shadow(Vec2::new(2.0, 2.0), Color::rgb(0, 0, 255)));
+    let texels = show(&gpu, &mut scene, &target);
+    let (x0, y0, x1, y1) = lit(texels.as_slice(), 0);
+    // red glyphs about the middle; the digits stand from about y 24 to 40, not upside down
+    assert(x0 >= 20 && x1 <= 44 && y0 >= 20 && y1 <= 44);
+    assert(x1 > 32 && x0 < 32);
+    // the shadow is below and to the right of the text
+    let (sx0, sy0, sx1, sy1) = lit(texels.as_slice(), 2);
+    assert(sx1 > x1 && sy1 > y1);
+    assert(sx0 >= x0 && sy0 >= y0);
+    // a "1" is a tall stroke with a flag at its top left: its top row reaches further left
+    // than its bottom row's foot when it is upright
+    assert(y1 - y0 >= 10);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn distance_field_text_is_drawn_as_fields() {
+    let gpu = Gpu::headless().unwrap();
+    let mut font = Font::new(&gpu, WORLD_FONT.to_vec()).unwrap();
+    font.set_field(8.0);
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    scene.add_text(&gpu, &font, "H", Text2d::new(Vec2::new(32.0, 32.0), 40.0));
+    let texels = show(&gpu, &mut scene, &target);
+    let (x0, y0, x1, y1) = lit(texels.as_slice(), 1);
+    assert(x1 - x0 >= 15 && y1 - y0 >= 20);
+    assert_eq(at(texels.as_slice(), 2, 2), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn outlined_text_in_the_world_rings_its_glyphs_in_one_quad_each() {
+    let gpu = Gpu::headless().unwrap();
+    let font = Font::new(&gpu, WORLD_FONT.to_vec()).unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    scene.add_text(&gpu, &font, "H", Text2d::new(Vec2::new(32.0, 32.0), 40.0).colored(Color::rgb(255, 255, 255)).with_outline(3.0, Color::rgb(255, 0, 0)));
+    assert_eq(scene.len(), 1);
+    let texels = show(&gpu, &mut scene, &target);
+    let (mut red, mut white) = (0, 0);
+    let mut i = 0;
+    while i < 64 * 64 {
+        let (r, g, b) = (texels[i * 4], texels[i * 4 + 1], texels[i * 4 + 2]);
+        if r > 200 && g < 60 && b < 60 {
+            red += 1;
+        }
+        if r > 200 && g > 200 && b > 200 {
+            white += 1;
+        }
+        i += 1;
+    }
+    assert(red > 60 && white > 50);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_soft_shadow_in_the_world_fades_at_its_edge() {
+    let gpu = Gpu::headless().unwrap();
+    let font = Font::new(&gpu, WORLD_FONT.to_vec()).unwrap();
+    let (target, mut scene) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    scene.add_text(&gpu, &font, "H", Text2d::new(Vec2::new(32.0, 32.0), 40.0).colored(Color::rgb(255, 0, 0)).with_soft_shadow(Vec2::new(3.0, 3.0), 3.0, Color::rgb(0, 255, 0)));
+    assert_eq(scene.len(), 2);
+    let texels = show(&gpu, &mut scene, &target);
+    let (mut full, mut between) = (0, 0);
+    let mut i = 0;
+    while i < 64 * 64 {
+        let (r, g) = (texels[i * 4], texels[i * 4 + 1]);
+        if r < 20 && g > 200 {
+            full += 1;
+        }
+        if r < 20 && g > 30 && g < 200 {
+            between += 1;
+        }
+        i += 1;
+    }
+    assert(full > 5 && between > 10);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn the_world_drawn_at_half_size_with_samples_covers_the_window() {
+    let gpu = Gpu::headless().unwrap();
+    let mut world = WorldTarget::new(Format::Rgba8, 4, 0.5);
+    assert(world.prepare(&gpu, 64, 64));
+    assert(!world.prepare(&gpu, 64, 64));
+    assert_eq(world.size(), (32, 32));
+    let mut scene = Scene2d::new(&gpu, world.format(), world.samples()).unwrap();
+    // the world seen 64 units high: the same view as in a window of 64 pixels
+    let view = View2d::fixed_height(Vec2::new(0.0, 0.0), 64.0);
+    scene.begin(&gpu, 32, 32, view, 0.0);
+    let white = scene.white();
+    scene.add(Sprite::new(white, Vec2::new(-16.0, 0.0), Vec2::new(16.0, 16.0)).tinted(Color::rgb(255, 0, 0)));
+    // a turned square: its edges are smoothed by the samples
+    scene.add(Sprite::new(white, Vec2::new(16.0, 0.0), Vec2::new(16.0, 16.0)).turned(0.4));
+    let encoder = gpu.encoder("world");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([world.attachment(Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let small = gpu.read_texture(world.texture(), 0, 0).unwrap();
+    let mut between = 0;
+    let mut i = 0;
+    while i < 32 * 32 {
+        let g = small[i * 4 + 1];
+        if g > 20 && g < 235 {
+            between += 1;
+        }
+        i += 1;
+    }
+    assert(between > 4);
+    // the screen draws the picture over the window
+    let (target, mut screen) = stage(&gpu, Format::Rgba8, View2d::pixels(64, 64));
+    let picture = screen.texture(world.view(), Filter::Linear, false);
+    screen.add(world.cover(picture));
+    let texels = show(&gpu, &mut screen, &target);
+    assert_eq(at(texels.as_slice(), 16, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 48, 32), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 2, 2), (0, 0, 0));
+    // the pointer finds the same point of the world at any scale
+    assert_eq(view.to_world(Vec2::new(16.0, 32.0), 64, 64), Vec2::new(-16.0, 0.0));
+    assert_eq(gpu.error_count(), 0);
+}

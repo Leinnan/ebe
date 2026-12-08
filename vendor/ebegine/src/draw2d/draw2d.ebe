@@ -1,0 +1,1593 @@
+//! Drawing in two dimensions: one batch of rectangles, gradients, lines, round shapes and
+//! textured quads, drawn into any pass.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec2;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::gpu::{ColorAttachment, PassDesc};
+//! # use gfx_core::{Color, Rect};
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let hero = app.gpu().texture_from_rgba("hero", 1, 1, [255u8, 200, 100, 255].as_slice(), true, false);
+//! let mut draw = Draw2d::new(app.gpu(), app.format())?;
+//! // each frame:
+//! draw.begin(app.gpu(), frame.width(), frame.height(), frame.time as f32);
+//! draw.rect(Rect::new(20.0, 20.0, 200.0, 40.0), Color::rgb(30, 30, 40));
+//! draw.rounded_rect(Rect::new(24.0, 24.0, 120.0, 32.0), 8.0, Color::orange());
+//! draw.texture(hero.view(), Vec2::new(300.0, 100.0), Color::white());
+//! {
+//!     let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::keep(frame.view())].as_slice()));
+//!     draw.flush(app.gpu(), &pass);
+//! }
+//! ```
+//!
+//! Places are in pixels of the target, from its top left corner, `y` down; a [Camera2d]
+//! moves, turns and scales what is drawn while it is set. Colours are [gfx_core::Color]
+//! (sRGB bytes): for a target that encodes sRGB they are turned into linear light here, so
+//! a colour looks the same on either kind of target.
+//!
+//! Everything goes into one list of vertices. A draw call is made only where something
+//! changes: the texture, the blend mode, the scissor rectangle or the effect. Plain shapes
+//! and round ones share a texture (a white texel), so a whole interface of panels, borders
+//! and circles is one call, and text in one font is one more.
+//!
+//! [Draw2d::flush] draws what was added since the last flush into a pass, so 2D can go
+//! under and over other things in one frame. The pass's colour target has the format the
+//! batch was made for, one sample a texel and no depth target.
+//!
+//! # Effects
+//!
+//! An effect is a piece of WGSL that decides the colour of what is drawn while it is set:
+//! what a 2D fragment shader is elsewhere. It is a module of a [shader::Library] with the
+//! function
+//!
+//! ```wgsl
+//! fn effect(in: Effect2d) -> vec4f {
+//!     return in.texel * in.color * (0.5 + 0.5 * sin(in.time + in.pixel.y * 0.1));
+//! }
+//! ```
+//!
+//! `Effect2d` has `uv`, `pixel` (the place on the target), `color` (the tint), `texel`
+//! (the texture there), `time` and `size` (the target's). The module may declare
+//! `@group(2) @binding(0) var<uniform>` of a struct of its own, given by
+//! [Draw2d::set_effect_params], and after it textures with their samplers at bindings 1
+//! and 2, 3 and 4 and so on ([Draw2d::set_effect_texture]).
+//!
+//! # Shapes
+//!
+//! [Draw2d::shape] fills a rectangle with a [Shape] (rounded boxes, ellipses, arcs, pills,
+//! chamfers, diamonds, triangles, chevrons, stars, polygons, crosses and ticks) drawn by its
+//! signed distance in a [ShapeStyle]: a flat or linear [Fill], a stroke inside the edge in a
+//! colour of its own, and an edge as soft as asked. They are in the same batch as the rest.
+//!
+//! A game's own shapes are shape programs ([Draw2d::shape_program]): a module with two
+//! functions, set with [Draw2d::set_effect] and drawn as `Shape::Custom(params)`:
+//!
+//! ```wgsl
+//! fn shape_sdf(s: Shape2d) -> f32 {
+//!     return length(s.p) - s.half.x * (0.8 + 0.2 * sin(s.time * s.params.x));
+//! }
+//!
+//! fn shape_fill(s: Shape2d, d: f32) -> vec4f {
+//!     return fill_flat(s, d);
+//! }
+//! ```
+//!
+//! `Shape2d` has `p` (the place from the rectangle's middle, in pixels), `half` (half its
+//! size), `params`, `color` (the fill there), `aux` (the stroke colour), `stroke`,
+//! `softness`, `uv` and `time`. The built-in distances (`sd_box`, `sd_round_box`,
+//! `sd_ellipse`, `sd_segment`, `sd_arc` and the rest) and `fill_flat`, which strokes like
+//! the built-in shapes do, are there to use. A shape program may have parameters and
+//! textures as an effect does.
+
+use core::math3d::{Mat4, Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Address, Bind, BindGroup, BindLayout, Blend, BlendFactor, BlendOp, BlendTerm, Buffer, BufferKind, ColorTarget, Cull, DepthState, Filter, Format, Gpu, IndexFormat, LayoutEntry, Pipeline, PipelineDesc, RenderPass, Sampler, SamplerDesc, Shader, Texture, TextureView, VertexAttr, VertexFormat, VertexLayout};
+use ebegine::shader;
+use ebegine::shader::Library;
+use gfx_core;
+use gfx_core::{Color, Rect};
+
+/// The batch's shader: the module `draw2d` of a library.
+pub const DRAW2D_WGSL: str = "
+// The fragment shader goes down one path for each kind of quad (the kind is the same at the
+// quad's four corners), and derivatives are taken on those paths: allowed, since a 2x2
+// block of pixels never mixes two quads' kinds.
+diagnostic(off, derivative_uniformity);
+
+struct Frame2d {
+    clip_from_pixels: mat4x4f,
+    size: vec2f,
+    time: f32,
+    unused: f32,
+}
+@group(0) @binding(0) var<uniform> frame2d: Frame2d;
+@group(1) @binding(0) var image: texture_2d<f32>;
+@group(1) @binding(1) var image_sampler: sampler;
+
+// What an effect is given: see the package's notes.
+struct Effect2d {
+    uv: vec2f,
+    pixel: vec2f,
+    color: vec4f,
+    texel: vec4f,
+    time: f32,
+    size: vec2f,
+}
+
+struct Vertex2d {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+    @location(2) local: vec2f,
+    @location(3) shape: vec4f,
+    @location(4) kind: vec2f,
+    @location(5) params: vec4f,
+    @location(6) aux: vec4f,
+}
+
+@vertex fn vs(@location(0) at: vec2f, @location(1) uv: vec2f, @location(2) color: vec4f, @location(3) local: vec2f, @location(4) shape: vec4f, @location(5) kind: vec2f, @location(6) params: vec4f, @location(7) aux: vec4f) -> Vertex2d {
+    var out: Vertex2d;
+    out.position = frame2d.clip_from_pixels * vec4f(at, 0.0, 1.0);
+    out.uv = uv;
+    out.color = color;
+    out.local = local;
+    out.shape = shape;
+    out.kind = kind;
+    out.params = params;
+    out.aux = aux;
+    return out;
+}
+
+// A shape drawn by its signed distance (kind 5, or a shape program): see the package's
+// notes.
+struct Shape2d {
+    p: vec2f,
+    half: vec2f,
+    params: vec4f,
+    color: vec4f,
+    aux: vec4f,
+    stroke: f32,
+    softness: f32,
+    uv: vec2f,
+    time: f32,
+}
+
+fn shape_of(in: Vertex2d) -> Shape2d {
+    return Shape2d(in.local, max(in.shape.xy, vec2f(0.0001)), in.params, in.color, in.aux, in.shape.z, in.shape.w, in.uv, frame2d.time);
+}
+
+// Distances, after Inigo Quilez's, in pixels from the middle with y down: negative inside.
+
+fn sd_box(p: vec2f, half: vec2f) -> f32 {
+    let q = abs(p) - half;
+    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0);
+}
+
+// corners top left, top right, bottom right, bottom left
+fn sd_round_box(p: vec2f, half: vec2f, radii: vec4f) -> f32 {
+    let top = select(radii.x, radii.y, p.x > 0.0);
+    let bottom = select(radii.w, radii.z, p.x > 0.0);
+    let r = min(select(bottom, top, p.y < 0.0), min(half.x, half.y));
+    return sd_box(p, half - vec2f(r)) - r;
+}
+
+fn sd_ellipse(p: vec2f, half: vec2f) -> f32 {
+    return (length(p / half) - 1.0) * min(half.x, half.y);
+}
+
+fn sd_segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// a ring of `radius` and half thickness `width` around angle 0 (straight up), `aperture`
+// either side, with round ends
+fn sd_arc(p: vec2f, radius: f32, width: f32, aperture: f32) -> f32 {
+    let q = vec2f(abs(p.x), -p.y);
+    let sc = vec2f(sin(aperture), cos(aperture));
+    let d = select(abs(length(q) - radius), length(q - sc * radius), sc.y * q.x > sc.x * q.y);
+    return d - width;
+}
+
+fn sd_rhombus(p: vec2f, b: vec2f) -> f32 {
+    let q = abs(p);
+    let n = b - 2.0 * q;
+    let h = clamp((n.x * b.x - n.y * b.y) / dot(b, b), -1.0, 1.0);
+    let d = length(q - 0.5 * b * vec2f(1.0 - h, 1.0 + h));
+    return d * sign(q.x * b.y + q.y * b.x - b.x * b.y);
+}
+
+// pointing up from a base `half.y` below the middle to an apex as far above it
+fn sd_triangle(p: vec2f, half: vec2f) -> f32 {
+    let q = vec2f(half.x, 2.0 * half.y);
+    let r = vec2f(abs(p.x), p.y + half.y);
+    let a = r - q * clamp(dot(r, q) / dot(q, q), 0.0, 1.0);
+    let b = r - q * vec2f(clamp(r.x / q.x, 0.0, 1.0), 1.0);
+    let s = -sign(q.y);
+    let d = min(vec2f(dot(a, a), s * (r.x * q.y - r.y * q.x)), vec2f(dot(b, b), s * (r.y - q.y)));
+    return -sqrt(d.x) * sign(d.y);
+}
+
+// `n` points `radius` from the middle, one straight up; `m` from 2 (a polygon) to `n`
+// (the sharpest)
+fn sd_star(p: vec2f, radius: f32, n: f32, m: f32) -> f32 {
+    let an = 3.14159265 / n;
+    let en = 3.14159265 / m;
+    let acs = vec2f(cos(an), sin(an));
+    let ecs = vec2f(cos(en), sin(en));
+    let up = vec2f(p.x, -p.y);
+    let turn = atan2(up.x, up.y);
+    let bn = turn - 2.0 * an * floor(turn / (2.0 * an)) - an;
+    var q = length(up) * vec2f(cos(bn), abs(sin(bn)));
+    q = q - radius * acs;
+    q = q + ecs * clamp(-dot(q, ecs), 0.0, radius * acs.y / ecs.y);
+    return length(q) * sign(q.x);
+}
+
+// the place in the frame of a shape facing up, of one facing `side` (0 up, 1 right, 2
+// down, 3 left); swap its half size for 1 and 3
+fn facing(p: vec2f, side: f32) -> vec2f {
+    let s = i32(side + 0.5);
+    var q = p;
+    if s == 1 {
+        q = vec2f(p.y, -p.x);
+    } else if s == 2 {
+        q = vec2f(p.x, -p.y);
+    } else if s == 3 {
+        q = vec2f(p.y, p.x);
+    }
+    return q;
+}
+
+fn facing_half(half: vec2f, side: f32) -> vec2f {
+    let s = i32(side + 0.5);
+    return select(half, half.yx, s == 1 || s == 3);
+}
+
+// the shapes of kind 5, by `kind.y`: see `Shape` in the package
+fn shape_distance(s: Shape2d, index: i32) -> f32 {
+    let p = s.p;
+    let h = s.half;
+    let k = s.params;
+    var d = sd_round_box(p, h, k);
+    switch index {
+        case 1: {
+            d = sd_ellipse(p, h);
+        }
+        case 2: {
+            d = sd_arc(vec2f(p.x * cos(k.z) + p.y * sin(k.z), p.y * cos(k.z) - p.x * sin(k.z)), k.x, k.y, k.w);
+        }
+        case 3: {
+            let lean = abs(k.x) * h.y;
+            d = sd_round_box(vec2f(p.x + p.y * k.x, p.y), vec2f(max(h.x - lean, 0.0), h.y), vec4f(k.y));
+        }
+        case 4: {
+            d = sd_round_box(p, h, vec4f(min(h.x, h.y)));
+        }
+        case 5: {
+            let q = abs(p) - h;
+            d = max(sd_box(p, h), (q.x + q.y + k.x) * 0.70710678);
+        }
+        case 6: {
+            d = sd_rhombus(p, h);
+        }
+        case 7: {
+            d = sd_triangle(facing(p, k.x), facing_half(h, k.x));
+        }
+        case 8: {
+            let q = facing(p, k.y);
+            let f = facing_half(h, k.y) - vec2f(k.x * 0.5);
+            let tip = vec2f(0.0, -f.y);
+            d = min(sd_segment(q, vec2f(-f.x, f.y), tip), sd_segment(q, vec2f(f.x, f.y), tip)) - k.x * 0.5;
+        }
+        case 9: {
+            d = sd_star(p, min(h.x, h.y), max(k.x, 3.0), clamp(k.y, 2.0, max(k.x, 3.0)));
+        }
+        case 10: {
+            let t = k.x * 0.5;
+            let arm = min(h.x, h.y) * 1.41421356 - t;
+            let r = vec2f(p.x + p.y, p.y - p.x) * 0.70710678;
+            let straight = min(sd_box(p, vec2f(h.x, t)), sd_box(p, vec2f(t, h.y)));
+            let diagonal = min(sd_box(r, vec2f(arm, t)), sd_box(r, vec2f(t, arm)));
+            d = select(straight, diagonal, k.y > 0.5);
+        }
+        case 11: {
+            let t = k.x * 0.5;
+            let a = vec2f(-0.8 * h.x + t, 0.05 * h.y);
+            let b = vec2f(-0.25 * h.x, 0.65 * h.y - t);
+            let c = vec2f(0.85 * h.x - t, -0.65 * h.y + t);
+            d = min(sd_segment(p, a, b), sd_segment(p, b, c)) - t;
+        }
+        default: {}
+    }
+    return d;
+}
+
+// the colour of a shape before its edge: its fill, with a stroke `stroke` wide inside the
+// edge in `aux`
+fn fill_flat(s: Shape2d, d: f32) -> vec4f {
+    let fw = max(fwidth(d), 0.0001);
+    let band = select(0.0, clamp(0.5 + (d + s.stroke) / fw, 0.0, 1.0), s.stroke > 0.0);
+    // a fill with nothing in it takes the stroke's colour, so the stroke has no dark rim
+    let fill = select(s.color, vec4f(s.aux.rgb, 0.0), s.color.a <= 0.0);
+    return mix(fill, s.aux, band);
+}
+
+// a colour inside a distance: its edge smooth over `softness` pixels
+fn shape_edge(s: Shape2d, color: vec4f, d: f32) -> vec4f {
+    let edge = max(fwidth(d), 0.0001) * max(s.softness, 1.0);
+    return vec4f(color.rgb, color.a * clamp(0.5 - d / edge, 0.0, 1.0));
+}
+
+// How much of the pixel a round shape covers: 1 inside, 0 outside, between on its edge.
+// kind 0 is a plain quad, 1 a box with round corners, 2 an ellipse, 3 a quad of a mask, 4
+// a quad of a distance field, 5 a shape (its coverage is its own);
+// `shape` holds the half size, the corner radius and the thickness of an outline (0 for a
+// filled shape).
+fn coverage2d(in: Vertex2d) -> f32 {
+    let half = max(in.shape.xy, vec2f(0.0001));
+    let radius = in.shape.z;
+    let thickness = in.shape.w;
+    let q = abs(in.local) - (half - vec2f(radius));
+    let box = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    let round = (length(in.local / half) - 1.0) * min(half.x, half.y);
+    var d = select(box, round, in.kind.x > 1.5);
+    d = select(d, abs(d + thickness * 0.5) - thickness * 0.5, thickness > 0.0);
+    let edge = max(fwidth(d), 0.0001);
+    return select(clamp(0.5 - d / edge, 0.0, 1.0), 1.0, in.kind.x < 0.5 || in.kind.x > 2.5);
+}
+
+// A texel in the quad's colour, or what the effect makes of it.
+fn tinted(in: Vertex2d, texel: vec4f) -> vec4f {
+#ifdef EFFECT
+    return effect(Effect2d(in.uv, in.position.xy, in.color, texel, frame2d.time, frame2d.size));
+#else
+    return texel * in.color;
+#endif
+}
+
+@fragment fn fs(in: Vertex2d) -> @location(0) vec4f {
+#ifdef SHAPE
+    let program = shape_of(in);
+    let at = shape_sdf(program);
+    return shape_edge(program, shape_fill(program, at), at);
+#else
+    // Each kind does only its own work: a phone's GPU pays for every instruction at every
+    // pixel of every quad, and the interface covers the screen several times over.
+    // a shape of kind 5: its distance, no picture
+    if in.kind.x > 4.5 {
+        let shape = shape_of(in);
+        let d = shape_distance(shape, i32(in.kind.y + 0.5));
+        return shape_edge(shape, fill_flat(shape, d), d);
+    }
+    let sampled = textureSample(image, image_sampler, in.uv);
+    // a plain quad: the picture (or white) in its colour
+    if in.kind.x < 0.5 {
+        return tinted(in, sampled);
+    }
+    // a box with round corners or an ellipse: the same, cut to its outline
+    if in.kind.x < 2.5 {
+        let color = tinted(in, sampled);
+        return vec4f(color.rgb, color.a * coverage2d(in));
+    }
+    // a mask has one channel: how much of the colour there is
+    if in.kind.x < 3.5 {
+        return tinted(in, vec4f(1.0, 1.0, 1.0, sampled.r));
+    }
+    // a distance field (kind 4) is a half at the outline, more inside, and sharp at any size
+    if in.shape.z > 0.5 {
+        // with an outline: the distance in pixels of the field, positive inside; the fill
+        // inside the edge, the outline's colour out to shape.x, the outer edge faded over
+        // shape.y
+        let fd = (sampled.r - 0.50196) * 15.9375;
+        let fw = max(fwidth(fd), 0.0001);
+        let inner = clamp(fd / fw + 0.5, 0.0, 1.0);
+        let outer = clamp((fd + in.shape.x) / max(in.shape.y, fw) + 0.5, 0.0, 1.0);
+        let ringed = vec4f(mix(in.aux.rgb, in.color.rgb, inner), mix(in.aux.a, in.color.a, inner) * outer);
+        return select(ringed, vec4f(in.color.rgb, in.color.a * outer), in.shape.x <= 0.0);
+    }
+    let field = clamp((sampled.r - 0.5) / max(fwidth(sampled.r), 0.0001) + 0.5, 0.0, 1.0);
+    return tinted(in, vec4f(1.0, 1.0, 1.0, field));
+#endif
+}
+";
+
+/// What the batch could not make.
+pub enum Error {
+    /// The GPU refused a pipeline.
+    Gpu(gpu::Error),
+    /// An effect's module is missing or does not compile.
+    Shader(shader::Error),
+}
+
+impl Error {
+    /// What went wrong.
+    pub fn message(&self) -> str {
+        match self {
+            Error::Gpu(error) => error.message(),
+            Error::Shader(error) => error.message(),
+        }
+    }
+}
+
+/// A view of the plane for what is drawn while it is set: the point `target` of the plane
+/// is shown at `offset` on the screen, turned by `rotation` and magnified by `zoom`.
+#[copy]
+pub struct Camera2d {
+    /// The point of the plane the camera looks at.
+    pub target: Vec2,
+    /// Where on the screen that point is shown, in pixels.
+    pub offset: Vec2,
+    /// The turn about that point, in radians, clockwise on the screen.
+    pub rotation: f32,
+    /// How many pixels one unit of the plane is.
+    pub zoom: f32,
+}
+
+impl Camera2d {
+    /// A camera that shows `target` at `offset`, not turned, one pixel a unit.
+    pub fn new(target: Vec2, offset: Vec2) -> Camera2d {
+        Camera2d { target, offset, rotation: 0.0, zoom: 1.0 }
+    }
+
+    /// Where a point of the plane is on the screen.
+    pub fn to_screen(self, point: Vec2) -> Vec2 {
+        let (sin, cos) = (self.rotation.sin(), self.rotation.cos());
+        let p = (point - self.target) * self.zoom;
+        Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos) + self.offset
+    }
+
+    /// The point of the plane that is shown at a place on the screen.
+    pub fn to_world(self, screen: Vec2) -> Vec2 {
+        let (sin, cos) = (self.rotation.sin(), self.rotation.cos());
+        let p = screen - self.offset;
+        let zoom = if self.zoom == 0.0 { 1.0 } else { self.zoom };
+        Vec2::new(p.x * cos + p.y * sin, p.y * cos - p.x * sin) * (1.0 / zoom) + self.target
+    }
+}
+
+/// What [Draw2d::with_desc] makes: colour format, multisampling and optional depth/stencil
+/// state so a 2D batch can flush into a multisampled or depth-buffered pass.
+#[copy]
+pub struct Draw2dDesc {
+    /// Format of the colour target.
+    pub format: Format,
+    /// Samples per texel (1, or 4 for MSAA).
+    pub samples: u32,
+    /// Optional depth/stencil state matching the pass's depth attachment.
+    pub depth: Option<DepthState>,
+}
+
+impl Draw2dDesc {
+    /// One sample per texel, no depth target.
+    pub fn new(format: Format) -> Draw2dDesc {
+        Draw2dDesc { format, samples: 1, depth: None }
+    }
+
+    /// With `samples` samples per texel.
+    pub fn with_samples(self, samples: u32) -> Draw2dDesc {
+        Draw2dDesc { samples, ..self }
+    }
+
+    /// Compatible with a pass that has `depth`.
+    pub fn with_depth(self, depth: DepthState) -> Draw2dDesc {
+        Draw2dDesc { depth: Some(depth), ..self }
+    }
+}
+
+/// A 2D user vertex for [Draw2d::triangles] (MonoGame `DrawUserIndexedPrimitives` parity).
+#[copy]
+pub struct Vertex2d {
+    /// Position in pixels (or camera units).
+    pub position: Vec2,
+    /// Texture coordinates (0..1).
+    pub uv: Vec2,
+    /// Per-vertex colour tint (sRGB bytes).
+    pub color: Color,
+}
+
+impl Vertex2d {
+    /// A vertex at `position`, texture coordinates `uv` and tint `color`.
+    pub fn new(position: Vec2, uv: Vec2, color: Color) -> Vertex2d {
+        Vertex2d { position, uv, color }
+    }
+
+    /// A coloured vertex (for untextured geometry).
+    pub fn colored(position: Vec2, color: Color) -> Vertex2d {
+        Vertex2d { position, uv: Vec2::new(0.5, 0.5), color }
+    }
+}
+
+/// An effect of a batch ([Draw2d::effect]).
+#[copy]
+pub struct EffectId {
+    index: usize,
+}
+
+/// How many floats a vertex is: a place, texture coordinates, a colour, the place within
+/// its shape, the shape's measures, its kind, and a shape's parameters and second colour.
+const FLOATS: usize = 24;
+
+/// How many bytes a vertex is.
+const STRIDE: u32 = 96;
+
+/// How many blend modes there are, and so pipelines for each effect. [Blend::Custom] is not
+/// one of them: a batch has no pipeline for factors of its own.
+const BLENDS: usize = 9;
+
+fn blend_index(blend: Blend) -> usize {
+    match blend {
+        Blend::Replace => 0,
+        Blend::Alpha => 1,
+        Blend::Premultiplied => 2,
+        Blend::Additive => 3,
+        Blend::Multiply => 4,
+        Blend::Sum => 5,
+        Blend::Max => 6,
+        Blend::Min => 7,
+        Blend::Multiply2x => 8,
+        Blend::Custom(_, _) => 1,
+    }
+}
+
+const ALL_BLENDS: [Blend; 9] = [Blend::Replace, Blend::Alpha, Blend::Premultiplied, Blend::Additive, Blend::Multiply, Blend::Sum, Blend::Max, Blend::Min, Blend::Multiply2x];
+
+/// A run of indices drawn with one state.
+struct Batch {
+    first: u32,
+    count: u32,
+    /// Which of the frame's textures.
+    texture: usize,
+    pipeline: usize,
+    /// When using [Blend::Custom], the blend key and blend state resolved lazily in flush.
+    custom_blend: Option<Blend>,
+    /// Which effect, or -1.
+    effect: i32,
+    scissor: Option<(u32, u32, u32, u32)>,
+}
+
+/// A texture used this frame with one sampler, and its bind group once it is made.
+struct Used {
+    id: u64,
+    sampler: usize,
+    view: TextureView,
+    group: Option<BindGroup>,
+}
+
+/// What an effect reads beside the batch's own inputs.
+struct Effect {
+    module: String,
+    define: String,
+    shader: Shader,
+    layout: BindLayout,
+    params: Option<Buffer>,
+    textures: Vec<Option<(TextureView, usize)>>,
+    group: Option<BindGroup>,
+}
+
+/// A cached pipeline for [Blend::Custom] (keyed by effect index and blend state key).
+struct CustomPipeline {
+    effect: i32,
+    key: u64,
+    pipeline: Pipeline,
+}
+
+/// The 2D batch. See the package's notes.
+pub struct Draw2d {
+    format: Format,
+    samples: u32,
+    depth: Option<DepthState>,
+    base_shader: Shader,
+    /// The target encodes sRGB, so colours are given to it as linear light.
+    linear: bool,
+    /// The linear value of each sRGB byte.
+    decode: Vec<f32>,
+    frame_layout: BindLayout,
+    texture_layout: BindLayout,
+    frame_buffer: Buffer,
+    frame_group: BindGroup,
+    white: Texture,
+    /// By filter and addressing: nearest, linear, nearest repeating, linear repeating.
+    samplers: Vec<Sampler>,
+    /// The pipelines without an effect by blend mode, then those of each effect.
+    pipelines: Vec<Pipeline>,
+    custom_pipelines: Vec<CustomPipeline>,
+    effects: Vec<Effect>,
+
+    vertices: Vec<f32>,
+    indices: Vec<u32>,
+    batches: Vec<Batch>,
+    textures: Vec<Used>,
+    vertex_buffer: Option<Buffer>,
+    index_buffer: Option<Buffer>,
+    /// How many floats and indices the buffers hold of this frame's, and batches drawn.
+    sent_vertices: usize,
+    sent_indices: usize,
+    drawn: usize,
+
+    width: u32,
+    height: u32,
+    blend: Blend,
+    sampler: usize,
+    effect: i32,
+    scissors: Vec<(u32, u32, u32, u32)>,
+    /// The camera as a matrix of two rows: x' = a x + b y + c, y' = d x + e y + f.
+    view: [f32; 6],
+    /// What the vertices of a shape carry beside the rest: which built-in shape, its
+    /// parameters and its second colour (zero for everything else).
+    shape_index: f32,
+    shape_params: Vec4,
+    shape_aux: Vec4,
+    /// What the next quad of a distance field puts in its vertices' `shape`: an outline's
+    /// width and softness while [Draw2d::field_rect_outlined] draws.
+    field_shape: Vec4,
+}
+
+/// The attributes of a vertex; whoever makes a pipeline keeps them while it is made.
+fn vertex_attrs() -> [VertexAttr; 8] {
+    [
+        VertexAttr::new(0, VertexFormat::F32x2, 0),
+        VertexAttr::new(1, VertexFormat::F32x2, 8),
+        VertexAttr::new(2, VertexFormat::F32x4, 16),
+        VertexAttr::new(3, VertexFormat::F32x2, 32),
+        VertexAttr::new(4, VertexFormat::F32x4, 40),
+        VertexAttr::new(5, VertexFormat::F32x2, 56),
+        VertexAttr::new(6, VertexFormat::F32x4, 64),
+        VertexAttr::new(7, VertexFormat::F32x4, 80),
+    ]
+}
+
+impl Draw2d {
+    /// A batch for passes whose colour target has this format ([ebegine::app::App::format]
+    /// for the screen).
+    pub fn new(gpu: &Gpu, format: Format) -> Result<Draw2d, Error> {
+        Draw2d::with_desc(gpu, &Draw2dDesc::new(format))
+    }
+
+    /// A batch configured by [Draw2dDesc] (multisampling and optional depth/stencil target).
+    pub fn with_desc(gpu: &Gpu, desc: &Draw2dDesc) -> Result<Draw2d, Error> {
+        let format = desc.format;
+        let samples = if desc.samples > 1 { desc.samples } else { 1 };
+        let depth = desc.depth;
+        let frame_layout = gpu.bind_layout("2d frame", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+        let texture_layout = gpu.bind_layout("2d texture", [LayoutEntry::texture(0, 1)].as_slice());
+        let frame_buffer = gpu.buffer("2d frame", BufferKind::Uniform, 80);
+        let frame_group = gpu.bind_group("2d frame", &frame_layout, [Bind::uniform(0, &frame_buffer)].as_slice());
+        let white = gpu.texture_from_rgba("white", 1, 1, [255u8, 255, 255, 255].as_slice(), false, false);
+        let mut samplers: Vec<Sampler> = Vec::new();
+        samplers.push(gpu.sampler(&SamplerDesc::nearest()));
+        samplers.push(gpu.sampler(&SamplerDesc::linear()));
+        samplers.push(gpu.sampler(&SamplerDesc { address: Address::Repeat, ..SamplerDesc::nearest() }));
+        samplers.push(gpu.sampler(&SamplerDesc { address: Address::Repeat, ..SamplerDesc::linear() }));
+        let mut decode: Vec<f32> = Vec::with_capacity(256);
+        for byte in 0..256 {
+            decode.push(gfx_core::decode_srgb(byte as f32 / 255.0));
+        }
+
+        let mut library = Library::new();
+        library.add("draw2d", DRAW2D_WGSL);
+        let shader = match library.build(gpu, "draw2d", [].as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let attrs = vertex_attrs();
+        let mut pipelines: Vec<Pipeline> = Vec::new();
+        for blend in ALL_BLENDS.as_slice().iter() {
+            let made = gpu.pipeline(&PipelineDesc {
+                label: "2d",
+                cull: Cull::None,
+                samples,
+                depth,
+                ..PipelineDesc::new(&shader, [&frame_layout, &texture_layout].as_slice(), [VertexLayout::new(STRIDE, attrs.as_slice())].as_slice(), [ColorTarget::blended(format, *blend)].as_slice())
+            });
+            match made {
+                Ok(pipeline) => pipelines.push(pipeline),
+                Err(error) => return Err(Error::Gpu(error)),
+            }
+        }
+        Ok(Draw2d {
+            format,
+            samples,
+            depth,
+            base_shader: shader,
+            linear: format.is_srgb(),
+            decode,
+            frame_layout,
+            texture_layout,
+            frame_buffer,
+            frame_group,
+            white,
+            samplers,
+            pipelines,
+            custom_pipelines: Vec::new(),
+            effects: Vec::new(),
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            batches: Vec::new(),
+            textures: Vec::new(),
+            vertex_buffer: None,
+            index_buffer: None,
+            sent_vertices: 0,
+            sent_indices: 0,
+            drawn: 0,
+            width: 1,
+            height: 1,
+            blend: Blend::Alpha,
+            sampler: 1,
+            effect: -1,
+            scissors: Vec::new(),
+            view: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            shape_index: 0.0,
+            shape_params: Vec4::new(0.0, 0.0, 0.0, 0.0),
+            shape_aux: Vec4::new(0.0, 0.0, 0.0, 0.0),
+            field_shape: Vec4::new(0.0, 0.0, 0.0, 0.0),
+        })
+    }
+
+    /// Starts a frame for a target of this size in pixels: forgets what was drawn, and puts
+    /// the blend mode (alpha), the filter (linear), the camera, the scissor and the effect
+    /// back. `time` is what effects see as their time, in seconds.
+    pub fn begin(&mut self, gpu: &Gpu, width: u32, height: u32, time: f32) {
+        self.width = if width > 0 { width } else { 1 };
+        self.height = if height > 0 { height } else { 1 };
+        let clip = Mat4::orthographic_rh(0.0, self.width as f32, self.height as f32, 0.0, -1.0, 1.0);
+        let mut frame: Vec<f32> = Vec::with_capacity(20);
+        frame.extend_from_slice(clip.to_cols_array().as_slice());
+        frame.extend_from_slice([self.width as f32, self.height as f32, time, 0.0].as_slice());
+        gpu.write_buffer(&self.frame_buffer, 0, gpu::bytes_of(frame.as_slice()));
+
+        self.vertices.clear();
+        self.indices.clear();
+        self.batches.clear();
+        self.textures.clear();
+        self.sent_vertices = 0;
+        self.sent_indices = 0;
+        self.drawn = 0;
+        self.blend = Blend::Alpha;
+        self.sampler = 1;
+        self.effect = -1;
+        self.scissors.clear();
+        self.view = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    }
+
+    /// The size of the target the frame was begun for, in pixels.
+    pub fn size(&self) -> Vec2 {
+        Vec2::new(self.width as f32, self.height as f32)
+    }
+
+    /// The format of the targets the batch draws to.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// How many draw calls the frame has come to so far.
+    pub fn batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    /// How many vertices the frame has come to so far.
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len() / FLOATS
+    }
+
+    /// How what is drawn from now on mixes with what is there, including [Blend::Custom]
+    /// (whose pipeline is cached on first flush).
+    pub fn set_blend(&mut self, blend: Blend) {
+        self.blend = blend;
+    }
+
+    /// How what is drawn mixes with what is there now, as [Draw2d::set_blend] takes it.
+    pub fn blend(&self) -> Blend {
+        self.blend
+    }
+
+    /// How textures drawn from now on are read between their texels, and whether texture
+    /// coordinates past the edge repeat the texture.
+    pub fn set_filter(&mut self, filter: Filter, repeat: bool) {
+        let by_filter = match filter {
+            Filter::Nearest => 0,
+            Filter::Linear => 1,
+        };
+        self.sampler = by_filter + if repeat { 2 } else { 0 };
+    }
+
+    /// How textures are read now, as [Draw2d::set_filter] takes it.
+    pub fn filter(&self) -> (Filter, bool) {
+        (if self.sampler % 2 == 0 { Filter::Nearest } else { Filter::Linear }, self.sampler >= 2)
+    }
+
+    /// Draws from now on as the camera sees the plane, or in pixels again with `None`.
+    pub fn set_camera(&mut self, camera: Option<Camera2d>) {
+        match camera {
+            Some(camera) => {
+                let (sin, cos) = (camera.rotation.sin(), camera.rotation.cos());
+                let z = camera.zoom;
+                let (tx, ty) = (camera.target.x, camera.target.y);
+                self.view = [z * cos, -z * sin, camera.offset.x - z * (tx * cos - ty * sin), z * sin, z * cos, camera.offset.y - z * (tx * sin + ty * cos)];
+            }
+            None => self.view = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        }
+    }
+
+    /// The matrix that takes units to pixels now, as two rows `[a, b, c, d, e, f]`:
+    /// `x' = a x + b y + c`, `y' = d x + e y + f`. What a camera sets.
+    pub fn transform(&self) -> [f32; 6] {
+        self.view
+    }
+
+    /// Draws from now on through this matrix of two rows ([Draw2d::transform]): a camera
+    /// times a transform of its own, as a UI scales or turns a node and what is in it.
+    pub fn set_transform(&mut self, view: [f32; 6]) {
+        self.view = view;
+    }
+
+    /// How many pixels one unit is now: the camera's zoom, or 1 without a camera. Text asks
+    /// it, to draw its glyphs at the size they are seen at.
+    pub fn zoom(&self) -> f32 {
+        (self.view[0] * self.view[0] + self.view[3] * self.view[3]).sqrt()
+    }
+
+    /// Keeps what is drawn from now on to a rectangle of the target, in pixels, and to the
+    /// rectangles pushed before it, until [Draw2d::pop_scissor].
+    pub fn push_scissor(&mut self, rect: Rect) {
+        let (mut x0, mut y0) = (rect.x.max(0.0), rect.y.max(0.0));
+        let (mut x1, mut y1) = ((rect.x + rect.width).min(self.width as f32), (rect.y + rect.height).min(self.height as f32));
+        if self.scissors.len() > 0 {
+            let (x, y, w, h) = self.scissors[self.scissors.len() - 1];
+            x0 = x0.max(x as f32);
+            y0 = y0.max(y as f32);
+            x1 = x1.min((x + w) as f32);
+            y1 = y1.min((y + h) as f32);
+        }
+        let (x0, y0) = (x0.floor(), y0.floor());
+        let (w, h) = ((x1.ceil() - x0).max(0.0), (y1.ceil() - y0).max(0.0));
+        self.scissors.push((x0 as u32, y0 as u32, w as u32, h as u32));
+    }
+
+    /// Ends the last [Draw2d::push_scissor].
+    pub fn pop_scissor(&mut self) {
+        let _ = self.scissors.pop();
+    }
+
+    /// Makes an effect of a module of `library` (see the package's notes). `params_size` is
+    /// the size in bytes of the module's uniform struct, 0 when it has none; `textures` how
+    /// many textures of its own it reads.
+    pub fn effect(&mut self, gpu: &Gpu, library: &mut Library, module: str, params_size: u64, textures: u32) -> Result<EffectId, Error> {
+        self.program(gpu, library, module, params_size, textures, "EFFECT")
+    }
+
+    /// Makes a shape program of a module of `library`: shapes of its own, drawn with
+    /// [Shape::Custom] while it is set with [Draw2d::set_effect] (see the package's notes).
+    /// `params_size` and `textures` are as an effect's.
+    pub fn shape_program(&mut self, gpu: &Gpu, library: &mut Library, module: str, params_size: u64, textures: u32) -> Result<EffectId, Error> {
+        self.program(gpu, library, module, params_size, textures, "SHAPE")
+    }
+
+    fn program(&mut self, gpu: &Gpu, library: &mut Library, module: str, params_size: u64, textures: u32, define: str) -> Result<EffectId, Error> {
+        if !library.has("draw2d") {
+            library.add("draw2d", DRAW2D_WGSL);
+        }
+        let root = format("draw2d with {}", module);
+        library.add(root.as_str(), format("#import draw2d\n#import {}\n", module).as_str());
+        let shader = match library.build(gpu, root.as_str(), [define].as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let mut entries: Vec<LayoutEntry> = Vec::new();
+        if params_size > 0 {
+            entries.push(LayoutEntry::uniform(0, gpu::BOTH));
+        }
+        let mut slot = 0;
+        while slot < textures {
+            entries.push(LayoutEntry::texture(1 + slot * 2, 2 + slot * 2));
+            slot += 1;
+        }
+        let layout = gpu.bind_layout(module, entries.as_slice());
+        let attrs = vertex_attrs();
+        let mut made: Vec<Pipeline> = Vec::new();
+        for blend in ALL_BLENDS.as_slice().iter() {
+            let pipeline = gpu.pipeline(&PipelineDesc {
+                label: module,
+                cull: Cull::None,
+                samples: self.samples,
+                depth: self.depth,
+                ..PipelineDesc::new(&shader, [&self.frame_layout, &self.texture_layout, &layout].as_slice(), [VertexLayout::new(STRIDE, attrs.as_slice())].as_slice(), [ColorTarget::blended(self.format, *blend)].as_slice())
+            });
+            match pipeline {
+                Ok(pipeline) => made.push(pipeline),
+                Err(error) => return Err(Error::Gpu(error)),
+            }
+        }
+        for pipeline in made.iter() {
+            self.pipelines.push(pipeline.clone());
+        }
+        let params = if params_size > 0 { Some(gpu.buffer(module, BufferKind::Uniform, (params_size + 15) / 16 * 16)) } else { None };
+        let mut none: Vec<Option<(TextureView, usize)>> = Vec::new();
+        for _ in 0..textures {
+            none.push(None);
+        }
+        self.effects.push(Effect { module: String::from(module), define: String::from(define), shader, layout, params, textures: none, group: None });
+        Ok(EffectId { index: self.effects.len() - 1 })
+    }
+
+    /// Recompiles every effect and shape program whose module lives in `library` (for
+    /// hot-reloading after [Library::changed] returns true). Returns how many effects were
+    /// rebuilt; on any compile error every existing pipeline stays active.
+    pub fn reload(&mut self, gpu: &Gpu, library: &mut Library) -> Result<usize, Error> {
+        if !library.has("draw2d") {
+            library.add("draw2d", DRAW2D_WGSL);
+        }
+        let attrs = vertex_attrs();
+        let mut rebuilt: Vec<(usize, Shader, Vec<Pipeline>)> = Vec::new();
+        for e in 0..self.effects.len() {
+            let module = self.effects[e].module.as_str();
+            if !library.has(module) {
+                continue;
+            }
+            let root = format("draw2d with {}", module);
+            library.add(root.as_str(), format("#import draw2d\n#import {}\n", module).as_str());
+            let shader = match library.build(gpu, root.as_str(), [self.effects[e].define.as_str()].as_slice()) {
+                Ok(s) => s,
+                Err(error) => return Err(Error::Shader(error)),
+            };
+            let mut made: Vec<Pipeline> = Vec::with_capacity(BLENDS);
+            for blend in ALL_BLENDS.as_slice().iter() {
+                let p = gpu.pipeline(&PipelineDesc {
+                    label: module,
+                    cull: Cull::None,
+                    samples: self.samples,
+                    depth: self.depth,
+                    ..PipelineDesc::new(&shader, [&self.frame_layout, &self.texture_layout, &self.effects[e].layout].as_slice(), [VertexLayout::new(STRIDE, attrs.as_slice())].as_slice(), [ColorTarget::blended(self.format, *blend)].as_slice())
+                });
+                match p {
+                    Ok(pipeline) => made.push(pipeline),
+                    Err(error) => return Err(Error::Gpu(error)),
+                }
+            }
+            rebuilt.push((e, shader, made));
+        }
+        let count = rebuilt.len();
+        for (e, shader, made) in rebuilt.into_iter() {
+            self.effects[e].shader = shader;
+            let base = (e + 1) * BLENDS;
+            let mut b = 0;
+            for p in made.into_iter() {
+                self.pipelines[base + b] = p;
+                b += 1;
+            }
+        }
+        if count > 0 {
+            self.custom_pipelines.clear();
+        }
+        Ok(count)
+    }
+
+    /// Writes an effect's uniform struct: `bytes` as WGSL lays the struct out. The effect
+    /// has one copy of it, read by everything drawn with the effect in a frame.
+    pub fn set_effect_params(&mut self, gpu: &Gpu, effect: EffectId, bytes: [u8]) {
+        match &self.effects[effect.index].params {
+            Some(buffer) => gpu.write_buffer(buffer, 0, bytes),
+            None => {}
+        }
+    }
+
+    /// Gives an effect one of its own textures, by its place among them from 0. One not
+    /// given is white.
+    pub fn set_effect_texture(&mut self, effect: EffectId, slot: usize, view: &TextureView, filter: Filter, repeat: bool) {
+        let by_filter = match filter {
+            Filter::Nearest => 0,
+            Filter::Linear => 1,
+        };
+        if slot < self.effects[effect.index].textures.len() {
+            self.effects[effect.index].textures[slot] = Some((view.clone(), by_filter + if repeat { 2 } else { 0 }));
+            self.effects[effect.index].group = None;
+        }
+    }
+
+    /// Draws with an effect from now on, or plainly again with `None`.
+    pub fn set_effect(&mut self, effect: Option<EffectId>) {
+        self.effect = match effect {
+            Some(id) => id.index as i32,
+            None => -1,
+        };
+    }
+
+    /// A colour as the vertices hold it.
+    fn tint(&self, color: Color) -> Vec4 {
+        if self.linear {
+            Vec4::new(self.decode[color.r as usize], self.decode[color.g as usize], self.decode[color.b as usize], color.a as f32 / 255.0)
+        } else {
+            Vec4::new(color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0, color.a as f32 / 255.0)
+        }
+    }
+
+    /// The batch what comes next goes into: the last one when nothing changed, else a new
+    /// one. Gives the number the next vertex has.
+    fn batch(&mut self, view: &TextureView) -> u32 {
+        let (id, sampler) = (view.id(), self.sampler);
+        let mut texture = self.textures.len();
+        let mut i = 0;
+        while i < self.textures.len() {
+            if self.textures[i].id == id && self.textures[i].sampler == sampler {
+                texture = i;
+                break;
+            }
+            i += 1;
+        }
+        if texture == self.textures.len() {
+            self.textures.push(Used { id, sampler, view: view.clone(), group: None });
+        }
+        let custom_blend = match self.blend {
+            Blend::Custom(_, _) => Some(self.blend),
+            _ => None,
+        };
+        let pipeline = (if self.effect < 0 { 0 } else { (self.effect as usize + 1) * BLENDS }) + blend_index(self.blend);
+        let scissor = if self.scissors.len() > 0 { Some(self.scissors[self.scissors.len() - 1]) } else { None };
+        let fits = if self.batches.len() > self.drawn {
+            let last = &self.batches[self.batches.len() - 1];
+            last.texture == texture && last.pipeline == pipeline && last.effect == self.effect && last.scissor == scissor && opt_blend_eq(last.custom_blend, custom_blend)
+        } else {
+            false
+        };
+        if !fits {
+            self.batches.push(Batch { first: self.indices.len() as u32, count: 0, texture, pipeline, custom_blend, effect: self.effect, scissor });
+        }
+        (self.vertices.len() / FLOATS) as u32
+    }
+
+    fn vertex(&mut self, at: Vec2, uv: Vec2, color: Vec4, local: Vec2, shape: Vec4, kind: f32) {
+        let v = self.view;
+        self.vertices.push(v[0] * at.x + v[1] * at.y + v[2]);
+        self.vertices.push(v[3] * at.x + v[4] * at.y + v[5]);
+        self.vertices.push(uv.x);
+        self.vertices.push(uv.y);
+        self.vertices.push(color.x);
+        self.vertices.push(color.y);
+        self.vertices.push(color.z);
+        self.vertices.push(color.w);
+        self.vertices.push(local.x);
+        self.vertices.push(local.y);
+        self.vertices.push(shape.x);
+        self.vertices.push(shape.y);
+        self.vertices.push(shape.z);
+        self.vertices.push(shape.w);
+        self.vertices.push(kind);
+        self.vertices.push(self.shape_index);
+        let (p, a) = (self.shape_params, self.shape_aux);
+        self.vertices.push(p.x);
+        self.vertices.push(p.y);
+        self.vertices.push(p.z);
+        self.vertices.push(p.w);
+        self.vertices.push(a.x);
+        self.vertices.push(a.y);
+        self.vertices.push(a.z);
+        self.vertices.push(a.w);
+    }
+
+    fn index(&mut self, a: u32, b: u32, c: u32) {
+        self.indices.push(a);
+        self.indices.push(b);
+        self.indices.push(c);
+        let last = self.batches.len() - 1;
+        self.batches[last].count += 3;
+    }
+
+    /// Four corners, clockwise from the top left on the screen, as two triangles.
+    fn quad(&mut self, view: &TextureView, at: [Vec2; 4], uv: [Vec2; 4], colors: [Vec4; 4], local: [Vec2; 4], shape: Vec4, kind: f32) {
+        let first = self.batch(view);
+        let mut i = 0;
+        while i < 4 {
+            self.vertex(at[i], uv[i], colors[i], local[i], shape, kind);
+            i += 1;
+        }
+        self.index(first, first + 1, first + 2);
+        self.index(first, first + 2, first + 3);
+    }
+
+    /// A plain quad of the white texel.
+    fn plain(&mut self, at: [Vec2; 4], colors: [Vec4; 4]) {
+        let white = self.white.view().clone();
+        let zero = Vec2::new(0.0, 0.0);
+        let half = Vec2::new(0.5, 0.5);
+        self.quad(&white, at, [half, half, half, half], colors, [zero, zero, zero, zero], Vec4::new(0.0, 0.0, 0.0, 0.0), 0.0);
+    }
+
+    /// A round shape: a quad a pixel bigger than `rect` all round (its edge is soft),
+    /// turned by `angle` about its middle, with the place within the shape at each corner.
+    fn round(&mut self, rect: Rect, angle: f32, radius: f32, thickness: f32, kind: f32, color: Color) {
+        let white = self.white.view().clone();
+        let tint = self.tint(color);
+        let center = rect.center();
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        let (sin, cos) = (angle.sin(), angle.cos());
+        let reach = Vec2::new(half.x + 1.0, half.y + 1.0);
+        let corners = [Vec2::new(-reach.x, -reach.y), Vec2::new(reach.x, -reach.y), Vec2::new(reach.x, reach.y), Vec2::new(-reach.x, reach.y)];
+        let mut at = corners;
+        let mut i = 0;
+        while i < 4 {
+            at[i] = Vec2::new(center.x + corners[i].x * cos - corners[i].y * sin, center.y + corners[i].x * sin + corners[i].y * cos);
+            i += 1;
+        }
+        let uv = Vec2::new(0.5, 0.5);
+        let least = if half.x < half.y { half.x } else { half.y };
+        let radius = if radius > least { least } else { radius };
+        self.quad(&white, at, [uv, uv, uv, uv], [tint, tint, tint, tint], corners, Vec4::new(half.x, half.y, radius, thickness), kind);
+    }
+
+    /// A filled rectangle.
+    pub fn rect(&mut self, rect: Rect, color: Color) {
+        let tint = self.tint(color);
+        self.plain(corners_of(rect), [tint, tint, tint, tint]);
+    }
+
+    /// A rectangle with a colour at each corner, blended between them: top left, top right,
+    /// bottom right, bottom left.
+    pub fn rect_gradient(&mut self, rect: Rect, top_left: Color, top_right: Color, bottom_right: Color, bottom_left: Color) {
+        let colors = [self.tint(top_left), self.tint(top_right), self.tint(bottom_right), self.tint(bottom_left)];
+        self.plain(corners_of(rect), colors);
+    }
+
+    /// A rectangle that goes from one colour at its top to another at its bottom.
+    pub fn rect_gradient_v(&mut self, rect: Rect, top: Color, bottom: Color) {
+        self.rect_gradient(rect, top, top, bottom, bottom);
+    }
+
+    /// A rectangle that goes from one colour at its left to another at its right.
+    pub fn rect_gradient_h(&mut self, rect: Rect, left: Color, right: Color) {
+        self.rect_gradient(rect, left, right, right, left);
+    }
+
+    /// The outline of a rectangle, `thickness` wide inside its edge.
+    pub fn rect_lines(&mut self, rect: Rect, thickness: f32, color: Color) {
+        let t = thickness.min(rect.width * 0.5).min(rect.height * 0.5);
+        self.rect(Rect::new(rect.x, rect.y, rect.width, t), color);
+        self.rect(Rect::new(rect.x, rect.y + rect.height - t, rect.width, t), color);
+        self.rect(Rect::new(rect.x, rect.y + t, t, rect.height - 2.0 * t), color);
+        self.rect(Rect::new(rect.x + rect.width - t, rect.y + t, t, rect.height - 2.0 * t), color);
+    }
+
+    /// A filled rectangle with round corners of `radius`, its edge smooth.
+    pub fn rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+        self.round(rect, 0.0, radius, 0.0, 1.0, color);
+    }
+
+    /// The outline of a rectangle with round corners, `thickness` wide inside its edge.
+    pub fn rounded_rect_lines(&mut self, rect: Rect, radius: f32, thickness: f32, color: Color) {
+        self.round(rect, 0.0, radius, thickness, 1.0, color);
+    }
+
+    /// A filled circle.
+    pub fn circle(&mut self, center: Vec2, radius: f32, color: Color) {
+        self.round(Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), 0.0, 0.0, 0.0, 2.0, color);
+    }
+
+    /// A ring: the outline of a circle, `thickness` wide inside its edge.
+    pub fn ring(&mut self, center: Vec2, radius: f32, thickness: f32, color: Color) {
+        self.round(Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0), 0.0, 0.0, thickness, 2.0, color);
+    }
+
+    /// A filled ellipse of half-width `rx` and half-height `ry`.
+    pub fn ellipse(&mut self, center: Vec2, rx: f32, ry: f32, color: Color) {
+        self.round(Rect::new(center.x - rx, center.y - ry, rx * 2.0, ry * 2.0), 0.0, 0.0, 0.0, 2.0, color);
+    }
+
+    /// A line from `a` to `b`, `thickness` wide, with round ends and a smooth edge.
+    pub fn line(&mut self, a: Vec2, b: Vec2, thickness: f32, color: Color) {
+        let along = b - a;
+        let length = along.length();
+        let middle = (a + b) * 0.5;
+        let half = thickness * 0.5;
+        let rect = Rect::new(middle.x - length * 0.5 - half, middle.y - half, length + thickness, thickness);
+        let angle = if length > 0.0 { along.y.atan2(along.x) } else { 0.0 };
+        self.round(rect, angle, half, 0.0, 1.0, color);
+    }
+
+    /// A filled triangle.
+    pub fn triangle(&mut self, a: Vec2, b: Vec2, c: Vec2, color: Color) {
+        let tint = self.tint(color);
+        self.triangle_gradient(a, b, c, tint, tint, tint);
+    }
+
+    /// A triangle with a colour at each corner, as [Draw2d::rect_gradient] blends them.
+    pub fn triangle_colors(&mut self, a: Vec2, b: Vec2, c: Vec2, color_a: Color, color_b: Color, color_c: Color) {
+        let (ta, tb, tc) = (self.tint(color_a), self.tint(color_b), self.tint(color_c));
+        self.triangle_gradient(a, b, c, ta, tb, tc);
+    }
+
+    /// Arbitrary indexed 2D triangles (MonoGame `DrawUserIndexedPrimitives` parity), textured
+    /// with `texture` (or plain colour when `None`).
+    pub fn triangles(&mut self, texture: Option<&TextureView>, vertices: [Vertex2d], indices: [u32]) {
+        if vertices.is_empty() || indices.len() < 3 {
+            return;
+        }
+        let white = self.white.view().clone();
+        let view = match texture {
+            Some(v) => v,
+            None => &white,
+        };
+        let first = self.batch(view);
+        let (zero, none) = (Vec2::new(0.0, 0.0), Vec4::new(0.0, 0.0, 0.0, 0.0));
+        for v in vertices.iter() {
+            let tint = self.tint(v.color);
+            self.vertex(v.position, v.uv, tint, zero, none, 0.0);
+        }
+        let n = (indices.len() / 3) * 3;
+        let mut i = 0;
+        while i < n {
+            self.index(first + indices[i], first + indices[i + 1], first + indices[i + 2]);
+            i += 3;
+        }
+    }
+
+    /// A connected sequence of lines through `points` (optionally closing back to the first).
+    pub fn polyline(&mut self, points: [Vec2], thickness: f32, color: Color, closed: bool) {
+        if points.len() < 2 {
+            return;
+        }
+        let mut i = 1;
+        while i < points.len() {
+            self.line(points[i - 1], points[i], thickness, color);
+            i += 1;
+        }
+        if closed && points.len() >= 3 {
+            self.line(points[points.len() - 1], points[0], thickness, color);
+        }
+    }
+
+    /// A filled convex polygon of `points` in order around its edge.
+    pub fn polygon(&mut self, points: [Vec2], color: Color) {
+        if points.len() < 3 {
+            return;
+        }
+        let tint = self.tint(color);
+        let white = self.white.view().clone();
+        let first = self.batch(&white);
+        let (zero, half, none) = (Vec2::new(0.0, 0.0), Vec2::new(0.5, 0.5), Vec4::new(0.0, 0.0, 0.0, 0.0));
+        for p in points.iter() {
+            self.vertex(*p, half, tint, zero, none, 0.0);
+        }
+        let mut i = 1u32;
+        while (i as usize) + 1 < points.len() {
+            self.index(first, first + i, first + i + 1);
+            i += 1;
+        }
+    }
+
+    fn triangle_gradient(&mut self, a: Vec2, b: Vec2, c: Vec2, ta: Vec4, tb: Vec4, tc: Vec4) {
+        let white = self.white.view().clone();
+        let first = self.batch(&white);
+        let (zero, half, none) = (Vec2::new(0.0, 0.0), Vec2::new(0.5, 0.5), Vec4::new(0.0, 0.0, 0.0, 0.0));
+        self.vertex(a, half, ta, zero, none, 0.0);
+        self.vertex(b, half, tb, zero, none, 0.0);
+        self.vertex(c, half, tc, zero, none, 0.0);
+        self.index(first, first + 1, first + 2);
+    }
+
+    /// A whole texture with its top left corner at `at`, a pixel a texel, multiplied by
+    /// `tint`.
+    pub fn texture(&mut self, view: &TextureView, at: Vec2, tint: Color) {
+        let (w, h) = (view.width() as f32, view.height() as f32);
+        self.texture_rect(view, Rect::new(0.0, 0.0, w, h), Rect::new(at.x, at.y, w, h), tint);
+    }
+
+    /// The part `source` of a texture, in texels, stretched over `dest`. A negative width
+    /// or height of `source` mirrors it.
+    pub fn texture_rect(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color) {
+        self.texture_pro(view, source, dest, Vec2::new(0.0, 0.0), 0.0, tint);
+    }
+
+    /// The part `source` of a texture stretched over a rectangle the size of `dest`, turned
+    /// by `rotation` radians (clockwise on the screen) about the point `origin` of it, which
+    /// is put at `dest`'s corner: with the middle of the rectangle as `origin`, `dest.x`
+    /// and `dest.y` say where the middle goes.
+    pub fn texture_pro(&mut self, view: &TextureView, source: Rect, dest: Rect, origin: Vec2, rotation: f32, tint: Color) {
+        self.textured(view, source, dest, origin, rotation, tint, 0.0);
+    }
+
+    /// The part `source` of a texture of one channel ([gpu::Format::R8]) stretched over
+    /// `dest`: each texel says how much of `tint` its pixels get. What glyphs and masks are.
+    pub fn mask_rect(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color) {
+        self.textured(view, source, dest, Vec2::new(0.0, 0.0), 0.0, tint, 3.0);
+    }
+
+    /// The part `source` of a signed distance field of one channel ([gpu::Format::R8]: a
+    /// half on the outline, more inside) stretched over `dest`, filled with `tint` and sharp
+    /// however far it is magnified. What big text drawn from small glyphs is.
+    pub fn field_rect(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color) {
+        self.textured(view, source, dest, Vec2::new(0.0, 0.0), 0.0, tint, 4.0);
+    }
+
+    /// A distance field as [Draw2d::field_rect] draws it, with an outline in `outline`
+    /// reaching `width` pixels of the field out from its edge and the outer edge fading over
+    /// `softness` pixels of the field: a glyph of [ebegine::text::FIELD_SIZE] pixels has
+    /// [ebegine::text::FIELD_REACH] of them round it. What outlined text and soft shadows
+    /// are ([ebegine::text::Font::draw_decorated]).
+    pub fn field_rect_outlined(&mut self, view: &TextureView, source: Rect, dest: Rect, tint: Color, outline: Color, width: f32, softness: f32) {
+        let aux = self.shape_aux;
+        self.shape_aux = self.tint(outline);
+        self.field_shape = Vec4::new(width.max(0.0), softness.max(0.0), 1.0, 0.0);
+        self.textured(view, source, dest, Vec2::new(0.0, 0.0), 0.0, tint, 4.0);
+        self.field_shape = Vec4::new(0.0, 0.0, 0.0, 0.0);
+        self.shape_aux = aux;
+    }
+
+    /// The part `source` of a texture stretched over `dest` with its corners cut round,
+    /// `radius` across (half the shorter side at most: a disc of a square): a portrait in a
+    /// round frame. Its edge is smoothed inside `dest`.
+    pub fn texture_rounded(&mut self, view: &TextureView, source: Rect, dest: Rect, radius: f32, tint: Color) {
+        let color = self.tint(tint);
+        let (w, h) = (view.width() as f32, view.height() as f32);
+        let (u0, u1) = (source.x / w, (source.x + source.width) / w);
+        let (v0, v1) = (source.y / h, (source.y + source.height) / h);
+        let half = Vec2::new(dest.width * 0.5, dest.height * 0.5);
+        let center = dest.center();
+        let local = [Vec2::new(-half.x, -half.y), Vec2::new(half.x, -half.y), Vec2::new(half.x, half.y), Vec2::new(-half.x, half.y)];
+        let at = [center + local[0], center + local[1], center + local[2], center + local[3]];
+        // the shape half a pixel inside the quad, so that its smoothed edge is whole
+        let inner = Vec2::new((half.x - 0.5).max(0.0), (half.y - 0.5).max(0.0));
+        let round = radius.max(0.0).min(inner.x.min(inner.y));
+        self.quad(view, at, [Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)], [color, color, color, color], local, Vec4::new(inner.x, inner.y, round, 0.0), 1.0);
+    }
+
+    fn textured(&mut self, view: &TextureView, source: Rect, dest: Rect, origin: Vec2, rotation: f32, tint: Color, kind: f32) {
+        let color = self.tint(tint);
+        let (w, h) = (view.width() as f32, view.height() as f32);
+        let (mut u0, mut u1) = (source.x / w, (source.x + source.width.abs()) / w);
+        let (mut v0, mut v1) = (source.y / h, (source.y + source.height.abs()) / h);
+        if source.width < 0.0 {
+            let swap = u0;
+            u0 = u1;
+            u1 = swap;
+        }
+        if source.height < 0.0 {
+            let swap = v0;
+            v0 = v1;
+            v1 = swap;
+        }
+        let (sin, cos) = (rotation.sin(), rotation.cos());
+        let local = [Vec2::new(-origin.x, -origin.y), Vec2::new(dest.width - origin.x, -origin.y), Vec2::new(dest.width - origin.x, dest.height - origin.y), Vec2::new(-origin.x, dest.height - origin.y)];
+        let mut at = local;
+        let mut i = 0;
+        while i < 4 {
+            at[i] = Vec2::new(dest.x + local[i].x * cos - local[i].y * sin, dest.y + local[i].x * sin + local[i].y * cos);
+            i += 1;
+        }
+        let zero = Vec2::new(0.0, 0.0);
+        let shape = self.field_shape;
+        self.quad(view, at, [Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)], [color, color, color, color], [zero, zero, zero, zero], shape, kind);
+    }
+
+    /// The part `source` of a texture stretched over `dest` as a frame: its corners,
+    /// `border` texels wide and high, keep their size, its edges stretch one way and its
+    /// middle both. For panels and buttons of any size from one small picture.
+    pub fn nine_patch(&mut self, view: &TextureView, source: Rect, border: f32, dest: Rect, tint: Color) {
+        let b = border.min(dest.width * 0.5).min(dest.height * 0.5);
+        let sx = [source.x, source.x + border, source.x + source.width - border, source.x + source.width];
+        let sy = [source.y, source.y + border, source.y + source.height - border, source.y + source.height];
+        let dx = [dest.x, dest.x + b, dest.x + dest.width - b, dest.x + dest.width];
+        let dy = [dest.y, dest.y + b, dest.y + dest.height - b, dest.y + dest.height];
+        let mut row = 0;
+        while row < 3 {
+            let mut column = 0;
+            while column < 3 {
+                let from = Rect::new(sx[column], sy[row], sx[column + 1] - sx[column], sy[row + 1] - sy[row]);
+                let to = Rect::new(dx[column], dy[row], dx[column + 1] - dx[column], dy[row + 1] - dy[row]);
+                if from.width > 0.0 && from.height > 0.0 && to.width > 0.0 && to.height > 0.0 {
+                    self.texture_rect(view, from, to, tint);
+                }
+                column += 1;
+            }
+            row += 1;
+        }
+    }
+
+    /// Draws into a pass what was added since the last flush of the frame.
+    pub fn flush(&mut self, gpu: &Gpu, pass: &RenderPass) {
+        if self.drawn == self.batches.len() {
+            return;
+        }
+        // the buffers: what is new goes after what they hold, or all of it into bigger ones
+        let vertex_bytes = (self.vertices.len() * 4) as u64;
+        let fits = match &self.vertex_buffer {
+            Some(buffer) => buffer.size() >= vertex_bytes,
+            None => false,
+        };
+        if !fits {
+            self.vertex_buffer = Some(gpu.buffer("2d vertices", BufferKind::Vertex, (vertex_bytes * 2).max(65536)));
+            self.sent_vertices = 0;
+        }
+        match &self.vertex_buffer {
+            Some(buffer) => {
+                gpu.write_buffer(buffer, (self.sent_vertices * 4) as u64, gpu::bytes_of(self.vertices[self.sent_vertices..self.vertices.len()]));
+                pass.vertices(0, buffer);
+            }
+            None => {}
+        }
+        self.sent_vertices = self.vertices.len();
+
+        let index_bytes = (self.indices.len() * 4) as u64;
+        let fits = match &self.index_buffer {
+            Some(buffer) => buffer.size() >= index_bytes,
+            None => false,
+        };
+        if !fits {
+            self.index_buffer = Some(gpu.buffer("2d indices", BufferKind::Index, (index_bytes * 2).max(16384)));
+            self.sent_indices = 0;
+        }
+        match &self.index_buffer {
+            Some(buffer) => {
+                gpu.write_buffer(buffer, (self.sent_indices * 4) as u64, gpu::bytes_of(self.indices[self.sent_indices..self.indices.len()]));
+                pass.indices(buffer, IndexFormat::U32);
+            }
+            None => {}
+        }
+        self.sent_indices = self.indices.len();
+
+        // a bind group for each texture the frame has met, and for each effect's own inputs
+        let mut i = 0;
+        while i < self.textures.len() {
+            if self.textures[i].group.is_none() {
+                let group = gpu.bind_group("2d texture", &self.texture_layout, [Bind::texture(0, &self.textures[i].view, 1, &self.samplers[self.textures[i].sampler])].as_slice());
+                self.textures[i].group = Some(group);
+            }
+            i += 1;
+        }
+        let mut e = 0;
+        while e < self.effects.len() {
+            if self.effects[e].group.is_none() {
+                let effect = &self.effects[e];
+                let mut binds: Vec<Bind> = Vec::new();
+                match &effect.params {
+                    Some(buffer) => binds.push(Bind::uniform(0, buffer)),
+                    None => {}
+                }
+                let mut slot = 0;
+                while slot < effect.textures.len() {
+                    let binding = 1 + slot as u32 * 2;
+                    match &effect.textures[slot] {
+                        Some((view, sampler)) => binds.push(Bind::texture(binding, view, binding + 1, &self.samplers[*sampler])),
+                        None => binds.push(Bind::texture(binding, self.white.view(), binding + 1, &self.samplers[1])),
+                    }
+                    slot += 1;
+                }
+                let group = gpu.bind_group("2d effect", &effect.layout, binds.as_slice());
+                self.effects[e].group = Some(group);
+            }
+            e += 1;
+        }
+
+        // ensure any Blend::Custom pipelines needed by batches exist before recording draws
+        let mut cb = self.drawn;
+        while cb < self.batches.len() {
+            if let Some(blend) = self.batches[cb].custom_blend {
+                let effect = self.batches[cb].effect;
+                let key = blend_key(blend);
+                let mut found = false;
+                for cp in self.custom_pipelines.iter() {
+                    if cp.effect == effect && cp.key == key {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    let attrs = vertex_attrs();
+                    let made = if effect < 0 {
+                        gpu.pipeline(&PipelineDesc {
+                            label: "2d custom",
+                            cull: Cull::None,
+                            samples: self.samples,
+                            depth: self.depth,
+                            ..PipelineDesc::new(&self.base_shader, [&self.frame_layout, &self.texture_layout].as_slice(), [VertexLayout::new(STRIDE, attrs.as_slice())].as_slice(), [ColorTarget::blended(self.format, blend)].as_slice())
+                        })
+                    } else {
+                        let eff = &self.effects[effect as usize];
+                        gpu.pipeline(&PipelineDesc {
+                            label: eff.module.as_str(),
+                            cull: Cull::None,
+                            samples: self.samples,
+                            depth: self.depth,
+                            ..PipelineDesc::new(&eff.shader, [&self.frame_layout, &self.texture_layout, &eff.layout].as_slice(), [VertexLayout::new(STRIDE, attrs.as_slice())].as_slice(), [ColorTarget::blended(self.format, blend)].as_slice())
+                        })
+                    };
+                    if let Ok(pipeline) = made {
+                        self.custom_pipelines.push(CustomPipeline { effect, key, pipeline });
+                    }
+                }
+            }
+            cb += 1;
+        }
+
+        pass.bind(0, &self.frame_group);
+        let mut b = self.drawn;
+        while b < self.batches.len() {
+            let batch = &self.batches[b];
+            match batch.custom_blend {
+                Some(blend) => {
+                    let key = blend_key(blend);
+                    for cp in self.custom_pipelines.iter() {
+                        if cp.effect == batch.effect && cp.key == key {
+                            pass.pipeline(&cp.pipeline);
+                            break;
+                        }
+                    }
+                }
+                None => pass.pipeline(&self.pipelines[batch.pipeline]),
+            }
+            match &self.textures[batch.texture].group {
+                Some(group) => pass.bind(1, group),
+                None => {}
+            }
+            if batch.effect >= 0 {
+                match &self.effects[batch.effect as usize].group {
+                    Some(group) => pass.bind(2, group),
+                    None => {}
+                }
+            }
+            match batch.scissor {
+                Some((x, y, width, height)) => pass.scissor(x, y, width, height),
+                None => pass.scissor(0, 0, self.width, self.height),
+            }
+            if batch.count > 0 {
+                pass.draw_indexed_from(batch.first, batch.count, 1);
+            }
+            b += 1;
+        }
+        pass.scissor(0, 0, self.width, self.height);
+        self.drawn = self.batches.len();
+    }
+}
+
+/// The corners of a rectangle, clockwise from the top left on the screen.
+fn corners_of(rect: Rect) -> [Vec2; 4] {
+    [Vec2::new(rect.x, rect.y), Vec2::new(rect.x + rect.width, rect.y), Vec2::new(rect.x + rect.width, rect.y + rect.height), Vec2::new(rect.x, rect.y + rect.height)]
+}
+
+fn factor_code(f: BlendFactor) -> u64 {
+    match f {
+        BlendFactor::Zero => 0,
+        BlendFactor::One => 1,
+        BlendFactor::Src => 2,
+        BlendFactor::OneMinusSrc => 3,
+        BlendFactor::SrcAlpha => 4,
+        BlendFactor::OneMinusSrcAlpha => 5,
+        BlendFactor::Dst => 6,
+        BlendFactor::OneMinusDst => 7,
+        BlendFactor::DstAlpha => 8,
+        BlendFactor::OneMinusDstAlpha => 9,
+        BlendFactor::SrcAlphaSaturated => 10,
+        BlendFactor::Constant => 11,
+        BlendFactor::OneMinusConstant => 12,
+    }
+}
+
+fn op_code(op: BlendOp) -> u64 {
+    match op {
+        BlendOp::Add => 0,
+        BlendOp::Subtract => 1,
+        BlendOp::ReverseSubtract => 2,
+        BlendOp::Min => 3,
+        BlendOp::Max => 4,
+    }
+}
+
+fn term_key(t: BlendTerm) -> u64 {
+    op_code(t.op) | (factor_code(t.src_factor) << 4) | (factor_code(t.dst_factor) << 8)
+}
+
+fn blend_key(blend: Blend) -> u64 {
+    match blend {
+        Blend::Custom(c, a) => 0x8000_0000 | term_key(c) | (term_key(a) << 16),
+        other => blend_index(other) as u64,
+    }
+}
+
+fn opt_blend_eq(a: Option<Blend>, b: Option<Blend>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => blend_key(x) == blend_key(y),
+        _ => false,
+    }
+}

@@ -1,0 +1,83 @@
+//! Round-trip a scene with nested structs, maps, tuple and struct variants, and defaults.
+
+use core::ron;
+
+/// Read `text` as a `T`, then check that both ways of writing it read back as the same value
+/// and that pretty text written twice is the same text.
+fn round_trip<T>(name: str, text: str) -> T {
+    let value = match ron::from_str::<T>(text) {
+        Ok(value) => value,
+        Err(e) => panic("{}: {}", name, e),
+    };
+    let pretty = ron::to_string_pretty(&value).unwrap();
+    let again = match ron::from_str::<T>(pretty.as_str()) {
+        Ok(again) => again,
+        Err(e) => panic("{} written pretty: {}\n{}", name, e, pretty),
+    };
+    assert(again == value, "{} changed when written pretty and read again", name);
+    assert_eq(ron::to_string_pretty(&again).unwrap(), pretty.as_str());
+    let compact = ron::to_string(&value).unwrap();
+    assert(ron::from_str::<T>(compact.as_str()).unwrap() == value, "{} changed when written compactly", name);
+    value
+}
+
+#[reflect]
+struct Scene {
+    name: String,
+    #[default(true)]
+    active: bool,
+    assets: Map<String, Asset>,
+    nodes: Vec<Node>,
+}
+
+#[reflect]
+struct Asset {
+    path: String,
+    bounds: ([f32; 3], [f32; 3]),
+    material: Option<String>,
+}
+
+#[reflect]
+struct Node {
+    kind: NodeKind,
+    #[default]
+    children: Vec<Node>,
+    animation: Option<Animation>,
+}
+
+#[reflect]
+enum NodeKind {
+    Group,
+    Mesh(String),
+    Light { energy: f32, color: [f32; 3] },
+}
+
+#[reflect]
+struct Animation {
+    hold: Option<[f32; 2]>,
+    keys: Vec<(f32, [f32; 3])>,
+}
+
+#[test]
+fn nested_scene_data_round_trips() {
+    let scene = round_trip::<Scene>("workshop", include_str("testdata/workshop.ron"));
+    assert_eq(scene.name.as_str(), "Workshop");
+    assert(scene.active);
+    let asset = scene.assets.get(&String::from("panel")).unwrap();
+    assert_eq(asset.path.as_str(), "meshes/panel.glb");
+    assert(asset.bounds == ([-1.0, 0.0, -0.5], [1.0, 2.0, 0.5]));
+    assert(asset.material.is_none());
+
+    let group = &scene.nodes[0];
+    assert(group.kind == NodeKind::Group);
+    assert_eq(group.children.len(), 2);
+    let panel = &group.children[0];
+    assert(panel.kind == NodeKind::Mesh(String::from("panel")));
+    assert(panel.children.is_empty());
+    let animation = panel.animation.as_ref().unwrap();
+    assert(animation.hold == Some([0.25, 0.75]));
+    assert(animation.keys[1] == (1.0, [0.0, 2.0, 0.0]));
+    let light = &group.children[1];
+    assert(light.kind == NodeKind::Light { energy: 4.0, color: [1.0, 0.5, 0.25] });
+    assert(light.animation.is_none());
+}

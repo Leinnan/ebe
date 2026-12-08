@@ -1,0 +1,314 @@
+use wgpu::sys;
+
+/// What a window is to its system, for [Instance::create_surface]. The pointers are the
+/// system's own handles and must stay good while the surface lives; `vendor/wgpu_sdl3`
+/// takes them from an SDL window.
+#[copy]
+pub enum SurfaceSource {
+    /// macOS and iOS: a `CAMetalLayer`.
+    MetalLayer(*u8),
+    /// Windows: the program's `HINSTANCE` and the window's `HWND`.
+    WindowsHwnd { hinstance: *u8, hwnd: *u8 },
+    /// X11 through Xlib: the `Display` and the `Window`.
+    Xlib { display: *u8, window: u64 },
+    /// X11 through XCB: the `xcb_connection_t` and the window.
+    Xcb { connection: *u8, window: u32 },
+    /// Wayland: the `wl_display` and the `wl_surface`.
+    Wayland { display: *u8, surface: *u8 },
+    /// Android: the `ANativeWindow`.
+    AndroidNativeWindow(*u8),
+    /// A browser: the CSS selector of a `<canvas>`, such as `#canvas`.
+    Canvas(str),
+}
+
+/// Where frames are shown: a window's inside, or a canvas of a page. Made by
+/// [Instance::create_surface], set up with [Surface::configure], and then asked for a
+/// texture to draw each frame into.
+pub struct Surface {
+    raw: *sys::WGPUSurfaceImpl,
+    /// What made it.
+    instance: Instance,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuSurfaceRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Surface {
+    fn clone(&self) -> Surface {
+        unchecked {
+            sys::wgpuSurfaceAddRef(self.raw);
+        }
+        Surface { raw: self.raw, instance: self.instance.clone() }
+    }
+}
+
+fn chain(kind: i32) -> sys::WGPUChainedStruct {
+    sys::WGPUChainedStruct { next: null::<sys::WGPUChainedStruct>(), sType: kind }
+}
+
+fn surface_with(instance: *sys::WGPUInstanceImpl, label: str, source: *sys::WGPUChainedStruct) -> *sys::WGPUSurfaceImpl {
+    let raw = sys::WGPUSurfaceDescriptor { nextInChain: source, label: view(label) };
+    unchecked { sys::wgpuInstanceCreateSurface(instance, &raw as *sys::WGPUSurfaceDescriptor) }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn surface_of(instance: *sys::WGPUInstanceImpl, label: str, source: SurfaceSource) -> *sys::WGPUSurfaceImpl {
+    match source {
+        SurfaceSource::MetalLayer(layer) => {
+            let from = sys::WGPUSurfaceSourceMetalLayer { chain: chain(SType::SurfaceSourceMetalLayer as i32), layer };
+            surface_with(instance, label, &from as *sys::WGPUSurfaceSourceMetalLayer as *sys::WGPUChainedStruct)
+        }
+        SurfaceSource::WindowsHwnd { hinstance, hwnd } => {
+            let from = sys::WGPUSurfaceSourceWindowsHWND { chain: chain(SType::SurfaceSourceWindowsHWND as i32), hinstance, hwnd };
+            surface_with(instance, label, &from as *sys::WGPUSurfaceSourceWindowsHWND as *sys::WGPUChainedStruct)
+        }
+        SurfaceSource::Xlib { display, window } => {
+            let from = sys::WGPUSurfaceSourceXlibWindow { chain: chain(SType::SurfaceSourceXlibWindow as i32), display, window };
+            surface_with(instance, label, &from as *sys::WGPUSurfaceSourceXlibWindow as *sys::WGPUChainedStruct)
+        }
+        SurfaceSource::Xcb { connection, window } => {
+            let from = sys::WGPUSurfaceSourceXCBWindow { chain: chain(SType::SurfaceSourceXCBWindow as i32), connection, window };
+            surface_with(instance, label, &from as *sys::WGPUSurfaceSourceXCBWindow as *sys::WGPUChainedStruct)
+        }
+        SurfaceSource::Wayland { display, surface } => {
+            let from = sys::WGPUSurfaceSourceWaylandSurface { chain: chain(SType::SurfaceSourceWaylandSurface as i32), display, surface };
+            surface_with(instance, label, &from as *sys::WGPUSurfaceSourceWaylandSurface as *sys::WGPUChainedStruct)
+        }
+        SurfaceSource::AndroidNativeWindow(window) => {
+            let from = sys::WGPUSurfaceSourceAndroidNativeWindow { chain: chain(SType::SurfaceSourceAndroidNativeWindow as i32), window };
+            surface_with(instance, label, &from as *sys::WGPUSurfaceSourceAndroidNativeWindow as *sys::WGPUChainedStruct)
+        }
+        SurfaceSource::Canvas(_) => null::<sys::WGPUSurfaceImpl>(),
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn surface_of(instance: *sys::WGPUInstanceImpl, label: str, source: SurfaceSource) -> *sys::WGPUSurfaceImpl {
+    match source {
+        SurfaceSource::Canvas(selector) => {
+            let from = sys::WGPUEmscriptenSurfaceSourceCanvasHTMLSelector {
+                chain: chain(SType::EmscriptenSurfaceSourceCanvasHTMLSelector as i32),
+                selector: view(selector),
+            };
+            surface_with(instance, label, &from as *sys::WGPUEmscriptenSurfaceSourceCanvasHTMLSelector as *sys::WGPUChainedStruct)
+        }
+        _ => null::<sys::WGPUSurfaceImpl>(),
+    }
+}
+
+impl Instance {
+    /// Makes the surface of a window or a canvas. Fails with [Error::Surface] for a source
+    /// that is not of this system: a canvas on the desktop, a window in a browser.
+    pub fn create_surface(&self, label: str, source: SurfaceSource) -> Result<Surface, Error> {
+        let raw = surface_of(self.raw, label, source);
+        if raw.is_null() {
+            Err(Error::Surface(String::from("this system makes no surface of such a source")))
+        } else {
+            Ok(Surface { raw, instance: self.clone() })
+        }
+    }
+}
+
+impl Surface {
+    /// The instance that made the surface. It makes another of the same window where the
+    /// system takes a window's inside away and gives a new one, as Android does when the
+    /// program leaves the screen and comes back.
+    pub fn instance(&self) -> Instance {
+        self.instance.clone()
+    }
+}
+
+/// What a surface can be configured with on an adapter.
+pub struct SurfaceCapabilities {
+    /// The formats its textures can have. The first is the one the system likes best.
+    pub formats: Vec<TextureFormat>,
+    /// How its frames can be timed. `Fifo` (vsync) is always there.
+    pub present_modes: Vec<PresentMode>,
+    /// How its alpha can be read by what lies behind the window.
+    pub alpha_modes: Vec<CompositeAlphaMode>,
+    /// What its textures can be used for: a sum of `wgpu::TEXTURE_USAGE_..`.
+    pub usages: u64,
+}
+
+/// How a surface gives its textures: [Surface::configure].
+pub struct SurfaceConfiguration {
+    /// The textures' format: one of the surface's capabilities.
+    pub format: TextureFormat,
+    /// What the textures are used for: a sum of `wgpu::TEXTURE_USAGE_..`.
+    pub usage: u64,
+    /// The textures' width in texels: the window's inside in pixels.
+    pub width: u32,
+    /// The textures' height in texels.
+    pub height: u32,
+    /// The other formats views of the textures may have: the format with or without
+    /// `Srgb`.
+    pub view_formats: [TextureFormat],
+    /// How the alpha is read by what lies behind the window. `Auto` is opaque where the
+    /// system can.
+    pub alpha_mode: CompositeAlphaMode,
+    /// How frames are timed: `Fifo` waits for the screen (vsync), `Immediate` and
+    /// `Mailbox` do not where the system has them.
+    pub present_mode: PresentMode,
+}
+
+impl SurfaceConfiguration {
+    /// Textures to draw into, shown with vsync.
+    pub fn new(format: TextureFormat, width: u32, height: u32) -> SurfaceConfiguration {
+        SurfaceConfiguration {
+            format,
+            usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+            width,
+            height,
+            view_formats: [].as_slice(),
+            alpha_mode: CompositeAlphaMode::Auto,
+            present_mode: PresentMode::Fifo,
+        }
+    }
+}
+
+/// What a surface has for the frame: [Surface::current_texture].
+pub enum CurrentTexture {
+    /// A texture to draw the frame into. With `suboptimal` it still shows, but the surface
+    /// no longer fits its window well: configure it again after this frame.
+    Ready { texture: Texture, suboptimal: bool },
+    /// The system gave none in time. Skip the frame.
+    Timeout,
+    /// The window changed (its size, its screen). Configure the surface again and skip the
+    /// frame.
+    Outdated,
+    /// The surface is gone. Make it again, or configure it again, and skip the frame.
+    Lost,
+    /// The window is hidden or covered. Skip the frame.
+    Occluded,
+    /// The surface is not configured, or the device is lost.
+    Failed,
+}
+
+impl Surface {
+    /// What the surface can be configured with on this adapter.
+    pub fn capabilities(&self, adapter: &Adapter) -> SurfaceCapabilities {
+        unchecked {
+            let mut raw = sys::WGPUSurfaceCapabilities::init();
+            sys::wgpuSurfaceGetCapabilities(self.raw, adapter.raw, &mut raw as *sys::WGPUSurfaceCapabilities);
+            let mut found = SurfaceCapabilities { formats: Vec::new(), present_modes: Vec::new(), alpha_modes: Vec::new(), usages: raw.usages };
+            let mut i = 0usize;
+            while i < raw.formatCount {
+                match TextureFormat::from_number(raw.formats.add(i).read()) {
+                    Some(format) => found.formats.push(format),
+                    None => {}
+                }
+                i += 1;
+            }
+            i = 0;
+            while i < raw.presentModeCount {
+                match PresentMode::from_number(raw.presentModes.add(i).read()) {
+                    Some(mode) => found.present_modes.push(mode),
+                    None => {}
+                }
+                i += 1;
+            }
+            i = 0;
+            while i < raw.alphaModeCount {
+                match CompositeAlphaMode::from_number(raw.alphaModes.add(i).read()) {
+                    Some(mode) => found.alpha_modes.push(mode),
+                    None => {}
+                }
+                i += 1;
+            }
+            sys::wgpuSurfaceCapabilitiesFreeMembers(raw);
+            found
+        }
+    }
+
+    /// Sets how the surface gives its textures, for this device. Again after the window's
+    /// size in pixels changes, and when [Surface::current_texture] says so.
+    pub fn configure(&self, device: &Device, configuration: &SurfaceConfiguration) {
+        let formats: Vec<i32> = configuration.view_formats.iter().map(|f| *f as i32).collect();
+        let raw = sys::WGPUSurfaceConfiguration {
+            device: device.raw,
+            format: configuration.format as i32,
+            usage: configuration.usage,
+            width: configuration.width,
+            height: configuration.height,
+            viewFormatCount: formats.len(),
+            viewFormats: formats.as_ptr(),
+            alphaMode: configuration.alpha_mode as i32,
+            presentMode: configuration.present_mode as i32,
+            ..sys::WGPUSurfaceConfiguration::init()
+        };
+        unchecked {
+            sys::wgpuSurfaceConfigure(self.raw, &raw as *sys::WGPUSurfaceConfiguration);
+        }
+    }
+
+    /// Takes the configuration away: the surface gives no textures until it is configured
+    /// again.
+    pub fn unconfigure(&self) {
+        unchecked {
+            sys::wgpuSurfaceUnconfigure(self.raw);
+        }
+    }
+
+    /// The texture to draw this frame into, or why there is none. Drop its views and the
+    /// texture itself after [Surface::present], before the next is asked for.
+    pub fn current_texture(&self) -> CurrentTexture {
+        let mut raw = sys::WGPUSurfaceTexture::init();
+        unchecked {
+            sys::wgpuSurfaceGetCurrentTexture(self.raw, &mut raw as *sys::WGPUSurfaceTexture);
+        }
+        let ready = raw.status == SurfaceGetCurrentTextureStatus::SuccessOptimal as i32 || raw.status == SurfaceGetCurrentTextureStatus::SuccessSuboptimal as i32;
+        if ready && !raw.texture.is_null() {
+            return CurrentTexture::Ready { texture: Texture { raw: raw.texture }, suboptimal: raw.status == SurfaceGetCurrentTextureStatus::SuccessSuboptimal as i32 };
+        }
+        if !raw.texture.is_null() {
+            unchecked {
+                sys::wgpuTextureRelease(raw.texture);
+            }
+        }
+        if raw.status == SurfaceGetCurrentTextureStatus::Timeout as i32 {
+            CurrentTexture::Timeout
+        } else if raw.status == SurfaceGetCurrentTextureStatus::Outdated as i32 {
+            CurrentTexture::Outdated
+        } else if raw.status == SurfaceGetCurrentTextureStatus::Lost as i32 {
+            CurrentTexture::Lost
+        } else if is_occluded(raw.status) {
+            CurrentTexture::Occluded
+        } else {
+            CurrentTexture::Failed
+        }
+    }
+
+    /// Shows the frame drawn into the current texture. A browser shows it by itself when
+    /// the program lets the page's events run, so there this does nothing.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn present(&self) {
+        unchecked {
+            sys::wgpuSurfacePresent(self.raw);
+        }
+    }
+
+    /// Shows the frame drawn into the current texture. A browser shows it by itself when
+    /// the program lets the page's events run, so there this does nothing.
+    #[cfg(arch = "wasm32")]
+    pub fn present(&self) {}
+
+    /// The surface of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUSurfaceImpl {
+        self.raw
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn is_occluded(status: i32) -> bool {
+    status == NativeSurfaceGetCurrentTextureStatus::Occluded as i32
+}
+
+#[cfg(arch = "wasm32")]
+fn is_occluded(_status: i32) -> bool {
+    false
+}

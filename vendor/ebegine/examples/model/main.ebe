@@ -1,0 +1,349 @@
+//! A model from a glTF file on the ebegine engine, its skeleton moved by clips and by
+//! hand, and particles around it: three figures by a fire in falling snow. One walks or
+//! stands as its clips say, one waves and leans towards a ball that floats over it, and
+//! one is a statue of brass in the pose it was modelled in.
+//!
+//!   ebegine-model                     a window; Escape quits, F toggles fullscreen,
+//!                                     Space has the walker stand or walk again
+//!   ebegine-model --frames 60         draw 60 frames and quit
+//!   ebegine-model --still             time stands still: every frame is the same
+//!   ebegine-model --headless          no window: draw to a texture
+//!   ebegine-model --screenshot a.png  save the third frame
+//!
+//! The model is read from `assets/greenman.glb` beside the program (in a browser, from the
+//! files the page brings with it).
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::assets::Source;
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, PassDesc, Readback};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::render::{Animator, Camera, DrawList, EmitShape, Emitter, Fog, FrameGraph, Lighting, MaterialDesc, MeshBuilder, Model, ParticleSettings, Particles, Pbr, Renderer, Sky, Snowfall, Sun, Target, Viewport, unlit_params};
+use ebegine::shader::Library;
+use gfx_core::Color;
+
+/// A winter afternoon: a low sun with shadows, a pale sky, far things lost in haze.
+fn lighting() -> Lighting {
+    Lighting { sun: Some(Sun { intensity: 0.9, ..Sun::new(Vec3::new(-0.5, -0.8, -0.35)) }), sky: Sky { ambient: 0.4, ..Sky::day() }, fog: Fog::distance(Color::rgb(190, 205, 225), 14.0, 60.0), ..Lighting::dark() }
+}
+
+/// Sparks: small, bright, thrown up and pulled back down.
+fn sparks() -> ParticleSettings {
+    ParticleSettings {
+        rate: 70.0,
+        max: 300,
+        shape: EmitShape::Disc(0.15),
+        spread: 0.5,
+        speed: Vec2::new(1.2, 2.6),
+        lifetime: Vec2::new(0.6, 1.4),
+        gravity: Vec3::new(0.0, -1.5, 0.0),
+        size: Vec2::new(0.16, 0.04),
+        color_start: Color::rgb(255, 190, 90),
+        color_end: Color::rgba(255, 60, 20, 0),
+        intensity: 3.0,
+        ..ParticleSettings::new()
+    }
+}
+
+/// Smoke: big, slow, grey, growing as it rises and fades.
+fn smoke() -> ParticleSettings {
+    ParticleSettings {
+        rate: 9.0,
+        max: 80,
+        shape: EmitShape::Sphere(0.1),
+        spread: 0.25,
+        speed: Vec2::new(0.5, 0.9),
+        lifetime: Vec2::new(2.5, 3.5),
+        gravity: Vec3::new(0.15, 0.1, 0.0),
+        drag: 0.2,
+        size: Vec2::new(0.25, 1.1),
+        size_jitter: 0.3,
+        spin: Vec2::new(-0.6, 0.6),
+        color_start: Color::rgba(90, 90, 95, 150),
+        color_end: Color::rgba(150, 150, 155, 0),
+        ..ParticleSettings::new()
+    }
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+/// How bright a picture of four bytes a texel is, in hundredths.
+fn brightness(texels: [u8]) -> u32 {
+    let mut sum = 0u64;
+    let mut i = 0;
+    while i + 3 < texels.len() {
+        sum += texels[i] as u64 + texels[i + 1] as u64 + texels[i + 2] as u64;
+        i += 4;
+    }
+    let count = (texels.len() / 4 * 3).max(1) as u64;
+    (sum * 100 / (count * 255)) as u32
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine model", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+
+    let mut library = Library::new();
+    let mut renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+
+    // the figure: its meshes, its materials with their textures, its bones and its clips
+    let files = Source::resources();
+    let bytes = files.bytes("assets/greenman.glb").map_err(|e| String::from(e.message()))?;
+    let figure = Model::from_glb(app.gpu(), &renderer, "greenman", bytes.as_slice())?;
+    let mut walker = Animator::new(figure.clips());
+    let mut waver = Animator::new(figure.clips());
+    println("a model of {} meshes, {} bones and {} clips", figure.mesh_count(), figure.bone_count(), walker.clip_count());
+    let (idle, walk) = (walker.find("1_idle").unwrap_or(0), walker.find("2_move").unwrap_or(0));
+    walker.play(walk, true);
+    waver.play(idle, true);
+    let mut walker_pose = figure.pose();
+    let mut waver_pose = figure.pose();
+    let waist = figure.find_bone("body_low").unwrap_or(0);
+    let chest = figure.find_bone("body_up").unwrap_or(0);
+    let head = figure.find_bone("socket_hat").unwrap_or(0);
+    let hand = figure.find_bone("hand_L").unwrap_or(0);
+
+    let pbr = renderer.pbr();
+    let snow_ground = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::rgb(225, 232, 240)).with_metal(0.0, 0.9).params().as_slice())));
+    let brass = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::rgb(230, 180, 90)).with_metal(1.0, 0.35).params().as_slice())));
+    let stone = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::rgb(95, 95, 100)).with_metal(0.0, 0.8).params().as_slice())));
+    let glowing = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::new(1.0, 0.25, 0.15, 1.0)).as_slice())));
+
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(80.0, 80.0));
+    let floor = builder.build(app.gpu(), "floor");
+    builder.clear();
+    builder.sphere(Vec3::ZERO, 0.18, 16, 24);
+    let ball = builder.build(app.gpu(), "ball");
+    builder.clear();
+    builder.cuboid(Vec3::new(0.0, 0.3, 0.0), Vec3::new(1.5, 0.6, 1.5));
+    let plinth = builder.build(app.gpu(), "plinth");
+    builder.clear();
+    builder.cylinder(Vec3::ZERO, Vec3::new(0.0, 0.12, 0.0), 0.35, 16);
+    let hearth = builder.build(app.gpu(), "hearth");
+
+    // particles of two looks: light added to the scene, and soft dots laid over it
+    let mut glow = Particles::new(app.gpu(), &mut renderer, &mut library, "sparks", None, true).map_err(|e| String::from(e.message()))?;
+    let mut soft = Particles::new(app.gpu(), &mut renderer, &mut library, "smoke and snow", None, false).map_err(|e| String::from(e.message()))?;
+    let fire_at = Vec3::new(-1.3, 0.1, 1.7);
+    let mut fire = Emitter::new(sparks(), 7);
+    fire.transform = Mat4::from_translation(fire_at);
+    let mut fumes = Emitter::new(smoke(), 11);
+    fumes.transform = Mat4::from_translation(fire_at + Vec3::new(0.0, 0.3, 0.0));
+    let mut snow = Snowfall::new(1500, Vec3::new(14.0, 8.0, 14.0), 3);
+    snow.wind = Vec3::new(0.4, 0.0, 0.1);
+
+    let eye = Vec3::new(0.0, 2.4, 8.5);
+    // a second and a half have gone by when the first frame is drawn
+    let step = 1.0 / 60.0;
+    for _ in 0..90 {
+        walker.update(step);
+        waver.update(step);
+        fire.update(step);
+        fumes.update(step);
+        snow.update(step, eye);
+    }
+
+    let mut graph = FrameGraph::new();
+    let mut list = DrawList::new();
+    let mut timer = app.gpu().timer(4);
+    let mut reading: Option<Readback> = None;
+    let (mut timed, mut metered, mut answered) = (false, false, false);
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        if keys.key_pressed(input::KEY_SPACE) {
+            let next = if walker.clip() == walk { idle } else { walk };
+            walker.crossfade(next, 0.3, true);
+        }
+        let dt = if options.still { 0.0 } else { frame.dt.min(0.1) };
+        let time = if options.still { 1.5 } else { 1.5 + frame.time as f32 };
+
+        walker.update(dt);
+        waver.update(dt);
+        fire.update(dt);
+        fumes.update(dt);
+        snow.update(dt, eye);
+
+        let camera = Camera::perspective(0.8).looking_at(eye, Vec3::new(0.0, 1.2, 0.0), Vec3::Y).with_range(0.1, 200.0);
+        let view = camera.seen_in(Viewport::new(frame.width(), frame.height()));
+        let light = lighting();
+
+        list.clear();
+        list.draw(&floor, &snow_ground, Mat4::IDENTITY);
+        list.draw(&hearth, &stone, Mat4::from_translation(Vec3::new(fire_at.x, 0.0, fire_at.z)));
+
+        // in the middle: what the clips say, and nothing else
+        walker.sample(&mut walker_pose);
+        figure.draw_posed(&mut list, Mat4::from_rotation_y(0.5), &walker_pose);
+
+        // on the right: the clip, then a hand waved and the back bent towards the ball
+        let right = Mat4::from_translation(Vec3::new(2.6, 0.0, 0.0)) * Mat4::from_rotation_y(-0.4);
+        let over = Vec3::new(0.5 * (time * 0.8).sin(), 3.1, 0.2);
+        waver.sample(&mut waver_pose);
+        waver_pose.rotate_local(hand, Quat::from_rotation_z(0.5 + 0.4 * (time * 6.0).sin()));
+        let _ = waver_pose.fabrik([waist, chest, head].as_slice(), over, 0.01, 8);
+        figure.draw_posed(&mut list, right, &waver_pose);
+        list.draw(&ball, &glowing, right * Mat4::from_translation(over));
+
+        // on the left: the model as it was made, all of brass, on a plinth
+        let left = Mat4::from_translation(Vec3::new(-2.8, 0.6, -0.4)) * Mat4::from_rotation_y(0.6);
+        list.draw(&plinth, &stone, Mat4::from_translation(Vec3::new(-2.8, 0.0, -0.4)));
+        figure.draw_with(&mut list, [brass.clone()].as_slice(), left, None, None);
+
+        // the particles of this frame, facing this camera
+        glow.clear();
+        glow.add(&view, &fire);
+        glow.draw(app.gpu(), &mut list);
+        soft.light = light.around();
+        soft.clear();
+        soft.add(&view, &fumes);
+        soft.add_snow(&view, &snow);
+        soft.draw(app.gpu(), &mut list);
+
+        // the frame: the shadow maps, then the scene with four samples a pixel
+        graph.begin();
+        timer.begin(app.gpu());
+        renderer.begin(app.gpu(), time);
+        renderer.set_lighting(app.gpu(), &light, &view);
+        renderer.draw_shadows(app.gpu(), frame.encoder(), &list);
+        let scene = graph.multisampled(app.gpu(), "scene", frame.width(), frame.height(), app.format(), 4);
+        let depth = graph.depth(app.gpu(), "scene depth", frame.width(), frame.height(), 4);
+        {
+            let colors = [ColorAttachment::resolved(scene.view(), frame.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))];
+            let mut pass = graph.pass_timed(frame.encoder(), &mut timer, "scene", &PassDesc::with_depth(colors.as_slice(), DepthAttachment::clear(depth.view())));
+            let target = Target::of(scene.view(), Some(depth.view()));
+            renderer.draw_solid(app.gpu(), &pass, target, &view, &list);
+            renderer.draw_sky(app.gpu(), &pass, target, &view);
+            renderer.draw_blended(app.gpu(), &pass, target, &view, &list);
+            pass.end();
+        }
+        // now and then the scene is also drawn very small, to see how bright it is
+        let measure = drawn % 120 == 3 && reading.is_none();
+        let small = graph.color(app.gpu(), "meter", 32, 24, Format::Rgba8);
+        if measure {
+            let small_depth = graph.depth(app.gpu(), "meter depth", 32, 24, 1);
+            let small_view = camera.seen_in(Viewport::new(32, 24));
+            let colors = [ColorAttachment::clear(small.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))];
+            let mut pass = graph.pass_timed(frame.encoder(), &mut timer, "meter", &PassDesc::with_depth(colors.as_slice(), DepthAttachment::clear(small_depth.view())));
+            let target = Target::of(small.view(), Some(small_depth.view()));
+            renderer.draw_solid(app.gpu(), &pass, target, &small_view, &list);
+            renderer.draw_sky(app.gpu(), &pass, target, &small_view);
+            pass.end();
+        }
+        timer.resolve(frame.encoder());
+        let (shown_width, shown_height) = (frame.width(), frame.height());
+        app.finish(frame);
+        if measure {
+            // asked now that the frame is on its way; the answer comes some frames later
+            reading = Some(app.gpu().read_texture_later(&small, 0, 0));
+        }
+
+        drawn += 1;
+        if drawn == 2 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 3 {
+            let mut wrong = app.gpu().error_count() as usize;
+            for error in renderer.take_errors().iter() {
+                eprintln("ebegine-model: {}", error);
+                wrong += 1;
+            }
+            let stats = renderer.stats();
+            println("drawing {}x{}, {} errors", shown_width, shown_height, wrong);
+            println("{} draws, {} skins, {} sparks, {} dots", stats.draws, list.skin_count(), glow.len(), soft.len());
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the walker's body, the statue's, and the ball that glows
+                let (body, statue, ball) = (image.get(400, 330), image.get(170, 270), image.get(662, 135));
+                println("walker {} {} {}, statue {} {} {}, ball {} {} {}", body.r, body.g, body.b, statue.r, statue.g, statue.b, ball.r, ball.g, ball.b);
+            }
+        }
+        let last = match options.frames {
+            Some(most) => drawn >= most,
+            None => false,
+        };
+        if last {
+            // what was asked of the GPU is answered before the program ends
+            app.gpu().wait_idle();
+            timer.begin(app.gpu());
+        }
+        if !metered {
+            let answer = match &mut reading {
+                Some(reading) => reading.take(app.gpu()),
+                None => None,
+            };
+            match answer {
+                Some(Ok(texels)) => {
+                    println("the picture is {}% bright", brightness(texels.as_slice()));
+                    metered = true;
+                    reading = None;
+                }
+                Some(Err(error)) => {
+                    eprintln("ebegine-model: {}", error.message());
+                    metered = true;
+                    reading = None;
+                }
+                None => {}
+            }
+        }
+        if !timed && drawn > 3 && timer.times().len() > 0 {
+            timed = true;
+            println("the GPU timed its passes");
+        }
+        if !answered && metered && (timed || !timer.is_supported()) {
+            answered = true;
+            println("the GPU has answered");
+        }
+        if last {
+            app.quit();
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-model: {}", why),
+    }
+    println("done");
+}

@@ -1,0 +1,476 @@
+//! Particles simulated on the GPU: [GpuParticles].
+//!
+//! An [Emitter] moves its particles on the CPU, a few thousand a frame at most. A
+//! [GpuParticles] keeps as many as it was made for in a buffer on the GPU and moves them
+//! there in a compute pass (`particles NAME`), as an [Emitter]'s settings say; where it is
+//! given what a view's prepass saw ([GpuParticles::collide_with]) they bounce off the
+//! surfaces of that picture. They are drawn as quads that face the camera, all in one
+//! draw, each quad placed by its vertex shader from the buffer. On [Tier::High].
+
+use core::math3d::{Aabb3, Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferDesc, BufferKind, ComputePipeline, ComputePipelineDesc, Cull, Encoder, Format, Gpu, LayoutEntry, Sample, Texture, TextureDesc};
+use ebegine::shader;
+use ebegine::shader::Library;
+
+// a particle on the GPU: four vectors
+const PARTICLE_BYTES: u64 = 64;
+// the numbers of a step of the simulation
+const SIM_NUMBERS: usize = 80;
+// particles a workgroup of the simulation moves
+const SIM_GROUP: u32 = 64;
+
+/// What a view's prepass saw, for [GpuParticles] to bounce off: its depth and normals,
+/// and how the view saw them. [GpuParticles::collide_with] makes it.
+pub struct ParticleCollider {
+    depth: Texture,
+    normal: Texture,
+    clip_from_world: Mat4,
+    reversed: bool,
+}
+
+/// Particles of one look that the GPU moves and draws: up to so many, started as an
+/// [Emitter]'s settings say, bouncing off what a view's prepass saw if it is given one.
+///
+/// ```ebe no_run
+/// # use core::math3d::Vec3;
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::shader::Library;
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let mut library = Library::new();
+/// # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+/// # let mut graph = FrameGraph::new();
+/// # let mut list = DrawList::new();
+/// # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+/// # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+/// # let settings = ParticleSettings::new();
+/// # let dt = frame.dt;
+/// let mut sparks = GpuParticles::new(app.gpu(), &mut renderer, &mut library, "sparks", settings, 65536, None, true)?;
+/// // each frame, before the view is drawn
+/// sparks.simulate(app.gpu(), frame.encoder(), &mut graph, dt);
+/// sparks.draw(&mut list);
+/// let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+/// sparks.collide_with(&scene, &view);
+/// ```
+pub struct GpuParticles {
+    /// How its particles start and live; change it at any time. Its `max` is not read:
+    /// [GpuParticles::capacity] is. Of what came to the settings for an [Emitter] alone
+    /// (from [ParticleSettings::offset] to [ParticleSettings::colors]) none is read but
+    /// the ring shape.
+    pub settings: ParticleSettings,
+    /// Where it is and which way it faces; particles already started stay in the world.
+    pub transform: Mat4,
+    /// Whether it starts particles at [ParticleSettings::rate].
+    pub emitting: bool,
+    /// What the particles' colours are multiplied by, in linear light.
+    pub light: Vec3,
+    /// How much of their speed into a surface they keep, bounced back off it: 0 stops
+    /// them on it, 1 bounces them as fast as they came.
+    pub bounce: f32,
+    label: String,
+    capacity: u32,
+    particles: Buffer,
+    numbers: Buffer,
+    layout: BindLayout,
+    pipeline: ComputePipeline,
+    group: Option<BindGroup>,
+    group_ids: [u64; 2],
+    no_depth: Texture,
+    no_normal: Texture,
+    collider: Option<ParticleCollider>,
+    mesh: Mesh,
+    material: Material,
+    pending: f32,
+    bursts: u32,
+    next: u32,
+    steps: u32,
+}
+
+impl GpuParticles {
+    /// Up to `capacity` particles that show `texture` (in sRGB with alpha), or a soft round
+    /// dot without one; `additive` adds their light to the scene instead of laying them
+    /// over it (where they are drawn in no order: [Transparency::Weighted] puts them over
+    /// it rightly whatever their order). `label` names its pass, `particles LABEL`. On the
+    /// High tier only; make it before the frames begin.
+    pub fn new(gpu: &Gpu, renderer: &mut Renderer, library: &mut Library, label: str, settings: ParticleSettings, capacity: u32, texture: Option<&Texture>, additive: bool) -> Result<GpuParticles, Error> {
+        if !gpu.tier().at_least(gpu::Tier::High) {
+            return Err(Error::Shader(shader::Error::Directive(String::from("particles on the GPU need the High tier"))));
+        }
+        let capacity = capacity.max(1);
+        let kind = renderer.gpu_particles(gpu, library)?;
+        if !library.has("gpu_particles_sim") {
+            library.add("gpu_particles_sim", GPU_PARTICLES_SIM_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "gpu_particles_sim", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let layout = gpu.bind_layout("particles", [LayoutEntry::uniform(0, gpu::COMPUTE), LayoutEntry::storage(1, gpu::COMPUTE, false), LayoutEntry::loaded(2, gpu::COMPUTE, Sample::Depth), LayoutEntry::loaded(3, gpu::COMPUTE, Sample::Float)].as_slice());
+        let pipeline = match gpu.compute_pipeline(&ComputePipelineDesc { label: "particles", entry: "cs_particles", ..ComputePipelineDesc::new(&shader, [&layout].as_slice()) }) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        // every particle starts dead: as old as it lives, which is 0
+        let particles = gpu.buffer_of(&BufferDesc::storage("particles", capacity as u64 * PARTICLE_BYTES));
+        let numbers = gpu.buffer("particles", BufferKind::Uniform, SIM_NUMBERS as u64 * 4);
+        let no_depth = gpu.texture(&TextureDesc { target: true, ..TextureDesc::new(1, 1, Format::Depth32) });
+        let no_normal = gpu.texture(&TextureDesc::target(1, 1, Format::Rgba16Float));
+        // a quad for each particle, which its vertex shader places
+        let mut builder = MeshBuilder::new();
+        for index in 0..capacity {
+            let mut corners: [u32; 4] = [0; 4];
+            let uvs = [Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0)];
+            for corner in 0..4 {
+                corners[corner] = builder.vertex(Vec3::ZERO, Vec3::Z, uvs[corner]);
+                builder.set_uv1(corners[corner], Vec2::new(index as f32, 0.0));
+            }
+            builder.quad(corners[0], corners[1], corners[2], corners[3]);
+        }
+        let mesh = builder.build(gpu, label);
+        let queue = if additive { Queue::Additive } else { Queue::Transparent };
+        let dot = soft_dot(gpu, 64);
+        let image = match texture {
+            Some(texture) => texture.view(),
+            None => dot.view(),
+        };
+        let desc = MaterialDesc::new(kind).with_queue(queue).with_cull(Cull::None).without_shadows().with_storage(&particles).with_texture(0, image, &renderer.sampler);
+        let material = renderer.material(gpu, &desc);
+        Ok(GpuParticles { settings, transform: Mat4::IDENTITY, emitting: true, light: Vec3::ONE, bounce: 0.3, label: String::from(label), capacity, particles, numbers, layout, pipeline, group: None, group_ids: [0, 0], no_depth, no_normal, collider: None, mesh, material, pending: 0.0, bursts: 0, next: 0, steps: 0 })
+    }
+
+    /// The most particles it keeps: more started take the places of the oldest.
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// The buffer its particles are in: four vectors each, where it is and how old (w),
+    /// how fast and how long it lives (w), its angle, spin, size and a seed, and nothing.
+    pub fn buffer(&self) -> &Buffer {
+        &self.particles
+    }
+
+    /// The material they are drawn with.
+    pub fn material(&self) -> &Material {
+        &self.material
+    }
+
+    /// Starts `count` particles at the next step.
+    pub fn burst(&mut self, count: u32) {
+        self.bursts += count;
+    }
+
+    /// Bounces the particles off what `scene`'s prepass saw from `view`, from the next step
+    /// on: the depth and normals of a view drawn by [Renderer::render_view] after a
+    /// prepass. Without one, nothing is bounced off.
+    pub fn collide_with(&mut self, scene: &SceneTargets, view: &View) {
+        self.collider = match &scene.normal {
+            Some(normal) => {
+                let seen = if scene.reversed { reversed(view) } else { *view };
+                Some(ParticleCollider { depth: scene.depth.clone(), normal: normal.clone(), clip_from_world: seen.clip_from_world, reversed: scene.reversed })
+            }
+            None => None,
+        };
+    }
+
+    /// Bounces them off nothing.
+    pub fn stop_colliding(&mut self) {
+        self.collider = None;
+    }
+
+    /// Starts new particles, moves and ages the living, in the compute pass
+    /// `particles LABEL` of `encoder`, for a step of `dt` seconds: once a frame, before
+    /// they are drawn.
+    pub fn simulate(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, dt: f32) {
+        let s = self.settings;
+        if self.emitting && s.rate > 0.0 {
+            self.pending += s.rate * dt;
+        } else {
+            self.pending = 0.0;
+        }
+        let started = (self.pending.floor() as u32 + self.bursts).min(self.capacity);
+        self.pending -= self.pending.floor();
+        self.bursts = 0;
+        let first = self.next;
+        self.next = (self.next + started) % self.capacity;
+        self.steps += 1;
+
+        let (depth, normal) = match &self.collider {
+            Some(collider) => (collider.depth.clone(), collider.normal.clone()),
+            None => (self.no_depth.clone(), self.no_normal.clone()),
+        };
+        let mut numbers: Vec<f32> = Vec::with_capacity(SIM_NUMBERS);
+        numbers.extend_from_slice(self.transform.to_cols_array().as_slice());
+        let (clip_from_world, collide, near, far) = match &self.collider {
+            Some(collider) => (collider.clip_from_world, 1.0, if collider.reversed { 1.0 } else { 0.0 }, if collider.reversed { 0.0 } else { 1.0 }),
+            None => (Mat4::IDENTITY, 0.0, 0.0, 1.0),
+        };
+        numbers.extend_from_slice(clip_from_world.to_cols_array().as_slice());
+        numbers.extend_from_slice(clip_from_world.inverse().to_cols_array().as_slice());
+        numbers.extend_from_slice([dt, (1.0 - s.drag * dt).max(0.0), first as f32, started as f32].as_slice());
+        numbers.extend_from_slice([s.gravity.x, s.gravity.y, s.gravity.z, collide].as_slice());
+        let axis = s.direction.normalize_or(Vec3::Y);
+        numbers.extend_from_slice([axis.x, axis.y, axis.z, s.spread.clamp(0.0, 3.1415927).cos()].as_slice());
+        numbers.extend_from_slice([s.speed.x, s.speed.y.max(s.speed.x), s.lifetime.x.max(0.001), s.lifetime.y.max(s.lifetime.x).max(0.001)].as_slice());
+        let shape = match s.shape {
+            EmitShape::Point => [0.0f32, 0.0, 0.0, 0.0],
+            EmitShape::Sphere(r) => [1.0, r, r, r],
+            EmitShape::Box(h) => [2.0, h.x, h.y, h.z],
+            EmitShape::Disc(r) => [3.0, r, 0.0, r],
+            EmitShape::Ring(r) => [4.0, r, 0.0, r],
+        };
+        numbers.extend_from_slice(shape.as_slice());
+        numbers.extend_from_slice([s.spin.x, s.spin.y.max(s.spin.x), s.size_jitter.clamp(0.0, 1.0), (self.steps % 65536) as f32].as_slice());
+        numbers.extend_from_slice([depth.width() as f32, depth.height() as f32, self.bounce.clamp(0.0, 1.0), 0.5].as_slice());
+        numbers.extend_from_slice([near, far, self.capacity as f32, 0.0].as_slice());
+        gpu.write_buffer(&self.numbers, 0, gpu::bytes_of(numbers.as_slice()));
+        let (c0, c1) = (s.color_start.linear(), s.color_end.linear());
+        let look = [c0.x, c0.y, c0.z, s.color_start.alpha(), c1.x, c1.y, c1.z, s.color_end.alpha(), s.size.x, s.size.y, s.intensity, 0.0];
+        self.material.set_params(gpu, gpu::bytes_of(look.as_slice()));
+
+        let ids = [depth.view().id(), normal.view().id()];
+        if self.group.is_none() || self.group_ids[0] != ids[0] || self.group_ids[1] != ids[1] {
+            self.group = Some(gpu.bind_group("particles", &self.layout, [Bind::uniform(0, &self.numbers), Bind::storage(1, &self.particles), Bind::view(2, depth.view()), Bind::view(3, normal.view())].as_slice()));
+            self.group_ids = ids;
+        }
+        let mut pass = graph.compute_pass(encoder, format("particles {}", self.label).as_str());
+        pass.pipeline(&self.pipeline);
+        match &self.group {
+            Some(group) => pass.bind(0, group),
+            None => {}
+        }
+        pass.dispatch((self.capacity + SIM_GROUP - 1) / SIM_GROUP, 1, 1);
+        pass.end();
+    }
+
+    /// Draws them into `list`: one draw of a quad for each place, the dead ones of none.
+    pub fn draw(&self, list: &mut DrawList) {
+        // as far as one may go from where it starts in its life
+        let s = self.settings;
+        let life = s.lifetime.y.max(s.lifetime.x);
+        let spread = match s.shape {
+            EmitShape::Point => 0.0,
+            EmitShape::Sphere(r) => r,
+            EmitShape::Box(h) => h.length(),
+            EmitShape::Disc(r) => r,
+            EmitShape::Ring(r) => r,
+        };
+        let reach = spread + s.speed.y.max(s.speed.x) * life + 0.5 * s.gravity.length() * life * life + s.size.x.max(s.size.y) * 2.0;
+        let center = self.transform.transform_point3(Vec3::ZERO);
+        let bounds = Aabb3::from_center_half_size(center, Vec3::new(reach, reach, reach));
+        list.draw_instance(&self.mesh.with_bounds(bounds), &self.material, Instance::new(Mat4::IDENTITY).with_tint(Vec4::new(self.light.x, self.light.y, self.light.z, 1.0)));
+    }
+}
+
+impl Renderer {
+    /// The built-in kind `gpu_particles`: see [GPU_PARTICLES_WGSL]. Made the first time it
+    /// is asked for, on the High tier.
+    pub fn gpu_particles(&mut self, gpu: &Gpu, library: &mut Library) -> Result<KindId, Error> {
+        match self.gpu_particles {
+            Some(index) => return Ok(KindId { index }),
+            None => {}
+        }
+        if !library.has("gpu_particles") {
+            library.add("gpu_particles", GPU_PARTICLES_WGSL);
+        }
+        let kind = self.kind(gpu, library, &KindDesc::new("gpu_particles").with(48, 1).displaced().with_storage())?;
+        self.gpu_particles = Some(kind.index);
+        Ok(kind)
+    }
+}
+
+/// The built-in kind `gpu_particles`: quads placed by the vertex shader from the
+/// particles in its storage buffer, facing the camera, a picture tinted by their colour.
+/// Its values are the colours at birth and at death, the sizes at birth and at death and
+/// how bright; its texture is the picture.
+pub const GPU_PARTICLES_WGSL: str = "
+struct GpuParticle {
+    place: vec4f,
+    speed: vec4f,
+    turn: vec4f,
+    more: vec4f,
+}
+struct GpuLook {
+    color_start: vec4f,
+    color_end: vec4f,
+    // the size at birth and at death, how bright
+    size: vec4f,
+}
+@group(2) @binding(0) var<uniform> look: GpuLook;
+@group(2) @binding(1) var particle_image: texture_2d<f32>;
+@group(2) @binding(2) var particle_sampler: sampler;
+@group(2) @binding(28) var<storage, read> particles: array<GpuParticle>;
+
+fn displace(v: Vertex) -> Vertex {
+    var out = v;
+    let p = particles[u32(v.uv1.x + 0.5)];
+    let t = clamp(p.place.w / max(p.speed.w, 0.0001), 0.0, 1.0);
+    // the dead have no size
+    let size = mix(look.size.x, look.size.y, t) * p.turn.z * select(0.0, 1.0, p.place.w < p.speed.w);
+    let corner = (v.uv - vec2f(0.5)) * vec2f(1.0, -1.0) * size;
+    let c = cos(p.turn.x);
+    let s = sin(p.turn.x);
+    let turned = vec2f(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+    out.position = p.place.xyz + view.right.xyz * turned.x + view.up.xyz * turned.y;
+    out.normal = normalize(view.position.xyz - p.place.xyz);
+    let color = mix(look.color_start, look.color_end, t);
+    out.color = vec4f(color.rgb * v.color.rgb, color.a * v.color.a);
+    return out;
+}
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let texel = textureSample(particle_image, particle_sampler, in.uv);
+    s.color = in.color.rgb * texel.rgb * look.size.z;
+    s.alpha = in.color.a * texel.a;
+    return s;
+}
+";
+
+/// The module `gpu_particles_sim`: a step of [GpuParticles], a thread a particle.
+pub const GPU_PARTICLES_SIM_WGSL: str = "
+struct GpuParticle {
+    // where it is, how old
+    place: vec4f,
+    // how fast it goes, how long it lives
+    speed: vec4f,
+    // its angle, spin, size and seed
+    turn: vec4f,
+    more: vec4f,
+}
+struct Sim {
+    from_emitter: mat4x4f,
+    clip_from_world: mat4x4f,
+    world_from_clip: mat4x4f,
+    // the step in seconds, how much speed the air leaves, the first place to start one in,
+    // how many to start
+    step: vec4f,
+    // the pull (xyz), whether to collide (w)
+    gravity: vec4f,
+    // which way they go (xyz), the cosine of how far from it (w)
+    direction: vec4f,
+    // the least and most speed, the least and most life
+    speed: vec4f,
+    // where they start: point, ball, box or disc, and its sizes
+    shape: vec4f,
+    // the least and most spin, how much sizes vary, the step's number
+    turn: vec4f,
+    // the size of the depth collided with, how much speed a bounce keeps, how far behind
+    // a surface a particle may be and still be bounced off it
+    collide: vec4f,
+    // the depth of the near and far planes, how many places
+    depth: vec4f,
+}
+@group(0) @binding(0) var<uniform> sim: Sim;
+@group(0) @binding(1) var<storage, read_write> particles: array<GpuParticle>;
+@group(0) @binding(2) var seen_depth: texture_depth_2d;
+@group(0) @binding(3) var seen_normals: texture_2d<f32>;
+
+fn hashed(x: u32) -> u32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    return (h >> 22u) ^ h;
+}
+
+// a number from 0 to 1 for each turn of `state`
+fn next_random(state: ptr<function, u32>) -> f32 {
+    *state = hashed(*state);
+    return f32(*state >> 8u) / 16777216.0;
+}
+
+fn started(index: u32) -> GpuParticle {
+    var state = hashed(index ^ hashed(u32(sim.turn.w) * 9781u + 1u));
+    var local = vec3f(0.0);
+    let kind = u32(sim.shape.x + 0.5);
+    if (kind == 1u) {
+        // a ball: a direction and a distance that fills it evenly
+        let z = next_random(&state) * 2.0 - 1.0;
+        let a = next_random(&state) * 6.2831855;
+        let r = sqrt(max(1.0 - z * z, 0.0));
+        local = vec3f(r * cos(a), r * sin(a), z) * pow(next_random(&state), 1.0 / 3.0) * sim.shape.y;
+    } else if (kind == 2u) {
+        local = (vec3f(next_random(&state), next_random(&state), next_random(&state)) * 2.0 - 1.0) * sim.shape.yzw;
+    } else if (kind >= 3u) {
+        // a disc, or the edge of one
+        let a = next_random(&state) * 6.2831855;
+        let d = sim.shape.y * select(sqrt(next_random(&state)), 1.0, kind == 4u);
+        local = vec3f(cos(a) * d, 0.0, sin(a) * d);
+    }
+    // a direction in the cone around the emitter's
+    let axis = sim.direction.xyz;
+    let cos_t = 1.0 - next_random(&state) * (1.0 - sim.direction.w);
+    let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    let phi = next_random(&state) * 6.2831855;
+    let helper = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(axis.x) > 0.9);
+    let side = normalize(cross(helper, axis));
+    let up = cross(axis, side);
+    let dir = side * (sin_t * cos(phi)) + up * (sin_t * sin(phi)) + axis * cos_t;
+    let speed = mix(sim.speed.x, sim.speed.y, next_random(&state));
+    var p: GpuParticle;
+    p.place = vec4f((sim.from_emitter * vec4f(local, 1.0)).xyz, 0.0);
+    let way = (sim.from_emitter * vec4f(dir, 0.0)).xyz;
+    p.speed = vec4f(way / max(length(way), 0.000001) * speed, mix(sim.speed.z, sim.speed.w, next_random(&state)));
+    let jitter = sim.turn.z;
+    p.turn = vec4f(next_random(&state) * 6.2831855, mix(sim.turn.x, sim.turn.y, next_random(&state)), 1.0 + (next_random(&state) * 2.0 - 1.0) * jitter, 0.0);
+    p.more = vec4f(0.0);
+    return p;
+}
+
+@compute @workgroup_size(64) fn cs_particles(@builtin(global_invocation_id) id: vec3u) {
+    let count = u32(sim.depth.z + 0.5);
+    let index = id.x;
+    if (index >= count) {
+        return;
+    }
+    // the places from the first, so many of them, take new particles
+    let first = u32(sim.step.z + 0.5);
+    let starting = u32(sim.step.w + 0.5);
+    if ((index + count - first) % count < starting) {
+        particles[index] = started(index);
+        return;
+    }
+    var p = particles[index];
+    if (p.place.w >= p.speed.w) {
+        return;
+    }
+    let dt = sim.step.x;
+    p.place.w += dt;
+    var velocity = p.speed.xyz * sim.step.y + sim.gravity.xyz * dt;
+    var place = p.place.xyz + velocity * dt;
+    // off what the view saw, where it went behind it
+    if (sim.gravity.w > 0.5) {
+        let clip = sim.clip_from_world * vec4f(place, 1.0);
+        if (clip.w > 0.0) {
+            let ndc = clip.xyz / clip.w;
+            if (abs(ndc.x) < 1.0 && abs(ndc.y) < 1.0) {
+                let size = sim.collide.xy;
+                let pixel = vec2i(clamp((ndc.xy * vec2f(0.5, -0.5) + 0.5) * size, vec2f(0.0), size - 1.0));
+                let stored = textureLoad(seen_depth, pixel, 0);
+                let reversed = sim.depth.x > sim.depth.y;
+                let behind = select(ndc.z > stored, ndc.z < stored, reversed);
+                if (behind && stored != sim.depth.y) {
+                    let at = sim.world_from_clip * vec4f(ndc.xy, stored, 1.0);
+                    let surface = at.xyz / at.w;
+                    if (distance(place, surface) < sim.collide.w) {
+                        let n = textureLoad(seen_normals, pixel, 0).xyz;
+                        let length_of_n = length(n);
+                        if (length_of_n > 0.0001) {
+                            let normal = n / length_of_n;
+                            let into = dot(velocity, normal);
+                            if (into < 0.0) {
+                                velocity -= (1.0 + sim.collide.z) * into * normal;
+                            }
+                            place = surface + normal * 0.01;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    p.place = vec4f(place, p.place.w);
+    p.speed = vec4f(velocity, p.speed.w);
+    p.turn.x += p.turn.y * dt;
+    particles[index] = p;
+}
+";

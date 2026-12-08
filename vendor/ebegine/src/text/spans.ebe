@@ -1,0 +1,378 @@
+// Rich text: runs of text in their own sizes, colours and fonts, laid out on shared
+// baselines and wrapped, and a markup that makes them.
+
+use core::math3d::Vec2;
+use ebegine::draw2d::Draw2d;
+use gfx_core::Color;
+
+/// A run of text in one style: what rich text is made of.
+pub struct Span {
+    /// What it says.
+    pub text: String,
+    /// Its size in pixels, from ascent to descent as a [Font]'s.
+    pub size: f32,
+    /// The colour it is drawn in.
+    pub color: Color,
+    /// Which font draws it, where there is a choice (the families of `ebegine::ui::Ui` in the
+    /// order they were added, 0 the first); a lone [Font] draws every span itself.
+    pub font: usize,
+}
+
+impl Span {
+    /// `text` at `size` pixels in `color`, in font 0.
+    pub fn new(text: str, size: f32, color: Color) -> Span {
+        Span { text: String::from(text), size, color, font: 0 }
+    }
+
+    /// The span in font `font`.
+    pub fn in_font(self, font: usize) -> Span {
+        Span { font, ..self }
+    }
+
+    /// Other text in the same style.
+    pub fn styled(&self, text: str) -> Span {
+        Span { text: String::from(text), size: self.size, color: self.color, font: self.font }
+    }
+}
+
+/// A piece of laid out rich text: the part of a span that is on one line.
+pub struct Piece {
+    /// The span it is of, by its place in the list laid out.
+    pub span: usize,
+    /// The part of the span's text on this line.
+    pub text: String,
+    /// Its top left corner from the top left of the text: pieces of other sizes on a line
+    /// stand on the line's baseline.
+    pub x: f32,
+    /// Its top edge from the top of the text, so that it stands on its line's baseline.
+    pub y: f32,
+    /// How wide it is, in pixels.
+    pub width: f32,
+    /// The line it is on, from 0.
+    pub line: usize,
+}
+
+/// Rich text laid out: its pieces, and the size of it all.
+pub struct Laid {
+    /// The pieces, line by line.
+    pub pieces: Vec<Piece>,
+    /// How wide the widest line is, in pixels.
+    pub width: f32,
+    /// How high all the lines are together, in pixels.
+    pub height: f32,
+    /// How wide each line is.
+    pub lines: Vec<f32>,
+}
+
+impl Laid {
+    /// Moves each line along a box `width` wide: 0 keeps it left, 0.5 centres it, 1 puts it
+    /// at the right.
+    pub fn align(&mut self, width: f32, at: f32) {
+        for piece in self.pieces.iter_mut() {
+            piece.x += (width - self.lines[piece.line]) * at;
+        }
+    }
+}
+
+/// The pen across one line as it is being made.
+struct Line {
+    pieces: Vec<Piece>,
+    x: f32,
+    /// Spaces met since the last word: drawn only if a word follows on this line.
+    space: String,
+    space_span: usize,
+    space_width: f32,
+    /// The line was begun by wrapping the one before.
+    wrapped: bool,
+    /// The pixels between glyphs, which [Font::measure] counts inside text it measures and
+    /// which come between the words and spaces put side by side here too.
+    spacing: f32,
+}
+
+/// Where the line would end with `w` more after the spaces waiting.
+fn reach(line: &Line, w: f32) -> f32 {
+    if line.pieces.is_empty() {
+        return w;
+    }
+    let mut x = line.x + line.spacing;
+    if !line.space.is_empty() {
+        x += line.space_width + line.spacing;
+    }
+    x + w
+}
+
+/// `spans` laid out in lines no wider than `width` (none: lines break only at line breaks
+/// in the text), broken at spaces where they can and inside a word too long for a line.
+/// `measure` gives the width of text in a font at a size, with `spacing` between its glyphs
+/// (as [Font::measure] counts it), and `ascent` how far a font's letters of a size stand
+/// below the top of their line. Lines are `line_gap` apart; a line is as tall as its
+/// tallest ascent and deepest descent.
+pub fn lay_out(spans: [Span], width: Option<f32>, spacing: f32, line_gap: f32, measure: |usize, str, f32| -> f32, ascent: |usize, f32| -> f32) -> Laid {
+    let mut laid = Laid { pieces: Vec::new(), width: 0.0, height: 0.0, lines: Vec::new() };
+    let mut line = Line { pieces: Vec::new(), x: 0.0, space: String::new(), space_span: 0, space_width: 0.0, wrapped: false, spacing };
+    let mut top = 0.0f32;
+    // the style of an empty line: that of the line break that ends it
+    let mut last = 0usize;
+    for index in 0..spans.len() {
+        let span = &spans[index];
+        last = index;
+        let mut word = String::new();
+        for c in span.text.chars() {
+            if c == ' ' || c == '\n' {
+                if !word.is_empty() {
+                    place_word(&mut line, &mut laid, &mut top, spans, index, word.as_str(), width, line_gap, &measure, &ascent);
+                    word = String::new();
+                }
+                if c == '\n' {
+                    finish_line(&mut line, &mut laid, &mut top, spans, index, line_gap, &ascent);
+                } else {
+                    if line.space.is_empty() || line.space_span != index {
+                        line.space = String::new();
+                        line.space_span = index;
+                    }
+                    line.space.push_char(' ');
+                    line.space_width = measure(span.font, line.space.as_str(), span.size);
+                }
+            } else {
+                word.push_char(c);
+            }
+        }
+        if !word.is_empty() {
+            place_word(&mut line, &mut laid, &mut top, spans, index, word.as_str(), width, line_gap, &measure, &ascent);
+        }
+    }
+    if spans.len() > 0 {
+        finish_line(&mut line, &mut laid, &mut top, spans, last, line_gap, &ascent);
+        laid.height = top - line_gap;
+    }
+    laid
+}
+
+fn place_word(line: &mut Line, laid: &mut Laid, top: &mut f32, spans: [Span], index: usize, word: str, width: Option<f32>, line_gap: f32, measure: &|usize, str, f32| -> f32, ascent: &|usize, f32| -> f32) {
+    let span = &spans[index];
+    let w = measure(span.font, word, span.size);
+    let limit = match width {
+        Some(limit) => limit,
+        None => {
+            put(line, index, word, w);
+            return;
+        }
+    };
+    if line.pieces.len() > 0 && reach(line, w) > limit {
+        finish_line(line, laid, top, spans, index, line_gap, ascent);
+        line.wrapped = true;
+    }
+    if w <= limit || reach(line, w) <= limit {
+        put(line, index, word, w);
+        return;
+    }
+    // a word too long for a line is broken where it reaches the edge
+    let mut part = String::new();
+    for c in word.chars() {
+        let mut longer = part.clone();
+        longer.push_char(c);
+        if reach(line, measure(span.font, longer.as_str(), span.size)) > limit && (!part.is_empty() || line.pieces.len() > 0) {
+            if !part.is_empty() {
+                let pw = measure(span.font, part.as_str(), span.size);
+                put(line, index, part.as_str(), pw);
+            }
+            finish_line(line, laid, top, spans, index, line_gap, ascent);
+            line.wrapped = true;
+            part = String::new();
+            part.push_char(c);
+        } else {
+            part = longer;
+        }
+    }
+    if !part.is_empty() {
+        let pw = measure(span.font, part.as_str(), span.size);
+        put(line, index, part.as_str(), pw);
+    }
+}
+
+/// Puts a word on the line after the spaces before it (which a line broken to wrap does
+/// not start with).
+fn put(line: &mut Line, index: usize, word: str, w: f32) {
+    if !line.space.is_empty() && (line.pieces.len() > 0 || !line.wrapped) {
+        let space = core::replace(&mut line.space, String::new());
+        let (span, width) = (line.space_span, line.space_width);
+        append(line, span, space.as_str(), width);
+    }
+    line.space = String::new();
+    line.space_width = 0.0;
+    append(line, index, word, w);
+}
+
+/// Text at the end of the line, joining the last piece if it is of the same span.
+fn append(line: &mut Line, span: usize, text: str, w: f32) {
+    let count = line.pieces.len();
+    let gap = if count > 0 { line.spacing } else { 0.0 };
+    if count > 0 && line.pieces[count - 1].span == span {
+        line.pieces[count - 1].text.push_str(text);
+        line.pieces[count - 1].width += gap + w;
+    } else {
+        line.pieces.push(Piece { span, text: String::from(text), x: line.x + gap, y: 0.0, width: w, line: 0 });
+    }
+    line.x += gap + w;
+}
+
+/// Ends the line: its pieces stand on its baseline and it goes into the layout.
+fn finish_line(line: &mut Line, laid: &mut Laid, top: &mut f32, spans: [Span], index: usize, line_gap: f32, ascent: &|usize, f32| -> f32) {
+    let mut above = 0.0f32;
+    let mut below = 0.0f32;
+    if line.pieces.is_empty() {
+        let span = &spans[index];
+        above = ascent(span.font, span.size);
+        below = span.size - above;
+    }
+    for piece in line.pieces.iter() {
+        let span = &spans[piece.span];
+        let a = ascent(span.font, span.size);
+        if above < a {
+            above = a;
+        }
+        if below < span.size - a {
+            below = span.size - a;
+        }
+    }
+    let number = laid.lines.len();
+    let mut pieces = core::replace(&mut line.pieces, Vec::new());
+    while pieces.len() > 0 {
+        let piece = pieces.remove(0);
+        let span = &spans[piece.span];
+        let y = *top + above - ascent(span.font, span.size);
+        laid.pieces.push(Piece { y, line: number, ..piece });
+    }
+    laid.lines.push(line.x);
+    if laid.width < line.x {
+        laid.width = line.x;
+    }
+    *top += above + below + line_gap;
+    line.x = 0.0;
+    line.space = String::new();
+    line.space_width = 0.0;
+    line.wrapped = false;
+}
+
+/// Spans of `text` written with tags, in the style of `base` where no tag says otherwise:
+/// `[color=#rrggbb]` (or `#rrggbbaa`), `[size=24]` and `[font=1]` style what follows, up to
+/// `[/color]`, `[/size]`, `[/font]`, or `[/]` for the last tag open. `[[` is a `[`. Fails
+/// with what is wrong for a tag it does not know or one closed that is not open.
+pub fn markup(text: str, base: &Span) -> Result<Vec<Span>, String> {
+    let mut spans: Vec<Span> = Vec::new();
+    // the styles open, each with the name of its tag
+    let mut open: Vec<(str, Span)> = Vec::new();
+    let mut current = base.styled("");
+    let mut chars: Vec<char> = Vec::new();
+    for c in text.chars() {
+        chars.push(c);
+    }
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '[' {
+            current.text.push_char(c);
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i + 1] == '[' {
+            current.text.push_char('[');
+            i += 2;
+            continue;
+        }
+        let mut tag = String::new();
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] != ']' {
+            tag.push_char(chars[j]);
+            j += 1;
+        }
+        if j == chars.len() {
+            return Err(format("`[{}` has no `]`", tag));
+        }
+        i = j + 1;
+        if !current.text.is_empty() {
+            spans.push(current.styled(current.text.as_str()));
+            current.text = String::new();
+        }
+        let tag = tag.as_str().trim();
+        if tag.starts_with("/") {
+            let name = tag.slice(1, tag.len()).trim();
+            if open.is_empty() {
+                return Err(format("`[{}]` closes no tag", tag));
+            }
+            let last = open.len() - 1;
+            if !name.is_empty() && open[last].0 != name {
+                return Err(format("`[{}]` closes `[{}]`", tag, open[last].0));
+            }
+            let (_, before) = open.remove(last);
+            current = before;
+            continue;
+        }
+        let (name, value) = match tag.find("=") {
+            Some(at) => (tag.slice(0, at).trim(), tag.slice(at + 1, tag.len()).trim()),
+            None => return Err(format("`[{}]` is no tag: tags are `[color=..]`, `[size=..]` and `[font=..]`", tag)),
+        };
+        let before = current.styled("");
+        if name == "color" {
+            current.color = match color_of(value) {
+                Some(color) => color,
+                None => return Err(format("`{}` is no colour: colours are `#rrggbb` or `#rrggbbaa`", value)),
+            };
+            open.push(("color", before));
+        } else if name == "size" {
+            current.size = match value.parse_float() {
+                Ok(size) => size as f32,
+                Err(_) => return Err(format("`{}` is no size", value)),
+            };
+            open.push(("size", before));
+        } else if name == "font" {
+            current.font = match value.parse_uint() {
+                Ok(font) => font as usize,
+                Err(_) => return Err(format("`{}` is no font number", value)),
+            };
+            open.push(("font", before));
+        } else {
+            return Err(format("`[{}]` is no tag: tags are `[color=..]`, `[size=..]` and `[font=..]`", tag));
+        }
+    }
+    if !current.text.is_empty() {
+        spans.push(current);
+    }
+    Ok(spans)
+}
+
+fn color_of(value: str) -> Option<Color> {
+    let digits = match value.strip_prefix("#") {
+        Some(digits) => digits,
+        None => return None,
+    };
+    let number = match digits.parse_uint_radix(16) {
+        Ok(n) => n as u32,
+        Err(_) => return None,
+    };
+    if digits.len() == 6 {
+        Some(Color::hex(number))
+    } else if digits.len() == 8 {
+        Some(Color::hex_rgba(number))
+    } else {
+        None
+    }
+}
+
+impl Font {
+    /// `spans` laid out as [lay_out] does, every span in this font (and its fallbacks),
+    /// with `spacing` more pixels between glyphs.
+    pub fn lay_out(&self, spans: [Span], width: Option<f32>, spacing: f32) -> Laid {
+        let measure = |_font: usize, text: str, size: f32| -> f32 { self.measure(text, size, spacing).x };
+        let ascent = |_font: usize, size: f32| -> f32 { self.ascent(size) };
+        lay_out(spans, width, spacing, self.line_gap, measure, ascent)
+    }
+
+    /// Draws `spans` as [Font::lay_out] laid them out, with the top left corner at `at`.
+    pub fn draw_laid(&self, draw: &mut Draw2d, spans: [Span], laid: &Laid, at: Vec2, spacing: f32) {
+        for piece in laid.pieces.iter() {
+            let span = &spans[piece.span];
+            self.draw(draw, piece.text.as_str(), Vec2::new(at.x + piece.x, at.y + piece.y), span.size, spacing, span.color);
+        }
+    }
+}

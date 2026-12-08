@@ -52,6 +52,16 @@ impl SourcePaths {
         };
         rest.split('/').filter(|part| !part.is_empty()).fold(base, |path, part| path.join(part))
     }
+
+    /// The directory of the package a logical name is in. A unit's debug information names
+    /// its package's directory as the one it was compiled in (its files are named in full),
+    /// so that a package has the same objects in every project that has it in one place.
+    pub fn package_dir(&self, logical: &str) -> &Path {
+        match logical.split('/').next().unwrap_or_default() {
+            "core" => &self.core,
+            name => self.deps.iter().find(|(dep, _)| dep == name).map_or(&self.root, |(_, dir)| dir.as_path()),
+        }
+    }
 }
 
 /// Whether to write debug information: unless `EBE_DEBUG_INFO=0` says not to.
@@ -468,5 +478,8 @@ mod tests {
         assert_eq!(paths.resolve("src/a/b.ebe"), PathBuf::from("/p/src/a/b.ebe"));
         assert_eq!(paths.resolve("core/vec.ebe"), PathBuf::from("/p/.ebe/builds/x/core/vec.ebe"));
         assert_eq!(paths.resolve("raylib/raylib.ebe"), PathBuf::from("/v/raylib/src/raylib.ebe"));
+        assert_eq!(paths.package_dir("raylib/raylib.ebe"), Path::new("/v/raylib"));
+        assert_eq!(paths.package_dir("core/vec.ebe"), Path::new("/p/.ebe/builds/x/core"));
+        assert_eq!(paths.package_dir("src/main.ebe"), Path::new("/p"));
     }
 }

@@ -1,0 +1,127 @@
+//! A program agents drive over MCP: a counter that runs frames, as a game does, and serves
+//! tools that read and change it. The tools run on the program's own thread when it drains
+//! them, once a frame.
+//!
+//!   ebe run --example counter -- [--port 15790] [--frames N] [--idle-exit SECONDS]
+//!
+//! Then point an MCP client at http://127.0.0.1:15790/mcp, or at the bridge for clients that
+//! start their servers as programs:
+//!
+//!   ebe run --example counter-bridge -- --spawn -- ebe run --example counter
+
+use core::time::{sleep, Duration};
+use mcp::{object_schema, property, Call, Content, Handler, Json, Mcp, Reply, Resource, Resources, Tool};
+
+/// The program's state.
+struct Counter {
+    count: i64,
+    frame: u64,
+    /// Calls of `wait_frames` waiting: the frame each answers on, and its reply.
+    waiting: Vec<(u64, Reply)>,
+    quit: bool,
+}
+
+/// What `add` takes.
+#[reflect]
+struct Add {
+    /// How much to add; negative to take away.
+    by: i64,
+}
+
+fn status(counter: &Counter) -> Json {
+    Json::object().with("count", Json::num(counter.count as f64)).with("frame", Json::num(counter.frame as f64))
+}
+
+fn add(counter: &mut Counter, call: &Call) -> Result<Vec<Content>, String> {
+    let args: Add = call.decode()?;
+    counter.count += args.by;
+    Ok([Content::Json(status(counter))].to_vec())
+}
+
+fn read(counter: &mut Counter, _call: &Call) -> Result<Vec<Content>, String> {
+    Ok([Content::Json(status(counter))].to_vec())
+}
+
+fn quit(counter: &mut Counter, _call: &Call) -> Result<Vec<Content>, String> {
+    counter.quit = true;
+    Ok([Content::text("quitting")].to_vec())
+}
+
+fn wait_frames(counter: &mut Counter, call: &Call, reply: Reply) -> Result<String, String> {
+    let frames = call.opt_i64("frames").unwrap_or(1).clamp(0, 3600) as u64;
+    let until = counter.frame + frames;
+    counter.waiting.push((until, reply));
+    Ok(format("until frame {}", until))
+}
+
+fn list_notes(_counter: &Counter) -> Vec<Resource> {
+    [Resource::new("counter://readme", "readme", "What the counter is.", "text/markdown")].to_vec()
+}
+
+fn read_notes(counter: &mut Counter, uri: str) -> Option<Result<String, String>> {
+    if uri != "counter://readme" {
+        return None;
+    }
+    Some(Ok(format("# Counter\n\nAt {} on frame {}.", counter.count, counter.frame)))
+}
+
+fn number(args: [String], name: str, default: u64) -> u64 {
+    for i in 0..args.len() {
+        if args[i].as_str() == name && i + 1 < args.len() {
+            match args[i + 1].as_str().parse_int() {
+                Ok(n) => return n as u64,
+                Err(_) => {}
+            }
+        }
+    }
+    default
+}
+
+fn main(args: Vec<String>) {
+    let port = number(args.as_slice(), "--port", 15790) as u16;
+    let frames = number(args.as_slice(), "--frames", 0);
+    let idle_exit = number(args.as_slice(), "--idle-exit", 0);
+
+    let mut mcp: Mcp<Counter> = Mcp::new("mcp-counter");
+    mcp.add_instructions("A counter that runs frames. `read` gives the count, `add` changes it, `wait_frames` answers after frames have passed and `quit` ends the program. Every call is in `agent_log`.");
+    mcp.add_tool(Tool::of::<Add>("add", "Adds to the count and gives the state."), Handler::Now(add));
+    mcp.add_tool(Tool::plain("read", "The count and the frame."), Handler::Now(read));
+    mcp.add_tool(Tool::plain("quit", "Ends the program."), Handler::Now(quit));
+    let frames_schema = object_schema(Json::object().with("frames", property("integer", "How many frames (default 1, at most 3600).")), [].as_slice());
+    mcp.add_tool(Tool::new("wait_frames", "Lets the program run frames, then gives the state.", frames_schema), Handler::Later(wait_frames));
+    mcp.add_agent_log_tool();
+    mcp.add_resources(Resources { list: list_notes, read: read_notes });
+    let url = match mcp.serve("127.0.0.1", port) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln("mcp-counter: {}", e);
+            core::process::exit(1);
+        }
+    };
+    println("serving MCP at {}", url);
+
+    let mut counter = Counter { count: 0, frame: 0, waiting: Vec::new(), quit: false };
+    while !counter.quit {
+        mcp.drain(&mut counter, 16);
+        counter.frame += 1;
+        let mut i = 0;
+        while i < counter.waiting.len() {
+            if counter.waiting[i].0 <= counter.frame {
+                let (_, reply) = counter.waiting.remove(i);
+                reply.send(Ok([Content::Json(status(&counter))].to_vec()));
+            } else {
+                i += 1;
+            }
+        }
+        if frames > 0 && counter.frame >= frames {
+            break;
+        }
+        if idle_exit > 0 && mcp.idle_seconds() > idle_exit as f64 {
+            println("idle for {} s: quitting", idle_exit);
+            break;
+        }
+        sleep(Duration::from_millis(16));
+    }
+    mcp.stop();
+    println("count {} after {} frames", counter.count, counter.frame);
+}

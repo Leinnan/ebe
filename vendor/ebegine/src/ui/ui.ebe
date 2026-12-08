@@ -1,0 +1,745 @@
+//! An immediate-mode UI for games: each frame the game draws its panels, text and buttons,
+//! and a button says whether it was clicked. Buttons remember, by their id, how far their
+//! hover and press animations have got.
+//!
+//! ```ebe no_run
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::assets::Source;
+//! # use ebegine::gpu::{ColorAttachment, PassDesc};
+//! # use ebegine::input::Input;
+//! # use ebegine::text::Font;
+//! # use gfx_core::Color;
+//! # let start = || {};
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let files = Source::resources();
+//! # let mut input = Input::new();
+//! let font = Font::new(app.gpu(), files.bytes("fonts/Body.ttf")?)?;
+//! let mut ui = Ui::new(app.gpu(), app.format(), font)?;
+//! let style = ButtonStyle::new(Look::flat(Color::rgb(40, 40, 60)), Color::white(), 24.0);
+//! // each frame, after input.update(&app):
+//! ui.begin(app.gpu(), &input, frame.width(), frame.height(), frame.dt);
+//! let screen = ui.screen_rect();
+//! ui.block(centered(screen, 320.0, 200.0), Look::flat(Color::rgb(20, 20, 30)));
+//! if ui.button("play", centered(screen, 200.0, 48.0), "Play", style) {
+//!     start();
+//! }
+//! ui.end();
+//! if ui.wants_mouse() {
+//!     input.take_mouse();
+//! }
+//! {
+//!     let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::keep(frame.view())].as_slice()));
+//!     ui.flush(app.gpu(), &pass);
+//! }
+//! ```
+//!
+//! The [Ui] owns a 2D batch, [Ui::draw], and everything it draws goes into it in the order
+//! it is asked for. A game draws its own shapes and pictures through the same batch
+//! (`ui.draw.rect(..)`), so they lie under and over the UI's as the code reads.
+//!
+//! Places and sizes are in units, which are pixels of the target until [Ui::set_scale] says
+//! otherwise: with a scale of 2 a unit is two pixels, [Ui::screen_rect] is half as wide and
+//! high, the pointer is where the units say, and text is drawn with the glyphs of twice the
+//! size, so it stays sharp. A game laid out for 720 lines sets the scale to the height of
+//! its target over 720.
+//!
+//! Around the [Ui] are things drawn with it: [Focus] and [Nav] steer a menu from the
+//! keyboard and gamepads, [Column], [Row], [Grid] and [anchored] lay rectangles out,
+//! [MeterStyle] draws a [ebegine::kit::Meter], [Popups] are floating numbers, a [Banner] is
+//! a line that sweeps across the screen and a [Transition] covers the screen between two
+//! scenes.
+//!
+//! # A retained UI
+//!
+//! A [Tree] keeps its nodes from frame to frame instead, as Bevy's UI does: each a box
+//! laid out by flexbox and grid (`ebegine::layout`) with a [Paint] for each state, text or a
+//! picture, and a part to play. The builders make buttons, checkboxes, sliders, text fields,
+//! scroll views, lists and tabs in the looks of a [Theme]; [Tree::update] works them with
+//! the pointer, the keyboard and the wheel and reports [UiEvent]s, and [Tree::draw] draws
+//! the tree through a [Ui]. Modal scopes keep the pointer and the focus inside a dialog,
+//! draggable nodes drop on drop targets, tooltips show where the pointer rests, and the
+//! colours of hover and press fade. The arrows and a gamepad ([Tree::navigate]) move the
+//! focus to the nearest node that way, and a node can be chosen only by holding it
+//! ([Tree::set_hold]).
+
+use core::math3d::Vec2;
+use ebegine::draw2d;
+use ebegine::draw2d::{Camera2d, Draw2d};
+use ebegine::gpu::{Format, Gpu, RenderPass, TextureView};
+use ebegine::input::{Input, MOUSE_BUTTON_LEFT};
+use ebegine::kit::{Ease, Meter, Tween};
+use ebegine::text;
+use ebegine::text::{Font, Laid, Span, TextDecor};
+use gfx_core::{Color, Rect};
+
+/// A picture the [Ui] keeps, as [Ui::add_image] hands out: what a [Look] and a
+/// [ButtonStyle] name their textures by.
+#[copy]
+#[reflect]
+pub struct Image {
+    /// Which of the UI's pictures it is, in the order they were added.
+    pub index: usize,
+    /// How wide the picture is, in texels.
+    pub width: u32,
+    /// How high the picture is, in texels.
+    pub height: u32,
+}
+
+impl Image {
+    /// The whole picture, in texels: what [Ui::icon] takes as its part.
+    pub fn rect(self) -> Rect {
+        Rect::new(0.0, 0.0, self.width as f32, self.height as f32)
+    }
+}
+
+/// How a panel or a button looks: a flat colour, or a nine-patch picture tinted with it.
+#[copy]
+pub struct Look {
+    /// The flat colour, or the tint of the picture.
+    pub color: Color,
+    /// The nine-patch picture; `None` for a flat colour.
+    pub image: Option<Image>,
+    /// The part of the picture that is the nine-patch, in texels.
+    pub source: Rect,
+    /// How many texels wide and high the corners of the nine-patch are: they keep their
+    /// size, the edges between them stretch.
+    pub slice: f32,
+    /// A frame this thick around a flat panel, in `border_color`.
+    pub border: f32,
+    /// The colour of the frame.
+    pub border_color: Color,
+}
+
+impl Look {
+    /// A flat colour without a frame.
+    pub fn flat(color: Color) -> Look {
+        Look { color, image: None, source: Rect::new(0.0, 0.0, 0.0, 0.0), slice: 0.0, border: 0.0, border_color: color }
+    }
+
+    /// A nine-patch of the whole of `image` with corners of `border` texels, tinted.
+    pub fn sliced(image: Image, border: i32, tint: Color) -> Look {
+        Look { color: tint, image: Some(image), source: image.rect(), slice: border as f32, border: 0.0, border_color: tint }
+    }
+
+    /// The same look, with a frame `width` thick in `color` (on a flat panel only).
+    pub fn with_border(self, width: f32, color: Color) -> Look {
+        Look { border: width, border_color: color, ..self }
+    }
+}
+
+/// What a button looks like.
+#[copy]
+pub struct ButtonStyle {
+    /// How the button looks as usual.
+    pub look: Look,
+    /// The colour of its label as usual.
+    pub text_color: Color,
+    /// The size of its label.
+    pub text_size: f32,
+    /// The scale while the pointer is over it.
+    pub hover_scale: f32,
+    /// The scale while it is held down.
+    pub press_scale: f32,
+    /// Whether it grows in from small the first time it is shown.
+    pub appear: bool,
+    /// How it looks while hovered or focused, when not as usual.
+    pub hover_look: Option<Look>,
+    /// The colour of its label while hovered or focused; `None` keeps `text_color`.
+    pub hover_text: Option<Color>,
+    /// A picture left of the label: an image and the part of it, in texels.
+    pub icon: Option<(Image, Rect)>,
+}
+
+impl ButtonStyle {
+    /// A button in `look` with a label of `text_size` in `text_color`, which swells a little
+    /// under the pointer, shrinks a little while held and grows in when first shown.
+    pub fn new(look: Look, text_color: Color, text_size: f32) -> ButtonStyle {
+        ButtonStyle {
+            look,
+            text_color,
+            text_size,
+            hover_scale: 1.05,
+            press_scale: 0.95,
+            appear: true,
+            hover_look: None,
+            hover_text: None,
+            icon: None,
+        }
+    }
+
+    /// The look and the label's colour while hovered or focused.
+    pub fn with_hover(self, look: Look, text: Color) -> ButtonStyle {
+        let mut s = self;
+        s.hover_look = Some(look);
+        s.hover_text = Some(text);
+        s
+    }
+
+    /// A picture, the part `source` of `image`, left of the label.
+    pub fn with_icon(self, image: Image, source: Rect) -> ButtonStyle {
+        let mut s = self;
+        s.icon = Some((image, source));
+        s
+    }
+}
+
+/// A typeface of the [Ui], as [Ui::add_family] hands out. The font given to [Ui::new] is
+/// family 0.
+#[copy]
+#[reflect]
+pub struct Family {
+    /// Which family it is, in the order they were added.
+    pub index: usize,
+}
+
+impl Family {
+    /// The family at `index`; family 0 is the one of [Ui::new].
+    pub fn new(index: usize) -> Family {
+        Family { index }
+    }
+}
+
+/// What a button was doing last frame, and its scale animation.
+struct ButtonState {
+    scale: Tween<f32>,
+    /// 0 idle, 1 hovered, 2 held.
+    mode: i32,
+    seen: bool,
+}
+
+/// An immediate-mode UI: its batch, its fonts and pictures, the pointer, and the animations
+/// of its buttons. Each frame, call [Ui::begin], draw panels, text and buttons, call
+/// [Ui::end], and [Ui::flush] it into a pass. See the package's notes.
+pub struct Ui {
+    /// The batch everything is drawn into. A game draws its own 2D through it, between
+    /// [Ui::begin] and the flush, to have it under or over the UI's in the order of the
+    /// calls. Units are the UI's while its camera is set ([Ui::camera]).
+    pub draw: Draw2d,
+    /// The typefaces, the first being the one of [Ui::new].
+    fonts: Vec<Font>,
+    /// The family text is drawn in now (see [Ui::use_family]).
+    family: usize,
+    images: Vec<TextureView>,
+    /// What the alpha of every colour the UI draws is multiplied by, for fading a whole
+    /// screen in and out; back to 1 at [Ui::begin].
+    pub alpha: f32,
+    /// The space between characters, on top of what the font says.
+    pub spacing: f32,
+    /// How many pixels a unit is.
+    scale: f32,
+    /// The size of the target, in pixels.
+    width: u32,
+    height: u32,
+    /// The pointer, in units, and in pixels as the input last gave it.
+    mouse: Vec2,
+    pointer: Vec2,
+    mouse_moved: bool,
+    down: bool,
+    released: bool,
+    /// The button the mouse went down on.
+    active: u64,
+    over_ui: bool,
+    dt: f32,
+    time: f32,
+    buttons: Map<u64, ButtonState>,
+}
+
+impl Ui {
+    /// A UI that draws into passes whose colour target has `format`
+    /// ([ebegine::app::App::format] for the screen), with text in `font`, which becomes
+    /// family 0.
+    pub fn new(gpu: &Gpu, format: Format, font: Font) -> Result<Ui, draw2d::Error> {
+        let draw = Draw2d::new(gpu, format)?;
+        let mut fonts: Vec<Font> = Vec::new();
+        fonts.push(font);
+        Ok(Ui {
+            draw,
+            fonts,
+            family: 0,
+            images: Vec::new(),
+            alpha: 1.0,
+            spacing: 1.0,
+            scale: 1.0,
+            width: 0,
+            height: 0,
+            mouse: Vec2::ZERO,
+            pointer: Vec2::ZERO,
+            mouse_moved: false,
+            down: false,
+            released: false,
+            active: 0,
+            over_ui: false,
+            dt: 0.0,
+            time: 0.0,
+            buttons: Map::new(),
+        })
+    }
+
+    /// Starts a frame for a target of `width` by `height` pixels: begins the batch and
+    /// reads the pointer and the left mouse button from `input`. When something took the
+    /// mouse already ([Input::mouse_taken]) the frame has no pointer, as after
+    /// [Ui::block_mouse]. Every button not drawn in the frame before forgets its state.
+    pub fn begin(&mut self, gpu: &Gpu, input: &Input, width: u32, height: u32, dt: f32) {
+        self.dt = dt;
+        self.time += dt;
+        self.width = width;
+        self.height = height;
+        self.draw.begin(gpu, width, height, self.time);
+        self.draw.set_camera(Some(self.camera()));
+        let pointer = input.mouse();
+        self.mouse_moved = pointer.distance(self.pointer) > 0.5;
+        self.pointer = pointer;
+        self.mouse = pointer * (1.0 / self.scale);
+        self.alpha = 1.0;
+        self.family = 0;
+        self.down = input.mouse_down(MOUSE_BUTTON_LEFT);
+        self.released = input.mouse_released(MOUSE_BUTTON_LEFT);
+        self.over_ui = false;
+        self.buttons.retain(|_id: &u64, state: &mut ButtonState| {
+            let keep = state.seen;
+            state.seen = false;
+            keep
+        });
+        if input.mouse_taken() {
+            self.block_mouse();
+        }
+    }
+
+    /// Ignore the mouse for the rest of the frame, after [Ui::begin]: no button is hovered,
+    /// pressed or clicked. For when something drawn over the UI has the pointer, such as a
+    /// debug panel.
+    pub fn block_mouse(&mut self) {
+        self.mouse = Vec2::new(-1.0e6, -1.0e6);
+        self.mouse_moved = false;
+        self.down = false;
+        self.released = false;
+    }
+
+    /// Ends a frame. What was drawn stays in the batch until it is flushed.
+    pub fn end(&mut self) {
+        if !self.down {
+            self.active = 0;
+        }
+    }
+
+    /// Draws into a pass what was added to the batch since its last flush: the same as
+    /// `ui.draw.flush(gpu, pass)`.
+    pub fn flush(&mut self, gpu: &Gpu, pass: &RenderPass) {
+        self.draw.flush(gpu, pass);
+    }
+
+    /// Makes a unit `scale` pixels, from the next [Ui::begin] on. A scale that is not above
+    /// 0 is passed over.
+    pub fn set_scale(&mut self, scale: f32) {
+        if scale > 0.0 {
+            self.scale = scale;
+        }
+    }
+
+    /// How many pixels a unit is; 1 unless [Ui::set_scale] said otherwise.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The camera the UI draws under: its scale and nothing else. A game that sets a camera
+    /// of its own on [Ui::draw] puts this one back before the UI draws again:
+    /// `ui.draw.set_camera(Some(ui.camera()))`.
+    pub fn camera(&self) -> Camera2d {
+        Camera2d { zoom: self.scale, ..Camera2d::new(Vec2::ZERO, Vec2::ZERO) }
+    }
+
+    /// The whole target of the frame, in units.
+    pub fn screen_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.width as f32 / self.scale, self.height as f32 / self.scale)
+    }
+
+    /// `value` moved to the nearest whole pixel of the target: with a scale of 1, rounded.
+    /// Text and thin lines are placed with it so they stay sharp.
+    pub fn snap(&self, value: f32) -> f32 {
+        snap_to(value, self.scale)
+    }
+
+    /// Seconds of frames so far, for pulses and the like.
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    /// Whether the pointer was over a button or a panel drawn with `block` this frame, so
+    /// the game should not take the click as its own ([Input::take_mouse] says so to the
+    /// rest of the game).
+    pub fn wants_mouse(&self) -> bool {
+        self.over_ui
+    }
+
+    /// The pointer's place, in units.
+    pub fn mouse(&self) -> Vec2 {
+        self.mouse
+    }
+
+    /// Whether the pointer is over `rect`.
+    pub fn hovered(&self, rect: Rect) -> bool {
+        rect.contains(self.mouse)
+    }
+
+    /// `color` with the UI's `alpha` applied.
+    pub fn fade(&self, color: Color) -> Color {
+        if self.alpha >= 1.0 {
+            return color;
+        }
+        let mut c = color;
+        c.a = (c.a as f32 * self.alpha.clamp(0.0, 1.0)) as u8;
+        c
+    }
+
+    fn faded_look(&self, look: Look) -> Look {
+        let mut l = look;
+        l.color = self.fade(look.color);
+        l.border_color = self.fade(look.border_color);
+        l
+    }
+
+    // pictures
+
+    /// Keeps a texture for the UI to draw and gives the handle its looks, icons and
+    /// [Ui::image] name it by. The texture lives for as long as the UI.
+    pub fn add_image(&mut self, view: &TextureView) -> Image {
+        self.images.push(view.clone());
+        Image { index: self.images.len() - 1, width: view.width(), height: view.height() }
+    }
+
+    /// A part `source` of `image`, in texels, stretched over `rect`, tinted, as for an icon
+    /// from an atlas.
+    pub fn icon(&mut self, image: Image, source: Rect, rect: Rect, tint: Color) {
+        if image.index >= self.images.len() {
+            return;
+        }
+        let tint = self.fade(tint);
+        self.draw.texture_rect(&self.images[image.index], source, rect, tint);
+    }
+
+    /// The part `source` of `image` stretched over `rect` with its corners cut round,
+    /// `radius` units across, tinted.
+    pub fn icon_rounded(&mut self, image: Image, source: Rect, rect: Rect, radius: f32, tint: Color) {
+        if image.index >= self.images.len() {
+            return;
+        }
+        let tint = self.fade(tint);
+        self.draw.texture_rounded(&self.images[image.index], source, rect, radius, tint);
+    }
+
+    /// The whole of `image` stretched over `rect`, tinted.
+    pub fn image(&mut self, image: Image, rect: Rect, tint: Color) {
+        self.icon(image, image.rect(), rect, tint);
+    }
+
+    // panels
+
+    /// A panel that takes the mouse: clicks on it are the UI's.
+    pub fn block(&mut self, rect: Rect, look: Look) {
+        if rect.contains(self.mouse) {
+            self.over_ui = true;
+        }
+        self.panel(rect, look);
+    }
+
+    /// A panel over `rect` in `look`. Unlike `block`, it leaves clicks on it to the game.
+    pub fn panel(&mut self, rect: Rect, look: Look) {
+        let look = self.faded_look(look);
+        self.draw_look(rect, look);
+    }
+
+    /// A panel with a flat shadow under it, `offset` down and to the right.
+    pub fn panel_shadowed(&mut self, rect: Rect, look: Look, offset: f32, shadow: Color) {
+        let s = Rect::new(rect.x + offset, rect.y + offset, rect.width, rect.height);
+        let shade = match look.image {
+            Some(_) => Look { color: shadow, border: 0.0, border_color: shadow, ..look },
+            None => Look::flat(shadow),
+        };
+        self.panel(s, shade);
+        self.panel(rect, look);
+    }
+
+    /// Draws a look as it is given, without the UI's alpha.
+    fn draw_look(&mut self, rect: Rect, look: Look) {
+        match look.image {
+            Some(image) => {
+                if image.index < self.images.len() {
+                    self.draw.nine_patch(&self.images[image.index], look.source, look.slice, rect, look.color);
+                }
+            }
+            None => {
+                // a clear fill covers pixels for nothing (a layout box with no colour)
+                if look.color.a > 0 {
+                    self.draw.rect(rect, look.color);
+                }
+                if look.border > 0.0 {
+                    self.draw.rect_lines(rect, look.border, look.border_color);
+                }
+            }
+        }
+    }
+
+    // text
+
+    /// Another typeface; text is drawn in it after [Ui::use_family]. One font draws every
+    /// size: a game that shows text at sizes that change names the sizes its glyphs are
+    /// drawn at with [Font::set_sizes] before it hands the font over.
+    pub fn add_family(&mut self, font: Font) -> Family {
+        self.fonts.push(font);
+        Family::new(self.fonts.len() - 1)
+    }
+
+    /// Draw text in `family` from now on (until [Ui::begin], which goes back to family 0).
+    /// A family the UI does not have is passed over.
+    pub fn use_family(&mut self, family: Family) {
+        if family.index < self.fonts.len() {
+            self.family = family.index;
+        }
+    }
+
+    /// The family text is drawn in now.
+    pub fn family(&self) -> Family {
+        Family::new(self.family)
+    }
+
+    /// The font text is drawn with now: that of the current family.
+    pub fn font(&self) -> &Font {
+        &self.fonts[self.family]
+    }
+
+    /// The width and height of `text` drawn at `size`.
+    pub fn measure(&self, text: str, size: f32) -> Vec2 {
+        self.fonts[self.family].measure(text, size, self.spacing)
+    }
+
+    /// `text` broken into lines no wider than `width` at `size`.
+    pub fn wrap(&self, text: str, size: f32, width: f32) -> Vec<String> {
+        self.fonts[self.family].wrap(text, size, self.spacing, width)
+    }
+
+    /// `spans` laid out as [text::lay_out] does, each in the family its
+    /// [Span::font] names (family 0 for one there is not), in lines no wider than `width`.
+    pub fn lay_out(&self, spans: [Span], width: Option<f32>) -> Laid {
+        let spacing = self.spacing;
+        let count = self.fonts.len();
+        let measure = |font: usize, text: str, size: f32| -> f32 { self.fonts[if font < count { font } else { 0 }].measure(text, size, spacing).x };
+        let ascent = |font: usize, size: f32| -> f32 { self.fonts[if font < count { font } else { 0 }].ascent(size) };
+        text::lay_out(spans, width, spacing, self.fonts[0].line_gap, measure, ascent)
+    }
+
+    /// Draws `spans` as [Ui::lay_out] laid them out, with the top left corner at `position`.
+    pub fn rich_text(&mut self, spans: [Span], laid: &Laid, position: Vec2) {
+        let count = self.fonts.len();
+        for piece in laid.pieces.iter() {
+            let span = &spans[piece.span];
+            let tint = self.fade(span.color);
+            let font = if span.font < count { span.font } else { 0 };
+            self.fonts[font].draw(&mut self.draw, piece.text.as_str(), Vec2::new(position.x + piece.x, position.y + piece.y), span.size, self.spacing, tint);
+        }
+    }
+
+    /// Text with its top-left corner at `position`.
+    pub fn text(&mut self, text: str, position: Vec2, size: f32, color: Color) {
+        let tint = self.fade(color);
+        self.fonts[self.family].draw(&mut self.draw, text, position, size, self.spacing, tint);
+    }
+
+    /// Text with its top-left corner at `position`, with the outline and shadow `decor`
+    /// says, drawn from the distance fields of its glyphs ([Font::draw_decorated]).
+    pub fn text_decorated(&mut self, text: str, position: Vec2, size: f32, color: Color, decor: TextDecor) {
+        let tint = self.fade(color);
+        let mut faded = decor;
+        faded.outline = self.fade(decor.outline);
+        faded.shadow = self.fade(decor.shadow);
+        self.fonts[self.family].draw_decorated(&mut self.draw, text, position, size, self.spacing, tint, faded);
+    }
+
+    /// Draws `text` wrapped to the width of `rect` from its top, one line under another;
+    /// how tall it came out. Lines past the bottom of `rect` are drawn too.
+    pub fn text_wrapped(&mut self, text: str, rect: Rect, size: f32, color: Color) -> f32 {
+        let lines = self.wrap(text, size, rect.width);
+        let step = (size * 1.2).round();
+        for i in 0..lines.len() {
+            self.text(lines[i].as_str(), Vec2::new(rect.x, rect.y + i as f32 * step), size, color);
+        }
+        lines.len() as f32 * step
+    }
+
+    /// Text with an outline in `outline` all around it, one unit thick for every 16 of
+    /// size, and as much again below, which keeps it readable over anything: drawn from the
+    /// distance fields of its glyphs, two quads a glyph.
+    pub fn text_outlined(&mut self, text: str, position: Vec2, size: f32, color: Color, outline: Color) {
+        let d = (size / 16.0).floor().max(1.0);
+        self.text_decorated(text, position, size, color, TextDecor::none().outlined(d, outline).shadowed(Vec2::new(0.0, d), 0.0, outline));
+    }
+
+    /// Outlined text centred in `rect`.
+    pub fn text_centered_outlined(&mut self, text: str, rect: Rect, size: f32, color: Color, outline: Color) {
+        let m = self.measure(text, size);
+        let at = Vec2::new(self.snap(rect.x + (rect.width - m.x) * 0.5), self.snap(rect.y + (rect.height - m.y) * 0.5));
+        self.text_outlined(text, at, size, color, outline);
+    }
+
+    /// Text that comes in a letter at a time, `stagger` seconds apart, each dropping into
+    /// place and settling, `elapsed` seconds after it started; with a drop shadow when
+    /// `shadow` is not transparent.
+    pub fn text_reveal(&mut self, text: str, position: Vec2, size: f32, color: Color, shadow: Color, elapsed: f32, stagger: f32) {
+        // each letter and what comes before it are slices of `text`: drawn every frame, it
+        // allocates nothing
+        let mut i = 0;
+        for (start, _c) in text.char_indices() {
+            let x = if start == 0 { 0.0 } else { self.measure(text.slice(0, start), size).x + self.spacing };
+            let one = text.slice(start, start + utf8_width(text.bytes()[start]));
+            let t = elapsed - i as f32 * stagger;
+            i += 1;
+            if t <= 0.0 {
+                continue;
+            }
+            let u = (t / 0.35).min(1.0);
+            let drop = (1.0 - Ease::BackOut.apply(u)) * size * 0.6;
+            let a = (t / 0.15).min(1.0);
+            let at = Vec2::new(self.snap(position.x + x), self.snap(position.y - drop));
+            if shadow.a > 0 {
+                let d = (size / 12.0).round().max(1.0);
+                self.text(one, Vec2::new(at.x + d, at.y + d), size, shadow.with_alpha(a * shadow.a as f32 / 255.0));
+            }
+            self.text(one, at, size, color.with_alpha(a * color.a as f32 / 255.0));
+        }
+    }
+
+    /// The time `text_reveal` takes to show all of `text`.
+    pub fn reveal_time(text: str, stagger: f32) -> f32 {
+        text.chars().count() as f32 * stagger + 0.35
+    }
+
+    /// Text with a drop shadow in `shadow` under it, down and to the right by one unit for
+    /// every 12 of size.
+    pub fn text_shadowed(&mut self, text: str, position: Vec2, size: f32, color: Color, shadow: Color) {
+        let d = (size / 12.0).round().max(1.0);
+        self.text(text, Vec2::new(position.x + d, position.y + d), size, shadow);
+        self.text(text, position, size, color);
+    }
+
+    /// Text centred in `rect`.
+    pub fn text_centered(&mut self, text: str, rect: Rect, size: f32, color: Color) {
+        let m = self.measure(text, size);
+        let at = Vec2::new(self.snap(rect.x + (rect.width - m.x) * 0.5), self.snap(rect.y + (rect.height - m.y) * 0.5));
+        self.text(text, at, size, color);
+    }
+
+    // meters and the vignette
+
+    /// A meter (see `kit::Meter`) over `rect`. Like the vignette it is drawn as its style says,
+    /// whatever the UI's `alpha`.
+    pub fn meter(&mut self, rect: Rect, meter: &Meter, style: MeterStyle) {
+        draw_meter(&mut self.draw, rect, meter, style, self.time);
+    }
+
+    /// The edges of the screen shaded towards `color`, as for danger: `strength` from 0
+    /// (none) to 1 (the colour at the very edge, fading in over a quarter of the screen).
+    pub fn vignette(&mut self, color: Color, strength: f32) {
+        if strength <= 0.0 {
+            return;
+        }
+        let screen = self.screen_rect();
+        let (w, h) = (screen.width, screen.height);
+        let band = self.snap(w.min(h) * 0.25);
+        let edge = color.with_alpha(strength.clamp(0.0, 1.0));
+        let clear = color.with_alpha(0.0);
+        self.draw.rect_gradient_v(Rect::new(0.0, 0.0, w, band), edge, clear);
+        self.draw.rect_gradient_v(Rect::new(0.0, h - band, w, band), clear, edge);
+        self.draw.rect_gradient_h(Rect::new(0.0, 0.0, band, h), edge, clear);
+        self.draw.rect_gradient_h(Rect::new(w - band, 0.0, band, h), clear, edge);
+    }
+
+    // buttons
+
+    /// A button with `label` on it, which is true in the frame it is clicked (the mouse let
+    /// go over it after going down on it). `id` tells buttons apart from frame to frame.
+    pub fn button(&mut self, id: str, rect: Rect, label: str, style: ButtonStyle) -> bool {
+        self.button_with(id, rect, label, style, false)
+    }
+
+    /// A button of a column the keyboard moves through with `focus`: the pointer moving
+    /// over it focuses it, and it is true when clicked or chosen with the keyboard.
+    pub fn menu_button(&mut self, id: str, rect: Rect, label: str, style: ButtonStyle, focus: &mut Focus, index: i32) -> bool {
+        if self.mouse_moved && rect.contains(self.mouse) {
+            focus.set(index);
+        }
+        let clicked = self.button_with(id, rect, label, style, focus.is(index));
+        clicked || focus.chosen == index
+    }
+
+    fn button_with(&mut self, id: str, rect: Rect, label: str, style: ButtonStyle, focused: bool) -> bool {
+        let key = hash_of(&id, 1469598103934665603) | 1;
+        let over = rect.contains(self.mouse);
+        if over {
+            self.over_ui = true;
+        }
+        if over && self.down && self.active == 0 {
+            self.active = key;
+        }
+        let held = self.active == key && self.down;
+        let clicked = self.active == key && self.released && over;
+        let lit = over || focused;
+        let mode = if held { 2 } else if lit { 1 } else { 0 };
+        let dt = self.dt;
+        let start = if style.appear { 0.1 } else { 1.0 };
+        let state = self.buttons.get_or_insert_with(key, || ButtonState {
+            scale: Tween::new(start, 1.0, 0.3, Ease::QuadInOut),
+            mode: 0,
+            seen: true,
+        });
+        state.seen = true;
+        if mode != state.mode {
+            state.mode = mode;
+            match mode {
+                2 => state.scale.retarget(style.press_scale, 0.2, Ease::QuadIn),
+                1 => state.scale.retarget(style.hover_scale, 0.2, Ease::QuadIn),
+                _ => state.scale.retarget(1.0, 0.2, Ease::QuadOut),
+            }
+        }
+        let scale = state.scale.update(dt);
+        let w = rect.width * scale;
+        let h = rect.height * scale;
+        let shown = Rect::new(rect.x + (rect.width - w) * 0.5, rect.y + (rect.height - h) * 0.5, w, h);
+        let look = if lit { style.hover_look.unwrap_or(style.look) } else { style.look };
+        let text_color = if lit { style.hover_text.unwrap_or(style.text_color) } else { style.text_color };
+        self.panel(shown, look);
+        let size = style.text_size * scale;
+        match style.icon {
+            Some((image, source)) => {
+                let m = self.measure(label, size);
+                let side = (size * 1.2).round();
+                let gap = (size * 0.4).round();
+                let total = side + gap + m.x;
+                let x = self.snap(shown.x + (shown.width - total) * 0.5);
+                let icon_rect = Rect::new(x, self.snap(shown.y + (shown.height - side) * 0.5), side, side);
+                self.icon(image, source, icon_rect, text_color);
+                let at = Vec2::new(x + side + gap, self.snap(shown.y + (shown.height - m.y) * 0.5));
+                self.text(label, at, size, text_color);
+            }
+            None => self.text_centered(label, shown, size, text_color),
+        }
+        clicked
+    }
+}
+
+/// `value` moved to the nearest whole pixel when a unit is `zoom` pixels.
+fn snap_to(value: f32, zoom: f32) -> f32 {
+    if zoom == 1.0 || zoom <= 0.0 { value.round() } else { (value * zoom).round() / zoom }
+}
+
+/// How many bytes the character that starts with the byte `first` takes in UTF-8.
+fn utf8_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
+}

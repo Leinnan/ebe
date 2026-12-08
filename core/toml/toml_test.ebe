@@ -1,0 +1,442 @@
+// Tests of the TOML reader, writer and the mapping of `#[reflect]` types.
+
+use core::reflect;
+
+fn outcome<T>(result: Result<T, Error>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(e) => format("{}", e),
+    }
+}
+
+fn written(text: str) -> String {
+    write_table(&parse(text).unwrap(), &Style::new())
+}
+
+// --- documents --------------------------------------------------------------------------------
+
+#[test]
+fn a_document_reads_into_tables_of_values() {
+    let mut text = String::new();
+    text.push_str("# a comment\ntitle = \"Zacisze\" # after\ncount = 0x1F\nratio = 1_000.5e-3\n");
+    text.push_str("flags = [true, false]\nwhen = 1979-05-27T07:32:00Z\n");
+    text.push_str("[owner]\nname = 'Mira'\nplace.town = \"Zacisze\"\n");
+    text.push_str("[[item]]\nid = \"knife\"\n[item.stats]\nhp = 3\n[[item]]\nid = \"seax\"\n");
+    let doc = parse(text.as_str()).unwrap();
+    assert_eq(doc.len(), 7);
+    assert(doc.get("title").unwrap().as_str() == Some("Zacisze"));
+    assert(doc.get("count").unwrap().as_integer() == Some(31));
+    assert(doc.get("ratio").unwrap().as_float() == Some(1.0005));
+    assert(doc.at("flags[1]").unwrap().as_bool() == Some(false));
+    assert(doc.get("when").unwrap() == &Value::Datetime(String::from("1979-05-27T07:32:00Z")));
+    assert(doc.at("owner.place.town").unwrap().as_str() == Some("Zacisze"));
+    assert(doc.at("item[0].stats.hp").unwrap().as_integer() == Some(3));
+    assert(doc.at("item[1].id").unwrap().as_str() == Some("seax"));
+    assert(doc.at("item[2]").is_none());
+    assert(doc.at("owner.\"name\"").unwrap().as_str() == Some("Mira"));
+    assert_eq(doc.get("item").unwrap().type_name(), "array");
+}
+
+#[test]
+fn strings_numbers_and_dates_follow_toml() {
+    let doc = parse("a = \"t\\tq\\\"\\u00e9\\U0001F600\\e\\x41\"\nb = '''\nraw \\n\nżółć'''\nc = \"\"\"\\\n   folded \\\n   text\"\"\"\n").unwrap();
+    assert(doc.get("a").unwrap().as_str() == Some("t\tq\"é😀\x1bA"));
+    assert(doc.get("b").unwrap().as_str() == Some("raw \\n\nżółć"));
+    assert(doc.get("c").unwrap().as_str() == Some("folded text"));
+    let numbers = parse("a = 0o17\nb = 0b101\nc = +inf\nd = -nan\ne = 5e+22\nf = -9223372036854775808\n").unwrap();
+    assert(numbers.get("a").unwrap().as_integer() == Some(15));
+    assert(numbers.get("b").unwrap().as_integer() == Some(5));
+    assert(numbers.get("c").unwrap().as_float() == Some(1.0 / 0.0));
+    let nan = numbers.get("d").unwrap().as_float().unwrap();
+    assert(nan != nan);
+    assert(numbers.get("e").unwrap().as_float() == Some(5e22));
+    assert(numbers.get("f").unwrap().as_integer() == Some(-9223372036854775807 - 1));
+    let dates = parse("a = 1979-05-27\nb = 07:32\nc = 2000-02-29 23:59:60.5+01:00\n").unwrap();
+    assert(dates.get("a").unwrap() == &Value::Datetime(String::from("1979-05-27")));
+    assert(dates.get("b").unwrap() == &Value::Datetime(String::from("07:32")));
+    assert(dates.get("c").unwrap() == &Value::Datetime(String::from("2000-02-29 23:59:60.5+01:00")));
+    // inline tables may span lines and end with a comma, as in TOML 1.1
+    let inline = parse("a = {\n  x = 1,\n  y.z = 2,\n}\n").unwrap();
+    assert(inline.at("a.y.z").unwrap().as_integer() == Some(2));
+}
+
+#[test]
+fn what_toml_forbids_is_an_error_at_its_line_and_column() {
+    assert_eq(outcome(parse("a = 1\na = 2\n")), "the key `a` is defined twice at line 2, column 1");
+    assert_eq(outcome(parse("[t]\n[t]\n")), "the table `t` is defined twice at line 2, column 1");
+    assert_eq(outcome(parse("a = 01\n")), "a number cannot start with a zero at line 1, column 5");
+    assert_eq(outcome(parse("a = 1__0\n")), "`_` must stand between two digits at line 1, column 6");
+    assert_eq(outcome(parse("a = 9223372036854775808\n")), "the number does not fit in 64 bits at line 1, column 5");
+    assert_eq(outcome(parse("a = \"open\n")), "the string has no closing `\"` at line 1, column 10");
+    assert_eq(outcome(parse("a = \"\\q\"\n")), "unknown escape `\\q` at line 1, column 7");
+    assert_eq(outcome(parse("a = 1979-13-01\n")), "the date is not in the calendar at line 1, column 5");
+    assert_eq(outcome(parse("a = 23:60:00\n")), "the time is not on the clock at line 1, column 5");
+    assert_eq(outcome(parse("a = [1,,2]\n")), "expected a value at line 1, column 8");
+    assert_eq(outcome(parse("a = { x = 1, x = 2 }\n")), "the key `x` is defined twice at line 1, column 14");
+    assert_eq(outcome(parse("a = 1 b = 2\n")), "expected the end of the line at line 1, column 7");
+    // an inline table and an array are whole once written
+    assert(parse("a = { x = 1 }\na.y = 2\n").is_err());
+    assert(parse("a = { x = 1 }\n[a]\n").is_err());
+    assert(parse("a = [1]\n[[a]]\n").is_err());
+    assert(parse("[[a]]\n[a]\n").is_err());
+    // a table made by dotted keys cannot be given a header later
+    assert(parse("a.b = 1\n[a.b]\n").is_err());
+    assert(parse("[a]\nb.c = 1\n[a.b]\n").is_err());
+    // a header may come after a header below it
+    assert(parse("[a.b]\nc = 1\n[a]\nd = 2\n").is_ok());
+}
+
+#[test]
+fn tables_keep_their_order_and_compare_without_it() {
+    let mut table = Table::new();
+    table.insert("b", Value::Integer(1));
+    table.insert("a", Value::Integer(2));
+    assert(table.insert("b", Value::Integer(3)) == Some(Value::Integer(1)));
+    assert_eq(table.entries()[0].key.as_str(), "b");
+    assert(table.contains("a"));
+    match table.get_mut("a") {
+        Some(v) => *v = Value::Boolean(true),
+        None => assert(false),
+    }
+    assert(table.get("a").unwrap().as_bool() == Some(true));
+    let mut other = Table::new();
+    other.insert("a", Value::Boolean(true));
+    other.insert("b", Value::Integer(3));
+    assert(table == other);
+    assert(table.remove("b") == Some(Value::Integer(3)));
+    assert(table.remove("b").is_none());
+    assert_eq(table.len(), 1);
+    assert(!(table == other));
+}
+
+// --- writing ----------------------------------------------------------------------------------
+
+#[test]
+fn tables_go_under_headers_and_small_ones_inline() {
+    let mut text = String::new();
+    text.push_str("[window]\nsize = { w = 800, h = 600 }\ntitle = \"Zacisze\"\n");
+    text.push_str("[[unit]]\nid = \"bandit\"\nstats = { hp = 10, armor = 2 }\n[[unit]]\nid = \"guard\"\n");
+    let mut doc = parse(text.as_str()).unwrap();
+    doc.insert("name", Value::String(String::from("x")));
+    let out = write_table(&doc, &Style::new());
+    let mut expected = String::new();
+    expected.push_str("name = \"x\"\n\n[window]\nsize = { w = 800, h = 600 }\ntitle = \"Zacisze\"\n");
+    expected.push_str("\n[[unit]]\nid = \"bandit\"\nstats = { hp = 10, armor = 2 }\n\n[[unit]]\nid = \"guard\"\n");
+    assert_eq(out, expected.as_str());
+    assert(parse(out.as_str()).unwrap() == doc);
+}
+
+#[test]
+fn what_does_not_fit_on_a_line_gets_lines_of_its_own() {
+    let mut doc = Table::new();
+    let mut items: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < 30 {
+        items.push(Value::Integer(i * 1000));
+        i += 1;
+    }
+    doc.insert("long", Value::Array(items));
+    let mut few: Vec<Value> = Vec::new();
+    few.push(Value::Integer(1));
+    few.push(Value::Integer(2));
+    doc.insert("few", Value::Array(few.clone()));
+    doc.insert("stacked", Value::Array(few));
+    let out = write_table(&doc, &Style::new().stack("stacked"));
+    assert(out.as_str().starts_with("long = [\n    0,\n    1000,\n"));
+    assert(out.as_str().ends_with("    29000,\n]\nfew = [1, 2]\nstacked = [\n    1,\n    2,\n]\n"));
+    let narrow = write_table(&parse("[a]\nb = { c = \"a long piece of text\" }\n").unwrap(), &Style::new().with_width(20));
+    assert_eq(narrow, "[a]\n\n[a.b]\nc = \"a long piece of text\"\n");
+}
+
+#[test]
+fn arrays_of_tables_of_the_document_may_be_written_inline() {
+    let text = "aliases = [{ id = \"padded\", alias = \"studded\" }]\nstart = [{ gear = \"axe\", item = \"hatchet\", value = 0 }, { gear = \"axe\", item = \"axe_broad\" }]\n";
+    let doc = parse(text).unwrap();
+    let style = Style::new().inline("aliases").inline("start").stack("start");
+    let mut expected = String::new();
+    expected.push_str("aliases = [{ id = \"padded\", alias = \"studded\" }]\nstart = [\n");
+    expected.push_str("    { gear = \"axe\", item = \"hatchet\", value = 0 },\n    { gear = \"axe\", item = \"axe_broad\" },\n]\n");
+    assert_eq(write_table(&doc, &style), expected.as_str());
+    assert(write_table(&doc, &Style::new()).as_str().starts_with("[[aliases]]\nid = \"padded\"\n"));
+}
+
+#[test]
+fn strings_keys_and_floats_are_written_so_they_read_back() {
+    let mut doc = Table::new();
+    doc.insert("plain_key-1", Value::Float(2.0));
+    doc.insert("needs quotes", Value::Float(0.1));
+    doc.insert("ą", Value::Float(1e300));
+    doc.insert("", Value::Float(0.0 / 0.0));
+    doc.insert("lines", Value::String(String::from("one\ntwo")));
+    doc.insert("quoted", Value::String(String::from("tab\there \"q\" \\ \x01")));
+    doc.insert("tricky", Value::String(String::from("ends with '''\n'")));
+    let out = write_table(&doc, &Style::new());
+    let mut expected = String::new();
+    expected.push_str("plain_key-1 = 2.0\n\"needs quotes\" = 0.1\n\"ą\" = 1e300\n\"\" = nan\n");
+    expected.push_str("lines = '''\none\ntwo'''\nquoted = \"tab\\there \\\"q\\\" \\\\ \\u0001\"\n");
+    expected.push_str("tricky = \"\"\"\nends with '''\n'\"\"\"\n");
+    assert_eq(out, expected.as_str());
+    let back = parse(out.as_str()).unwrap();
+    assert(back == doc);
+}
+
+// --- types ------------------------------------------------------------------------------------
+
+#[reflect]
+struct Stats {
+    hp: i32,
+    armor: u8,
+}
+
+#[reflect]
+enum Shape {
+    Empty,
+    Circle(f64),
+    Rect { w: f32, h: f32 },
+}
+
+#[reflect]
+struct Unit {
+    id: String,
+    level: u16,
+    speed: f32,
+    alive: bool,
+    letter: char,
+    stats: Stats,
+    tags: Vec<String>,
+    spot: (i32, i32),
+    grid: [u8; 3],
+    rank: Option<u8>,
+    nickname: Option<String>,
+    shapes: Vec<Shape>,
+    loot: Map<String, u32>,
+    by_level: Map<u8, bool>,
+    squad: Vec<Stats>,
+}
+
+fn unit() -> Unit {
+    let mut loot: Map<String, u32> = Map::new();
+    loot.insert(String::from("silver"), 12);
+    loot.insert(String::from("amber"), 3);
+    let mut by_level: Map<u8, bool> = Map::new();
+    by_level.insert(10, true);
+    by_level.insert(2, false);
+    let mut shapes: Vec<Shape> = Vec::new();
+    shapes.push(Shape::Empty);
+    shapes.push(Shape::Circle(1.5));
+    shapes.push(Shape::Rect { w: 2.0, h: 0.155 });
+    let mut squad: Vec<Stats> = Vec::new();
+    squad.push(Stats { hp: 5, armor: 0 });
+    squad.push(Stats { hp: 7, armor: 1 });
+    let mut tags: Vec<String> = Vec::new();
+    tags.push(String::from("bandit"));
+    Unit {
+        id: String::from("bandit_chief"),
+        level: 12,
+        speed: 0.1,
+        alive: true,
+        letter: 'ż',
+        stats: Stats { hp: 40, armor: 3 },
+        tags,
+        spot: (-3, 4),
+        grid: [1, 2, 3],
+        rank: Some(2),
+        nickname: None,
+        shapes,
+        loot,
+        by_level,
+        squad,
+    }
+}
+
+#[test]
+fn a_value_goes_to_text_and_comes_back() {
+    let original = unit();
+    let text = to_string(&original).unwrap();
+    let mut expected = String::new();
+    expected.push_str("id = \"bandit_chief\"\nlevel = 12\nspeed = 0.1\nalive = true\nletter = \"ż\"\n");
+    expected.push_str("tags = [\"bandit\"]\nspot = [-3, 4]\ngrid = [1, 2, 3]\nrank = 2\n");
+    expected.push_str("shapes = [\"Empty\", { Circle = 1.5 }, { Rect = { w = 2.0, h = 0.155 } }]\n");
+    expected.push_str("\n[stats]\nhp = 40\narmor = 3\n\n[loot]\namber = 3\nsilver = 12\n");
+    expected.push_str("\n[by_level]\n2 = false\n10 = true\n");
+    expected.push_str("\n[[squad]]\nhp = 5\narmor = 0\n\n[[squad]]\nhp = 7\narmor = 1\n");
+    assert_eq(text, expected.as_str());
+    let back = from_str::<Unit>(text.as_str()).unwrap();
+    assert(back == original);
+    assert(to_string(&back).unwrap() == text);
+    let value = to_value(&original).unwrap();
+    assert(from_value::<Unit>(&value).unwrap() == original);
+}
+
+#[test]
+fn text_that_does_not_fit_the_type_says_where() {
+    assert_eq(outcome(from_str::<Stats>("hp = 1\n")), "missing field `armor` of `Stats`");
+    assert_eq(outcome(from_str::<Stats>("hp = 1\narmor = 300\n")), "armor: the number does not fit in a `u8`");
+    assert_eq(outcome(from_str::<Stats>("hp = \"x\"\narmor = 1\n")), "hp: expected `i32`, found a string");
+    assert_eq(outcome(from_str::<Unit>("id = 1")), "id: expected `String`, found an integer");
+    assert_eq(outcome(from_value::<Shape>(&parse_value("\"Square\"").unwrap())), "`Shape` has no variant `Square`");
+    assert(from_value::<Shape>(&parse_value("{ Circle = 2 }").unwrap()).unwrap() == Shape::Circle(2.0));
+    assert_eq(outcome(from_str::<Stats>("hp = 1\narmor = 2\n[x\n")), "expected `]` at line 3, column 3");
+    // keys a struct has no field for are skipped
+    assert_eq(from_str::<Stats>("hp = 1\narmor = 2\nextra = 3\n").unwrap().hp, 1);
+    let mut out = String::new();
+    let big: u64 = 18446744073709551615;
+    assert_eq(outcome(write(reflect::of(&big), &Style::new(), &mut out)), "18446744073709551615 is too large for a TOML integer");
+}
+
+#[reflect]
+#[toml(rename_all = "camelCase", deny_unknown_fields)]
+struct Camera {
+    field_of_view: f32,
+    #[toml(rename = "near")]
+    near_plane: f32,
+    #[toml(skip)]
+    cache: Vec<i32>,
+    #[toml(skip_empty)]
+    #[default]
+    layers: Vec<String>,
+    #[default(1.5)]
+    zoom: f32,
+    #[default("main")]
+    name: String,
+    #[toml(flatten)]
+    focus: Focus,
+}
+
+#[reflect]
+struct Focus {
+    distance: f32,
+    aperture: f32,
+}
+
+#[test]
+fn attributes_rename_skip_and_flatten_fields() {
+    let camera = Camera {
+        field_of_view: 60.0,
+        near_plane: 0.1,
+        cache: Vec::new(),
+        layers: Vec::new(),
+        zoom: 2.0,
+        name: String::from("main"),
+        focus: Focus { distance: 4.0, aperture: 2.8 },
+    };
+    let text = to_string(&camera).unwrap();
+    assert_eq(text, "fieldOfView = 60.0\nnear = 0.1\nzoom = 2.0\nname = \"main\"\ndistance = 4.0\naperture = 2.8\n");
+    assert(from_str::<Camera>(text.as_str()).unwrap() == camera);
+    let read = from_str::<Camera>("fieldOfView = 70\nnear = 0.5\ndistance = 1\naperture = 4\n").unwrap();
+    assert_eq(read.field_of_view, 70.0);
+    assert_eq(read.zoom, 1.5);
+    assert_eq(read.name.as_str(), "main");
+    assert(read.layers.is_empty());
+    assert_eq(read.focus.aperture, 4.0);
+    assert_eq(
+        outcome(from_str::<Camera>("fieldOfView = 70\nnear = 0.5\ndistance = 1\naperture = 4\nfar = 9\n")),
+        "`Camera` has no field `far`",
+    );
+    assert_eq(outcome(from_str::<Camera>("fieldOfView = 70\nnear = 0.5\ndistance = 1\n")), "missing field `aperture` of `Focus`");
+}
+
+#[reflect]
+#[toml(tag = "type", rename_all = "snake_case")]
+enum Zone {
+    SafeArea { radius: f32 },
+    SpawnPoint { count: u8, #[default] wave: u8 },
+    Marker,
+}
+
+#[reflect]
+#[toml(untagged)]
+enum Amount {
+    Fixed(i32),
+    Range { min: i32, max: i32 },
+    Named(String),
+}
+
+#[reflect]
+struct Level {
+    zones: Vec<Zone>,
+    gold: Amount,
+    loot: Vec<Amount>,
+}
+
+#[test]
+fn enums_may_be_tagged_inside_or_untagged() {
+    let mut zones: Vec<Zone> = Vec::new();
+    zones.push(Zone::SafeArea { radius: 2.5 });
+    zones.push(Zone::SpawnPoint { count: 3, wave: 1 });
+    zones.push(Zone::Marker);
+    let mut loot: Vec<Amount> = Vec::new();
+    loot.push(Amount::Range { min: 1, max: 4 });
+    loot.push(Amount::Named(String::from("heirloom")));
+    let level = Level { zones, gold: Amount::Fixed(5), loot };
+    let text = to_string(&level).unwrap();
+    let mut expected = String::new();
+    expected.push_str("gold = 5\nloot = [{ min = 1, max = 4 }, \"heirloom\"]\n\n[[zones]]\ntype = \"safe_area\"\nradius = 2.5\n");
+    expected.push_str("\n[[zones]]\ntype = \"spawn_point\"\ncount = 3\nwave = 1\n\n[[zones]]\ntype = \"marker\"\n");
+    assert_eq(text, expected.as_str());
+    assert(from_str::<Level>(text.as_str()).unwrap() == level);
+    let read = from_str::<Level>("gold = { min = 2, max = 3 }\nloot = []\nzones = [{ type = \"spawn_point\", count = 9 }]\n").unwrap();
+    assert(read.gold == Amount::Range { min: 2, max: 3 });
+    assert(read.zones[0] == Zone::SpawnPoint { count: 9, wave: 0 });
+    assert_eq(outcome(from_str::<Level>("gold = true\nloot = []\nzones = []\n")), "gold: the boolean fits no variant of `Amount`");
+    assert_eq(
+        outcome(from_str::<Level>("gold = 1\nloot = []\nzones = [{ type = \"lake\" }]\n")),
+        "zones[0]: `Zone` has no variant `lake`",
+    );
+}
+
+#[reflect]
+#[toml(transparent)]
+struct Meters {
+    value: f32,
+}
+
+#[reflect]
+#[default]
+struct Settings {
+    volume: f32,
+    #[default(3)]
+    slots: u8,
+    distance: Meters,
+    #[toml(skip)]
+    #[default]
+    seen: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { volume: 0.8, slots: 1, distance: Meters { value: 100.0 }, seen: false }
+    }
+}
+
+#[test]
+fn a_struct_marked_default_fills_what_is_missing() {
+    let settings = from_str::<Settings>("distance = 25.0\n").unwrap();
+    assert_eq(settings.volume, 0.8);
+    assert_eq(settings.slots, 3);
+    assert_eq(settings.distance.value, 25.0);
+    assert_eq(from_str::<Settings>("").unwrap().distance.value, 100.0);
+    assert_eq(to_string(&settings).unwrap(), "volume = 0.8\nslots = 3\ndistance = 25.0\n");
+}
+
+#[test]
+fn reading_into_a_value_changes_only_what_the_text_has() {
+    let mut camera = Camera {
+        field_of_view: 60.0,
+        near_plane: 0.1,
+        cache: Vec::new(),
+        layers: Vec::new(),
+        zoom: 2.0,
+        name: String::from("main"),
+        focus: Focus { distance: 4.0, aperture: 2.8 },
+    };
+    camera.cache.push(7);
+    let skipped = read_into("zoom = 3.0\naperture = 1.4\nunknown = 1\nname = 3\n", reflect::of_mut(&mut camera)).unwrap();
+    assert_eq(camera.zoom, 3.0);
+    assert_eq(camera.focus.aperture, 1.4);
+    assert_eq(camera.field_of_view, 60.0);
+    assert_eq(camera.cache.len(), 1);
+    assert_eq(skipped.len(), 1);
+    assert_eq(skipped[0].as_str(), "name: expected `String`, found an integer");
+    assert_eq(camera.name.as_str(), "main");
+}

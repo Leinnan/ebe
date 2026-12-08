@@ -136,9 +136,10 @@ fn rvalue_uses(rv: &Rvalue, out: &mut Vec<(LocalIdx, UseKind)>) {
             operand_uses(ptr, out);
             args.iter().for_each(|a| operand_uses(a, out));
         }
-        Rvalue::Int { args, .. } => args.iter().for_each(|a| operand_uses(a, out)),
+        Rvalue::Int { args, .. } | Rvalue::Simd { args, .. } => args.iter().for_each(|a| operand_uses(a, out)),
         Rvalue::Aggregate { fields, .. } => fields.iter().for_each(|f| operand_uses(f, out)),
         Rvalue::Array(elems) => elems.iter().for_each(|f| operand_uses(f, out)),
+        Rvalue::FrameAddress => {}
     }
 }
 

@@ -1,0 +1,305 @@
+//! A small drawing program on SDL: paint with the mouse on a canvas, choose the brush in an
+//! ImGui panel, save the picture as a PNG. It uses all of the SDL packages: sdl3 for the
+//! window, the events and the canvas, imgui_sdl3 for the panel, sdl3_ttf for the caption,
+//! sdl3_mixer for the brush's click and sdl3_image to save.
+//!
+//!   sketch                      open the window (C clears, S saves, Escape quits)
+//!   sketch --screenshot a.png   paint a few strokes by itself, save the 60th frame, quit
+
+use imgui;
+use imgui::vec2;
+use imgui_sdl3::App;
+use sdl3;
+use sdl3::{Color, Event, FPoint, FRect, Renderer, Texture, Vertex};
+use sdl3_image;
+use sdl3_mixer;
+use sdl3_mixer::{Audio, Mixer};
+use sdl3_ttf;
+use sdl3_ttf::{Font, Text, TextEngine};
+
+const CANVAS_W: i32 = 640;
+const CANVAS_H: i32 = 480;
+/// Width of the panel on the left, in points.
+const PANEL: f32 = 280.0;
+
+struct Brush {
+    color: [f32; 4],
+    size: f32,
+}
+
+fn brush_color(brush: &Brush) -> Color {
+    Color::rgba(byte(brush.color[0]), byte(brush.color[1]), byte(brush.color[2]), byte(brush.color[3]))
+}
+
+fn byte(v: f32) -> u8 {
+    if v <= 0.0 { 0 } else if v >= 1.0 { 255 } else { (v * 255.0 + 0.5) as u8 }
+}
+
+/// A filled circle as a fan of triangles, for `Renderer::geometry`.
+fn disc(renderer: Renderer, center: FPoint, radius: f32, color: Color) {
+    let c = color.to_fcolor();
+    let none = FPoint::new(0.0, 0.0);
+    let segments = 24;
+    let mut vertices = Vec::new();
+    vertices.push(Vertex::new(center, c, none));
+    let mut i = 0;
+    while i <= segments {
+        let angle = i as f32 / segments as f32 * 6.2831855;
+        vertices.push(Vertex::new(FPoint::new(center.x + angle.cos() * radius, center.y + angle.sin() * radius), c, none));
+        i += 1;
+    }
+    let mut indices = Vec::new();
+    let mut i = 1;
+    while i <= segments {
+        indices.push(0);
+        indices.push(i);
+        indices.push(i + 1);
+        i += 1;
+    }
+    renderer.geometry(None, vertices.as_slice(), indices.as_slice());
+}
+
+/// Paint from `a` to `b` on the canvas with discs a quarter of the brush apart.
+fn stroke(renderer: Renderer, canvas: Texture, a: FPoint, b: FPoint, brush: &Brush) {
+    renderer.set_target(Some(canvas));
+    let radius = brush.size / 2.0;
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let length = (dx * dx + dy * dy).sqrt();
+    let mut steps = (length / (radius / 2.0).max(1.0)) as i32;
+    if steps < 1 {
+        steps = 1;
+    }
+    let color = brush_color(brush);
+    let mut i = 0;
+    while i <= steps {
+        let t = i as f32 / steps as f32;
+        disc(renderer, FPoint::new(a.x + dx * t, a.y + dy * t), radius, color);
+        i += 1;
+    }
+    renderer.set_target(None);
+}
+
+fn clear_canvas(renderer: Renderer, canvas: Texture) {
+    renderer.set_target(Some(canvas));
+    renderer.set_draw_color(Color::rgb(250, 248, 240));
+    renderer.clear();
+    renderer.set_target(None);
+}
+
+/// Save the canvas as a PNG file.
+fn save(renderer: Renderer, canvas: Texture, path: str) -> Result<(), String> {
+    renderer.set_target(Some(canvas));
+    let pixels = renderer.read_pixels(None);
+    renderer.set_target(None);
+    let pixels = pixels?;
+    let result = sdl3_image::save_png(pixels, path);
+    pixels.destroy();
+    result
+}
+
+/// Where the canvas goes in the window, in pixels: right of the panel, as large as fits.
+fn canvas_place(renderer: Renderer, density: f32) -> FRect {
+    let (w, h) = renderer.output_size();
+    let margin = 16.0 * density;
+    let left = PANEL * density;
+    let room_w = w as f32 - left - margin;
+    let room_h = h as f32 - margin * 2.0;
+    let mut scale = room_w / CANVAS_W as f32;
+    if room_h / (CANVAS_H as f32) < scale {
+        scale = room_h / CANVAS_H as f32;
+    }
+    let size = FPoint::new(CANVAS_W as f32 * scale, CANVAS_H as f32 * scale);
+    FRect::new(left + (room_w - size.x) / 2.0, margin + (room_h - size.y) / 2.0, size.x, size.y)
+}
+
+/// A point of the window (in points, as events have them) on the canvas.
+fn to_canvas(x: f32, y: f32, place: FRect, density: f32) -> FPoint {
+    FPoint::new((x * density - place.x) / place.w * CANVAS_W as f32, (y * density - place.y) / place.h * CANVAS_H as f32)
+}
+
+/// The font, in the project's `assets` (or the browser's files), at `size` pixels.
+fn open_font(size: f32) -> Result<Font, String> {
+    match Font::open("assets/DroidSans.ttf", size) {
+        Ok(font) => Ok(font),
+        Err(_) => Font::open(format("{}../../assets/DroidSans.ttf", sdl3::base_path()).as_str(), size),
+    }
+}
+
+/// The strokes the screenshot mode paints: a spiral and a wave.
+fn scripted_point(frame: i32) -> FPoint {
+    let t = frame as f32 / 40.0;
+    if frame < 40 {
+        let r = 30.0 + t * 150.0;
+        FPoint::new(320.0 + (t * 12.0).cos() * r, 240.0 + (t * 12.0).sin() * r)
+    } else {
+        FPoint::new(40.0 + (frame - 40) as f32 * 30.0, 420.0 + ((frame - 40) as f32).sin() * 20.0)
+    }
+}
+
+fn main(args: Vec<String>) {
+    let mut screenshot: Option<String> = None;
+    if args.len() >= 3 && args[1].as_str() == "--screenshot" {
+        screenshot = Some(args[2].clone());
+    }
+    let _ = sdl3::set_app_metadata("Sketch", "0.1.0", "org.ebe-lang.sketch");
+    sdl3::init(sdl3::INIT_AUDIO).unwrap();
+    let app = App::new("Sketch", 1000, 620).unwrap();
+    let renderer = app.renderer();
+    let window = app.window();
+
+    let canvas = Texture::target(renderer, CANVAS_W, CANVAS_H).unwrap();
+    clear_canvas(renderer, canvas);
+
+    sdl3_ttf::init().unwrap();
+    // the caption is drawn in pixels: 15 points' worth on this screen
+    let font = open_font(15.0 * window.display_scale()).unwrap();
+    let engine = TextEngine::for_renderer(renderer).unwrap();
+    let caption = Text::new(engine, font, "").unwrap();
+    caption.set_color(Color::rgb(90, 90, 100));
+
+    // the click is optional: there may be no speakers
+    sdl3_mixer::init().unwrap();
+    let mut sound: Option<(Mixer, Audio)> = None;
+    if let Ok(mixer) = Mixer::open_default() {
+        if let Ok(click) = mixer.sine_wave(660, 0.25, 40) {
+            sound = Some((mixer, click));
+        }
+    }
+
+    let mut brush = Brush { color: [0.15, 0.35, 0.75, 1.0], size: 14.0 };
+    let mut strokes = 0;
+    let mut drawing = false;
+    let mut last = FPoint::new(0.0, 0.0);
+    let mut status = String::from("C clears, S saves");
+    let mut frame = 0;
+    while app.begin_frame() {
+        let density = window.pixel_density();
+        let place = canvas_place(renderer, density);
+        let mut wants_save = false;
+        let mut wants_clear = false;
+        let events = app.take_events();
+        for event in &events {
+            let ui_mouse = imgui::io().want_capture_mouse();
+            let ui_keys = imgui::io().want_capture_keyboard();
+            match event {
+                Event::MouseButtonDown { button, x, y, .. } => {
+                    if *button == sdl3::BUTTON_LEFT as u8 && !ui_mouse {
+                        drawing = true;
+                        last = to_canvas(*x, *y, place, density);
+                        stroke(renderer, canvas, last, last, &brush);
+                        if let Some((mixer, click)) = &sound {
+                            mixer.play(*click);
+                        }
+                    }
+                }
+                Event::MouseMotion { x, y, .. } => {
+                    if drawing {
+                        let p = to_canvas(*x, *y, place, density);
+                        stroke(renderer, canvas, last, p, &brush);
+                        last = p;
+                    }
+                }
+                Event::MouseButtonUp { .. } => {
+                    if drawing {
+                        drawing = false;
+                        strokes += 1;
+                    }
+                }
+                Event::KeyDown { key, .. } => {
+                    if !ui_keys {
+                        if *key == sdl3::KEY_C {
+                            wants_clear = true;
+                        } else if *key == sdl3::KEY_S {
+                            wants_save = true;
+                        } else if *key == sdl3::KEY_ESCAPE {
+                            app.close();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if screenshot.is_some() && frame < 50 {
+            let p = scripted_point(frame);
+            if frame == 0 || frame == 40 {
+                last = p;
+            }
+            stroke(renderer, canvas, last, p, &brush);
+            last = p;
+            if frame == 20 {
+                brush.color = [0.85, 0.3, 0.2, 1.0];
+                brush.size = 24.0;
+            }
+            if frame == 39 || frame == 49 {
+                strokes += 1;
+            }
+        }
+
+        imgui::set_next_window_pos(vec2(12.0, 12.0), imgui::COND_FIRST_USE_EVER);
+        imgui::set_next_window_size(vec2(PANEL - 24.0, 0.0), imgui::COND_FIRST_USE_EVER);
+        imgui::begin("Brush");
+        imgui::color_edit4("Colour", &mut brush.color);
+        imgui::slider_f32("Size", &mut brush.size, 1.0, 64.0);
+        if imgui::button("Clear") {
+            wants_clear = true;
+        }
+        imgui::same_line();
+        if imgui::button("Save PNG") {
+            wants_save = true;
+        }
+        imgui::separator();
+        imgui::text(format("{} strokes", strokes).as_str());
+        imgui::text(format("{:.0} frames a second", imgui::io().framerate()).as_str());
+        imgui::text(status.as_str());
+        imgui::end();
+
+        if wants_clear {
+            clear_canvas(renderer, canvas);
+            strokes = 0;
+            status = String::from("cleared");
+        }
+        if wants_save {
+            status = match save(renderer, canvas, "sketch.png") {
+                Ok(_) => String::from("saved sketch.png"),
+                Err(e) => format("could not save: {}", e),
+            };
+        }
+
+        renderer.set_draw_color(Color::rgb(46, 48, 56));
+        renderer.clear();
+        renderer.set_draw_color(Color::rgb(20, 20, 24));
+        renderer.fill_rect(FRect::new(place.x + 6.0, place.y + 6.0, place.w, place.h));
+        renderer.texture(canvas, None, Some(place));
+        caption.set(format("{} px brush, {} strokes", brush.size as i32, strokes).as_str());
+        let (_, caption_h) = caption.size();
+        caption.draw(place.x + 8.0 * density, place.y + place.h - caption_h as f32 - 6.0 * density);
+
+        frame += 1;
+        app.draw_ui();
+        if let Some(path) = &screenshot {
+            if frame == 60 {
+                match renderer.read_pixels(None) {
+                    Ok(shot) => {
+                        sdl3_image::save_png(shot, path.as_str()).unwrap();
+                        shot.destroy();
+                    }
+                    Err(e) => eprintln("screenshot: {}", e),
+                }
+                app.close();
+            }
+        }
+        renderer.present();
+    }
+
+    caption.destroy();
+    engine.destroy();
+    font.close();
+    sdl3_ttf::quit();
+    if let Some((mixer, click)) = sound {
+        click.destroy();
+        mixer.destroy();
+    }
+    sdl3_mixer::quit();
+    canvas.destroy();
+}

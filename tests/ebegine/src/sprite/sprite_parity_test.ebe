@@ -1,0 +1,249 @@
+// Phase 2 parity tests: SpriteBatch SortModes, Scene2d scissors, depth/stencil masking,
+// custom View2d matrix, Draw2d Blend::Custom + user primitives, premultiplied alpha, and
+// shader hot-reload propagation across Scene2d, Draw2d and Renderer.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::draw2d::{Draw2d, Draw2dDesc, Vertex2d};
+use ebegine::gpu::{Address, Blend, BlendFactor, BlendOp, BlendTerm, ColorAttachment, ColorMask, DepthAttachment, DepthState, Format, Gpu, PassDesc, SamplerDesc, StencilState, TextureDesc};
+use ebegine::render::{Camera, DrawList, KindDesc as RenderKindDesc, MaterialDesc, MeshBuilder, Renderer, Target, Viewport};
+use ebegine::shader::Library;
+use ebegine::sprite::{KindDesc, Scene2d, Scene2dDesc, SortMode, Sprite, View2d};
+use gfx_core::{Color, Image, Rect};
+
+#[test]
+fn scene2d_sort_modes_and_scissor_work() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(16, 16, Format::Rgba8));
+    let mut scene = Scene2d::new(&gpu, Format::Rgba8, 1).unwrap();
+    let red_tex = gpu.texture_from_rgba("r", 1, 1, [255u8, 0, 0, 255].as_slice(), false, false);
+    let blue_tex = gpu.texture_from_rgba("b", 1, 1, [0u8, 0, 255, 255].as_slice(), false, false);
+    let red = scene.texture_with_sampler(&gpu, red_tex.view(), &SamplerDesc::nearest().with_address_uv(Address::Repeat, Address::Clamp));
+    let blue = scene.texture_with_sampler(&gpu, blue_tex.view(), &SamplerDesc::nearest());
+
+    // Deferred mode preserves submission order even when z differs
+    scene.set_sort_mode(SortMode::Deferred);
+    scene.begin(&gpu, 16, 16, View2d::pixels(16, 16), 0.0);
+    scene.add(Sprite::new(red, Vec2::new(8.0, 8.0), Vec2::new(16.0, 16.0)).at_z(10.0));
+    // Scissor clips the blue sprite to the left half (0..8)
+    scene.push_scissor(Rect::new(0.0, 0.0, 8.0, 16.0));
+    scene.add(Sprite::new(blue, Vec2::new(8.0, 8.0), Vec2::new(16.0, 16.0)).at_z(0.0));
+    scene.pop_scissor();
+
+    let encoder = gpu.encoder("s2d");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+
+    let px = gpu.read_texture(&target, 0, 0).unwrap();
+    // Left half is blue (submitted second in Deferred, inside scissor)
+    let left = (8 * 16 + 2) * 4;
+    assert_eq(px[left], 0);
+    assert_eq(px[left + 2], 255);
+    // Right half is red (blue was scissored out)
+    let right = (8 * 16 + 12) * 4;
+    assert_eq(px[right], 255);
+    assert_eq(px[right + 2], 0);
+
+    // Texture sort mode batches identical textures into fewer calls
+    scene.set_sort_mode(SortMode::Texture);
+    scene.begin(&gpu, 16, 16, View2d::pixels(16, 16), 0.0);
+    scene.add(Sprite::new(red, Vec2::new(2.0, 2.0), Vec2::new(4.0, 4.0)).at_z(1.0));
+    scene.add(Sprite::new(blue, Vec2::new(6.0, 2.0), Vec2::new(4.0, 4.0)).at_z(2.0));
+    scene.add(Sprite::new(red, Vec2::new(10.0, 2.0), Vec2::new(4.0, 4.0)).at_z(3.0));
+    scene.add(Sprite::new(blue, Vec2::new(14.0, 2.0), Vec2::new(4.0, 4.0)).at_z(4.0));
+    let encoder = gpu.encoder("tex_sort");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    assert_eq(scene.call_count(), 2);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn scene2d_stencil_mask_and_custom_matrix_and_reload() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(16, 16, Format::Rgba8));
+    let ds = gpu.texture(&TextureDesc::depth_stencil(16, 16));
+    let mut scene = Scene2d::with_desc(&gpu, &Scene2dDesc::new(Format::Rgba8).with_depth(Format::Depth24Stencil8)).unwrap();
+
+    let mut lib = Library::new();
+    lib.add("solid_v1", "fn fragment2d(in: Sprite2d) -> vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }");
+    let mask_kind = scene
+        .kind(
+            &gpu,
+            &mut lib,
+            &KindDesc::new("solid_v1")
+                .with_depth(DepthState::stencil_only(Format::Depth24Stencil8, StencilState::write_mask(0xFF)))
+                .with_stencil_ref(1)
+                .with_color_mask(ColorMask::NONE),
+        )
+        .unwrap();
+    let paint_kind = scene
+        .kind(
+            &gpu,
+            &mut lib,
+            &KindDesc::new("solid_v1")
+                .with_depth(DepthState::stencil_only(Format::Depth24Stencil8, StencilState::test_equal(0xFF)))
+                .with_stencil_ref(1),
+        )
+        .unwrap();
+    let mask_mat = scene.material(&gpu, mask_kind);
+    let paint_mat = scene.material(&gpu, paint_kind);
+
+    let ortho = Mat4::orthographic_rh(0.0, 16.0, 16.0, 0.0, -1.0, 1.0);
+    scene.begin_matrix(&gpu, 16, 16, ortho, true, 0.0);
+    scene.add(Sprite::from_pixels(&scene, scene.white(), Vec2::new(4.0, 8.0), Rect::new(0.0, 0.0, 8.0, 16.0)).in_material(mask_mat).at_z(0.0));
+    scene.add(Sprite::new(scene.white(), Vec2::new(8.0, 8.0), Vec2::new(16.0, 16.0)).in_material(paint_mat).at_z(1.0));
+    let encoder = gpu.encoder("s2d_stencil");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth(
+            [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(),
+            DepthAttachment::clear_stencil(ds.view(), 1.0, 0),
+        ));
+        scene.draw(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let px = gpu.read_texture(&target, 0, 0).unwrap();
+    assert_eq(px[(8 * 16 + 2) * 4 + 1], 255);
+    assert_eq(px[(8 * 16 + 12) * 4 + 1], 0);
+
+    // Hot-reload shader to red, verify updated output; then broken shader keeps red
+    lib.add("solid_v1", "fn fragment2d(in: Sprite2d) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }");
+    assert_eq(scene.reload(&gpu, &mut lib).unwrap(), 2);
+    lib.add("solid_v1", "fn fragment2d(in: Sprite2d) -> vec4f { syntax error }");
+    assert(scene.reload(&gpu, &mut lib).is_err());
+
+    scene.begin(&gpu, 16, 16, View2d::pixels(16, 16), 0.0);
+    scene.add(Sprite::new(scene.white(), Vec2::new(4.0, 8.0), Vec2::new(8.0, 16.0)).in_material(mask_mat).at_z(0.0));
+    scene.add(Sprite::new(scene.white(), Vec2::new(8.0, 8.0), Vec2::new(16.0, 16.0)).in_material(paint_mat).at_z(1.0));
+    let encoder = gpu.encoder("s2d_reloaded");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth(
+            [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(),
+            DepthAttachment::clear_stencil(ds.view(), 1.0, 0),
+        ));
+        scene.draw(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let px = gpu.read_texture(&target, 0, 0).unwrap();
+    assert_eq(px[(8 * 16 + 2) * 4], 255);
+    assert_eq(px[(8 * 16 + 2) * 4 + 1], 0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn draw2d_custom_blend_user_primitives_and_reload() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(16, 16, Format::Rgba8));
+    let depth = gpu.texture(&TextureDesc::depth(16, 16));
+    let mut draw = Draw2d::with_desc(&gpu, &Draw2dDesc::new(Format::Rgba8).with_depth(DepthState::read_only(Format::Depth24))).unwrap();
+
+    let mut lib = Library::new();
+    lib.add("tint_fx", "fn effect(in: Effect2d) -> vec4f { return vec4f(0.0, 0.0, 1.0, 1.0); }");
+    let fx = draw.effect(&gpu, &mut lib, "tint_fx", 0, 0).unwrap();
+
+    // Custom blend + user triangles + polygon + polyline
+    let add_one = BlendTerm::new(BlendOp::Add, BlendFactor::One, BlendFactor::One);
+    draw.begin(&gpu, 16, 16, 0.0);
+    draw.set_blend(Blend::Custom(add_one, add_one));
+    let verts = [
+        Vertex2d::colored(Vec2::new(0.0, 0.0), Color::rgb(100, 0, 0)),
+        Vertex2d::colored(Vec2::new(16.0, 0.0), Color::rgb(100, 0, 0)),
+        Vertex2d::colored(Vec2::new(16.0, 16.0), Color::rgb(100, 0, 0)),
+        Vertex2d::colored(Vec2::new(0.0, 16.0), Color::rgb(100, 0, 0)),
+    ];
+    draw.triangles(None, verts.as_slice(), [0u32, 1, 2, 0, 2, 3].as_slice());
+    draw.polygon([Vec2::new(0.0, 0.0), Vec2::new(16.0, 0.0), Vec2::new(16.0, 16.0), Vec2::new(0.0, 16.0)].as_slice(), Color::rgb(50, 0, 0));
+    draw.polyline([Vec2::new(2.0, 2.0), Vec2::new(14.0, 2.0), Vec2::new(14.0, 14.0)].as_slice(), 1.0, Color::rgb(0, 10, 0), true);
+
+    let encoder = gpu.encoder("d2d");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth(
+            [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(),
+            DepthAttachment::clear(depth.view()),
+        ));
+        draw.flush(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let px = gpu.read_texture(&target, 0, 0).unwrap();
+    // Custom additive blend summed 100 + 50 = 150 red at center
+    let mid = (8 * 16 + 8) * 4;
+    assert(px[mid] >= 148 && px[mid] <= 152);
+
+    // Reload Draw2d effect shader to green
+    lib.add("tint_fx", "fn effect(in: Effect2d) -> vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }");
+    assert_eq(draw.reload(&gpu, &mut lib).unwrap(), 1);
+    draw.begin(&gpu, 16, 16, 0.0);
+    draw.set_effect(Some(fx));
+    draw.rect(Rect::new(0.0, 0.0, 16.0, 16.0), Color::white());
+    let encoder = gpu.encoder("d2d_fx");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth(
+            [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(),
+            DepthAttachment::clear(depth.view()),
+        ));
+        draw.flush(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let px = gpu.read_texture(&target, 0, 0).unwrap();
+    assert_eq(px[mid + 1], 255);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn image_premultiply_and_renderer_reload() {
+    let mut img = Image::filled(2, 2, Color::rgba(200, 100, 50, 128));
+    img.premultiply_alpha(false);
+    let c = img.get(0, 0);
+    assert(c.r >= 99 && c.r <= 101);
+    assert(c.g >= 49 && c.g <= 51);
+    assert_eq(c.a, 128);
+
+    // Renderer::reload rebuilds custom 3D material kind
+    let gpu = Gpu::headless().unwrap();
+    let mut lib = Library::new();
+    let mut renderer = Renderer::new(&gpu, &mut lib).unwrap();
+    lib.add("flat_mod", "fn surface(in: SurfaceIn) -> Surface { var s = surface_of(in); s.color = vec3f(1.0, 0.0, 0.0); return s; }");
+    let kind = renderer.kind(&gpu, &mut lib, &RenderKindDesc::new("flat_mod")).unwrap();
+    let mat = renderer.material(&gpu, &MaterialDesc::new(kind));
+    let mut builder = MeshBuilder::new();
+    builder.cuboid(Vec3::ZERO, Vec3::ONE);
+    let mesh = builder.build(&gpu, "cube");
+
+    let target = gpu.texture(&TextureDesc::target(16, 16, Format::Rgba8));
+    let depth = gpu.texture(&TextureDesc::depth(16, 16));
+    let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 0.0, 2.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(16, 16));
+    let mut list = DrawList::new();
+    list.draw(&mesh, &mat, Mat4::IDENTITY);
+
+    // Reload flat_mod to green
+    lib.add("flat_mod", "fn surface(in: SurfaceIn) -> Surface { var s = surface_of(in); s.color = vec3f(0.0, 1.0, 0.0); return s; }");
+    assert(renderer.reload(&gpu, &mut lib).unwrap() > 0);
+
+    renderer.begin(&gpu, 0.0);
+    let encoder = gpu.encoder("r_reload");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth(
+            [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(),
+            DepthAttachment::clear(depth.view()),
+        ));
+        renderer.draw_solid(&gpu, &pass, Target::of(target.view(), Some(depth.view())), &view, &list);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let px = gpu.read_texture(&target, 0, 0).unwrap();
+    let mid = (8 * 16 + 8) * 4;
+    assert_eq(px[mid], 0);
+    assert(px[mid + 1] > 200);
+    assert_eq(gpu.error_count(), 0);
+}

@@ -1,0 +1,171 @@
+// An editor's helpers without a window: the timeline of bars driven by the pointer, and a
+// sprite scene drawn into a preview shown in a tool window. `show`, `at`, `near` and
+// `window` are imgui_test.ebe's.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{ColorAttachment, Filter, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::sprite::{Scene2d, Sprite, View2d};
+use ebegine_imgui::{Imgui, Preview};
+use gfx_core::Color;
+use imgui;
+use imgui::{Timeline, TimelineBar};
+
+#[test]
+fn the_timeline_moves_stretches_adds_and_zooms_with_the_pointer() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+    let io = imgui::io();
+    // one pixel a unit, the content of the window from 28, 47; the ruler is 19 high and the
+    // lanes 22: A is from 38 to 98 and 66 to 88, B from 68 to 118 and 88 to 110
+    let mut bars: Vec<TimelineBar> = Vec::new();
+    bars.push(TimelineBar::new(0, 10.0, 60.0, imgui::rgba(200, 60, 40, 255), "A"));
+    bars.push(TimelineBar::new(1, 40.0, 50.0, imgui::rgba(40, 60, 200, 255), "B"));
+    let mut timeline = Timeline::new(1.0);
+    let mut changes = 0;
+    let mut releases = 0;
+    let mut selected_at_4 = false;
+    let mut added: Option<(f32, i32)> = None;
+    let mut fill = (0u8, 0u8, 0u8);
+    let mut outline = (0u8, 0u8, 0u8);
+    let mut under_pointer = 0.0f32;
+    for frame in 0..24 {
+        match frame {
+            // the middle of A: dragged 20 to the right
+            2 => io.add_mouse_pos_event(60.0, 77.0),
+            3 => io.add_mouse_button_event(0, true),
+            4 => io.add_mouse_pos_event(80.0, 77.0),
+            5 => io.add_mouse_button_event(0, false),
+            // B's right end, stretched 21 and snapped to tens
+            6 => {
+                timeline.snap = 10.0;
+                io.add_mouse_pos_event(116.0, 99.0);
+            }
+            7 => io.add_mouse_button_event(0, true),
+            8 => io.add_mouse_pos_event(137.0, 99.0),
+            9 => io.add_mouse_button_event(0, false),
+            // a double click where there is no bar
+            10 => io.add_mouse_pos_event(181.0, 77.0),
+            11 => io.add_mouse_button_event(0, true),
+            12 => io.add_mouse_button_event(0, false),
+            13 => io.add_mouse_button_event(0, true),
+            14 => io.add_mouse_button_event(0, false),
+            // the wheel zooms about the pointer
+            16 => io.add_mouse_wheel_event(0.0, 1.0),
+            _ => {}
+        }
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        if window("Waves") {
+            let r = timeline.show("waves", bars.as_slice(), imgui::vec2(180.0, 0.0));
+            match r.changed {
+                Some((i, start, length, lane)) => {
+                    bars[i].start = start;
+                    bars[i].length = length;
+                    bars[i].lane = lane;
+                    changes += 1;
+                }
+                None => {}
+            }
+            if r.released {
+                releases += 1;
+            }
+            if frame == 4 {
+                selected_at_4 = r.selection_changed || timeline.selected.is_some();
+            }
+            if r.added.is_some() {
+                added = r.added;
+            }
+            if frame == 15 {
+                under_pointer = r.hovered.unwrap();
+            }
+        }
+        imgui::end();
+        let texels = show(&gpu, &mut tools, &target);
+        if frame == 1 {
+            fill = at(texels.as_slice(), 60, 77);
+        }
+        if frame == 5 {
+            // A is selected and moved: its outline is white
+            outline = at(texels.as_slice(), 58, 77);
+        }
+    }
+    assert(near(fill, (200, 60, 40), 2));
+    assert(selected_at_4);
+    assert(outline.0 > 220 && outline.1 > 220 && outline.2 > 220);
+    assert_eq(bars[0].start, 30.0);
+    assert_eq(bars[0].length, 60.0);
+    assert_eq(bars[0].lane, 0);
+    // the end at 90 + 21 is snapped to 110
+    assert_eq(bars[1].start, 40.0);
+    assert_eq(bars[1].length, 70.0);
+    assert_eq(changes, 2);
+    assert_eq(releases, 2);
+    // 181 is 153 from the left: 150 snapped
+    assert(added.is_some());
+    assert_eq(added.unwrap()._0, 150.0);
+    assert_eq(added.unwrap()._1, 0);
+    assert(timeline.selected.is_none());
+    assert_eq(timeline.zoom, 1.25);
+    assert((timeline.time_at(181.0) - under_pointer).abs() < 0.01);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn spans_are_packed_into_lanes_where_they_do_not_overlap() {
+    let spans = [(0.0f32, 100.0f32), (50.0, 100.0), (100.0, 20.0), (60.0, 10.0), (200.0, 5.0)];
+    let lanes = imgui::pack_lanes(spans.as_slice());
+    assert_eq(lanes.len(), 5);
+    assert_eq(lanes[0], 0);
+    assert_eq(lanes[1], 1);
+    assert_eq(lanes[3], 2);
+    assert_eq(lanes[2], 0);
+    assert_eq(lanes[4], 0);
+}
+
+#[test]
+fn a_scene_drawn_into_a_preview_is_shown_in_a_window() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+    let mut preview = Preview::new(Format::Rgba8, Filter::Nearest);
+    let mut scene = Scene2d::new(&gpu, Format::Rgba8, 1).unwrap();
+    assert(!preview.is_ready());
+    assert(preview.resize(&gpu, &mut tools, 32, 16));
+    assert(!preview.resize(&gpu, &mut tools, 32, 16));
+    assert_eq((preview.width(), preview.height()), (32, 16));
+    // ImGui's font is made in the first frame
+    assert_eq(tools.texture_count(), 1);
+    let mut texels: Vec<u8> = Vec::new();
+    for _ in 0..2 {
+        // the left half red, the right half green
+        scene.begin(&gpu, 32, 16, View2d::pixels(32, 16), 0.0);
+        let white = scene.white();
+        scene.add(Sprite::new(white, Vec2::new(0.0, 0.0), Vec2::new(16.0, 16.0)).anchored(Vec2::new(0.0, 0.0)).tinted(Color::rgb(255, 0, 0)));
+        scene.add(Sprite::new(white, Vec2::new(16.0, 0.0), Vec2::new(16.0, 16.0)).anchored(Vec2::new(0.0, 0.0)).tinted(Color::rgb(0, 255, 0)));
+        let encoder = gpu.encoder("preview");
+        {
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(preview.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+            scene.draw(&gpu, &pass);
+            pass.end();
+        }
+        gpu.submit(encoder);
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        if window("Map") {
+            // at 28, 47
+            preview.show(imgui::vec2(64.0, 32.0));
+        }
+        imgui::end();
+        texels = show(&gpu, &mut tools, &target);
+    }
+    assert_eq(at(texels.as_slice(), 40, 60), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 80, 60), (0, 255, 0));
+    // a new size makes the texture again, in the same slot
+    let before = preview.image().unwrap().id();
+    assert(preview.resize(&gpu, &mut tools, 40, 20));
+    assert_eq(tools.texture_count(), 2);
+    assert_eq(preview.image().unwrap().id(), before);
+    preview.release(&mut tools);
+    assert_eq(tools.texture_count(), 1);
+    assert(!preview.is_ready());
+    assert_eq(gpu.error_count(), 0);
+}

@@ -466,13 +466,40 @@ impl<K, V> Map<K, V> {
 }
 
 impl<K: Clone, V: Clone> Clone for Map<K, V> {
+    /// A copy with the same slots and seed: each entry is cloned into the place it has here,
+    /// so the copy takes three allocations, not the map's growth over again.
     fn clone(&self) -> Map<K, V> {
-        let mut out = Map::new();
+        if self.cap == 0 {
+            return Map::new();
+        }
+        let cap = self.cap;
+        let mut out: Map<K, V> = Map::new();
+        unchecked {
+            out.keys = alloc::<K>(cap);
+            out.values = alloc::<V>(cap);
+            out.states = alloc::<u8>(cap);
+        }
+        out.cap = cap;
+        out.seed = self.seed;
         let mut i = 0;
-        while i < self.cap {
+        while i < cap {
+            unchecked {
+                let state = self.states.add(i).read();
+                // empty until its entry is written, so a clone that panics leaves a map that
+                // can be dropped
+                out.states.add(i).write(if state == 1 { 0 } else { state });
+            }
+            i += 1;
+        }
+        out.used = self.used;
+        i = 0;
+        while i < cap {
             unchecked {
                 if self.states.add(i).read() == 1 {
-                    out.insert((*self.keys.add(i)).clone(), (*self.values.add(i)).clone());
+                    out.keys.add(i).write((*self.keys.add(i)).clone());
+                    out.values.add(i).write((*self.values.add(i)).clone());
+                    out.states.add(i).write(1);
+                    out.len += 1;
                 }
             }
             i += 1;

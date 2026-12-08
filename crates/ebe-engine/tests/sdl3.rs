@@ -199,18 +199,20 @@ fn dump_api() {
         dump::Library {
             includes: &["SDL3/SDL.h", "SDL3/SDL_main.h", "SDL3/SDL_vulkan.h"],
             search: vec![sdl_include.clone()],
-            headers: sdl_include.join("SDL3"),
+            headers: vec![sdl_include.join("SDL3")],
             prefixes: &["SDL_", "SDLK_"],
             platform: PLATFORM_MACROS,
             prologue: SDL_PROLOGUE,
             marker: "SDLCALL ",
+            init_marker: "",
         },
     )];
     for (package, include, includes, prefixes) in satellites {
         let own = repo(&format!("vendor/{package}/native/{include}"));
-        let headers = own.join(includes[0].split('/').next().unwrap());
+        let headers = vec![own.join(includes[0].split('/').next().unwrap())];
         let search = vec![own, sdl_include.clone()];
-        let lib = dump::Library { includes, search, headers, prefixes, platform: &[], prologue: SDL_PROLOGUE, marker: "SDLCALL " };
+        let lib =
+            dump::Library { includes, search, headers, prefixes, platform: &[], prologue: SDL_PROLOGUE, marker: "SDLCALL ", init_marker: "" };
         jobs.push((package, lib));
     }
     for (package, lib) in jobs {
@@ -337,6 +339,59 @@ fn the_manifests_list_sources_that_exist() {
             count += 1;
         }
         assert!(count >= 4, "{package}: {count} sources");
+    }
+}
+
+/// The driver macros are features of `sdl3`, not unconditional defines of the committed
+/// configuration headers: a build that turns a driver off must leave it out.
+#[test]
+fn driver_macros_are_features_of_sdl3() {
+    let manifest: ebe_engine::Manifest = toml::from_str(&read("vendor/sdl3/ebe.toml")).unwrap();
+    fn collect(native: &ebe_engine::Native, named: &mut Vec<String>) {
+        named.extend(native.feature_defines.keys().cloned());
+        for section in [
+            &native.macos,
+            &native.linux,
+            &native.windows,
+            &native.desktop,
+            &native.emscripten,
+            &native.apple,
+            &native.ios,
+            &native.android,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect(section, named);
+        }
+    }
+    let mut named = Vec::new();
+    collect(manifest.native.as_ref().unwrap(), &mut named);
+    assert!(named.len() >= 20, "{} drivers", named.len());
+    for name in named {
+        assert!(manifest.features.contains_key(&name), "feature `{name}` has defines but is not declared");
+    }
+    // iOS' BLE gamepad backend is a feature: neither macro may be unconditional in the header.
+    let ios = manifest.native.as_ref().unwrap().ios.as_ref().unwrap();
+    assert_eq!(ios.feature_defines.get("bluetooth"), Some(&vec!["SDL_JOYSTICK_HIDAPI=1".to_string()]));
+    assert_eq!(ios.feature_defines_off.get("bluetooth"), Some(&vec!["SDL_HIDAPI_DISABLED=1".to_string()]));
+    assert_eq!(ios.feature_frameworks.get("bluetooth"), Some(&vec!["CoreBluetooth".to_string()]));
+    assert!(manifest.features.contains_key("bluetooth"), "the iOS bluetooth feature must be declared");
+    let ios_header = read("vendor/sdl3/native/config/ios/SDL_build_config.h");
+    assert!(
+        !ios_header.lines().any(|l| l.starts_with("#define SDL_JOYSTICK_HIDAPI")
+            || l.starts_with("#define SDL_HIDAPI_DISABLED")
+            || l.starts_with("/* #undef SDL_HIDAPI_DISABLED */")),
+        "ios: a HIDAPI macro is still set by the configuration header"
+    );
+    for os in ["linux", "macos", "ios", "android", "emscripten"] {
+        let header = read(&format!("vendor/sdl3/native/config/{os}/SDL_build_config.h"));
+        assert!(
+            !header.lines().any(|l| l.starts_with("#define SDL_VIDEO_DRIVER_")
+                || l.starts_with("#define SDL_AUDIO_DRIVER_")
+                || l.starts_with("#define SDL_CAMERA_DRIVER_")),
+            "{os}: a driver is still defined unconditionally"
+        );
     }
 }
 
@@ -470,7 +525,7 @@ fn the_packages_work_without_a_display() {
     let ws = common::Workspace::with_manifest(&manifest("headless", &packages), &[("src/main.ebe", HEADLESS)]);
     let scratch = std::env::temp_dir().join(format!("ebe-sdl-headless-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let font = repo("examples/sketch/assets/DroidSans.ttf");
+    let font = repo("vendor/imgui_sdl3/examples/sketch/assets/DroidSans.ttf");
     let out = common::run_workspace_with(&ws, &[scratch.to_str().unwrap(), font.to_str().unwrap()], "");
     let _ = std::fs::remove_dir_all(&scratch);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);

@@ -1,0 +1,165 @@
+//! Bakes a picture (PNG, JPEG, ...) into a texture for the GPU with vendor/texenc:
+//!
+//!     ebe run --example bake -- albedo.png albedo.ktx2
+//!     ebe run --example bake -- --kind normal road_normal.png road_normal.ktx2
+//!     ebe run --example bake -- --kind cutout --cutoff 0.4 leaves.png leaves.ktx2
+//!     ebe run --example bake -- --quality fastest --zstd 3 --check mud.png mud.ktx2
+//!     ebe run --example bake -- --gpu phone albedo.png albedo.ktx2
+//!     ebe run --example bake -- photo.jpg photo.png
+//!
+//! A `.ktx2` output gets the blocks of its kind (BC7 sRGB for colour, BC7 for data, BC5 for
+//! normals; with `--gpu phone` ASTC 4 by 4, sRGB for colour), every mip level and Zstandard
+//! supercompression; a `.png` output gets the picture as it is. It prints how long each step took and, with --check, how close the
+//! first level's blocks are to the picture.
+
+use core::cli;
+use core::fs;
+use core::path::PathBuf;
+use core::process::ExitCode;
+use core::time::Instant;
+use gfx_core::Image;
+use texenc;
+use texenc::{Format, MipKind, Options, Quality};
+
+/// Bake a picture into a KTX2 texture or a PNG file.
+#[reflect]
+#[version("0.1.0")]
+struct Args {
+    /// What the picture is: colour, data, normal or cutout (alpha-tested colour)
+    #[short("k")]
+    #[default("color")]
+    kind: Kind,
+    /// The alpha a cutout's test passes at, which its mips keep as much of
+    #[default("0.5")]
+    cutoff: f32,
+    /// The GPUs it is for: desktop (BC formats) or phone (ASTC 4 by 4)
+    #[short("g")]
+    #[default("desktop")]
+    gpu: Family,
+    /// How hard BC7 and ASTC blocks are searched
+    #[short("q")]
+    #[default("slow")]
+    quality: Speed,
+    /// The Zstandard level of the supercompression; 0 to store the levels as they are
+    #[default("19")]
+    zstd: i32,
+    /// Only the first level, no mips
+    no_mips: bool,
+    /// Decode the first level's blocks and say how close they are to the picture
+    check: bool,
+    /// The picture to read
+    #[positional]
+    input: PathBuf,
+    /// Where to write it: a .ktx2 or .png file
+    #[positional]
+    output: PathBuf,
+}
+
+#[reflect]
+enum Kind {
+    Color,
+    Data,
+    Normal,
+    Cutout,
+}
+
+#[reflect]
+enum Family {
+    Desktop,
+    Phone,
+}
+
+#[reflect]
+enum Speed {
+    Fastest,
+    Fast,
+    Default,
+    Slow,
+    Slowest,
+}
+
+fn options_of(args: &Args) -> Options {
+    let phone = match args.gpu {
+        Family::Phone => true,
+        Family::Desktop => false,
+    };
+    let color = if phone { Options::color_astc() } else { Options::color() };
+    let base = match args.kind {
+        Kind::Color => color,
+        Kind::Data => if phone { Options::data_astc() } else { Options::data() },
+        // phones do not read BC5: a normal map keeps its three channels in linear ASTC
+        Kind::Normal => if phone { Options::data_astc().with_mips(Some(MipKind::Normal)) } else { Options::normal() },
+        Kind::Cutout => color.with_mips(Some(MipKind::Coverage(args.cutoff))),
+    };
+    let quality = match args.quality {
+        Speed::Fastest => Quality::Fastest,
+        Speed::Fast => Quality::Fast,
+        Speed::Default => Quality::Default,
+        Speed::Slow => Quality::Slow,
+        Speed::Slowest => Quality::Slowest,
+    };
+    let zstd = if args.zstd > 0 { Some(args.zstd) } else { None };
+    let mips = if args.no_mips { None } else { base.mips };
+    base.with_quality(quality).with_zstd(zstd).with_mips(mips)
+}
+
+// the peak signal-to-noise ratio of the first level's blocks against the picture, over the
+// channels the format keeps
+fn closeness(options: &Options, width: u32, height: u32, rgba: [u8]) -> Result<f64, String> {
+    let blocks = texenc::encode_level(options.format, width, height, rgba, options.quality);
+    let (back, channels) = match options.format {
+        Format::Bc5 => (texenc::decode_bc5(width, height, blocks.as_slice())?, 2),
+        Format::Bc4 => (texenc::decode_bc4(width, height, blocks.as_slice())?, 1),
+        Format::Bc7 | Format::Bc7Srgb => (texenc::decode_bc7(width, height, blocks.as_slice())?, 4),
+        Format::Astc4x4 | Format::Astc4x4Srgb => (texenc::decode_astc(width, height, blocks.as_slice(), options.format.is_srgb())?, 4),
+        _ => return Ok(99.0),
+    };
+    let mut sum = 0.0f64;
+    let mut n = 0.0f64;
+    for i in 0..rgba.len() {
+        if i % 4 < channels {
+            let d = rgba[i] as f64 - back[i] as f64;
+            sum += d * d;
+            n += 1.0;
+        }
+    }
+    Ok(if sum == 0.0 { 99.0 } else { 10.0 * (255.0 * 255.0 / (sum / n)).log10() })
+}
+
+fn run(args: Args) -> Result<(), String> {
+    let input = String::from(args.input.as_str());
+    let bytes = fs::read(input.as_str()).map_err(|e| format("{}: {}", input, e))?;
+    let started = Instant::now();
+    let image = Image::decode(bytes.as_slice())?;
+    let (width, height) = (image.width as u32, image.height as u32);
+    println("read {} by {} in {:.0} ms", width, height, started.elapsed().as_secs_f64() * 1000.0);
+    let output = String::from(args.output.as_str());
+    let out = output.as_str();
+    let started = Instant::now();
+    let file = if out.ends_with(".png") {
+        texenc::png_of(width, height, image.pixels.as_slice(), 6)
+    } else if out.ends_with(".ktx2") {
+        let options = options_of(&args);
+        if args.check {
+            println("first level: {:.2} dB", closeness(&options, width, height, image.pixels.as_slice())?);
+        }
+        texenc::encode_ktx2(width, height, image.pixels.as_slice(), &options)?
+    } else {
+        return Err(format("{}: write a .ktx2 or a .png file", out));
+    };
+    println("made {} bytes in {:.0} ms", file.len(), started.elapsed().as_secs_f64() * 1000.0);
+    let name = output.clone();
+    fs::write(out, file.as_slice()).map_err(|e| format("{}: {}", name, e))?;
+    Ok(())
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    let args: Args = cli::parse_or_exit(args.as_slice());
+    match run(args) {
+        Ok(_) => ExitCode::new(0),
+        Err(e) => {
+            eprintln("texture-bake: {}", e);
+            ExitCode::new(1)
+        }
+    }
+}

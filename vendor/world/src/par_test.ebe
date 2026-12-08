@@ -1,0 +1,324 @@
+// Tests of declared system access, ambiguities, parallel queries and the parallel executor.
+
+use core::sync::{Arc, Atomic};
+use core::thread::Pool;
+
+#[copy]
+struct Pa { v: i64 }
+#[copy]
+struct Pb { v: i64 }
+#[copy]
+struct Pc { v: i64 }
+struct Pdone {}
+struct Pnote { n: i64 }
+
+fn par_world(n: i64) -> World {
+    let mut w = World::new();
+    for i in 0..n {
+        let e = w.spawn_with((Pa { v: i }, Pb { v: 2 }));
+        if i % 3 == 0 {
+            w.insert(e, Pc { v: 1 });
+        }
+    }
+    w
+}
+
+fn sum_a(w: &mut World) -> i64 {
+    let mut total = 0i64;
+    let sum = &mut total;
+    Query::<Read<Pa>>::new().for_each(w, |_w, _e, a| {
+        *sum += a.v;
+    });
+    total
+}
+
+#[test]
+fn parallel_queries_match_their_sequential_runs() {
+    let pool = Pool::new(3);
+    let mut w = par_world(5000);
+    let hits: Atomic<i64> = Atomic::new(0);
+    let count = &hits;
+    Query::<(Write<Pa>, Read<Pb>)>::new().par_for_each(&mut w, &pool, |par, e, row| {
+        let (a, b) = row;
+        a.v = a.v * b.v + 1;
+        if a.v % 7 == 0 {
+            count.fetch_add(1);
+            par.defer_insert(e, Pdone {});
+            par.send(Pnote { n: a.v });
+        }
+    });
+    w.apply_deferred();
+    let mut sequential = par_world(5000);
+    Query::<(Write<Pa>, Read<Pb>)>::new().for_each(&mut sequential, |_w, _e, row| {
+        let (a, b) = row;
+        a.v = a.v * b.v + 1;
+    });
+    assert_eq(sum_a(&mut w), sum_a(&mut sequential));
+    assert_eq(w.count::<Pdone>() as i64, hits.load());
+    // messages arrive in row order, whatever thread made them
+    let mut cursor = Cursor::new();
+    let mut last = -1i64;
+    let mut n = 0i64;
+    for note in w.read::<Pnote>(&mut cursor) {
+        assert(note.n > last);
+        last = note.n;
+        n += 1;
+    }
+    assert_eq(n, hits.load());
+}
+
+#[test]
+fn parallel_writes_are_seen_as_changes() {
+    let pool = Pool::new(2);
+    let mut w = par_world(2000);
+    w.begin_system(w.change_tick());
+    Query::<Write<Pa>>::new().with::<Pc>().par_for_each(&mut w, &pool, |_par, _e, a| {
+        a.v += 1;
+    });
+    w.begin_system(w.change_tick() - 1);
+    assert_eq(Query::<Read<Pa>>::new().changed::<Pa>().count(&w), w.count::<Pc>());
+}
+
+#[test(panics = "without declaring it")]
+fn a_parallel_query_reads_only_what_it_declares() {
+    let pool = Pool::new(2);
+    let mut w = par_world(10);
+    Query::<Write<Pa>>::new().par_for_each(&mut w, &pool, |par, e, a| {
+        a.v += par.component::<Pb>(e).map(|b| b.v).unwrap_or(0);
+    });
+}
+
+#[test]
+fn a_parallel_query_reads_what_it_declares() {
+    let pool = Pool::new(2);
+    let mut w = par_world(600);
+    let before = sum_a(&mut w);
+    let reads = [type_id::<Pb>()];
+    Query::<Write<Pa>>::new().par_for_each_reading(&mut w, &pool, reads.as_slice(), |par, e, a| {
+        a.v += par.component::<Pb>(e).map(|b| b.v).unwrap_or(0);
+    });
+    assert_eq(sum_a(&mut w), before + 2 * 600);
+}
+
+fn add_b(w: &mut World) {
+    Query::<(Write<Pa>, Read<Pb>)>::new().for_each(w, |_w, _e, row| {
+        let (a, b) = row;
+        a.v += b.v;
+    });
+}
+
+#[test]
+fn declared_systems_touch_only_what_they_declare() {
+    let mut s = Schedule::new();
+    s.add("add", add_b).writes::<Pa>().reads::<Pb>();
+    let mut w = par_world(4);
+    s.run(&mut w);
+    assert_eq(sum_a(&mut w), 6 + 8);
+}
+
+#[test(panics = "reads `Pb` without declaring it")]
+fn an_undeclared_read_panics() {
+    let mut s = Schedule::new();
+    s.add("add", add_b).writes::<Pa>();
+    let mut w = par_world(4);
+    s.run(&mut w);
+}
+
+#[test]
+fn hooks_answer_to_no_system_declaration() {
+    let mut s = Schedule::new();
+    s.add("mark", |w: &mut World| {
+        let e = w.spawn();
+        w.insert(e, Pdone {});
+    }).reads::<Pdone>();
+    let mut w = par_world(2);
+    w.on_add::<Pdone>(|w: &mut World, _e: Entity| {
+        // reads what the system did not declare
+        let _ = Query::<Read<Pb>>::new().count(w);
+        w.insert_resource(1u8);
+    });
+    s.run(&mut w);
+    assert(w.has_resource::<u8>());
+}
+
+#[test]
+fn query_systems_say_what_they_touch_and_ambiguities_are_found() {
+    let mut s = Schedule::new();
+    s.add_query("move", Query::<(Write<Pa>, Read<Pb>)>::new(), |_w, _e, row| {
+        let (a, b) = row;
+        a.v += b.v;
+    });
+    s.add_query("read a", Query::<Read<Pa>>::new(), |_w, _e, _a| {});
+    s.add_query("scale b", Query::<Write<Pb>>::new(), |_w, _e, b| {
+        b.v *= 1;
+    });
+    s.add_query("read c", Query::<Read<Pc>>::new(), |_w, _e, _c| {});
+    s.add("unknown", |_w: &mut World| {});
+    let found = s.ambiguities();
+    let mut pairs: Vec<String> = Vec::new();
+    for a in &found {
+        pairs.push(format("{}|{}|{}", a.first, a.second, a.conflicts.len()));
+    }
+    assert_eq(format("{:?}", pairs.as_slice()), "[\"move|read a|1\", \"move|scale b|1\"]");
+    // an order settles it
+    s.system("read a").unwrap().after("move");
+    s.system("scale b").unwrap().before("move");
+    assert_eq(s.ambiguities().len(), 0);
+    let mut w = par_world(3);
+    s.run(&mut w);
+    assert_eq(sum_a(&mut w), 3 + 6);
+}
+
+#[test]
+fn parallel_systems_run_side_by_side_with_the_same_outcome() {
+    let make = |pool: Option<Arc<Pool>>| -> World {
+        let mut s = Schedule::new();
+        s.set_pool(pool);
+        s.add_par("a", Query::<(Write<Pa>, Read<Pb>)>::new(), |par, e, row| {
+            let (a, b) = row;
+            a.v += b.v;
+            if a.v % 5 == 0 {
+                par.send(Pnote { n: a.v });
+            }
+            let _ = e;
+        });
+        s.add_par("c", Query::<Write<Pc>>::new(), |par, e, c| {
+            c.v += 1;
+            if c.v > 2 {
+                par.defer_remove::<Pc>(e);
+            }
+        });
+        s.add_par("read b", Query::<Read<Pb>>::new(), |par, _e, b| {
+            if b.v < 0 {
+                par.send(Pnote { n: -1 });
+            }
+        });
+        let mut w = par_world(3000);
+        s.run(&mut w);
+        s.run(&mut w);
+        s.run(&mut w);
+        w
+    };
+    let mut alone = make(None);
+    let mut together = make(Some(Arc::new(Pool::new(3))));
+    assert_eq(sum_a(&mut alone), sum_a(&mut together));
+    assert_eq(alone.count::<Pc>(), together.count::<Pc>());
+    assert_eq(together.count::<Pc>(), 0);
+    let mut a = Cursor::new();
+    let mut b = Cursor::new();
+    let first: Vec<i64> = alone.read::<Pnote>(&mut a).map(|n| n.n).collect();
+    let second: Vec<i64> = together.read::<Pnote>(&mut b).map(|n| n.n).collect();
+    assert_eq(first.len(), second.len());
+    assert(first == second);
+}
+
+#[test]
+fn systems_can_be_removed() {
+    let mut s = Schedule::new();
+    s.add("one", |w: &mut World| {
+        *w.resource_mut::<i32>() += 1;
+    });
+    s.add("ten", |w: &mut World| {
+        *w.resource_mut::<i32>() += 10;
+    }).after("one");
+    let mut w = World::new();
+    w.insert_resource(0i32);
+    s.run(&mut w);
+    assert(s.remove("one"));
+    assert(!s.remove("one"));
+    s.run(&mut w);
+    assert_eq(*w.resource::<i32>(), 21);
+    assert_eq(s.len(), 1);
+}
+
+#[test]
+fn deferred_changes_can_wait_for_the_end_of_the_run() {
+    let mut s = Schedule::new();
+    s.set_deferred_at_end(true);
+    s.add("spawn", |w: &mut World| {
+        w.defer_change(|w: &mut World| {
+            w.spawn();
+        });
+    });
+    s.add("look", |w: &mut World| {
+        let n = w.len();
+        w.insert_resource(n);
+    });
+    let mut w = World::new();
+    s.run(&mut w);
+    assert_eq(*w.resource::<usize>(), 0);
+    assert_eq(w.len(), 1);
+}
+
+#[test]
+fn stats_describe_what_the_world_holds() {
+    let mut w = par_world(30);
+    w.group::<(Pa, Pb)>();
+    w.on_add::<Pc>(|_w: &mut World, _e: Entity| {});
+    w.observe(|_w: &mut World, _n: &On<Pnote>| {});
+    let parent = w.spawn();
+    let child = w.spawn();
+    w.set_parent(child, parent);
+    w.defer_despawn(child);
+    let stats = w.stats();
+    assert_eq(stats.entities, 32);
+    assert_eq(stats.tables[0].len, 30);
+    assert(stats.tables[0].grouped && stats.bytes > 0);
+    assert_eq(stats.observers, 1);
+    assert_eq(stats.hooked_types, 1);
+    assert_eq(stats.groups.len(), 1);
+    assert_eq(stats.groups[0]._1, 30);
+    assert_eq(stats.relationships, 1);
+    assert_eq(stats.deferred, 1);
+    let pc = stats.tables.iter().find(|t| t.id == type_id::<Pc>()).unwrap();
+    assert(pc.hooked && pc.len == 10);
+    assert(stats.tables.iter().any(|t| t.relationship));
+}
+
+#[test(panics = "in system `nested`")]
+fn a_conflict_names_the_system() {
+    let mut s = Schedule::new();
+    s.add("nested", |w: &mut World| {
+        Query::<Write<Pa>>::new().for_each(w, |qw, e, _a| {
+            qw.with_component::<Pa, ()>(e, |_a| {});
+        });
+    });
+    let mut w = par_world(2);
+    s.run(&mut w);
+}
+
+#[test]
+fn a_runner_runs_parallel_systems_on_its_threads() {
+    let mut game = Runner::new();
+    game.set_threads(2);
+    for i in 0..1000i64 {
+        game.world.spawn_with((Pa { v: i }, Pb { v: 1 }));
+    }
+    game.schedule(Stage::Update).add_par("step", Query::<(Write<Pa>, Read<Pb>)>::new(), |_par, _e, row| {
+        let (a, b) = row;
+        a.v += b.v;
+    });
+    game.update_by(0.0);
+    game.update_by(0.0);
+    assert_eq(sum_a(&mut game.world), 999 * 1000 / 2 + 2000);
+}
+
+struct PLocal { v: i64 }
+struct PGlobal { v: i64 }
+
+#[test]
+fn propagation_runs_in_a_system_that_says_what_it_touches() {
+    let mut s = Schedule::new();
+    s.add("carry", |w: &mut World| {
+        propagate::<PLocal, PGlobal>(w, |l: &PLocal| PGlobal { v: l.v }, |p: &PGlobal, l: &PLocal| PGlobal { v: p.v + l.v });
+    }).reads::<PLocal>().writes::<PGlobal>();
+    let mut w = World::new();
+    let a = w.spawn();
+    w.insert(a, PLocal { v: 1 });
+    let b = w.spawn();
+    w.insert(b, PLocal { v: 2 });
+    w.set_parent(b, a);
+    s.run(&mut w);
+    s.run(&mut w);
+    assert_eq(w.component::<PGlobal>(b).unwrap().v, 3);
+}

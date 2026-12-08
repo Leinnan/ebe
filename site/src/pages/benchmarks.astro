@@ -1,0 +1,618 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import {
+  formatDurationMs,
+  formatLines,
+  formatSpeedup,
+  loadBenchmarks,
+} from '../lib/benchmarks';
+import { GITHUB_TREE_BASE, REPO_URL, absoluteUrl, withBase } from '../lib/url';
+
+const bundle = loadBenchmarks();
+const description =
+  'Interactive compile-time and runtime benchmarks for Ebe vs Cargo/Rust across 10 projects from 5 to 234,000 lines, plus LSP and hot-reload timings.';
+const pageUrl = absoluteUrl('/benchmarks/');
+const maxRuntimeMs = Math.max(...bundle.runtime.map((r) => Math.max(r.craneliftMs, r.llvmMs, r.rustMs)), 1);
+
+const jsonLd = [
+  {
+    '@context': 'https://schema.org',
+    '@type': 'Dataset',
+    name: 'Ebe Compiler & Runtime Benchmarks',
+    description,
+    url: pageUrl,
+    creator: { '@type': 'Organization', name: 'Ebe', url: REPO_URL },
+  },
+  {
+    '@context': 'https://schema.org',
+    '@type': 'BreadcrumbList',
+    itemListElement: [
+      { '@type': 'ListItem', position: 1, name: 'Ebe', item: absoluteUrl('/') },
+      { '@type': 'ListItem', position: 2, name: 'Benchmarks', item: pageUrl },
+    ],
+  },
+];
+---
+
+<BaseLayout title="Benchmarks — Ebe vs Cargo & Rust" description={description} jsonLd={jsonLd}>
+  <article data-pagefind-body>
+    <span data-pagefind-filter="section:Guide" hidden></span>
+
+    <header class="page-hero">
+      <div class="container">
+        <span class="section-kicker">Reproducible Measurements</span>
+        <h1 class="page-hero-title">Compiler &amp; runtime benchmarks</h1>
+        <p class="page-hero-lead">
+          Same projects written in Ebe and Rust, from 5 lines to 233,589 lines, timed end-to-end with
+          <code>ebe-bench</code>. Built directly from the raw JSON runs in <code>benchmarks/results/</code>.
+        </p>
+
+        <dl class="summary-strip" aria-label="Headline benchmark numbers">
+          {bundle.heroMetrics.map((m) => (
+            <div class="summary-tile">
+              <dt>{m.label}</dt>
+              <dd class="summary-val tabular">{m.value}</dd>
+              <dd class="summary-sub">{m.detail}</dd>
+              <dd class="summary-pill"><span class="speedup-badge">{m.badge}</span></dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </header>
+
+    <section class="page-section" aria-labelledby="compile-explorer-title">
+      <div class="container">
+        <div class="explorer-head">
+          <header class="section-header explorer-header">
+            <span class="section-kicker">Compile Speed</span>
+            <h2 class="section-title" id="compile-explorer-title">Ebe vs Cargo across 10 codebases</h2>
+            <p class="section-lead">
+              Switch scenarios or filter by project size. Every bar shows the median of {bundle.meta.runs} end-to-end command runs.
+            </p>
+          </header>
+
+          <div class="scale-filters" role="group" aria-label="Filter projects by scale" data-scale-filters hidden>
+            <button type="button" class="scale-chip" data-scale="all" aria-pressed="true">All projects (10)</button>
+            <button type="button" class="scale-chip" data-scale="hand" aria-pressed="false">Hand-written (5–1.7k LOC)</button>
+            <button type="button" class="scale-chip" data-scale="large" aria-pressed="false">Large scale (10k–234k LOC)</button>
+          </div>
+        </div>
+
+        <div class="surface-panel explorer-panel" data-tabs>
+          <div class="tab-strip" role="tablist" aria-label="Compilation scenarios">
+            {bundle.scenarios.map((scenario, idx) => (
+              <button
+                type="button"
+                role="tab"
+                id={`bench-tab-${scenario.id}`}
+                aria-controls={`bench-panel-${scenario.id}`}
+                aria-selected={idx === 0}
+                tabindex={idx === 0 ? 0 : -1}
+              >{scenario.shortLabel}</button>
+            ))}
+          </div>
+
+          {bundle.scenarios.map((scenario, idx) => {
+            const maxMs = Math.max(...scenario.rows.map((r) => Math.max(r.ebeMs, r.cargoMs)), 1);
+            return (
+              <div
+                class="explorer-body"
+                role="tabpanel"
+                id={`bench-panel-${scenario.id}`}
+                aria-labelledby={`bench-tab-${scenario.id}`}
+                hidden={idx !== 0}
+              >
+                <div class="scenario-meta">
+                  <div>
+                    <h3>{scenario.label}</h3>
+                    <p>{scenario.subtitle}</p>
+                  </div>
+                  <div class="scenario-legend">
+                    <span><i class="swatch swatch-ebe"></i> <code>{scenario.ebeCommand}</code></span>
+                    <span><i class="swatch swatch-cargo"></i> <code>{scenario.cargoCommand}</code></span>
+                    <span class="mono-tag">run {scenario.sourceDate}</span>
+                  </div>
+                </div>
+
+                <div class="chart-list">
+                  {scenario.rows.map((row) => {
+                    const ebePct = Math.max(1.2, (row.ebeMs / maxMs) * 100);
+                    const cargoPct = Math.max(1.2, (row.cargoMs / maxMs) * 100);
+                    const scaleGroup = !row.generated ? 'hand' : row.lines >= 9000 ? 'large' : 'mid';
+                    return (
+                      <div class="chart-row" data-scale-group={scaleGroup} data-lines={row.lines}>
+                        <div class="chart-proj">
+                          <code>{row.project}</code>
+                          <span class="tabular">
+                            {formatLines(row.lines)} LOC · {row.generated ? 'generated' : 'hand-written'}
+                          </span>
+                        </div>
+                        <div class="chart-bars">
+                          <div class="chart-line">
+                            <span class="chart-track">
+                              <span class="chart-fill chart-fill-ebe" style={`width: ${ebePct.toFixed(1)}%`}></span>
+                            </span>
+                            <span class="chart-num chart-num-ebe tabular">{formatDurationMs(row.ebeMs)}</span>
+                          </div>
+                          <div class="chart-line">
+                            <span class="chart-track">
+                              <span class="chart-fill chart-fill-other" style={`width: ${cargoPct.toFixed(1)}%`}></span>
+                            </span>
+                            <span class="chart-num tabular">{formatDurationMs(row.cargoMs)}</span>
+                          </div>
+                        </div>
+                        <div class="chart-speedup">
+                          <span class="speedup-badge">{formatSpeedup(row.speedup)} faster</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+
+    <section class="page-section page-section-sunken" aria-labelledby="runtime-title">
+      <div class="container">
+        <header class="section-header">
+          <span class="section-kicker">Execution Speed</span>
+          <h2 class="section-title" id="runtime-title">LLVM O3 runtime speed vs Rust</h2>
+          <p class="section-lead">
+            Frame-loop workloads from <code>benchmarks/runtime/</code> comparing Cranelift dev builds,
+            Ebe LLVM O3 (with cross-file inlining), and <code>cargo build --release</code>. Lower is faster.
+          </p>
+        </header>
+
+        <div class="surface-panel runtime-panel">
+          <div class="runtime-legend">
+            <span><i class="swatch swatch-ebe"></i> Ebe (LLVM O3)</span>
+            <span><i class="swatch swatch-cargo"></i> Rust (--release)</span>
+            <span><i class="swatch swatch-cranelift"></i> Ebe (Cranelift --release)</span>
+          </div>
+
+          <div class="runtime-list">
+            {bundle.runtime.map((row) => {
+              const llvmPct = Math.max(2, (row.llvmMs / maxRuntimeMs) * 100);
+              const rustPct = Math.max(2, (row.rustMs / maxRuntimeMs) * 100);
+              const cranePct = Math.max(2, (row.craneliftMs / maxRuntimeMs) * 100);
+              return (
+                <div class="runtime-row">
+                  <div class="chart-proj">
+                    <strong>{row.label}</strong>
+                    <span>{row.detail}</span>
+                  </div>
+                  <div class="chart-bars">
+                    <div class="chart-line">
+                      <span class="chart-track">
+                        <span class="chart-fill chart-fill-ebe" style={`width: ${llvmPct.toFixed(1)}%`}></span>
+                      </span>
+                      <span class="chart-num chart-num-ebe tabular">{formatDurationMs(row.llvmMs)}</span>
+                    </div>
+                    <div class="chart-line">
+                      <span class="chart-track">
+                        <span class="chart-fill chart-fill-other" style={`width: ${rustPct.toFixed(1)}%`}></span>
+                      </span>
+                      <span class="chart-num tabular">{formatDurationMs(row.rustMs)}</span>
+                    </div>
+                    <div class="chart-line">
+                      <span class="chart-track">
+                        <span class="chart-fill chart-fill-cranelift" style={`width: ${cranePct.toFixed(1)}%`}></span>
+                      </span>
+                      <span class="chart-num tabular">{formatDurationMs(row.craneliftMs)}</span>
+                    </div>
+                  </div>
+                  <div class="chart-speedup">
+                    <span class="mono-tag tabular">{row.ratio.toFixed(2)}× Rust</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="page-section" aria-labelledby="editor-latency-title">
+      <div class="container">
+        <div class="two-col">
+          <div>
+            <span class="section-kicker">Warm Daemon</span>
+            <h2 class="section-title" id="editor-latency-title">Editor &amp; hot-reload latency</h2>
+            <p class="section-lead">
+              Measured on <code>gen-game</code> (168,189 lines across 20 packages, shaped like a ported Bevy game).
+            </p>
+            <dl class="editor-grid">
+              {bundle.editorMetrics.map((m) => (
+                <div class="surface-panel editor-card">
+                  <dt>{m.label}</dt>
+                  <dd class="editor-val tabular">{m.value}</dd>
+                  <dd class="editor-detail">{m.detail}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+
+          <aside class="surface-card repro-card">
+            <span class="section-kicker">Reproduce Locally</span>
+            <h3>Hardware &amp; Methodology</h3>
+            <ul class="repro-list">
+              <li><strong>Machine:</strong> {bundle.meta.cpu} ({bundle.meta.cores} cores, {bundle.meta.os})</li>
+              <li><strong>Ebe:</strong> <code>{bundle.meta.ebe}</code></li>
+              <li><strong>Rust:</strong> <code>{bundle.meta.rustc}</code></li>
+              <li><strong>Caveats:</strong> Ebe keeps one warm daemon per workspace while Cargo runs fresh processes; generated projects test structural scaling.</li>
+            </ul>
+
+            <div class="repro-cmd-box">
+              <pre class="surface-code"><code>cargo build --release -p ebe
+cargo run --release -p ebe-bench -- --quick</code></pre>
+            </div>
+
+            <div class="repro-links">
+              <a href={withBase('/docs/benchmarks/')} class="link-chevron">Full written benchmark report →</a>
+              <a href={`${GITHUB_TREE_BASE}/benchmarks`} class="link-chevron" target="_blank" rel="noopener noreferrer">
+                Browse benchmarks/ on GitHub ↗
+              </a>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </article>
+</BaseLayout>
+
+<script>
+  import '../scripts/landing-controls';
+  import '../scripts/benchmarks-page';
+</script>
+
+<style>
+  .summary-strip {
+    margin: var(--space-8) 0 0;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-4);
+  }
+
+  .summary-tile {
+    padding: var(--space-4) var(--space-5);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .summary-tile dt {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+    order: 2;
+  }
+
+  .summary-val {
+    margin: 0;
+    font-size: clamp(1.45rem, 2.3vw, 1.9rem);
+    font-weight: 700;
+    order: 1;
+  }
+
+  .summary-sub {
+    margin: 0;
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+    order: 3;
+  }
+
+  .summary-pill {
+    margin: var(--space-2) 0 0;
+    order: 4;
+  }
+
+  .explorer-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--space-4) var(--space-6);
+    margin-block-end: var(--space-6);
+  }
+
+  .explorer-header {
+    margin-block-end: 0;
+  }
+
+  .scale-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .scale-filters[hidden] {
+    display: none;
+  }
+
+  .scale-chip {
+    min-block-size: 36px;
+    padding: 0 var(--space-3);
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color var(--dur-fast) var(--ease-alpine), color var(--dur-fast) var(--ease-alpine);
+  }
+
+  .scale-chip[aria-pressed='true'] {
+    color: var(--accent);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .explorer-panel {
+    overflow: hidden;
+  }
+
+  .explorer-body {
+    padding: var(--space-6);
+  }
+
+  .explorer-body[hidden] {
+    display: none;
+  }
+
+  .scenario-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+    margin-block-end: var(--space-6);
+  }
+
+  .scenario-meta h3 {
+    margin: 0 0 var(--space-1);
+    font-family: var(--font-display);
+    font-size: var(--text-h3);
+  }
+
+  .scenario-meta p {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  .scenario-legend,
+  .runtime-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .scenario-legend span,
+  .runtime-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    display: inline-block;
+  }
+
+  .swatch-ebe { background: var(--bar-ebe); }
+  .swatch-cargo { background: var(--bar-other); }
+  .swatch-cranelift { background: var(--terra-border); }
+
+  .chart-list,
+  .runtime-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+
+  .chart-row,
+  .runtime-row {
+    display: grid;
+    grid-template-columns: 13.5rem minmax(0, 1fr) 7.5rem;
+    align-items: center;
+    gap: var(--space-4);
+    padding-block: var(--space-2);
+    border-block-end: 1px solid var(--border);
+  }
+
+  .chart-row[hidden] {
+    display: none;
+  }
+
+  .chart-row:last-child,
+  .runtime-row:last-child {
+    border-block-end: 0;
+  }
+
+  .chart-proj {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .chart-proj code,
+  .chart-proj strong {
+    font-size: var(--text-sm);
+    color: var(--text);
+  }
+
+  .chart-proj span {
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+  }
+
+  .chart-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .chart-line {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 5rem;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .chart-track {
+    height: 10px;
+    border-radius: var(--radius-pill);
+    background: var(--bar-track);
+    overflow: hidden;
+    display: block;
+  }
+
+  .chart-fill {
+    display: block;
+    height: 100%;
+    min-width: 10px;
+    border-radius: var(--radius-pill);
+  }
+
+  .chart-fill-ebe { background: var(--bar-ebe); }
+  .chart-fill-other { background: var(--bar-other); }
+  .chart-fill-cranelift { background: var(--terra-border); }
+
+  .chart-num {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    text-align: right;
+  }
+
+  .chart-num-ebe {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .chart-speedup {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .runtime-panel {
+    padding: var(--space-6);
+  }
+
+  .runtime-legend {
+    margin-block-end: var(--space-6);
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.9fr);
+    gap: var(--space-8);
+    align-items: start;
+  }
+
+  .editor-grid {
+    margin: var(--space-6) 0 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-4);
+  }
+
+  .editor-card {
+    padding: var(--space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .editor-card dt {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+    order: 2;
+  }
+
+  .editor-val {
+    margin: 0;
+    font-size: 1.5rem;
+    font-weight: 700;
+    color: var(--accent);
+    order: 1;
+  }
+
+  .editor-detail {
+    margin: 0;
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+    order: 3;
+  }
+
+  .repro-card h3 {
+    margin: 0 0 var(--space-3);
+    font-family: var(--font-display);
+    font-size: var(--text-h3);
+  }
+
+  .repro-list {
+    margin: 0 0 var(--space-4);
+    padding-inline-start: var(--space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  .repro-list strong {
+    color: var(--text);
+  }
+
+  .repro-cmd-box {
+    margin-block-end: var(--space-4);
+  }
+
+  .repro-links {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+  }
+
+  @media (max-width: 960px) {
+    .summary-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .two-col {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 760px) {
+    .chart-row,
+    .runtime-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-2);
+    }
+
+    .chart-speedup {
+      justify-content: flex-start;
+    }
+
+    .summary-strip,
+    .editor-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

@@ -1,0 +1,655 @@
+// Tests of the RON reader and writer.
+
+use core::reflect;
+
+#[reflect]
+struct Inner {
+    a: u8,
+    b: i64,
+}
+
+#[reflect]
+enum Shape {
+    Empty,
+    Circle(f64),
+    Pair(i32, String),
+    Offset((f32, f32, f32)),
+    Rect {
+        w: f32,
+        #[ron(rename = "height")]
+        h: f32,
+    },
+    #[ron(rename = "Dot")]
+    Point,
+}
+
+#[reflect]
+struct Scene {
+    flag: bool,
+    small: i8,
+    wide: u64,
+    ratio: f32,
+    precise: f64,
+    letter: char,
+    #[ron(rename = "title")]
+    name: String,
+    unit: (),
+    inner: Inner,
+    pair: (i32, String),
+    maybe: Option<i16>,
+    nothing: Option<String>,
+    deep: Option<Option<Inner>>,
+    shapes: Vec<Shape>,
+    grid: [u16; 3],
+    ages: Map<String, u8>,
+    by_number: Map<i32, bool>,
+    by_pair: Map<(u8, u8), String>,
+    nested: Vec<Vec<Option<Inner>>>,
+}
+
+fn scene() -> Scene {
+    let mut ages: Map<String, u8> = Map::new();
+    ages.insert(String::from("bob"), 41);
+    ages.insert(String::from("ada"), 36);
+    let mut by_number: Map<i32, bool> = Map::new();
+    by_number.insert(-7, true);
+    by_number.insert(12, false);
+    let mut by_pair: Map<(u8, u8), String> = Map::new();
+    by_pair.insert((1, 2), String::from("one-two"));
+    let mut shapes: Vec<Shape> = Vec::new();
+    shapes.push(Shape::Empty);
+    shapes.push(Shape::Circle(1.5));
+    shapes.push(Shape::Pair(-1, String::from("one")));
+    shapes.push(Shape::Offset((0.7, -0.25, 1.0)));
+    shapes.push(Shape::Rect { w: 2.0, h: 3.25 });
+    shapes.push(Shape::Point);
+    let mut row: Vec<Option<Inner>> = Vec::new();
+    row.push(Some(Inner { a: 1, b: 2 }));
+    row.push(None);
+    let mut nested: Vec<Vec<Option<Inner>>> = Vec::new();
+    nested.push(row);
+    nested.push(Vec::new());
+    Scene {
+        flag: true,
+        small: -128,
+        wide: 18446744073709551615,
+        ratio: 0.1,
+        precise: 0.1,
+        letter: '\'',
+        name: String::from("a \"quoted\"\tname\n"),
+        unit: (),
+        inner: Inner { a: 255, b: -5000000000 },
+        pair: (7, String::from("seven")),
+        maybe: Some(-3),
+        nothing: None,
+        deep: Some(Some(Inner { a: 3, b: 4 })),
+        shapes,
+        grid: [1, 2, 3],
+        ages,
+        by_number,
+        by_pair,
+        nested,
+    }
+}
+
+/// What `scene()` is as compact RON.
+fn scene_ron() -> String {
+    let mut s = String::new();
+    s.push_str("(flag:true,small:-128,wide:18446744073709551615,ratio:0.1,precise:0.1,letter:'\\'',");
+    s.push_str("title:\"a \\\"quoted\\\"\\tname\\n\",unit:(),inner:(a:255,b:-5000000000),pair:(7,\"seven\"),");
+    s.push_str("maybe:Some(-3),nothing:None,deep:Some(Some((a:3,b:4))),");
+    s.push_str("shapes:[Empty,Circle(1.5),Pair(-1,\"one\"),Offset((0.7,-0.25,1.0)),Rect(w:2.0,height:3.25),Dot],");
+    s.push_str("grid:(1,2,3),ages:{\"ada\":36,\"bob\":41},by_number:{-7:true,12:false},by_pair:{(1,2):\"one-two\"},");
+    s.push_str("nested:[[Some((a:1,b:2)),None],[]])");
+    s
+}
+
+#[test]
+fn a_value_goes_to_text_and_comes_back() {
+    let original = scene();
+    let text = to_string(&original).unwrap();
+    assert_eq(text, scene_ron().as_str());
+    let back = from_str::<Scene>(text.as_str()).unwrap();
+    assert(back == original);
+    assert(to_string(&back).unwrap() == text);
+
+    let pretty = to_string_pretty(&original).unwrap();
+    let again = from_str::<Scene>(pretty.as_str()).unwrap();
+    assert(again == original);
+    assert(to_string_pretty(&again).unwrap() == pretty);
+}
+
+#[test]
+fn pretty_text_puts_fields_and_elements_on_lines_of_their_own() {
+    let mut expected = String::new();
+    expected.push_str("(\n    flag: true,\n    small: -128,\n    wide: 18446744073709551615,\n    ratio: 0.1,\n");
+    expected.push_str("    precise: 0.1,\n    letter: '\\'',\n    title: \"a \\\"quoted\\\"\\tname\\n\",\n    unit: (),\n");
+    expected.push_str("    inner: (\n        a: 255,\n        b: -5000000000,\n    ),\n    pair: (7, \"seven\"),\n");
+    expected.push_str("    maybe: Some(-3),\n    nothing: None,\n    deep: Some(Some((\n        a: 3,\n        b: 4,\n    ))),\n");
+    expected.push_str("    shapes: [\n        Empty,\n        Circle(1.5),\n        Pair(-1, \"one\"),\n");
+    expected.push_str("        Offset((0.7, -0.25, 1.0)),\n        Rect(\n            w: 2.0,\n            height: 3.25,\n        ),\n");
+    expected.push_str("        Dot,\n    ],\n    grid: (1, 2, 3),\n    ages: {\n        \"ada\": 36,\n        \"bob\": 41,\n    },\n");
+    expected.push_str("    by_number: {\n        -7: true,\n        12: false,\n    },\n    by_pair: {\n        (1, 2): \"one-two\",\n    },\n");
+    expected.push_str("    nested: [\n        [\n            Some((\n                a: 1,\n                b: 2,\n            )),\n");
+    expected.push_str("            None,\n        ],\n        [],\n    ],\n)");
+    assert_eq(to_string_pretty(&scene()).unwrap(), expected.as_str());
+}
+
+#[test]
+fn values_that_are_not_inside_anything() {
+    assert_eq(to_string(&42).unwrap(), "42");
+    assert_eq(to_string(&"text").unwrap(), "\"text\"");
+    assert_eq(to_string(&Some((1, false))).unwrap(), "Some((1,false))");
+    assert_eq(to_string_pretty(&Some((1, false))).unwrap(), "Some((1, false))");
+    let numbers = [3, 1, 2];
+    assert_eq(to_string(&numbers).unwrap(), "(3,1,2)");
+    assert_eq(to_string(&numbers.as_slice()).unwrap(), "[3,1,2]");
+    let original = scene();
+    let link = &original.inner;
+    assert_eq(to_string(&link).unwrap(), "(a:255,b:-5000000000)");
+    assert_eq(to_string(&()).unwrap(), "()");
+    assert_eq(to_string_pretty(&Vec::<i32>::new()).unwrap(), "[]");
+    assert_eq(from_str::<Vec<i32>>(" [ 1 ,2,\n\t3 ] ").unwrap().as_slice(), [1, 2, 3].as_slice());
+    assert_eq(format("{}", from_str::<(bool, Option<String>)>("(true, None)").unwrap()), "(true, None)");
+    assert_eq(format("{}", from_str::<Result<i32, String>>("Err(\"no\")").unwrap()), "Err(no)");
+    from_str::<()>("( )").unwrap();
+}
+
+#[reflect]
+struct Wrap<T> {
+    value: T,
+}
+
+#[reflect]
+struct Marker {}
+
+#[test]
+fn a_struct_may_carry_its_name() {
+    assert_eq(format("{}", from_str::<Inner>("Inner(a: 1, b: 2)").unwrap()), "Inner { a: 1, b: 2 }");
+    assert_eq(format("{}", from_str::<Inner>("(a: 1, b: 2)").unwrap()), "Inner { a: 1, b: 2 }");
+    assert_eq(from_str::<Wrap<i32>>("Wrap(value: 5)").unwrap().value, 5);
+    assert_eq(from_str::<Option<Inner>>("Some(Inner(b: 2, a: 1))").unwrap().unwrap().a, 1);
+    from_str::<Marker>("()").unwrap();
+    from_str::<Marker>("Marker").unwrap();
+    from_str::<Marker>("Marker()").unwrap();
+    assert_eq(to_string(&Marker {}).unwrap(), "()");
+    assert_eq(outcome(from_str::<Inner>("Outer(a: 1, b: 2)")), "expected `Inner` or `(`, found `Outer` at line 1, column 1");
+    assert_eq(outcome(from_str::<Marker>("Other")), "expected `Marker` or `(`, found `Other` at line 1, column 1");
+}
+
+#[test]
+fn tuples_and_arrays_take_either_bracket_and_exactly_their_length() {
+    assert_eq(format("{}", from_str::<(i32, String)>("(1, \"a\")").unwrap()), "(1, a)");
+    assert_eq(format("{}", from_str::<(i32, String)>("[1, \"a\",]").unwrap()), "(1, a)");
+    assert_eq(from_str::<[u8; 3]>("(1, 2, 3,)").unwrap()[2], 3);
+    assert_eq(from_str::<[u8; 3]>("[1, 2, 3]").unwrap()[0], 1);
+    assert_eq(outcome(from_str::<[u8; 3]>("(1, 2)")), "expected 3 elements, found 2 at line 1, column 6");
+    assert_eq(outcome(from_str::<[u8; 3]>("(1, 2,)")), "expected 3 elements, found 2 at line 1, column 6");
+    assert_eq(outcome(from_str::<[u8; 3]>("(1, 2, 3, 4)")), "expected `)` after 3 elements, found `4` at line 1, column 11");
+    assert_eq(outcome(from_str::<[u8; 3]>("[1, 2, 3)")), "expected `]` after 3 elements, found `)` at line 1, column 9");
+    assert_eq(outcome(from_str::<(i32, i32)>("(1 2)")), "expected `,`, found `2` at line 1, column 4");
+}
+
+#[test]
+fn variants_are_their_names_with_their_fields() {
+    assert_eq(format("{}", from_str::<Shape>("Empty").unwrap()), "Empty");
+    assert_eq(format("{}", from_str::<Shape>("Dot").unwrap()), "Point");
+    assert_eq(format("{}", from_str::<Shape>("Circle(2)").unwrap()), "Circle(2.0)");
+    assert_eq(format("{}", from_str::<Shape>("Pair(1, \"x\",)").unwrap()), "Pair(1, x)");
+    assert_eq(format("{}", from_str::<Shape>("Offset((1, 2, 3))").unwrap()), "Offset((1.0, 2.0, 3.0))");
+    assert_eq(format("{}", from_str::<Shape>("Rect(height: 1, w: 2,)").unwrap()), "Rect { w: 2.0, h: 1.0 }");
+    assert_eq(outcome(from_str::<Shape>("Square")), "`Shape` has no variant `Square` at line 1, column 1");
+    assert_eq(outcome(from_str::<Shape>("Point")), "`Shape` has no variant `Point` at line 1, column 1");
+    assert_eq(outcome(from_str::<Shape>("Circle")), "expected `(`, found the end of the text at line 1, column 7");
+    assert_eq(outcome(from_str::<Shape>("Rect(w: 1)")), "missing field `height` of `Shape::Rect` at line 1, column 1");
+    assert_eq(outcome(from_str::<Shape>("\"Empty\"")), "expected a variant of `Shape`, found a string at line 1, column 1");
+    assert_eq(outcome(from_str::<Shape>("Empty(1)")), "expected the end of the text, found `(` at line 1, column 6");
+}
+
+#[test]
+fn options_and_maps() {
+    assert_eq(format("{}", from_str::<Option<i32>>("Some( 3 , )").unwrap()), "Some(3)");
+    assert_eq(format("{}", from_str::<Option<Option<i32>>>("Some(None)").unwrap()), "Some(None)");
+    assert_eq(format("{}", from_str::<Option<Option<i32>>>("None").unwrap()), "None");
+    assert_eq(outcome(from_str::<Option<i32>>("3")), "expected `Some(..)` or `None`, found `3` at line 1, column 1");
+    assert_eq(outcome(from_str::<Option<i32>>("null")), "expected `Some(..)` or `None`, found `null` at line 1, column 1");
+
+    let map = from_str::<Map<Shape, Vec<u8>>>("{Empty: [], Circle(1.0): [1, 2,], Dot: [3],}").unwrap();
+    assert_eq(map.len(), 3);
+    assert_eq(map.get(&Shape::Point).unwrap()[0], 3);
+    assert_eq(map.get(&Shape::Circle(1.0)).unwrap().len(), 2);
+    let numbers = from_str::<Map<i64, String>>("{-1: \"minus\", 0x10: \"sixteen\"}").unwrap();
+    assert_eq(numbers.get(&16).unwrap().as_str(), "sixteen");
+    assert_eq(numbers.get(&-1).unwrap().as_str(), "minus");
+    assert_eq(outcome(from_str::<Map<String, i32>>("{\"a\" 1}")), "expected `:`, found `1` at line 1, column 6");
+    assert_eq(outcome(from_str::<Map<String, i32>>("{\"a\": 1 \"b\": 2}")), "expected `,` or `}`, found a string at line 1, column 9");
+    assert_eq(outcome(from_str::<Vec<i32>>("[1,, 2]")), "expected a whole number, found `,` at line 1, column 4");
+    assert_eq(outcome(from_str::<Vec<i32>>("[1, 2")), "expected `,` or `]`, found the end of the text at line 1, column 6");
+}
+
+#[test]
+fn strings_have_escapes_and_raw_strings_have_none() {
+    let text = from_str::<String>("\"tab\\there \\\"q\\\" \\' \\\\ \\/ \\u{41}\\u{e9}\\u20ac\\ud83d\\ude00\\u{1F600} \\x41\\0 zażółć\"").unwrap();
+    assert_eq(text, "tab\there \"q\" ' \\ / Aé€😀😀 A\0 zażółć");
+    assert_eq(from_str::<String>("\"two\nlines\"").unwrap(), "two\nlines");
+    assert_eq(from_str::<String>("\"joined \\\n      here\"").unwrap(), "joined here");
+    assert_eq(from_str::<String>("r\"C:\\path\\n\"").unwrap(), "C:\\path\\n");
+    assert_eq(from_str::<String>("r#\"he said \"hi\"\"#").unwrap(), "he said \"hi\"");
+    assert_eq(from_str::<String>("r##\"a \"# inside\"##").unwrap(), "a \"# inside");
+    assert_eq(from_str::<String>("r\"\"").unwrap(), "");
+    assert_eq(to_string(&"\x01\x1f\x7f").unwrap(), "\"\\u{1}\\u{1f}\\u{7f}\"");
+    assert_eq(to_string(&"it's").unwrap(), "\"it's\"");
+    let awkward = "hé😀\n\r\t\"\\\0'\x1b";
+    assert_eq(from_str::<String>(to_string(&awkward).unwrap().as_str()).unwrap(), awkward);
+
+    assert_eq(outcome(from_str::<String>("\"open")), "the string has no closing `\"` at line 1, column 1");
+    assert_eq(outcome(from_str::<String>("\n  \"bad \\q\"")), "unknown escape at line 2, column 8");
+    assert_eq(outcome(from_str::<String>("\"\\x80\"")), "a `\\x` escape goes up to `\\x7F` at line 1, column 2");
+    assert_eq(outcome(from_str::<String>("\"\\u{110000}\"")), "the escape names no character at line 1, column 2");
+    assert_eq(outcome(from_str::<String>("\"\\ud83d alone\"")), "the escape names no character at line 1, column 2");
+    assert_eq(outcome(from_str::<String>("\"\\u12g4\"")), "expected a hexadecimal digit at line 1, column 6");
+    assert_eq(outcome(from_str::<String>("r#\"no end\"")), "the raw string has no end at line 1, column 1");
+    assert_eq(outcome(from_str::<String>("3")), "expected a string, found `3` at line 1, column 1");
+}
+
+#[test]
+fn characters_are_quoted_with_apostrophes() {
+    assert_eq(from_str::<char>("'a'").unwrap(), 'a');
+    assert_eq(from_str::<char>("'é'").unwrap(), 'é');
+    assert_eq(from_str::<char>("'\\''").unwrap(), '\'');
+    assert_eq(from_str::<char>("'\"'").unwrap(), '"');
+    assert_eq(from_str::<char>("'\\n'").unwrap(), '\n');
+    assert_eq(from_str::<char>("'\\u{1F600}'").unwrap(), '😀');
+    assert_eq(to_string(&'\'').unwrap(), "'\\''");
+    assert_eq(to_string(&'"').unwrap(), "'\"'");
+    assert_eq(to_string(&'\t').unwrap(), "'\\t'");
+    assert_eq(outcome(from_str::<char>("'ab'")), "expected one character between `'` at line 1, column 1");
+    assert_eq(outcome(from_str::<char>("''")), "expected one character between `'` at line 1, column 1");
+    assert_eq(outcome(from_str::<char>("\"a\"")), "expected a character in `'`, found a string at line 1, column 1");
+    assert_eq(outcome(from_str::<char>("'a")), "the character has no closing `'` at line 1, column 1");
+}
+
+#[test]
+fn integers_take_signs_separators_and_bases() {
+    assert_eq(from_str::<i32>("+5").unwrap(), 5);
+    assert_eq(from_str::<i32>("-5").unwrap(), -5);
+    assert_eq(from_str::<u32>("1_000_000").unwrap(), 1000000);
+    assert_eq(from_str::<u8>("0xFF").unwrap(), 255);
+    assert_eq(from_str::<u8>("0xf_f").unwrap(), 255);
+    assert_eq(from_str::<i32>("-0x10").unwrap(), -16);
+    assert_eq(from_str::<u8>("0b101").unwrap(), 5);
+    assert_eq(from_str::<u16>("0o17").unwrap(), 15);
+    assert_eq(from_str::<u8>("0").unwrap(), 0);
+    assert_eq(from_str::<u8>("-0").unwrap(), 0);
+    assert_eq(from_str::<i64>("-9223372036854775808").unwrap(), i64::MIN);
+    assert_eq(from_str::<i64>("9223372036854775807").unwrap(), i64::MAX);
+    assert_eq(from_str::<u64>("18446744073709551615").unwrap(), u64::MAX);
+    assert_eq(outcome(from_str::<u8>("256")), "`256` does not fit in a `u8` at line 1, column 1");
+    assert_eq(outcome(from_str::<u8>("-1")), "`-1` does not fit in a `u8` at line 1, column 1");
+    assert_eq(outcome(from_str::<i8>("-129")), "`-129` does not fit in a `i8` at line 1, column 1");
+    assert_eq(outcome(from_str::<i64>("9223372036854775808")), "`9223372036854775808` does not fit in a `i64` at line 1, column 1");
+    assert_eq(outcome(from_str::<u64>("18446744073709551616")), "`18446744073709551616` does not fit in a `u64` at line 1, column 1");
+    assert_eq(outcome(from_str::<u8>("1.5")), "a `u8` takes a whole number at line 1, column 1");
+    assert_eq(outcome(from_str::<u8>("1e3")), "a `u8` takes a whole number at line 1, column 1");
+    assert_eq(outcome(from_str::<u8>("0x")), "expected a whole number, found `0x` at line 1, column 1");
+    assert_eq(outcome(from_str::<u8>("_1")), "expected a whole number, found `_1` at line 1, column 1");
+    assert_eq(outcome(from_str::<u8>("\"1\"")), "expected a whole number, found a string at line 1, column 1");
+}
+
+#[test]
+fn floats_take_exponents_and_the_special_values() {
+    let mut read = String::new();
+    for text in ["0", "-0", "1.5", "+1.5", "1e3", "-2.5E-3", "1E+2", ".5", "2.", "1_000.000_1", "12345678901234567890"].as_slice() {
+        format_into(&mut read, "{} ", from_str::<f64>(text).unwrap());
+    }
+    assert_eq(read, "0.0 -0.0 1.5 1.5 1000.0 -0.0025 100.0 0.5 2.0 1000.0001 1.2345678901234567e19 ");
+    assert(from_str::<f64>("inf").unwrap() == f64::INFINITY);
+    assert(from_str::<f64>("+inf").unwrap() == f64::INFINITY);
+    assert(from_str::<f32>("-inf").unwrap() == 0.0 - f32::INFINITY);
+    assert(from_str::<f64>("NaN").unwrap().is_nan());
+    assert_eq(to_string(&f64::INFINITY).unwrap(), "inf");
+    assert_eq(to_string(&(0.0 - f64::INFINITY)).unwrap(), "-inf");
+    assert_eq(to_string(&(0.0 / 0.0)).unwrap(), "NaN");
+    assert_eq(to_string(&(0.1 as f32)).unwrap(), "0.1");
+    assert_eq(to_string(&(1.0 / 3.0)).unwrap(), "0.3333333333333333");
+    assert_eq(to_string(&1.0e300).unwrap(), "1e300");
+    assert_eq(from_str::<f64>("1e300").unwrap(), 1.0e300);
+    assert(from_str::<f32>("3.4028235e38").unwrap() == f32::MAX);
+    assert_eq(outcome(from_str::<f32>("3.5e38")), "the number does not fit in a `f32` at line 1, column 1");
+    assert_eq(outcome(from_str::<f64>("1e309")), "the number does not fit in a `f64` at line 1, column 1");
+    assert_eq(outcome(from_str::<f64>("1e")), "expected a digit in the exponent at line 1, column 3");
+    assert_eq(outcome(from_str::<f64>("-")), "expected a number, found `-` at line 1, column 1");
+    assert_eq(outcome(from_str::<f64>("nan")), "expected a number, found `nan` at line 1, column 1");
+    assert_eq(outcome(from_str::<bool>("1")), "expected `true` or `false`, found `1` at line 1, column 1");
+}
+
+#[test]
+fn comments_and_trailing_commas_go_anywhere() {
+    let text = "
+        // the scene's first value
+        Inner( /* a block */ a /* between */ : 1 , // the end of a line
+            /* nested /* block */ comment */ b: 2, // trailing comma next
+        ) // after the value
+        /* and a last one */";
+    assert_eq(format("{}", from_str::<Inner>(text).unwrap()), "Inner { a: 1, b: 2 }");
+    assert_eq(from_str::<Vec<i32>>("[1, 2, /* three */ 3, ]").unwrap().len(), 3);
+    assert_eq(from_str::<Map<String, i32>>("{\"a\": 1, }").unwrap().len(), 1);
+    assert_eq(from_str::<i32>("// only a comment before\n7").unwrap(), 7);
+    assert_eq(outcome(from_str::<Inner>("(a: 1, /* never\n ends b: 2)")), "the comment has no closing `*/` at line 1, column 8");
+    assert_eq(outcome(from_str::<i32>("7 /* open")), "the comment has no closing `*/` at line 1, column 3");
+    assert_eq(outcome(from_str::<i32>("/* /* */ 7")), "the comment has no closing `*/` at line 1, column 1");
+}
+
+#[reflect]
+struct Config {
+    name: String,
+    port: u16,
+    tags: Vec<String>,
+    limit: Option<f64>,
+    mode: Shape,
+}
+
+#[test]
+fn fields_may_come_in_any_order_and_unknown_ones_are_skipped() {
+    let text = "
+        Config(
+            extra: Some(Nested(deep: [1, (x: None), \")]\", r#\"]\"#], n: -1.5e-3, c: ')')),
+            tags: [\"a\", \"b\"],
+            mode: Rect(height: 2, w: 1),
+            other: {\"k\": (1, 2), 3: [Unit, Variant(4)]},
+            port: 8080,
+            flag: true,
+            name: \"srv\",
+            last: 0x1F,
+        )";
+    assert_eq(
+        format("{}", from_str::<Config>(text).unwrap()),
+        "Config { name: srv, port: 8080, tags: [a, b], limit: None, mode: Rect { w: 1.0, h: 2.0 } }",
+    );
+    assert_eq(outcome(from_str::<Inner>("(a: 1, b: 2, a: 3)")), "field `a` is given twice at line 1, column 14");
+    assert_eq(outcome(from_str::<Inner>("(a: 1)")), "missing field `b` of `Inner` at line 1, column 1");
+    assert_eq(outcome(from_str::<Inner>("(a: 1, b: 2, c: tru e)")), "expected `,` or `)`, found `e` at line 1, column 21");
+    assert_eq(outcome(from_str::<Inner>("(a: 1, b: 2, c: ?)")), "expected a value, found `?` at line 1, column 17");
+    assert_eq(outcome(from_str::<Inner>("(\"a\": 1)")), "expected the name of a field or `)`, found a string at line 1, column 2");
+    assert_eq(outcome(from_str::<Inner>("(a 1)")), "expected `:`, found `1` at line 1, column 4");
+    assert_eq(outcome(from_str::<Inner>("[1, 2]")), "expected `(`, found `[` at line 1, column 1");
+}
+
+#[reflect]
+struct Tuning {
+    #[default]
+    speed: f32,
+    #[default(true)]
+    enabled: bool,
+    #[default(2.5)]
+    scale: f32,
+    #[default("pine")]
+    tree: String,
+    #[default(Rect)]
+    broken: Shape,
+    #[default(Dot)]
+    shape: Shape,
+    #[default("Some((1, 2))")]
+    pair: Option<(u8, u8)>,
+    #[default]
+    tags: Vec<String>,
+    note: Option<String>,
+    #[ron(skip)]
+    cache: Vec<i32>,
+    #[ron(rename = "type")]
+    kind: u8,
+}
+
+#[test]
+fn missing_fields_take_their_defaults() {
+    let value = from_str::<Tuning>("(type: 4, broken: Empty, cache: [1, 2])").unwrap();
+    assert_eq(value.speed, 0.0);
+    assert(value.enabled);
+    assert_eq(value.scale, 2.5);
+    assert_eq(value.tree.as_str(), "pine");
+    assert(value.shape == Shape::Point);
+    assert(value.pair == Some((1, 2)));
+    assert(value.tags.is_empty());
+    assert(value.note.is_none());
+    assert(value.cache.is_empty());
+    assert_eq(value.kind, 4);
+    assert_eq(
+        to_string(&value).unwrap(),
+        "(speed:0.0,enabled:true,scale:2.5,tree:\"pine\",broken:Empty,shape:Dot,pair:Some((1,2)),tags:[],note:None,type:4)",
+    );
+    assert_eq(
+        outcome(from_str::<Tuning>("(type: 4)")),
+        "the default `Rect` of field `broken` is not a `Shape`: expected `(`, found the end of the text at line 1, column 1",
+    );
+    assert_eq(outcome(from_str::<Tuning>("(broken: Empty)")), "missing field `type` of `Tuning` at line 1, column 1");
+}
+
+#[reflect]
+#[default]
+struct Rider {
+    seat: (f32, f32, f32),
+    name: String,
+    #[default(7)]
+    level: u8,
+    spare: Option<u8>,
+}
+
+impl Default for Rider {
+    fn default() -> Rider {
+        Rider { seat: (0.0, 0.74, 0.25), name: String::from("pelvis"), level: 1, spare: Some(9) }
+    }
+}
+
+#[reflect]
+#[default]
+struct Undefaulted {
+    a: i32,
+}
+
+#[reflect]
+struct NoDefault {
+    a: i32,
+}
+
+#[reflect]
+struct WantsDefault {
+    #[default]
+    inner: NoDefault,
+    #[default(x)]
+    number: i32,
+}
+
+#[test]
+fn a_struct_marked_default_fills_what_is_missing_from_its_own_default() {
+    let rider = from_str::<Rider>("(name: \"hips\")").unwrap();
+    assert(rider.seat == (0.0, 0.74, 0.25));
+    assert_eq(rider.name.as_str(), "hips");
+    // the field's own default comes first, then the struct's
+    assert_eq(rider.level, 7);
+    assert(rider.spare == Some(9));
+    let empty = from_str::<Rider>("()").unwrap();
+    assert_eq(empty.name.as_str(), "pelvis");
+    assert_eq(
+        outcome(from_str::<Undefaulted>("()")),
+        "`Undefaulted` is `#[default]`, but `Undefaulted` does not implement `Default` at line 1, column 1",
+    );
+    assert_eq(
+        outcome(from_str::<WantsDefault>("(number: 1)")),
+        "field `inner` is `#[default]`, but `NoDefault` does not implement `Default` at line 1, column 1",
+    );
+    assert_eq(
+        outcome(from_str::<WantsDefault>("(inner: (a: 1))")),
+        "the default `x` of field `number` is not a `i32`: expected a whole number, found `x` at line 1, column 1",
+    );
+}
+
+#[test]
+fn errors_say_the_line_and_the_column() {
+    let text = "(\n    name: \"żółw\", port: 80,\n    tags: [\"a\", 3],\n)";
+    assert_eq(outcome(from_str::<Config>(text)), "expected a string, found `3` at line 3, column 17");
+    let text = "(\n  name: \"żółw\", port: 70000)";
+    assert_eq(outcome(from_str::<Config>(text)), "`70000` does not fit in a `u16` at line 2, column 23");
+    assert_eq(outcome(from_str::<Inner>("")), "expected `(`, found the end of the text at line 1, column 1");
+    assert_eq(outcome(from_str::<Inner>("\n\n")), "expected `(`, found the end of the text at line 3, column 1");
+    assert_eq(outcome(from_str::<Inner>("(a: 1, b: 2) x")), "expected the end of the text, found `x` at line 1, column 14");
+    assert_eq(
+        outcome(from_str::<Inner>("#![enable(implicit_some)]\n(a: 1, b: 2)")),
+        "RON extensions such as `#![enable(..)]` are not supported at line 1, column 1",
+    );
+}
+
+#[reflect]
+struct Borrowing {
+    text: str,
+}
+
+#[reflect]
+struct Pointing {
+    raw: *Inner,
+}
+
+#[reflect]
+struct Deep {
+    next: Vec<Deep>,
+}
+
+/// `ok`, or the message of the error.
+fn outcome<T>(result: Result<T, Error>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(e) => format("{}", e),
+    }
+}
+
+#[test]
+fn what_cannot_be_read_or_written_is_an_error() {
+    assert_eq(
+        outcome(from_str::<Borrowing>("(text: \"lent\")")),
+        "a `str` cannot be read from RON: it borrows from, or points at, something else at line 1, column 8",
+    );
+    assert_eq(outcome(to_string(&Pointing { raw: null() })), "a `*Inner` cannot be written as RON");
+    let mut out = String::from("before:");
+    let pair = (String::from("text"), Pointing { raw: null() });
+    assert(write(reflect::of(&pair), &mut out).is_err());
+    assert_eq(out, "before:");
+    assert(write_pretty(reflect::of(&pair), &mut out).is_err());
+    assert_eq(out, "before:");
+    write(reflect::of(&true), &mut out).unwrap();
+    assert_eq(out, "before:true");
+}
+
+#[test]
+fn nesting_without_end_is_an_error() {
+    let mut deep = String::new();
+    let mut i = 0;
+    while i < 300 {
+        deep.push_str("(next:[");
+        i += 1;
+    }
+    assert_eq(outcome(from_str::<Deep>(deep.as_str())), "the text is nested too deeply at line 1, column 897");
+    let mut ignored = String::from("(a: 1, b: 2, skip: ");
+    let mut i = 0;
+    while i < 300 {
+        ignored.push_str("[");
+        i += 1;
+    }
+    assert_eq(outcome(from_str::<Inner>(ignored.as_str())), "the text is nested too deeply at line 1, column 275");
+    let mut tree = Deep { next: Vec::new() };
+    for _i in 0..130 {
+        let mut next: Vec<Deep> = Vec::new();
+        next.push(tree);
+        tree = Deep { next: next };
+    }
+    assert_eq(outcome(to_string(&tree)), "the value is nested too deeply");
+}
+
+#[test]
+fn many_floats_round_trip() {
+    let mut values: Vec<f64> = Vec::new();
+    let mut singles: Vec<f32> = Vec::new();
+    let mut state: u64 = 0x243F6A8885A308D3;
+    let mut i: usize = 0;
+    while i < 1000 {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let sign = (state & 1) << 63;
+        let exp = ((state >> 1) % 2047) << 52;
+        let mant = (state >> 12) & 0xFFFFFFFFFFFFF;
+        let bits = sign | exp | mant;
+        let v = unchecked { (&bits as *u64 as *f64).read() };
+        values.push(v);
+        let small = (state >> 32) as u32;
+        let w = unchecked { (&small as *u32 as *f32).read() };
+        if w == w && w - w == 0.0 {
+            singles.push(w);
+        }
+        i += 1;
+    }
+    let decoded = from_str::<Vec<f64>>(to_string(&values).unwrap().as_str()).unwrap();
+    assert_eq(decoded.len(), values.len());
+    let decoded_singles = from_str::<Vec<f32>>(to_string_pretty(&singles).unwrap().as_str()).unwrap();
+    assert_eq(decoded_singles.len(), singles.len());
+    let mut j: usize = 0;
+    while j < values.len() {
+        assert(decoded[j] == values[j]);
+        j += 1;
+    }
+    let mut k: usize = 0;
+    while k < singles.len() {
+        assert(decoded_singles[k] == singles[k]);
+        k += 1;
+    }
+}
+
+#[reflect]
+struct Settings {
+    width: i32,
+    title: String,
+    inner: Inner,
+    tags: Vec<String>,
+}
+
+fn settings() -> Settings {
+    let mut tags: Vec<String> = Vec::new();
+    tags.push(String::from("old"));
+    Settings { width: 800, title: String::from("Untitled"), inner: Inner { a: 1, b: 2 }, tags }
+}
+
+#[test]
+fn reading_into_a_value_changes_only_what_the_text_mentions() {
+    let mut value = settings();
+    let text = "Settings(inner: Inner(b: -9, gone: 1), tags: [\"new\", \"two\",], extra: [1, ()],)";
+    let skipped = read_into(text, reflect::of_mut(&mut value)).unwrap();
+    assert(skipped.is_empty());
+    assert_eq(value.width, 800);
+    assert_eq(value.title.as_str(), "Untitled");
+    assert_eq(value.inner.a, 1);
+    assert_eq(value.inner.b, -9);
+    assert_eq(value.tags.len(), 2);
+    assert_eq(value.tags[0].as_str(), "new");
+}
+
+#[test]
+fn reading_into_keeps_a_field_whose_text_does_not_fit() {
+    let mut value = settings();
+    let text = "(\n  width: \"wide\",\n  inner: (a: 300, b: 5),\n  title: \"Kept\",\n)";
+    let skipped = read_into(text, reflect::of_mut(&mut value)).unwrap();
+    assert_eq(skipped.len(), 2);
+    assert_eq(skipped[0], "width: expected a whole number, found a string at line 2, column 10");
+    assert_eq(skipped[1], "inner.a: `300` does not fit in a `u8` at line 3, column 14");
+    assert_eq(value.width, 800);
+    assert_eq(value.inner.a, 1);
+    assert_eq(value.inner.b, 5);
+    assert_eq(value.title.as_str(), "Kept");
+}
+
+#[test]
+fn reading_into_fails_on_text_that_is_not_ron() {
+    let mut value = settings();
+    assert_eq(outcome(read_into("(width: 3", reflect::of_mut(&mut value))), "expected `,` or `)`, found the end of the text at line 1, column 10");
+    assert_eq(outcome(read_into("() x", reflect::of_mut(&mut value))), "expected the end of the text, found `x` at line 1, column 4");
+    assert_eq(outcome(read_into("Other()", reflect::of_mut(&mut value))), "expected `Settings` or `(`, found `Other` at line 1, column 1");
+    let mut number = 5;
+    assert(read_into("\"five\"", reflect::of_mut(&mut number)).is_err());
+    read_into("7", reflect::of_mut(&mut number)).unwrap();
+    assert_eq(number, 7);
+}

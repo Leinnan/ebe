@@ -1,0 +1,228 @@
+//! The directories of one program: its own place in each of the system's directories.
+
+use core::path::{Path, PathBuf};
+
+/// The directories of one program, each its own place inside the matching directory of
+/// the system: settings, caches, data and the rest, so that programs do not mix their
+/// files. Nothing is made on disk; make a directory before writing into it.
+///
+/// [ProjectDirs::from] names the program the way each system does:
+///
+/// | system  | `ProjectDirs::from("com", "Foo Corp", "Bar App")` | config dir                                         |
+/// |---------|---------------------------------------------------|----------------------------------------------------|
+/// | macOS   | `com.Foo-Corp.Bar-App`                            | `~/Library/Application Support/com.Foo-Corp.Bar-App` |
+/// | Linux   | `barapp`                                          | `$XDG_CONFIG_HOME/barapp` or `~/.config/barapp`    |
+/// | Windows | `Foo Corp\Bar App`                                | `%APPDATA%\Foo Corp\Bar App\config`                |
+///
+/// On Windows the directories of a program are `cache`, `config` and `data` inside its
+/// directory in the local application data (cache, local config, local data) and the
+/// roaming one (config, data). A program that says what it is in `[metadata]` gets its own
+/// with `core::app::project_dirs()`.
+///
+/// ```no_run
+/// use core::env::ProjectDirs;
+/// use core::fs;
+///
+/// fn main() {
+///     let dirs = ProjectDirs::from("com", "Foo Corp", "Bar App").unwrap();
+///     fs::create_dir_all(dirs.config_dir()).unwrap();
+///     fs::write_str(dirs.config_dir().join("settings.json"), "{}").unwrap();
+/// }
+/// ```
+pub struct ProjectDirs {
+    project_path: PathBuf,
+    cache: PathBuf,
+    config: PathBuf,
+    config_local: PathBuf,
+    data: PathBuf,
+    data_local: PathBuf,
+    preference: PathBuf,
+    runtime: Option<PathBuf>,
+    state: Option<PathBuf>,
+}
+
+impl ProjectDirs {
+    /// The directories of a program, named by the reverse domain of who makes it
+    /// (`qualifier`, such as `"com"` or `"org"`, may be empty), who makes it and what it is
+    /// called, as the system names programs (see the table above). `None` when the home
+    /// directory is not known.
+    pub fn from(qualifier: str, organization: str, application: str) -> Option<ProjectDirs> {
+        ProjectDirs::from_path(PathBuf::from_string(project_name(qualifier, organization, application)))
+    }
+
+    /// The directories of a program, each `path` (one name, or a relative path) inside the
+    /// system's directory, for a program that names its directory itself. `None` when the
+    /// home directory is not known.
+    pub fn from_path(path: PathBuf) -> Option<ProjectDirs> {
+        project_dirs_at(path)
+    }
+
+    /// What is put inside each of the system's directories: the name [ProjectDirs::from]
+    /// made, or the path given to [ProjectDirs::from_path].
+    pub fn project_path(&self) -> Path {
+        self.project_path.as_path()
+    }
+
+    /// The program's files it can make again: inside [core::env::cache_dir] (on Windows,
+    /// `cache` in its local directory).
+    pub fn cache_dir(&self) -> Path {
+        self.cache.as_path()
+    }
+
+    /// The program's settings: inside [core::env::config_dir] (on Windows, `config` in its
+    /// roaming directory).
+    pub fn config_dir(&self) -> Path {
+        self.config.as_path()
+    }
+
+    /// The program's settings that stay on this machine: inside
+    /// [core::env::config_local_dir] (on Windows, `config` in its local directory).
+    pub fn config_local_dir(&self) -> Path {
+        self.config_local.as_path()
+    }
+
+    /// The program's data: inside [core::env::data_dir] (on Windows, `data` in its roaming
+    /// directory).
+    pub fn data_dir(&self) -> Path {
+        self.data.as_path()
+    }
+
+    /// The program's data that stays on this machine: inside [core::env::data_local_dir]
+    /// (on Windows, `data` in its local directory).
+    pub fn data_local_dir(&self) -> Path {
+        self.data_local.as_path()
+    }
+
+    /// The program's preferences: inside [core::env::preference_dir] (on Linux and Windows
+    /// the same as [ProjectDirs::config_dir]).
+    pub fn preference_dir(&self) -> Path {
+        self.preference.as_path()
+    }
+
+    /// The program's files that last as long as the user's session: inside
+    /// `$XDG_RUNTIME_DIR` on Linux, when it is set. `None` on macOS and Windows.
+    pub fn runtime_dir(&self) -> Option<Path> {
+        match &self.runtime {
+            Some(dir) => Some(dir.as_path()),
+            None => None,
+        }
+    }
+
+    /// The program's state, such as history and logs: inside [core::env::state_dir] on
+    /// Linux. `None` on macOS and Windows.
+    pub fn state_dir(&self) -> Option<Path> {
+        match &self.state {
+            Some(dir) => Some(dir.as_path()),
+            None => None,
+        }
+    }
+}
+
+impl Clone for ProjectDirs {
+    fn clone(&self) -> ProjectDirs {
+        ProjectDirs {
+            project_path: self.project_path.clone(),
+            cache: self.cache.clone(),
+            config: self.config.clone(),
+            config_local: self.config_local.clone(),
+            data: self.data.clone(),
+            data_local: self.data_local.clone(),
+            preference: self.preference.clone(),
+            runtime: self.runtime.clone(),
+            state: self.state.clone(),
+        }
+    }
+}
+
+/// `dir` followed by `path`, when there is a `dir`.
+fn inside(dir: Option<PathBuf>, path: Path) -> Option<PathBuf> {
+    match dir {
+        Some(dir) => Some(dir.join(path)),
+        None => None,
+    }
+}
+
+#[cfg(family = "unix")]
+fn project_dirs_at(path: PathBuf) -> Option<ProjectDirs> {
+    let p = path.as_path();
+    let dirs = ProjectDirs {
+        cache: cache_dir()?.join(p),
+        config: config_dir()?.join(p),
+        config_local: config_local_dir()?.join(p),
+        data: data_dir()?.join(p),
+        data_local: data_local_dir()?.join(p),
+        preference: preference_dir()?.join(p),
+        runtime: inside(runtime_dir(), p),
+        state: inside(state_dir(), p),
+        project_path: path,
+    };
+    Some(dirs)
+}
+
+#[cfg(os = "windows")]
+fn project_dirs_at(path: PathBuf) -> Option<ProjectDirs> {
+    let local = data_local_dir()?.join(path.as_path());
+    let roaming = data_dir()?.join(path.as_path());
+    let config = roaming.join("config");
+    let dirs = ProjectDirs {
+        cache: local.join("cache"),
+        config_local: local.join("config"),
+        data: roaming.join("data"),
+        data_local: local.join("data"),
+        preference: config.clone(),
+        config,
+        runtime: None,
+        state: None,
+        project_path: path,
+    };
+    Some(dirs)
+}
+
+/// The name of a program's directory on macOS: its bundle identifier.
+#[cfg(apple)]
+fn project_name(qualifier: str, organization: str, application: str) -> String {
+    bundle_id(qualifier, organization, application)
+}
+
+/// The name of a program's directory on Linux: its name, in lower case without spaces.
+#[cfg(linux_like)]
+fn project_name(qualifier: str, organization: str, application: str) -> String {
+    lowercase_without_spaces(application)
+}
+
+/// The name of a program's directory on Windows: the organization's directory, then the
+/// program's.
+#[cfg(os = "windows")]
+fn project_name(qualifier: str, organization: str, application: str) -> String {
+    if organization.is_empty() {
+        return String::from(application);
+    }
+    Path::new(organization).join(application).into_string()
+}
+
+/// `qualifier.Organization.Application`, with spaces as `-` and empty parts left out.
+fn bundle_id(qualifier: str, organization: str, application: str) -> String {
+    let mut out = String::new();
+    let organization = organization.replace(" ", "-");
+    let application = application.replace(" ", "-");
+    for part in [qualifier, organization.as_str(), application.as_str()] {
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(".");
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// The words of `name` in lower case (ASCII letters only), joined without spaces:
+/// `" Bar App "` is `barapp`.
+fn lowercase_without_spaces(name: str) -> String {
+    let mut out = String::new();
+    for word in name.split_whitespace() {
+        out.push_str(word.to_lower().as_str());
+    }
+    out
+}

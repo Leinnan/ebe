@@ -3,7 +3,7 @@
 // do not see.
 
 use core::io::Error;
-use core::path::Path;
+use core::path::{Path, PathBuf};
 
 #[test]
 fn variables_are_set_and_removed() -> Result<(), Error> {
@@ -34,12 +34,15 @@ fn variables_are_set_and_removed() -> Result<(), Error> {
 fn home_and_the_directories_under_it() -> Result<(), Error> {
     let home = home_dir().unwrap();
     assert(home.is_absolute());
-    unchecked {
-        remove_var("HOME")?;
+    // found in the user database without the variable; an iOS app's home is its own
+    // container, which only the variable names
+    if OS != "ios" {
+        unchecked {
+            remove_var("HOME")?;
+        }
+        assert(home_dir().unwrap() == home);
+        assert(username().is_some());
     }
-    // found in the user database without the variable
-    assert(home_dir().unwrap() == home);
-    assert(username().is_some());
     assert(config_dir().unwrap().starts_with(home.as_path()));
     assert(cache_dir().unwrap().starts_with(home.as_path()));
     assert(data_dir().unwrap().starts_with(home.as_path()));
@@ -76,4 +79,242 @@ fn changing_the_working_directory() -> Result<(), Error> {
     assert(current_dir()? == before);
     assert_eq(format("{}", set_current_dir("/no/such/dir").err().unwrap()), "/no/such/dir: not found");
     Ok(())
+}
+
+// The directories of the user, the system and one program, after `directories` (Rust).
+
+/// A `user-dirs.dirs` as `xdg-user-dirs-update` writes it, with lines that do not count.
+const USER_DIRS: str = "
+# This file is written by xdg-user-dirs-update
+# Format is XDG_xxx_DIR=\"$HOME/yyy\", where yyy is a shell-escaped
+# homedir-relative path, or XDG_xxx_DIR=\"/yyy\", where /yyy is an
+# absolute path. No other format is supported.
+XDG_DESKTOP_DIR=\"$HOME/Desktop\"
+XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"
+XDG_TEMPLATES_DIR=\"\"
+XDG_PUBLICSHARE_DIR=\"$HOME\"
+XDG_DOCUMENTS_DIR=\"$HOME/\"
+XDG_PICTURES_DIR=\"/home/eve/pics\"
+XDG_VIDEOS_DIR=\"$HOxyzME/Videos\"
+  XDG_MUSIC_DIR =\t\"$HOME/My\\ \\$Music\\\\\"  
+";
+
+fn user_dir_in(text: str, name: str) -> Option<String> {
+    match user_dir_from(Path::new("/home/bob"), text, name) {
+        Some(dir) => Some(dir.into_string()),
+        None => None,
+    }
+}
+
+// `user-dirs.dirs` is a file of Linux desktops, whose paths have `/` between their parts
+#[cfg(family = "unix")]
+#[test]
+fn user_dirs_dirs_is_read_as_xdg_user_dirs_update_writes_it() {
+    assert_eq(user_dir_in(USER_DIRS, "DESKTOP"), Some(String::from("/home/bob/Desktop")));
+    assert_eq(user_dir_in(USER_DIRS, "DOWNLOAD"), Some(String::from("/home/bob/Downloads")));
+    assert_eq(user_dir_in(USER_DIRS, "PICTURES"), Some(String::from("/home/eve/pics")));
+    // blanks around the key and the value, and escapes in the value
+    assert_eq(user_dir_in(USER_DIRS, "MUSIC"), Some(String::from("/home/bob/My $Music\\")));
+    // empty, `$HOME` without the slash, turned off with `$HOME/`, not a path, not there
+    assert_eq(user_dir_in(USER_DIRS, "TEMPLATES"), None);
+    assert_eq(user_dir_in(USER_DIRS, "PUBLICSHARE"), None);
+    assert_eq(user_dir_in(USER_DIRS, "DOCUMENTS"), None);
+    assert_eq(user_dir_in(USER_DIRS, "VIDEOS"), None);
+    assert_eq(user_dir_in(USER_DIRS, "FONTS"), None);
+    assert_eq(user_dir_in("", "MUSIC"), None);
+    // relative and unquoted paths do not count; the last line that does wins
+    assert_eq(user_dir_in("XDG_MUSIC_DIR=\"music\"", "MUSIC"), None);
+    assert_eq(user_dir_in("XDG_MUSIC_DIR=/media/music", "MUSIC"), None);
+    let twice = "XDG_MUSIC_DIR=\"/a\"\nXDG_MUSIC_DIR=\"/b\"\nXDG_MUSIC_DIR=\"$HOME/\"\n";
+    assert_eq(user_dir_in(twice, "MUSIC"), Some(String::from("/b")));
+}
+
+#[test]
+fn shell_escapes_and_blanks() {
+    assert_eq(shell_unescape("abc").as_str(), "abc");
+    assert_eq(shell_unescape("x\\\\y\\$z\\`").as_str(), "x\\y$z`");
+    assert_eq(trim_blank(" \t hello there \t "), "hello there");
+    assert_eq(trim_blank(" \t  "), "");
+    assert_eq(trim_blank("\r\n"), "\r\n");
+}
+
+#[test]
+fn programs_are_named_as_each_system_names_them() {
+    assert_eq(lowercase_without_spaces("Bar App").as_str(), "barapp");
+    assert_eq(lowercase_without_spaces("BarApp-Foo").as_str(), "barapp-foo");
+    assert_eq(lowercase_without_spaces(" Bar App ").as_str(), "barapp");
+    assert_eq(lowercase_without_spaces("  Bar  App  ").as_str(), "barapp");
+    assert_eq(bundle_id("com", "Foo Corp", "Bar App").as_str(), "com.Foo-Corp.Bar-App");
+    assert_eq(bundle_id("", "Foo Corp", "Bar App").as_str(), "Foo-Corp.Bar-App");
+    assert_eq(bundle_id("org", "", "Bar").as_str(), "org.Bar");
+}
+
+#[test]
+fn known_folder_ids_are_laid_out_as_windows_keeps_guids() {
+    // FOLDERID_Profile, {5E6C858F-0E22-4760-9AFE-EA3317B67173}
+    let guid = guid_bytes(0x5e6c858f, 0x0e22, 0x4760, 0x9afeea3317b67173);
+    let expected: [u8; 16] = [0x8f, 0x85, 0x6c, 0x5e, 0x22, 0x0e, 0x60, 0x47, 0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73];
+    assert(guid.as_slice() == expected.as_slice());
+}
+
+/// The text of a directory, `-` for none.
+fn shown(dir: Option<PathBuf>) -> String {
+    match dir {
+        Some(dir) => dir.into_string(),
+        None => String::from("-"),
+    }
+}
+
+/// The text of a directory of a program, `-` for none.
+fn shown_in(dir: Option<Path>) -> String {
+    match dir {
+        Some(dir) => String::from(dir.as_str()),
+        None => String::from("-"),
+    }
+}
+
+#[cfg(apple)]
+#[test]
+fn the_directories_of_the_user_on_macos() -> Result<(), Error> {
+    unchecked {
+        set_var("HOME", "/home/t")?;
+        // what Linux reads changes nothing
+        set_var("XDG_CONFIG_HOME", "/elsewhere")?;
+    }
+    assert_eq(shown(cache_dir()).as_str(), "/home/t/Library/Caches");
+    assert_eq(shown(config_dir()).as_str(), "/home/t/Library/Application Support");
+    assert_eq(shown(config_local_dir()).as_str(), "/home/t/Library/Application Support");
+    assert_eq(shown(data_dir()).as_str(), "/home/t/Library/Application Support");
+    assert_eq(shown(data_local_dir()).as_str(), "/home/t/Library/Application Support");
+    assert_eq(shown(executable_dir()).as_str(), "-");
+    assert_eq(shown(preference_dir()).as_str(), "/home/t/Library/Preferences");
+    assert_eq(shown(runtime_dir()).as_str(), "-");
+    assert_eq(shown(state_dir()).as_str(), "-");
+    assert_eq(shown(audio_dir()).as_str(), "/home/t/Music");
+    assert_eq(shown(desktop_dir()).as_str(), "/home/t/Desktop");
+    assert_eq(shown(document_dir()).as_str(), "/home/t/Documents");
+    assert_eq(shown(download_dir()).as_str(), "/home/t/Downloads");
+    assert_eq(shown(font_dir()).as_str(), "/home/t/Library/Fonts");
+    assert_eq(shown(picture_dir()).as_str(), "/home/t/Pictures");
+    assert_eq(shown(public_dir()).as_str(), "/home/t/Public");
+    assert_eq(shown(template_dir()).as_str(), "-");
+    assert_eq(shown(video_dir()).as_str(), "/home/t/Movies");
+
+    let dirs = ProjectDirs::from("com", "Foo Corp", "Bar App").unwrap();
+    assert_eq(dirs.project_path().as_str(), "com.Foo-Corp.Bar-App");
+    assert_eq(dirs.cache_dir().as_str(), "/home/t/Library/Caches/com.Foo-Corp.Bar-App");
+    assert_eq(dirs.config_dir().as_str(), "/home/t/Library/Application Support/com.Foo-Corp.Bar-App");
+    assert_eq(dirs.config_local_dir().as_str(), "/home/t/Library/Application Support/com.Foo-Corp.Bar-App");
+    assert_eq(dirs.data_dir().as_str(), "/home/t/Library/Application Support/com.Foo-Corp.Bar-App");
+    assert_eq(dirs.data_local_dir().as_str(), "/home/t/Library/Application Support/com.Foo-Corp.Bar-App");
+    assert_eq(dirs.preference_dir().as_str(), "/home/t/Library/Preferences/com.Foo-Corp.Bar-App");
+    assert_eq(shown_in(dirs.runtime_dir()).as_str(), "-");
+    assert_eq(shown_in(dirs.state_dir()).as_str(), "-");
+    Ok(())
+}
+
+#[cfg(linux_like)]
+#[test]
+fn the_directories_of_the_user_on_linux() -> Result<(), Error> {
+    unchecked {
+        set_var("HOME", "/home/t")?;
+        for name in ["XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_BIN_HOME", "XDG_RUNTIME_DIR"] {
+            remove_var(name)?;
+        }
+    }
+    assert_eq(shown(cache_dir()).as_str(), "/home/t/.cache");
+    assert_eq(shown(config_dir()).as_str(), "/home/t/.config");
+    assert_eq(shown(config_local_dir()).as_str(), "/home/t/.config");
+    assert_eq(shown(data_dir()).as_str(), "/home/t/.local/share");
+    assert_eq(shown(data_local_dir()).as_str(), "/home/t/.local/share");
+    assert_eq(shown(executable_dir()).as_str(), "/home/t/.local/bin");
+    assert_eq(shown(preference_dir()).as_str(), "/home/t/.config");
+    assert_eq(shown(runtime_dir()).as_str(), "-");
+    assert_eq(shown(state_dir()).as_str(), "/home/t/.local/state");
+    assert_eq(shown(font_dir()).as_str(), "/home/t/.local/share/fonts");
+    // there is no `/home/t/.config/user-dirs.dirs`
+    assert_eq(shown(download_dir()).as_str(), "-");
+
+    let dirs = ProjectDirs::from("com", "Foo Corp", "Bar App").unwrap();
+    assert_eq(dirs.project_path().as_str(), "barapp");
+    assert_eq(dirs.cache_dir().as_str(), "/home/t/.cache/barapp");
+    assert_eq(dirs.config_dir().as_str(), "/home/t/.config/barapp");
+    assert_eq(dirs.data_local_dir().as_str(), "/home/t/.local/share/barapp");
+    assert_eq(dirs.preference_dir().as_str(), "/home/t/.config/barapp");
+    assert_eq(shown_in(dirs.runtime_dir()).as_str(), "-");
+    assert_eq(shown_in(dirs.state_dir()).as_str(), "/home/t/.local/state/barapp");
+
+    // the variables count when they hold absolute paths
+    unchecked {
+        set_var("XDG_CACHE_HOME", "/c")?;
+        set_var("XDG_CONFIG_HOME", "relative/config")?;
+        set_var("XDG_DATA_HOME", "/d")?;
+        set_var("XDG_STATE_HOME", "/s")?;
+        set_var("XDG_BIN_HOME", "/b")?;
+        set_var("XDG_RUNTIME_DIR", "/run/user/7")?;
+    }
+    assert_eq(shown(cache_dir()).as_str(), "/c");
+    assert_eq(shown(config_dir()).as_str(), "/home/t/.config");
+    assert_eq(shown(data_dir()).as_str(), "/d");
+    assert_eq(shown(state_dir()).as_str(), "/s");
+    assert_eq(shown(executable_dir()).as_str(), "/b");
+    assert_eq(shown(runtime_dir()).as_str(), "/run/user/7");
+    assert_eq(shown(font_dir()).as_str(), "/d/fonts");
+    let dirs = ProjectDirs::from_path(PathBuf::from("my/app")).unwrap();
+    assert_eq(dirs.cache_dir().as_str(), "/c/my/app");
+    assert_eq(dirs.data_dir().as_str(), "/d/my/app");
+    assert_eq(shown_in(dirs.runtime_dir()).as_str(), "/run/user/7/my/app");
+    assert_eq(shown_in(dirs.state_dir()).as_str(), "/s/my/app");
+    Ok(())
+}
+
+#[cfg(os = "windows")]
+#[test]
+fn the_directories_of_the_user_on_windows() {
+    let roaming = config_dir().unwrap();
+    let local = cache_dir().unwrap();
+    assert(roaming.is_absolute() && local.is_absolute());
+    assert(data_dir().unwrap() == roaming);
+    assert(preference_dir().unwrap() == roaming);
+    assert(config_local_dir().unwrap() == local);
+    assert(data_local_dir().unwrap() == local);
+    assert(document_dir().unwrap().is_absolute());
+    assert(download_dir().unwrap().is_absolute());
+    assert(executable_dir().is_none() && runtime_dir().is_none() && state_dir().is_none());
+    assert(font_dir().is_none());
+
+    let dirs = ProjectDirs::from("com", "Foo Corp", "Bar App").unwrap();
+    assert_eq(dirs.project_path().as_str(), "Foo Corp\\Bar App");
+    assert(dirs.config_dir() == roaming.join("Foo Corp\\Bar App\\config").as_path());
+    assert(dirs.data_dir() == roaming.join("Foo Corp\\Bar App\\data").as_path());
+    assert(dirs.cache_dir() == local.join("Foo Corp\\Bar App\\cache").as_path());
+    assert(dirs.config_local_dir() == local.join("Foo Corp\\Bar App\\config").as_path());
+    assert(dirs.data_local_dir() == local.join("Foo Corp\\Bar App\\data").as_path());
+    assert(dirs.preference_dir() == dirs.config_dir());
+    assert(dirs.runtime_dir().is_none() && dirs.state_dir().is_none());
+    assert_eq(ProjectDirs::from("", "", "Bar App").unwrap().project_path().as_str(), "Bar App");
+}
+
+#[test]
+fn posix_locale_names_become_tags() {
+    assert_eq(posix_locale_tag("pl_PL.UTF-8"), Some(String::from("pl-PL")));
+    assert_eq(posix_locale_tag("de_DE@euro"), Some(String::from("de-DE")));
+    assert_eq(posix_locale_tag("sr_RS.UTF-8@latin"), Some(String::from("sr-RS")));
+    assert_eq(posix_locale_tag("en"), Some(String::from("en")));
+    assert_eq(posix_locale_tag("C"), None);
+    assert_eq(posix_locale_tag("C.UTF-8"), None);
+    assert_eq(posix_locale_tag("POSIX"), None);
+}
+
+#[test]
+fn the_locale_is_a_language_tag() {
+    if let Some(tag) = locale() {
+        assert(!tag.is_empty());
+        assert(!tag.contains("_") && !tag.contains("."), "{}", tag);
+        let language = match tag.split_once("-") {
+            Some((language, _)) => language,
+            None => tag.as_str(),
+        };
+        assert(language.len() >= 2 && language.len() <= 3, "{}", tag);
+    }
 }

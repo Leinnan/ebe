@@ -1,0 +1,158 @@
+use core::math3d::{Vec2, Vec3, Vec4};
+use ebegine::audio::Mixer;
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::render::{DrawList, Lighting, MaterialDesc, MeshBuilder, Pbr, Renderer};
+use ebegine::shader::Library;
+use ebegine::sprite::{PointLight2d, Scene2d, TextureId, View2d};
+use gfx_core::Color;
+use world::{Name, World};
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+#[test]
+fn propagates_3d_and_2d_hierarchies_and_extracts_cameras() {
+    let mut w = World::new();
+    register_all(&mut w);
+
+    let root = w.spawn();
+    w.insert(root, Name::new("rig"));
+    w.insert(root, Transform3d::from_xyz(10.0, 0.0, 0.0));
+    let child = w.spawn();
+    w.set_parent(child, root);
+    w.insert(child, Name::new("cam"));
+    w.insert(child, Transform3d::from_xyz(0.0, 2.0, 5.0));
+    w.insert(child, Camera3d::perspective(0.8));
+    w.insert(child, AudioListenerComp { active: true });
+
+    propagate_transforms_3d(&mut w);
+    let gt = w.component::<GlobalTransform3d>(child).unwrap();
+    let pos = gt.position();
+    assert(approx(pos.x, 10.0) && approx(pos.y, 2.0) && approx(pos.z, 5.0));
+
+    let cam = active_camera_3d(&mut w).unwrap();
+    assert(approx(cam.position().x, 10.0) && approx(cam.position().z, 5.0));
+
+    let mut mixer = Mixer::silent().unwrap();
+    sync_audio_listener(&mut w, &mut mixer);
+    assert(approx(mixer.listener.position.x, 10.0));
+    mixer.unload();
+
+    let r2 = w.spawn();
+    w.insert(r2, Transform2d::from_xy(20.0, 10.0, 1.0));
+    let c2 = w.spawn();
+    w.set_parent(c2, r2);
+    w.insert(c2, Transform2d::from_xy(5.0, -3.0, 2.0));
+    w.insert(c2, Camera2dComp::fixed_height(360.0));
+    propagate_transforms_2d(&mut w);
+    let g2 = w.component::<GlobalTransform2d>(c2).unwrap();
+    assert(approx(g2.position.x, 25.0) && approx(g2.position.y, 7.0) && approx(g2.z, 3.0));
+    let v2 = active_view_2d(&mut w).unwrap();
+    assert(approx(v2.center.x, 25.0) && approx(v2.height, 360.0));
+}
+
+#[test]
+fn ron_scene_and_msgpack_prefab_round_trip_hierarchies() {
+    let mut src = World::new();
+    register_all(&mut src);
+
+    let hero = src.spawn();
+    src.insert(hero, Name::new("hero"));
+    src.insert(hero, Transform3d::from_xyz(1.0, 2.0, 3.0));
+    src.insert(hero, MeshRef::new(0, 0));
+    let torch = src.spawn();
+    src.set_parent(torch, hero);
+    src.insert(torch, Name::new("torch"));
+    src.insert(torch, Transform3d::from_xyz(0.5, 1.0, 0.0));
+    src.insert(torch, PointLightComp { color: Color::rgb(255, 180, 80), intensity: 4.0, range: 12.0, shadows: true });
+    let _ = torch;
+
+    // 1. Human-readable RON round-trip
+    let ron_text = SceneFile::to_ron(&src, [hero].as_slice()).unwrap();
+    assert(ron_text.contains("hero"));
+    assert(ron_text.contains("torch"));
+
+    let mut dst_ron = World::new();
+    register_all(&mut dst_ron);
+    let spawned_ron = SceneFile::spawn_ron(&mut dst_ron, ron_text.as_str()).unwrap();
+    assert_eq(spawned_ron.len(), 2);
+    assert_eq(dst_ron.parent(spawned_ron[1]), Some(spawned_ron[0]));
+    propagate_transforms_3d(&mut dst_ron);
+    let torch_pos = dst_ron.component::<GlobalTransform3d>(spawned_ron[1]).unwrap().position();
+    assert(approx(torch_pos.x, 1.5) && approx(torch_pos.y, 3.0) && approx(torch_pos.z, 3.0));
+
+    // 2. Binary MessagePack Prefab round-trip
+    let prefab = Prefab::capture(&src, [hero].as_slice()).unwrap();
+    let mut dst_bin = World::new();
+    register_all(&mut dst_bin);
+    let spawned_bin = prefab.instantiate(&mut dst_bin).unwrap();
+    assert_eq(spawned_bin.len(), 2);
+    propagate_transforms_3d(&mut dst_bin);
+    let bin_pos = dst_bin.component::<GlobalTransform3d>(spawned_bin[1]).unwrap().position();
+    assert(approx(bin_pos.x, 1.5) && approx(bin_pos.y, 3.0) && approx(bin_pos.z, 3.0));
+}
+
+#[test]
+fn extracts_3d_and_2d_scenes_into_ebegine_renderers() {
+    let gpu = Gpu::headless().unwrap();
+    let mut lib = Library::new();
+    let renderer = Renderer::new(&gpu, &mut lib).unwrap();
+
+    let mut builder = MeshBuilder::new();
+    builder.cuboid(Vec3::ZERO, Vec3::ONE);
+    let meshes = [builder.build(&gpu, "box")];
+    let pbr = Pbr::new(Color::rgb(220, 100, 40));
+    let materials = [renderer.material(&gpu, &MaterialDesc::new(renderer.pbr()).with_params(gpu::bytes_of(pbr.params().as_slice())))];
+
+    let mut w = World::new();
+    register_all(&mut w);
+    let entity = w.spawn();
+    w.insert(entity, Transform3d::from_xyz(0.0, 0.0, 0.0));
+    w.insert(entity, MeshRef::new(0, 0));
+    let entity = w.spawn();
+    w.insert(entity, Transform3d::from_xyz(2.0, 2.0, 2.0));
+    w.insert(entity, PointLightComp { color: Color::white(), intensity: 3.0, range: 10.0, shadows: false });
+    let entity = w.spawn();
+    w.insert(entity, Transform2d::from_xy(16.0, 16.0, 1.0));
+    w.insert(entity, SpriteComp::new(0, Vec2::new(16.0, 16.0)));
+    w.insert(entity, PointLight2dComp { radius: 40.0, color: Vec4::new(1.0, 1.0, 1.0, 1.0), intensity: 1.0, falloff: 2.0, cast_shadows: false });
+
+    propagate_transforms_3d(&mut w);
+    propagate_transforms_2d(&mut w);
+
+    let mut list = DrawList::new();
+    let mut lighting = Lighting::new();
+    extract_3d(&mut w, meshes.as_slice(), materials.as_slice(), &mut list, &mut lighting);
+    assert_eq(lighting.points.len(), 1);
+
+    let target = gpu.texture(&TextureDesc::target(32, 32, Format::Rgba8Srgb));
+    let mut scene = Scene2d::new(&gpu, Format::Rgba8Srgb, 1).unwrap();
+    let mut lights2d: Vec<PointLight2d> = Vec::new();
+    scene.begin(&gpu, 32, 32, View2d::pixels(32, 32), 0.0);
+    extract_2d(&mut w, [TextureId::white()].as_slice(), &mut scene, &mut lights2d);
+    assert_eq(lights2d.len(), 1);
+
+    let encoder = gpu.encoder("world2d");
+    {
+        let pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+    }
+    gpu.submit(encoder);
+    let pixels = gpu.read_texture(&target, 0, 0).unwrap();
+    let mid = (16 * 32 + 16) * 4;
+    assert(pixels[mid] > 200);
+}
+
+#[test]
+fn malformed_ron_parent_links_spawn_no_entities() {
+    let mut world = World::new();
+    let existing = world.spawn();
+    let cyclic = "(nodes: [(name: \"first\", parent: 1), (name: \"second\", parent: 0)])";
+    let invalid = "(nodes: [(name: \"first\", parent: 8)])";
+    assert(SceneFile::spawn_ron(&mut world, cyclic).unwrap_err().contains("cycle"));
+    assert(SceneFile::spawn_ron(&mut world, invalid).unwrap_err().contains("parent index"));
+    assert_eq(world.len(), 1);
+    assert(world.is_alive(existing));
+}

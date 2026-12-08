@@ -1,0 +1,407 @@
+use wgpu::sys;
+
+/// An image in the device's memory, with its mip levels and layers: what a pass draws to
+/// and a shader samples. Made by [Device::create_texture]; a surface gives its own.
+pub struct Texture {
+    raw: *sys::WGPUTextureImpl,
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuTextureRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Texture {
+    fn clone(&self) -> Texture {
+        unchecked {
+            sys::wgpuTextureAddRef(self.raw);
+        }
+        Texture { raw: self.raw }
+    }
+}
+
+/// What [Device::create_texture] is to make.
+pub struct TextureDescriptor {
+    /// A name for the texture in the library's messages.
+    pub label: str,
+    /// Its width, height, and depth or number of layers.
+    pub size: Extent3d,
+    /// How many mip levels it has, 1 for none below the full image.
+    pub mip_level_count: u32,
+    /// How many samples each texel has: 1, or 4 for a multisampled target.
+    pub sample_count: u32,
+    /// One, two or three dimensions. A cube is `D2` of 6 layers.
+    pub dimension: TextureDimension,
+    /// What a texel holds.
+    pub format: TextureFormat,
+    /// What it will be used for: a sum of `wgpu::TEXTURE_USAGE_..`.
+    pub usage: u64,
+    /// The other formats its views may have: its own with or without `Srgb`.
+    pub view_formats: [TextureFormat],
+}
+
+impl TextureDescriptor {
+    /// A 2D texture of one layer, one mip level and one sample.
+    pub fn new(width: u32, height: u32, format: TextureFormat, usage: u64) -> TextureDescriptor {
+        TextureDescriptor {
+            label: "",
+            size: Extent3d::new(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage,
+            view_formats: [].as_slice(),
+        }
+    }
+}
+
+/// Which part of a texture a [TextureView] shows, and as what.
+pub struct TextureViewDescriptor {
+    /// A name for the view in the library's messages.
+    pub label: str,
+    /// The view's format; `Undefined` is the texture's.
+    pub format: TextureFormat,
+    /// Seen as one image, an array, a cube or a volume; `Undefined` follows the texture.
+    pub dimension: TextureViewDimension,
+    /// The first mip level shown.
+    pub base_mip_level: u32,
+    /// How many mip levels are shown; `wgpu::MIP_LEVEL_COUNT_UNDEFINED` is all the rest.
+    pub mip_level_count: u32,
+    /// The first layer shown.
+    pub base_array_layer: u32,
+    /// How many layers are shown; `wgpu::ARRAY_LAYER_COUNT_UNDEFINED` is all the rest.
+    pub array_layer_count: u32,
+    /// The colour or all of a depth-stencil texture, only its depth, or only its stencil.
+    pub aspect: TextureAspect,
+    /// What the view will be used for, a sum of `wgpu::TEXTURE_USAGE_..`; 0 is all the
+    /// texture's uses.
+    pub usage: u64,
+}
+
+impl TextureViewDescriptor {
+    /// The whole texture, as it is.
+    pub fn new() -> TextureViewDescriptor {
+        TextureViewDescriptor {
+            label: "",
+            format: TextureFormat::Undefined,
+            dimension: TextureViewDimension::Undefined,
+            base_mip_level: 0,
+            mip_level_count: MIP_LEVEL_COUNT_UNDEFINED,
+            base_array_layer: 0,
+            array_layer_count: ARRAY_LAYER_COUNT_UNDEFINED,
+            aspect: TextureAspect::All,
+            usage: 0,
+        }
+    }
+}
+
+impl Device {
+    /// Makes a texture. Its texels start as zeros.
+    pub fn create_texture(&self, descriptor: &TextureDescriptor) -> Texture {
+        let formats: Vec<i32> = descriptor.view_formats.iter().map(|f| *f as i32).collect();
+        let raw = sys::WGPUTextureDescriptor {
+            label: view(descriptor.label),
+            usage: descriptor.usage,
+            dimension: descriptor.dimension as i32,
+            size: descriptor.size.to_sys(),
+            format: descriptor.format as i32,
+            mipLevelCount: descriptor.mip_level_count,
+            sampleCount: descriptor.sample_count,
+            viewFormatCount: formats.len(),
+            viewFormats: formats.as_ptr(),
+            ..sys::WGPUTextureDescriptor::init()
+        };
+        Texture { raw: unchecked { sys::wgpuDeviceCreateTexture(self.raw, &raw as *sys::WGPUTextureDescriptor) } }
+    }
+}
+
+impl Texture {
+    /// A view of the whole texture as it is: an image, an array of its layers, or a volume.
+    pub fn view(&self) -> TextureView {
+        TextureView { raw: unchecked { sys::wgpuTextureCreateView(self.raw, null::<sys::WGPUTextureViewDescriptor>()) } }
+    }
+
+    /// A view of a part of the texture: one mip level, one layer, a cube of six layers.
+    pub fn create_view(&self, descriptor: &TextureViewDescriptor) -> TextureView {
+        let raw = sys::WGPUTextureViewDescriptor {
+            label: view(descriptor.label),
+            format: descriptor.format as i32,
+            dimension: descriptor.dimension as i32,
+            baseMipLevel: descriptor.base_mip_level,
+            mipLevelCount: descriptor.mip_level_count,
+            baseArrayLayer: descriptor.base_array_layer,
+            arrayLayerCount: descriptor.array_layer_count,
+            aspect: descriptor.aspect as i32,
+            usage: descriptor.usage,
+            ..sys::WGPUTextureViewDescriptor::init()
+        };
+        TextureView { raw: unchecked { sys::wgpuTextureCreateView(self.raw, &raw as *sys::WGPUTextureViewDescriptor) } }
+    }
+
+    /// The width of the full image in texels.
+    pub fn width(&self) -> u32 {
+        unchecked { sys::wgpuTextureGetWidth(self.raw) }
+    }
+
+    /// The height of the full image in texels.
+    pub fn height(&self) -> u32 {
+        unchecked { sys::wgpuTextureGetHeight(self.raw) }
+    }
+
+    /// The depth of a 3D texture, the number of layers of another.
+    pub fn depth_or_array_layers(&self) -> u32 {
+        unchecked { sys::wgpuTextureGetDepthOrArrayLayers(self.raw) }
+    }
+
+    /// The width, height, and depth or number of layers.
+    pub fn size(&self) -> Extent3d {
+        Extent3d { width: self.width(), height: self.height(), depth_or_array_layers: self.depth_or_array_layers() }
+    }
+
+    /// How many mip levels the texture has.
+    pub fn mip_level_count(&self) -> u32 {
+        unchecked { sys::wgpuTextureGetMipLevelCount(self.raw) }
+    }
+
+    /// How many samples each texel has.
+    pub fn sample_count(&self) -> u32 {
+        unchecked { sys::wgpuTextureGetSampleCount(self.raw) }
+    }
+
+    /// What a texel holds.
+    pub fn format(&self) -> TextureFormat {
+        match TextureFormat::from_number(unchecked { sys::wgpuTextureGetFormat(self.raw) }) {
+            Some(format) => format,
+            None => TextureFormat::Undefined,
+        }
+    }
+
+    /// One, two or three dimensions.
+    pub fn dimension(&self) -> TextureDimension {
+        match TextureDimension::from_number(unchecked { sys::wgpuTextureGetDimension(self.raw) }) {
+            Some(dimension) => dimension,
+            None => TextureDimension::Undefined,
+        }
+    }
+
+    /// What the texture was made for: a sum of `wgpu::TEXTURE_USAGE_..`.
+    pub fn usage(&self) -> u64 {
+        unchecked { sys::wgpuTextureGetUsage(self.raw) }
+    }
+
+    /// Frees the texture's memory now instead of when the last holder is dropped.
+    pub fn destroy(&self) {
+        unchecked {
+            sys::wgpuTextureDestroy(self.raw);
+        }
+    }
+
+    /// The texture of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUTextureImpl {
+        self.raw
+    }
+}
+
+/// A part of a texture seen in one way: what a pass attaches and a bind group binds. Made
+/// by [Texture::view] and [Texture::create_view].
+pub struct TextureView {
+    raw: *sys::WGPUTextureViewImpl,
+}
+
+impl Drop for TextureView {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuTextureViewRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for TextureView {
+    fn clone(&self) -> TextureView {
+        unchecked {
+            sys::wgpuTextureViewAddRef(self.raw);
+        }
+        TextureView { raw: self.raw }
+    }
+}
+
+impl TextureView {
+    /// The view of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUTextureViewImpl {
+        self.raw
+    }
+}
+
+/// How a shader reads a texture between its texels and beyond its edges. Made by
+/// [Device::create_sampler].
+pub struct Sampler {
+    raw: *sys::WGPUSamplerImpl,
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuSamplerRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Sampler {
+    fn clone(&self) -> Sampler {
+        unchecked {
+            sys::wgpuSamplerAddRef(self.raw);
+        }
+        Sampler { raw: self.raw }
+    }
+}
+
+impl Sampler {
+    /// The sampler of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUSamplerImpl {
+        self.raw
+    }
+}
+
+/// What [Device::create_sampler] is to make.
+pub struct SamplerDescriptor {
+    /// A name for the sampler in the library's messages.
+    pub label: str,
+    /// What is read left and right of the texture.
+    pub address_mode_u: AddressMode,
+    /// What is read above and below the texture.
+    pub address_mode_v: AddressMode,
+    /// What is read before and behind a 3D texture.
+    pub address_mode_w: AddressMode,
+    /// How a texture drawn larger than it is gets read: the nearest texel or a blend.
+    pub mag_filter: FilterMode,
+    /// How a texture drawn smaller than it is gets read.
+    pub min_filter: FilterMode,
+    /// How two mip levels are read: the nearer one or a blend.
+    pub mipmap_filter: MipmapFilterMode,
+    /// The most detailed mip level read.
+    pub lod_min_clamp: f32,
+    /// The least detailed mip level read.
+    pub lod_max_clamp: f32,
+    /// For a comparison sampler (shadow maps): how the texel compares to the reference.
+    /// `Undefined` makes an ordinary sampler.
+    pub compare: CompareFunction,
+    /// How many samples anisotropic filtering may take, 1 for none. More than 1 needs all
+    /// three filters linear.
+    pub max_anisotropy: u16,
+}
+
+impl SamplerDescriptor {
+    /// WebGPU's default: the nearest texel, clamped to the edge.
+    pub fn new() -> SamplerDescriptor {
+        SamplerDescriptor {
+            label: "",
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            mipmap_filter: MipmapFilterMode::Nearest,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 32.0,
+            compare: CompareFunction::Undefined,
+            max_anisotropy: 1,
+        }
+    }
+
+    /// Blends between texels and between mip levels, clamped to the edge.
+    pub fn linear() -> SamplerDescriptor {
+        SamplerDescriptor { mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, mipmap_filter: MipmapFilterMode::Linear, ..SamplerDescriptor::new() }
+    }
+}
+
+impl Device {
+    /// Makes a sampler.
+    pub fn create_sampler(&self, descriptor: &SamplerDescriptor) -> Sampler {
+        let raw = sys::WGPUSamplerDescriptor {
+            label: view(descriptor.label),
+            addressModeU: descriptor.address_mode_u as i32,
+            addressModeV: descriptor.address_mode_v as i32,
+            addressModeW: descriptor.address_mode_w as i32,
+            magFilter: descriptor.mag_filter as i32,
+            minFilter: descriptor.min_filter as i32,
+            mipmapFilter: descriptor.mipmap_filter as i32,
+            lodMinClamp: descriptor.lod_min_clamp,
+            lodMaxClamp: descriptor.lod_max_clamp,
+            compare: descriptor.compare as i32,
+            maxAnisotropy: descriptor.max_anisotropy,
+            ..sys::WGPUSamplerDescriptor::init()
+        };
+        Sampler { raw: unchecked { sys::wgpuDeviceCreateSampler(self.raw, &raw as *sys::WGPUSamplerDescriptor) } }
+    }
+}
+
+/// A texture's part that a copy reads or writes.
+pub struct TexelCopyTextureInfo {
+    /// The texture.
+    pub texture: &Texture,
+    /// The mip level.
+    pub mip_level: u32,
+    /// Where the part starts; `z` is its first layer.
+    pub origin: Origin3d,
+    /// The colour or all of a depth-stencil texture, only its depth, or only its stencil.
+    pub aspect: TextureAspect,
+}
+
+impl TexelCopyTextureInfo {
+    /// The texture's full image from its first texel.
+    pub fn new(texture: &Texture) -> TexelCopyTextureInfo {
+        TexelCopyTextureInfo { texture, mip_level: 0, origin: Origin3d::zero(), aspect: TextureAspect::All }
+    }
+
+    fn to_sys(&self) -> sys::WGPUTexelCopyTextureInfo {
+        sys::WGPUTexelCopyTextureInfo { texture: self.texture.raw, mipLevel: self.mip_level, origin: self.origin.to_sys(), aspect: self.aspect as i32 }
+    }
+}
+
+/// How the texels of a copy lie in bytes: in a buffer, or in what [Queue::write_texture]
+/// is given.
+#[copy]
+pub struct TexelCopyBufferLayout {
+    /// Where the first texel is, in bytes from the start.
+    pub offset: u64,
+    /// How many bytes from one row to the next. A copy with a buffer needs a multiple of
+    /// 256; `wgpu::COPY_STRIDE_UNDEFINED` will do for a single row.
+    pub bytes_per_row: u32,
+    /// How many rows from one layer to the next; `wgpu::COPY_STRIDE_UNDEFINED` will do for
+    /// a single layer.
+    pub rows_per_image: u32,
+}
+
+impl TexelCopyBufferLayout {
+    /// Rows of this many bytes from the start, for one layer.
+    pub fn new(bytes_per_row: u32) -> TexelCopyBufferLayout {
+        TexelCopyBufferLayout { offset: 0, bytes_per_row, rows_per_image: COPY_STRIDE_UNDEFINED }
+    }
+
+    fn to_sys(&self) -> sys::WGPUTexelCopyBufferLayout {
+        sys::WGPUTexelCopyBufferLayout { offset: self.offset, bytesPerRow: self.bytes_per_row, rowsPerImage: self.rows_per_image }
+    }
+}
+
+/// A buffer's part that a copy reads or writes as texels.
+pub struct TexelCopyBufferInfo {
+    /// The buffer.
+    pub buffer: &Buffer,
+    /// How the texels lie in it.
+    pub layout: TexelCopyBufferLayout,
+}
+
+impl TexelCopyBufferInfo {
+    /// The buffer from its start, in rows of this many bytes (a multiple of 256).
+    pub fn new(buffer: &Buffer, bytes_per_row: u32) -> TexelCopyBufferInfo {
+        TexelCopyBufferInfo { buffer, layout: TexelCopyBufferLayout::new(bytes_per_row) }
+    }
+
+    fn to_sys(&self) -> sys::WGPUTexelCopyBufferInfo {
+        sys::WGPUTexelCopyBufferInfo { layout: self.layout.to_sys(), buffer: self.buffer.raw }
+    }
+}

@@ -53,37 +53,28 @@ impl<T> Vec<T> {
 
     /// Make room for at least `additional` more elements.
     pub fn reserve(&mut self, additional: usize) {
-        let needed = self.len + additional;
-        if needed < self.len {
-            panic("capacity overflow");
+        if self.cap - self.len < additional {
+            self.grow_for(additional);
         }
-        if needed <= self.cap {
-            return;
-        }
-        let mut new_cap = self.cap * 2;
-        if new_cap < 4 {
-            new_cap = 4;
-        }
-        if new_cap < needed {
-            new_cap = needed;
-        }
-        unchecked {
-            if self.cap == 0 {
-                self.ptr = alloc::<T>(new_cap);
-            } else {
-                self.ptr = grow(self.ptr, new_cap);
-            }
-        }
-        self.cap = new_cap;
+    }
+
+    /// Grow the buffer to hold `additional` more elements than it has, at least doubling it.
+    fn grow_for(&mut self, additional: usize) {
+        let (ptr, cap) = grow_buf(self.ptr, self.len, self.cap, additional);
+        self.ptr = ptr;
+        self.cap = cap;
     }
 
     /// Add `value` at the end, growing the vector when it is full.
     pub fn push(&mut self, value: T) {
-        self.reserve(1);
-        unchecked {
-            self.ptr.add(self.len).write(value);
+        let len = self.len;
+        if len == self.cap {
+            self.grow_for(1);
         }
-        self.len += 1;
+        unchecked {
+            self.ptr.add(len).write(value);
+        }
+        self.len = len + 1;
     }
 
     /// Take the last element out, or `None` when the vector is empty.
@@ -133,13 +124,18 @@ impl<T> Vec<T> {
 
     /// Drop every element. The capacity stays.
     pub fn clear(&mut self) {
-        while self.len > 0 {
-            self.pop();
-        }
+        self.truncate(0);
     }
 
     /// Drop the elements from index `len` on. Does nothing when there are fewer.
     pub fn truncate(&mut self, len: usize) {
+        if !needs_drop::<T>() {
+            // nothing to drop: forget the elements at once
+            if len < self.len {
+                self.len = len;
+            }
+            return;
+        }
         while self.len > len {
             self.pop();
         }
@@ -213,6 +209,20 @@ impl<T> Vec<T> {
             return;
         }
         self.reserve(len - self.len);
+        if is_copy::<T>() {
+            // copies of a copy value are its bytes
+            unchecked {
+                let first = self.ptr.add(self.len);
+                first.write(value);
+                let mut i = self.len + 1;
+                while i < len {
+                    self.ptr.add(i).write(first.read());
+                    i += 1;
+                }
+            }
+            self.len = len;
+            return;
+        }
         while self.len + 1 < len {
             self.push(value.clone());
         }
@@ -234,6 +244,13 @@ impl<T> Vec<T> {
     /// Append clones of the elements of a view: `bytes.extend_from_slice(chunk[0..n])`.
     pub fn extend_from_slice(&mut self, items: [T]) {
         self.reserve(items.len());
+        if is_copy::<T>() {
+            unchecked {
+                memcpy(self.ptr.add(self.len) as *u8, items.ptr() as *u8, items.len() * size_of::<T>());
+            }
+            self.len += items.len();
+            return;
+        }
         for x in &items {
             self.push(x.clone());
         }
@@ -357,6 +374,33 @@ impl<T: Ord> Ord for Vec<T> {
     }
 }
 
+/// Out-of-line buffer growth for [Vec]: taking the fields by value keeps `&mut Vec` from
+/// escaping to a call on the cold path, so the optimiser can keep `ptr`, `len` and `cap` in
+/// registers across loops that push.
+#[cold]
+#[inline(never)]
+fn grow_buf<T>(ptr: *T, len: usize, cap: usize, additional: usize) -> (*T, usize) {
+    let needed = len + additional;
+    if needed < len {
+        panic("capacity overflow");
+    }
+    let mut new_cap = cap * 2;
+    if new_cap < 4 {
+        new_cap = 4;
+    }
+    if new_cap < needed {
+        new_cap = needed;
+    }
+    let new_ptr = unchecked {
+        if cap == 0 {
+            alloc::<T>(new_cap)
+        } else {
+            grow(ptr, new_cap)
+        }
+    };
+    (new_ptr, new_cap)
+}
+
 impl<T> Drop for Vec<T> {
     fn drop(&mut self) {
         self.clear();
@@ -400,9 +444,7 @@ impl<T> Vec<T> {
 impl<T: Clone> Clone for Vec<T> {
     fn clone(&self) -> Vec<T> {
         let mut out = Vec::with_capacity(self.len);
-        for x in &self.as_slice() {
-            out.push(x.clone());
-        }
+        out.extend_from_slice(self.as_slice());
         out
     }
 }

@@ -1,0 +1,231 @@
+// Tests of the CSV reader and writer, and of records as `#[reflect]` types.
+
+use core::reflect;
+
+fn outcome<T>(result: Result<T, Error>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(e) => format("{}", e),
+    }
+}
+
+fn shown(records: &Vec<Record>) -> String {
+    let mut out = String::new();
+    for r in records.iter() {
+        format_into(&mut out, "{}:", r.line);
+        let mut i = 0;
+        while i < r.fields.len() {
+            if i > 0 {
+                out.push_byte(b'|');
+            }
+            out.push_str(r.fields[i].as_str());
+            i += 1;
+        }
+        out.push_byte(b';');
+    }
+    out
+}
+
+// --- reading ----------------------------------------------------------------------------------
+
+#[test]
+fn records_follow_their_headers() {
+    let mut reader = Reader::new("id,text\nhello,Witaj\nbye,Bywaj\n");
+    assert_eq(reader.headers().unwrap().fields.len(), 2);
+    assert(reader.headers().unwrap().position("text") == Some(1));
+    assert(reader.headers().unwrap().position("other").is_none());
+    let rows = reader.collect::<Vec<_>>();
+    assert_eq(rows.len(), 2);
+    let second = rows[1].clone().unwrap();
+    assert(second.get(0) == Some("bye") && second.get(1) == Some("Bywaj") && second.get(2).is_none());
+    assert_eq(second.line, 3);
+    // records() reads every record after the headers, which next() reads first if need be
+    let mut fresh = Reader::new("a\n1\n");
+    assert(fresh.next().unwrap().unwrap().get(0) == Some("1"));
+    assert(fresh.next().is_none());
+    assert_eq(shown(&records("a,b\n").unwrap()), "");
+    assert_eq(shown(&records("").unwrap()), "");
+}
+
+#[test]
+fn quotes_hold_delimiters_quotes_and_lines() {
+    let text = "k,v\n\"a,b\",\"say \"\"hi\"\"\"\n\"two\nlines\",\"crlf\r\ninside\"\nłąka,\"\"\n";
+    assert_eq(shown(&records(text).unwrap()), "2:a,b|say \"hi\";3:two\nlines|crlf\r\ninside;6:łąka|;");
+    // as lenient as the `csv` crate
+    assert_eq(shown(&records("k,v\n\"a\"b,c\"d\"\n").unwrap()), "2:ab|cd;");
+    assert_eq(shown(&records("k\n\"never closed\nstill going").unwrap()), "2:never closed\nstill going;");
+}
+
+#[test]
+fn blank_lines_line_breaks_and_marks_are_skipped() {
+    let mut marked = String::new();
+    marked.push_char(core::char_from(0xFEFF));
+    marked.push_str("a,b\r\n\r\n1,2\r3,4\n\n\n5,6");
+    let text = marked.as_str();
+    let rows = records(text).unwrap();
+    assert_eq(shown(&rows), "3:1|2;4:3|4;7:5|6;");
+    let mut reader = Reader::new(text);
+    assert(reader.headers().unwrap().get(0) == Some("a"));
+}
+
+#[test]
+fn options_change_delimiters_headers_widths_trimming_and_comments() {
+    let semi = Options::new().delimiter(b';').quote(b'\'').no_headers();
+    assert_eq(shown(&records_with("a;'b;c'\n1;2\n", semi).unwrap()), "1:a|b;c;2:1|2;");
+    assert_eq(outcome(records("a,b\n1,2,3\n")), "the record has 3 fields, but the first one has 2 at line 2");
+    let loose = Options::new().flexible().trim(Trim::All).comment(b'#');
+    let mut reader = Reader::with_options(" key , pl , Context\n# a comment\na, Ala \nb,,x,y\n", loose);
+    assert(reader.headers().unwrap().get(1) == Some("pl"));
+    let rows = reader.collect::<Vec<_>>();
+    assert_eq(rows.len(), 2);
+    assert(rows[0].clone().unwrap().get(1) == Some("Ala"));
+    assert_eq(rows[1].clone().unwrap().len(), 4);
+    let headers_only = Options::new().trim(Trim::Headers);
+    let mut reader = Reader::with_options(" a ,b\n x ,y\n", headers_only);
+    assert(reader.headers().unwrap().get(0) == Some("a"));
+    assert(reader.next().unwrap().unwrap().get(0) == Some(" x "));
+}
+
+// --- writing ----------------------------------------------------------------------------------
+
+#[test]
+fn fields_are_quoted_only_where_needed() {
+    let mut writer = Writer::new();
+    writer.write_record(["plain", "with,comma", "with \"quote\"", "two\nlines", "", "żółć"].as_slice());
+    writer.write_record([""].as_slice());
+    writer.write_field("a");
+    writer.write_field("b");
+    writer.end_record();
+    let text = writer.finish();
+    assert_eq(text, "plain,\"with,comma\",\"with \"\"quote\"\"\",\"two\nlines\",,żółć\n\"\"\na,b\n");
+    let back = records_with(text.as_str(), Options::new().no_headers().flexible()).unwrap();
+    assert_eq(back[0].fields[2].as_str(), "with \"quote\"");
+    assert_eq(back[1].fields.len(), 1);
+    assert_eq(back[1].fields[0].as_str(), "");
+}
+
+#[test]
+fn styles_delimiters_and_line_ends_change_how_records_are_written() {
+    let mut always = Writer::new().quote_style(QuoteStyle::Always).crlf();
+    always.write_record(["1", "x", ""].as_slice());
+    always.write_record([""].as_slice());
+    assert_eq(always.as_str(), "\"1\",\"x\",\"\"\r\n\"\"\r\n");
+    let mut numbers = Writer::new().quote_style(QuoteStyle::NonNumeric).delimiter(b';');
+    numbers.write_record(["1", "-2.5e3", "x", "1;2"].as_slice());
+    assert_eq(numbers.as_str(), "1;-2.5e3;\"x\";\"1;2\"\n");
+    let mut never = Writer::new().quote_style(QuoteStyle::Never).quote(b'\'');
+    let mut fields: Vec<String> = Vec::new();
+    fields.push(String::from("a,b"));
+    fields.push(String::from("c"));
+    never.write_strings(fields.as_slice());
+    assert_eq(never.as_str(), "a,b,c\n");
+}
+
+// --- types ------------------------------------------------------------------------------------
+
+#[reflect]
+enum Mood {
+    Calm,
+    #[csv(rename = "furious")]
+    Angry,
+}
+
+#[reflect]
+#[csv(rename_all = "PascalCase")]
+struct Line {
+    id: String,
+    text: String,
+    #[default(1.5)]
+    weight: f32,
+    mood: Option<Mood>,
+    #[csv(skip)]
+    #[default]
+    seen: u32,
+    #[csv(rename = "who")]
+    speaker: char,
+}
+
+#[test]
+fn records_read_into_structs_by_column_names() {
+    let text = "who,Id,Text,Mood,Unknown\nk,hi,\"Witaj, \"\"bracie\"\"\",Calm,x\nn,bye,Bywaj,,y\nk,mad,Precz!,furious,z\n";
+    let lines = from_str::<Line>(text).unwrap();
+    assert_eq(lines.len(), 3);
+    assert_eq(lines[0].text.as_str(), "Witaj, \"bracie\"");
+    assert_eq(lines[0].weight, 1.5);
+    assert(lines[0].mood == Some(Mood::Calm));
+    assert(lines[1].mood.is_none());
+    assert(lines[2].mood == Some(Mood::Angry));
+    assert_eq(lines[1].speaker, 'n');
+    assert_eq(lines[0].seen, 0);
+}
+
+#[test]
+fn what_does_not_fit_says_which_field_and_line() {
+    assert_eq(outcome(from_str::<Line>("Id,Text,Weight,who\nx,y,heavy,k\n")), "field `Weight`: expected `f32`, found `heavy` at line 2");
+    assert_eq(outcome(from_str::<Line>("Id,who\nx,k\n")), "missing column `Text` at line 2");
+    assert_eq(outcome(from_str::<Line>("Id,Text,who\nx,y,kk\n")), "field `who`: expected one character, found `kk` at line 2");
+    assert_eq(outcome(from_str::<Line>("Id,Text,who,Mood\nx,y,k,Sad\n")), "field `Mood`: `Mood` has no variant `Sad` at line 2");
+    assert_eq(outcome(from_str::<Line>("Id,Text,who\nx,y,\n")), "field `who` is empty at line 2");
+    assert_eq(outcome(from_str::<i32>("a\n1\n")), "a record is read into a struct or a tuple, not a `i32`");
+}
+
+#[reflect]
+struct Sample {
+    frame: u32,
+    ms: f32,
+    precise: f64,
+    ok: bool,
+    #[csv(rename = "note")]
+    label: Option<String>,
+}
+
+#[test]
+fn rows_are_written_with_their_field_names_as_headers() {
+    let mut samples: Vec<Sample> = Vec::new();
+    samples.push(Sample { frame: 0, ms: 16.6, precise: 0.1, ok: true, label: None });
+    samples.push(Sample { frame: 1, ms: 8.0, precise: 1e21, ok: false, label: Some(String::from("load, then draw")) });
+    let text = to_string(samples.as_slice()).unwrap();
+    assert_eq(text, "frame,ms,precise,ok,note\n0,16.6,0.1,true,\n1,8.0,1e21,false,\"load, then draw\"\n");
+    let back = from_str::<Sample>(text.as_str()).unwrap();
+    assert_eq(back.len(), 2);
+    assert_eq(back[0].ms, 16.6);
+    assert_eq(back[1].precise, 1e21);
+    assert(back[1].label == samples[1].label);
+    let lines: Vec<Line> = Vec::new();
+    assert_eq(to_string(lines.as_slice()).unwrap(), "Id,Text,Weight,Mood,who\n");
+}
+
+#[test]
+fn tuples_and_rows_without_headers_go_by_position() {
+    let pairs = from_str_with::<(String, i64)>("a,1\nb,-2\n", Options::new().no_headers()).unwrap();
+    assert_eq(pairs.len(), 2);
+    assert_eq(pairs[1]._1, -2);
+    let mut writer = Writer::new();
+    write_rows(pairs.as_slice(), &mut writer, true).unwrap();
+    assert_eq(writer.as_str(), "a,1\nb,-2\n");
+    let mut one = Writer::new();
+    write_row(reflect::of(&pairs[0]), &mut one).unwrap();
+    assert_eq(one.as_str(), "a,1\n");
+}
+
+#[reflect]
+#[default]
+struct Tuned {
+    name: String,
+    level: u8,
+}
+
+impl Default for Tuned {
+    fn default() -> Tuned {
+        Tuned { name: String::from("nobody"), level: 3 }
+    }
+}
+
+#[test]
+fn a_struct_marked_default_fills_missing_and_empty_cells() {
+    let rows = from_str::<Tuned>("name,level\nana,\n,7\n").unwrap();
+    assert_eq(rows[0].level, 3);
+    assert_eq(rows[1].name.as_str(), "");
+    let only_names = from_str::<Tuned>("name\nbo\n").unwrap();
+    assert_eq(only_names[0].level, 3);
+}

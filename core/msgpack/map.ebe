@@ -1,0 +1,683 @@
+// `#[reflect]` values to and from MessagePack, as `rmp-serde` writes `serde` types.
+
+use core::reflect;
+use core::reflect::{Attr, Builder, Field, Kind, Ref, TypeInfo, Variant, VariantKind};
+use core::ron;
+
+// --- writing ------------------------------------------------------------------------------------
+
+/// The value as MessagePack, structs as arrays of their fields: `rmp_serde::to_vec`.
+pub fn to_vec<T>(value: &T) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = Vec::new();
+    write(reflect::of(value), false, &mut out)?;
+    Ok(out)
+}
+
+/// The value as MessagePack, structs as maps from their fields' names:
+/// `rmp_serde::to_vec_named`. Larger, and readable by a program whose structs have other
+/// fields.
+pub fn to_vec_named<T>(value: &T) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = Vec::new();
+    write(reflect::of(value), true, &mut out)?;
+    Ok(out)
+}
+
+/// Append the value, structs as maps when `named`, else as arrays. An error leaves `out` as
+/// it was.
+pub fn write(value: Ref, named: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+    let start = out.len();
+    match put(value, named, out, 1) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            out.truncate(start);
+            Err(e)
+        }
+    }
+}
+
+fn put(value: Ref, named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
+    if depth > MAX_NESTING {
+        return fail(String::from("the value is nested too deeply"));
+    }
+    let next = depth + 1;
+    let info = value.info();
+    match value.kind() {
+        Kind::Bool => write_bool(out, value.as_bool().unwrap()),
+        Kind::Int => write_int(out, value.as_i64().unwrap()),
+        Kind::Uint => write_uint(out, value.as_u64().unwrap()),
+        Kind::Float => {
+            let n = value.as_f64().unwrap();
+            if info.size == 4 { write_f32(out, n as f32) } else { write_f64(out, n) }
+        }
+        Kind::Char => {
+            let mut text = String::new();
+            text.push_char(value.as_char().unwrap());
+            write_str(out, text.as_str());
+        }
+        Kind::Str | Kind::String => write_str(out, value.as_str().unwrap()),
+        Kind::Unit => write_nil(out),
+        Kind::Struct => {
+            if pack_flag(info.attrs, "transparent") && info.fields.len() == 1 {
+                return put(value.field_at(0), named, out, next);
+            }
+            put_fields(value, info.attrs, named, out, next)?;
+        }
+        Kind::Tuple => {
+            let count = value.fields().len();
+            write_array_len(out, count);
+            let mut i = 0;
+            while i < count {
+                put(value.field_at(i), named, out, next)?;
+                i += 1;
+            }
+        }
+        Kind::Array | Kind::List | Kind::Slice => {
+            let count = value.len();
+            write_array_len(out, count);
+            let mut i = 0;
+            while i < count {
+                put(value.at(i), named, out, next)?;
+                i += 1;
+            }
+        }
+        Kind::Option => match value.some() {
+            Some(inner) => put(inner, named, out, next)?,
+            None => write_nil(out),
+        },
+        Kind::Map => {
+            // a map has no order of its own; sorted, the same map always gives the same
+            // bytes: numbers by their values, text as text, other keys as they come
+            let entries = value.entries();
+            let mut order: Vec<(u8, u64, String, usize)> = Vec::with_capacity(entries.len());
+            let mut i = 0;
+            while i < entries.len() {
+                let key = entries[i].key;
+                let (class, number, text) = match key.kind() {
+                    Kind::Int => {
+                        let n = key.as_i64().unwrap();
+                        (if n < 0 { 0 } else { 1 }, n as u64, String::new())
+                    }
+                    Kind::Uint => (1, key.as_u64().unwrap(), String::new()),
+                    Kind::Str | Kind::String => (2, 0, String::from(key.as_str().unwrap())),
+                    Kind::Char => {
+                        let mut text = String::new();
+                        text.push_char(key.as_char().unwrap());
+                        (2, 0, text)
+                    }
+                    Kind::Enum => (2, 0, variant_name(key.info(), key.variant().unwrap())),
+                    _ => (3, i as u64, String::new()),
+                };
+                order.push((class, number, text, i));
+                i += 1;
+            }
+            order.sort();
+            write_map_len(out, entries.len());
+            for o in order.iter() {
+                put(entries[o._3].key, named, out, next)?;
+                put(entries[o._3].value, named, out, next)?;
+            }
+        }
+        Kind::Enum => {
+            let variant = value.variant().unwrap();
+            let name = variant_name(info, variant);
+            match variant.kind {
+                VariantKind::Unit => write_str(out, name.as_str()),
+                VariantKind::Tuple => {
+                    write_map_len(out, 1);
+                    write_str(out, name.as_str());
+                    if variant.fields.len() == 1 {
+                        put(value.field_at(0), named, out, next)?;
+                    } else {
+                        write_array_len(out, variant.fields.len());
+                        let mut i = 0;
+                        while i < variant.fields.len() {
+                            put(value.field_at(i), named, out, next)?;
+                            i += 1;
+                        }
+                    }
+                }
+                VariantKind::Record => {
+                    write_map_len(out, 1);
+                    write_str(out, name.as_str());
+                    put_fields(value, variant.attrs, named, out, next)?;
+                }
+            }
+        }
+        Kind::Ref => return put(value.deref(), named, out, next),
+        Kind::Pointer | Kind::Opaque => return fail(format("a `{}` cannot be written as MessagePack", info.name)),
+    }
+    Ok(())
+}
+
+/// The fields of a struct or of a record variant, as an array or a map.
+fn put_fields(value: Ref, owner: [Attr], named: bool, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
+    let fields = value.fields();
+    let mut kept: Vec<usize> = Vec::with_capacity(fields.len());
+    let mut i = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        let left_out = pack_flag(f.attrs, "skip") || (pack_flag(f.attrs, "skip_empty") && is_empty(value.field_at(i)));
+        if !left_out {
+            kept.push(i);
+        }
+        i += 1;
+    }
+    if named {
+        write_map_len(out, kept.len());
+    } else {
+        write_array_len(out, kept.len());
+    }
+    for k in kept.iter() {
+        if named {
+            write_str(out, field_name(fields[*k], owner).as_str());
+        }
+        put(value.field_at(*k), named, out, depth)?;
+    }
+    Ok(())
+}
+
+/// Whether `skip_empty` leaves the value out.
+fn is_empty(value: Ref) -> bool {
+    match value.kind() {
+        Kind::Option => value.some().is_none(),
+        Kind::List | Kind::Map | Kind::Slice => value.len() == 0,
+        Kind::Str | Kind::String => value.as_str().unwrap().len() == 0,
+        Kind::Bool => !value.as_bool().unwrap(),
+        Kind::Int => value.as_i64().unwrap() == 0,
+        Kind::Uint => value.as_u64().unwrap() == 0,
+        Kind::Float => value.as_f64().unwrap() == 0.0,
+        Kind::Unit => true,
+        Kind::Struct => {
+            let mut i = 0;
+            while i < value.fields().len() {
+                if !is_empty(value.field_at(i)) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// --- reading ------------------------------------------------------------------------------------
+
+/// Read a `T` from MessagePack that must be all of `bytes`: `rmp_serde::from_slice`. Structs
+/// may be arrays or maps.
+pub fn from_slice<T>(bytes: [u8]) -> Result<T, Error> {
+    let value = read(bytes, type_info::<T>())?;
+    match value.take::<T>() {
+        Ok(v) => Ok(v),
+        Err(other) => fail(format("read a `{}` where a different type was asked for", other.info().name)),
+    }
+}
+
+/// Read a value of the described type from MessagePack that must be all of `bytes`.
+pub fn read(bytes: [u8], info: &TypeInfo) -> Result<reflect::Value, Error> {
+    let mut reader = Reader::new(bytes);
+    let value = read_from(&mut reader, info)?;
+    if !reader.is_done() {
+        return fail(format("{} bytes follow the value", bytes.len() - reader.position()));
+    }
+    Ok(value)
+}
+
+/// Read the next value of a reader as a value of the described type.
+pub fn read_from(reader: &mut Reader, info: &TypeInfo) -> Result<reflect::Value, Error> {
+    take(reader, info, "", 1)
+}
+
+fn at_path<T>(path: str, message: String) -> Result<T, Error> {
+    if path.len() == 0 { fail(message) } else { fail(format("{}: {}", path, message)) }
+}
+
+fn built<T>(result: Result<T, reflect::Error>, path: str) -> Result<T, Error> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => at_path(path, e.message()),
+    }
+}
+
+fn join(path: str, key: str) -> String {
+    if path.len() == 0 { String::from(key) } else { format("{}.{}", path, key) }
+}
+
+fn mismatch<T>(path: str, info: &TypeInfo, head: &Head) -> Result<T, Error> {
+    at_path(path, format("expected `{}`, found {}", info.name, head.type_name()))
+}
+
+fn take(r: &mut Reader, info: &TypeInfo, path: str, depth: usize) -> Result<reflect::Value, Error> {
+    if depth > MAX_NESTING {
+        return at_path(path, String::from("the value is nested too deeply"));
+    }
+    let next = depth + 1;
+    // an `Option` reads nil as `None` and anything else as what it holds
+    match info.kind {
+        Kind::Option => {
+            if r.next_is_nil() {
+                r.head()?;
+                return built(reflect::Value::none(info), path);
+            }
+            let inner = take(r, info.args[0], path, next)?;
+            return built(reflect::Value::some(info, inner), path);
+        }
+        Kind::Struct => {
+            if pack_flag(info.attrs, "transparent") && info.fields.len() == 1 {
+                let mut builder = built(Builder::new(info), path)?;
+                let inner = take(r, info.fields[0].ty, path, next)?;
+                built(builder.set(0, inner), path)?;
+                return built(builder.finish(), path);
+            }
+        }
+        _ => {}
+    }
+    let head = r.head()?;
+    match info.kind {
+        Kind::Bool => match head {
+            Head::Bool(b) => built(reflect::Value::from_bool(info, b), path),
+            _ => mismatch(path, info, &head),
+        },
+        Kind::Int => {
+            // the most a signed integer of this size holds
+            let most: u64 = if info.size >= 8 { 9223372036854775807 } else { (1u64 << (info.size * 8 - 1) as u64) - 1 };
+            match head {
+                Head::Int(n) => {
+                    if (-(n + 1)) as u64 > most {
+                        return at_path(path, format("{} does not fit in an `{}`", n, info.name));
+                    }
+                    built(reflect::Value::from_i64(info, n), path)
+                }
+                Head::Uint(n) => {
+                    if n > most {
+                        return at_path(path, format("{} does not fit in an `{}`", n, info.name));
+                    }
+                    built(reflect::Value::from_i64(info, n as i64), path)
+                }
+                _ => mismatch(path, info, &head),
+            }
+        }
+        Kind::Uint => match head {
+            Head::Uint(n) => {
+                if info.size < 8 && n >>(info.size * 8) as u64 != 0 {
+                    return at_path(path, format("{} does not fit in a `{}`", n, info.name));
+                }
+                built(reflect::Value::from_u64(info, n), path)
+            }
+            Head::Int(n) => at_path(path, format("{} is negative, which a `{}` cannot be", n, info.name)),
+            _ => mismatch(path, info, &head),
+        },
+        Kind::Float => {
+            let n = match head {
+                Head::F32(n) => n as f64,
+                Head::F64(n) => n,
+                Head::Int(n) => n as f64,
+                Head::Uint(n) => n as f64,
+                _ => return mismatch(path, info, &head),
+            };
+            let stored = if info.size == 4 { (n as f32) as f64 } else { n };
+            built(reflect::Value::from_f64(info, stored), path)
+        }
+        Kind::Char => match head {
+            Head::Str(s) => {
+                let chars = s.chars().collect::<Vec<_>>();
+                if chars.len() != 1 {
+                    return at_path(path, format("expected one character, found `{}`", s));
+                }
+                built(reflect::Value::from_char(info, chars[0]), path)
+            }
+            _ => mismatch(path, info, &head),
+        },
+        Kind::String => match head {
+            Head::Str(s) => Ok(reflect::Value::of(String::from(s))),
+            Head::Bin(b) => match String::from_utf8(b) {
+                Ok(s) => Ok(reflect::Value::of(s)),
+                Err(_) => at_path(path, String::from("the bytes of a string are not UTF-8")),
+            },
+            _ => mismatch(path, info, &head),
+        },
+        Kind::Unit => match head {
+            Head::Nil => built(reflect::Value::unit(info), path),
+            Head::Array(0) => built(reflect::Value::unit(info), path),
+            _ => mismatch(path, info, &head),
+        },
+        Kind::Struct => {
+            let mut builder = built(Builder::new(info), path)?;
+            take_fields(r, head, &mut builder, info, info.attrs, info.name, path, next)?;
+            built(builder.finish(), path)
+        }
+        Kind::Tuple | Kind::Array => {
+            let n = match head {
+                Head::Array(n) => n,
+                _ => return mismatch(path, info, &head),
+            };
+            let mut builder = built(Builder::new(info), path)?;
+            if n != builder.len() {
+                return at_path(path, format("expected {} elements, found {}", builder.len(), n));
+            }
+            let mut i = 0;
+            while i < n {
+                let inner = take(r, builder.info_of(i), format("{}[{}]", path, i).as_str(), next)?;
+                built(builder.set(i, inner), path)?;
+                i += 1;
+            }
+            built(builder.finish(), path)
+        }
+        Kind::List => {
+            let mut list = built(reflect::Value::list(info), path)?;
+            match head {
+                Head::Array(n) => {
+                    let mut i = 0;
+                    while i < n {
+                        let inner = take(r, info.args[0], format("{}[{}]", path, i).as_str(), next)?;
+                        built(list.as_mut().push(inner), path)?;
+                        i += 1;
+                    }
+                }
+                // `serde_bytes` and other writers of bytes as binary data
+                Head::Bin(bytes) => {
+                    let element = info.args[0];
+                    if element.kind != Kind::Uint || element.size != 1 {
+                        return mismatch(path, info, &head);
+                    }
+                    for b in bytes {
+                        built(list.as_mut().push(built(reflect::Value::from_u64(element, b as u64), path)?), path)?;
+                    }
+                }
+                _ => return mismatch(path, info, &head),
+            }
+            Ok(list)
+        }
+        Kind::Map => {
+            let n = match head {
+                Head::Map(n) => n,
+                _ => return mismatch(path, info, &head),
+            };
+            let mut map = built(reflect::Value::map(info), path)?;
+            let mut i = 0;
+            while i < n {
+                let key = take(r, info.args[0], path, next)?;
+                let inner_path = format("{}[{}]", path, i);
+                let value = take(r, info.args[1], inner_path.as_str(), next)?;
+                built(map.as_mut().insert(key, value), inner_path.as_str())?;
+                i += 1;
+            }
+            Ok(map)
+        }
+        Kind::Enum => take_variant(r, head, info, path, next),
+        Kind::Option | Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
+            at_path(path, format("a `{}` cannot be read from MessagePack", info.name))
+        }
+    }
+}
+
+/// The fields of `builder` (the struct or record variant `name`, with the attributes
+/// `owner_attrs`) from an array of them in order or a map of their names. Fields the data
+/// leaves out get their defaults; what it has past them is skipped.
+fn take_fields(
+    r: &mut Reader,
+    head: Head,
+    builder: &mut Builder,
+    owner: &TypeInfo,
+    owner_attrs: [Attr],
+    name: str,
+    path: str,
+    depth: usize,
+) -> Result<(), Error> {
+    let fields = builder.fields();
+    match head {
+        Head::Array(n) => {
+            // the i-th element is the i-th field that is not skipped
+            let mut field = 0;
+            let mut i = 0;
+            while i < n {
+                while field < fields.len() && pack_flag(fields[field].attrs, "skip") {
+                    field += 1;
+                }
+                if field < fields.len() {
+                    let f = fields[field];
+                    let inner = take(r, f.ty, join(path, f.name).as_str(), depth)?;
+                    built(builder.set(field, inner), path)?;
+                    field += 1;
+                } else {
+                    r.skip()?;
+                }
+                i += 1;
+            }
+        }
+        Head::Map(n) => {
+            let mut i = 0;
+            while i < n {
+                let key = match r.head()? {
+                    Head::Str(s) => s,
+                    other => return at_path(path, format("the keys of a struct are names, not {}", other.type_name())),
+                };
+                let mut found = fields.len();
+                let mut j = 0;
+                while j < fields.len() {
+                    if !pack_flag(fields[j].attrs, "skip") && field_name(fields[j], owner_attrs).as_str() == key {
+                        found = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                if found < fields.len() {
+                    let inner = take(r, fields[found].ty, join(path, key).as_str(), depth)?;
+                    built(builder.set(found, inner), path)?;
+                } else {
+                    r.skip()?;
+                }
+                i += 1;
+            }
+        }
+        _ => return at_path(path, format("expected `{}` as an array or a map, found {}", name, head.type_name())),
+    }
+    fill_missing(builder, owner, name, path)
+}
+
+/// The value a missing field gets from its `#[default]`, if it has one.
+fn field_default(field: Field, path: str) -> Result<Option<reflect::Value>, Error> {
+    let attr = match field.attr("default") {
+        Some(attr) => attr,
+        None => return Ok(None),
+    };
+    if attr.args.len() == 0 {
+        if !field.ty.has_default() {
+            let why = format("`{}` does not implement `Default`", field.ty.name);
+            return at_path(path, format("field `{}` is `#[default]`, but {}", field.name, why));
+        }
+        return Ok(Some(built(reflect::Value::default_of(field.ty), path)?));
+    }
+    // `#[default(1.5)]` and `#[default(Medium)]` keep the text after the name, a
+    // `#[default("text")]` the text inside the quotes; RON reads them
+    let arg = attr.args[0];
+    let text = if arg.value.is_empty() { arg.key } else { arg.value };
+    match field.ty.kind {
+        Kind::String => return Ok(Some(reflect::Value::of(String::from(text)))),
+        _ => {}
+    }
+    match ron::read(text, field.ty) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) => at_path(path, format("the default `{}` of field `{}` is not a `{}`: {}", text, field.name, field.ty.name, e.message)),
+    }
+}
+
+/// Give the fields the data left out what their attributes or their type say: their
+/// `#[default]`, the field of `T::default()` for a struct marked `#[default]`, the default of
+/// a `skip` field's type, or `None`.
+fn fill_missing(builder: &mut Builder, owner: &TypeInfo, name: str, path: str) -> Result<(), Error> {
+    let fields = builder.fields();
+    let whole_default = match owner.kind {
+        Kind::Struct => owner.attr("default").is_some(),
+        _ => false,
+    };
+    let mut whole: Option<reflect::Value> = None;
+    let mut i = 0;
+    while i < fields.len() {
+        if builder.is_set(i) {
+            i += 1;
+            continue;
+        }
+        let field = fields[i];
+        let value = match field_default(field, path)? {
+            Some(value) => value,
+            None => {
+                if whole_default {
+                    if whole.is_none() {
+                        if !owner.has_default() {
+                            let why = format("`{}` does not implement `Default`", owner.name);
+                            return at_path(path, format("`{}` is `#[default]`, but {}", owner.name, why));
+                        }
+                        whole = Some(built(reflect::Value::default_of(owner), path)?);
+                    }
+                    let copy = match &whole {
+                        Some(made) => made.as_ref().field_at(i).to_value(),
+                        None => None,
+                    };
+                    match copy {
+                        Some(value) => value,
+                        None => {
+                            let why = format("a `{}` cannot be copied", field.ty.name);
+                            return at_path(path, format("missing field `{}` of `{}`: {}", field.name, name, why));
+                        }
+                    }
+                } else if pack_flag(field.attrs, "skip") && field.ty.has_default() {
+                    built(reflect::Value::default_of(field.ty), path)?
+                } else {
+                    match field.ty.kind {
+                        Kind::Option => built(reflect::Value::none(field.ty), path)?,
+                        _ => return at_path(path, format("missing field `{}` of `{}`", field.name, name)),
+                    }
+                }
+            }
+        };
+        built(builder.set(i, value), path)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The variant a key names: by its name, or by its number in the order the variants are
+/// declared, as `serde` numbers them.
+fn find_variant(info: &TypeInfo, key: &Head) -> Option<Variant> {
+    match key {
+        Head::Str(name) => {
+            for variant in info.variants {
+                if variant_name(info, variant).as_str() == *name {
+                    return Some(variant);
+                }
+            }
+            None
+        }
+        Head::Uint(n) => {
+            if *n < info.variants.len() as u64 { Some(info.variants[*n as usize]) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn no_variant<T>(info: &TypeInfo, key: &Head, path: str) -> Result<T, Error> {
+    match key {
+        Head::Str(name) => at_path(path, format("`{}` has no variant `{}`", info.name, *name)),
+        Head::Uint(n) => at_path(path, format("`{}` has no variant number {}", info.name, *n)),
+        other => at_path(path, format("expected a variant of `{}`, found {}", info.name, other.type_name())),
+    }
+}
+
+fn take_variant(r: &mut Reader, head: Head, info: &TypeInfo, path: str, depth: usize) -> Result<reflect::Value, Error> {
+    match head {
+        Head::Str(_) | Head::Uint(_) => {
+            let variant = match find_variant(info, &head) {
+                Some(v) => v,
+                None => return no_variant(info, &head, path),
+            };
+            match variant.kind {
+                VariantKind::Unit => built(built(Builder::variant(info, variant.name), path)?.finish(), path),
+                _ => at_path(path, format("variant `{}` has fields, which are missing", variant.name)),
+            }
+        }
+        Head::Map(1) => {
+            let key = r.head()?;
+            let variant = match find_variant(info, &key) {
+                Some(v) => v,
+                None => return no_variant(info, &key, path),
+            };
+            let inner_path = join(path, variant.name);
+            let at = inner_path.as_str();
+            let mut builder = built(Builder::variant(info, variant.name), at)?;
+            match variant.kind {
+                VariantKind::Unit => match r.head()? {
+                    Head::Nil => {}
+                    Head::Array(0) => {}
+                    other => return at_path(at, format("variant `{}` has no fields, found {}", variant.name, other.type_name())),
+                },
+                VariantKind::Tuple => {
+                    if variant.fields.len() == 1 {
+                        let inner = take(r, variant.fields[0].ty, at, depth)?;
+                        built(builder.set(0, inner), at)?;
+                    } else {
+                        let n = match r.head()? {
+                            Head::Array(n) => n,
+                            other => return at_path(at, format("expected an array of the fields of `{}`, found {}", variant.name, other.type_name())),
+                        };
+                        if n != variant.fields.len() {
+                            return at_path(at, format("expected {} elements, found {}", variant.fields.len(), n));
+                        }
+                        let mut i = 0;
+                        while i < n {
+                            let inner = take(r, variant.fields[i].ty, format("{}[{}]", at, i).as_str(), depth)?;
+                            built(builder.set(i, inner), at)?;
+                            i += 1;
+                        }
+                    }
+                }
+                VariantKind::Record => {
+                    let fields_head = r.head()?;
+                    take_fields(r, fields_head, &mut builder, info, variant.attrs, variant.name, at, depth)?;
+                }
+            }
+            built(builder.finish(), at)
+        }
+        _ => mismatch(path, info, &head),
+    }
+}
+
+// --- names --------------------------------------------------------------------------------------
+
+fn pack_arg(attrs: [Attr], key: str) -> Option<str> {
+    for attr in attrs {
+        if attr.name == "msgpack" {
+            match attr.get(key) {
+                Some(value) => return Some(value),
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn pack_flag(attrs: [Attr], key: str) -> bool {
+    pack_arg(attrs, key).is_some()
+}
+
+/// The name a field has in a map: its own `rename`, or its name in the case its owner's
+/// `rename_all` asks for.
+fn field_name(field: Field, owner: [Attr]) -> String {
+    renamed(field.name, field.attrs, owner)
+}
+
+/// The name a variant is written as.
+fn variant_name(info: &TypeInfo, variant: Variant) -> String {
+    renamed(variant.name, variant.attrs, info.attrs)
+}
+
+fn renamed(name: str, attrs: [Attr], owner: [Attr]) -> String {
+    match pack_arg(attrs, "rename") {
+        Some(other) => return String::from(other),
+        None => {}
+    }
+    match pack_arg(owner, "rename_all") {
+        Some(case) => reflect::recase(name, case),
+        None => String::from(name),
+    }
+}

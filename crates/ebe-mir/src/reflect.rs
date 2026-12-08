@@ -7,7 +7,8 @@
 
 use ebe_sema::item_tree::{MetaAttr, VariantKind};
 use ebe_sema::scope::{AdtDef, AdtKind, Env, FieldDef};
-use ebe_sema::ty::{DefId, Ty};
+use ebe_sema::traits::implements;
+use ebe_sema::ty::{DefId, TraitRef, Ty};
 
 use crate::mir::{ConstValue, Static};
 use crate::mono::{Instance, fnv, needs_drop};
@@ -28,6 +29,7 @@ pub struct ReflectLang {
     string: Option<DefId>,
     map: Option<DefId>,
     option: Option<DefId>,
+    default: Option<DefId>,
     op_drop: DefId,
     op_clone: DefId,
     op_fmt: DefId,
@@ -40,6 +42,7 @@ pub struct ReflectLang {
     op_map_entries: DefId,
     op_map_get: DefId,
     op_map_insert: DefId,
+    op_default: DefId,
 }
 
 impl ReflectLang {
@@ -63,6 +66,7 @@ impl ReflectLang {
             string: env.core_type("String"),
             map: env.core_type("Map"),
             option: env.core_type("Option"),
+            default: env.core_type("Default"),
             op_drop: f("op_drop")?,
             op_clone: f("op_clone")?,
             op_fmt: f("op_fmt")?,
@@ -75,6 +79,7 @@ impl ReflectLang {
             op_map_entries: f("op_map_entries")?,
             op_map_get: f("op_map_get")?,
             op_map_insert: f("op_map_insert")?,
+            op_default: f("op_default")?,
         })
     }
 }
@@ -294,6 +299,7 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
         ("map_entries", ConstValue::Null),
         ("map_get", ConstValue::Null),
         ("map_insert", ConstValue::Null),
+        ("default", ConstValue::Null),
     ];
     let mut set = |name: &str, value: ConstValue| {
         if let Some(slot) = ops.iter_mut().find(|(n, _)| *n == name) {
@@ -308,6 +314,11 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
             set("clone", op(lang.op_clone, own()));
         }
         set("fmt", op(lang.op_fmt, own()));
+        if let Some(trait_id) = lang.default
+            && implements(env, &[], None, ty, &TraitRef { trait_id, args: Vec::new() })
+        {
+            set("default", op(lang.op_default, own()));
+        }
     }
     match shape.kind {
         "List" => {
@@ -331,7 +342,7 @@ pub fn type_info(ty: &Ty, env: &Env, lang: &ReflectLang) -> Result<Static, Strin
         lang.type_info,
         vec![
             ("name", text(&env.display(ty, &[]))),
-            ("id", ConstValue::Int(fnv(&path) as i128)),
+            ("id", ConstValue::Int(fnv(&env.type_key(ty)) as i128)),
             ("path", text(&path)),
             ("kind", cx.unit_variant(lang.kind, shape.kind)?),
             ("size", ConstValue::SizeOf(ty.clone())),

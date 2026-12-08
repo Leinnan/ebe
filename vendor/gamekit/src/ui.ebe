@@ -116,9 +116,10 @@ impl Family {
     }
 }
 
-/// Which of a column of buttons the keyboard is on: Up and W, Down and S move it, Enter
-/// and Space choose. Keep one per menu, `update` it each frame before the buttons, and
-/// draw them with `Ui::menu_button`.
+/// Which of a column (or grid) of buttons the keyboard or a gamepad is on: the arrows, WASD,
+/// a d-pad or a stick move it, Enter, Space or a gamepad's bottom face button choose, and
+/// Escape, Backspace or the right face button go back. Keep one per menu, `update` it each
+/// frame before the buttons, and draw them with `Ui::menu_button`.
 #[copy]
 #[reflect]
 pub struct Focus {
@@ -126,38 +127,118 @@ pub struct Focus {
     pub index: i32,
     /// How many buttons the column has, as last given to `update`.
     pub count: i32,
-    /// The index chosen with the keyboard this frame, or -1.
+    /// The index chosen with the keyboard or a gamepad this frame, or -1.
     pub chosen: i32,
+    /// Whether going back was asked for this frame.
+    pub back: bool,
     /// Seconds since the focus last moved, for a nudge of what it moved to.
     pub moved: f32,
+    /// Seconds until a stick held over moves the focus again.
+    repeat: f32,
 }
 
 impl Focus {
     /// The focus on the first button.
     pub fn new() -> Focus {
-        Focus { index: 0, count: 0, chosen: -1, moved: 0.0 }
+        Focus { index: 0, count: 0, chosen: -1, back: false, moved: 0.0, repeat: 0.0 }
     }
 
-    /// Read the keys for a column of `count` buttons.
+    /// Read the keys and gamepads for a column of `count` buttons.
     pub fn update(&mut self, count: i32, dt: f32) {
+        self.update_grid(1, count, dt);
+    }
+
+    /// Read the keys and gamepads for `count` buttons in rows of `columns`, numbered along
+    /// the rows: up and down move by a row, left and right along it.
+    pub fn update_grid(&mut self, columns: i32, count: i32, dt: f32) {
         self.count = count;
         self.chosen = -1;
         self.moved += dt;
+        let (dx, dy, choose, back) = self.read(dt);
+        self.back = back;
         if count <= 0 {
             return;
         }
-        let up = raylib::is_key_pressed(raylib::KEY_UP) || raylib::is_key_pressed(raylib::KEY_W);
-        let down = raylib::is_key_pressed(raylib::KEY_DOWN) || raylib::is_key_pressed(raylib::KEY_S);
-        if up {
-            self.set((self.index - 1).rem_euclid(count));
+        let columns = columns.max(1);
+        if dy != 0 {
+            let rows = (count + columns - 1) / columns;
+            let row = (self.index / columns + dy).rem_euclid(rows);
+            self.set((row * columns + self.index % columns).min(count - 1));
         }
-        if down {
-            self.set((self.index + 1).rem_euclid(count));
+        if dx != 0 && columns > 1 {
+            let start = self.index / columns * columns;
+            let width = columns.min(count - start);
+            self.set(start + (self.index - start + dx).rem_euclid(width));
         }
         self.index = self.index.clamp(0, count - 1);
-        if raylib::is_key_pressed(raylib::KEY_ENTER) || raylib::is_key_pressed(raylib::KEY_SPACE) || raylib::is_key_pressed(raylib::KEY_KP_ENTER) {
+        if choose {
             self.chosen = self.index;
         }
+    }
+
+    /// The moves asked for this frame, from every keyboard key and gamepad that steers menus.
+    fn read(&mut self, dt: f32) -> (i32, i32, bool, bool) {
+        let key = |k: i32| -> bool { raylib::is_key_pressed(k) };
+        let mut dx = 0;
+        let mut dy = 0;
+        if key(raylib::KEY_UP) || key(raylib::KEY_W) {
+            dy -= 1;
+        }
+        if key(raylib::KEY_DOWN) || key(raylib::KEY_S) {
+            dy += 1;
+        }
+        if key(raylib::KEY_LEFT) || key(raylib::KEY_A) {
+            dx -= 1;
+        }
+        if key(raylib::KEY_RIGHT) || key(raylib::KEY_D) {
+            dx += 1;
+        }
+        let mut choose = key(raylib::KEY_ENTER) || key(raylib::KEY_SPACE) || key(raylib::KEY_KP_ENTER);
+        let mut back = key(raylib::KEY_ESCAPE) || key(raylib::KEY_BACKSPACE);
+        let mut sx: f32 = 0.0;
+        let mut sy: f32 = 0.0;
+        for pad in 0..4 {
+            if !raylib::is_gamepad_available(pad) {
+                continue;
+            }
+            let button = |b: i32| -> bool { raylib::is_gamepad_button_pressed(pad, b) };
+            if button(raylib::GAMEPAD_BUTTON_LEFT_FACE_UP) {
+                dy -= 1;
+            }
+            if button(raylib::GAMEPAD_BUTTON_LEFT_FACE_DOWN) {
+                dy += 1;
+            }
+            if button(raylib::GAMEPAD_BUTTON_LEFT_FACE_LEFT) {
+                dx -= 1;
+            }
+            if button(raylib::GAMEPAD_BUTTON_LEFT_FACE_RIGHT) {
+                dx += 1;
+            }
+            choose = choose || button(raylib::GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+            back = back || button(raylib::GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
+            let (x, y) = (raylib::gamepad_axis_movement(pad, raylib::GAMEPAD_AXIS_LEFT_X), raylib::gamepad_axis_movement(pad, raylib::GAMEPAD_AXIS_LEFT_Y));
+            if x.abs() > sx.abs() {
+                sx = x;
+            }
+            if y.abs() > sy.abs() {
+                sy = y;
+            }
+        }
+        // a stick held over moves at once, then again every fifth of a second
+        if sx.abs() > 0.5 || sy.abs() > 0.5 {
+            self.repeat -= dt;
+            if self.repeat <= 0.0 {
+                self.repeat = if self.repeat < -1.0 { 0.35 } else { 0.18 };
+                if sy.abs() >= sx.abs() {
+                    dy += if sy > 0.0 { 1 } else { -1 };
+                } else {
+                    dx += if sx > 0.0 { 1 } else { -1 };
+                }
+            }
+        } else {
+            self.repeat = -2.0;
+        }
+        (dx.clamp(-1, 1), dy.clamp(-1, 1), choose, back)
     }
 
     /// Put the focus on `index`.
@@ -248,10 +329,10 @@ impl Ui {
         self.released = raylib::is_mouse_button_released(raylib::MOUSE_BUTTON_LEFT);
         self.over_ui = false;
         self.buttons.retain(|_id: &u64, state: &mut ButtonState| {
-                let keep = state.seen;
-                state.seen = false;
-                keep
-            });
+            let keep = state.seen;
+            state.seen = false;
+            keep
+        });
     }
 
     /// Ignore the mouse for the rest of the frame, after [Ui::begin]: no button is hovered,
@@ -383,6 +464,22 @@ impl Ui {
     /// The width and height of `text` drawn at `size` pixels.
     pub fn measure(&self, text: str, size: f32) -> Vector2 {
         raylib::measure_text_ex(self.font_for(size), text, size, self.spacing)
+    }
+
+    /// `text` broken into lines no wider than `width` at `size`.
+    pub fn wrap(&self, text: str, size: f32, width: f32) -> Vec<String> {
+        wrap_text(text, width, |line: str| -> f32 { self.measure(line, size).x })
+    }
+
+    /// Draws `text` wrapped to the width of `rect` from its top, one line under another;
+    /// how tall it came out. Lines past the bottom of `rect` are drawn too.
+    pub fn text_wrapped(&self, text: str, rect: Rectangle, size: f32, color: Color) -> f32 {
+        let lines = self.wrap(text, size, rect.width);
+        let step = (size * 1.2).round();
+        for i in 0..lines.len() {
+            self.text(lines[i].as_str(), Vector2::new(rect.x, rect.y + i as f32 * step), size, color);
+        }
+        lines.len() as f32 * step
     }
 
     /// Text with its top-left corner at `position`.
@@ -522,10 +619,10 @@ impl Ui {
         let dt = self.dt;
         let start = if style.appear { 0.1 } else { 1.0 };
         let state = self.buttons.get_or_insert_with(key, || ButtonState {
-                scale: Tween::new(start, 1.0, 0.3, Ease::QuadInOut),
-                mode: 0,
-                seen: true,
-            });
+            scale: Tween::new(start, 1.0, 0.3, Ease::QuadInOut),
+            mode: 0,
+            seen: true,
+        });
         state.seen = true;
         if mode != state.mode {
             state.mode = mode;
@@ -622,4 +719,165 @@ impl Column {
     pub fn skip(&mut self, height: f32) {
         self.y += height;
     }
+}
+
+/// Rectangles side by side, `gap` apart, `height` tall, starting at `x`, `y`.
+#[copy]
+pub struct Row {
+    /// The left edge of the next rectangle.
+    pub x: f32,
+    /// The top of the rectangles.
+    pub y: f32,
+    /// The height of the rectangles.
+    pub height: f32,
+    /// The space between one rectangle and the next.
+    pub gap: f32,
+}
+
+impl Row {
+    /// A row whose first rectangle has its top-left corner at `x`, `y`.
+    pub fn new(x: f32, y: f32, height: f32, gap: f32) -> Row {
+        Row { x, y, height, gap }
+    }
+
+    /// A row of rectangles as wide as `widths` and `gap` apart, centred horizontally in
+    /// `outer` at its `y`.
+    pub fn centered_in(outer: Rectangle, y: f32, height: f32, gap: f32, widths: [f32]) -> Row {
+        let mut total = 0.0;
+        for w in widths.iter() {
+            total += *w;
+        }
+        total += gap * (widths.len().max(1) - 1) as f32;
+        Row { x: outer.x + (outer.width - total) * 0.5, y, height, gap }
+    }
+
+    /// The next rectangle, `width` wide.
+    pub fn next(&mut self, width: f32) -> Rectangle {
+        let r = Rectangle::new(self.x, self.y, width, self.height);
+        self.x += width + self.gap;
+        r
+    }
+
+    /// Leave `width` empty.
+    pub fn skip(&mut self, width: f32) {
+        self.x += width;
+    }
+}
+
+/// Cells of a grid, numbered along the rows as [Focus::update_grid] moves through them.
+#[copy]
+pub struct Grid {
+    /// The top-left corner of the first cell.
+    pub x: f32,
+    /// The top of the first row.
+    pub y: f32,
+    /// A cell's width.
+    pub cell_width: f32,
+    /// A cell's height.
+    pub cell_height: f32,
+    /// Cells in a row.
+    pub columns: i32,
+    /// The space between cells.
+    pub gap: f32,
+}
+
+impl Grid {
+    /// `columns` cells to a row filling `outer`'s width, each `cell_height` tall.
+    pub fn filling(outer: Rectangle, columns: i32, cell_height: f32, gap: f32) -> Grid {
+        let columns = columns.max(1);
+        let cell_width = (outer.width - gap * (columns - 1) as f32) / columns as f32;
+        Grid { x: outer.x, y: outer.y, cell_width, cell_height, columns, gap }
+    }
+
+    /// Cell `index`.
+    pub fn cell(&self, index: i32) -> Rectangle {
+        let (col, row) = (index % self.columns, index / self.columns);
+        Rectangle::new(self.x + col as f32 * (self.cell_width + self.gap), self.y + row as f32 * (self.cell_height + self.gap), self.cell_width, self.cell_height)
+    }
+}
+
+/// Where in a rectangle something is put: a corner, the middle of an edge, or the centre.
+#[copy]
+#[reflect]
+pub enum Corner {
+    /// The top-left corner.
+    TopLeft,
+    /// The middle of the top edge.
+    Top,
+    /// The top-right corner.
+    TopRight,
+    /// The middle of the left edge.
+    Left,
+    /// The centre.
+    Center,
+    /// The middle of the right edge.
+    Right,
+    /// The bottom-left corner.
+    BottomLeft,
+    /// The middle of the bottom edge.
+    Bottom,
+    /// The bottom-right corner.
+    BottomRight,
+}
+
+/// A `width` by `height` rectangle at `anchor` in `outer`, kept `margin` from the edges it is
+/// against: a HUD's corners and edges.
+pub fn anchored(outer: Rectangle, corner: Corner, width: f32, height: f32, margin: f32) -> Rectangle {
+    let (fx, fy) = match corner {
+        Corner::TopLeft => (0.0, 0.0),
+        Corner::Top => (0.5, 0.0),
+        Corner::TopRight => (1.0, 0.0),
+        Corner::Left => (0.0, 0.5),
+        Corner::Center => (0.5, 0.5),
+        Corner::Right => (1.0, 0.5),
+        Corner::BottomLeft => (0.0, 1.0),
+        Corner::Bottom => (0.5, 1.0),
+        Corner::BottomRight => (1.0, 1.0),
+    };
+    let x = outer.x + margin + (outer.width - width - 2.0 * margin) * fx;
+    let y = outer.y + margin + (outer.height - height - 2.0 * margin) * fy;
+    Rectangle::new(x, y, width, height)
+}
+
+/// `rect` made `pixels` smaller on every side.
+pub fn inset(rect: Rectangle, pixels: f32) -> Rectangle {
+    Rectangle::new(rect.x + pixels, rect.y + pixels, (rect.width - 2.0 * pixels).max(0.0), (rect.height - 2.0 * pixels).max(0.0))
+}
+
+/// `text` broken into lines no wider than `width` as `measure` measures them, at spaces where
+/// it can and inside a word too long for a line, keeping the line breaks it has.
+pub fn wrap_text(text: str, width: f32, measure: |str| -> f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split("\n") {
+        let mut line = String::new();
+        for word in paragraph.split(" ") {
+            let mut candidate = line.clone();
+            if !candidate.is_empty() {
+                candidate.push_str(" ");
+            }
+            candidate.push_str(word);
+            if measure(candidate.as_str()) <= width || line.is_empty() && measure(word) <= width {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(line);
+                line = String::new();
+            }
+            // a word too long for a line is broken where it reaches the edge
+            for c in word.chars() {
+                let mut longer = line.clone();
+                longer.push_char(c);
+                if measure(longer.as_str()) > width && !line.is_empty() {
+                    lines.push(line);
+                    line = String::new();
+                    line.push_char(c);
+                } else {
+                    line = longer;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines
 }

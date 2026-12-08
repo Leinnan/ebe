@@ -1,0 +1,175 @@
+//! What a game asks of the page it runs in, in a browser. On the desktop every answer is
+//! the plain one, so a game calls these without `#[cfg]`.
+//!
+//! ```ebe no_run
+//! # use core::fs;
+//! # use ebegine::app::web;
+//! # fn desktop_save_path() -> String { String::from("game.sav") }
+//! # let (tapped_the_corner, bytes) = (false, [1u8, 2, 3].as_slice());
+//! let touch = web::touch_device();          // draw the on-screen pad?
+//! if tapped_the_corner && web::can_fullscreen() {
+//!     web::toggle_fullscreen();             // right after the tap, while it still counts
+//! }
+//! let path = match web::save_dir() {
+//!     Some(dir) => format("{}/game.sav", dir),
+//!     None => desktop_save_path(),
+//! };
+//! fs::write(path.as_str(), bytes)?;
+//! web::keep_saves();
+//! ```
+//!
+//! The canvas itself is the app's window: [ebegine::app::AppDesc] with `fill_page` has it
+//! cover the page and follow its size.
+
+/// Whether the program runs in a browser.
+#[cfg(arch = "wasm32")]
+pub fn in_browser() -> bool {
+    true
+}
+
+/// Whether the program runs in a browser.
+#[cfg(not(arch = "wasm32"))]
+pub fn in_browser() -> bool {
+    false
+}
+
+/// The size to draw at for an area `width` by `height`: its shape, never under
+/// `min_height` tall. For a game whose screens are laid out for a height: a phone on its
+/// side, some 844 by 390, draws at about 1298 by 600 and the browser scales it down.
+pub fn size_for(width: f32, height: f32, min_height: f32) -> (i32, i32) {
+    let scale = (min_height / height.max(1.0)).max(1.0);
+    ((width * scale).round().max(1.0) as i32, (height * scale).round().max(1.0) as i32)
+}
+
+#[cfg(arch = "wasm32")]
+extern "C" {
+    fn emscripten_run_script(script: *u8);
+    fn emscripten_run_script_int(script: *u8) -> i32;
+    fn emscripten_get_element_css_size(target: *u8, width: *f64, height: *f64) -> i32;
+    fn emscripten_get_device_pixel_ratio() -> f64;
+}
+
+/// Runs JavaScript on the page. Nothing on the desktop.
+#[cfg(arch = "wasm32")]
+pub fn run_script(script: str) {
+    let text = format("{}\0", script);
+    unchecked {
+        emscripten_run_script(text.as_str().ptr());
+    }
+}
+
+/// Runs JavaScript on the page. Nothing on the desktop.
+#[cfg(not(arch = "wasm32"))]
+pub fn run_script(_script: str) {}
+
+/// Runs JavaScript on the page and gives the whole number it comes to. 0 on the desktop.
+#[cfg(arch = "wasm32")]
+pub fn script_int(script: str) -> i32 {
+    let text = format("{}\0", script);
+    unchecked { emscripten_run_script_int(text.as_str().ptr()) }
+}
+
+/// Runs JavaScript on the page and gives the whole number it comes to. 0 on the desktop.
+#[cfg(not(arch = "wasm32"))]
+pub fn script_int(_script: str) -> i32 {
+    0
+}
+
+/// How big the canvas shows on the page, in the page's own units (CSS pixels). `None` on
+/// the desktop.
+#[cfg(arch = "wasm32")]
+pub fn canvas_size() -> Option<(f32, f32)> {
+    let mut width = 0.0f64;
+    let mut height = 0.0f64;
+    let failed = unchecked { emscripten_get_element_css_size("#canvas\0".ptr(), &mut width as *f64, &mut height as *f64) };
+    if failed != 0 || width < 1.0 || height < 1.0 {
+        return None;
+    }
+    Some((width as f32, height as f32))
+}
+
+/// How big the canvas shows on the page, in the page's own units (CSS pixels). `None` on
+/// the desktop.
+#[cfg(not(arch = "wasm32"))]
+pub fn canvas_size() -> Option<(f32, f32)> {
+    None
+}
+
+/// How many of the screen's pixels one of the page's units is: 2 or 3 on a phone. 1 on the
+/// desktop, where the window says ([ebegine::app::App::scale]).
+#[cfg(arch = "wasm32")]
+pub fn pixel_ratio() -> f32 {
+    unchecked { emscripten_get_device_pixel_ratio() as f32 }
+}
+
+/// How many of the screen's pixels one of the page's units is: 2 or 3 on a phone. 1 on the
+/// desktop, where the window says ([ebegine::app::App::scale]).
+#[cfg(not(arch = "wasm32"))]
+pub fn pixel_ratio() -> f32 {
+    1.0
+}
+
+/// Whether the browser reports a touchscreen or a coarse primary pointer without hover.
+/// False in a native desktop app.
+pub fn touch_device() -> bool {
+    script_int("(navigator.maxTouchPoints > 0 || (window.matchMedia && matchMedia('(hover: none) and (pointer: coarse)').matches)) ? 1 : 0") != 0
+}
+
+/// Whether the page can fill the screen: not on an iPhone, which has no fullscreen. False
+/// on the desktop, where the window does it ([ebegine::app::App::set_fullscreen]).
+pub fn can_fullscreen() -> bool {
+    script_int("(document.fullscreenEnabled || document.webkitFullscreenEnabled) ? 1 : 0") != 0
+}
+
+/// Whether the page fills the screen now.
+pub fn is_fullscreen() -> bool {
+    script_int("(document.fullscreenElement || document.webkitFullscreenElement) ? 1 : 0") != 0
+}
+
+/// Fills the screen with the page, turned on its side where the phone allows, or leaves
+/// the fullscreen. A browser only obeys just after a tap, a click or a key, so call it
+/// from the frame that saw one.
+pub fn toggle_fullscreen() {
+    run_script(
+        "(function () {
+        var d = document, e = d.documentElement;
+        if (d.fullscreenElement || d.webkitFullscreenElement) {
+            (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+            return;
+        }
+        var go = e.requestFullscreen || e.webkitRequestFullscreen;
+        if (!go) return;
+        var p = go.call(e, { navigationUI: 'hide' });
+        var lock = function () {
+            if (screen.orientation && screen.orientation.lock) {
+                screen.orientation.lock('landscape').catch(function () {});
+            }
+        };
+        if (p && p.then) { p.then(lock).catch(function () {}); } else { lock(); }
+    })();",
+    );
+}
+
+/// The directory a browser keeps between visits, or `None` on the desktop, where a game
+/// saves in its own directories (`core::app::project_dirs`). What was written there on an
+/// earlier visit has been read back before the program starts. Call [keep_saves] after
+/// writing.
+#[cfg(arch = "wasm32")]
+pub fn save_dir() -> Option<str> {
+    Some("/save")
+}
+
+/// The directory a browser keeps between visits, or `None` on the desktop, where a game
+/// saves in its own directories (`core::app::project_dirs`). What was written there on an
+/// earlier visit has been read back before the program starts. Call [keep_saves] after
+/// writing.
+#[cfg(not(arch = "wasm32"))]
+pub fn save_dir() -> Option<str> {
+    None
+}
+
+/// Writes what is in [save_dir] to the browser's storage, in the background. Without it a
+/// file written there is gone when the page is closed. Nothing on the desktop.
+pub fn keep_saves() {
+    run_script("if (globalThis.ebegineKeepSaves) { globalThis.ebegineKeepSaves(); }");
+}

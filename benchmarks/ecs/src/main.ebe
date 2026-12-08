@@ -1,0 +1,630 @@
+use core::sync::Arc;
+use core::thread::Pool;
+use core::time::Instant;
+use world::{ChildOf, Cursor, Entity, On, Query, Read, Schedule, World, Write, propagate};
+
+struct Position { x: u32 }
+struct Velocity { x: u32 }
+struct Mass { x: u32 }
+struct Selected {}
+struct Tag {}
+struct Local { x: u32 }
+struct Global { x: u32 }
+struct Ping { n: u32 }
+struct Asleep {}
+
+fn report(name: str, start: Instant, check: u64) {
+    println("{} {:.3} ms check {}", name, start.elapsed().as_secs_f64() * 1000.0, check);
+}
+
+fn next(rng: &mut u32) -> u32 {
+    *rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+    *rng
+}
+
+fn seed(extra_columns: bool) -> World {
+    let mut world = World::new();
+    let mut rng = 2654435769u32;
+    for i in 0..20000 {
+        let r = next(&mut rng);
+        let e = world.spawn();
+        world.insert(e, Position { x: r % 1000 });
+        world.insert(e, Velocity { x: r % 19 });
+        world.insert(e, Mass { x: 1 + r % 3 });
+        if i % 100 == 0 {
+            world.insert(e, Selected {});
+        }
+    }
+    let anchor = world.spawn();
+    if extra_columns {
+        world.insert(anchor, [0u32; 1]);
+        world.insert(anchor, [0u32; 2]);
+        world.insert(anchor, [0u32; 3]);
+        world.insert(anchor, [0u32; 4]);
+        world.insert(anchor, [0u32; 5]);
+        world.insert(anchor, [0u32; 6]);
+        world.insert(anchor, [0u32; 7]);
+        world.insert(anchor, [0u32; 8]);
+        world.insert(anchor, [0u32; 9]);
+        world.insert(anchor, [0u32; 10]);
+        world.insert(anchor, [0u32; 11]);
+        world.insert(anchor, [0u32; 12]);
+        world.insert(anchor, [0u32; 13]);
+        world.insert(anchor, [0u32; 14]);
+        world.insert(anchor, [0u32; 15]);
+        world.insert(anchor, [0u32; 16]);
+        world.insert(anchor, [0u32; 17]);
+        world.insert(anchor, [0u32; 18]);
+        world.insert(anchor, [0u32; 19]);
+        world.insert(anchor, [0u32; 20]);
+        world.insert(anchor, [0u32; 21]);
+        world.insert(anchor, [0u32; 22]);
+        world.insert(anchor, [0u32; 23]);
+        world.insert(anchor, [0u32; 24]);
+        world.insert(anchor, [0u32; 25]);
+        world.insert(anchor, [0u32; 26]);
+        world.insert(anchor, [0u32; 27]);
+        world.insert(anchor, [0u32; 28]);
+        world.insert(anchor, [0u32; 29]);
+        world.insert(anchor, [0u32; 30]);
+        world.insert(anchor, [0u32; 31]);
+        world.insert(anchor, [0u32; 32]);
+    }
+    world
+}
+
+// 50 passes over 20,000 entities joining two components.
+fn dense(world: &mut World) -> u64 {
+    let mut check = 0u64;
+    for _ in 0..50 {
+        let total = &mut check;
+        Query::<(Write<Position>, Read<Velocity>)>::new().for_each(world, |_world, _entity, row| {
+            let (p, v) = row;
+            p.x += v.x;
+            *total += p.x as u64;
+        });
+    }
+    check
+}
+
+// 50 passes over one component.
+fn single(world: &mut World) -> u64 {
+    let mut check = 0u64;
+    for _ in 0..50 {
+        let total = &mut check;
+        Query::<Read<Position>>::new().for_each(world, |_world, _entity, p| {
+            *total += p.x as u64;
+        });
+    }
+    check
+}
+
+// 50 passes joining three components.
+fn join3(world: &mut World) -> u64 {
+    let mut check = 0u64;
+    for _ in 0..50 {
+        let total = &mut check;
+        Query::<(Write<Position>, Read<Velocity>, Read<Mass>)>::new().for_each(world, |_world, _entity, row| {
+            let (p, v, m) = row;
+            p.x += v.x * m.x;
+            *total += p.x as u64;
+        });
+    }
+    check
+}
+
+// 200 passes selecting one percent of the entities.
+fn selective(world: &mut World) -> u64 {
+    let mut check = 0u64;
+    for _ in 0..200 {
+        let total = &mut check;
+        Query::<Read<Position>>::new().with::<Selected>().for_each(world, |_world, _entity, p| {
+            *total += p.x as u64;
+        });
+    }
+    check
+}
+
+fn scan_changes(world: &mut World) {
+    let count = Query::<Read<Position>>::new().changed::<Position>().count(world);
+    *world.resource_mut::<usize>() += count;
+}
+
+// One initial change scan, then 10,000 schedule runs that find nothing changed.
+fn unchanged(world: &mut World) -> u64 {
+    world.insert_resource(0usize);
+    let mut schedule = Schedule::new();
+    schedule.add("scan changes", scan_changes);
+    schedule.run(world);
+    for _ in 0..10000 {
+        schedule.run(world);
+    }
+    *world.resource::<usize>() as u64
+}
+
+// 20,000 spawn/insert/despawn cycles reusing one entity slot.
+fn churn(world: &mut World) -> u64 {
+    let mut check = 0u64;
+    for i in 0..20000 {
+        let e = world.spawn();
+        world.insert(e, Position { x: i as u32 });
+        check += e.to_bits();
+        assert(world.despawn(e));
+    }
+    check
+}
+
+// Five rounds adding and removing a marker on every one of 20,000 entities.
+fn toggle(world: &mut World) -> u64 {
+    let entities = world.entities();
+    let mut check = 0u64;
+    for _ in 0..5 {
+        for e in &entities {
+            world.insert(*e, Tag {});
+        }
+        check += world.count::<Tag>() as u64;
+        for e in &entities {
+            world.remove::<Tag>(*e);
+        }
+    }
+    check
+}
+
+// 20,000 entities with five components spawned, then all despawned.
+fn spawn5() -> u64 {
+    let mut world = World::new();
+    let mut spawned: Vec<Entity> = Vec::with_capacity(20000);
+    for i in 0..20000 {
+        let e = world.spawn();
+        world.insert(e, Position { x: i as u32 });
+        world.insert(e, Velocity { x: 1 });
+        world.insert(e, Mass { x: 2 });
+        world.insert(e, Local { x: 3 });
+        world.insert(e, Tag {});
+        spawned.push(e);
+    }
+    let check = world.len() as u64;
+    for e in &spawned {
+        world.despawn(*e);
+    }
+    check + world.len() as u64
+}
+
+// Two joins where the second component was inserted in a shuffled order, so the dense
+// arrays of the two tables do not line up.
+fn shuffled() -> u64 {
+    let mut world = World::new();
+    let mut entities: Vec<Entity> = Vec::new();
+    for i in 0..20000 {
+        let e = world.spawn();
+        world.insert(e, Position { x: i as u32 % 1000 });
+        entities.push(e);
+    }
+    let mut rng = 12345u32;
+    let mut i = entities.len();
+    while i > 1 {
+        let j = (next(&mut rng) as usize) % i;
+        i -= 1;
+        let t = entities[i];
+        entities[i] = entities[j];
+        entities[j] = t;
+    }
+    for e in &entities {
+        world.insert(*e, Velocity { x: e.index() % 7 });
+    }
+    let mut check = 0u64;
+    for _ in 0..50 {
+        let total = &mut check;
+        Query::<(Write<Position>, Read<Velocity>)>::new().for_each(&mut world, |_world, _entity, row| {
+            let (p, v) = row;
+            p.x += v.x;
+            *total += p.x as u64;
+        });
+    }
+    check
+}
+
+fn hierarchy() -> World {
+    let mut world = World::new();
+    for r in 0..1000u32 {
+        let root = world.spawn();
+        world.insert(root, Local { x: r });
+        for c in 0..3u32 {
+            let child = world.spawn();
+            world.insert(child, Local { x: c });
+            world.set_parent(child, root);
+            for g in 0..3u32 {
+                let grandchild = world.spawn();
+                world.insert(grandchild, Local { x: g });
+                world.set_parent(grandchild, child);
+            }
+        }
+    }
+    world
+}
+
+fn carry(world: &mut World) {
+    propagate::<Local, Global>(world, |l: &Local| Global { x: l.x }, |p: &Global, l: &Local| Global { x: p.x + l.x });
+}
+
+fn global_sum(world: &mut World) -> u64 {
+    let mut check = 0u64;
+    let total = &mut check;
+    Query::<Read<Global>>::new().for_each(world, |_world, _entity, g| {
+        *total += g.x as u64;
+    });
+    check
+}
+
+// 13,000 entities in 1,000 trees, propagated in 100 schedule runs where nothing moves.
+fn propagate_static() -> u64 {
+    let mut world = hierarchy();
+    let mut schedule = Schedule::new();
+    schedule.add("propagate", carry);
+    for _ in 0..100 {
+        schedule.run(&mut world);
+    }
+    global_sum(&mut world)
+}
+
+// The same, with a tenth of the roots moving before each run.
+fn propagate_moving() -> u64 {
+    let mut world = hierarchy();
+    let mut schedule = Schedule::new();
+    schedule.add("move", |w: &mut World| {
+        let mut n = 0u32;
+        let count = &mut n;
+        Query::<Write<Local>>::new().without::<ChildOf>().for_each(w, |_world, _entity, l| {
+            if *count % 10 == 0 {
+                l.x += 1;
+            }
+            *count += 1;
+        });
+    });
+    schedule.add("propagate", carry).after("move");
+    for _ in 0..100 {
+        schedule.run(&mut world);
+    }
+    global_sum(&mut world)
+}
+
+// 20,000 insertions and removals of a component with add and remove hooks.
+fn hooks() -> u64 {
+    let mut world = World::new();
+    world.insert_resource(0u64);
+    world.on_add::<Tag>(|w: &mut World, _e| {
+        *w.resource_mut::<u64>() += 1;
+    });
+    world.on_remove::<Tag>(|w: &mut World, _e| {
+        *w.resource_mut::<u64>() += 2;
+    });
+    let mut entities: Vec<Entity> = Vec::new();
+    for _ in 0..1000 {
+        entities.push(world.spawn());
+    }
+    for _ in 0..10 {
+        for e in &entities {
+            world.insert(*e, Tag {});
+        }
+        for e in &entities {
+            world.remove::<Tag>(*e);
+        }
+    }
+    *world.resource::<u64>()
+}
+
+// 20,000 triggers on entities among 1,000 that each have an observer of their own.
+fn observers() -> u64 {
+    let mut world = World::new();
+    world.insert_resource(0u64);
+    let mut entities: Vec<Entity> = Vec::new();
+    for _ in 0..1000 {
+        let e = world.spawn();
+        world.observe_entity(e, |w: &mut World, ping: &On<Ping>| {
+            *w.resource_mut::<u64>() += ping.n as u64;
+        });
+        entities.push(e);
+    }
+    for i in 0..20000 {
+        world.trigger_on(entities[i % 1000], Ping { n: 1 });
+    }
+    *world.resource::<u64>()
+}
+
+// 1,000 schedule runs, each changing one percent of 20,000 positions and counting the
+// changes.
+fn sparse_changes(world: &mut World) -> u64 {
+    let entities = world.entities();
+    world.insert_resource(0usize);
+    let mut schedule = Schedule::new();
+    let mut round = 0usize;
+    let all = entities.clone();
+    schedule.add("edit", |w: &mut World| {
+        let mut i = round % 100;
+        while i < all.len() {
+            w.edit_component::<Position, ()>(all[i], |p| {
+                p.x += 1;
+            });
+            i += 100;
+        }
+        round += 1;
+    });
+    schedule.add("scan changes", scan_changes).after("edit");
+    for _ in 0..1000 {
+        schedule.run(world);
+    }
+    *world.resource::<usize>() as u64
+}
+
+// 2,000 messages sent and read in each of 100 frames.
+fn messages(world: &mut World) -> u64 {
+    let mut cursor = Cursor::new();
+    let mut check = 0u64;
+    for frame in 0..100u32 {
+        for i in 0..2000u32 {
+            world.send(Ping { n: frame + i });
+        }
+        for ping in world.read::<Ping>(&mut cursor) {
+            check += ping.n as u64;
+        }
+        world.update_messages();
+    }
+    check
+}
+
+// The dense join of `dense` over a world whose Position and Velocity tables are grouped:
+// 50 passes by rows, then 50 by slices.
+fn grouped(extra_columns: bool) {
+    let mut world = seed(extra_columns);
+    world.group::<(Position, Velocity)>();
+    let start = Instant::now();
+    let mut check = 0u64;
+    for _ in 0..50 {
+        let total = &mut check;
+        Query::<(Write<Position>, Read<Velocity>)>::new().for_each(&mut world, |_world, _entity, row| {
+            let (p, v) = row;
+            p.x += v.x;
+            *total += p.x as u64;
+        });
+    }
+    report("grouped_rows", start, check);
+    let start = Instant::now();
+    let mut check = 0u64;
+    for _ in 0..50 {
+        let total = &mut check;
+        Query::<(Write<Position>, Read<Velocity>)>::new().for_each_slice(&mut world, |_world, _entities, columns| {
+            let (mut positions, velocities) = columns;
+            let positions = positions.as_mut_slice();
+            let mut sum = 0u64;
+            let mut i = 0usize;
+            while i < positions.len() {
+                positions[i].x += velocities[i].x;
+                sum += positions[i].x as u64;
+                i += 1;
+            }
+            *total += sum;
+        });
+    }
+    report("grouped_slices", start, check);
+}
+
+// `spawn5` with the five components given as one bundle.
+fn bundle5() -> u64 {
+    let mut world = World::new();
+    let spawned = world.spawn_batch(20000, |i| (Position { x: i as u32 }, Velocity { x: 1 }, Mass { x: 2 }, Local { x: 3 }, Tag {}));
+    let check = world.len() as u64;
+    for e in &spawned {
+        world.despawn(*e);
+    }
+    check + world.len() as u64
+}
+
+// Some arithmetic for each row: enough work that threads pay off.
+fn churn_bits(seed: u32) -> u32 {
+    let mut x = seed | 1;
+    for _ in 0..64 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+    }
+    x % 7
+}
+
+// 20 passes of a join doing `churn_bits` for each row, on one thread and then on a pool.
+fn heavy(extra_columns: bool, pool: &Pool) {
+    let mut world = seed(extra_columns);
+    let start = Instant::now();
+    let mut check = 0u64;
+    for _ in 0..20 {
+        let total = &mut check;
+        Query::<(Write<Position>, Read<Velocity>)>::new().for_each(&mut world, |_world, _entity, row| {
+            let (p, v) = row;
+            p.x = p.x % 1000 + churn_bits(p.x + v.x);
+            *total += p.x as u64;
+        });
+    }
+    report("heavy_one_thread", start, check);
+    let mut world = seed(extra_columns);
+    let start = Instant::now();
+    let mut check = 0u64;
+    for _ in 0..20 {
+        let sum: core::sync::Atomic<u64> = core::sync::Atomic::new(0);
+        let total = &sum;
+        Query::<(Write<Position>, Read<Velocity>)>::new().par_for_each(&mut world, pool, |_par, _entity, row| {
+            let (p, v) = row;
+            p.x = p.x % 1000 + churn_bits(p.x + v.x);
+            total.fetch_add(p.x as u64);
+        });
+        check += sum.load();
+    }
+    report("heavy_pool", start, check);
+}
+
+// 50 runs of a schedule with three parallel systems that touch different components,
+// without a pool and then with one.
+fn parallel_schedule(pool: Arc<Pool>) {
+    for with_pool in [false, true] {
+        let mut world = seed(false);
+        let mut schedule = Schedule::new();
+        if with_pool {
+            schedule.set_pool(Some(pool.clone()));
+        }
+        schedule.add_par("move", Query::<(Write<Position>, Read<Velocity>)>::new(), |_par, _e, row| {
+            let (p, v) = row;
+            p.x = p.x % 1000 + churn_bits(p.x + v.x);
+        });
+        schedule.add_par("weigh", Query::<Write<Mass>>::new(), |_par, _e, m| {
+            m.x = 1 + churn_bits(m.x) % 3;
+        });
+        schedule.add_par("turn", Query::<Write<Velocity>>::new().with::<Selected>(), |_par, _e, v| {
+            v.x = churn_bits(v.x) % 19;
+        });
+        let start = Instant::now();
+        for _ in 0..50 {
+            schedule.run(&mut world);
+        }
+        let mut check = 0u64;
+        let total = &mut check;
+        Query::<Read<Position>>::new().for_each(&mut world, |_w, _e, p| {
+            *total += p.x as u64;
+        });
+        report(if with_pool { "schedule_pool" } else { "schedule_one_thread" }, start, check);
+    }
+}
+
+// Six entities with a `Position` and a `Velocity`, five of them `Selected` and one of
+// those `Asleep`: a world where a query matches a handful of rows, so that what a run of a
+// query costs before its rows is most of what is timed.
+fn small_world() -> World {
+    let mut world = World::new();
+    for i in 0..6 {
+        let e = world.spawn();
+        world.insert(e, Position { x: i as u32 });
+        world.insert(e, Velocity { x: 1 + i as u32 });
+        if i < 5 {
+            world.insert(e, Selected {});
+        }
+        if i == 4 {
+            world.insert(e, Asleep {});
+        }
+    }
+    world.insert_resource(0u64);
+    world
+}
+
+fn small_visit(world: &mut World) {
+    let mut sum = 0u64;
+    let total = &mut sum;
+    Query::<(Write<Position>, Read<Velocity>)>::new().with::<Selected>().without::<Asleep>().for_each(world, |_world, _entity, row| {
+        let (p, v) = row;
+        p.x += v.x;
+        *total += p.x as u64;
+    });
+    *world.resource_mut::<u64>() += sum;
+}
+
+fn small_count(world: &mut World) {
+    let count = Query::<Read<Velocity>>::new().with::<Selected>().without::<Asleep>().count(world);
+    *world.resource_mut::<u64>() += count as u64;
+}
+
+fn small_added(world: &mut World) {
+    // nothing is added after the first run: the query stops before its rows
+    let count = Query::<Read<Position>>::new().added::<Velocity>().count(world);
+    *world.resource_mut::<u64>() += count as u64;
+}
+
+// 100,000 runs of a query built anew each time, as a system builds it, matching four of
+// six rows.
+fn small_queries() -> u64 {
+    let mut world = small_world();
+    for _ in 0..100000 {
+        small_visit(&mut world);
+    }
+    *world.resource::<u64>()
+}
+
+// 2,500 runs of a schedule of 48 systems, each one small query: a third visit four rows,
+// a third count them, a third find nothing added.
+fn small_systems() -> u64 {
+    let mut world = small_world();
+    let mut schedule = Schedule::new();
+    for i in 0..16 {
+        schedule.add(format("visit {}", i).as_str(), small_visit);
+        schedule.add(format("count {}", i).as_str(), small_count);
+        schedule.add(format("added {}", i).as_str(), small_added);
+    }
+    for _ in 0..2500 {
+        schedule.run(&mut world);
+    }
+    *world.resource::<u64>()
+}
+
+fn main(args: Vec<String>) {
+    let repeat = if args.len() > 1 { args[1].as_str().parse_int().unwrap_or(1).max(1) } else { 1 };
+    let extra_columns = args.len() < 3 || args[2].as_str() != "--narrow";
+    for _ in 0..repeat {
+        let mut world = seed(extra_columns);
+        let start = Instant::now();
+        let check = dense(&mut world);
+        report("dense", start, check);
+        let start = Instant::now();
+        let check = single(&mut world);
+        report("single", start, check);
+        let start = Instant::now();
+        let check = join3(&mut world);
+        report("join3", start, check);
+        let start = Instant::now();
+        let check = selective(&mut world);
+        report("selective", start, check);
+        let start = Instant::now();
+        let check = unchanged(&mut world);
+        report("unchanged", start, check);
+        let start = Instant::now();
+        let check = sparse_changes(&mut world);
+        report("sparse_changes", start, check);
+        let start = Instant::now();
+        let check = churn(&mut world);
+        report("churn", start, check);
+        let start = Instant::now();
+        let check = toggle(&mut world);
+        report("toggle", start, check);
+        let start = Instant::now();
+        let check = messages(&mut world);
+        report("messages", start, check);
+        let start = Instant::now();
+        let check = spawn5();
+        report("spawn5", start, check);
+        let start = Instant::now();
+        let check = shuffled();
+        report("shuffled", start, check);
+        let start = Instant::now();
+        let check = propagate_static();
+        report("propagate_static", start, check);
+        let start = Instant::now();
+        let check = propagate_moving();
+        report("propagate_moving", start, check);
+        let start = Instant::now();
+        let check = hooks();
+        report("hooks", start, check);
+        let start = Instant::now();
+        let check = observers();
+        report("observers", start, check);
+        grouped(extra_columns);
+        let start = Instant::now();
+        let check = bundle5();
+        report("bundle5", start, check);
+        let start = Instant::now();
+        let check = small_queries();
+        report("small_queries", start, check);
+        let start = Instant::now();
+        let check = small_systems();
+        report("small_systems", start, check);
+    }
+    // the parallel workloads, against a pool of every processor but one
+    let pool = Arc::new(Pool::new(core::thread::available_parallelism().max(2) - 1));
+    for _ in 0..repeat {
+        heavy(extra_columns, &*pool);
+        parallel_schedule(pool.clone());
+    }
+}

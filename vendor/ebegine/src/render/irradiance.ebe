@@ -1,0 +1,329 @@
+//! The light a room keeps: [IrradianceVolume], [Renderer::set_irradiance] and
+//! [Renderer::bake_irradiance].
+//!
+//! Light that comes straight from a lamp is worked out for every texel. The light that
+//! comes by way of everything else (the sky through a window, the floor in the sun, a red
+//! wall) is far too much to follow each frame, and a scene has stood in for it with one
+//! colour or one image for all of it ([Lighting::ambient], the [Environment]). A volume
+//! is a box of the scene with places in rows through it, and at each place the light that
+//! arrives there from every side, worked out ahead of time by looking: the scene is
+//! drawn from the place to six sides, and what is seen is kept as four numbers a colour,
+//! how much light and which way most of it comes from. A surface in the box takes the
+//! light of the places around it in place of the light from all around.
+//!
+//! What the places see is the scene as it is lit, the volume's own light included: after
+//! the first time through, a place has the light that comes straight from the lamps and
+//! the sky by way of one surface; every further time adds a surface on the way.
+//!
+//! Only on [Tier::High].
+//!
+//! ```ebe no_run
+//! # use core::fs;
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::shader::Library;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let filter = EnvironmentFilter::new(app.gpu(), &mut library)?;
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let list = DrawList::new();
+//! # let first = 0;
+//! renderer.set_irradiance(app.gpu(), [IrradianceVolume::room(Vec3::new(0.0, 2.0, 0.0), Vec3::new(12.0, 4.0, 8.0), 2.0)].as_slice());
+//! // in frames, after `renderer.begin`, until every place has been looked from twice:
+//! let places = renderer.irradiance()[0].places();
+//! renderer.bake_irradiance(app.gpu(), &filter, 0, first, 8, &lighting, &list);
+//! // and kept in a file, to be set from it the next time
+//! fs::write("hall.probes", renderer.irradiance_bytes(app.gpu())?.as_slice())?;
+//! # let bytes = fs::read("hall.probes")?;
+//! renderer.set_irradiance_from(app.gpu(), bytes.as_slice())?;
+//! ```
+
+use core::replace;
+use core::math3d::Vec3;
+use ebegine::gpu;
+use ebegine::gpu::{Buffer, BufferKind, Error, Format, Gpu, Texture, TextureDesc, TextureKind, ViewDesc};
+
+/// The most volumes a scene has ([Renderer::set_irradiance]).
+pub const MAX_VOLUMES: usize = 8;
+
+/// The most places a volume has along each of its sides.
+pub const MAX_VOLUME_PLACES: u32 = 64;
+
+// how many numbers the shader's Volume is
+const VOLUME_NUMBERS: usize = 16;
+
+// the texels on a side of what a place sees
+const PLACE_SIDE: u32 = 32;
+
+/// A box of the scene and the rows of places in it where the light from every side is
+/// kept.
+#[copy]
+pub struct IrradianceVolume {
+    /// The middle of the box.
+    pub center: Vec3,
+    /// From the middle of the box to its sides.
+    pub half: Vec3,
+    /// How many places there are along X, each in the middle of its part of the box.
+    pub across: u32,
+    /// How many along Y.
+    pub high: u32,
+    /// How many along Z.
+    pub deep: u32,
+    /// How far beyond the box's sides the volume still lights, less and less.
+    pub fade: f32,
+    /// How far a place sees.
+    pub reach: f32,
+}
+
+impl IrradianceVolume {
+    /// A volume for a room of `size` around `center`, with a place about every `spacing`
+    /// units: the room is cut into parts no bigger than that, and a place is in the middle
+    /// of each, so none is in a wall. It gives way over a unit beyond the walls, and its
+    /// places see 200 units far.
+    pub fn room(center: Vec3, size: Vec3, spacing: f32) -> IrradianceVolume {
+        let step = spacing.max(0.01);
+        let along = |length: f32| -> u32 {
+            let parts = (length / step).ceil();
+            if parts < 1.0 { 1 } else if parts > MAX_VOLUME_PLACES as f32 { MAX_VOLUME_PLACES } else { parts as u32 }
+        };
+        IrradianceVolume { center, half: size * 0.5, across: along(size.x), high: along(size.y), deep: along(size.z), fade: 1.0, reach: 200.0 }
+    }
+
+    /// Giving way over `fade` units beyond the sides of its box.
+    pub fn with_fade(self, fade: f32) -> IrradianceVolume {
+        IrradianceVolume { fade, ..self }
+    }
+
+    /// How many places it has.
+    pub fn places(self) -> u32 {
+        self.across * self.high * self.deep
+    }
+
+    /// Where the place number `index` is: they are counted along X first, then up, then
+    /// along Z.
+    pub fn place(self, index: u32) -> Vec3 {
+        let (x, y, z) = (index % self.across, index / self.across % self.high, index / (self.across * self.high));
+        let part = |i: u32, count: u32, half: f32| -> f32 { ((i as f32 + 0.5) / count as f32 * 2.0 - 1.0) * half };
+        self.center + Vec3::new(part(x, self.across, self.half.x), part(y, self.high, self.half.y), part(z, self.deep, self.half.z))
+    }
+
+    /// How much of the light from all around the volume answers for at `point`, 0 to 1:
+    /// all of it in the box and on its sides, none further beyond them than
+    /// [IrradianceVolume::fade].
+    pub fn weight_at(self, point: Vec3) -> f32 {
+        let outside = (point - self.center).abs() - self.half;
+        let beyond = outside.x.max(outside.y).max(outside.z).max(0.0);
+        (1.0 - beyond / self.fade.max(0.0001)).max(0.0)
+    }
+
+    // with no more places along a side than a volume has
+    fn held(self) -> IrradianceVolume {
+        let some = |count: u32| -> u32 { if count < 1 { 1 } else if count > MAX_VOLUME_PLACES { MAX_VOLUME_PLACES } else { count } };
+        IrradianceVolume { across: some(self.across), high: some(self.high), deep: some(self.deep), ..self }
+    }
+}
+
+// The volumes of a scene: their light as the slices of one block of texels, each
+// volume's one after another's, and their boxes as the shaders read them. In a slice a
+// volume's red is above its green, and that above its blue.
+struct IrradianceSet {
+    list: Vec<IrradianceVolume>,
+    // the first slice of each
+    firsts: Vec<u32>,
+    light: Texture,
+    values: Buffer,
+    // what a place sees, before it is gathered into its texels
+    sides: Texture,
+    graph: FrameGraph,
+}
+
+// the numbers of the shader's `volumes`
+fn volume_numbers(list: [IrradianceVolume], firsts: [u32]) -> Vec<f32> {
+    let mut numbers: Vec<f32> = Vec::with_capacity(list.len() * VOLUME_NUMBERS);
+    for place in 0..list.len() {
+        let volume = list[place];
+        // a surface is lit by the places on its own side of a wall: what it reads is a
+        // little way off it, a third of the way to the next place
+        let apart = (volume.half.x * 2.0 / volume.across as f32).min(volume.half.y * 2.0 / volume.high as f32).min(volume.half.z * 2.0 / volume.deep as f32);
+        numbers.extend_from_slice([volume.center.x, volume.center.y, volume.center.z, volume.fade.max(0.0001)].as_slice());
+        numbers.extend_from_slice([volume.half.x.max(0.0001), volume.half.y.max(0.0001), volume.half.z.max(0.0001), apart * 0.33].as_slice());
+        numbers.extend_from_slice([volume.across as f32, volume.high as f32, volume.deep as f32, firsts[place] as f32].as_slice());
+        numbers.extend_from_slice([0.0f32, 0.0, 0.0, 0.0].as_slice());
+    }
+    numbers
+}
+
+// the name a file of volumes starts with, and the bytes of a volume's own numbers in it
+const VOLUMES_MAGIC: u32 = 0x56494245;
+const VOLUME_BYTES: usize = 44;
+
+fn word_at(bytes: [u8], at: usize) -> u32 {
+    bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24
+}
+
+fn float_at(bytes: [u8], at: usize) -> f32 {
+    f32::from_bits(word_at(bytes, at))
+}
+
+impl Renderer {
+    /// Sets the volumes the scene keeps its light in, in place of those it had: at most
+    /// [MAX_VOLUMES], each with [MAX_VOLUME_PLACES] places along a side at most. They
+    /// hold no light until it is looked for ([Renderer::bake_irradiance]) or read
+    /// ([Renderer::set_irradiance_from]): what is in their boxes has none from all
+    /// around until then. With none, or on a tier under [Tier::High], the scene has no
+    /// volumes. It makes textures, so not in every frame.
+    pub fn set_irradiance(&mut self, gpu: &Gpu, volumes: [IrradianceVolume]) {
+        if !self.clustered || volumes.len() == 0 {
+            if self.irradiance.is_some() {
+                self.irradiance = None;
+                self.regroup(gpu);
+            }
+            return;
+        }
+        let count = if volumes.len() < MAX_VOLUMES { volumes.len() } else { MAX_VOLUMES };
+        let mut list: Vec<IrradianceVolume> = Vec::with_capacity(count);
+        let mut firsts: Vec<u32> = Vec::with_capacity(count);
+        let (mut width, mut height, mut depth) = (1u32, 1u32, 0u32);
+        for place in 0..count {
+            let volume = volumes[place].held();
+            width = width.max(volume.across);
+            height = height.max(volume.high * 3);
+            firsts.push(depth);
+            depth += volume.deep;
+            list.push(volume);
+        }
+        let light = gpu.texture(&TextureDesc { label: "irradiance", kind: TextureKind::D3, layers: depth, ..TextureDesc::target(width, height, Format::Rgba16Float) });
+        let sides = gpu.texture(&TextureDesc { label: "irradiance sides", kind: TextureKind::Cube, layers: 6, mips: gpu::mip_count(PLACE_SIDE, PLACE_SIDE), ..TextureDesc::target(PLACE_SIDE, PLACE_SIDE, Format::Rgba16Float) });
+        let numbers = volume_numbers(list.as_slice(), firsts.as_slice());
+        let values = gpu.buffer_with("irradiance", BufferKind::Storage, gpu::bytes_of(numbers.as_slice()));
+        self.irradiance = Some(IrradianceSet { list, firsts, light, values, sides, graph: FrameGraph::new() });
+        // the light is weighed by the table an environment's light is weighed by
+        self.need_brdf(gpu);
+        self.regroup(gpu);
+    }
+
+    /// The volumes the scene keeps its light in ([Renderer::set_irradiance]).
+    pub fn irradiance(&self) -> Vec<IrradianceVolume> {
+        match &self.irradiance {
+            Some(set) => set.list.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Looks for the light at `count` places of the volume number `volume`, from the
+    /// place number `first` on ([IrradianceVolume::place]): all of `list` as it is seen
+    /// from each to six sides, lit by `lighting`, with the sky and shadows, gathered by
+    /// `filter` into the place's texels. After [Renderer::begin], at any time in a frame:
+    /// it is drawn and sent at once, not with the frame's passes, and waits for nothing.
+    /// Six small views of the scene a place: a few places a frame while a game goes on,
+    /// or all of them before it starts.
+    ///
+    /// Going through all the places once gives the light that reaches them by way of one
+    /// surface; each further time adds a surface on the way.
+    pub fn bake_irradiance(&mut self, gpu: &Gpu, filter: &EnvironmentFilter, volume: usize, first: u32, count: u32, lighting: &Lighting, list: &DrawList) {
+        let mut set = match self.irradiance.take() {
+            Some(set) => set,
+            None => return,
+        };
+        if volume >= set.list.len() {
+            self.irradiance = Some(set);
+            return;
+        }
+        let room = set.list[volume];
+        let slice = set.firsts[volume];
+        // the scene's groups read the light while the sides are drawn: the set is the
+        // renderer's again by then
+        let (light, sides) = (set.light.clone(), set.sides.clone());
+        let mut graph = replace(&mut set.graph, FrameGraph::new());
+        self.irradiance = Some(set);
+        let into = light.view_of(&ViewDesc::level(TextureKind::D3, 0));
+        let last = if first + count < room.places() { first + count } else { room.places() };
+        for place in first..last {
+            graph.begin();
+            self.draw_sides(gpu, &mut graph, &sides, room.place(place), room.reach, lighting, list, place > first);
+            let (x, y, z) = (place % room.across, place / room.across % room.high, place / (room.across * room.high));
+            filter.gather_into(gpu, &sides, true, &into, slice + z, x, y, room.high);
+        }
+        match &mut self.irradiance {
+            Some(set) => set.graph = graph,
+            None => {}
+        }
+    }
+
+    /// The volumes and their light as the bytes of a file, for
+    /// [Renderer::set_irradiance_from]: nothing when the scene has no volumes. This waits
+    /// for the GPU, so it is for what bakes a scene's light ahead of time, not for every
+    /// frame.
+    pub fn irradiance_bytes(&self, gpu: &Gpu) -> Result<Vec<u8>, Error> {
+        let mut bytes: Vec<u8> = Vec::new();
+        let set = match &self.irradiance {
+            Some(set) => set,
+            None => return Ok(bytes),
+        };
+        bytes.extend_from_slice(gpu::bytes_of([VOLUMES_MAGIC, 1u32, set.list.len() as u32].as_slice()));
+        for volume in set.list.iter() {
+            bytes.extend_from_slice(gpu::bytes_of([volume.center.x, volume.center.y, volume.center.z, volume.half.x, volume.half.y, volume.half.z, volume.fade, volume.reach].as_slice()));
+            bytes.extend_from_slice(gpu::bytes_of([volume.across, volume.high, volume.deep].as_slice()));
+        }
+        // each volume's texels, slice after slice, a slice's rows from the top
+        let row = set.light.width() as usize * 8;
+        for place in 0..set.list.len() {
+            let volume = set.list[place];
+            for z in 0..volume.deep {
+                let texels = gpu.read_texture(&set.light, set.firsts[place] + z, 0)?;
+                for y in 0..(volume.high * 3) as usize {
+                    bytes.extend_from_slice(texels.as_slice()[y * row..y * row + volume.across as usize * 8]);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Sets the volumes the scene keeps its light in from the bytes of a file
+    /// ([Renderer::irradiance_bytes]), with their light. On a tier under [Tier::High]
+    /// the file is read and the scene has no volumes.
+    pub fn set_irradiance_from(&mut self, gpu: &Gpu, bytes: [u8]) -> Result<(), String> {
+        if bytes.len() < 12 || word_at(bytes, 0) != VOLUMES_MAGIC {
+            return Err(String::from("not a file of irradiance volumes"));
+        }
+        if word_at(bytes, 4) != 1 {
+            return Err(format("a file of irradiance volumes of version {}, where 1 is read", word_at(bytes, 4)));
+        }
+        let count = word_at(bytes, 8) as usize;
+        if count > MAX_VOLUMES || bytes.len() < 12 + count * VOLUME_BYTES {
+            return Err(String::from("a file of irradiance volumes that is cut short"));
+        }
+        let mut list: Vec<IrradianceVolume> = Vec::with_capacity(count);
+        let mut texels = 0usize;
+        for place in 0..count {
+            let at = 12 + place * VOLUME_BYTES;
+            let float = |i: usize| -> f32 { float_at(bytes, at + i * 4) };
+            let volume = IrradianceVolume { center: Vec3::new(float(0), float(1), float(2)), half: Vec3::new(float(3), float(4), float(5)), fade: float(6), reach: float(7), across: word_at(bytes, at + 32), high: word_at(bytes, at + 36), deep: word_at(bytes, at + 40) };
+            if volume.across < 1 || volume.high < 1 || volume.deep < 1 || volume.across > MAX_VOLUME_PLACES || volume.high > MAX_VOLUME_PLACES || volume.deep > MAX_VOLUME_PLACES {
+                return Err(String::from("a file of irradiance volumes with a volume of no size"));
+            }
+            texels += (volume.places() * 3) as usize;
+            list.push(volume);
+        }
+        let start = 12 + count * VOLUME_BYTES;
+        if bytes.len() < start + texels * 8 {
+            return Err(String::from("a file of irradiance volumes that is cut short"));
+        }
+        self.set_irradiance(gpu, list.as_slice());
+        let set = match &self.irradiance {
+            Some(set) => set,
+            None => return Ok(()),
+        };
+        let mut at = start;
+        for place in 0..count {
+            let volume = list[place];
+            let slice = (volume.across * volume.high * 3) as usize * 8;
+            for z in 0..volume.deep {
+                gpu.write_texture_part(&set.light, set.firsts[place] + z, 0, 0, 0, volume.across, volume.high * 3, bytes[at..at + slice]);
+                at += slice;
+            }
+        }
+        Ok(())
+    }
+}

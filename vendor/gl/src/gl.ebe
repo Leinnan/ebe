@@ -1,0 +1,148 @@
+//! OpenGL 3.3 core and OpenGL ES 3.0 (WebGL 2), the part both share: the functions under
+//! their C names in `ffi` (calls go in `unchecked`), their constants without the `GL_`, and
+//! safe values over them.
+//!
+//! - [Texture]: a 2D texture, cube map, 2D array or 3D texture of a [Format], with
+//!   [Texture::set_filter] and [Texture::set_wrap]; [Texture::white] is a 1x1 white one.
+//! - [Buffer] and [VertexArray]: vertex, index and uniform buffers, and the attribute layout
+//!   that reads them.
+//! - [Program]: a vertex and a fragment shader linked, with the attribute locations of
+//!   [ATTRIB_POSITION] and the rest bound before linking, and uniforms set by location.
+//! - [Target]: a framebuffer with colour textures and a depth texture or renderbuffer.
+//! - [set_blend], [set_depth], [set_cull], [set_viewport] and [set_scissor], and
+//!   [reset_2d_state], which leaves the state a 2D batch (raylib's rlgl among them) expects.
+//!
+//! [glsl] puts the `#version` line of the platform in front of a shader: GLSL 3.30 on the
+//! desktop, GLSL ES 3.00 with high precision in the browser. Shaders are written once in
+//! the dialect both share.
+//!
+//! A GL context must be current on the calling thread before anything here is used.
+
+/// The attribute location of a vertex's position (`vec3 vertexPosition`). These are raylib's
+/// own locations, so meshes and shaders written for it keep working.
+pub const ATTRIB_POSITION: u32 = 0;
+/// `vec2 vertexTexCoord`.
+pub const ATTRIB_TEXCOORD: u32 = 1;
+/// `vec3 vertexNormal`.
+pub const ATTRIB_NORMAL: u32 = 2;
+/// `vec4 vertexColor`, from four bytes.
+pub const ATTRIB_COLOR: u32 = 3;
+/// `vec4 vertexTangent`, its `w` the handedness.
+pub const ATTRIB_TANGENT: u32 = 4;
+/// `vec2 vertexTexCoord2`.
+pub const ATTRIB_TEXCOORD2: u32 = 5;
+/// `vec4 vertexBoneIndices`.
+pub const ATTRIB_BONE_INDICES: u32 = 7;
+/// `vec4 vertexBoneWeights`.
+pub const ATTRIB_BONE_WEIGHTS: u32 = 8;
+/// `mat4 instanceTransform`, which takes this location and the three after it.
+pub const ATTRIB_INSTANCE_TRANSFORM: u32 = 9;
+/// `vec2 vertexTexCoord1`: a second UV set as glTF's `TEXCOORD_1`, above the instance
+/// transform.
+pub const ATTRIB_UV1: u32 = 13;
+
+/// The attribute names [Program::new] binds to their locations.
+pub const ATTRIB_NAMES: [(str, u32); 10] = [
+    ("vertexPosition", ATTRIB_POSITION),
+    ("vertexTexCoord", ATTRIB_TEXCOORD),
+    ("vertexNormal", ATTRIB_NORMAL),
+    ("vertexColor", ATTRIB_COLOR),
+    ("vertexTangent", ATTRIB_TANGENT),
+    ("vertexTexCoord2", ATTRIB_TEXCOORD2),
+    ("vertexBoneIndices", ATTRIB_BONE_INDICES),
+    ("vertexBoneWeights", ATTRIB_BONE_WEIGHTS),
+    ("instanceTransform", ATTRIB_INSTANCE_TRANSFORM),
+    ("vertexTexCoord1", ATTRIB_UV1),
+];
+
+/// GLSL source with the version line this platform's OpenGL wants in front.
+pub fn glsl(source: str) -> String {
+    let mut out = String::from(GLSL_VERSION);
+    out.push_str(source);
+    out
+}
+
+/// Whether this build runs OpenGL ES (the browser's WebGL 2) rather than desktop OpenGL.
+pub fn is_gles() -> bool {
+    IS_GLES
+}
+
+#[cfg(not(arch = "wasm32"))]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(not(arch = "wasm32"))]
+const IS_GLES: bool = false;
+// WebGL 2 runs GLSL ES 3.00, which wants the precision of floats said
+#[cfg(arch = "wasm32")]
+const GLSL_VERSION: str = "#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp samplerCube;
+precision highp sampler3D;
+precision highp sampler2DArray;
+precision highp sampler2DShadow;
+";
+#[cfg(arch = "wasm32")]
+const IS_GLES: bool = true;
+
+/// A NUL-terminated copy of `text`, for GL.
+pub fn c_string(text: str) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(text.len() + 1);
+    v.extend_from_slice(text.bytes());
+    v.push(0);
+    v
+}
+
+/// A NUL-terminated string GL handed back, copied; empty for null.
+pub fn from_c(text: *u8) -> String {
+    if unchecked { text.is_null() } {
+        return String::new();
+    }
+    let mut n = 0usize;
+    unchecked {
+        while text.add(n).read() != 0 {
+            n += 1;
+        }
+        String::from_utf8_lossy(slice_from_raw(text, n))
+    }
+}
+
+/// A string of GL's: [VENDOR], [RENDERER], [VERSION] or [SHADING_LANGUAGE_VERSION].
+pub fn string(name: u32) -> String {
+    from_c(unchecked { glGetString(name) })
+}
+
+/// One integer of GL's state.
+pub fn get_int(name: u32) -> i32 {
+    let mut v = 0i32;
+    unchecked { glGetIntegerv(name, &mut v as *i32) };
+    v
+}
+
+/// Whether the context has the extension `name`, as `GL_EXT_color_buffer_float`.
+pub fn has_extension(name: str) -> bool {
+    let n = get_int(NUM_EXTENSIONS);
+    for i in 0..n {
+        if from_c(unchecked { glGetStringi(EXTENSIONS, i as u32) }).as_str() == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// The errors GL has gathered since the last call, as text; empty when none.
+pub fn errors() -> String {
+    let mut out = String::new();
+    for _ in 0..16 {
+        let e = unchecked { glGetError() };
+        if e == NO_ERROR {
+            break;
+        }
+        if out.len() > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(format("0x{:x}", e).as_str());
+    }
+    out
+}

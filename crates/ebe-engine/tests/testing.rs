@@ -72,7 +72,7 @@ fn tests_are_collected_and_run_one_at_a_time() {
     assert!(exe.ends_with(format!(".ebe/test/dev/cranelift/app-test{}", std::env::consts::EXE_SUFFIX)), "{}", exe.display());
 
     let run_test = |index: &str| {
-        let out = Command::new(&exe).arg(index).output().unwrap();
+        let out = Command::new(&exe).arg(index).env("EBE_BACKTRACE", "0").output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string())
     };
     assert_eq!(run_test("0"), (Some(1), "Error: gave up\n".to_string()));
@@ -369,13 +369,118 @@ fn empty_text() {}
 #[test(ignore, panics = "boom")]
 fn fine() {}
 
+#[test(allow_leaks = "")]
+fn no_reason() {}
+
 fn main() {}
 "#,
     );
-    assert_contains(&out, ":2: Error: `#[test]` takes `ignore`, `ignore = \"reason\"` and `panics = \"text of the message\"`");
+    assert_contains(
+        &out,
+        ":2: Error: `#[test]` takes `ignore`, `ignore = \"reason\"`, `panics = \"text of the message\"` and \
+         `allow_leaks = \"reason\"`",
+    );
     assert_contains(&out, ":5: Error: `panics` needs text the panic message must contain");
     assert_contains(&out, ":8: Error: `panics` needs text the panic message must contain");
     assert!(!out.contains(":11:"), "{out}");
+    assert_contains(&out, ":14: Error: `allow_leaks` needs the reason the test may leak memory");
+}
+
+// Leaks are looked for where the program's static data is found: macOS and Linux.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const LEAKING: &str = r#"
+use core::testing::Test;
+
+fn lose(n: i32) {
+    forget(format("lost {}", n));
+}
+
+#[test]
+fn frees_what_it_allocates() {
+    let mut kept: Vec<String> = Vec::new();
+    kept.push(format("kept {}", 1));
+    assert_eq(kept.len(), 1);
+}
+
+#[test]
+fn leaks() {
+    lose(1);
+    lose(2);
+}
+
+#[test(allow_leaks = "on purpose")]
+fn leaks_on_purpose() {
+    lose(3);
+}
+
+#[test]
+fn leaks_and_fails() {
+    lose(4);
+    panic("no");
+}
+
+#[test]
+fn leaks_and_skips(t: &mut Test) {
+    lose(5);
+    t.skip("not here");
+}
+"#;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_passing_test_that_leaks_is_flagged() {
+    let ws = Workspace::new(&[("src/lib.ebe", LEAKING)]);
+    let result = ws.engine().build_tests(BuildOptions::default());
+    let exe = result.output.clone().unwrap_or_else(|| panic!("{}", render(&ws.root, &result)));
+    let allowed = result.tests.iter().find(|t| t.name == "leaks_on_purpose").unwrap();
+    assert_eq!(allowed.allow_leaks.as_deref(), Some("on purpose"));
+    let run = |leaks: runner::Leaks| {
+        let mut collect = Collect::default();
+        let summary = runner::run(&ws.root, &exe, &result.tests, &RunOptions { leaks, ..RunOptions::default() }, &mut collect);
+        (summary, collect.outcomes)
+    };
+
+    // a warning: the test passes, with the report in its output
+    let (summary, outcomes) = run(runner::Leaks::Warn);
+    let outcome = |name: &str| outcomes.iter().find(|o| o.name == name).unwrap().clone();
+    assert_eq!((summary.passed, summary.failed, summary.skipped, summary.leaked), (3, 1, 1, 1));
+    let leaks = outcome("leaks");
+    assert_eq!((leaks.status, leaks.leaked), (Status::Passed, Some((2, 20))), "{}", leaks.output);
+    assert_contains(&leaks.output, "2 blocks, 20 bytes, the first allocation #");
+    assert_contains(&leaks.output, "    lose\n    leaks\n");
+    // a test that fails, skips or may leak is not looked at
+    for name in ["frees_what_it_allocates", "leaks_on_purpose", "leaks_and_fails", "leaks_and_skips"] {
+        assert_eq!(outcome(name).leaked, None, "{name}: {}", outcome(name).output);
+        assert!(!outcome(name).output.contains("not referred to"), "{name}: {}", outcome(name).output);
+    }
+
+    // a failure, by default
+    assert_eq!(RunOptions::default().leaks, runner::Leaks::Fail);
+    let (summary, outcomes) = run(runner::Leaks::Fail);
+    assert_eq!((summary.passed, summary.failed, summary.leaked), (2, 2, 0));
+    let leaks = outcomes.iter().find(|o| o.name == "leaks").unwrap();
+    assert_eq!(leaks.status, Status::Failed);
+    assert_eq!(leaks.reason.as_deref(), Some("leaked 2 blocks (20 bytes)"));
+
+    let (summary, outcomes) = run(runner::Leaks::Off);
+    assert_eq!((summary.passed, summary.leaked), (3, 0));
+    assert!(outcomes.iter().all(|o| o.leaked.is_none() && !o.output.contains("not referred to")));
+
+    // what people and tools see
+    let mut pretty = Vec::new();
+    let only = RunOptions { filters: vec!["leaks".into()], exact: true, leaks: runner::Leaks::Warn, ..RunOptions::default() };
+    runner::run(&ws.root, &exe, &result.tests, &only, &mut runner::Pretty::new(&mut pretty, false, false));
+    let pretty = String::from_utf8(pretty).unwrap();
+    assert_contains(&pretty, "test leaks ... ok, leaked 2 blocks (20 bytes)\n");
+    assert_contains(&pretty, "---- leaks ----\nebe: 2 blocks (20 bytes)");
+    assert_contains(&pretty, "warning: the test passed, but left memory allocated that nothing refers to");
+    assert_contains(&pretty, "test result: ok. 1 passed; 0 failed; 1 leaked;");
+    let mut json = Vec::new();
+    runner::run(&ws.root, &exe, &result.tests, &only, &mut JsonLines::new(&mut json));
+    let events: Vec<serde_json::Value> =
+        String::from_utf8(json).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events[1]["leaked"], serde_json::json!({ "blocks": 2, "bytes": 20 }));
+    assert_eq!(events[2]["leaked"], 1);
 }
 
 #[test]

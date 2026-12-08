@@ -1,0 +1,1012 @@
+//! A retained layout for game UIs: a tree of nodes, each with a [Style], laid out by flexbox
+//! and CSS grid as Bevy's UI lays its nodes out (through taffy), into rectangles that a UI
+//! draws and picks with. No GPU and no window: a server or a tool lays out the same.
+//!
+//! - **Nodes.** [Layout::add] makes a node with a style, [Layout::add_child] hangs it under
+//!   another; [Layout::set_measure] gives a leaf content of its own size (text, a picture)
+//!   through a [Measure] closure.
+//! - **Styles.** A [Style] has CSS's properties with CSS's defaults: [Display] flex or grid
+//!   (or none), sizes in [Val]s (pixels, percentages, viewport units, `Auto`), [Edges] for
+//!   margins, padding, borders and insets, the flexbox properties, grid [Track]s with
+//!   [GridPlacement]s, [Overflow] and z-order. [Style::css] reads one from CSS-like text.
+//! - **Laying out.** [Layout::compute] lays a root out in a viewport: as Bevy does, a root is
+//!   placed at the viewport's top-left corner, its percentages and viewport units are of
+//!   the viewport, and an `Auto` side fits its content.
+//! - **Results.** [Layout::rect] is where a node is on the screen; [Layout::content_rect] is
+//!   inside its padding; [Layout::clip] is the part of the screen its clipping ancestors leave
+//!   it. [Layout::set_scroll] scrolls a node's children without laying out again.
+//!   [Layout::paint_order] lists the nodes back to front by z-order, and [Layout::pick] finds
+//!   the frontmost node under a point.
+//!
+//! ```ebe
+//! let mut layout = Layout::new();
+//! let root = layout.add(Style::css("width: 100%; height: 100%; justify-content: center; align-items: center")?);
+//! let panel = layout.add(Style::css("width: 320px; flex-direction: column; padding: 12px; row-gap: 8px")?);
+//! layout.add_child(root, panel);
+//! for _ in 0..3 {
+//!     let button = layout.add(Style::css("height: 40px")?);
+//!     layout.add_child(panel, button);
+//! }
+//! layout.compute(root, 1280.0, 720.0);
+//! let r = layout.rect(panel); // => Rect { x: 480.0, y: 280.0, width: 320.0, height: 160.0 }
+//! ```
+//!
+//! # What it does not do
+//!
+//! Text is not laid out here: a leaf's [Measure] says how big its text is for a width. There
+//! is no `display: block` and no right-to-left; `Baseline` alignment sits as `Start`. Grid
+//! has no named lines or areas and no `auto-fill`, and an item spanning several intrinsic
+//! tracks shares its size among them evenly. Every layout starts from nothing: there is no
+//! dirty tracking, which a UI of a few thousand nodes does not need.
+
+use gfx_core::Rect;
+
+/// What a leaf's content needs: given the width and height already settled (if any) and the
+/// room on each axis, its size. Text answers with its size wrapped to the width.
+pub type Measure = |Option<f32>, Option<f32>, Space, Space| -> Size;
+
+/// A node of a [Layout]: an index and a generation, so that a removed node's id is not taken
+/// for the node that later reuses its place.
+#[copy]
+#[reflect]
+pub struct NodeId {
+    index: u32,
+    generation: u32,
+}
+
+impl NodeId {
+    /// Where the node sits among the layout's nodes, from 0: a game keeps data of its own for
+    /// each node in a table by it. A removed node's place is taken by the next node added.
+    pub fn index(self) -> usize {
+        self.index as usize
+    }
+}
+
+impl Eq for NodeId {
+    fn eq(&self, other: &NodeId) -> bool {
+        self.index == other.index && self.generation == other.generation
+    }
+}
+
+#[copy]
+enum Mode {
+    Size,
+    Layout,
+}
+
+#[copy]
+enum Sizing {
+    Inherent,
+    Content,
+}
+
+#[copy]
+struct Input {
+    known: OSize,
+    definite: Definite,
+    parent: OSize,
+    available: SpaceSize,
+    mode: Mode,
+    sizing: Sizing,
+    horizontal_only: bool,
+}
+
+struct Node {
+    generation: u32,
+    alive: bool,
+    style: Style,
+    measure: Option<Measure>,
+    children: Vec<NodeId>,
+    parent: Option<NodeId>,
+    // as laid out, relative to the parent's border box
+    order: u32,
+    x: f32,
+    y: f32,
+    size: Size,
+    padding: Sides,
+    border: Sides,
+    // rounded, if rounding is on
+    final_x: f32,
+    final_y: f32,
+    final_size: Size,
+    final_padding: Sides,
+    final_border: Sides,
+    // on the screen
+    screen: Rect,
+    clip: Option<Rect>,
+    hidden: bool,
+    scroll_x: f32,
+    scroll_y: f32,
+    content: Size,
+    cache: Vec<(Input, Size)>,
+}
+
+/// A tree of nodes and their layout. See the package's documentation.
+pub struct Layout {
+    nodes: Vec<Node>,
+    free: Vec<u32>,
+    rounding: bool,
+    vw: f32,
+    vh: f32,
+    dirty: bool,
+    last_root: Option<NodeId>,
+    last_vw: f32,
+    last_vh: f32,
+    paint_cache: Vec<NodeId>,
+    paint_cache_root: Option<NodeId>,
+    paint_cache_valid: bool,
+    paint_contexts: Vec<(i32, usize, NodeId)>,
+}
+
+impl Layout {
+    /// An empty layout that rounds edges to whole units, as Bevy does.
+    pub fn new() -> Layout {
+        Layout {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            rounding: true,
+            vw: 0.0,
+            vh: 0.0,
+            dirty: true,
+            last_root: None,
+            last_vw: -1.0,
+            last_vh: -1.0,
+            paint_cache: Vec::new(),
+            paint_cache_root: None,
+            paint_cache_valid: false,
+            paint_contexts: Vec::new(),
+        }
+    }
+
+    /// Marks the layout dirty so the next [Layout::compute] runs even if the viewport did not change.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.paint_cache_valid = false;
+    }
+
+    /// Whether [Layout::compute] rounds each node's edges to whole units (on by default).
+    /// Edges are rounded where they fall on the screen, so that neighbours still meet.
+    pub fn set_rounding(&mut self, on: bool) {
+        if self.rounding != on {
+            self.rounding = on;
+            self.mark_dirty();
+        }
+    }
+
+    /// A node with `style` and no parent.
+    pub fn add(&mut self, style: Style) -> NodeId {
+        self.mark_dirty();
+        let node = Node {
+            generation: 0,
+            alive: true,
+            style,
+            measure: None,
+            children: Vec::new(),
+            parent: None,
+            order: 0,
+            x: 0.0,
+            y: 0.0,
+            size: Size::zero(),
+            padding: Sides::zero(),
+            border: Sides::zero(),
+            final_x: 0.0,
+            final_y: 0.0,
+            final_size: Size::zero(),
+            final_padding: Sides::zero(),
+            final_border: Sides::zero(),
+            screen: Rect::new(0.0, 0.0, 0.0, 0.0),
+            clip: None,
+            hidden: false,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            content: Size::zero(),
+            cache: Vec::new(),
+        };
+        match self.free.pop() {
+            Some(index) => {
+                let generation = self.nodes[index as usize].generation + 1;
+                self.nodes[index as usize] = Node { generation, ..node };
+                NodeId { index, generation }
+            }
+            None => {
+                let index = self.nodes.len() as u32;
+                self.nodes.push(node);
+                NodeId { index, generation: 0 }
+            }
+        }
+    }
+
+    /// A node with `style` whose content is measured by `measure`.
+    pub fn add_leaf(&mut self, style: Style, measure: Measure) -> NodeId {
+        let id = self.add(style);
+        self.nodes[id.index as usize].measure = Some(measure);
+        id
+    }
+
+    /// A node with `style` and `children`, in order.
+    pub fn add_with(&mut self, style: Style, children: [NodeId]) -> NodeId {
+        let id = self.add(style);
+        for child in children.iter() {
+            self.add_child(id, *child);
+        }
+        id
+    }
+
+    /// Whether `id` names a node that has not been removed.
+    pub fn contains(&self, id: NodeId) -> bool {
+        (id.index as usize) < self.nodes.len() && self.nodes[id.index as usize].alive && self.nodes[id.index as usize].generation == id.generation
+    }
+
+    fn check(&self, id: NodeId) -> usize {
+        if !self.contains(id) {
+            panic("layout: node {} (generation {}) has been removed", id.index, id.generation);
+        }
+        id.index as usize
+    }
+
+    /// The style of `id`.
+    pub fn style(&self, id: NodeId) -> &Style {
+        &self.nodes[self.check(id)].style
+    }
+
+    /// The style of `id`, to change.
+    pub fn style_mut(&mut self, id: NodeId) -> &mut Style {
+        let i = self.check(id);
+        self.mark_dirty();
+        &mut self.nodes[i].style
+    }
+
+    /// Give `id` `style` in place of its own, for the next [Layout::compute].
+    pub fn set_style(&mut self, id: NodeId, style: Style) {
+        let i = self.check(id);
+        self.nodes[i].style = style;
+        self.mark_dirty();
+    }
+
+    /// Give `id` content measured by `measure`, or none. A node with children lays them out
+    /// and does not measure.
+    pub fn set_measure(&mut self, id: NodeId, measure: Option<Measure>) {
+        let i = self.check(id);
+        self.nodes[i].measure = measure;
+        self.mark_dirty();
+    }
+
+    /// Hang `child` last under `parent`, taking it from its old parent if it has one.
+    pub fn add_child(&mut self, parent: NodeId, child: NodeId) {
+        let p = self.check(parent);
+        self.detach(child);
+        self.nodes[p].children.push(child);
+        self.nodes[child.index as usize].parent = Some(parent);
+        self.mark_dirty();
+    }
+
+    /// Hang `child` under `parent` at place `at` among its children.
+    pub fn insert_child(&mut self, parent: NodeId, at: usize, child: NodeId) {
+        let p = self.check(parent);
+        self.detach(child);
+        let place = if at > self.nodes[p].children.len() { self.nodes[p].children.len() } else { at };
+        self.nodes[p].children.insert(place, child);
+        self.nodes[child.index as usize].parent = Some(parent);
+        self.mark_dirty();
+    }
+
+    /// Take `child` from its parent; it stays in the layout, with no parent.
+    pub fn detach(&mut self, child: NodeId) {
+        let c = self.check(child);
+        match self.nodes[c].parent {
+            Some(parent) => {
+                let p = parent.index as usize;
+                let mut at = self.nodes[p].children.len();
+                for i in 0..self.nodes[p].children.len() {
+                    if self.nodes[p].children[i] == child {
+                        at = i;
+                    }
+                }
+                if at < self.nodes[p].children.len() {
+                    self.nodes[p].children.remove(at);
+                }
+                self.nodes[c].parent = None;
+                self.mark_dirty();
+            }
+            None => {}
+        }
+    }
+
+    /// The children of `id`, in order.
+    pub fn children(&self, id: NodeId) -> &Vec<NodeId> {
+        &self.nodes[self.check(id)].children
+    }
+
+    /// The node `id` is a child of, or `None` for a root or a detached node.
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[self.check(id)].parent
+    }
+
+    /// Remove `id` and everything under it.
+    pub fn remove(&mut self, id: NodeId) {
+        self.detach(id);
+        self.remove_tree(id);
+        self.mark_dirty();
+    }
+
+    fn remove_tree(&mut self, id: NodeId) {
+        let i = id.index as usize;
+        let children = self.nodes[i].children.clone();
+        for child in children.iter() {
+            self.remove_tree(*child);
+        }
+        self.nodes[i].alive = false;
+        self.nodes[i].children.clear();
+        self.nodes[i].measure = None;
+        self.free.push(id.index);
+    }
+
+    /// How many nodes there are.
+    pub fn len(&self) -> usize {
+        self.nodes.len() - self.free.len()
+    }
+
+    /// Lay out `root` and everything under it in a `width` by `height` viewport.
+    pub fn compute(&mut self, root: NodeId, width: f32, height: f32) {
+        let r = self.check(root);
+        if !self.dirty && self.last_root == Some(root) && self.last_vw == width && self.last_vh == height {
+            return;
+        }
+        self.dirty = false;
+        self.last_root = Some(root);
+        self.last_vw = width;
+        self.last_vh = height;
+        self.vw = width;
+        self.vh = height;
+        for i in 0..self.nodes.len() {
+            self.nodes[i].cache.clear();
+        }
+        match self.nodes[r].style.display {
+            Display::None => self.hide(root),
+            _ => self.layout_root(root),
+        }
+        if self.rounding {
+            self.round(root, 0.0, 0.0);
+        } else {
+            self.keep_unrounded(root);
+        }
+        self.place(root, 0.0, 0.0, None, false);
+        self.rebuild_paint_order(root);
+    }
+
+    // As Bevy lays a root out: in a grid the size of the viewport, at its start.
+    fn layout_root(&mut self, root: NodeId) {
+        let r = root.index as usize;
+        let vw = self.vw;
+        let vh = self.vh;
+        let viewport = OSize { width: Some(vw), height: Some(vh) };
+        let style = self.nodes[r].style.clone();
+        let aspect = style.aspect_ratio;
+        let padding = self.sides(style.padding, Some(vw));
+        let border = self.sides(style.border, Some(vw));
+        let pb = Size::new(padding.horizontal() + border.horizontal(), padding.vertical() + border.vertical());
+        let min_size = self.min_size_of(r, viewport).with_aspect(aspect);
+        let max_size = self.max_size_of(r, viewport).with_aspect(aspect);
+        let inherent = self.size_of(r, viewport).with_aspect(aspect).clamp(min_size, max_size);
+        let space = SpaceSize { width: Space::Definite(vw), height: Space::Definite(vh) };
+        let margin = OSides { left: self.resolve(style.margin.left, Some(vw)), right: self.resolve(style.margin.right, Some(vw)), top: self.resolve(style.margin.top, Some(vw)), bottom: self.resolve(style.margin.bottom, Some(vw)) };
+        let absolute = match style.position {
+            Position::Absolute => true,
+            _ => false,
+        };
+        let width = match inherent.width {
+            Some(w) => w,
+            None => {
+                let input = Input { known: OSize { width: None, height: inherent.height }, definite: Definite::both(), parent: viewport, available: space, mode: Mode::Size, sizing: Sizing::Inherent, horizontal_only: true };
+                clampf(self.compute_child(root, input).width, min_size.width, max_size.width)
+            }
+        };
+        let height = match inherent.height {
+            Some(h) => h,
+            None => {
+                let input = Input { known: OSize { width: Some(width), height: None }, definite: Definite::both(), parent: viewport, available: space, mode: Mode::Size, sizing: Sizing::Inherent, horizontal_only: false };
+                clampf(self.compute_child(root, input).height, min_size.height, max_size.height)
+            }
+        };
+        let size = Size::new(width.max(pb.width), height.max(pb.height));
+        let input = Input { known: OSize::some(size), definite: Definite::both(), parent: viewport, available: space, mode: Mode::Layout, sizing: Sizing::Inherent, horizontal_only: false };
+        self.compute_child(root, input);
+        let x = root_offset(vw, size.width, margin.left, margin.right, if absolute { self.resolve(style.inset.left, Some(vw)) } else { None }, if absolute { self.resolve(style.inset.right, Some(vw)) } else { None });
+        let y = root_offset(vh, size.height, margin.top, margin.bottom, if absolute { self.resolve(style.inset.top, Some(vh)) } else { None }, if absolute { self.resolve(style.inset.bottom, Some(vh)) } else { None });
+        self.set_layout(root, 0, x, y, size, padding, border);
+    }
+
+    // Lays `node` out, or says how big it would be, as `input` asks.
+    fn compute_child(&mut self, node: NodeId, input: Input) -> Size {
+        let i = node.index as usize;
+        match self.nodes[i].style.display {
+            Display::None => {
+                self.hide(node);
+                return Size::zero();
+            }
+            _ => {}
+        }
+        if input.mode == Mode::Size {
+            for entry in self.nodes[i].cache.iter() {
+                if same_input(entry.0, input) {
+                    return entry.1;
+                }
+            }
+        }
+        let has_children = self.nodes[i].children.len() > 0;
+        let grid = match self.nodes[i].style.display {
+            Display::Grid => true,
+            _ => false,
+        };
+        let out = if !has_children {
+            self.compute_leaf(node, input)
+        } else if grid {
+            self.compute_grid(node, input)
+        } else {
+            self.compute_flexbox(node, input)
+        };
+        if input.mode == Mode::Size {
+            self.nodes[i].cache.push((input, out));
+        }
+        out
+    }
+
+    fn measure_child(&mut self, node: NodeId, known: OSize, parent: OSize, available: SpaceSize, sizing: Sizing, row: bool) -> f32 {
+        let input = Input { known, definite: Definite::both(), parent, available, mode: Mode::Size, sizing, horizontal_only: row };
+        self.compute_child(node, input).main(row)
+    }
+
+    // A node with no children: its measured content inside its padding and border.
+    fn compute_leaf(&mut self, node: NodeId, input: Input) -> Size {
+        let i = node.index as usize;
+        let parent_w = input.parent.width;
+        let style = &self.nodes[i].style;
+        let margin = self.sides(style.margin, parent_w);
+        let padding = self.sides(style.padding, parent_w);
+        let border = self.sides(style.border, parent_w);
+        let inset = padding.add(border);
+        let pb = Size::new(inset.horizontal(), inset.vertical());
+        let mut node_size = input.known;
+        let mut min_size = OSize::none();
+        let mut max_size = OSize::none();
+        let mut aspect: Option<f32> = None;
+        match input.sizing {
+            Sizing::Inherent => {
+                aspect = style.aspect_ratio;
+                let style_size = self.size_of(i, input.parent).with_aspect(aspect);
+                min_size = self.min_size_of(i, input.parent).with_aspect(aspect);
+                max_size = self.max_size_of(i, input.parent);
+                node_size = input.known.or(style_size);
+            }
+            Sizing::Content => {}
+        }
+        if input.mode == Mode::Size {
+            match (node_size.width, node_size.height) {
+                (Some(w), Some(h)) => {
+                    let s = Size::new(clampf(w, min_size.width, max_size.width).max(pb.width), clampf(h, min_size.height, max_size.height).max(pb.height));
+                    return s;
+                }
+                _ => {}
+            }
+        }
+        let avail_w = match input.known.width {
+            Some(w) => Space::Definite(w),
+            None => input.available.width.sub(margin.horizontal()).set(input.known.width).set(node_size.width),
+        };
+        let avail_w = match avail_w {
+            Space::Definite(w) => Space::Definite(clampf(w, min_size.width, max_size.width) - inset.horizontal()),
+            other => other,
+        };
+        let avail_h = match input.known.height {
+            Some(h) => Space::Definite(h),
+            None => input.available.height.sub(margin.vertical()).set(input.known.height).set(node_size.height),
+        };
+        let avail_h = match avail_h {
+            Space::Definite(h) => Space::Definite(clampf(h, min_size.height, max_size.height) - inset.vertical()),
+            other => other,
+        };
+        let known_for_measure = match input.mode {
+            Mode::Size => input.known,
+            Mode::Layout => OSize::none(),
+        };
+        let measured = match &self.nodes[i].measure {
+            Some(measure) => measure(known_for_measure.width, known_for_measure.height, avail_w, avail_h),
+            None => Size::zero(),
+        };
+        let known_or_node = input.known.or(node_size);
+        let w = clampf(known_or_node.width.unwrap_or(measured.width + pb.width), min_size.width, max_size.width);
+        let h = clampf(known_or_node.height.unwrap_or(measured.height + pb.height), min_size.height, max_size.height);
+        let h = match aspect {
+            Some(ratio) => h.max(w / ratio),
+            None => h,
+        };
+        Size::new(w.max(pb.width), h.max(pb.height))
+    }
+
+    fn set_layout(&mut self, node: NodeId, order: u32, x: f32, y: f32, size: Size, padding: Sides, border: Sides) {
+        let i = node.index as usize;
+        self.nodes[i].order = order;
+        self.nodes[i].x = x;
+        self.nodes[i].y = y;
+        self.nodes[i].size = size;
+        self.nodes[i].padding = padding;
+        self.nodes[i].border = border;
+    }
+
+    // A node not shown, and everything under it, takes no room.
+    fn hide(&mut self, node: NodeId) {
+        let i = node.index as usize;
+        self.nodes[i].cache.clear();
+        self.set_layout(node, 0, 0.0, 0.0, Size::zero(), Sides::zero(), Sides::zero());
+        let count = self.nodes[i].children.len();
+        let mut k = 0;
+        while k < count {
+            let child = self.nodes[i].children[k];
+            self.hide(child);
+            k += 1;
+        }
+    }
+
+    // taffy's rounding: each edge rounded where it falls, so that neighbours meet
+    fn round(&mut self, node: NodeId, cx: f32, cy: f32) {
+        let i = node.index as usize;
+        let x = cx + self.nodes[i].x;
+        let y = cy + self.nodes[i].y;
+        let n = &self.nodes[i];
+        let w = n.size.width;
+        let h = n.size.height;
+        let rp = round_sides(n.padding, x, y, w, h);
+        let rb = round_sides(n.border, x, y, w, h);
+        self.nodes[i].final_x = n.x.round();
+        self.nodes[i].final_y = n.y.round();
+        self.nodes[i].final_size = Size::new((x + w).round() - x.round(), (y + h).round() - y.round());
+        self.nodes[i].final_padding = rp;
+        self.nodes[i].final_border = rb;
+        let count = self.nodes[i].children.len();
+        let mut k = 0;
+        while k < count {
+            let child = self.nodes[i].children[k];
+            self.round(child, x, y);
+            k += 1;
+        }
+    }
+
+    fn keep_unrounded(&mut self, node: NodeId) {
+        let i = node.index as usize;
+        self.nodes[i].final_x = self.nodes[i].x;
+        self.nodes[i].final_y = self.nodes[i].y;
+        self.nodes[i].final_size = self.nodes[i].size;
+        self.nodes[i].final_padding = self.nodes[i].padding;
+        self.nodes[i].final_border = self.nodes[i].border;
+        let count = self.nodes[i].children.len();
+        let mut k = 0;
+        while k < count {
+            let child = self.nodes[i].children[k];
+            self.keep_unrounded(child);
+            k += 1;
+        }
+    }
+
+    // Where each node falls on the screen, scrolled, and what its ancestors clip it to.
+    fn place(&mut self, node: NodeId, ox: f32, oy: f32, clip: Option<Rect>, hidden: bool) {
+        let i = node.index as usize;
+        let hidden_here = hidden || match self.nodes[i].style.display {
+            Display::None => true,
+            _ => false,
+        };
+        let screen = Rect::new(ox + self.nodes[i].final_x, oy + self.nodes[i].final_y, self.nodes[i].final_size.width, self.nodes[i].final_size.height);
+        self.nodes[i].screen = screen;
+        self.nodes[i].clip = clip;
+        self.nodes[i].hidden = hidden_here;
+        // how far the children reach, for scrolling
+        let b = self.nodes[i].final_border;
+        let p = self.nodes[i].final_padding;
+        let inner_w = (screen.width - b.horizontal()).max(0.0);
+        let inner_h = (screen.height - b.vertical()).max(0.0);
+        let mut reach_w = inner_w;
+        let mut reach_h = inner_h;
+        for child in self.nodes[i].children.iter() {
+            let c = &self.nodes[child.index as usize];
+            match c.style.display {
+                Display::None => continue,
+                _ => {}
+            }
+            reach_w = reach_w.max(c.final_x + c.final_size.width - b.left + p.right);
+            reach_h = reach_h.max(c.final_y + c.final_size.height - b.top + p.bottom);
+        }
+        self.nodes[i].content = Size::new(reach_w, reach_h);
+        let max_x = (reach_w - inner_w).max(0.0);
+        let max_y = (reach_h - inner_h).max(0.0);
+        self.nodes[i].scroll_x = self.nodes[i].scroll_x.max(0.0).min(max_x);
+        self.nodes[i].scroll_y = self.nodes[i].scroll_y.max(0.0).min(max_y);
+        let padding_box = Rect::new(screen.x + b.left, screen.y + b.top, inner_w, inner_h);
+        let clips_x = self.nodes[i].style.overflow_x.clips();
+        let clips_y = self.nodes[i].style.overflow_y.clips();
+        let child_clip = if clips_x || clips_y {
+            let big = 1000000000.0;
+            let own = Rect::new(if clips_x { padding_box.x } else { -big }, if clips_y { padding_box.y } else { -big }, if clips_x { padding_box.width } else { big * 2.0 }, if clips_y { padding_box.height } else { big * 2.0 });
+            match clip {
+                Some(outer) => Some(intersect(outer, own)),
+                None => Some(own),
+            }
+        } else {
+            clip
+        };
+        let cx = screen.x - self.nodes[i].scroll_x;
+        let cy = screen.y - self.nodes[i].scroll_y;
+        let count = self.nodes[i].children.len();
+        let mut k = 0;
+        while k < count {
+            let child = self.nodes[i].children[k];
+            self.place(child, cx, cy, child_clip, hidden_here);
+            k += 1;
+        }
+    }
+
+    /// Where `id` is on the screen (its border box), scrolled with its ancestors.
+    pub fn rect(&self, id: NodeId) -> Rect {
+        self.nodes[self.check(id)].screen
+    }
+
+    /// Where `id` is relative to its parent's border box, before scrolling.
+    pub fn local_rect(&self, id: NodeId) -> Rect {
+        let n = &self.nodes[self.check(id)];
+        Rect::new(n.final_x, n.final_y, n.final_size.width, n.final_size.height)
+    }
+
+    /// The box inside `id`'s border and padding, where its content goes.
+    pub fn content_rect(&self, id: NodeId) -> Rect {
+        let n = &self.nodes[self.check(id)];
+        let inset = n.final_padding.add(n.final_border);
+        Rect::new(n.screen.x + inset.left, n.screen.y + inset.top, (n.screen.width - inset.horizontal()).max(0.0), (n.screen.height - inset.vertical()).max(0.0))
+    }
+
+    /// The box inside `id`'s border.
+    pub fn padding_rect(&self, id: NodeId) -> Rect {
+        let n = &self.nodes[self.check(id)];
+        let b = n.final_border;
+        Rect::new(n.screen.x + b.left, n.screen.y + b.top, (n.screen.width - b.horizontal()).max(0.0), (n.screen.height - b.vertical()).max(0.0))
+    }
+
+    /// The widths of `id`'s borders, as laid out.
+    pub fn border(&self, id: NodeId) -> Sides {
+        self.nodes[self.check(id)].final_border
+    }
+
+    /// The widths of `id`'s padding, as laid out.
+    pub fn padding(&self, id: NodeId) -> Sides {
+        self.nodes[self.check(id)].final_padding
+    }
+
+    /// The part of the screen `id`'s clipping ancestors leave it; `None` when nothing clips
+    /// it. Draw it with this as the scissor.
+    pub fn clip(&self, id: NodeId) -> Option<Rect> {
+        self.nodes[self.check(id)].clip
+    }
+
+    /// The part of `id` that can be seen: its rectangle cut by its clip. `None` when it is
+    /// not shown or clipped away.
+    pub fn visible_rect(&self, id: NodeId) -> Option<Rect> {
+        let n = &self.nodes[self.check(id)];
+        if n.hidden {
+            return None;
+        }
+        match n.clip {
+            Some(c) => n.screen.intersection(c),
+            None => Some(n.screen),
+        }
+    }
+
+    /// Whether `id` or an ancestor has `display: none`.
+    pub fn is_hidden(&self, id: NodeId) -> bool {
+        self.nodes[self.check(id)].hidden
+    }
+
+    /// How far `id`'s children reach inside its border, padding included: more than its
+    /// padding box when they overflow.
+    pub fn content_size(&self, id: NodeId) -> Size {
+        self.nodes[self.check(id)].content
+    }
+
+    /// How far `id`'s children are scrolled.
+    pub fn scroll(&self, id: NodeId) -> (f32, f32) {
+        let n = &self.nodes[self.check(id)];
+        (n.scroll_x, n.scroll_y)
+    }
+
+    /// The furthest `id` scrolls on each axis.
+    pub fn max_scroll(&self, id: NodeId) -> (f32, f32) {
+        let n = &self.nodes[self.check(id)];
+        let b = n.final_border;
+        let inner_w = (n.screen.width - b.horizontal()).max(0.0);
+        let inner_h = (n.screen.height - b.vertical()).max(0.0);
+        ((n.content.width - inner_w).max(0.0), (n.content.height - inner_h).max(0.0))
+    }
+
+    /// Scroll `id`'s children to `x`, `y` (kept between 0 and [Layout::max_scroll]); the
+    /// rectangles under it move at once.
+    pub fn set_scroll(&mut self, id: NodeId, x: f32, y: f32) {
+        let i = self.check(id);
+        self.nodes[i].scroll_x = x;
+        self.nodes[i].scroll_y = y;
+        let n = &self.nodes[i];
+        let parent_origin = match n.parent {
+            Some(p) => {
+                let pn = &self.nodes[p.index as usize];
+                (pn.screen.x - pn.scroll_x, pn.screen.y - pn.scroll_y)
+            }
+            None => (n.screen.x - n.final_x, n.screen.y - n.final_y),
+        };
+        let clip = n.clip;
+        let hidden = match n.parent {
+            Some(p) => self.nodes[p.index as usize].hidden,
+            None => false,
+        };
+        self.place(id, parent_origin.0, parent_origin.1, clip, hidden);
+    }
+
+    /// Scroll `id`'s children by `dx`, `dy`.
+    pub fn scroll_by(&mut self, id: NodeId, dx: f32, dy: f32) {
+        let s = self.scroll(id);
+        self.set_scroll(id, s.0 + dx, s.1 + dy);
+    }
+
+    fn rebuild_paint_order(&mut self, root: NodeId) {
+        let r = root.index as usize;
+        let mut contexts = core::replace(&mut self.paint_contexts, Vec::new());
+        let mut out = core::replace(&mut self.paint_cache, Vec::new());
+        contexts.clear();
+        out.clear();
+        contexts.push((self.nodes[r].style.global_z_index.unwrap_or(0), 0, root));
+        self.collect_contexts(root, &mut contexts);
+        if contexts.len() > 1 {
+            let by_z = |a: &(i32, usize, NodeId), b: &(i32, usize, NodeId)| -> Ordering { compare2(a.0, a.1 as i32, b.0, b.1 as i32) };
+            contexts.as_mut_slice().sort_by(by_z);
+        }
+        for context in contexts.iter() {
+            self.paint_visit(context.2, &mut out);
+        }
+        self.paint_contexts = contexts;
+        self.paint_cache = out;
+        self.paint_cache_root = Some(root);
+        self.paint_cache_valid = true;
+    }
+
+    /// The cached paint order of `root` from the last [Layout::compute], without copying.
+    pub fn paint_order_slice(&self, root: NodeId) -> Option<[NodeId]> {
+        if self.paint_cache_valid && self.paint_cache_root == Some(root) {
+            Some(self.paint_cache.as_slice())
+        } else {
+            None
+        }
+    }
+
+    /// The nodes under `root` that are shown, back to front: a node before its children,
+    /// siblings by `z_index` (then in order), and nodes with a `global_z_index` lifted out of
+    /// their parents and ordered among the roots by it (a root's is 0).
+    pub fn paint_order(&self, root: NodeId) -> Vec<NodeId> {
+        let r = self.check(root);
+        if self.paint_cache_valid && self.paint_cache_root == Some(root) {
+            return self.paint_cache.clone();
+        }
+        let mut contexts: Vec<(i32, usize, NodeId)> = Vec::new();
+        contexts.push((self.nodes[r].style.global_z_index.unwrap_or(0), 0, root));
+        self.collect_contexts(root, &mut contexts);
+        if contexts.len() > 1 {
+            let by_z = |a: &(i32, usize, NodeId), b: &(i32, usize, NodeId)| -> Ordering { compare2(a.0, a.1 as i32, b.0, b.1 as i32) };
+            contexts.as_mut_slice().sort_by(by_z);
+        }
+        let mut out: Vec<NodeId> = Vec::new();
+        for context in contexts.iter() {
+            self.paint_visit(context.2, &mut out);
+        }
+        out
+    }
+
+    fn collect_contexts(&self, node: NodeId, contexts: &mut Vec<(i32, usize, NodeId)>) {
+        for child in self.nodes[node.index as usize].children.iter() {
+            let c = &self.nodes[child.index as usize];
+            if c.hidden {
+                continue;
+            }
+            match c.style.global_z_index {
+                Some(z) => {
+                    let seq = contexts.len();
+                    contexts.push((z, seq, *child));
+                }
+                None => {}
+            }
+            self.collect_contexts(*child, contexts);
+        }
+    }
+
+    fn paint_visit(&self, node: NodeId, out: &mut Vec<NodeId>) {
+        let n = &self.nodes[node.index as usize];
+        if n.hidden {
+            return;
+        }
+        out.push(node);
+        let child_count = n.children.len();
+        if child_count == 0 {
+            return;
+        }
+        if child_count == 1 {
+            let child = n.children[0];
+            if self.nodes[child.index as usize].style.global_z_index.is_none() {
+                self.paint_visit(child, out);
+            }
+            return;
+        }
+        let mut needs_sort = false;
+        let mut prev_z: i32 = i32::MIN;
+        for k in 0..child_count {
+            let child = n.children[k];
+            let c = &self.nodes[child.index as usize];
+            if c.style.global_z_index.is_some() {
+                continue;
+            }
+            if c.style.z_index < prev_z {
+                needs_sort = true;
+                break;
+            }
+            prev_z = c.style.z_index;
+        }
+        if !needs_sort {
+            for k in 0..child_count {
+                let child = n.children[k];
+                if self.nodes[child.index as usize].style.global_z_index.is_none() {
+                    self.paint_visit(child, out);
+                }
+            }
+            return;
+        }
+        let mut kids: Vec<(i32, usize, NodeId)> = Vec::new();
+        for k in 0..child_count {
+            let child = n.children[k];
+            let c = &self.nodes[child.index as usize];
+            if c.style.global_z_index.is_some() {
+                continue;
+            }
+            kids.push((c.style.z_index, k, child));
+        }
+        let by_z = |a: &(i32, usize, NodeId), b: &(i32, usize, NodeId)| -> Ordering { compare2(a.0, a.1 as i32, b.0, b.1 as i32) };
+        kids.as_mut_slice().sort_by(by_z);
+        for kid in kids.iter() {
+            self.paint_visit(kid.2, out);
+        }
+    }
+
+    /// The frontmost node under `root` whose visible part holds the point `x`, `y`.
+    pub fn pick(&self, root: NodeId, x: f32, y: f32) -> Option<NodeId> {
+        let all = |_id: NodeId| -> bool { true };
+        self.pick_where(root, x, y, all)
+    }
+
+    /// The frontmost node under `root` whose visible part holds the point and that `accept`
+    /// takes: a UI passes over nodes that do not take the pointer.
+    pub fn pick_where(&self, root: NodeId, x: f32, y: f32, accept: |NodeId| -> bool) -> Option<NodeId> {
+        let order = self.paint_order(root);
+        let mut k = order.len();
+        while k > 0 {
+            k -= 1;
+            let id = order[k];
+            match self.visible_rect(id) {
+                Some(r) => {
+                    if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height && accept(id) {
+                        return Some(id);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    // Styles resolved
+
+    fn resolve(&self, v: Val, basis: Option<f32>) -> Option<f32> {
+        match v {
+            Val::Auto => None,
+            Val::Px(n) => Some(n),
+            Val::Percent(p) => match basis {
+                Some(b) => Some(b * p / 100.0),
+                None => None,
+            },
+            Val::Vw(p) => Some(self.vw * p / 100.0),
+            Val::Vh(p) => Some(self.vh * p / 100.0),
+            Val::VMin(p) => Some(self.vw.min(self.vh) * p / 100.0),
+            Val::VMax(p) => Some(self.vw.max(self.vh) * p / 100.0),
+        }
+    }
+
+    fn sides(&self, e: Edges, basis: Option<f32>) -> Sides {
+        Sides { left: self.resolve(e.left, basis).unwrap_or(0.0), right: self.resolve(e.right, basis).unwrap_or(0.0), top: self.resolve(e.top, basis).unwrap_or(0.0), bottom: self.resolve(e.bottom, basis).unwrap_or(0.0) }
+    }
+
+    fn size_of(&self, i: usize, basis: OSize) -> OSize {
+        let s = &self.nodes[i].style;
+        OSize { width: self.resolve(s.width, basis.width), height: self.resolve(s.height, basis.height) }
+    }
+
+    fn min_size_of(&self, i: usize, basis: OSize) -> OSize {
+        let s = &self.nodes[i].style;
+        OSize { width: self.resolve(s.min_width, basis.width), height: self.resolve(s.min_height, basis.height) }
+    }
+
+    fn max_size_of(&self, i: usize, basis: OSize) -> OSize {
+        let s = &self.nodes[i].style;
+        OSize { width: self.resolve(s.max_width, basis.width), height: self.resolve(s.max_height, basis.height) }
+    }
+}
+
+fn same_input(a: Input, b: Input) -> bool {
+    a.known.width == b.known.width && a.known.height == b.known.height && a.parent.width == b.parent.width && a.parent.height == b.parent.height && a.available.width == b.available.width && a.available.height == b.available.height && a.definite.width == b.definite.width && a.definite.height == b.definite.height && a.horizontal_only == b.horizontal_only && same_sizing(a.sizing, b.sizing)
+}
+
+fn same_sizing(a: Sizing, b: Sizing) -> bool {
+    match (a, b) {
+        (Sizing::Inherent, Sizing::Inherent) => true,
+        (Sizing::Content, Sizing::Content) => true,
+        _ => false,
+    }
+}
+
+impl Eq for Mode {
+    fn eq(&self, other: &Mode) -> bool {
+        match (*self, *other) {
+            (Mode::Size, Mode::Size) => true,
+            (Mode::Layout, Mode::Layout) => true,
+            _ => false,
+        }
+    }
+}
+
+// Where a root goes on one axis of the viewport: after its start inset or before its end
+// one when it is absolute, else at its margin, auto margins sharing what is left.
+fn root_offset(space: f32, size: f32, start_margin: Option<f32>, end_margin: Option<f32>, start: Option<f32>, end: Option<f32>) -> f32 {
+    match start {
+        Some(s) => return s + start_margin.unwrap_or(0.0),
+        None => {}
+    }
+    match end {
+        Some(e) => return space - size - e - end_margin.unwrap_or(0.0),
+        None => {}
+    }
+    let free = (space - size - start_margin.unwrap_or(0.0) - end_margin.unwrap_or(0.0)).max(0.0);
+    match (start_margin, end_margin) {
+        (None, None) => free / 2.0,
+        (None, Some(_)) => free,
+        (Some(m), _) => m,
+    }
+}
+
+fn round_sides(s: Sides, x: f32, y: f32, w: f32, h: f32) -> Sides {
+    Sides {
+        left: (x + s.left).round() - x.round(),
+        right: (x + w).round() - (x + w - s.right).round(),
+        top: (y + s.top).round() - y.round(),
+        bottom: (y + h).round() - (y + h - s.bottom).round(),
+    }
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn compare2(a0: i32, a1: i32, b0: i32, b1: i32) -> Ordering {
+    if a0 < b0 {
+        Ordering::Less
+    } else if a0 > b0 {
+        Ordering::Greater
+    } else if a1 < b1 {
+        Ordering::Less
+    } else if a1 > b1 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}

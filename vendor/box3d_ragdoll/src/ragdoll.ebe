@@ -1,0 +1,855 @@
+//! One ragdoll in a world: made of a blueprint and a pose when it is activated, stepped with
+//! the world until it settles, then frozen in its last pose.
+
+use core::sync::{Arc, Atomic};
+use box3d::{Body, BodyDef, BodyState, Capsule, Joint, QueryFilter, Quat, RevoluteJointDef, ShapeDef, Sphere, SphericalJointDef, Transform, Vec3, World, KINEMATIC_BODY};
+
+/// The collision groups handed out so far; see [Ragdoll::group].
+static GROUPS: Atomic<i32> = Atomic::new(0);
+
+/// The first collision group a ragdoll gets; the next ones count down from it.
+pub const FIRST_GROUP: i32 = -1000001;
+
+/// How ragdolls behave. The defaults are bevy_mev_ragdoll's.
+#[reflect]
+pub struct RagdollSettings {
+    /// How many ragdolls a [RagdollSet] simulates at once; activating one more freezes the
+    /// one activated longest ago.
+    #[default(16)]
+    pub max_active: i32,
+    /// Seconds a limp ragdoll is simulated before it is frozen, settled or not.
+    #[default(6.0)]
+    pub max_sim_seconds: f32,
+    /// Below this speed (meters per second) a body counts as at rest.
+    #[default(0.12)]
+    pub settle_speed: f32,
+    /// Below this turning speed (radians per second) a body counts as at rest.
+    #[default(0.4)]
+    pub settle_angular_speed: f32,
+    /// How long every body must be at rest before the ragdoll is frozen.
+    #[default(0.6)]
+    pub settle_seconds: f32,
+    /// The least mass of a body, in kilograms, whatever the profile says.
+    #[default(1.0)]
+    pub min_body_mass: f32,
+    /// The bodies' linear damping.
+    #[default(0.05)]
+    pub linear_damping: f32,
+    /// The bodies' angular damping.
+    #[default(0.6)]
+    pub angular_damping: f32,
+    /// The friction torque of each joint in newton-meters: a motor that holds the joint still
+    /// up to this torque, so limbs swing out instead of flailing. 0 for none.
+    #[default(0.5)]
+    pub joint_friction: f32,
+    /// How stiff the joints are, in cycles per second (Box3D's joint constraint hertz).
+    #[default(60.0)]
+    pub joint_hertz: f32,
+    /// How damped the joints are (Box3D's joint constraint damping ratio).
+    #[default(2.0)]
+    pub joint_damping_ratio: f32,
+    /// The friction of the bodies' surfaces.
+    #[default(0.8)]
+    pub friction: f32,
+    /// The fastest a body starts, in meters per second.
+    #[default(25.0)]
+    pub max_speed: f32,
+    /// The fastest a body starts turning, in radians per second.
+    #[default(25.0)]
+    pub max_angular_speed: f32,
+    /// How far below its lowest body at the start a body may fall before the ragdoll is
+    /// frozen (it fell off the world).
+    #[default(25.0)]
+    pub max_fall: f32,
+    /// The most a ragdoll is raised when it is activated with limbs in the ground.
+    #[default(0.25)]
+    pub max_lift: f32,
+    /// Limbs whose lowest point is this close to the lowest one are tested for the ground.
+    #[default(0.25)]
+    pub lift_band: f32,
+    /// How stiffly a powered ragdoll's joints follow the animation at strength 1, in cycles
+    /// per second (Box3D's joint spring hertz).
+    #[default(8.0)]
+    pub drive_hertz: f32,
+    /// How damped the joints' springs are.
+    #[default(1.0)]
+    pub drive_damping_ratio: f32,
+    /// The most torque a hinge's spring gives, in newton-meters (Box3D's ball joints have no
+    /// such limit).
+    #[default(500.0)]
+    pub drive_max_torque: f32,
+    /// How stiffly the root body follows its target with [Ragdoll::set_follow], in cycles per
+    /// second.
+    #[default(4.0)]
+    pub follow_hertz: f32,
+    /// How damped the root body's following is.
+    #[default(1.0)]
+    pub follow_damping_ratio: f32,
+    /// The most force pulling the root body to its target, in newtons.
+    #[default(3000.0)]
+    pub follow_max_force: f32,
+    /// The most torque turning the root body to its target, in newton-meters.
+    #[default(1000.0)]
+    pub follow_max_torque: f32,
+}
+
+impl Default for RagdollSettings {
+    fn default() -> RagdollSettings {
+        RagdollSettings {
+            max_active: 16,
+            max_sim_seconds: 6.0,
+            settle_speed: 0.12,
+            settle_angular_speed: 0.4,
+            settle_seconds: 0.6,
+            min_body_mass: 1.0,
+            linear_damping: 0.05,
+            angular_damping: 0.6,
+            joint_friction: 0.5,
+            joint_hertz: 60.0,
+            joint_damping_ratio: 2.0,
+            friction: 0.8,
+            max_speed: 25.0,
+            max_angular_speed: 25.0,
+            max_fall: 25.0,
+            max_lift: 0.25,
+            lift_band: 0.25,
+            drive_hertz: 8.0,
+            drive_damping_ratio: 1.0,
+            drive_max_torque: 500.0,
+            follow_hertz: 4.0,
+            follow_damping_ratio: 1.0,
+            follow_max_force: 3000.0,
+            follow_max_torque: 1000.0,
+        }
+    }
+}
+
+/// An impulse in newton-seconds at a point, both in the world's frame.
+#[copy]
+#[reflect]
+pub struct Impulse {
+    /// The impulse.
+    pub impulse: Vec3,
+    /// Where it pushes; the limb closest to it takes it.
+    pub point: Vec3,
+}
+
+/// How a ragdoll starts: where its skeleton is, how fast it moves and what hits it.
+pub struct Activation {
+    /// Where the model is: the pose handed to [Ragdoll::activate] is in its frame.
+    pub root: Transform,
+    /// The model's scale, the same along every axis.
+    pub scale: f32,
+    /// A velocity every body starts with, added to the tracked one.
+    pub velocity: Vec3,
+    /// An impulse at a point, given to the limb nearest to it.
+    pub impulse: Option<Impulse>,
+    /// The pose a moment before, to start each limb at the velocity it had, and that moment's
+    /// root and how long before it was.
+    pub previous: Option<(Vec<Transform>, Transform, f32)>,
+    /// Whether to raise the ragdoll out of the ground first (at most
+    /// [RagdollSettings::max_lift]).
+    pub lift: bool,
+    /// Which bones are simulated; the others follow the animation (a partial ragdoll).
+    pub mask: BoneMask,
+    /// How strongly the joints follow the animation from the start (see
+    /// [Ragdoll::set_strength]); 0 for limp.
+    pub strength: f32,
+    /// Whether the root body follows the animation's root (see [Ragdoll::set_follow]).
+    pub follow: bool,
+}
+
+impl Activation {
+    /// A ragdoll of a model at `root`, at rest, lifted out of the ground.
+    pub fn new(root: Transform) -> Activation {
+        Activation { root, scale: 1.0, velocity: Vec3::zero(), impulse: None, previous: None, lift: true, mask: BoneMask::All, strength: 0.0, follow: false }
+    }
+
+    /// The activation of a model scaled by `scale`.
+    pub fn with_scale(self, scale: f32) -> Activation {
+        Activation { scale, ..self }
+    }
+
+    /// The activation with every body starting at `velocity` more.
+    pub fn with_velocity(self, velocity: Vec3) -> Activation {
+        Activation { velocity, ..self }
+    }
+
+    /// The activation with `impulse` at `point` given to the limb nearest to it.
+    pub fn with_impulse(self, impulse: Vec3, point: Vec3) -> Activation {
+        Activation { impulse: Some(Impulse { impulse, point }), ..self }
+    }
+
+    /// The activation with each limb starting at the velocity it had since `pose`, the pose
+    /// of the model at `root` `seconds` before.
+    pub fn with_previous(self, pose: [Transform], root: Transform, seconds: f32) -> Activation {
+        Activation { previous: Some((pose.to_vec(), root, seconds)), ..self }
+    }
+
+    /// The activation without raising the ragdoll out of the ground.
+    pub fn without_lift(self) -> Activation {
+        Activation { lift: false, ..self }
+    }
+
+    /// The activation of only the bones `mask` takes; the others follow the animation.
+    pub fn with_mask(self, mask: BoneMask) -> Activation {
+        Activation { mask, ..self }
+    }
+
+    /// The activation of a powered ragdoll whose joints follow the animation with `strength`,
+    /// and whose root body follows the animation's root when `follow` is true.
+    pub fn powered(self, strength: f32, follow: bool) -> Activation {
+        Activation { strength, follow, ..self }
+    }
+}
+
+/// What a ragdoll is doing.
+#[copy]
+#[reflect]
+pub enum RagdollState {
+    /// Not simulated: the skeleton is animated, and the ragdoll has no bodies.
+    Animated,
+    /// Simulated: its bodies are in the world.
+    Active,
+    /// Simulated, and going back to the animation (see [Ragdoll::recover]).
+    Recovering,
+    /// Stopped in its last pose, without bodies.
+    Frozen,
+}
+
+/// Why a ragdoll stopped being simulated.
+#[copy]
+#[reflect]
+pub enum SettleReason {
+    /// Every body was at rest for [RagdollSettings::settle_seconds].
+    Settled,
+    /// It was simulated for [RagdollSettings::max_sim_seconds].
+    TimedOut,
+    /// A body fell [RagdollSettings::max_fall] below where the ragdoll started.
+    Fell,
+    /// A body's position or rotation stopped being a number.
+    NonFinite,
+    /// A [RagdollSet] made room for another ragdoll.
+    Evicted,
+    /// It went back to the animation after [Ragdoll::recover]; it is animated, not frozen.
+    Recovered,
+}
+
+/// A ragdoll of a [RagdollBlueprint]. It has no bodies until [Ragdoll::activate] makes them
+/// in a world from a pose; then call [Ragdoll::after_step] after each step of the world, and
+/// read its pose back with [Ragdoll::model_pose] (or [Ragdoll::world_pose],
+/// [Ragdoll::local_pose]) to put on the skeleton.
+pub struct Ragdoll {
+    blueprint: Arc<RagdollBlueprint>,
+    /// How it behaves; changes count from its next activation.
+    pub settings: RagdollSettings,
+    state: RagdollState,
+    world: Option<World>,
+    group: i32,
+    bodies: Vec<Body>,
+    joints: Vec<Option<Joint>>,
+    previous: Vec<Transform>,
+    current: Vec<Transform>,
+    held_local: Vec<Transform>,
+    held_world: Vec<Transform>,
+    frozen: Vec<Transform>,
+    root: Transform,
+    scale: f32,
+    seconds: f32,
+    limp_seconds: f32,
+    calm: f32,
+    floor: f32,
+    dynamic: Vec<bool>,
+    strength: f32,
+    follow: bool,
+    anchor: Option<Body>,
+    anchor_joint: Option<Joint>,
+    recover_seconds: f32,
+    recover_duration: f32,
+    recover_from: f32,
+}
+
+/// `pose`, in the frame of a model at `root` scaled by `scale`, in the world's frame.
+pub fn place(root: Transform, scale: f32, pose: Transform) -> Transform {
+    Transform { p: root.apply(pose.p * scale), q: (root.q * pose.q).normalize() }
+}
+
+/// `world` in the frame of a model at `root` scaled by `scale`, the inverse of [place].
+pub fn unplace(root: Transform, scale: f32, world: Transform) -> Transform {
+    Transform { p: root.inv_apply(world.p) * (1.0 / scale), q: (root.q.conjugate() * world.q).normalize() }
+}
+
+/// The transform `t` of the way from `a` to `b`.
+pub fn lerp_transform(a: Transform, b: Transform, t: f32) -> Transform {
+    Transform { p: a.p.lerp(b.p, t), q: a.q.nlerp(b.q, t) }
+}
+
+fn finite(t: Transform) -> bool {
+    t.p.x.is_finite() && t.p.y.is_finite() && t.p.z.is_finite() && t.q.x.is_finite() && t.q.y.is_finite() && t.q.z.is_finite() && t.q.w.is_finite()
+}
+
+fn same_body(a: Body, b: Body) -> bool {
+    let (a, b) = (a.raw(), b.raw());
+    a.index1 == b.index1 && a.world0 == b.world0 && a.generation == b.generation
+}
+
+fn clamp_length(v: Vec3, most: f32) -> Vec3 {
+    let l = v.length();
+    if l > most && l > 0.0 { v * (most / l) } else { v }
+}
+
+impl Ragdoll {
+    /// A ragdoll of `blueprint`, not yet simulated, with the default settings.
+    pub fn new(blueprint: Arc<RagdollBlueprint>) -> Ragdoll {
+        Ragdoll::with_settings(blueprint, RagdollSettings::default())
+    }
+
+    /// A ragdoll of `blueprint` with `settings`.
+    pub fn with_settings(blueprint: Arc<RagdollBlueprint>, settings: RagdollSettings) -> Ragdoll {
+        Ragdoll {
+            blueprint,
+            settings,
+            state: RagdollState::Animated,
+            world: None,
+            group: 0,
+            bodies: Vec::new(),
+            joints: Vec::new(),
+            previous: Vec::new(),
+            current: Vec::new(),
+            held_local: Vec::new(),
+            held_world: Vec::new(),
+            frozen: Vec::new(),
+            root: Transform::identity(),
+            scale: 1.0,
+            seconds: 0.0,
+            limp_seconds: 0.0,
+            calm: 0.0,
+            floor: 0.0,
+            dynamic: Vec::new(),
+            strength: 0.0,
+            follow: false,
+            anchor: None,
+            anchor_joint: None,
+            recover_seconds: 0.0,
+            recover_duration: 0.0,
+            recover_from: 0.0,
+        }
+    }
+
+    /// The blueprint.
+    pub fn blueprint(&self) -> &RagdollBlueprint {
+        &*self.blueprint
+    }
+
+    /// What it is doing.
+    pub fn state(&self) -> RagdollState {
+        self.state
+    }
+
+    /// Whether it is simulated (also while it recovers).
+    pub fn is_active(&self) -> bool {
+        match self.state {
+            RagdollState::Active => true,
+            RagdollState::Recovering => true,
+            _ => false,
+        }
+    }
+
+    /// How long it has been simulated since it was activated, in seconds.
+    pub fn seconds(&self) -> f32 {
+        self.seconds
+    }
+
+    /// Its collision group: a negative group of its own, so its limbs never collide with each
+    /// other, and they collide with everything else (other ragdolls too). Groups count down
+    /// from [FIRST_GROUP]; 0 before the first activation.
+    pub fn group(&self) -> i32 {
+        self.group
+    }
+
+    /// Its bodies while it is simulated, in the order of the blueprint's bodies.
+    pub fn bodies(&self) -> [Body] {
+        self.bodies.as_slice()
+    }
+
+    /// Its joints while it is simulated, one for each body but the root: the joint of body
+    /// `i` to its parent's body.
+    pub fn joint(&self, body: usize) -> Option<Joint> {
+        if body < self.joints.len() { self.joints[body] } else { None }
+    }
+
+    /// The body of the bone named `name` (as the profile calls it), while it is simulated.
+    pub fn body_of_bone(&self, name: str) -> Option<Body> {
+        match self.blueprint.body_named(name) {
+            Some(i) if i < self.bodies.len() => Some(self.bodies[i]),
+            _ => None,
+        }
+    }
+
+    /// Which of its bodies `body` is, an index into the blueprint's bodies.
+    pub fn index_of(&self, body: Body) -> Option<usize> {
+        for (i, b) in self.bodies.iter().enumerate() {
+            if same_body(*b, body) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Make its bodies and joints in `world` from `pose`, the skeleton's pose in the model's
+    /// frame (one transform per bone), and start simulating it as `activation` says. An
+    /// active ragdoll starts again.
+    pub fn activate(&mut self, world: World, pose: [Transform], activation: &Activation) {
+        if self.is_active() {
+            self.remove_bodies();
+        }
+        let blueprint = self.blueprint.clone();
+        let skeleton = &blueprint.skeleton;
+        let n = skeleton.len();
+        let scale = activation.scale;
+        let mut root = activation.root;
+
+        // each bone in the world, held relative to its parent where it has no body
+        let mut bones = Vec::new();
+        for b in 0..n {
+            bones.push(place(root, scale, pose[b]));
+        }
+        self.held_local = Vec::new();
+        for b in 0..n {
+            let local = match skeleton.parent(b) {
+                Some(p) => pose[p].inv_mul(pose[b]),
+                None => pose[b],
+            };
+            self.held_local.push(Transform { p: local.p * scale, q: local.q });
+        }
+
+        if activation.lift {
+            let lift = self.lift_onto_ground(world, bones.as_slice(), scale);
+            if lift > 0.0 {
+                let up = Vec3::new(0.0, lift, 0.0);
+                root.p = root.p + up;
+                for b in 0..n {
+                    bones[b].p = bones[b].p + up;
+                }
+            }
+        }
+        self.held_world = bones.clone();
+
+        let n_add = GROUPS.fetch_add(1);
+        self.group = FIRST_GROUP - n_add;
+        self.world = Some(world);
+        self.root = root;
+        self.scale = scale;
+
+        // the bodies: dynamic where the mask takes them, else kinematic
+        self.dynamic = activation.mask.bodies(&*blueprint);
+        self.bodies = Vec::new();
+        self.floor = f32::MAX;
+        for (i, body) in blueprint.bodies.iter().enumerate() {
+            let t = bones[body.bone];
+            let mut def = BodyDef::dynamic(t.p);
+            if !self.dynamic[i] {
+                def.body_type = KINEMATIC_BODY;
+            }
+            def.rotation = t.q;
+            def.linear_damping = self.settings.linear_damping;
+            def.angular_damping = self.settings.angular_damping;
+            let handle = world.create_body(&def);
+            let mut volume = 0.0;
+            for shape in &body.shapes {
+                volume += shape.geometry.scaled(scale).volume();
+            }
+            let mut sd = ShapeDef::new();
+            sd.density = if volume > 1.0e-9 { body.mass.max(self.settings.min_body_mass) / volume } else { 1000.0 };
+            sd.material.friction = self.settings.friction;
+            sd.filter.group_index = self.group;
+            for shape in &body.shapes {
+                match shape.geometry.scaled(scale) {
+                    ShapeGeometry::Capsule { a, b, radius } => {
+                        handle.add_capsule(&sd, Capsule::new(a, b, radius));
+                    }
+                    ShapeGeometry::Sphere { center, radius } => {
+                        handle.add_sphere(&sd, Sphere::new(center, radius));
+                    }
+                    ShapeGeometry::Box { center, half_extents, rotation } => {
+                        handle.add_box_at(&sd, half_extents, Transform::new(center, rotation));
+                    }
+                }
+            }
+            self.floor = self.floor.min(t.p.y);
+            self.bodies.push(handle);
+        }
+
+        // the joints
+        self.joints = Vec::new();
+        for (i, body) in blueprint.bodies.iter().enumerate() {
+            let joint = match (body.parent, body.joint) {
+                (Some(p), Some(j)) => Some(self.make_joint(world, p, i, j)),
+                _ => None,
+            };
+            self.joints.push(joint);
+        }
+
+        // how fast each limb starts
+        let tracked = match &activation.previous {
+            Some((before, before_root, seconds)) if *seconds > 0.0 && before.len() >= n => Some((before, *before_root, *seconds)),
+            _ => None,
+        };
+        for (i, body) in blueprint.bodies.iter().enumerate() {
+            let now = bones[body.bone];
+            let mut v = activation.velocity;
+            let mut w = Vec3::zero();
+            if let Some((before, before_root, seconds)) = tracked {
+                let then = place(before_root, scale, before[body.bone]);
+                v = v + (now.p - then.p) * (1.0 / seconds);
+                w = rotation_vector(now.q * then.q.conjugate()) * (1.0 / seconds);
+            }
+            if self.dynamic[i] {
+                self.bodies[i].set_linear_velocity(clamp_length(v, self.settings.max_speed));
+                self.bodies[i].set_angular_velocity(clamp_length(w, self.settings.max_angular_speed));
+            }
+        }
+
+        if let Some(hit) = activation.impulse {
+            self.apply_impulse(hit.point, hit.impulse);
+        }
+
+        self.current = Vec::new();
+        for b in &self.bodies {
+            self.current.push(b.transform());
+        }
+        self.previous = self.current.clone();
+        self.seconds = 0.0;
+        self.limp_seconds = 0.0;
+        self.calm = 0.0;
+        self.state = RagdollState::Active;
+        self.strength = activation.strength;
+        self.set_follow(activation.follow);
+        if self.strength > 0.0 {
+            self.drive(pose);
+        }
+    }
+
+    fn make_joint(&self, world: World, parent: usize, child: usize, j: JointBlueprint) -> Joint {
+        let a = self.bodies[parent];
+        let b = self.bodies[child];
+        let frame_a = Transform::new(j.anchor_a * self.scale, (j.basis_a * j.mapped.frame_a).normalize());
+        let frame_b = Transform::new(j.anchor_b * self.scale, (j.basis_b * j.mapped.frame_b).normalize());
+        let friction = self.settings.joint_friction;
+        match j.mapped.kind {
+            MappedKind::Hinge => {
+                let mut def = RevoluteJointDef::new(a, b);
+                def.base.local_frame_a = frame_a;
+                def.base.local_frame_b = frame_b;
+                def.base.collide_connected = false;
+                def.base.constraint_hertz = self.settings.joint_hertz;
+                def.base.constraint_damping_ratio = self.settings.joint_damping_ratio;
+                def.enable_limit = j.mapped.limit_enabled;
+                def.lower_angle = j.mapped.lower;
+                def.upper_angle = j.mapped.upper;
+                def.enable_motor = friction > 0.0;
+                def.motor_speed = 0.0;
+                def.max_motor_torque = friction;
+                world.create_revolute_joint(&def).joint()
+            }
+            MappedKind::Ball => {
+                let mut def = SphericalJointDef::new(a, b);
+                def.base.local_frame_a = frame_a;
+                def.base.local_frame_b = frame_b;
+                def.base.collide_connected = false;
+                def.base.constraint_hertz = self.settings.joint_hertz;
+                def.base.constraint_damping_ratio = self.settings.joint_damping_ratio;
+                def.enable_cone_limit = j.mapped.cone_enabled;
+                def.cone_angle = j.mapped.cone_angle;
+                def.enable_twist_limit = j.mapped.limit_enabled;
+                def.lower_twist_angle = j.mapped.lower;
+                def.upper_twist_angle = j.mapped.upper;
+                def.enable_motor = friction > 0.0;
+                def.motor_velocity = Vec3::zero();
+                def.max_motor_torque = friction;
+                world.create_spherical_joint(&def).joint()
+            }
+        }
+    }
+
+    /// How far to raise a ragdoll whose bones are at `bones` so its lowest limbs are out of
+    /// the ground: rays go down from the root body's height to each limb within
+    /// [RagdollSettings::lift_band] of the lowest point, and surfaces facing up (normal y
+    /// above 0.5) above a limb's lowest point lift the ragdoll, at most
+    /// [RagdollSettings::max_lift].
+    pub fn lift_onto_ground(&self, world: World, bones: [Transform], scale: f32) -> f32 {
+        let blueprint = &self.blueprint;
+        if blueprint.bodies.is_empty() {
+            return 0.0;
+        }
+        // the lowest point of each shape
+        let mut lows: Vec<Vec3> = Vec::new();
+        let mut lowest = f32::MAX;
+        for body in &blueprint.bodies {
+            let t = bones[body.bone];
+            for shape in &body.shapes {
+                let g = shape.geometry.scaled(scale);
+                let (a, b) = g.segment();
+                let (pa, pb) = (t.apply(a), t.apply(b));
+                let low = if pa.y < pb.y { pa } else { pb };
+                let point = Vec3::new(low.x, low.y - g.radius(), low.z);
+                lowest = lowest.min(point.y);
+                lows.push(point);
+            }
+        }
+        let top = bones[blueprint.bodies[0].bone].p.y.max(lowest + self.settings.max_lift);
+        let mut lift: f32 = 0.0;
+        for low in lows {
+            if low.y > lowest + self.settings.lift_band {
+                continue;
+            }
+            let from = Vec3::new(low.x, top, low.z);
+            let down = Vec3::new(0.0, low.y - top - 0.01, 0.0);
+            if let Some(hit) = world.cast_ray_closest(from, down, QueryFilter::new()) {
+                if hit.normal.y > 0.5 {
+                    lift = lift.max(hit.point.y - low.y);
+                }
+            }
+        }
+        lift.min(self.settings.max_lift)
+    }
+
+    /// Push the limb nearest to `point` (a point in the world) with `impulse`, in
+    /// newton-seconds.
+    pub fn apply_impulse(&self, point: Vec3, impulse: Vec3) {
+        if let Some(i) = self.nearest_body(point) {
+            self.bodies[i].apply_linear_impulse(impulse, point, true);
+        }
+    }
+
+    /// The body whose shapes come nearest to `point`, while it is simulated.
+    pub fn nearest_body(&self, point: Vec3) -> Option<usize> {
+        let mut best = None;
+        let mut best_distance = f32::MAX;
+        for (i, body) in self.blueprint.bodies.iter().enumerate() {
+            if i >= self.bodies.len() {
+                break;
+            }
+            let local = self.bodies[i].transform().inv_apply(point);
+            for shape in &body.shapes {
+                let d = shape.geometry.scaled(self.scale).distance(local);
+                if d < best_distance {
+                    best_distance = d;
+                    best = Some(i);
+                }
+            }
+        }
+        best
+    }
+
+    /// Call after each step of the world, `dt` seconds long. It keeps the bodies' transforms
+    /// for [Ragdoll::world_pose] and freezes the ragdoll once it settles, times out, falls off
+    /// the world or stops being numbers, which it says.
+    pub fn after_step(&mut self, dt: f32) -> Option<SettleReason> {
+        if !self.is_active() {
+            return None;
+        }
+        self.seconds += dt;
+        let mut now = Vec::new();
+        for b in &self.bodies {
+            now.push(b.transform());
+        }
+        for t in &now {
+            if !finite(*t) {
+                self.freeze_as(false);
+                return Some(SettleReason::NonFinite);
+            }
+        }
+        self.previous = self.current.clone();
+        self.current = now;
+        for t in &self.current {
+            if t.p.y < self.floor - self.settings.max_fall {
+                self.freeze();
+                return Some(SettleReason::Fell);
+            }
+        }
+        if let RagdollState::Recovering = self.state {
+            self.recover_seconds += dt;
+            if self.recover_seconds >= self.recover_duration {
+                self.deactivate();
+                return Some(SettleReason::Recovered);
+            }
+            let t = self.recover_seconds / self.recover_duration;
+            self.strength = self.recover_from + (1.0 - self.recover_from) * t;
+            return None;
+        }
+        // a powered or partial ragdoll is the game's to stop
+        if !self.is_limp() {
+            self.calm = 0.0;
+            self.limp_seconds = 0.0;
+            return None;
+        }
+        self.limp_seconds += dt;
+        if self.limp_seconds >= self.settings.max_sim_seconds {
+            self.freeze();
+            return Some(SettleReason::TimedOut);
+        }
+        let mut still = true;
+        for b in &self.bodies {
+            if b.linear_velocity().length() >= self.settings.settle_speed || b.angular_velocity().length() >= self.settings.settle_angular_speed {
+                still = false;
+                break;
+            }
+        }
+        self.calm = if still { self.calm + dt } else { 0.0 };
+        if self.calm >= self.settings.settle_seconds {
+            self.freeze();
+            return Some(SettleReason::Settled);
+        }
+        None
+    }
+
+    /// Stop simulating it and keep its last pose: its bodies and joints are destroyed.
+    pub fn freeze(&mut self) {
+        self.freeze_as(true);
+    }
+
+    fn freeze_as(&mut self, current: bool) {
+        if !self.is_active() {
+            return;
+        }
+        self.frozen = if current { self.pose_between(1.0) } else { self.pose_between(0.0) };
+        self.remove_bodies();
+        self.state = RagdollState::Frozen;
+    }
+
+    /// Stop simulating it and go back to the animation: its bodies and joints are destroyed.
+    pub fn deactivate(&mut self) {
+        self.remove_bodies();
+        self.state = RagdollState::Animated;
+    }
+
+    fn remove_bodies(&mut self) {
+        if let Some(j) = self.anchor_joint {
+            j.destroy(false);
+        }
+        if let Some(a) = self.anchor {
+            a.destroy();
+        }
+        self.anchor_joint = None;
+        self.anchor = None;
+        for j in &self.joints {
+            if let Some(joint) = j {
+                joint.destroy(false);
+            }
+        }
+        for b in &self.bodies {
+            b.destroy();
+        }
+        self.joints = Vec::new();
+        self.bodies = Vec::new();
+    }
+
+    /// The pose of every bone in the world's frame, `alpha` of the way from the step before
+    /// the last one to the last (the fraction of a fixed step that has passed since, for
+    /// smooth drawing; 1 for the last step). Bones without a body keep their pose relative to
+    /// their parent from the activation. A frozen ragdoll gives the pose it froze in, and one
+    /// never activated gives none.
+    pub fn world_pose(&self, alpha: f32) -> Vec<Transform> {
+        match self.state {
+            RagdollState::Active => self.pose_between(alpha),
+            RagdollState::Recovering => self.pose_between(alpha),
+            _ => self.frozen.clone(),
+        }
+    }
+
+    fn pose_between(&self, alpha: f32) -> Vec<Transform> {
+        let blueprint = &self.blueprint;
+        let skeleton = &blueprint.skeleton;
+        let n = skeleton.len();
+        let mut out = self.held_world.clone();
+        if out.len() < n {
+            return out;
+        }
+        for b in skeleton.order().to_vec() {
+            match blueprint.body_of_bone[b] {
+                Some(i) if i < self.current.len() => {
+                    out[b] = lerp_transform(self.previous[i], self.current[i], alpha);
+                }
+                _ => {
+                    if let Some(p) = skeleton.parent(b) {
+                        out[b] = out[p] * self.held_local[b];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// [Ragdoll::world_pose] in the model's frame at the root it was activated with, as a
+    /// skeleton's pose is kept (raylib's model poses, for one).
+    pub fn model_pose(&self, alpha: f32) -> Vec<Transform> {
+        let mut pose = self.world_pose(alpha);
+        for i in 0..pose.len() {
+            pose[i] = unplace(self.root, self.scale, pose[i]);
+        }
+        pose
+    }
+
+    /// [Ragdoll::model_pose] with each bone in its parent's frame.
+    pub fn local_pose(&self, alpha: f32) -> Vec<Transform> {
+        let model = self.model_pose(alpha);
+        if model.is_empty() {
+            return model;
+        }
+        self.blueprint.skeleton.to_local(model.as_slice())
+    }
+
+    /// The scale of the model it was activated with.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The root the model was activated at, raised if the ragdoll was lifted out of the
+    /// ground.
+    pub fn root(&self) -> Transform {
+        self.root
+    }
+
+    /// The state of each body, to put back with [Ragdoll::apply_state].
+    pub fn capture_state(&self) -> Vec<BodyState> {
+        let mut states = Vec::new();
+        for b in &self.bodies {
+            states.push(b.capture_state());
+        }
+        states
+    }
+
+    /// Put each body back in the state `states` captured.
+    pub fn apply_state(&mut self, states: [BodyState]) {
+        for (i, b) in self.bodies.iter().enumerate() {
+            if i < states.len() {
+                b.apply_state(&states[i]);
+            }
+        }
+        self.current = Vec::new();
+        for b in &self.bodies {
+            self.current.push(b.transform());
+        }
+        self.previous = self.current.clone();
+    }
+
+    /// The world it is simulated in, if it was ever activated.
+    pub fn world(&self) -> Option<World> {
+        self.world
+    }
+
+    /// The joint rotation of each body's joint now (the child's joint frame in the
+    /// parent's), none for the root: what [JointAngles::of] measures.
+    pub fn joint_rotations(&self) -> Vec<Option<Quat>> {
+        let mut out = Vec::new();
+        for (i, body) in self.blueprint.bodies.iter().enumerate() {
+            let r = match (body.parent, body.joint) {
+                (Some(p), Some(j)) if i < self.bodies.len() => Some(j.rotation(self.bodies[p].rotation(), self.bodies[i].rotation())),
+                _ => None,
+            };
+            out.push(r);
+        }
+        out
+    }
+}

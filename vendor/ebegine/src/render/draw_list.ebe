@@ -1,0 +1,594 @@
+//! What a frame draws: a [DrawList] of meshes with their materials and where they are.
+
+use core::Cell;
+use core::math3d::{Aabb3, Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu::Buffer;
+
+/// One drawing of a mesh: where it is, a tint, and four numbers for its material.
+#[copy]
+pub struct Instance {
+    /// From the mesh's space to the world.
+    pub world: Mat4,
+    /// A colour in linear light that multiplies the mesh's: `in.color` of the material's
+    /// `surface` is the two together.
+    pub tint: Vec4,
+    /// Four numbers the material's kind reads as `in.custom`: a frame of an animation, how
+    /// much something is seen, a seed.
+    pub custom: Vec4,
+    /// A number of the game's for the thing this is a drawing of, the same every frame,
+    /// or 0 for none: by it a renderer that looks back a frame ([Renderer::render_view]
+    /// on [Tier::High]) knows where the thing was, and so how far it moved. Without one a
+    /// drawing is taken to have been where it is. [DrawList::key] gives keys to all the
+    /// draws of a thing at once.
+    pub key: u64,
+}
+
+impl Instance {
+    /// Placed by `world`, untinted, its numbers zero.
+    pub fn new(world: Mat4) -> Instance {
+        Instance { world, tint: Vec4::ONE, custom: Vec4::ZERO, key: 0 }
+    }
+
+    /// At `position`, not turned, of the mesh's own size.
+    pub fn at(position: Vec3) -> Instance {
+        Instance::new(Mat4::from_translation(position))
+    }
+
+    /// With `tint`, a colour in linear light.
+    pub fn with_tint(self, tint: Vec4) -> Instance {
+        Instance { tint, ..self }
+    }
+
+    /// With `custom` for the material's kind.
+    pub fn with_custom(self, custom: Vec4) -> Instance {
+        Instance { custom, ..self }
+    }
+
+    /// Reading a part of its material's baked light ([MaterialDesc::with_lightmap]): the
+    /// mesh's second texture coordinates scaled by `scale` and then moved by `offset`,
+    /// which is where the thing's light is in an atlas of many things'. It is kept in
+    /// [Instance::custom].
+    pub fn with_lightmap_part(self, scale: Vec2, offset: Vec2) -> Instance {
+        Instance { custom: Vec4::new(scale.x, scale.y, offset.x, offset.y), ..self }
+    }
+
+    /// With `key`, the game's number for the thing drawn: see [Instance::key].
+    pub fn with_key(self, key: u64) -> Instance {
+        Instance { key, ..self }
+    }
+}
+
+// one call of a DrawList's draw functions: a mesh and a material (by their places in the
+// list's own) and a run of instances
+#[copy]
+struct Item {
+    mesh: usize,
+    material: usize,
+    first: usize,
+    count: usize,
+    // which of the list's skins bends the mesh, -1 for none
+    skin: i64,
+    // which of the list's runs of morph weights moves it, -1 for none
+    morph: i64,
+    // whether it is the flat drawing of a decal, left out where the decal is laid in its
+    // own pass
+    decal: bool,
+    // which of the list's chains of levels of detail it draws, -1 for none: then `mesh` is the
+    // first level
+    lods: i64,
+    // which of the list's ranges of distances it is seen between, -1 for any
+    range: i64,
+    // which of the list's crowds it draws, -1 for none
+    crowd: i64,
+}
+
+/// Copies of one mesh drawn at once without an [Instance] each ([DrawList::draw_crowd]):
+/// blades of grass, pebbles, flowers, placed by their kind's `fn displace`.
+pub struct Crowd {
+    /// How many copies, where `indirect` is `None`.
+    pub count: u32,
+    /// A buffer the GPU reads the draw's numbers from, and the byte they start at: five
+    /// `u32`s, `indexed` as `RenderPass::draw_indexed_indirect` reads them (the mesh's
+    /// index count, the copies, then zeros), written by a compute pass of the game's
+    /// before the view is drawn. Only where [Caps::indirect].
+    pub indirect: Option<(Buffer, u64)>,
+    /// The box in the world that holds every copy wherever its kind moves it: a view that
+    /// does not see it draws none of them.
+    pub bounds: Aabb3,
+}
+
+impl Crowd {
+    /// `count` copies, all within `bounds`.
+    pub fn new(count: u32, bounds: Aabb3) -> Crowd {
+        Crowd { count, indirect: None, bounds }
+    }
+
+    /// As many copies as `buffer` says at `offset` (see [Crowd::indirect]), all within
+    /// `bounds`.
+    pub fn indirect(buffer: &Buffer, offset: u64, bounds: Aabb3) -> Crowd {
+        Crowd { count: 0, indirect: Some((buffer.clone(), offset)), bounds }
+    }
+}
+
+/// The five numbers of an indexed indirect draw of `count` copies of `mesh`: what a game
+/// writes into a [Crowd::indirect] buffer where the CPU knows the count, or as the start
+/// a compute pass changes the second of.
+pub fn crowd_args(mesh: &Mesh, count: u32) -> [u32; 5] {
+    [mesh.index_count() as u32, count, 0, 0, 0]
+}
+
+// the bones of one skin: a run of the list's matrices
+#[copy]
+struct SkinRun {
+    first: usize,
+    count: usize,
+}
+
+/// The bones of one posed skeleton in a [DrawList], from [DrawList::skin]: what
+/// [DrawList::draw_skinned] bends a mesh by. It is of the list it came from, until that
+/// list is cleared.
+#[copy]
+pub struct Skin {
+    index: usize,
+    stamp: u64,
+}
+
+// a number for each filling of each list, by which a renderer knows the skins it has
+// already sent to the GPU
+#[thread_local]
+static NEXT_STAMP: Cell<u64> = Cell::new(1);
+
+fn next_stamp() -> u64 {
+    let stamp = NEXT_STAMP.get();
+    NEXT_STAMP.set(stamp + 1);
+    stamp
+}
+
+// the key of the draw number `count` of the thing `key`: never 0, and never, as far as
+// games go, the key of another thing's draw
+fn key_of(key: u64, count: u64) -> u64 {
+    let mut mixed = key.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(count);
+    mixed = (mixed ^ (mixed >> 32)).wrapping_mul(0xD6E8FEB86659FD93);
+    mixed = mixed ^ (mixed >> 32);
+    if mixed == 0 { 1 } else { mixed }
+}
+
+/// The meshes a frame draws, each with a material and one or more [Instance]s. A game
+/// fills one each frame and hands it to [Renderer::draw] for every view and pass that
+/// shows it: the list does not know the camera.
+///
+/// ```ebe no_run
+/// # use core::math3d::{Mat4, Vec3};
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::shader::Library;
+/// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let mut library = Library::new();
+/// # let renderer = Renderer::new(app.gpu(), &mut library)?;
+/// # let mut builder = MeshBuilder::new();
+/// # builder.cuboid(Vec3::ZERO, Vec3::ONE);
+/// # let crate_mesh = builder.build(app.gpu(), "crate");
+/// # let tree_mesh = builder.build(app.gpu(), "tree");
+/// # let wood = renderer.material(app.gpu(), &MaterialDesc::new(renderer.pbr()));
+/// # let bark = renderer.material(app.gpu(), &MaterialDesc::new(renderer.pbr()));
+/// # let trees = [Instance::new(Mat4::from_translation(Vec3::new(-3.0, 0.0, 1.0))), Instance::new(Mat4::from_translation(Vec3::new(4.0, 0.0, -2.0)))];
+/// # let mut list = DrawList::new();
+/// list.clear();
+/// list.draw(&crate_mesh, &wood, Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)));
+/// list.draw_instances(&tree_mesh, &bark, trees.as_slice());
+/// ```
+pub struct DrawList {
+    meshes: Vec<Mesh>,
+    mesh_places: Map<u64, usize>,
+    materials: Vec<Material>,
+    material_places: Map<u64, usize>,
+    // the materials of the list before the last clear, by id, to move back in when they
+    // are drawn again: a material never changes under its id, and a copy is a list of its
+    // textures made anew
+    spare_materials: Vec<Option<Material>>,
+    spare_places: Map<u64, usize>,
+    items: Vec<Item>,
+    instances: Vec<Instance>,
+    skins: Vec<SkinRun>,
+    bones: Vec<Mat4>,
+    // the weights of the morph targets of each morphed draw, one run a draw
+    morphs: Vec<SkinRun>,
+    morph_weights: Vec<f32>,
+    // the decals laid this frame, in order
+    decals: Vec<Laid>,
+    crowds: Vec<Crowd>,
+    stamp: u64,
+    // the thing the draws that follow are of, 0 for none, and how many draws of it came
+    key: u64,
+    keyed: u64,
+    // the levels of each draw of [MeshLods], one chain for each, found by the number of
+    // its first level
+    lods: Vec<LodChain>,
+    lod_places: Map<u64, usize>,
+    // the ranges of distances draws are seen between, and the one the draws that follow
+    // have, -1 for none
+    ranges: Vec<VisibilityRange>,
+    range: i64,
+}
+
+impl DrawList {
+    /// Nothing to draw.
+    pub fn new() -> DrawList {
+        DrawList { meshes: Vec::new(), mesh_places: Map::new(), materials: Vec::new(), material_places: Map::new(), spare_materials: Vec::new(), spare_places: Map::new(), items: Vec::new(), instances: Vec::new(), skins: Vec::new(), bones: Vec::new(), morphs: Vec::new(), morph_weights: Vec::new(), decals: Vec::new(), stamp: next_stamp(), key: 0, keyed: 0, lods: Vec::new(), lod_places: Map::new(), ranges: Vec::new(), range: -1, crowds: Vec::new() }
+    }
+
+    /// Forgets everything, keeping the room it took. The materials drawn are kept until the
+    /// next clear, so that drawing them again copies none.
+    pub fn clear(&mut self) {
+        self.meshes.clear();
+        self.mesh_places.clear();
+        self.spare_materials.clear();
+        self.spare_places.clear();
+        while let Some(material) = self.materials.pop() {
+            self.spare_places.insert(material.id(), self.spare_materials.len());
+            self.spare_materials.push(Some(material));
+        }
+        self.material_places.clear();
+        self.items.clear();
+        self.instances.clear();
+        self.skins.clear();
+        self.bones.clear();
+        self.morphs.clear();
+        self.morph_weights.clear();
+        self.decals.clear();
+        self.crowds.clear();
+        self.stamp = next_stamp();
+        self.key = 0;
+        self.keyed = 0;
+        self.lods.clear();
+        self.lod_places.clear();
+        self.ranges.clear();
+        self.range = -1;
+    }
+
+    /// Says which thing of the game the draws that follow are of, until the next call:
+    /// `key` is the game's number for it, the same every frame, and 0 ends it. Each draw
+    /// of the thing gets an [Instance::key] made of that number and of how many draws of
+    /// the thing came before, so a character drawn as several meshes, in the same order
+    /// every frame, is known mesh by mesh; an instance that has a key of its own keeps it.
+    ///
+    /// ```ebe no_run
+    /// # use core::fs;
+    /// # use core::math3d::Mat4;
+    /// # use ebegine::app::{App, AppDesc};
+    /// # use ebegine::shader::Library;
+    /// # struct Rider { id: u64, world: Mat4 }
+    /// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+    /// # let mut library = Library::new();
+    /// # let renderer = Renderer::new(app.gpu(), &mut library)?;
+    /// # let model = Model::from_glb(app.gpu(), &renderer, "rider", fs::read("rider.glb")?.as_slice())?;
+    /// # let pose = model.pose();
+    /// # let player = Rider { id: 7, world: Mat4::IDENTITY };
+    /// # let mut list = DrawList::new();
+    /// list.key(player.id);
+    /// model.draw_posed(&mut list, player.world, &pose);
+    /// list.key(0);
+    /// ```
+    pub fn key(&mut self, key: u64) {
+        self.key = key;
+        self.keyed = 0;
+    }
+
+    // `instance` with a key of the thing being drawn, where there is one and it has none
+    fn keyed(&mut self, instance: Instance) -> Instance {
+        if self.key == 0 || instance.key != 0 {
+            return instance;
+        }
+        self.keyed += 1;
+        Instance { key: key_of(self.key, self.keyed - 1), ..instance }
+    }
+
+    /// Whether there is nothing to draw.
+    pub fn is_empty(&self) -> bool {
+        self.items.len() == 0
+    }
+
+    /// How many meshes it draws, each instance counted.
+    pub fn len(&self) -> usize {
+        self.instances.len()
+    }
+
+    /// How many runs of one mesh with one material it holds: draws that follow each other
+    /// with the same two are one run.
+    pub fn batch_count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Draws `mesh` with `material`, placed by `world`.
+    pub fn draw(&mut self, mesh: &Mesh, material: &Material, world: Mat4) {
+        self.draw_instance(mesh, material, Instance::new(world));
+    }
+
+    /// Draws `crowd.count` copies of `mesh` with `material` (or as many as its indirect
+    /// buffer says), in every pass `material` is drawn in: shadow maps, the prepass and
+    /// the colours. The copies have no [Instance] each: they start where the mesh was
+    /// modelled, white, and the kind's `fn displace` places each by `v.copy`, its number
+    /// from 0, from what it reads (a storage buffer of the material's, its values, the
+    /// time). Its kind is made [KindDesc::in_crowds] for its shaders to be there from the
+    /// start; otherwise they are compiled by the next [Renderer::prepare].
+    ///
+    /// ```ebe no_run
+    /// # use core::math3d::{Aabb3, Vec2, Vec3};
+    /// # use ebegine::app::{App, AppDesc};
+    /// # use ebegine::shader::Library;
+    /// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+    /// # let mut library = Library::new();
+    /// # let renderer = Renderer::new(app.gpu(), &mut library)?;
+    /// # let mut builder = MeshBuilder::new();
+    /// # builder.plane(Vec3::new(0.0, 0.25, 0.0), Vec2::new(0.05, 0.5));
+    /// # let blade = builder.build(app.gpu(), "blade");
+    /// # let grass = renderer.material(app.gpu(), &MaterialDesc::new(renderer.pbr()));
+    /// # let field_bounds = Aabb3::new(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 1.0, 20.0));
+    /// # let mut list = DrawList::new();
+    /// list.draw_crowd(&blade, &grass, &Crowd::new(20000, field_bounds));
+    /// ```
+    pub fn draw_crowd(&mut self, mesh: &Mesh, material: &Material, crowd: &Crowd) {
+        if mesh.index_count() == 0 || crowd.indirect.is_none() && crowd.count == 0 {
+            return;
+        }
+        let (mesh, material) = (self.mesh_place(mesh), self.material_place(material));
+        self.instances.push(Instance::new(Mat4::IDENTITY));
+        let first = self.instances.len() - 1;
+        self.items.push(Item { mesh, material, first, count: 1, skin: -1, morph: -1, decal: false, lods: -1, range: self.range, crowd: self.crowds.len() as i64 });
+        self.crowds.push(Crowd { count: crowd.count, indirect: crowd.indirect.clone(), bounds: crowd.bounds });
+    }
+
+    /// How many crowds it draws ([DrawList::draw_crowd]).
+    pub fn crowd_count(&self) -> usize {
+        self.crowds.len()
+    }
+
+    /// Draws `mesh` with `material` as `instance` has it.
+    pub fn draw_instance(&mut self, mesh: &Mesh, material: &Material, instance: Instance) {
+        if mesh.index_count() == 0 {
+            return;
+        }
+        let (mesh, material) = (self.mesh_place(mesh), self.material_place(material));
+        let instance = self.keyed(instance);
+        self.instances.push(instance);
+        self.push_item(mesh, material, 1, -1);
+    }
+
+    /// Lays `decal` onto what is in the box that `place` makes of the one from -0.5 to 0.5:
+    /// its picture spans the box's x (u, left to right) and z (v, top to bottom), and is
+    /// laid down the box's y onto the solid surfaces in it that face up it. With the
+    /// identity a decal lies on a floor at the origin as [MeshBuilder::plane] would; turn
+    /// the box to lay one on a wall. Decals are laid in the order they are given, later
+    /// ones over earlier ones.
+    pub fn decal(&mut self, decal: &Decal, place: Mat4) {
+        // where it is not laid in its own pass: a flat picture across the middle of the
+        // box, lifted a little off the surface there
+        let height = place.y_axis.xyz().length().max(0.000001);
+        let lift = Mat4::from_translation(Vec3::new(0.0, DECAL_LIFT / height, 0.0));
+        let (mesh, material) = (self.mesh_place(&decal.quad), self.material_place(&decal.flat));
+        self.instances.push(Instance::new(place * lift));
+        self.push_item(mesh, material, 1, -1);
+        let last = self.items.len() - 1;
+        self.items[last].decal = true;
+        self.decals.push(Laid { decal: decal.id, group: decal.group.clone(), values: decal.values, place });
+    }
+
+    /// How many decals it lays.
+    pub fn decal_count(&self) -> usize {
+        self.decals.len()
+    }
+
+    /// Takes the bones of a posed skeleton: for each bone the matrix that moves a vertex
+    /// from where it was modelled to where the pose has it, in the mesh's own space
+    /// ([Pose::matrices]). One skin serves every mesh of a character. The Baseline tier
+    /// bends by the first [MAX_BONES] of them; where bones are kept in a storage buffer
+    /// ([Tier::High]) a skin has as many as a vertex can name, 65536.
+    pub fn skin(&mut self, bones: [Mat4]) -> Skin {
+        let count = bones.len().min(65536);
+        self.skins.push(SkinRun { first: self.bones.len(), count });
+        self.bones.extend_from_slice(bones[0..count]);
+        Skin { index: self.skins.len() - 1, stamp: self.stamp }
+    }
+
+    /// How many skins it holds.
+    pub fn skin_count(&self) -> usize {
+        self.skins.len()
+    }
+
+    /// Draws `mesh` with `material`, bent by `skin` and then placed by `world`. A mesh
+    /// without bones ([Mesh::is_skinned]), a material whose kind does not skin
+    /// ([KindDesc::skinned]) and a skin of another list are drawn as [DrawList::draw]
+    /// draws them.
+    pub fn draw_skinned(&mut self, mesh: &Mesh, material: &Material, world: Mat4, skin: Skin) {
+        self.draw_skinned_instance(mesh, material, Instance::new(world), skin);
+    }
+
+    /// Draws a skinned instance with its own tint, custom shader data and motion key.
+    pub fn draw_skinned_instance(&mut self, mesh: &Mesh, material: &Material, instance: Instance, skin: Skin) {
+        if mesh.index_count() == 0 {
+            return;
+        }
+        if !mesh.is_skinned() || skin.stamp != self.stamp || skin.index >= self.skins.len() || self.skins[skin.index].count == 0 {
+            self.draw_instance(mesh, material, instance);
+            return;
+        }
+        let (mesh, material) = (self.mesh_place(mesh), self.material_place(material));
+        let instance = self.keyed(instance);
+        self.instances.push(instance);
+        self.items.push(Item { mesh, material, first: self.instances.len() - 1, count: 1, skin: skin.index as i64, morph: -1, decal: false, lods: -1, range: self.range, crowd: -1 });
+    }
+
+    /// Draws `mesh` with `material`, moved towards its morph targets by `weights` (one a
+    /// target, [Mesh::morph_targets]; those past the end are 0) and placed by `world`. On
+    /// [Tier::High]; elsewhere, and for a mesh without targets, it is drawn as
+    /// [DrawList::draw] draws it.
+    pub fn draw_morphed(&mut self, mesh: &Mesh, material: &Material, world: Mat4, weights: [f32]) {
+        self.draw_morphed_skinned(mesh, material, world, None, weights);
+    }
+
+    /// As [DrawList::draw_morphed], and bent by `skin` after it is moved: a face that
+    /// talks on a head that turns.
+    pub fn draw_morphed_skinned(&mut self, mesh: &Mesh, material: &Material, world: Mat4, skin: Option<Skin>, weights: [f32]) {
+        self.draw_morphed_instance(mesh, material, Instance::new(world), skin, weights);
+    }
+
+    /// Draws an instance with custom instance data, optional skinning and morph weights.
+    pub fn draw_morphed_instance(&mut self, mesh: &Mesh, material: &Material, instance: Instance, skin: Option<Skin>, weights: [f32]) {
+        if mesh.index_count() == 0 {
+            return;
+        }
+        if mesh.morph_targets() == 0 {
+            match skin {
+                Some(skin) => self.draw_skinned_instance(mesh, material, instance, skin),
+                None => self.draw_instance(mesh, material, instance),
+            }
+            return;
+        }
+        let bent = match skin {
+            Some(skin) => mesh.is_skinned() && skin.stamp == self.stamp && skin.index < self.skins.len() && self.skins[skin.index].count > 0,
+            None => false,
+        };
+        let count = weights.len().min(mesh.morph_targets());
+        self.morphs.push(SkinRun { first: self.morph_weights.len(), count });
+        self.morph_weights.extend_from_slice(weights[0..count]);
+        let (mesh, material) = (self.mesh_place(mesh), self.material_place(material));
+        let instance = self.keyed(instance);
+        self.instances.push(instance);
+        let skin_index = match skin {
+            Some(skin) => if bent { skin.index as i64 } else { -1 },
+            None => -1,
+        };
+        self.items.push(Item { mesh, material, first: self.instances.len() - 1, count: 1, skin: skin_index, morph: self.morphs.len() as i64 - 1, decal: false, lods: -1, range: self.range, crowd: -1 });
+    }
+
+    /// Draws `mesh` with `material` once for each of `instances`.
+    pub fn draw_instances(&mut self, mesh: &Mesh, material: &Material, instances: [Instance]) {
+        if mesh.index_count() == 0 || instances.len() == 0 {
+            return;
+        }
+        let (mesh, material) = (self.mesh_place(mesh), self.material_place(material));
+        if self.key == 0 {
+            self.instances.extend_from_slice(instances);
+        } else {
+            for instance in instances.iter() {
+                let instance = self.keyed(*instance);
+                self.instances.push(instance);
+            }
+        }
+        self.push_item(mesh, material, instances.len(), -1);
+    }
+
+    /// Draws `lods` with `material`, placed by `world`: each view draws the level whose
+    /// error it cannot see ([MeshLods]).
+    pub fn draw_lods(&mut self, lods: &MeshLods, material: &Material, world: Mat4) {
+        self.draw_lods_instances(lods, material, [Instance::new(world)].as_slice());
+    }
+
+    /// Draws `lods` with `material` once for each of `instances`, each at the level its
+    /// view chooses for it.
+    pub fn draw_lods_instances(&mut self, lods: &MeshLods, material: &Material, instances: [Instance]) {
+        if lods.levels.len() == 0 || lods.levels[0].index_count() == 0 || instances.len() == 0 {
+            return;
+        }
+        if lods.levels.len() == 1 {
+            self.draw_instances(&lods.levels[0], material, instances);
+            return;
+        }
+        let chain = self.lod_place(lods);
+        let (mesh, material) = (self.lods[chain].places[0], self.material_place(material));
+        for instance in instances.iter() {
+            let instance = self.keyed(*instance);
+            self.instances.push(instance);
+        }
+        self.push_item(mesh, material, instances.len(), chain as i64);
+    }
+
+    /// Says which distances from the camera the draws that follow are seen between,
+    /// until the next call; `None` for any ([VisibilityRange]).
+    pub fn set_range(&mut self, range: Option<VisibilityRange>) {
+        self.range = match range {
+            Some(range) => {
+                self.ranges.push(range);
+                self.ranges.len() as i64 - 1
+            }
+            None => -1,
+        };
+    }
+
+    // where the list keeps the levels of `lods`: one chain for all draws of them
+    fn lod_place(&mut self, lods: &MeshLods) -> usize {
+        let id = lods.levels[0].id();
+        match self.lod_places.get(&id) {
+            Some(place) => return *place,
+            None => {}
+        }
+        let mut chain = LodChain { places: Vec::new(), ids: Vec::new(), errors: lods.errors.clone() };
+        for level in lods.levels.iter() {
+            chain.places.push(self.mesh_place(level));
+            chain.ids.push(level.id());
+        }
+        self.lods.push(chain);
+        self.lod_places.insert(id, self.lods.len() - 1);
+        self.lods.len() - 1
+    }
+
+    // the item of `count` instances just pushed, of the chain of levels `lods` (-1 for
+    // none): one with the item before it when that has the same mesh, material, chain
+    // and range
+    fn push_item(&mut self, mesh: usize, material: usize, count: usize, lods: i64) {
+        let first = self.instances.len() - count;
+        let last = self.items.len();
+        if last > 0 && self.items[last - 1].mesh == mesh && self.items[last - 1].material == material && self.items[last - 1].skin < 0 && self.items[last - 1].morph < 0 && self.items[last - 1].lods == lods && self.items[last - 1].range == self.range && self.items[last - 1].crowd < 0 {
+            self.items[last - 1].count += count;
+        } else {
+            self.items.push(Item { mesh, material, first, count, skin: -1, morph: -1, decal: false, lods, range: self.range, crowd: -1 });
+        }
+    }
+
+    // where the list keeps its copy of `mesh`: one for all draws of it, unless its shape
+    // changed in between (a dynamic mesh)
+    fn mesh_place(&mut self, mesh: &Mesh) -> usize {
+        let known = match self.mesh_places.get(&mesh.id()) {
+            Some(place) => Some(*place),
+            None => None,
+        };
+        match known {
+            Some(place) => {
+                if self.meshes[place].index_count() == mesh.index_count() {
+                    return place;
+                }
+            }
+            None => {}
+        }
+        self.meshes.push(mesh.clone());
+        self.mesh_places.insert(mesh.id(), self.meshes.len() - 1);
+        self.meshes.len() - 1
+    }
+
+    fn material_place(&mut self, material: &Material) -> usize {
+        let known = match self.material_places.get(&material.id()) {
+            Some(place) => Some(*place),
+            None => None,
+        };
+        match known {
+            Some(place) => place,
+            None => {
+                let kept = match self.spare_places.get(&material.id()) {
+                    Some(spare) => self.spare_materials[*spare].take(),
+                    None => None,
+                };
+                self.materials.push(match kept {
+                    Some(kept) => kept,
+                    None => material.clone(),
+                });
+                self.material_places.insert(material.id(), self.materials.len() - 1);
+                self.materials.len() - 1
+            }
+        }
+    }
+}
+
+impl Default for DrawList {
+    fn default() -> DrawList {
+        DrawList::new()
+    }
+}

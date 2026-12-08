@@ -11,12 +11,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::{Manifest, read_manifest};
+
+mod project;
+pub use project::Project;
 
 /// The lock file, next to `ebe.toml`.
 pub const LOCKFILE: &str = "ebe.lock";
@@ -48,6 +51,28 @@ pub enum GitRef {
 }
 
 impl GitRef {
+    pub fn select(branch: Option<&str>, tag: Option<&str>, rev: Option<&str>) -> Result<Self, String> {
+        let reference = match (branch, tag, rev) {
+            (None, None, None) => Self::Default,
+            (Some(branch), None, None) => Self::Branch(branch.into()),
+            (None, Some(tag), None) => Self::Tag(tag.into()),
+            (None, None, Some(rev)) => Self::Rev(rev.into()),
+            _ => return Err("select one of `branch`, `tag` and `rev`".into()),
+        };
+        reference.validate()?;
+        Ok(reference)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let valid = match self {
+            Self::Default => true,
+            Self::Branch(name) => valid_ref_name(name) && !name.starts_with('-') && name != "HEAD",
+            Self::Tag(name) => valid_ref_name(name),
+            Self::Rev(rev) => !rev.trim().is_empty() && !rev.starts_with('-') && !rev.chars().any(char::is_control),
+        };
+        if valid { Ok(()) } else { Err(format!("invalid git selector: {}", self.key())) }
+    }
+
     /// How the lock file writes it: `branch main`, `tag v1.0`, `rev 3f2c1a9`, `default`.
     pub fn key(&self) -> String {
         match self {
@@ -67,6 +92,34 @@ impl GitRef {
             GitRef::Rev(r) => r.clone(),
         }
     }
+}
+
+fn valid_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.bytes().any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+fn object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn validate_git_dir(dir: &Path) -> Result<(), String> {
+    if dir.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir)) {
+        Ok(())
+    } else {
+        Err("`dir` names a directory inside the repository".into())
+    }
+}
+
+fn git_relative_dir(dir: &Path) -> PathBuf {
+    dir.components().filter_map(|part| match part {
+        Component::Normal(name) => Some(name),
+        _ => None,
+    }).collect()
 }
 
 /// One dependency pinned by the lock file.
@@ -99,19 +152,23 @@ impl Lock {
     pub fn read(root: &Path) -> Result<Lock, String> {
         let path = root.join(LOCKFILE);
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display())),
+            Ok(text) => Self::parse(&path, &text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Lock { version: 1, packages: Vec::new() }),
             Err(e) => Err(format!("cannot read {}: {e}", path.display())),
         }
     }
 
-    fn write(&self, root: &Path) -> Result<(), String> {
-        let path = root.join(LOCKFILE);
+    fn parse(path: &Path, text: &str) -> Result<Self, String> {
+        let lock: Self = toml::from_str(text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        if let Some(pin) = lock.packages.iter().find(|pin| !object_id(&pin.commit)) {
+            return Err(format!("invalid {}: invalid commit for dependency `{}`", path.display(), pin.name));
+        }
+        Ok(lock)
+    }
+
+    fn render(&self) -> Result<String, String> {
         let body = toml::to_string(self).map_err(|e| e.to_string())?;
-        let text = format!("# Written by `ebe`: the commit each git dependency is pinned to. Commit this file.\n\n{body}");
-        let tmp = root.join(format!(".{LOCKFILE}.tmp"));
-        std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        Ok(format!("# Written by `ebe`: the commit each git dependency is pinned to. Commit this file.\n\n{body}"))
     }
 
     /// The pin of dependency `name`, when it was made for the same address and reference.
@@ -159,9 +216,6 @@ pub struct SyncOptions {
     pub prompt: bool,
 }
 
-/// Whether git may ask on the terminal; set by `sync`.
-static PROMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// What `sync` did.
 #[derive(Debug, Clone, Default)]
 pub struct SyncReport {
@@ -176,21 +230,39 @@ pub struct SyncReport {
 /// Fetch and check out the git dependencies of the project at `root` and of its
 /// dependencies, and bring `ebe.lock` up to date.
 pub fn sync(root: &Path, options: &SyncOptions) -> Result<SyncReport, String> {
-    PROMPT.store(options.prompt, std::sync::atomic::Ordering::Relaxed);
-    // a manifest that cannot be read is for the daemon to report, where it is wrong
-    let Ok(manifest) = read_manifest(root) else { return Ok(SyncReport::default()) };
-    let old = Lock::read(root)?;
+    Project::open(root)?.sync(options)
+}
+
+fn resolve_project(
+    root: &Path,
+    manifest: &Manifest,
+    old: &Lock,
+    options: &SyncOptions,
+    selected: Option<(&str, &GitCheckout)>,
+    git: GitCache,
+) -> Result<(Lock, SyncReport), String> {
     let mut sync = Sync {
         options,
-        old: &old,
+        old,
         pins: BTreeMap::new(),
         visiting: BTreeSet::new(),
         report: SyncReport::default(),
-        lock: None,
+        selected,
+        git,
+        project: None,
     };
-    sync.visit(root, &manifest)?;
-    let packages: Vec<Locked> = sync.pins.into_values().collect();
+    sync.visit(root, manifest)?;
+    // the project's dev-dependencies, which may depend back on it; not those of its
+    // dependencies, which only their own examples and tests use
+    sync.project = Some(dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    sync.visit_deps(root, &manifest.dev_dependencies)?;
+    let packages: Vec<Locked> = sync.pins.into_values().map(|(pin, _)| pin).collect();
     let new = Lock { version: 1, packages };
+    if let Some(names) = &options.update
+        && let Some(name) = names.iter().find(|name| !new.packages.iter().any(|pin| &pin.name == *name))
+    {
+        return Err(format!("there is no git dependency called `{name}`"));
+    }
     let mut report = sync.report;
     report.any = !new.packages.is_empty();
     for p in &new.packages {
@@ -200,18 +272,7 @@ pub fn sync(root: &Path, options: &SyncOptions) -> Result<SyncReport, String> {
             report.changed.push(format!("{} {} -> {}", p.name, short(&before.commit), short(&p.commit)));
         }
     }
-    let exists = root.join(LOCKFILE).is_file();
-    if new != old && (exists || !new.packages.is_empty()) {
-        if options.locked {
-            return Err(format!("{LOCKFILE} is not up to date with ebe.toml, and `--locked` keeps it as it is"));
-        }
-        if new.packages.is_empty() {
-            std::fs::remove_file(root.join(LOCKFILE)).map_err(|e| e.to_string())?;
-        } else {
-            new.write(root)?;
-        }
-    }
-    Ok(report)
+    Ok((new, report))
 }
 
 fn short(commit: &str) -> &str {
@@ -221,12 +282,15 @@ fn short(commit: &str) -> &str {
 struct Sync<'a> {
     options: &'a SyncOptions,
     old: &'a Lock,
-    pins: BTreeMap<String, Locked>,
+    pins: BTreeMap<String, (Locked, PathBuf)>,
     /// Canonical directories currently on the recursion stack, to reject path-dep cycles.
     visiting: BTreeSet<PathBuf>,
     report: SyncReport,
-    /// Held while git runs, so that two `ebe` processes do not fetch into the same place.
-    lock: Option<std::fs::File>,
+    selected: Option<(&'a str, &'a GitCheckout)>,
+    git: GitCache,
+    /// The project's canonical directory, once its own dependencies are done: what its
+    /// dev-dependencies reach of it again is not visited twice.
+    project: Option<PathBuf>,
 }
 
 impl Sync<'_> {
@@ -234,17 +298,24 @@ impl Sync<'_> {
     /// manifest is left to the daemon, which reports it where it is.
     fn visit(&mut self, dir: &Path, manifest: &Manifest) -> Result<(), String> {
         let canonical = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if self.project.as_ref() == Some(&canonical) {
+            return Ok(());
+        }
         if !self.visiting.insert(canonical.clone()) {
             return Err(format!("cyclic dependency involving `{}`", dir.display()));
         }
-        let result = self.visit_inner(dir, manifest);
+        let result = self.visit_deps(dir, &manifest.dependencies);
         self.visiting.remove(&canonical);
         result
     }
 
-    fn visit_inner(&mut self, dir: &Path, manifest: &Manifest) -> Result<(), String> {
-        for (name, dep) in &manifest.dependencies {
-            let Ok(source) = dep.source() else { continue };
+    fn visit_deps(&mut self, dir: &Path, dependencies: &BTreeMap<String, crate::workspace::Dependency>) -> Result<(), String> {
+        for (name, dep) in dependencies {
+            let source = match dep.source() {
+                Ok(source) => source,
+                Err(error) if dep.git.is_some() => return Err(format!("dependency `{name}` in {}: {error}", dir.join(crate::workspace::MANIFEST).display())),
+                Err(_) => continue,
+            };
             match source {
                 crate::workspace::Source::Path(path) => {
                     let target = dir.join(path);
@@ -252,65 +323,151 @@ impl Sync<'_> {
                         self.visit(&target, &nested)?;
                     }
                 }
+                // not pinned in the lock file: it comes with the compiler, but what it asks
+                // for from git is fetched like any other
+                crate::workspace::Source::Vendor => {
+                    if let Ok(root) = crate::vendor::root() {
+                        let target = root.dir.join(name);
+                        if let Ok(nested) = read_manifest(&target) {
+                            self.visit(&target, &nested)?;
+                        }
+                    }
+                }
                 crate::workspace::Source::Git { url, reference, dir: inner } => {
-                    if let Some(pinned) = self.pins.get(name) {
-                        if pinned.git != url || pinned.reference != reference.key() {
+                    let inner = git_relative_dir(&inner);
+                    if let Some((pinned, previous_dir)) = self.pins.get(name) {
+                        if pinned.git != url || pinned.reference != reference.key() || *previous_dir != inner {
                             return Err(format!(
-                                "dependency `{name}` is asked for from two places: `{}` ({}) and `{url}` ({})",
+                                "dependency `{name}` is asked for from two places: `{}` ({}, dir `{}`) and `{url}` ({}, dir `{}`)",
                                 pinned.git,
                                 pinned.reference,
-                                reference.key()
+                                previous_dir.display(),
+                                reference.key(),
+                                inner.display(),
                             ));
                         }
                         continue;
                     }
                     let update = self.options.update.as_ref().is_some_and(|names| names.is_empty() || names.contains(name));
-                    let pinned = if update { None } else { self.old.find(name, &url, &reference).cloned() };
-                    let commit = match &pinned {
-                        Some(p) => p.commit.clone(),
-                        None => {
+                    let previous = self.old.find(name, &url, &reference);
+                    let pinned = previous.filter(|pin| {
+                        !update || matches!(&reference, GitRef::Rev(rev)
+                            if rev.len() >= 4 && rev.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && pin.commit.get(..rev.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(rev)))
+                    });
+                    let selected = self.selected.filter(|(selected_name, source)| {
+                        *selected_name == name && source.url == url && source.reference == reference
+                    });
+                    let commit = match (selected, pinned) {
+                        (Some((_, source)), _) => source.commit.clone(),
+                        (_, Some(pin)) => pin.commit.clone(),
+                        _ => {
                             if self.options.locked {
                                 return Err(format!(
                                     "dependency `{name}` is not pinned in {LOCKFILE}, and `--locked` keeps it as it is"
                                 ));
                             }
-                            self.resolve(name, &url, &reference)?
+                            self.git.resolve(&format!("dependency `{name}`"), &url, &reference)?
                         }
                     };
-                    let checkout = self.check_out(name, &url, &commit)?;
-                    let verify = self.options.update.is_some()
+                    let label = format!("dependency `{name}`");
+                    let (checkout, fetched) = self.git.check_out(&label, &url, &commit)?;
+                    if fetched {
+                        self.report.fetched.push(format!("{name} {}", short(&commit)));
+                    }
+                    let verify = self.options.update.is_some() || selected.is_some()
                         || std::env::var_os("EBE_VERIFY_DEPS").is_some();
-                    let mut tree = if !verify
-                        && let Some(p) = &pinned
-                        && stamp_matches(&checkout, &commit, &p.tree)
+                    let verified_pin = previous.filter(|pin| pin.commit == commit);
+                    let tree = if !verify
+                        && let Some(pin) = verified_pin
+                        && stamp_matches(&checkout, &commit, &pin.tree)
                     {
-                        p.tree.clone()
+                        pin.tree.clone()
                     } else {
-                        let computed = tree_hash(&checkout)?;
-                        let _ = write_stamp(&checkout, &commit, &computed);
-                        computed
+                        self.git.hold()?;
+                        let mut tree = tree_hash(&checkout)?;
+                        if verified_pin.is_some_and(|pin| pin.tree != tree) {
+                            std::fs::remove_dir_all(&checkout).map_err(|e| format!("cannot remove {}: {e}", checkout.display()))?;
+                            let (again, repaired) = self.git.check_out(&label, &url, &commit)?;
+                            if repaired && !fetched {
+                                self.report.fetched.push(format!("{name} {}", short(&commit)));
+                            }
+                            tree = tree_hash(&again)?;
+                        }
+                        let _ = write_stamp(&checkout, &commit, &tree);
+                        tree
                     };
-                    if let Some(p) = &pinned
-                        && p.tree != tree
-                    {
-                        // something changed the files of the checkout: check it out again
-                        std::fs::remove_dir_all(&checkout).map_err(|e| format!("cannot remove {}: {e}", checkout.display()))?;
-                        let again = self.check_out(name, &url, &commit)?;
-                        tree = tree_hash(&again)?;
-                        let _ = write_stamp(&again, &commit, &tree);
+                    let package = repository_dir(&checkout, &inner).map_err(|e| format!("{label}: {e}"))?;
+                    let nested = read_manifest(&package).map_err(|e| format!("{label}: no readable package manifest: {e}"))?;
+                    if nested.package.name != *name {
+                        return Err(format!("{label} points at package `{}`; the dependency name must match the package name", nested.package.name));
                     }
                     self.pins.insert(
                         name.clone(),
-                        Locked { name: name.clone(), git: url.clone(), reference: reference.key(), commit, tree },
+                        (Locked { name: name.clone(), git: url, reference: reference.key(), commit, tree }, inner),
                     );
-                    let package = checkout.join(&inner);
-                    if let Ok(nested) = read_manifest(&package) {
-                        self.visit(&package, &nested)?;
-                    }
+                    self.visit(&package, &nested)?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// A selection made before editing the manifest, so resolution and validation use one commit.
+pub struct GitCheckout {
+    pub path: PathBuf,
+    pub commit: String,
+    url: String,
+    reference: GitRef,
+}
+
+/// An operation using the shared Git cache. It holds the cache lock while changing the cache.
+pub struct GitCache {
+    offline: bool,
+    prompt: bool,
+    lock: Option<std::fs::File>,
+    refreshed: BTreeSet<String>,
+}
+
+impl GitCache {
+    pub fn new(offline: bool, prompt: bool) -> Self {
+        Self { offline, prompt, lock: None, refreshed: BTreeSet::new() }
+    }
+
+    pub fn checkout(&mut self, label: &str, url: &str, reference: &GitRef, pinned: Option<&str>) -> Result<GitCheckout, String> {
+        reference.validate()?;
+        self.hold()?;
+        let commit = match pinned {
+            Some(commit) => commit.to_string(),
+            None => self.resolve(label, url, reference)?,
+        };
+        let (path, _) = self.check_out(label, url, &commit)?;
+        Ok(GitCheckout { path, commit, url: url.into(), reference: reference.clone() })
+    }
+
+    /// Also detect links from the Git tree on systems that check them out as plain files.
+    pub fn template_dir(&self, checkout: &GitCheckout, dir: &Path) -> Result<(PathBuf, Option<Vec<u8>>), String> {
+        let path = repository_dir(&checkout.path, dir)?;
+        let relative = path.strip_prefix(dunce::canonicalize(&checkout.path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let relative = relative.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", &checkout.commit, "--"];
+        if !relative.is_empty() {
+            args.push(&relative);
+        }
+        let db = db_dir(&checkout.url);
+        let entries = self.git(&db, &args)?;
+        if let Some(entry) = entries.split('\0').find(|entry| entry.starts_with("120000 ") || entry.starts_with("160000 ")) {
+            let name = entry.split_once('\t').map_or(entry, |(_, name)| name);
+            return Err(format!("git template entry `{name}` is a symbolic link or a submodule"));
+        }
+        // Take the lockfile from the commit, even if Git applies a working-tree filter.
+        let lock_path = if relative.is_empty() { LOCKFILE.to_string() } else { format!("{relative}/{LOCKFILE}") };
+        let lock = entries.split('\0').any(|entry| entry.split_once('\t').is_some_and(|(_, name)| name == lock_path))
+            .then(|| self.git_bytes(&db, &["cat-file", "blob", &format!("{}:{lock_path}", checkout.commit)]))
+            .transpose()?;
+        Ok((path, lock))
     }
 
     /// Hold the lock of `$EBE_HOME/git` from now on.
@@ -333,65 +490,82 @@ impl Sync<'_> {
 
     /// The commit `reference` names in the repository at `url`, fetching it first unless
     /// offline.
-    fn resolve(&mut self, name: &str, url: &str, reference: &GitRef) -> Result<String, String> {
+    fn resolve(&mut self, label: &str, url: &str, reference: &GitRef) -> Result<String, String> {
         self.hold()?;
         let db = db_dir(url);
         if !db.join("HEAD").is_file() {
-            if self.options.offline {
-                return Err(format!("dependency `{name}` was never fetched from `{url}`, and `--offline` does not fetch"));
+            if self.offline {
+                return Err(format!("{label} was never fetched from `{url}`, and `--offline` does not fetch"));
             }
             std::fs::create_dir_all(&db).map_err(|e| format!("cannot create {}: {e}", db.display()))?;
-            git(&db, &["init", "--quiet", "--bare"])?;
+            self.git(&db, &["init", "--quiet", "--bare"])?;
         }
-        if !self.options.offline {
-            fetch(&db, url, &["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*", "+HEAD:refs/remotes/origin/HEAD"])
-                .map_err(|e| format!("dependency `{name}`: cannot fetch `{url}`: {e}"))?;
+        let spec = format!("{}^{{commit}}", reference.spec());
+        let parse = |spec: &str| self.git(&db, &["rev-parse", "--verify", "--quiet", "--end-of-options", spec]);
+        if matches!(reference, GitRef::Rev(rev) if object_id(rev))
+            && let Ok(commit) = parse(&spec)
+        {
+            return Ok(commit);
         }
-        match git(&db, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", reference.spec())]) {
-            Ok(commit) => Ok(commit),
-            Err(_) => {
-                if let GitRef::Rev(rev) = reference
-                    && !self.options.offline
-                {
-                    // a commit no branch or tag reaches: ask for it by itself
-                    fetch(&db, url, &[rev]).map_err(|e| format!("dependency `{name}`: `{url}` has no {}: {e}", reference.key()))?;
-                    return git(&db, &["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"])
-                        .map_err(|_| format!("dependency `{name}`: `{url}` has no {}", reference.key()));
-                }
-                Err(format!("dependency `{name}`: `{url}` has no {}", reference.key()))
+        if !self.offline && !self.refreshed.contains(url) {
+            let refs = ["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*", "+HEAD:refs/remotes/origin/HEAD"];
+            let mut fetched = self.fetch(&db, url, &refs, true);
+            if fetched.is_err() && *reference != GitRef::Default {
+                // A repository can have branches and tags while its HEAD is unset.
+                fetched = self.fetch(&db, url, &refs[..2], true).or(fetched);
             }
+            fetched.map_err(|e| format!("{label}: cannot fetch `{url}`: {e}"))?;
+            self.refreshed.insert(url.to_string());
         }
+        let parse = |spec: &str| self.git(&db, &["rev-parse", "--verify", "--quiet", "--end-of-options", spec]);
+        if let Ok(commit) = parse(&spec) {
+            return Ok(commit);
+        }
+        let missing = format!("{label}: `{url}` has no {}", reference.key());
+        if let GitRef::Rev(rev) = reference
+            && !self.offline
+            && valid_ref_name(rev)
+            && !rev.starts_with(['+', '-'])
+        {
+            // Ask for a commit that no advertised branch or tag reaches.
+            self.fetch(&db, url, &[rev], false).map_err(|e| format!("{missing}: {e}"))?;
+            return parse("FETCH_HEAD^{commit}").map_err(|_| missing);
+        }
+        Err(if self.offline { format!("{missing} in the cache, and `--offline` does not fetch") } else { missing })
     }
 
     /// The checkout of `commit`, made first when there is none.
-    fn check_out(&mut self, name: &str, url: &str, commit: &str) -> Result<PathBuf, String> {
+    fn check_out(&mut self, label: &str, url: &str, commit: &str) -> Result<(PathBuf, bool), String> {
+        if !object_id(commit) {
+            return Err(format!("{label}: invalid Git commit ID"));
+        }
         let dir = checkout_dir(url, commit);
         if is_checked_out(&dir) {
-            return Ok(dir);
+            return Ok((dir, false));
         }
         self.hold()?;
         if is_checked_out(&dir) {
-            return Ok(dir);
+            return Ok((dir, false));
         }
         let db = db_dir(url);
-        let present = db.join("HEAD").is_file() && git(&db, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok();
+        let present = db.join("HEAD").is_file() && self.git(&db, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok();
         if !present {
-            if self.options.offline {
-                return Err(format!("dependency `{name}`: commit {} was never fetched, and `--offline` does not fetch", short(commit)));
+            if self.offline {
+                return Err(format!("{label}: commit {} was never fetched, and `--offline` does not fetch", short(commit)));
             }
             if !db.join("HEAD").is_file() {
                 std::fs::create_dir_all(&db).map_err(|e| format!("cannot create {}: {e}", db.display()))?;
-                git(&db, &["init", "--quiet", "--bare"])?;
+                self.git(&db, &["init", "--quiet", "--bare"])?;
             }
-            fetch(&db, url, &[commit]).map_err(|e| format!("dependency `{name}`: cannot fetch `{url}`: {e}"))?;
+            self.fetch(&db, url, &[commit], false).map_err(|e| format!("{label}: cannot fetch `{url}`: {e}"))?;
         }
         let parent = dir.parent().ok_or("no parent directory")?;
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         let tmp = parent.join(format!(".tmp-{}-{}", short(commit), std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let made = (|| {
-            run_git(None, &["clone", "--quiet", "--shared", "--no-checkout", &path_arg(&db), &path_arg(&tmp)])?;
-            run_git(Some(&tmp), &["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", commit])?;
+            self.run_git(None, &["clone", "--quiet", "--shared", "--no-checkout", &path_arg(&db), &path_arg(&tmp)])?;
+            self.run_git(Some(&tmp), &["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", commit])?;
             std::fs::remove_dir_all(tmp.join(".git")).map_err(|e| e.to_string())?;
             let mut marker = std::fs::File::create(tmp.join(MARKER)).map_err(|e| e.to_string())?;
             writeln!(marker, "{url}\n{commit}").map_err(|e| e.to_string())?;
@@ -399,62 +573,90 @@ impl Sync<'_> {
         })();
         if let Err(e) = made {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err(format!("dependency `{name}`: cannot check out {}: {e}", short(commit)));
+            return Err(format!("{label}: cannot check out {}: {e}", short(commit)));
         }
         if std::fs::rename(&tmp, &dir).is_err() {
             // made by another process meanwhile
             let _ = std::fs::remove_dir_all(&tmp);
             if !is_checked_out(&dir) {
-                return Err(format!("dependency `{name}`: cannot move the checkout to {}", dir.display()));
+                return Err(format!("{label}: cannot move the checkout to {}", dir.display()));
             }
         }
-        self.report.fetched.push(format!("{name} {}", short(commit)));
-        Ok(dir)
+        Ok((dir, true))
+    }
+
+    fn fetch(&self, db: &Path, url: &str, refspecs: &[&str], prune: bool) -> Result<(), String> {
+        let mut args = vec!["fetch", "--quiet", "--force", "--no-tags"];
+        if prune {
+            args.push("--prune");
+        }
+        args.extend(["--", url]);
+        args.extend_from_slice(refspecs);
+        self.git(db, &args).map(|_| ())
+    }
+
+    fn git(&self, db: &Path, args: &[&str]) -> Result<String, String> {
+        self.git_bytes(db, args).map(|out| String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    fn git_bytes(&self, db: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+        let path = path_arg(db);
+        let mut all = vec!["--git-dir", &path];
+        all.extend_from_slice(args);
+        self.run_git(None, &all)
+    }
+
+    fn run_git(&self, dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut command = Command::new("git");
+        command.args(args);
+        if let Some(dir) = dir {
+            command.current_dir(dir);
+        }
+        if !self.prompt {
+            command.env("GIT_TERMINAL_PROMPT", "0");
+        }
+        let out = command.output().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "Git dependencies and templates need the `git` command, which was not found".to_string()
+            } else {
+                format!("cannot run git: {e}")
+            }
+        })?;
+        if !out.status.success() {
+            let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if text.is_empty() { format!("git {} failed", args.first().unwrap_or(&"")) } else { text });
+        }
+        Ok(out.stdout)
+    }
+}
+
+pub fn repository_dir(checkout: &Path, dir: &Path) -> Result<PathBuf, String> {
+    validate_git_dir(dir)?;
+    let checkout = dunce::canonicalize(checkout).map_err(|e| format!("cannot open checkout {}: {e}", checkout.display()))?;
+    let dir = git_relative_dir(dir);
+    if dir.as_os_str().is_empty() {
+        return Ok(checkout);
+    }
+    let mut path = checkout.clone();
+    for component in dir.components() {
+        path.push(component);
+        let kind = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot open repository directory `{}`: {e}", dir.display()))?;
+        if !kind.is_dir() {
+            return Err(format!("`{}` must name a directory inside the repository", dir.display()));
+        }
+    }
+    let path = dunce::canonicalize(&path).map_err(|e| format!("cannot open repository directory `{}`: {e}", dir.display()))?;
+    if path.starts_with(checkout) {
+        Ok(path)
+    } else {
+        Err(format!("`{}` must name a directory inside the repository", dir.display()))
     }
 }
 
 /// A path as git takes it on the command line.
 fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-/// Fetch `refspecs` from `url` into the bare repository `db`.
-fn fetch(db: &Path, url: &str, refspecs: &[&str]) -> Result<(), String> {
-    let mut args = vec!["fetch", "--quiet", "--force", "--no-tags", url];
-    args.extend_from_slice(refspecs);
-    git(db, &args).map(|_| ())
-}
-
-/// Run git on the bare repository `db`, giving back what it printed.
-fn git(db: &Path, args: &[&str]) -> Result<String, String> {
-    let mut all = vec!["--git-dir".to_string(), path_arg(db)];
-    all.extend(args.iter().map(|a| a.to_string()));
-    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
-    run_git(None, &refs)
-}
-
-fn run_git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command.args(args);
-    if let Some(dir) = dir {
-        command.current_dir(dir);
-    }
-    // never wait for a password nobody is there to type
-    if !PROMPT.load(std::sync::atomic::Ordering::Relaxed) {
-        command.env("GIT_TERMINAL_PROMPT", "0");
-    }
-    let out = command.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "git dependencies need the `git` command, which was not found".to_string()
-        } else {
-            format!("cannot run git: {e}")
-        }
-    })?;
-    if !out.status.success() {
-        let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if text.is_empty() { format!("git {} failed", args.first().unwrap_or(&"")) } else { text });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// A hash of the files of a checkout: their paths and contents, in order.

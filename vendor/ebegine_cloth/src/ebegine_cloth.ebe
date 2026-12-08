@@ -1,0 +1,673 @@
+//! Cloth on the ebegine engine: capes, banners, skirts, flags.
+//!
+//! A [Cloth] is made from a mesh's vertices and triangles ([Cloth::new], or [Cloth::of] a
+//! `MeshBuilder`). Vertices at the same place (the seams of texture coordinates) are welded
+//! into one point; each edge of the triangles becomes a stick, which keeps its two points as
+//! far apart as they started ([StickMode::Fixed]) or within a range of that
+//! ([StickMode::Spring]). [Sticks::Quads] leaves out the diagonal of each pair of triangles
+//! for cloth that shears; [Sticks::Triangles] keeps it.
+//!
+//! Some vertices are pinned ([Pin]): held at the cloth's own place (its `transform`), at a
+//! target the game moves (a hand), or where a skinned pose puts them ([Anchor::skinned],
+//! with a [ClothSkin]). A pin of weight 1 holds its point there; a lighter one pulls it that
+//! far toward there each step. [pins_from_colors] reads the weights from a channel of the
+//! vertex colours, as painted in Blender.
+//!
+//! Each frame [Cloth::update] steps it at a fixed rate ([ClothConfig::time_step]), moving
+//! its pins from last frame's places to this frame's across the steps, and pushing its
+//! points out of [ClothColliders] (tapered capsules round a character's limbs). A pin that
+//! jumps further than [ClothConfig::teleport] moves the whole cloth with it ([Cloth::snap]).
+//! A new cloth can settle at rest for some steps before it is first drawn
+//! ([Cloth::settle_steps]).
+//!
+//! A [ClothMesh] draws it: the mesh's vertices put where the points are, smooth normals and
+//! tangents worked out again, and optionally a lining (the other side, facing the other way),
+//! sent as a `DynamicMesh`; [ClothShape] does the same into a `MeshBuilder` without a GPU.
+//!
+//! The solver is a port of [bevy_silk](https://github.com/ManevilleF/bevy_silk) with fixed
+//! steps, welding, soft and skinned pins, and capsules.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::render::MeshBuilder;
+use gfx_core::Color;
+
+/// How near two vertices are to be welded into one point.
+pub const WELD_DISTANCE: f32 = 1e-4;
+
+/// Which edges of the triangles become sticks.
+#[copy]
+pub enum Sticks {
+    /// The first two edges of each triangle: for a mesh of quads split in two, the quads'
+    /// sides and not their diagonals, so the cloth shears freely.
+    Quads,
+    /// All three edges.
+    Triangles,
+}
+
+/// How long a stick wants to be.
+#[copy]
+pub enum StickLength {
+    /// As far apart as its points started.
+    Auto,
+    /// This long.
+    Fixed(f32),
+    /// As far apart as its points started, and this much more.
+    Offset(f32),
+    /// As far apart as its points started, times this.
+    Scaled(f32),
+}
+
+impl StickLength {
+    /// The length of a stick from `a` to `b`.
+    pub fn of(self, a: Vec3, b: Vec3) -> f32 {
+        match self {
+            StickLength::Auto => a.distance(b),
+            StickLength::Fixed(length) => length,
+            StickLength::Offset(offset) => a.distance(b) + offset,
+            StickLength::Scaled(scale) => a.distance(b) * scale,
+        }
+    }
+}
+
+/// How a stick keeps its length.
+#[copy]
+pub enum StickMode {
+    /// Exactly.
+    Fixed,
+    /// Free between the first and the second fraction of its length, pulled back within
+    /// them: `Spring(0.5, 1.0)` lets cloth bunch up to half and never stretch.
+    Spring(f32, f32),
+}
+
+/// Two points kept apart.
+#[copy]
+pub struct Stick {
+    /// The first point it joins.
+    pub a: u32,
+    /// The second point it joins.
+    pub b: u32,
+    /// The length it keeps.
+    pub length: f32,
+    /// How it keeps it.
+    pub mode: StickMode,
+}
+
+/// Where a pinned vertex is held.
+#[copy]
+pub struct Anchor {
+    /// The target it follows: an index into [ClothFrame::targets], or -1 for the cloth's own
+    /// [ClothFrame::transform].
+    pub target: i64,
+    /// Added to the vertex's place before it is put in the world (or, skinned, after).
+    pub offset: Vec3,
+    /// Whether the vertex's own place is left out: held at the target itself, plus `offset`.
+    pub at_target: bool,
+    /// Whether it is held where the cloth's [ClothSkin] puts it with
+    /// [ClothFrame::skin]; when the frame has no skin matrices it follows the target.
+    pub skinned: bool,
+}
+
+impl Anchor {
+    /// Held where the cloth's own transform puts the vertex.
+    pub fn new() -> Anchor {
+        Anchor { target: -1, offset: Vec3::ZERO, at_target: false, skinned: false }
+    }
+
+    /// Held where target `index` of the frame puts the vertex.
+    pub fn to_target(index: usize) -> Anchor {
+        Anchor { target: index as i64, ..Anchor::new() }
+    }
+
+    /// Held where the skinned pose puts the vertex.
+    pub fn skinned() -> Anchor {
+        Anchor { skinned: true, ..Anchor::new() }
+    }
+
+    /// Moved by `offset`.
+    pub fn with_offset(self, offset: Vec3) -> Anchor {
+        Anchor { offset, ..self }
+    }
+
+    /// Held at the target itself (plus the offset), wherever the vertex was.
+    pub fn at_target(self) -> Anchor {
+        Anchor { at_target: true, ..self }
+    }
+
+    // where a vertex at `local` (in the cloth's space) is held this frame; `skinned` is
+    // where the skin puts it, if the frame has a skin
+    fn place(&self, local: Vec3, frame: &ClothFrame, skinned: Option<Vec3>) -> Vec3 {
+        if self.skinned {
+            match skinned {
+                Some(p) => return p + self.offset,
+                None => {}
+            }
+        }
+        let transform = if self.target >= 0 && (self.target as usize) < frame.targets.len() { frame.targets[self.target as usize] } else { frame.transform };
+        let p = if self.at_target { Vec3::ZERO } else { local };
+        transform.transform_point3(p + self.offset)
+    }
+}
+
+/// A pinned vertex: where it is held, and how hard, from 0 (free) to 1 (held there).
+#[copy]
+pub struct Pin {
+    /// The vertex.
+    pub vertex: usize,
+    /// Where it is held.
+    pub anchor: Anchor,
+    /// How hard: 1 holds it, less pulls it that far toward there each step.
+    pub weight: f32,
+}
+
+impl Pin {
+    /// Vertex `vertex` held by the cloth's own transform.
+    pub fn new(vertex: usize) -> Pin {
+        Pin { vertex, anchor: Anchor::new(), weight: 1.0 }
+    }
+
+    /// Vertex `vertex` held at `anchor` with `weight`.
+    pub fn at(vertex: usize, anchor: Anchor, weight: f32) -> Pin {
+        Pin { vertex, anchor, weight }
+    }
+}
+
+/// Pins for the vertices whose `channel` of `colors` (0 red, 1 green, 2 blue, 3 alpha) is
+/// above 0, with that as the weight, all held at `anchor`: weights painted on the mesh.
+pub fn pins_from_colors(colors: [Color], channel: usize, anchor: Anchor) -> Vec<Pin> {
+    let mut pins: Vec<Pin> = Vec::new();
+    for v in 0..colors.len() {
+        let c = colors[v];
+        let value = match channel {
+            0 => c.r,
+            1 => c.g,
+            2 => c.b,
+            _ => c.a,
+        };
+        if value > 0 {
+            pins.push(Pin::at(v, anchor, value as f32 / 255.0));
+        }
+    }
+    pins
+}
+
+/// Where a cloth is held this frame: its own place in the world, the places of the targets
+/// its pins follow, the skinning matrices of its pose and the wind.
+pub struct ClothFrame {
+    /// The cloth's place in the world: where its mesh is drawn from, and what pins without
+    /// a target follow.
+    pub transform: Mat4,
+    /// The places of the targets pins follow ([Anchor::to_target]).
+    pub targets: Vec<Mat4>,
+    /// The skinning matrices of the pose, in the world (see [world_matrices]): empty for a
+    /// cloth without a skin.
+    pub skin: Vec<Mat4>,
+    /// The wind, added to gravity, in units a second squared.
+    pub wind: Vec3,
+}
+
+impl ClothFrame {
+    /// A cloth at `transform`, without targets, skin or wind.
+    pub fn at(transform: Mat4) -> ClothFrame {
+        ClothFrame { transform, targets: Vec::new(), skin: Vec::new(), wind: Vec3::ZERO }
+    }
+
+    /// With `targets`.
+    pub fn with_targets(mut self, targets: [Mat4]) -> ClothFrame {
+        self.targets = targets.to_vec();
+        self
+    }
+
+    /// Skinned with `matrices`, in the world.
+    pub fn skinned(mut self, matrices: Vec<Mat4>) -> ClothFrame {
+        self.skin = matrices;
+        self
+    }
+
+    /// In `wind`.
+    pub fn with_wind(mut self, wind: Vec3) -> ClothFrame {
+        self.wind = wind;
+        self
+    }
+}
+
+// a pinned point
+#[copy]
+struct Pinned {
+    point: usize,
+    vertex: usize,
+    anchor: Anchor,
+    local: Vec3,
+    weight: f32,
+}
+
+/// A cloth: points in the world joined by sticks, some of them pinned.
+pub struct Cloth {
+    /// Where each point is now, in the world.
+    pub positions: Vec<Vec3>,
+    /// Where each was a step ago.
+    pub previous: Vec<Vec3>,
+    /// 0 for a point held fast, 1 for a free one.
+    pub inverse_mass: Vec<f32>,
+    /// The sticks.
+    pub sticks: Vec<Stick>,
+    /// Steps it takes at rest, with its pins still, on its next update, before it moves:
+    /// so a new cloth hangs as it would rather than falls into place on screen.
+    pub settle_steps: u32,
+    /// The skin its skinned pins follow.
+    pub skin: Option<ClothSkin>,
+    pinned: Vec<Pinned>,
+    targets: Vec<Vec3>,
+    accumulator: f32,
+    point_of_vertex: Vec<u32>,
+    vertex_of_point: Vec<u32>,
+}
+
+// welds vertices nearer than WELD_DISTANCE: the point of each vertex, and the first vertex of
+// each point
+fn weld(positions: [Vec3]) -> (Vec<u32>, Vec<u32>) {
+    let mut cells: Map<u64, Vec<u32>> = Map::new();
+    let mut point_of_vertex: Vec<u32> = Vec::with_capacity(positions.len());
+    let mut vertex_of_point: Vec<u32> = Vec::with_capacity(positions.len());
+    for v in 0..positions.len() {
+        let p = positions[v];
+        let cx = (p.x / WELD_DISTANCE).floor() as i64;
+        let cy = (p.y / WELD_DISTANCE).floor() as i64;
+        let cz = (p.z / WELD_DISTANCE).floor() as i64;
+        let mut found: i64 = -1;
+        for dx in 0..3 {
+            for dy in 0..3 {
+                for dz in 0..3 {
+                    if found >= 0 {
+                        continue;
+                    }
+                    match cells.get(&cell_key(cx + dx - 1, cy + dy - 1, cz + dz - 1)) {
+                        Some(points) => {
+                            for point in points.iter() {
+                                let other = positions[vertex_of_point[*point as usize] as usize];
+                                if found < 0 && other.distance_squared(p) <= WELD_DISTANCE * WELD_DISTANCE {
+                                    found = *point as i64;
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if found < 0 {
+            found = vertex_of_point.len() as i64;
+            vertex_of_point.push(v as u32);
+            let key = cell_key(cx, cy, cz);
+            match cells.get_mut(&key) {
+                Some(points) => points.push(found as u32),
+                None => {
+                    let mut points: Vec<u32> = Vec::new();
+                    points.push(found as u32);
+                    cells.insert(key, points);
+                }
+            }
+        }
+        point_of_vertex.push(found as u32);
+    }
+    (point_of_vertex, vertex_of_point)
+}
+
+// a key for a cell of the welding grid: cells that share one only share a list
+fn cell_key(x: i64, y: i64, z: i64) -> u64 {
+    let mask: u64 = (1u64 << 21) - 1;
+    ((x as u64 & mask) << 42) | ((y as u64 & mask) << 21) | (z as u64 & mask)
+}
+
+impl Cloth {
+    /// A cloth of the vertices `positions` (in the cloth's space, put in the world by
+    /// `transform`) and the triangles `indices`, three a triangle, with `pins`. Each point
+    /// takes the strongest pin of its vertices; a pin of weight 1 holds its point fast.
+    /// `world`, when not empty, is where each vertex starts in the world instead (a skinned
+    /// cloth's skinned pose).
+    pub fn new(positions: [Vec3], indices: [u32], pins: [Pin], sticks: Sticks, length: StickLength, mode: StickMode, transform: Mat4, world: [Vec3]) -> Cloth {
+        let (point_of_vertex, vertex_of_point) = weld(positions);
+        let mut points: Vec<Vec3> = Vec::with_capacity(vertex_of_point.len());
+        for v in vertex_of_point.iter() {
+            let v = *v as usize;
+            points.push(if world.len() == positions.len() { world[v] } else { transform.transform_point3(positions[v]) });
+        }
+        let mut inverse_mass: Vec<f32> = Vec::with_capacity(points.len());
+        for _ in 0..points.len() {
+            inverse_mass.push(1.0);
+        }
+        // one pin a point: the strongest of its vertices'
+        let mut place: Map<usize, usize> = Map::new();
+        let mut pinned: Vec<Pinned> = Vec::new();
+        for pin in pins.iter() {
+            if pin.vertex >= positions.len() {
+                panic("a pinned vertex is out of the mesh");
+            }
+            let point = point_of_vertex[pin.vertex] as usize;
+            let weight = pin.weight.clamp(0.0, 1.0);
+            let made = Pinned { point, vertex: pin.vertex, anchor: pin.anchor, local: positions[pin.vertex], weight };
+            let known = match place.get(&point) {
+                Some(i) => Some(*i),
+                None => None,
+            };
+            match known {
+                Some(i) => {
+                    if pinned[i].weight < weight {
+                        pinned[i] = made;
+                    }
+                }
+                None => {
+                    place.insert(point, pinned.len());
+                    pinned.push(made);
+                }
+            }
+        }
+        pinned.as_mut_slice().sort_by_key(|p: &Pinned| p.point);
+        for p in pinned.iter() {
+            if p.weight >= 0.999 {
+                inverse_mass[p.point] = 0.0;
+            }
+        }
+        let mut seen: Set<u64> = Set::new();
+        let mut made: Vec<Stick> = Vec::with_capacity(indices.len());
+        let mut t = 0;
+        while t + 2 < indices.len() {
+            let a = point_of_vertex[indices[t] as usize];
+            let b = point_of_vertex[indices[t + 1] as usize];
+            let c = point_of_vertex[indices[t + 2] as usize];
+            t += 3;
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
+            pairs.push((a, b));
+            pairs.push((b, c));
+            match sticks {
+                Sticks::Triangles => pairs.push((c, a)),
+                Sticks::Quads => {}
+            }
+            for pair in pairs.iter() {
+                let (a, b) = *pair;
+                let key = (a.min(b) as u64) << 32 | a.max(b) as u64;
+                if a != b && seen.insert(key) {
+                    made.push(Stick { a, b, length: length.of(points[a as usize], points[b as usize]), mode });
+                }
+            }
+        }
+        let mut targets: Vec<Vec3> = Vec::with_capacity(pinned.len());
+        for p in pinned.iter() {
+            targets.push(points[p.point]);
+        }
+        Cloth { previous: points.clone(), positions: points, inverse_mass, sticks: made, settle_steps: 0, skin: None, pinned, targets, accumulator: 0.0, point_of_vertex, vertex_of_point }
+    }
+
+    /// A cloth of `builder`'s vertices and triangles at `transform`, with sticks of
+    /// [StickMode::Fixed] lengths.
+    pub fn of(builder: &MeshBuilder, pins: [Pin], sticks: Sticks, transform: Mat4) -> Cloth {
+        let none: Vec<Vec3> = Vec::new();
+        Cloth::new(builder.positions.as_slice(), builder.indices.as_slice(), pins, sticks, StickLength::Auto, StickMode::Fixed, transform, none.as_slice())
+    }
+
+    /// A cloth of `builder` skinned by `skin` (see [ClothSkin::of]), starting where `matrices`
+    /// (in the world) put its vertices, with sticks of `mode`. Its pins should be
+    /// [Anchor::skinned].
+    pub fn skinned(builder: &MeshBuilder, skin: ClothSkin, matrices: [Mat4], pins: [Pin], sticks: Sticks, mode: StickMode) -> Cloth {
+        let mut world: Vec<Vec3> = Vec::with_capacity(skin.len());
+        for i in 0..skin.len() {
+            world.push(skin.skin(i, matrices));
+        }
+        let mut cloth = Cloth::new(builder.positions.as_slice(), builder.indices.as_slice(), pins, sticks, StickLength::Auto, mode, Mat4::IDENTITY, world.as_slice());
+        cloth.skin = Some(skin);
+        cloth
+    }
+
+    /// How many points (vertices after welding).
+    pub fn point_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// How many vertices of the mesh it was made of.
+    pub fn vertex_count(&self) -> usize {
+        self.point_of_vertex.len()
+    }
+
+    /// The point of vertex `vertex`.
+    pub fn point_of(&self, vertex: usize) -> usize {
+        self.point_of_vertex[vertex] as usize
+    }
+
+    /// How many points are pinned.
+    pub fn pinned_count(&self) -> usize {
+        self.pinned.len()
+    }
+
+    /// The point pin `i` holds.
+    pub fn pinned_point(&self, i: usize) -> usize {
+        self.pinned[i].point
+    }
+
+    /// Where vertex `vertex` is in the world.
+    pub fn vertex_position(&self, vertex: usize) -> Vec3 {
+        self.positions[self.point_of_vertex[vertex] as usize]
+    }
+
+    /// Where each vertex of the mesh is, in the space `transform` puts in the world (the
+    /// cloth's own, to draw its mesh at `transform`).
+    pub fn vertex_positions(&self, transform: Mat4) -> Vec<Vec3> {
+        let inverse = transform.inverse();
+        let mut out: Vec<Vec3> = Vec::with_capacity(self.point_of_vertex.len());
+        for point in self.point_of_vertex.iter() {
+            out.push(inverse.transform_point3(self.positions[*point as usize]));
+        }
+        out
+    }
+
+    /// Sets the mode of the sticks between the points of each pair of `vertices`.
+    pub fn set_stick_modes(&mut self, vertices: [(usize, usize)], mode: StickMode) {
+        let mut wanted: Set<u64> = Set::new();
+        for pair in vertices.iter() {
+            let (a, b) = (self.point_of_vertex[pair.0] as u64, self.point_of_vertex[pair.1] as u64);
+            wanted.insert(a.min(b) << 32 | a.max(b));
+        }
+        for s in 0..self.sticks.len() {
+            let (a, b) = (self.sticks[s].a as u64, self.sticks[s].b as u64);
+            if wanted.contains(&(a.min(b) << 32 | a.max(b))) {
+                self.sticks[s].mode = mode;
+            }
+        }
+    }
+
+    /// Where each pin holds its point in `frame`.
+    pub fn pin_places(&self, frame: &ClothFrame) -> Vec<Vec3> {
+        let mut out: Vec<Vec3> = Vec::with_capacity(self.pinned.len());
+        for p in self.pinned.iter() {
+            let skinned = match &self.skin {
+                Some(skin) => if frame.skin.is_empty() { None } else { Some(skin.skin(p.vertex, frame.skin.as_slice())) },
+                None => None,
+            };
+            out.push(p.anchor.place(p.local, frame, skinned));
+        }
+        out
+    }
+
+    /// Moves the cloth on by `dt` seconds in `frame`: whole fixed steps of
+    /// [ClothConfig::time_step] (at most [ClothConfig::max_steps]; the rest of the time is
+    /// kept for the next frame), its pins moving from where they were held last frame to
+    /// where `frame` holds them across the steps, pushed out of `colliders`. A pin that
+    /// moved further than [ClothConfig::teleport] snaps the whole cloth instead
+    /// ([Cloth::snap]). Pending [Cloth::settle_steps] are taken first, with the pins still.
+    pub fn update(&mut self, dt: f32, config: &ClothConfig, frame: &ClothFrame, colliders: Option<&ClothColliders>) {
+        let targets = self.pin_places(frame);
+        let mut jumped = false;
+        for i in 0..targets.len().min(self.targets.len()) {
+            if self.targets[i].distance_squared(targets[i]) > config.teleport * config.teleport {
+                jumped = true;
+            }
+        }
+        if jumped {
+            self.snap(targets.as_slice(), frame);
+            return;
+        }
+        let step = config.time_step.max(1e-4);
+        let friction = 1.0 - config.friction.clamp(0.0, 1.0);
+        let acceleration = (config.gravity + frame.wind) * (step * step);
+        if self.settle_steps > 0 {
+            for _ in 0..self.settle_steps {
+                self.step(targets.as_slice(), friction, acceleration, config.depth, colliders);
+            }
+            self.settle_steps = 0;
+            self.targets = targets;
+            self.accumulator = 0.0;
+            return;
+        }
+        self.accumulator = (self.accumulator + dt).min(step * config.max_steps as f32);
+        let steps = (self.accumulator / step) as u32;
+        if steps == 0 {
+            return;
+        }
+        self.accumulator -= step * steps as f32;
+        let mut between = targets.clone();
+        for s in 1..steps + 1 {
+            let t = s as f32 / steps as f32;
+            for i in 0..between.len().min(self.targets.len()) {
+                between[i] = self.targets[i].lerp(targets[i], t);
+            }
+            self.step(between.as_slice(), friction, acceleration, config.depth, colliders);
+        }
+        self.targets = targets;
+    }
+
+    /// Moves the whole cloth to `targets`, the places of its pins, with no speed: to where
+    /// the skin puts it, when it has one and `frame` has skin matrices, else by the mean of
+    /// how far its pins moved.
+    pub fn snap(&mut self, targets: [Vec3], frame: &ClothFrame) {
+        let mut skinned = false;
+        match &self.skin {
+            Some(skin) => {
+                if !frame.skin.is_empty() {
+                    for p in 0..self.positions.len() {
+                        self.positions[p] = skin.skin(self.vertex_of_point[p] as usize, frame.skin.as_slice());
+                    }
+                    skinned = true;
+                }
+            }
+            None => {}
+        }
+        let count = targets.len().min(self.pinned.len());
+        if !skinned && count > 0 {
+            let mut shift = Vec3::ZERO;
+            for i in 0..count {
+                shift = shift + (targets[i] - self.positions[self.pinned[i].point]);
+            }
+            shift = shift / count as f32;
+            for p in 0..self.positions.len() {
+                self.positions[p] = self.positions[p] + shift;
+            }
+        }
+        for i in 0..count {
+            self.positions[self.pinned[i].point] = targets[i];
+        }
+        self.previous = self.positions.clone();
+        self.targets = targets.to_vec();
+        self.accumulator = 0.0;
+    }
+
+    /// One step: the points move on with what is left of their speed after `friction` (the
+    /// fraction kept) and with `acceleration` (already times the step squared), the pins
+    /// hold theirs at `targets`, then `depth` times the sticks are solved and the points
+    /// pushed out of `colliders`, and the pins hold again.
+    pub fn step(&mut self, targets: [Vec3], friction: f32, acceleration: Vec3, depth: u32, colliders: Option<&ClothColliders>) {
+        self.move_points(friction, acceleration);
+        self.hold(targets);
+        for _ in 0..depth {
+            self.solve_sticks();
+            match colliders {
+                Some(c) => self.collide(c),
+                None => {}
+            }
+        }
+        self.hold(targets);
+    }
+
+    fn move_points(&mut self, friction: f32, acceleration: Vec3) {
+        for i in 0..self.positions.len() {
+            let current = self.positions[i];
+            if self.inverse_mass[i] > 0.0 {
+                self.positions[i] = current + (current - self.previous[i]) * friction + acceleration;
+            }
+            self.previous[i] = current;
+        }
+    }
+
+    fn hold(&mut self, targets: [Vec3]) {
+        for i in 0..self.pinned.len().min(targets.len()) {
+            let p = self.pinned[i];
+            self.positions[p.point] = if p.weight >= 0.999 { targets[i] } else { self.positions[p.point].lerp(targets[i], p.weight) };
+        }
+    }
+
+    fn solve_sticks(&mut self) {
+        for s in 0..self.sticks.len() {
+            let stick = self.sticks[s];
+            let (a, b) = (stick.a as usize, stick.b as usize);
+            let (wa, wb) = (self.inverse_mass[a], self.inverse_mass[b]);
+            let total = wa + wb;
+            if total == 0.0 {
+                continue;
+            }
+            let delta = self.positions[b] - self.positions[a];
+            let dist = delta.length();
+            if dist <= 1e-6 {
+                continue;
+            }
+            let target = match stick.mode {
+                StickMode::Fixed => stick.length,
+                StickMode::Spring(min, max) => {
+                    let ratio = dist / stick.length;
+                    if ratio < min {
+                        stick.length * min
+                    } else if ratio > max {
+                        stick.length * max
+                    } else {
+                        -1.0
+                    }
+                }
+            };
+            if target < 0.0 {
+                continue;
+            }
+            let correction = delta * ((dist - target) / (dist * total));
+            self.positions[a] = self.positions[a] + correction * wa;
+            self.positions[b] = self.positions[b] - correction * wb;
+        }
+    }
+
+    /// Pushes the free points out of `colliders`' capsules, taking away the part of their
+    /// speed into the capsule and [ClothColliders::friction] of the part along it.
+    pub fn collide(&mut self, colliders: &ClothColliders) {
+        if colliders.capsules.is_empty() {
+            return;
+        }
+        let keep = 1.0 - colliders.friction.clamp(0.0, 1.0);
+        for i in 0..self.positions.len() {
+            if self.inverse_mass[i] == 0.0 {
+                continue;
+            }
+            let mut p = self.positions[i];
+            let mut hit = false;
+            let mut n = Vec3::ZERO;
+            for capsule in colliders.capsules.iter() {
+                match capsule.push_out(p, colliders.margin) {
+                    Some((out, normal)) => {
+                        p = out;
+                        n = normal;
+                        hit = true;
+                    }
+                    None => {}
+                }
+            }
+            if hit {
+                let v = p - self.previous[i];
+                let normal = n * v.dot(n);
+                self.previous[i] = p - (normal + (v - normal) * keep);
+                self.positions[i] = p;
+            }
+        }
+    }
+}

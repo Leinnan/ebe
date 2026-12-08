@@ -16,13 +16,14 @@ code.
   job as an argument (`spawn_with`, `run_with`), or keep it in an `Option` and `take()` it.
 * Freedom from data races is not proved: `Send` and `Sync` keep values that are not made
   for it from crossing between threads, and references are yours to keep right.
-* Traits: no impl for every type at once (`impl<T: Shape> Named for T`), no associated
-  constants, no `impl Trait` in a signature, no default for a type parameter, no bounds
+* Traits: no impl for every type at once (`impl<T: Shape> Named for T`), no constants in
+  a trait or in the impl of a trait, no `impl Trait` in a signature, no default for a type parameter, no bounds
   on the type parameters of a struct or an enum, and a `&dyn Sub` is not a `&dyn Super`.
   An associated type of a supertrait is named through that trait: `P: Deref<Target = T> +
   DerefMut`, not `P: DerefMut<Target = T>`.
-* No associated constants, and constants cannot hold a `String`, a `Vec` or a pointer (use
-  a `static`); a constant of a struct or array type cannot be a pattern.
+* Constants cannot hold a `String`, a `Vec` or a pointer (use a `static`); a constant of a
+  struct or array type cannot be a pattern. The impl of a generic type cannot have constants,
+  and a constant cannot be declared inside a function: declare it in the file.
 * A slice of a `Vec` or array is a read-only `[T]` unless it is taken from `as_mut_slice()`.
 * Integer arithmetic wraps, including `MIN / -1`; only division by zero panics. The
   `checked_`, `overflowing_` and `saturating_` methods of the integer types say when it

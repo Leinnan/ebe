@@ -10,6 +10,10 @@
 //! numbered as on Linux, and the system's own errors are translated to them, so code
 //! shared between systems can compare them. An `Fd` on Windows holds a handle or a socket
 //! in the same 32 bits, and has a few extra methods, such as `handle` and `is_socket`.
+//!
+//! [usage] says what the process has used (memory held now and at most, processor time)
+//! and [machine] what it runs on (the system, the processor, its cores, the memory), as a
+//! benchmark reports them.
 
 extern "C" {
     fn strlen(s: *u8) -> usize;
@@ -23,7 +27,7 @@ extern "C" {
     fn write(fd: i32, bytes: *u8, count: usize) -> isize;
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 extern "C" {
     #[link_name("__error")]
     fn errno_location() -> *i32;
@@ -32,6 +36,12 @@ extern "C" {
 #[cfg(os = "linux")]
 extern "C" {
     #[link_name("__errno_location")]
+    fn errno_location() -> *i32;
+}
+
+#[cfg(os = "android")]
+extern "C" {
+    #[link_name("__errno")]
     fn errno_location() -> *i32;
 }
 
@@ -49,170 +59,278 @@ pub fn set_errno(code: i32) {
     }
 }
 
-// Error codes. The first ones are the same on every system Ebe runs on.
+// Error codes. The first ones are the same on every system Ebe runs on but the browser's:
+// Emscripten numbers them as WASI does.
 
 /// Operation not permitted: the caller lacks the privilege.
+#[cfg(not(arch = "wasm32"))]
 pub const EPERM: i32 = 1;
+/// Operation not permitted: the caller lacks the privilege.
+#[cfg(arch = "wasm32")]
+pub const EPERM: i32 = 63;
 /// No such file or directory.
+#[cfg(not(arch = "wasm32"))]
 pub const ENOENT: i32 = 2;
+/// No such file or directory.
+#[cfg(arch = "wasm32")]
+pub const ENOENT: i32 = 44;
 /// A signal interrupted the call before it finished.
+#[cfg(not(arch = "wasm32"))]
 pub const EINTR: i32 = 4;
+/// A signal interrupted the call before it finished.
+#[cfg(arch = "wasm32")]
+pub const EINTR: i32 = 27;
 /// Input/output error.
+#[cfg(not(arch = "wasm32"))]
 pub const EIO: i32 = 5;
+/// Input/output error.
+#[cfg(arch = "wasm32")]
+pub const EIO: i32 = 29;
 /// Not an open descriptor, or not open for what was asked.
+#[cfg(not(arch = "wasm32"))]
 pub const EBADF: i32 = 9;
+/// Not an open descriptor, or not open for what was asked.
+#[cfg(arch = "wasm32")]
+pub const EBADF: i32 = 8;
 /// Permission denied.
+#[cfg(not(arch = "wasm32"))]
 pub const EACCES: i32 = 13;
+/// Permission denied.
+#[cfg(arch = "wasm32")]
+pub const EACCES: i32 = 2;
 /// The file exists already.
+#[cfg(not(arch = "wasm32"))]
 pub const EEXIST: i32 = 17;
+/// The file exists already.
+#[cfg(arch = "wasm32")]
+pub const EEXIST: i32 = 20;
 /// A part of the path is not a directory.
+#[cfg(not(arch = "wasm32"))]
 pub const ENOTDIR: i32 = 20;
+/// A part of the path is not a directory.
+#[cfg(arch = "wasm32")]
+pub const ENOTDIR: i32 = 54;
 /// The path is a directory.
+#[cfg(not(arch = "wasm32"))]
 pub const EISDIR: i32 = 21;
+/// The path is a directory.
+#[cfg(arch = "wasm32")]
+pub const EISDIR: i32 = 31;
 /// An argument is invalid.
+#[cfg(not(arch = "wasm32"))]
 pub const EINVAL: i32 = 22;
+/// An argument is invalid.
+#[cfg(arch = "wasm32")]
+pub const EINVAL: i32 = 28;
 /// No space left on the device.
+#[cfg(not(arch = "wasm32"))]
 pub const ENOSPC: i32 = 28;
+/// No space left on the device.
+#[cfg(arch = "wasm32")]
+pub const ENOSPC: i32 = 51;
 /// The other end of the pipe or socket is closed.
+#[cfg(not(arch = "wasm32"))]
 pub const EPIPE: i32 = 32;
+/// The other end of the pipe or socket is closed.
+#[cfg(arch = "wasm32")]
+pub const EPIPE: i32 = 64;
 /// The result does not fit.
+#[cfg(not(arch = "wasm32"))]
 pub const ERANGE: i32 = 34;
+/// The result does not fit.
+#[cfg(arch = "wasm32")]
+pub const ERANGE: i32 = 68;
 
 /// The call would have to wait, and the descriptor is nonblocking. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const EAGAIN: i32 = 35;
 /// The call would have to wait, and the descriptor is nonblocking. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const EAGAIN: i32 = 11;
+/// The call would have to wait, and the descriptor is nonblocking. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const EAGAIN: i32 = 6;
 /// The call would have to wait, and the descriptor is nonblocking. Numbered per system.
 #[cfg(os = "windows")]
 pub const EAGAIN: i32 = 11;
 
 /// A nonblocking connect has started and not finished yet. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const EINPROGRESS: i32 = 36;
 /// A nonblocking connect has started and not finished yet. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const EINPROGRESS: i32 = 115;
+/// A nonblocking connect has started and not finished yet. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const EINPROGRESS: i32 = 26;
 /// A nonblocking connect has started and not finished yet. Numbered per system.
 #[cfg(os = "windows")]
 pub const EINPROGRESS: i32 = 115;
 
 /// The address is in use already. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const EADDRINUSE: i32 = 48;
 /// The address is in use already. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const EADDRINUSE: i32 = 98;
+/// The address is in use already. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const EADDRINUSE: i32 = 3;
 /// The address is in use already. Numbered per system.
 #[cfg(os = "windows")]
 pub const EADDRINUSE: i32 = 98;
 
 /// The address is not one of this machine's. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const EADDRNOTAVAIL: i32 = 49;
 /// The address is not one of this machine's. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const EADDRNOTAVAIL: i32 = 99;
+/// The address is not one of this machine's. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const EADDRNOTAVAIL: i32 = 4;
 /// The address is not one of this machine's. Numbered per system.
 #[cfg(os = "windows")]
 pub const EADDRNOTAVAIL: i32 = 99;
 
 /// No route to the network. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const ENETUNREACH: i32 = 51;
 /// No route to the network. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const ENETUNREACH: i32 = 101;
+/// No route to the network. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const ENETUNREACH: i32 = 40;
 /// No route to the network. Numbered per system.
 #[cfg(os = "windows")]
 pub const ENETUNREACH: i32 = 101;
 
 /// The connection was aborted on this side. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const ECONNABORTED: i32 = 53;
 /// The connection was aborted on this side. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const ECONNABORTED: i32 = 103;
+/// The connection was aborted on this side. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const ECONNABORTED: i32 = 13;
 /// The connection was aborted on this side. Numbered per system.
 #[cfg(os = "windows")]
 pub const ECONNABORTED: i32 = 103;
 
 /// The other side reset the connection. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const ECONNRESET: i32 = 54;
 /// The other side reset the connection. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const ECONNRESET: i32 = 104;
+/// The other side reset the connection. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const ECONNRESET: i32 = 15;
 /// The other side reset the connection. Numbered per system.
 #[cfg(os = "windows")]
 pub const ECONNRESET: i32 = 104;
 
 /// The socket is not connected. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const ENOTCONN: i32 = 57;
 /// The socket is not connected. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const ENOTCONN: i32 = 107;
+/// The socket is not connected. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const ENOTCONN: i32 = 53;
 /// The socket is not connected. Numbered per system.
 #[cfg(os = "windows")]
 pub const ENOTCONN: i32 = 107;
 
 /// The operation timed out. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const ETIMEDOUT: i32 = 60;
 /// The operation timed out. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const ETIMEDOUT: i32 = 110;
+/// The operation timed out. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const ETIMEDOUT: i32 = 73;
 /// The operation timed out. Numbered per system.
 #[cfg(os = "windows")]
 pub const ETIMEDOUT: i32 = 110;
 
 /// Nothing listens at the address. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const ECONNREFUSED: i32 = 61;
 /// Nothing listens at the address. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const ECONNREFUSED: i32 = 111;
+/// Nothing listens at the address. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const ECONNREFUSED: i32 = 14;
 /// Nothing listens at the address. Numbered per system.
 #[cfg(os = "windows")]
 pub const ECONNREFUSED: i32 = 111;
 
 /// No route to the host. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const EHOSTUNREACH: i32 = 65;
 /// No route to the host. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const EHOSTUNREACH: i32 = 113;
+/// No route to the host. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const EHOSTUNREACH: i32 = 23;
 /// No route to the host. Numbered per system.
 #[cfg(os = "windows")]
 pub const EHOSTUNREACH: i32 = 113;
 
 /// The directory is not empty. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const ENOTEMPTY: i32 = 66;
 /// The directory is not empty. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const ENOTEMPTY: i32 = 39;
+/// The directory is not empty. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const ENOTEMPTY: i32 = 55;
 /// The directory is not empty. Numbered per system.
 #[cfg(os = "windows")]
 pub const ENOTEMPTY: i32 = 39;
 
 /// The descriptor is not a terminal.
+#[cfg(not(arch = "wasm32"))]
 pub const ENOTTY: i32 = 25;
+/// The descriptor is not a terminal.
+#[cfg(arch = "wasm32")]
+pub const ENOTTY: i32 = 59;
 /// Out of memory.
+#[cfg(not(arch = "wasm32"))]
 pub const ENOMEM: i32 = 12;
+/// Out of memory.
+#[cfg(arch = "wasm32")]
+pub const ENOMEM: i32 = 48;
 /// The two paths are on different file systems.
+#[cfg(not(arch = "wasm32"))]
 pub const EXDEV: i32 = 18;
+/// The two paths are on different file systems.
+#[cfg(arch = "wasm32")]
+pub const EXDEV: i32 = 75;
 /// The process has too many descriptors open.
+#[cfg(not(arch = "wasm32"))]
 pub const EMFILE: i32 = 24;
+/// The process has too many descriptors open.
+#[cfg(arch = "wasm32")]
+pub const EMFILE: i32 = 33;
 
 /// The operation is not supported. Numbered per system.
-#[cfg(os = "macos")]
+#[cfg(apple)]
 pub const EOPNOTSUPP: i32 = 102;
 /// The operation is not supported. Numbered per system.
-#[cfg(os = "linux")]
+#[cfg(linux_like, not(arch = "wasm32"))]
 pub const EOPNOTSUPP: i32 = 95;
+/// The operation is not supported. Numbered per system.
+#[cfg(arch = "wasm32")]
+pub const EOPNOTSUPP: i32 = 58;
 /// The operation is not supported. Numbered per system.
 #[cfg(os = "windows")]
 pub const EOPNOTSUPP: i32 = 95;
@@ -254,14 +372,14 @@ const F_SETFL: i32 = 4;
 #[cfg(family = "unix")]
 const FD_CLOEXEC: i32 = 1;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_NONBLOCK: i32 = 4;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const O_NONBLOCK: i32 = 2048;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const F_DUPFD_CLOEXEC: i32 = 67;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const F_DUPFD_CLOEXEC: i32 = 1030;
 
 /// Turn a flag of a descriptor's status (`F_GETFL`) or of the descriptor (`F_GETFD`) on or

@@ -14,6 +14,7 @@ import {
   packageCrumbs,
   readmeHtml,
   rewriteEbeLinks,
+  type ApiExample,
   type ApiFile,
   type ApiItem,
   type ApiPackage,
@@ -45,6 +46,8 @@ export interface KindSection {
 
 export interface PackagePlan {
   overview: string;
+  /** The examples of the library whose top package this is. */
+  examples: ApiExample[];
   readme?: string;
   core?: { featured: ApiItem[]; more: ApiItem[]; traits: ApiItem[]; prims: ApiItem[]; files: FileSection[] };
   files: FileSection[];
@@ -75,6 +78,7 @@ const FREE_KINDS: Array<[ApiItem['kind'], string, string]> = [
   ['fn', 'functions', 'Functions'],
   ['const', 'constants', 'Constants'],
   ['static', 'statics', 'Statics'],
+  ['type', 'types', 'Type aliases'],
 ];
 
 function byName(a: ApiItem, b: ApiItem): number {
@@ -105,9 +109,11 @@ export function packagePlan(pkg: ApiPackage): PackagePlan {
   const genFiles = pkg.files.filter((file) => file.generated && file.items.length > 0);
   const loose = pkg.items.filter((item) => !listed.has(item.id));
   const toc: TocEntry[] = [];
-  const plan: PackagePlan = { overview: rewriteEbeLinks(pkg.doc_html), files: [], kinds: [], bindings: [], toc };
-
   const library = data.libraries.get(pkg.library);
+  const examples = library && isLibraryRoot(pkg) ? (library.examples ?? []) : [];
+  const plan: PackagePlan = { overview: rewriteEbeLinks(pkg.doc_html), examples, files: [], kinds: [], bindings: [], toc };
+  if (examples.length) toc.push({ depth: 2, id: 'examples', text: 'Examples' });
+
   if (library && isLibraryRoot(pkg) && library.readme_html) {
     plan.readme = readmeHtml(library);
     if (plan.readme) toc.push({ depth: 2, id: 'readme', text: 'README' });
@@ -210,10 +216,26 @@ export function typePlan(item: ApiItem): TypePlan {
   return plan;
 }
 
-/** Breadcrumbs of a page: the package path, then the type. */
+export interface ExamplePlan {
+  doc: string;
+  files: Array<{ id: string; path: string; html: string }>;
+  output?: string;
+  toc: TocEntry[];
+}
+
+/** An example's page: what it shows, its files, what it prints. */
+export function examplePlan(example: ApiExample): ExamplePlan {
+  const files = example.files.map((file, i) => ({ id: `file-${i + 1}`, path: file.path, html: rewriteEbeLinks(file.html) }));
+  const toc: TocEntry[] = files.map((file) => ({ depth: 2, id: file.id, text: file.path.split('/').pop() ?? file.path }));
+  if (example.output !== undefined) toc.push({ depth: 2, id: 'output', text: 'Output' });
+  return { doc: rewriteEbeLinks(example.doc_html), files, output: example.output, toc };
+}
+
+/** Breadcrumbs of a page: the package path, then the type or example. */
 export function pageCrumbs(page: ApiPage): Array<{ name: string; href?: string }> {
   const crumbs = packageCrumbs(page.pkg.id).map((c) => ({ name: c.name, href: c.id ? apiUrl(c.id) : undefined }));
   if (page.kind === 'item') crumbs.push({ name: page.item.name, href: apiUrl(page.id) });
+  if (page.kind === 'example') crumbs.push({ name: `example ${page.example.name}`, href: apiUrl(page.id) });
   return crumbs;
 }
 
@@ -222,7 +244,7 @@ export function pageJsonLd(page: ApiPage, description: string): Record<string, u
   const data = loadApi();
   const url = absoluteUrl(apiPath(page.id));
   const library = data.libraries.get(page.pkg.library);
-  const name = page.kind === 'item' ? page.item.path : page.pkg.name;
+  const name = page.kind === 'item' ? page.item.path : page.kind === 'example' ? `${page.pkg.name} example ${page.example.name}` : page.pkg.name;
   const crumbs = [
     { name: 'Ebe', item: absoluteUrl('/') },
     { name: 'API reference', item: absoluteUrl('/api/') },
@@ -230,13 +252,14 @@ export function pageJsonLd(page: ApiPage, description: string): Record<string, u
       .filter((c) => c.id)
       .map((c) => ({ name: c.name, item: absoluteUrl(apiPath(c.id as string)) })),
     ...(page.kind === 'item' ? [{ name: page.item.name, item: url }] : []),
+    ...(page.kind === 'example' ? [{ name: page.example.name, item: url }] : []),
   ];
   return [
     {
       '@context': 'https://schema.org',
       '@type': 'APIReference',
       name,
-      headline: `${kindWord(page.kind === 'item' ? page.item.kind : 'package')} ${name}`,
+      headline: page.kind === 'example' ? name : `${kindWord(page.kind === 'item' ? page.item.kind : 'package')} ${name}`,
       description,
       url,
       inLanguage: 'en',

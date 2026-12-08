@@ -123,12 +123,25 @@ pub fn run_with(main: &str, args: &[&str], stdin: &str) -> Output {
 pub fn run_workspace_with(ws: &Workspace, args: &[&str], stdin: &str) -> Output {
     let engine = ws.engine();
     let baseline = run_program(ws, &engine, BuildOptions::default(), args, stdin);
+    // Development builds report leaks at exit and release builds do not, so a leaking test
+    // program would only fail the LLVM release comparison below; catch it on every backend.
+    assert!(
+        !baseline.stderr.contains("were still allocated and nothing referred to them"),
+        "the test program leaks:\n{}",
+        baseline.stderr
+    );
     #[cfg(feature = "llvm")]
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        let options = BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false, standalone: false };
+        let options = BuildOptions { backend: ebe_engine::Backend::Llvm, profile, ..BuildOptions::default() };
         assert_eq!(run_program(ws, &engine, options, args, stdin), baseline, "{profile:?}");
     }
     baseline
+}
+
+/// Build the workspace with `options`, on one backend only, and run it.
+#[allow(dead_code)]
+pub fn run_built(ws: &Workspace, options: BuildOptions) -> Output {
+    run_program(ws, &ws.engine(), options, &[], "")
 }
 
 fn run_program(ws: &Workspace, engine: &Engine, options: BuildOptions, args: &[&str], stdin: &str) -> Output {
@@ -143,6 +156,8 @@ fn run_program(ws: &Workspace, engine: &Engine, options: BuildOptions, args: &[&
         .args(args)
         .current_dir(&ws.root)
         .env("EBE_TEST_VALUE", "from the environment")
+        // the programs' expected output has no backtrace in it
+        .env("EBE_BACKTRACE", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

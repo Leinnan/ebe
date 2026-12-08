@@ -1,0 +1,191 @@
+//! What a client draws of things it does not control: states the server sent, shown a
+//! little in the past so there are always two to blend between. [InterpolationClock] says
+//! which moment to show, and a [SnapshotBuffer] for each thing gives its state then.
+
+/// A state that can be blended with another, for drawing between two snapshots.
+pub trait Interpolate: Clone {
+    /// The state `t` of the way from `self` to `other`, `t` from 0 to 1.
+    fn interpolate(&self, other: &Self, t: f32) -> Self;
+
+    /// The state `seconds` after this one, if things go on as they were: used when the
+    /// next snapshot is late. The default stays put.
+    fn extrapolate(&self, seconds: f32) -> Self {
+        let _ = seconds;
+        self.clone()
+    }
+}
+
+/// How many snapshots a [SnapshotBuffer] keeps.
+const SNAPSHOTS_KEPT: usize = 32;
+
+/// The snapshots of one thing, by server tick, to draw it at any moment between them.
+pub struct SnapshotBuffer<S> {
+    step: f64,
+    max_extrapolation: f64,
+    // oldest first, ticks increasing
+    snapshots: Vec<(Tick, S)>,
+}
+
+impl<S: Interpolate> SnapshotBuffer<S> {
+    /// A buffer for a server whose ticks are `step` seconds, which guesses ahead at most
+    /// 0.2 seconds when snapshots are late.
+    pub fn new(step: f64) -> SnapshotBuffer<S> {
+        SnapshotBuffer { step, max_extrapolation: 0.2, snapshots: Vec::new() }
+    }
+
+    /// Guess ahead at most `seconds` when snapshots are late; 0 holds the last one.
+    pub fn set_max_extrapolation(&mut self, seconds: f64) {
+        self.max_extrapolation = seconds.max(0.0);
+    }
+
+    /// Add the state the server had on `tick`. One that is older than every kept snapshot,
+    /// or a second for the same tick, is passed over.
+    pub fn push(&mut self, tick: Tick, state: S) {
+        let n = self.snapshots.len();
+        if n > 0 && tick <= self.snapshots[n - 1].0 {
+            // out of order: put it in its place, unless it is a repeat or too old
+            let mut at = n;
+            while at > 0 && self.snapshots[at - 1].0 > tick {
+                at -= 1;
+            }
+            if at == 0 || self.snapshots[at - 1].0 == tick {
+                return;
+            }
+            self.snapshots.insert(at, (tick, state));
+        } else {
+            self.snapshots.push((tick, state));
+        }
+        if self.snapshots.len() > SNAPSHOTS_KEPT {
+            self.snapshots.remove(0);
+        }
+    }
+
+    /// The tick of the newest snapshot.
+    pub fn newest(&self) -> Option<Tick> {
+        let n = self.snapshots.len();
+        if n == 0 { None } else { Some(self.snapshots[n - 1].0) }
+    }
+
+    /// The newest snapshot.
+    pub fn latest(&self) -> Option<S> {
+        let n = self.snapshots.len();
+        if n == 0 { None } else { Some(self.snapshots[n - 1].1.clone()) }
+    }
+
+    /// How many snapshots are kept.
+    pub fn len(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.snapshots.is_empty()
+    }
+
+    /// Forget every snapshot: when the thing was moved without being seen to move.
+    pub fn clear(&mut self) {
+        self.snapshots.clear();
+    }
+
+    /// The state at `tick`, which may fall between ticks: blended between the snapshots
+    /// either side, the oldest before them all, and guessed ahead from the newest past
+    /// them. `None` when there are none.
+    pub fn sample(&mut self, tick: f64) -> Option<S> {
+        let n = self.snapshots.len();
+        if n == 0 {
+            return None;
+        }
+        if tick <= self.snapshots[0].0 as f64 {
+            return Some(self.snapshots[0].1.clone());
+        }
+        let last = self.snapshots[n - 1].0 as f64;
+        if tick >= last {
+            let ahead = ((tick - last) * self.step).min(self.max_extrapolation);
+            let state = &self.snapshots[n - 1].1;
+            return Some(if ahead > 0.0 { state.extrapolate(ahead as f32) } else { state.clone() });
+        }
+        let mut i = 1;
+        while self.snapshots[i].0 as f64 <= tick {
+            i += 1;
+        }
+        // the ones before i - 1 are not needed again: render time only goes forward
+        if i > 2 {
+            self.snapshots.drain(0..(i - 2));
+            i = 2;
+        }
+        let (ta, a) = &self.snapshots[i - 1];
+        let (tb, b) = &self.snapshots[i];
+        let t = (tick - *ta as f64) / (*tb as f64 - *ta as f64);
+        Some(a.interpolate(b, t as f32))
+    }
+}
+
+/// Which moment of the server's a client shows things it does not control: the server's
+/// time as best known, less a delay that leaves two snapshots to blend between.
+///
+/// It learns the server's time from the ticks of the snapshots that arrive
+/// ([InterpolationClock::observe]); [InterpolationClock::render_tick] never goes back.
+pub struct InterpolationClock {
+    step: f64,
+    delay: f64,
+    offset: f64,
+    known: bool,
+    last: f64,
+}
+
+impl InterpolationClock {
+    /// A clock for a server whose ticks are `step` seconds, showing things `delay` seconds
+    /// in the past: twice the time between snapshots, plus the jitter, is a good delay.
+    pub fn new(step: f64, delay: f64) -> InterpolationClock {
+        InterpolationClock { step, delay, offset: 0.0, known: false, last: 0.0 }
+    }
+
+    /// A delay for snapshots sent every `interval` seconds over a connection with `jitter`
+    /// seconds of jitter.
+    pub fn delay_for(interval: f64, jitter: f64) -> f64 {
+        interval * 2.0 + jitter * 2.0
+    }
+
+    /// The delay in seconds.
+    pub fn delay(&self) -> f64 {
+        self.delay
+    }
+
+    /// Show things `delay` seconds in the past from now on; the change is eased in.
+    pub fn set_delay(&mut self, delay: f64) {
+        self.delay = delay.max(0.0);
+    }
+
+    /// A snapshot of server tick `tick` arrived at local time `now` (seconds).
+    pub fn observe(&mut self, tick: Tick, now: f64) {
+        let sample = tick as f64 * self.step - now;
+        if !self.known || (sample - self.offset).abs() > 0.25 {
+            self.offset = sample;
+            self.known = true;
+        } else if sample > self.offset {
+            // a snapshot that came quickly says more about the server's time than a slow one
+            self.offset += (sample - self.offset) * 0.2;
+        } else {
+            self.offset += (sample - self.offset) * 0.02;
+        }
+    }
+
+    /// Whether a snapshot has been seen yet.
+    pub fn is_known(&self) -> bool {
+        self.known
+    }
+
+    /// The server's tick now, as best known, and fractional.
+    pub fn server_tick(&self, now: f64) -> f64 {
+        (now + self.offset) / self.step
+    }
+
+    /// The tick to show at local time `now`: pass it to [SnapshotBuffer::sample].
+    pub fn render_tick(&mut self, now: f64) -> f64 {
+        let tick = (now + self.offset - self.delay) / self.step;
+        if tick > self.last {
+            self.last = tick;
+        }
+        self.last
+    }
+}

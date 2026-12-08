@@ -1,0 +1,297 @@
+// Parents and children, names, and carrying transforms down from parents to children.
+
+/// The component of a child: its parent. [World::set_parent] gives it, along with the
+/// parent's [Children], and keeps the two in step. It is the [Relationship] whose target
+/// collection is [Children]: linked (despawning a parent despawns its children) and
+/// acyclic.
+#[copy]
+#[reflect]
+pub struct ChildOf {
+    parent: Entity,
+}
+
+impl ChildOf {
+    /// The parent.
+    pub fn parent(&self) -> Entity {
+        self.parent
+    }
+}
+
+impl Relationship for ChildOf {
+    type Target = Children;
+
+    fn target(&self) -> Entity {
+        self.parent
+    }
+
+    fn to(target: Entity) -> ChildOf {
+        ChildOf { parent: target }
+    }
+
+    fn sources(target: &Children) -> [Entity] {
+        target.list.as_slice()
+    }
+
+    fn sources_mut(target: &mut Children) -> &mut Vec<Entity> {
+        &mut target.list
+    }
+
+    fn collection(sources: Vec<Entity>) -> Children {
+        Children { list: sources }
+    }
+
+    fn acyclic() -> bool {
+        true
+    }
+}
+
+/// The component of a parent: its children, in the order they were given it.
+#[reflect]
+pub struct Children {
+    list: Vec<Entity>,
+}
+
+impl AsSlice for Children {
+    type Item = Entity;
+
+    fn as_slice(&self) -> [Entity] {
+        self.list.as_slice()
+    }
+}
+
+impl Children {
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+}
+
+/// A name for an entity, for tools and logs to show.
+#[reflect]
+pub struct Name {
+    text: String,
+}
+
+impl Name {
+    /// The name `text`.
+    pub fn new(text: str) -> Name {
+        Name { text: String::from(text) }
+    }
+}
+
+impl AsStr for Name {
+    fn as_str(&self) -> str {
+        self.text.as_str()
+    }
+}
+
+impl Fmt for Name {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.text.as_str());
+    }
+}
+
+fn is_hierarchy_component(id: u64) -> bool {
+    id == type_id::<ChildOf>() || id == type_id::<Children>()
+}
+
+impl World {
+    /// Make `child` a child of `parent`, taking it from the parent it had. Despawning the
+    /// parent despawns the child. Panics when either is not alive, or when this would make a cycle.
+    pub fn set_parent(&mut self, child: Entity, parent: Entity) {
+        self.relate::<ChildOf>(child, parent);
+    }
+
+    /// Make `child` a child of `parent`.
+    pub fn add_child(&mut self, parent: Entity, child: Entity) {
+        self.set_parent(child, parent);
+    }
+
+    /// Take `child` from its parent. The child stays alive.
+    pub fn remove_parent(&mut self, child: Entity) {
+        self.unrelate::<ChildOf>(child);
+    }
+
+    /// The parent of `child`, if it has one.
+    pub fn parent(&self, child: Entity) -> Option<Entity> {
+        self.target::<ChildOf>(child)
+    }
+
+    /// A snapshot of the children of `parent`, in sibling order.
+    pub fn children(&self, parent: Entity) -> Vec<Entity> {
+        self.sources::<ChildOf>(parent)
+    }
+
+    /// Every entity below `entity`, parents before children.
+    pub fn descendants(&self, entity: Entity) -> Vec<Entity> {
+        self.related_below::<ChildOf>(entity)
+    }
+
+    /// The topmost ancestor of `entity`, or the entity itself when it has no parent.
+    pub fn root(&self, entity: Entity) -> Entity {
+        self.related_root::<ChildOf>(entity)
+    }
+}
+
+/// Where [propagate] keeps its place among the entities that lost their parent.
+struct Propagation<L, G> {
+    orphans: Cursor,
+}
+
+/// Carry a transform down from parents to children: each entity with an `L` (its transform
+/// from its parent) gets a `G` (its transform in the world), `root(local)` for one without a
+/// parent and `compose(parent's G, local)` for a child. A child without an `L` stops the
+/// walk down its branch. Call it each frame after the game has moved things.
+///
+/// Only what changed is carried down: the trees below entities whose `L` changed, that
+/// were given a parent or lost theirs since the calling system last ran. Outside a
+/// schedule, where everything counts as changed, every tree is. A `G` is marked changed only
+/// when its value does change. A `G` removed by other means is not given back until the
+/// entity's `L` changes.
+///
+/// ```
+/// use world::{World, propagate};
+///
+/// struct Local { offset: f32 }
+/// struct Global { at: f32 }
+///
+/// let mut world = World::new();
+/// let body = world.spawn();
+/// world.insert(body, Local { offset: 10.0 });
+/// let hand = world.spawn();
+/// world.insert(hand, Local { offset: 2.0 });
+/// world.set_parent(hand, body);
+/// let root = |local: &Local| Global { at: local.offset };
+/// let compose = |parent: &Global, local: &Local| Global { at: parent.at + local.offset };
+/// propagate::<Local, Global>(&mut world, root, compose);
+/// assert(world.component::<Global>(hand).unwrap().at == 12.0);
+/// ```
+pub fn propagate<L, G>(world: &mut World, root: |&L| -> G, compose: |&G, &L| -> G) {
+    // a system that says what it touches says it reads `L` and writes `G`
+    world.check_declared(&Access::of::<L>(false, REQUIRED));
+    world.check_declared(&Access::of::<G>(true, REQUIRED));
+    let mut starts: Vec<Entity> = Vec::new();
+    let collect = &mut starts;
+    Query::<Read<L>>::new().changed::<L>().for_each(world, |_world, e, _local| {
+        collect.push(e);
+    });
+    let collect = &mut starts;
+    Query::<Read<L>>::new().changed::<ChildOf>().for_each(world, |_world, e, _local| {
+        collect.push(e);
+    });
+    if !world.has_resource::<Propagation<L, G>>() {
+        world.insert_resource(Propagation::<L, G> { orphans: Cursor::new() });
+    }
+    // the place is the function's own business, not the calling system's
+    let state = world.slot::<Propagation<L, G>>().unwrap().value.as_mut().unwrap() as *Propagation<L, G>;
+    let mut orphans: Vec<Entity> = Vec::new();
+    for e in world.removed::<ChildOf>(unchecked { &mut (*state).orphans }) {
+        orphans.push(*e);
+    }
+    for e in &orphans {
+        if world.is_alive(*e) && world.has::<L>(*e) {
+            starts.push(*e);
+        }
+    }
+    if starts.is_empty() {
+        return;
+    }
+    let root = &root;
+    let compose = &compose;
+    let mut dirty: Set<u64> = Set::new();
+    for e in &starts {
+        dirty.insert(e.to_bits());
+    }
+    for start in &starts {
+        let start = *start;
+        if !dirty.contains(&start.to_bits()) {
+            continue;
+        }
+        // skip a start below another (it is carried down from there), or below a break in
+        // the chain of `L`s
+        let mut covered = false;
+        let mut up = world.parent(start);
+        while let Some(at) = up {
+            if dirty.contains(&at.to_bits()) || !world.has::<L>(at) {
+                covered = true;
+                break;
+            }
+            up = world.parent(at);
+        }
+        if covered {
+            continue;
+        }
+        let global = match world.parent(start) {
+            None => match world.with_component::<L, G>(start, |local: &L| -> G { root(local) }) {
+                Some(global) => global,
+                None => continue,
+            },
+            Some(parent) => {
+                let above = match world.table_if::<G>() {
+                    Some(table) => {
+                        let slot = table.slot_of(parent);
+                        if slot == ABSENT {
+                            continue;
+                        }
+                        &table.values[slot as usize] as *G
+                    }
+                    None => continue,
+                };
+                match world.with_component::<L, G>(start, |local: &L| -> G { compose(unchecked { &*above }, local) }) {
+                    Some(global) => global,
+                    None => continue,
+                }
+            }
+        };
+        dirty.remove(&start.to_bits());
+        carry_down(world, start, global, compose);
+    }
+}
+
+/// Set `entity`'s `G`, marking it changed only when it differs.
+fn settle<G>(world: &mut World, entity: Entity, global: G) {
+    if let Some(table) = world.table_if::<G>() {
+        let slot = table.slot_of(entity);
+        if slot != ABSENT {
+            if table.values[slot as usize] != global {
+                let tick = world.write_tick();
+                table.values[slot as usize] = global;
+                table.stamp(slot as usize, tick);
+            }
+            return;
+        }
+    }
+    world.insert(entity, global);
+}
+
+fn carry_down<L, G>(world: &mut World, entity: Entity, global: G, compose: &|&G, &L| -> G) {
+    settle(world, entity, global);
+    // the children are read in place: carrying down changes `G`s only
+    let children = match world.table_if::<Children>() {
+        Some(table) => {
+            let slot = table.slot_of(entity);
+            if slot == ABSENT {
+                return;
+            }
+            &table.values[slot as usize].list as *Vec<Entity>
+        }
+        None => return,
+    };
+    let mut i = 0usize;
+    while i < unchecked { (&*children).len() } {
+        let child = unchecked { (&*children)[i] };
+        i += 1;
+        let locals = match world.table_if::<L>() {
+            Some(table) => table,
+            None => return,
+        };
+        let local_slot = locals.slot_of(child);
+        if local_slot == ABSENT {
+            continue;
+        }
+        let globals = world.table_if::<G>().unwrap();
+        let above = globals.slot_of(entity);
+        let below = compose(&globals.values[above as usize], &locals.values[local_slot as usize]);
+        carry_down(world, child, below, compose);
+    }
+}

@@ -1,6 +1,6 @@
 # Dear ImGui for Ebe
 
-[Dear ImGui](https://github.com/ocornut/imgui) 1.93.1, an immediate-mode GUI: each frame the
+[Dear ImGui](https://github.com/ocornut/imgui) 1.93.1, from its docking branch, an immediate-mode GUI: each frame the
 program says which windows and widgets there are, and ImGui draws them and reports what was
 clicked. It suits tools, editors, debug panels and overlays on games. The library is built
 from source with the package; there is nothing to install.
@@ -45,8 +45,8 @@ fn main() {
 }
 ```
 
-[`examples/explorer`](../../examples/explorer) (GLFW) and
-[`examples/particles`](../../examples/particles) (raylib) are complete programs.
+[`vendor/imgui_glfw/examples/explorer`](../imgui_glfw/examples/explorer) (GLFW) and
+[`vendor/imgui_raylib/examples/particles`](../imgui_raylib/examples/particles) (raylib) are complete programs.
 
 ## How it is used
 
@@ -98,6 +98,7 @@ fn main() {
 | `widgets.ebe` | text, buttons, check boxes, radio buttons, progress bars, combo boxes, list boxes, selectables, trees, colour editors, plots |
 | `drag_slider.ebe`, `input.ebe` | drags and sliders; `TextBuffer` and the text and number fields |
 | `menu.ebe`, `table.ebe` | menus, tooltips, popups; tables, sorting, tab bars |
+| `docking.ebe` | docking: `enable_docking`, dock spaces, `DockLayout` (a dock space's first arrangement, split by the program), `Workspaces` (several arrangements, one shown) |
 | `query.ebe` | the last item, the keyboard and the mouse, focus, the clipboard, settings, drag and drop, clipping |
 | `draw_list.ebe`, `helpers.ebe` | `DrawList`: shapes, text and paths; `ListClipper` for long lists, `TextFilter` |
 | `support.ebe` | `Vec2`, `Vec4`, colours |
@@ -127,13 +128,47 @@ C's `char *` is `*u8`, flags and enumerations are `i32`, a struct C never shows 
 bitfield is the integer that holds it and an anonymous union the integer of its size.
 
 `native/shim/shim.cpp` adds what the C API lacks: the constructors of `ImFontConfig`,
-`ImGuiListClipper` and `ImGuiTextFilter`, which set defaults a struct made in Ebe would miss.
+`ImGuiListClipper` and `ImGuiTextFilter`, which set defaults a struct made in Ebe would miss,
+and the dock builder of `imgui_internal.h` that `DockLayout` wraps.
+
+## Docking
+
+`enable_docking(true)` lets windows be dragged into one another (as tabs) and into dock
+spaces. A dock space is submitted each frame before the windows it holds, over the whole
+window with `dock_space_over_viewport` or inside one with `dock_space`;
+`DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE` leaves its middle clear for the game, and
+`dock_central_rect(id)` says where that is. What the user arranges is kept with ImGui's
+settings (`save_ini_settings_to_memory`, the `[Docking]` part of `imgui.ini`).
+
+A program gives a dock space its first arrangement with a `DockLayout`, when
+`dock_node_exists(id)` says the settings have none:
+
+```ebe
+let id = imgui::get_id("editor");
+if !imgui::dock_node_exists(id) {
+    let layout = imgui::DockLayout::over_viewport(id);
+    let (left, center) = layout.split(layout.root(), imgui::DIR_LEFT, 0.2);
+    let (bottom, _view) = layout.split(center, imgui::DIR_DOWN, 0.25);
+    layout.dock("Outliner", left);
+    layout.dock("Log", bottom);
+    layout.finish();
+}
+imgui::dock_space_over_viewport(id, imgui::DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE);
+```
+
+`Workspaces` keeps several such arrangements over the window, one shown at a time (an
+editor's modes): `needs_layout()` gives the shown one's id when it wants laying out (never
+seen, or `reset`), `submit()` shows it and keeps the others alive unseen. A window docks in
+one place only, so a pane in two workspaces has a title of its own in each
+(`Outliner###edit.outliner`). Multi-viewports (windows dragged out of the main one) are
+not used: no backend here makes platform windows for ImGui.
 
 ## Upgrading ImGui
 
-1. Replace `native/imgui` with the new release's files (the ones listed below), and
-   `native/dcimgui` with the matching dear_bindings release's `dcimgui.h`, `dcimgui.cpp` and
-   `dcimgui.json` (and `vendor/imgui_glfw/native/dcimgui` with its backend files).
+1. Replace `native/imgui` with the files of the new release's `-docking` tag (the ones
+   listed below), and `native/dcimgui` with the matching dear_bindings `-docking` release's
+   `dcimgui.h`, `dcimgui.cpp` and `dcimgui.json` (and the backend files in
+   `vendor/imgui_glfw/native/dcimgui` and `vendor/imgui_sdl3/native/dcimgui`).
 2. `UPDATE_EXPECT=1 cargo test -p ebe-engine --test imgui` regenerates the bindings.
 3. `cargo test -p ebe-engine --test imgui -- --include-ignored` builds everything, compares
    every struct's layout with the C compiler's and runs the programs; fix the wrappers that no
@@ -141,13 +176,13 @@ bitfield is the integer that holds it and an anonymous union the integer of its 
 
 ## The vendored library
 
-* `native/imgui`: ocornut/imgui at tag `v1.93.1` (commit
-  `1ddd7ee13d12cf2663ca175141e38398fab39711`, 26 November 2026), under the MIT licence in
+* `native/imgui`: ocornut/imgui at tag `v1.93.1-docking` (commit
+  `144727fad6ded3055d388dadc4072c9c25ee1891`, 27 November 2026), the docking branch, under the MIT licence in
   `native/imgui/LICENSE.txt`: `imgui.cpp`, `imgui_demo.cpp`, `imgui_draw.cpp`,
   `imgui_tables.cpp`, `imgui_widgets.cpp`, their headers, and from `backends/` the GLFW and
   OpenGL 3 backends that `vendor/imgui_glfw` builds. Unmodified. The other backends, the
   examples, `docs/` and `misc/` are left out.
-* `native/dcimgui`: dear_bindings release `DearBindings_v0.29_ImGui_v1.93.1` (MIT,
+* `native/dcimgui`: dear_bindings release `DearBindings_v0.29_ImGui_v1.93.1-docking` (MIT,
   `native/dcimgui/LICENSE.txt`), unmodified.
 
 The C++ is compiled with `-std=c++17 -fno-exceptions -fno-rtti`. Ebe links programs with the

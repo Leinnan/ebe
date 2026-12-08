@@ -1,0 +1,573 @@
+// Light: how bright the sun, point lights, the sky and an environment make a surface, the
+// shadows they cast, fog, and the sky itself.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, Cull, DepthAttachment, Format, PassDesc};
+use ebegine::render;
+use ebegine::render::{Camera, DrawList, Environment, Fog, KindDesc, Lighting, Material, MaterialDesc, MeshBuilder, Pbr, PointLight, Queue, Shadows, Sky, Sun, Target, View, Viewport};
+use gfx_core::{Color, Image, Rect};
+
+/// As `show`, lit by `lighting`: the shadow maps first, then the solid things, the sky if
+/// asked for, and the see-through things.
+fn show_lit(stage: &mut Stage, view: &View, list: &DrawList, lighting: &Lighting, sky: bool) -> Vec<u8> {
+    stage.renderer.begin(&stage.gpu, 0.0);
+    stage.renderer.set_lighting(&stage.gpu, lighting, view);
+    let encoder = stage.gpu.encoder("test");
+    stage.renderer.draw_shadows(&stage.gpu, &encoder, list);
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+        let target = Target::of(stage.color.view(), Some(stage.depth.view()));
+        stage.renderer.draw_solid(&stage.gpu, &pass, target, view, list);
+        if sky {
+            stage.renderer.draw_sky(&stage.gpu, &pass, target, view);
+        }
+        stage.renderer.draw_blended(&stage.gpu, &pass, target, view, list);
+        pass.end();
+    }
+    stage.gpu.submit(encoder);
+    stage.gpu.read_texture(&stage.color, 0, 0).unwrap()
+}
+
+/// A lit material: white, rough, not metal, seen from both sides.
+fn chalk(stage: &Stage) -> Material {
+    let white = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(white.params().as_slice())).with_cull(Cull::None))
+}
+
+fn sun_along(direction: Vec3, intensity: f32, shadows: bool) -> Sun {
+    Sun { direction, color: Color::white(), intensity, shadows }
+}
+
+fn within(value: u8, want: i32, by: i32) -> bool {
+    let v = value as i32;
+    v - want <= by && want - v <= by
+}
+
+#[test]
+fn a_surface_is_as_bright_as_the_light_that_falls_on_it() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+
+    // before any light is set, nearly its own colour
+    let texels = show(&mut stage, &front(), &list);
+    assert(within(at(texels.as_slice(), 32, 32).0, 248, 3));
+
+    // half a sun straight onto it: nearly half its colour
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(0.0, 0.0, -1.0), 0.5, false));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let straight = at(texels.as_slice(), 32, 32);
+    assert(within(straight.0, 124, 4) && straight.0 == straight.1 && straight.1 == straight.2);
+    // at a slant of sixty degrees, half of that again
+    lighting.sun = Some(sun_along(Vec3::new(-0.8660254, 0.0, -0.5), 0.5, false));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(within(at(texels.as_slice(), 32, 32).0, 62, 4));
+    // from behind, nothing
+    lighting.sun = Some(sun_along(Vec3::new(0.0, 0.0, 1.0), 0.5, false));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    // a sun with a colour colours it
+    lighting.sun = Some(Sun { color: Color::rgb(255, 0, 0), ..sun_along(Vec3::new(0.0, 0.0, -1.0), 1.0, false) });
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let reddened = at(texels.as_slice(), 32, 32);
+    assert(reddened.0 > 240 && reddened.1 == 0 && reddened.2 == 0);
+
+    // light from everywhere, and the sky's
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.2, 0.2, 0.2);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(within(at(texels.as_slice(), 32, 32).0, 50, 3));
+    lighting.ambient = Vec3::ZERO;
+    lighting.sky = Sky::plain(Color::rgb(0, 0, 255), 0.5);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let under_sky = at(texels.as_slice(), 32, 32);
+    assert(under_sky.0 == 0 && within(under_sky.2, 124, 4));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_point_light_fades_with_distance_and_ends_at_its_range() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    let mut lighting = Lighting::dark();
+    lighting.points.push(PointLight::new(Vec3::new(0.0, 0.0, 1.0), Color::white(), 1.0, 4.0));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    // a unit away the light is halved; farther along the plate there is less, and less
+    // again for the slant
+    let (under, aside) = (at(texels.as_slice(), 32, 32), at(texels.as_slice(), 60, 32));
+    assert(within(under.0, 123, 5));
+    assert(aside.0 < under.0 - 40 && aside.0 > 10);
+    // twice as bright, twice the light
+    lighting.points[0].intensity = 2.0;
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(within(at(texels.as_slice(), 32, 32).0, 245, 6));
+    // out of its range it lights nothing
+    lighting.points[0].position = Vec3::new(0.0, 0.0, 4.5);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    // two lights add up, and each has its colour
+    lighting.points.clear();
+    lighting.points.push(PointLight::new(Vec3::new(-0.6, 0.0, 0.5), Color::rgb(255, 0, 0), 2.0, 3.0));
+    lighting.points.push(PointLight::new(Vec3::new(0.6, 0.0, 0.5), Color::rgb(0, 0, 255), 2.0, 3.0));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let (left, middle, right) = (at(texels.as_slice(), 13, 32), at(texels.as_slice(), 32, 32), at(texels.as_slice(), 51, 32));
+    assert(left.0 > 200 && left.0 > left.2 * 4);
+    assert(right.2 > 200 && right.2 > right.0 * 4);
+    assert(middle.0 > 20 && within(middle.0, middle.2 as i32, 14) && middle.1 == 0);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_sun_casts_shadows() {
+    let mut stage = stage(Format::Rgba8);
+    let (ground, small, chalk) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    // half a unit up and to the right: the sun comes from the right at 45 degrees, so its
+    // shadow is around the middle of the ground
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, true));
+    lighting.shadows = Shadows { cascades: 1, distance: 12.0, ..Shadows::new() };
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(stage.renderer.shadow_views(), 1);
+    let (shadowed, left, above, below) = (at(texels.as_slice(), 32, 32), at(texels.as_slice(), 12, 32), at(texels.as_slice(), 32, 14), at(texels.as_slice(), 32, 50));
+    assert(shadowed.0 < 8);
+    assert(left.0 > 150 && above.0 > 150 && below.0 > 150);
+    // the edge of the shadow is where the edge of what casts it is
+    assert(at(texels.as_slice(), 21, 32).0 > 150 && at(texels.as_slice(), 27, 32).0 < 8);
+    assert(at(texels.as_slice(), 28, 21).0 > 150 && at(texels.as_slice(), 28, 27).0 < 8);
+
+    // without shadows the sun reaches the middle
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, false));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(stage.renderer.shadow_views(), 0);
+    assert(at(texels.as_slice(), 28, 32).0 > 150);
+
+    // in slices, with the reach it has when nothing is said: coarser, and still there
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, true));
+    lighting.shadows = Shadows::new();
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(stage.renderer.shadow_views(), 3);
+    assert(at(texels.as_slice(), 28, 32).0 < 8 && at(texels.as_slice(), 12, 32).0 > 150 && at(texels.as_slice(), 32, 12).0 > 150);
+
+    // a material can be told to cast none; see-through things never do
+    let ghost = stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(Pbr::new(Color::white()).params().as_slice())).without_shadows());
+    assert(!ghost.casts_shadows() && chalk.casts_shadows() && !chalk.in_queue(Queue::Transparent).casts_shadows());
+    list.clear();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &ghost, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(at(texels.as_slice(), 28, 32).0 > 150);
+    assert(clean(&mut stage));
+}
+
+/// A kind with holes: nothing where the texture coordinate across is under a half.
+const HOLED: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.alpha = step(0.5, in.uv.x);
+    return s;
+}
+";
+
+#[test]
+fn holes_in_a_material_are_holes_in_its_shadow() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("holed", HOLED);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("holed").lit()).unwrap();
+    let holed = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_queue(Queue::Masked).with_cull(Cull::None));
+    let (ground, small, chalk) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &holed, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, true));
+    lighting.shadows = Shadows { cascades: 1, distance: 12.0, ..Shadows::new() };
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    // the left half of the plate is a hole: the sun shines through it
+    assert(at(texels.as_slice(), 27, 32).0 > 150);
+    assert(at(texels.as_slice(), 37, 32).0 < 8);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_point_light_casts_shadows_to_every_side() {
+    let mut stage = stage(Format::Rgba8);
+    let chalk = chalk(&stage);
+    let axes = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+    let mut lighting = Lighting::dark();
+    lighting.points.push(PointLight::new(Vec3::ZERO, Color::white(), 10.0, 10.0).with_shadows());
+    for axis in axes {
+        // looking the way the light shines, at a wall two units behind it
+        let up = if axis.y.abs() > 0.5 { Vec3::Z } else { Vec3::Y };
+        let view = Camera::orthographic(2.0).looking_at(axis * -5.0, Vec3::ZERO, up).seen_in(Viewport::new(64, 64));
+        let (r, u) = (view.right, view.up);
+        let mut wall = MeshBuilder::new();
+        let c = axis * 2.0;
+        wall.quad_of([c - r + u, c - r - u, c + r - u, c + r + u], Rect::new(0.0, 0.0, 1.0, 1.0), Color::white());
+        // and a small plate between them, up and to the right of the middle: its shadow
+        // on the wall is twice its size, twice as far off the middle
+        let mut plate = MeshBuilder::new();
+        let c = axis + r * 0.25 + u * 0.25;
+        let h = 0.25;
+        plate.quad_of([c - r * h + u * h, c - r * h - u * h, c + r * h - u * h, c + r * h + u * h], Rect::new(0.0, 0.0, 1.0, 1.0), Color::white());
+        let (wall, plate) = (wall.build(&stage.gpu, "wall"), plate.build(&stage.gpu, "plate"));
+        let mut list = DrawList::new();
+        list.draw(&wall, &chalk, Mat4::IDENTITY);
+        list.draw(&plate, &chalk, Mat4::IDENTITY);
+        let texels = show_lit(&mut stage, &view, &list, &lighting, false);
+        assert_eq(stage.renderer.shadow_views(), 6);
+        // in the shadow, beside what casts it
+        assert(at(texels.as_slice(), 56, 8).0 < 8);
+        assert(at(texels.as_slice(), 54, 28).0 < 8);
+        // and in the light on the other three sides
+        assert(at(texels.as_slice(), 16, 16).0 > 100);
+        assert(at(texels.as_slice(), 56, 48).0 > 100);
+        assert(at(texels.as_slice(), 16, 48).0 > 100);
+        assert(at(texels.as_slice(), 28, 36).0 > 100);
+    }
+    // a light that asks for none casts none
+    lighting.points[0].shadows = false;
+    stage.renderer.begin(&stage.gpu, 0.0);
+    stage.renderer.set_lighting(&stage.gpu, &lighting, &front());
+    assert_eq(stage.renderer.shadow_views(), 0);
+    // and only so many do
+    lighting.points.clear();
+    for i in 0..6 {
+        lighting.points.push(PointLight::new(Vec3::new(i as f32, 0.0, 0.0), Color::white(), 1.0, 5.0).with_shadows());
+    }
+    lighting.points[1].shadows = false;
+    let shadowed = lighting.shadowed_points();
+    assert_eq(shadowed.len(), render::MAX_POINT_SHADOWS);
+    assert_eq((shadowed[0], shadowed[1], shadowed[3]), (0, 2, 4));
+    assert(clean(&mut stage));
+}
+
+/// A kind with fog of its own: green, whatever is behind it.
+const OWN_FOG: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    return surface_of(in);
+}
+
+fn fog(color: vec3f, in: SurfaceIn) -> vec3f {
+    return vec3f(0.0, color.r, 0.0);
+}
+";
+
+#[test]
+fn fog_hides_what_is_far() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    // one plate 5 units from the camera, another 9
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)));
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(0.5, 0.0, -4.0)));
+    let mut lighting = Lighting::new();
+    lighting.fog = Fog::distance(Color::rgb(0, 0, 255), 0.0, 10.0);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let (near, far) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 48, 32));
+    assert(within(near.0, 127, 4) && within(near.2, 127, 4) && near.1 == 0);
+    assert(within(far.0, 25, 4) && within(far.2, 230, 4));
+    // fog that has not begun hides nothing
+    lighting.fog = Fog::distance(Color::rgb(0, 0, 255), 20.0, 30.0);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 48, 32), (255, 0, 0));
+    // low fog is thick near its base and thin above
+    lighting.fog = Fog::none().with_height(1.0, -1.0, 4.0);
+    lighting.fog.color = Color::rgb(0, 0, 255);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let (low, high) = (at(texels.as_slice(), 16, 46), at(texels.as_slice(), 16, 18));
+    assert(low.2 > high.2 + 40 && low.0 < high.0);
+
+    // light that is added fades to nothing instead of to the fog's colour
+    lighting.fog = Fog::distance(Color::rgb(0, 0, 255), 0.0, 10.0);
+    let glow = red.in_queue(Queue::Additive);
+    list.clear();
+    list.draw(&plate, &glow, Mat4::IDENTITY);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let faded = at(texels.as_slice(), 32, 32);
+    assert(within(faded.0, 127, 4) && faded.2 == 0);
+
+    // a kind can have fog of its own
+    stage.library.add("own fog", OWN_FOG);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("own fog").with_fog()).unwrap();
+    let own = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    list.clear();
+    list.draw(&plate, &own, Mat4::IDENTITY);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_sky_is_drawn_behind_everything() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 0.5), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let mut lighting = Lighting::dark();
+    lighting.sky = Sky { zenith: Color::rgb(0, 0, 255), horizon: Color::rgb(255, 255, 255), ground: Color::rgb(0, 255, 0), ambient: 0.0, sun_size: 0.0, brightness: 1.0 };
+    // looking level, with a wide view
+    let view = Camera::perspective(2.0).looking_at(Vec3::new(0.0, 0.0, 2.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let texels = show_lit(&mut stage, &view, &list, &lighting, true);
+    let (top, level, bottom) = (at(texels.as_slice(), 4, 1), at(texels.as_slice(), 4, 32), at(texels.as_slice(), 4, 62));
+    // blue above, white at the horizon, green below; the plate still in front
+    assert(top.2 == 255 && top.0 < 120 && top.0 == top.1);
+    assert(level.0 > 200 && level.1 > 200 && level.2 > 200);
+    assert(bottom.1 == 255 && bottom.0 < 120 && bottom.0 == bottom.2);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    // dimmer when told to be
+    lighting.sky.brightness = 0.5;
+    let texels = show_lit(&mut stage, &view, &list, &lighting, true);
+    assert(within(at(texels.as_slice(), 4, 1).2, 127, 3));
+    // the sun's disc is where the sun is: here ahead, a little above the plate
+    lighting.sky = Sky { sun_size: 0.2, ..Sky::plain(Color::rgb(0, 0, 0), 0.0) };
+    lighting.sun = Some(Sun { color: Color::rgb(255, 0, 0), ..sun_along(Vec3::new(0.0, -0.3, 1.0), 1.0, false) });
+    let texels = show_lit(&mut stage, &view, &list, &lighting, true);
+    let (disc, away) = (at(texels.as_slice(), 32, 22), at(texels.as_slice(), 4, 60));
+    assert(disc.0 == 255 && disc.1 == 0);
+    assert(away.0 < 40);
+    assert(clean(&mut stage));
+}
+
+fn grey_faces(value: u8) -> Vec<Image> {
+    let mut faces: Vec<Image> = Vec::new();
+    for _ in 0..6 {
+        let mut pixels: Vec<u8> = Vec::new();
+        for _ in 0..16 {
+            pixels.extend_from_slice([value, value, value, 255].as_slice());
+        }
+        faces.push(Image { width: 4, height: 4, pixels });
+    }
+    faces
+}
+
+#[test]
+fn an_environment_lights_from_all_around() {
+    let mut stage = stage(Format::Rgba8);
+    let faces = grey_faces(188);
+    let environment = Environment::from_faces(&stage.gpu, "grey", faces.as_slice()).unwrap();
+    assert_eq((environment.texture().mips(), environment.texture().layers()), (3, 6));
+    // 188 of 255 is half the light, from every side
+    for normal in [Vec3::Y, Vec3::NEG_X, Vec3::new(0.6, 0.0, 0.8)] {
+        let light = environment.irradiance(normal);
+        assert((light.x - 0.5).abs() < 0.02 && (light.y - 0.5).abs() < 0.02);
+    }
+    assert(Environment::from_faces(&stage.gpu, "five", faces.as_slice().split_at(5).0).is_none());
+
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    stage.renderer.set_environment(&stage.gpu, Some(environment), true);
+    let lighting = Lighting::dark();
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    // a white surface in an even light of a half is about a half as bright
+    assert(within(at(texels.as_slice(), 32, 32).0, 127, 10));
+    // the environment as the sky, where nothing is in front
+    list.clear();
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, true);
+    assert(within(at(texels.as_slice(), 32, 32).0, 127, 3));
+    // dimmed by the lighting
+    let dim = Lighting { environment: 0.5, ..Lighting::dark() };
+    let texels = show_lit(&mut stage, &front(), &list, &dim, true);
+    assert(within(at(texels.as_slice(), 32, 32).0, 64, 3));
+    // taken away again
+    stage.renderer.set_environment(&stage.gpu, None, false);
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn snowcube_files_are_read_with_their_levels() {
+    let stage = stage(Format::Rgba8);
+    // 2 by 2 with two levels: five texels a face, each a half in every channel
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice([83u8, 78, 79, 87, 67, 85, 66, 49, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0].as_slice());
+    let half = render::half_bits(0.5);
+    for _ in 0..6 * 5 * 4 {
+        bytes.push((half & 0xff) as u8);
+        bytes.push((half >> 8) as u8);
+    }
+    assert_eq(render::snowcube_header(bytes.as_slice()).unwrap(), (2, 2));
+    let environment = Environment::from_snowcubes(&stage.gpu, bytes.as_slice(), bytes.as_slice()).unwrap();
+    assert_eq((environment.texture().width(), environment.texture().mips()), (2, 2));
+    let light = environment.irradiance(Vec3::Z);
+    assert((light.x - 0.5).abs() < 0.01);
+    // a file cut short, and one that is something else
+    assert(render::snowcube_header(bytes.as_slice().split_at(100).0).is_err());
+    bytes[0] = 0;
+    assert(Environment::from_snowcubes(&stage.gpu, bytes.as_slice(), bytes.as_slice()).is_err());
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn half_floats_and_the_table_of_reflectance() {
+    for value in [0.0f32, 0.5, 1.0, 0.1, 100.0, -2.25, 0.0001] {
+        let back = render::half_to_f32(render::half_bits(value));
+        assert((back - value).abs() <= value.abs() * 0.001 + 0.000001);
+    }
+    assert_eq(render::half_bits(1.0), 0x3c00);
+    // a smooth surface seen straight on mirrors by its reflectance alone
+    let smooth = render::integrate_brdf(1.0, 0.05, 256);
+    assert(smooth.x > 0.97 && smooth.x < 1.01 && smooth.y < 0.02);
+    // at a grazing angle everything mirrors
+    let grazing = render::integrate_brdf(0.05, 0.05, 256);
+    assert(grazing.y > 0.5);
+    // a rough one loses some of the light
+    let rough = render::integrate_brdf(0.5, 1.0, 256);
+    assert(rough.x + rough.y < 0.9 && rough.x > 0.2);
+    let table = render::brdf_table_data(8, 16);
+    assert_eq(table.len(), 8 * 8 * 4);
+}
+
+#[test]
+fn the_suns_shadows_are_cut_into_slices_that_hold_what_the_camera_sees() {
+    let camera = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::new(0.0, 0.0, 0.0), Vec3::Y).with_range(0.1, 500.0);
+    let view = camera.seen_in(Viewport::new(1280, 720));
+    let shadows = Shadows { cascades: 4, size: 1024, distance: 100.0, ..Shadows::new() };
+    let sun = Vec3::new(-0.4, -1.0, -0.3);
+    let cascades = render::fit_cascades(&view, sun, &shadows);
+    assert_eq(cascades.len(), 4);
+    let mut before = 0.1f32;
+    for cascade in cascades.iter() {
+        // each slice ends farther out, and holds the middle of what it is for
+        assert(cascade.split > before);
+        let middle = camera.position() + camera.forward() * ((before + cascade.split) * 0.5);
+        assert(cascade.view.frustum.contains_point(middle));
+        assert_eq((cascade.view.viewport.width, cascade.view.viewport.height), (1024, 1024));
+        assert(cascade.texel > 0.0);
+        before = cascade.split;
+    }
+    // the last ends at the shadows' reach, the first well before a quarter of it
+    assert((cascades[3].split - 100.0).abs() < 0.01);
+    assert(cascades[0].split < 10.0);
+    // near slices have finer maps
+    assert(cascades[0].texel < cascades[1].texel && cascades[2].texel < cascades[3].texel);
+    // what is between the sun and a slice casts into it
+    let middle = camera.position() + camera.forward() * 2.0;
+    assert(cascades[0].view.frustum.contains_point(middle - sun.normalize() * 200.0));
+
+    // a camera that moves a little moves the maps by whole texels or not at all
+    let moved = Camera::perspective(1.0).looking_at(Vec3::new(0.013, 2.0, 6.007), Vec3::new(0.013, 0.0, 0.007), Vec3::Y).with_range(0.1, 500.0).seen_in(Viewport::new(1280, 720));
+    let again = render::fit_cascades(&moved, sun, &shadows);
+    for c in 0..4 {
+        assert_eq(again[c].texel, cascades[c].texel);
+        let (a, b) = (cascades[c].view.clip_from_world * Vec4::new(1.0, 2.0, 3.0, 1.0), again[c].view.clip_from_world * Vec4::new(1.0, 2.0, 3.0, 1.0));
+        let steps = Vec2::new((a.x - b.x) * 512.0, (a.y - b.y) * 512.0);
+        assert((steps.x - steps.x.round()).abs() < 0.01 && (steps.y - steps.y.round()).abs() < 0.01);
+    }
+    // one slice, and more than there can be
+    assert_eq(render::fit_cascades(&view, sun, &Shadows { cascades: 1, ..shadows }).len(), 1);
+    assert_eq(render::fit_cascades(&view, sun, &Shadows { cascades: 9, ..shadows }).len(), render::MAX_CASCADES);
+}
+
+#[test]
+fn the_faces_of_a_cube_look_the_way_cube_textures_have_them() {
+    let at = Vec3::new(3.0, 1.0, -2.0);
+    let axes = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+    for face in 0..6u32 {
+        let view = render::cube_face_view(at, face, 0.1, 20.0, 256);
+        assert_eq(view.viewport.width, 256);
+        // what is straight along the face's axis is in the middle of its image
+        let ahead = view.clip_from_world * (at + axes[face as usize] * 5.0).extend(1.0);
+        assert((ahead.x / ahead.w).abs() < 0.0001 && (ahead.y / ahead.w).abs() < 0.0001);
+        assert(ahead.z / ahead.w > 0.0 && ahead.z / ahead.w < 1.0);
+        // and the six faces see everything once
+        let other = view.clip_from_world * (at - axes[face as usize] * 5.0).extend(1.0);
+        assert(other.w < 0.0);
+        assert(view.frustum.contains_point(at + axes[face as usize] * 5.0) && !view.frustum.contains_point(at - axes[face as usize] * 5.0));
+    }
+    // on the +X face, -Z is to the right and +Y up; on the +Y face, +X right and -Z up
+    let x = render::cube_face_view(Vec3::ZERO, 0, 0.1, 20.0, 64);
+    let right = x.clip_from_world * Vec4::new(2.0, 0.0, -1.0, 1.0);
+    let above = x.clip_from_world * Vec4::new(2.0, 1.0, 0.0, 1.0);
+    assert(right.x / right.w > 0.4 && above.y / above.w > 0.4);
+    let y = render::cube_face_view(Vec3::ZERO, 2, 0.1, 20.0, 64);
+    let right = y.clip_from_world * Vec4::new(1.0, 2.0, 0.0, 1.0);
+    let above = y.clip_from_world * Vec4::new(0.0, 2.0, -1.0, 1.0);
+    assert(right.x / right.w > 0.4 && above.y / above.w > 0.4);
+    // texels and directions agree with them
+    assert(render::cube_texel_direction(0, 2, 2, 4).abs_diff_eq(Vec3::new(0.9428, -0.2357, -0.2357), 0.001));
+    assert(render::cube_texel_direction(3, 0, 0, 1).abs_diff_eq(Vec3::NEG_Y, 0.001));
+}
+
+#[test]
+fn the_scene_is_given_to_shaders_as_numbers() {
+    let mut lighting = Lighting::day(Vec3::new(0.0, -2.0, 0.0));
+    lighting.points.push(PointLight::new(Vec3::new(1.0, 2.0, 3.0), Color::white(), 2.0, 7.0));
+    lighting.points.push(PointLight::new(Vec3::ZERO, Color::white(), 1.0, 5.0).with_shadows());
+    let view = front();
+    let cascades = render::fit_cascades(&view, Vec3::new(0.0, -2.0, 0.0), &lighting.shadows);
+    let numbers = render::scene_numbers(&lighting, cascades.as_slice(), 0, [Vec3::ZERO; 9], false);
+    assert_eq(numbers.len(), 280);
+    // towards the sun, of length one, with three slices
+    assert_eq((numbers[16], numbers[17], numbers[18], numbers[19]), (0.0, 1.0, 0.0, 3.0));
+    // two lights; the first where it is with its reach and no shadows, the second with
+    // the first shadow maps
+    assert_eq(numbers[113], 2.0);
+    assert_eq((numbers[152], numbers[153], numbers[154], numbers[155]), (1.0, 2.0, 3.0, 7.0));
+    assert_eq((numbers[156], numbers[159]), (2.0, -1.0));
+    assert_eq(numbers[167], 0.0);
+    // a sun without shadows has no slices
+    lighting.sun = Some(Sun { shadows: false, ..Sun::new(Vec3::NEG_Y) });
+    assert_eq(render::scene_numbers(&lighting, cascades.as_slice(), 0, [Vec3::ZERO; 9], false)[19], 0.0);
+    // more lights than there is room for: the first sixteen
+    for _ in 0..20 {
+        lighting.points.push(PointLight::new(Vec3::ZERO, Color::white(), 1.0, 1.0));
+    }
+    assert_eq(render::scene_numbers(&lighting, cascades.as_slice(), 0, [Vec3::ZERO; 9], false)[113], 16.0);
+}
+
+#[test]
+fn a_frame_is_lit_once_for_each_of_its_views() {
+    let mut stage = stage(Format::Rgba8);
+    let (ground, small, chalk) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    // the two halves of the target, each a view of its own with a sun of its own: from
+    // the right at 45 degrees on the left, so that the small plate's shadow is in the
+    // middle, and straight on and red on the right, where the shadow is behind the plate
+    let camera = Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+    let views = [camera.seen_in(Viewport { x: 0, y: 0, width: 32, height: 64 }), camera.seen_in(Viewport { x: 32, y: 0, width: 32, height: 64 })];
+    let mut slanted = Lighting::dark();
+    slanted.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, true));
+    slanted.shadows = Shadows { cascades: 1, distance: 12.0, ..Shadows::new() };
+    let mut straight = Lighting::dark();
+    straight.sun = Some(Sun { color: Color::rgb(255, 0, 0), ..sun_along(Vec3::new(0.0, 0.0, -1.0), 1.0, true) });
+    straight.shadows = slanted.shadows;
+    let lights = [slanted, straight];
+
+    // twice: the lights of a frame are counted from its start
+    for _ in 0..2 {
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("test");
+        for half in 0..2 {
+            stage.renderer.set_lighting(&stage.gpu, &lights[half], &views[half]);
+            stage.renderer.draw_shadows(&stage.gpu, &encoder, &list);
+            let color = if half == 0 { ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0)) } else { ColorAttachment::keep(stage.color.view()) };
+            let mut pass = encoder.render_pass(&PassDesc::with_depth([color].as_slice(), DepthAttachment::clear(stage.depth.view())));
+            stage.renderer.draw(&stage.gpu, &pass, Target::of(stage.color.view(), Some(stage.depth.view())), &views[half], &list);
+            pass.end();
+        }
+        stage.gpu.submit(encoder);
+        let texels = stage.gpu.read_texture(&stage.color, 0, 0).unwrap();
+        // on the left the shadow in the middle and the slanted light beside it
+        let (shadowed, beside) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 4, 32));
+        assert(shadowed.0 < 8);
+        assert(beside.0 > 150 && beside.0 == beside.1);
+        // on the right the same place in full red light, and no shadow to be seen
+        let (middle, plate) = (at(texels.as_slice(), 48, 32), at(texels.as_slice(), 56, 32));
+        assert(middle.0 > 240 && middle.1 == 0 && middle.2 == 0);
+        assert(plate.0 > 240 && plate.1 == 0);
+    }
+    assert(clean(&mut stage));
+}

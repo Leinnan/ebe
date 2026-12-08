@@ -1,0 +1,135 @@
+// Light baked ahead of time: an image a material reads with a mesh's second texture
+// coordinates, in place of the light from all around.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Format, Sampler, SamplerDesc, Texture};
+use ebegine::render;
+use ebegine::render::{DrawList, FrameGraph, HdrImage, Instance, Lighting, Material, MaterialDesc, Model, Pbr, Variant};
+use gfx_core::Color;
+
+// light for the two halves of a plate: red on the left, half of what can be shown, and
+// green on the right, a quarter
+fn baked_halves(stage: &Stage) -> Texture {
+    let picture = HdrImage { width: 2, height: 1, pixels: [0.5f32, 0.0, 0.0, 0.0, 0.25, 0.0].to_vec() };
+    picture.lightmap(&stage.gpu, "baked halves", 1.0)
+}
+
+// white chalk with `light` baked for it, read through `sampler`
+fn baked_chalk(stage: &Stage, light: &Texture, sampler: &Sampler) -> Material {
+    let white = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(white.params().as_slice())).with_cull(Cull::None).with_lightmap(light.view(), sampler))
+}
+
+#[test]
+fn light_is_kept_in_nine_bits_a_colour_and_an_exponent() {
+    // white: 256 of 512 for each colour at the exponent of 1
+    assert_eq(render::rgb9e5_bits(Vec3::ONE), 0x84020100);
+    assert_eq(render::rgb9e5_bits(Vec3::ZERO), 0);
+    assert_eq(render::rgb9e5_bits(Vec3::new(-1.0, 0.0, 0.0)), 0);
+    assert_eq(render::rgb9e5_color(0x84020100), Vec3::ONE);
+    // the brightest of the three to a part in 500, the others as finely as it leaves them
+    for light in [Vec3::new(0.001, 0.0005, 0.0), Vec3::new(0.5, 0.25, 0.125), Vec3::new(3.75, 0.1, 1.0), Vec3::new(1000.0, 2.0, 999.0), Vec3::new(0.0, 0.0, 0.3)] {
+        let back = render::rgb9e5_color(render::rgb9e5_bits(light));
+        let most = light.x.max(light.y).max(light.z);
+        let off = (back - light).abs();
+        assert(off.x.max(off.y).max(off.z) <= most / 500.0);
+    }
+    // and no brighter than the format holds
+    let most = render::rgb9e5_color(render::rgb9e5_bits(Vec3::new(1000000.0, 1.0, 0.0)));
+    assert_eq((most.x, most.y), (65408.0, 0.0));
+
+    // a picture as a texture of it: four bytes a texel, and no smaller levels
+    let stage = stage(Format::Rgba8);
+    let light = baked_halves(&stage);
+    assert_eq((light.width(), light.height(), light.mips()), (2, 1, 1));
+    assert(light.format().number() == Format::Rgb9e5.number());
+}
+
+#[test]
+fn baked_light_stands_in_for_the_light_from_all_around() {
+    let mut stage = stage(Format::Rgba8);
+    let pbr = stage.renderer.pbr();
+    let (wide, light) = (plate(&stage, 2.0), baked_halves(&stage));
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    let chalk = baked_chalk(&stage, &light, &sampler);
+    assert(chalk.is_lightmapped());
+    let mut list = DrawList::new();
+    list.draw(&wide, &chalk, Mat4::IDENTITY);
+    let mut even = Lighting::dark();
+    even.ambient = Vec3::new(0.5, 0.5, 0.5);
+
+    // the shader that reads baked light is not compiled until it is asked for: the frame
+    // that finds it missing draws the plate in the light from all around, and asks
+    assert(!stage.renderer.has_variant(pbr, Variant::of(Variant::LIGHTMAP)));
+    let texels = show_lit(&mut stage, &front(), &list, &even, false);
+    let (left, right) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 48, 32));
+    assert(left.0 > 110 && left.1 > 110 && close(left, right));
+    assert(stage.renderer.pending() > 0);
+    assert(stage.renderer.prepare(&stage.gpu, &stage.library).unwrap() > 0);
+    assert(stage.renderer.has_variant(pbr, Variant::of(Variant::LIGHTMAP)));
+
+    // then each half has the light baked for it and none of the light from all around,
+    // but the little a rough surface mirrors
+    let texels = show_lit(&mut stage, &front(), &list, &even, false);
+    let (left, right) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 48, 32));
+    println("baked: left {} {} {}, right {} {} {}", left.0, left.1, left.2, right.0, right.1, right.2);
+    assert(within(left.0, 124, 4) && left.1 < 6 && left.2 < 6);
+    assert(right.0 < 6 && within(right.1, 63, 4) && right.2 < 6);
+
+    // a lamp's own light is still added: the sun straight onto the plate
+    let mut sunny = Lighting::dark();
+    sunny.sun = Some(sun_along(Vec3::new(0.0, 0.0, -1.0), 0.5, false));
+    let texels = show_lit(&mut stage, &front(), &list, &sunny, false);
+    let (left, right) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 48, 32));
+    assert(left.0 > right.0 + 100 && right.1 > left.1 + 50 && left.2 > 20 && close((left.2, left.2, left.2), (right.2, right.2, right.2)));
+
+    // and it is the same where a view is drawn whole, after a prepass on the High tier
+    let mut graph = FrameGraph::new();
+    let texels = kept_picture(&mut stage, &mut graph, &front(), &even, &list);
+    let (left, right) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 48, 32));
+    assert(within(left.0, 124, 4) && left.1 < 6 && right.0 < 6 && within(right.1, 63, 4));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_draw_reads_its_part_of_the_baked_light() {
+    let mut stage = stage(Format::Rgba8);
+    let (wide, light) = (plate(&stage, 2.0), baked_halves(&stage));
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    let chalk = baked_chalk(&stage, &light, &sampler);
+    // told of ahead of a frame, the shader is there for the first one
+    // (two of them: the kind is one that bones bend)
+    stage.renderer.want(&chalk);
+    assert_eq(stage.renderer.pending(), 2);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    assert_eq(stage.renderer.pending(), 0);
+    let mut list = DrawList::new();
+    let dark = Lighting::dark();
+
+    // the left half of the image over the whole plate, and then the right
+    list.draw_instance(&wide, &chalk, Instance::new(Mat4::IDENTITY).with_lightmap_part(Vec2::new(0.5, 1.0), Vec2::ZERO));
+    let texels = show_lit(&mut stage, &front(), &list, &dark, false);
+    let (left, right) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 48, 32));
+    assert(within(left.0, 122, 4) && left.1 == 0 && close(left, right));
+    list.clear();
+    list.draw_instance(&wide, &chalk, Instance::new(Mat4::IDENTITY).with_lightmap_part(Vec2::new(0.5, 1.0), Vec2::new(0.5, 0.0)));
+    let texels = show_lit(&mut stage, &front(), &list, &dark, false);
+    let (left, right) = (at(texels.as_slice(), 16, 32), at(texels.as_slice(), 48, 32));
+    assert(left.0 == 0 && within(left.1, 61, 4) && close(left, right));
+
+    // a kind the scene's light does not fall on has no use for baked light either
+    let flat = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 1.0)).with_lightmap(light.view(), &sampler));
+    assert(!flat.is_lightmapped());
+    list.clear();
+    list.draw(&wide, &flat, Mat4::IDENTITY);
+    assert_eq(at(show_lit(&mut stage, &front(), &list, &dark, false).as_slice(), 32, 32), (0, 0, 255));
+    assert_eq(stage.renderer.pending(), 0);
+
+    // a model's materials again with light baked for it
+    let model = Model::from_glb(&stage.gpu, &stage.renderer, "greenman", GREENMAN).unwrap();
+    let baked = model.lightmapped(&stage.gpu, &stage.renderer, light.view(), &sampler);
+    assert_eq(baked.len(), model.materials.len());
+    assert(baked[0].is_lightmapped() && !model.materials[0].is_lightmapped());
+    assert(clean(&mut stage));
+}

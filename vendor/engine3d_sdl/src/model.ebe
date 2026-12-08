@@ -1,0 +1,374 @@
+// Models from glTF files, drawn lit and skinned by the renderer.
+
+use core::math3d::{Aabb3, Mat4, Transform, Vec2, Vec3, Vec4};
+use gfx_core::{Color, Image};
+use gl;
+use gl::Texture;
+use gltf;
+use gltf::Document;
+
+/// A bone of a model's skeleton.
+pub struct Bone {
+    /// Its node's name.
+    pub name: String,
+    /// The bone it hangs from, -1 for a root.
+    pub parent: i32,
+    /// The glTF node it is.
+    pub node: usize,
+}
+
+/// A model from a glTF file on the GPU, laid out as raylib's loader lays one out, which code
+/// written for it counts on:
+///
+/// - one mesh for each triangle primitive of each node with a mesh, in the order of the nodes;
+/// - each mesh's vertices placed by its node's transform in the file (a skinned one too);
+/// - [Model::mesh_material] the glTF material's index plus one, 0 being a default material;
+/// - the bones the joints of the first skin, in its order, each hanging from the nearest
+///   joint above it, their bind pose the inverse of the inverse bind matrices.
+pub struct Model {
+    /// Its meshes.
+    pub meshes: Vec<GpuMesh>,
+    /// What each mesh's vertices were, for code that reads them.
+    pub mesh_data: Vec<MeshBuilder>,
+    /// The material of each mesh: the glTF material's index plus one, 0 for none.
+    pub mesh_material: Vec<usize>,
+    /// The node each mesh comes from.
+    pub mesh_node: Vec<usize>,
+    /// Whether each mesh has bone weights.
+    pub mesh_skinned: Vec<bool>,
+    /// The materials: a default one, then the file's.
+    pub materials: Vec<PbrMaterial>,
+    /// The textures the materials read, freed with the model.
+    pub textures: Vec<Texture>,
+    /// The skeleton.
+    pub bones: Vec<Bone>,
+    /// Where each bone is as modelled, in the model's space.
+    pub bind_pose: Vec<Transform>,
+    /// The skinning matrix of each bone, `pose · bind⁻¹`, as [Pose::apply] works it out;
+    /// identity as loaded.
+    pub bone_matrices: Vec<Mat4>,
+    /// A transform before the one each draw gives.
+    pub transform: Mat4,
+    /// The box around its vertices, in its own space.
+    pub bounds: Aabb3,
+    /// The file, for its nodes and animations.
+    pub document: Document,
+}
+
+impl Model {
+    /// The model in a `.glb` file's bytes.
+    pub fn from_glb(bytes: [u8]) -> Result<Model, String> {
+        Model::from_document(Document::from_glb(bytes)?)
+    }
+
+    /// The model `document` describes; its images are decoded and uploaded.
+    pub fn from_document(document: Document) -> Result<Model, String> {
+        let mut meshes = Vec::new();
+        let mut mesh_data = Vec::new();
+        let mut mesh_material = Vec::new();
+        let mut mesh_node = Vec::new();
+        let mut mesh_skinned = Vec::new();
+        let mut bounds: Option<Aabb3> = None;
+        for n in 0..document.nodes.len() {
+            let Some(m) = document.nodes[n].mesh else { continue };
+            if m >= document.meshes.len() {
+                continue;
+            }
+            let world = document.world(n);
+            let normal_matrix = world.inverse().transpose();
+            for prim in document.meshes[m].primitives.iter() {
+                if prim.mode != 4 || prim.positions.is_empty() {
+                    continue;
+                }
+                let b = primitive_builder(prim, world, normal_matrix);
+                if let Some(bb) = b.bounds() {
+                    bounds = Some(match bounds {
+                        Some(all) => all.union(bb),
+                        None => bb,
+                    });
+                }
+                meshes.push(b.build());
+                mesh_skinned.push(!b.joints.is_empty());
+                mesh_data.push(b);
+                mesh_material.push(match prim.material {
+                    Some(i) => i + 1,
+                    None => 0,
+                });
+                mesh_node.push(n);
+            }
+        }
+        let mut bones = Vec::new();
+        let mut bind_pose = Vec::new();
+        if document.skins.len() > 0 {
+            let skin = &document.skins[0];
+            for j in 0..skin.joints.len() {
+                let node = skin.joints[j];
+                // the nearest joint above it
+                let mut parent = -1i32;
+                let mut up = document.nodes[node].parent;
+                while let Some(p) = up {
+                    if let Some(k) = skin.joints.iter().position(|q| *q == p) {
+                        parent = k as i32;
+                        break;
+                    }
+                    up = document.nodes[p].parent;
+                }
+                bones.push(Bone { name: document.nodes[node].name.clone(), parent, node });
+                let bind = if j < skin.inverse_bind.len() { skin.inverse_bind[j].inverse() } else { document.world(node) };
+                bind_pose.push(Transform::from_matrix(bind));
+            }
+        }
+        let mut bone_matrices = Vec::with_capacity(bones.len());
+        for _ in 0..bones.len() {
+            bone_matrices.push(Mat4::IDENTITY);
+        }
+        let (materials, textures) = load_materials(&document);
+        Ok(Model {
+            meshes,
+            mesh_data,
+            mesh_material,
+            mesh_node,
+            mesh_skinned,
+            materials,
+            textures,
+            bones,
+            bind_pose,
+            bone_matrices,
+            transform: Mat4::IDENTITY,
+            bounds: bounds.unwrap_or(Aabb3::new(Vec3::ZERO, Vec3::ZERO)),
+            document,
+        })
+    }
+
+    /// Works out tangents for the meshes that have texture coordinates and normals but no
+    /// tangents, for normal-mapped materials, and uploads those meshes again.
+    pub fn ensure_tangents(&mut self) {
+        for i in 0..self.meshes.len() {
+            let b = &mut self.mesh_data[i];
+            if !b.tangents.is_empty() || b.uvs.len() != b.positions.len() || b.positions.is_empty() {
+                continue;
+            }
+            b.compute_tangents();
+            b.use_tangents = true;
+            let fresh = b.build();
+            self.meshes[i].unload_parts();
+            self.meshes[i] = fresh;
+        }
+    }
+
+    /// How many meshes it has.
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// How many bones its skeleton has.
+    pub fn bone_count(&self) -> usize {
+        self.bones.len()
+    }
+
+    /// The index of the bone named `name`.
+    pub fn find_bone(&self, name: str) -> Option<usize> {
+        self.bones.iter().position(|b| b.name.as_str() == name)
+    }
+
+    /// Frees its meshes and textures.
+    pub fn unload(self) {
+        self.unload_gpu();
+    }
+
+    /// Frees its meshes and textures through a reference, as a cache of models does; the
+    /// model must not be drawn after.
+    pub fn unload_gpu(&self) {
+        for m in self.meshes.iter() {
+            m.unload_parts();
+        }
+        for t in self.textures.iter() {
+            t.unload();
+        }
+    }
+}
+
+/// A primitive's vertices, placed by `world`.
+fn primitive_builder(prim: &gltf::Primitive, world: Mat4, normal_matrix: Mat4) -> MeshBuilder {
+    let n = prim.positions.len();
+    let mut b = MeshBuilder::new();
+    b.use_colors = prim.colors.len() == n;
+    b.use_uv1 = prim.uvs1.len() == n;
+    for i in 0..n {
+        let p = world.transform_point3(prim.positions[i]);
+        let nm = if i < prim.normals.len() { normal_matrix.transform_vector3(prim.normals[i]).normalize_or_zero() } else { Vec3::Y };
+        let uv = if i < prim.uvs.len() { prim.uvs[i] } else { Vec2::ZERO };
+        b.positions.push(p);
+        b.normals.push(nm);
+        b.uvs.push(uv);
+        b.colors.push(if b.use_colors { Color::from_f32(prim.colors[i].x, prim.colors[i].y, prim.colors[i].z, prim.colors[i].w) } else { Color::white() });
+        if b.use_uv1 {
+            b.uvs1.push(prim.uvs1[i]);
+        }
+    }
+    if prim.tangents.len() == n {
+        for t in prim.tangents.iter() {
+            let d = world.transform_vector3(Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
+            b.tangents.push(Vec4::new(d.x, d.y, d.z, t.w));
+        }
+        b.use_tangents = true;
+    }
+    if prim.joints.len() == n && prim.weights.len() == n {
+        for i in 0..n {
+            let j = prim.joints[i];
+            b.joints.push([j[0].min(255) as u8, j[1].min(255) as u8, j[2].min(255) as u8, j[3].min(255) as u8]);
+            b.weights.push(prim.weights[i]);
+        }
+    }
+    if prim.indices.is_empty() {
+        for i in 0..n {
+            b.indices.push(i as u32);
+        }
+    } else {
+        b.indices.extend_from_slice(prim.indices.as_slice());
+    }
+    if prim.normals.len() != n {
+        b.compute_normals();
+    }
+    b
+}
+
+/// The document's materials, after a default one, and the textures they read: the factors,
+/// the five maps (base colour and emission as sRGB textures, the rest as data), the alpha
+/// mode's cut-off, two-sidedness and `KHR_materials_unlit`. Blended materials are drawn
+/// opaque.
+fn load_materials(doc: &Document) -> (Vec<PbrMaterial>, Vec<Texture>) {
+    let mut textures: Vec<Texture> = Vec::new();
+    // the GPU texture of each glTF texture, made once
+    let mut uploaded: Vec<Option<Texture>> = Vec::new();
+    for _ in 0..doc.textures.len() {
+        uploaded.push(None);
+    }
+    let mut out = Vec::with_capacity(doc.materials.len() + 1);
+    out.push(PbrMaterial::new(Color::white()));
+    for m in doc.materials.iter() {
+        let c = m.base_color;
+        let mut p = PbrMaterial::new(Color::from_f32(c.x, c.y, c.z, c.w));
+        p.base_texture = material_texture(doc, m.base_color_texture, true, &mut uploaded, &mut textures);
+        p.metallic_roughness_texture = material_texture(doc, m.metallic_roughness_texture, false, &mut uploaded, &mut textures);
+        p.metallic = m.metallic.clamp(0.0, 1.0);
+        p.roughness = m.roughness.clamp(0.0, 1.0);
+        p.normal_texture = material_texture(doc, m.normal_texture, false, &mut uploaded, &mut textures);
+        p.normal_scale = m.normal_scale;
+        p.occlusion_texture = material_texture(doc, m.occlusion_texture, false, &mut uploaded, &mut textures);
+        p.alpha_cutoff = if m.alpha_mode == gltf::AlphaMode::Mask { m.alpha_cutoff } else { 0.0 };
+        p.double_sided = m.double_sided;
+        p.unlit = m.unlit;
+        // emission past 1 (KHR_materials_emissive_strength) goes to the strength
+        let e = m.emissive;
+        let strength = e.x.max(e.y).max(e.z).max(1.0);
+        p.emissive = Color::from_f32(e.x / strength, e.y / strength, e.z / strength, 1.0);
+        p.emissive_strength = strength;
+        p.emissive_texture = material_texture(doc, m.emissive_texture, true, &mut uploaded, &mut textures);
+        if p.emissive_texture.is_some() && e.x == 0.0 && e.y == 0.0 && e.z == 0.0 {
+            p.emissive = Color::white();
+        }
+        out.push(p);
+    }
+    (out, textures)
+}
+
+/// The GPU texture a material's texture reference reads, uploaded the first time: an sRGB
+/// texture for colours (`srgb`), else as stored.
+fn material_texture(doc: &Document, r: Option<gltf::TextureRef>, srgb: bool, uploaded: &mut Vec<Option<Texture>>, textures: &mut Vec<Texture>) -> Option<Texture> {
+    let Some(r) = r else { return None };
+    if r.texture >= uploaded.len() {
+        return None;
+    }
+    if let Some(t) = uploaded[r.texture] {
+        return Some(t);
+    }
+    let image = doc.texture_image(r.texture)?;
+    let mut decoded = match Image::decode(image.bytes.as_slice()) {
+        Ok(i) => i,
+        Err(_) => return None,
+    };
+    // the mip levels would average in the colour of what is transparent
+    if decoded.has_alpha() {
+        decoded.fill_transparent(4);
+    }
+    let format = if srgb { gl::Format::Srgba8 } else { gl::Format::Rgba8 };
+    let t = Texture::new_2d(decoded.width, decoded.height, format, Some(decoded.pixels.as_slice()), true);
+    t.set_wrap(gl::Wrap::Repeat);
+    uploaded[r.texture] = Some(t);
+    textures.push(t);
+    Some(t)
+}
+
+impl PbrMaterial {
+    /// A material for each of `model`'s, in order, as [Renderer::draw_model] takes them:
+    /// [Model::materials].
+    pub fn from_model(model: &Model) -> Vec<PbrMaterial> {
+        model.materials.clone()
+    }
+}
+
+impl Renderer {
+    /// Draws each mesh of `model` lit, with the one of `materials` its material index picks
+    /// (the last for an index past them; [PbrMaterial::from_model] gives one each), placed by
+    /// `transform` after the model's own transform. Meshes with bone weights are skinned on
+    /// the GPU by the model's bone matrices, which [Pose::apply] works out. Call between
+    /// [Camera::begin] and [Camera::end], after [Renderer::prepare].
+    pub fn draw_model(&self, model: &Model, materials: [PbrMaterial], transform: Mat4) {
+        let all: Vec<usize> = (0..model.meshes.len()).collect();
+        self.draw_model_with(model, materials, transform, all.as_slice(), model.bone_matrices.as_slice(), false);
+    }
+
+    /// Draws the meshes `meshes` of `model` lit, skinned by `bones` (one matrix a bone) in
+    /// place of the model's own: one model drawn as several characters, each with its own
+    /// pose and some of the meshes.
+    pub fn draw_model_parts(&self, model: &Model, materials: [PbrMaterial], transform: Mat4, meshes: [usize], bones: [Mat4]) {
+        self.draw_model_with(model, materials, transform, meshes, bones, false);
+    }
+
+    /// Draws `model` into the shadow map as a caster, skinned as [Renderer::draw_model] draws
+    /// it; between [Renderer::begin_shadow] and [Renderer::end_shadow].
+    pub fn draw_shadow_model(&self, model: &Model, materials: [PbrMaterial], transform: Mat4) {
+        let all: Vec<usize> = (0..model.meshes.len()).collect();
+        self.draw_model_with(model, materials, transform, all.as_slice(), model.bone_matrices.as_slice(), true);
+    }
+
+    /// Draws the meshes `meshes` of `model` into the shadow map, skinned by `bones`.
+    pub fn draw_shadow_model_parts(&self, model: &Model, materials: [PbrMaterial], transform: Mat4, meshes: [usize], bones: [Mat4]) {
+        self.draw_model_with(model, materials, transform, meshes, bones, true);
+    }
+
+    fn draw_model_with(&self, model: &Model, materials: [PbrMaterial], transform: Mat4, meshes: [usize], bones: [Mat4], shadow: bool) {
+        if materials.is_empty() {
+            panic("draw_model needs a material");
+        }
+        let place = transform * model.transform;
+        let gpu = bones.len() > 0 && bones.len() <= MAX_BONES;
+        let mut flat: Vec<f32> = Vec::new();
+        if gpu {
+            for m in bones.iter() {
+                flat.extend_from_slice(m.to_cols_array().as_slice());
+            }
+        }
+        for k in meshes.iter() {
+            let i = *k;
+            if i >= model.meshes.len() {
+                continue;
+            }
+            let material = &materials[model.mesh_material[i].min(materials.len() - 1)];
+            let skin = gpu && model.mesh_skinned[i];
+            if shadow {
+                self.use_depth(material, place);
+            } else {
+                self.use_lit(material, place);
+            }
+            self.set_skin(material, shadow, if skin { Some(flat.as_slice()) } else { None });
+            begin_sides(material);
+            model.meshes[i].draw_raw();
+            end_sides(material);
+            if skin {
+                self.set_skin(material, shadow, None);
+            }
+        }
+    }
+}

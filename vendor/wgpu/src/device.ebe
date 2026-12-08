@@ -1,0 +1,429 @@
+use core::{alloc, keep_reachable, replace};
+use wgpu::sys;
+
+/// How many errors a device keeps for [Device::take_errors]. More are printed and counted.
+const KEPT: usize = 64;
+
+/// Where a device's callbacks put what they are told. It is never freed: an encoder or a
+/// queue can outlive every [Device] and still report through it.
+struct Sink {
+    errors: Vec<Error>,
+    count: u64,
+    quiet: bool,
+    lost: bool,
+    lost_message: String,
+}
+
+impl Sink {
+    fn new() -> *Sink {
+        unchecked {
+            let sink = alloc::<Sink>(1);
+            sink.write(Sink { errors: Vec::new(), count: 0, quiet: false, lost: false, lost_message: String::new() });
+            // only the C library's callbacks refer to it
+            keep_reachable(sink as *u8);
+            sink
+        }
+    }
+}
+
+fn on_uncaptured(_device: **sys::WGPUDeviceImpl, kind: i32, message: sys::WGPUStringView, sink: *u8, _other: *u8) {
+    let error = Error::of_type(kind, text(message));
+    unchecked {
+        let sink = sink as *Sink;
+        (*sink).count += 1;
+        if !(*sink).quiet {
+            eprintln("wgpu: {}", error.message());
+        }
+        if (*sink).errors.len() < KEPT {
+            (*sink).errors.push(error);
+        }
+    }
+}
+
+fn on_lost(_device: **sys::WGPUDeviceImpl, reason: i32, message: sys::WGPUStringView, sink: *u8, _other: *u8) {
+    if !is_loss(reason) {
+        return;
+    }
+    unchecked {
+        let sink = sink as *Sink;
+        (*sink).lost = true;
+        (*sink).lost_message = text(message);
+        if !(*sink).quiet {
+            eprintln("wgpu: the device is lost: {}", (*sink).lost_message);
+        }
+    }
+}
+
+/// wgpu calls back only for a device that failed, and gives every reason as `Destroyed`.
+#[cfg(not(arch = "wasm32"))]
+fn is_loss(_reason: i32) -> bool {
+    true
+}
+
+/// A browser calls back for a device that was destroyed on purpose or let go, too.
+#[cfg(arch = "wasm32")]
+fn is_loss(reason: i32) -> bool {
+    reason != DeviceLostReason::Destroyed as i32 && reason != DeviceLostReason::CallbackCancelled as i32
+}
+
+fn on_popped(status: i32, kind: i32, message: sys::WGPUStringView, at: *u8, _other: *u8) {
+    answered(at, status, kind, null::<u8>(), message);
+}
+
+/// What the end of an error scope answered: the error it held back, if any.
+fn scope_answer(answer: Option<Pending>) -> Option<Error> {
+    match answer {
+        None => Some(Error::Timeout(String::from("the end of an error scope was not answered"))),
+        Some(answer) => {
+            let Pending { done: _, status, kind, handle: _, message } = answer;
+            if status != PopErrorScopeStatus::Success as i32 {
+                Some(Error::Validation(String::from("an error scope was ended that was not begun")))
+            } else if kind == ErrorType::NoError as i32 {
+                None
+            } else {
+                Some(Error::of_type(kind, message))
+            }
+        }
+    }
+}
+
+fn on_work_done(status: i32, message: sys::WGPUStringView, at: *u8, _other: *u8) {
+    answered(at, status, 0, null::<u8>(), message);
+}
+
+/// An open connection to an adapter: it makes everything a program draws with. Made by
+/// [Adapter::request_device].
+pub struct Device {
+    raw: *sys::WGPUDeviceImpl,
+    sink: *Sink,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuDeviceRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Device {
+    fn clone(&self) -> Device {
+        unchecked {
+            sys::wgpuDeviceAddRef(self.raw);
+        }
+        Device { raw: self.raw, sink: self.sink }
+    }
+}
+
+impl Device {
+    /// The device's queue, which takes the commands and the data.
+    pub fn queue(&self) -> Queue {
+        Queue { raw: unchecked { sys::wgpuDeviceGetQueue(self.raw) } }
+    }
+
+    /// What this device can do at most: what it was asked for, not all its adapter can.
+    pub fn limits(&self) -> Limits {
+        unchecked {
+            let mut raw = sys::WGPULimits::init();
+            sys::wgpuDeviceGetLimits(self.raw, &mut raw as *sys::WGPULimits);
+            Limits::from_sys(raw)
+        }
+    }
+
+    /// Whether the device was made with the feature.
+    pub fn has_feature(&self, feature: FeatureName) -> bool {
+        unchecked { sys::wgpuDeviceHasFeature(self.raw, feature as i32) != 0 }
+    }
+
+    /// Whether the device was made with one of wgpu's own features. The desktop only.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn has_native_feature(&self, feature: NativeFeature) -> bool {
+        unchecked { sys::wgpuDeviceHasFeature(self.raw, feature as i32) != 0 }
+    }
+
+    /// Gives the device a pipeline cache made from `data`, what [Device::pipeline_cache_data]
+    /// gave in an earlier run (empty for a new cache); every pipeline made afterwards reads
+    /// and fills it, so a driver need not compile the same pipeline again in the next run.
+    /// Data of another GPU or driver is ignored and an empty cache made. Needs
+    /// [NativeFeature::PipelineCache] (Vulkan has it); false without it. The desktop and
+    /// phones only: this package's copy of wgpu-native adds it (`native/VENDORED.md`).
+    #[cfg(not(arch = "wasm32"))]
+    pub fn set_pipeline_cache(&self, data: [u8]) -> bool {
+        if !self.has_native_feature(NativeFeature::PipelineCache) {
+            return false;
+        }
+        unchecked { sys::wgpuDeviceSetPipelineCacheEbe(self.raw, data.ptr(), data.len()) != 0 }
+    }
+
+    /// What the device's pipeline cache holds now, to give [Device::set_pipeline_cache] in
+    /// the next run: empty without a cache.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn pipeline_cache_data(&self) -> Vec<u8> {
+        unchecked {
+            let len = sys::wgpuDevicePipelineCacheDataEbe(self.raw, null::<u8>(), 0);
+            let mut data: Vec<u8> = Vec::new();
+            if len == 0 {
+                return data;
+            }
+            data.resize(len, 0);
+            if sys::wgpuDevicePipelineCacheDataEbe(self.raw, data.as_ptr(), len) != len {
+                // it grew between the two calls: the first `len` bytes are no whole cache
+                return Vec::new();
+            }
+            data
+        }
+    }
+
+    /// The WebGPU features the device was made with.
+    pub fn features(&self) -> Vec<FeatureName> {
+        unchecked {
+            let mut raw = sys::WGPUSupportedFeatures::init();
+            sys::wgpuDeviceGetFeatures(self.raw, &mut raw as *sys::WGPUSupportedFeatures);
+            let found = features_of(raw);
+            sys::wgpuSupportedFeaturesFreeMembers(raw);
+            found
+        }
+    }
+
+    /// Lets the device finish what it can and call back for it: a mapped buffer becomes
+    /// ready here. With `wait` it first waits for all that was submitted. True when nothing
+    /// submitted is left. In a browser the work goes on by itself: this lets the page's
+    /// events run when `wait` is set, and is always true.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn poll(&self, wait: bool) -> bool {
+        unchecked { sys::wgpuDevicePoll(self.raw, flag(wait), null::<u64>()) != 0 }
+    }
+
+    /// Lets the device finish what it can and call back for it: a mapped buffer becomes
+    /// ready here. With `wait` it first waits for all that was submitted. True when nothing
+    /// submitted is left. In a browser the work goes on by itself: this lets the page's
+    /// events run when `wait` is set, and is always true.
+    #[cfg(arch = "wasm32")]
+    pub fn poll(&self, wait: bool) -> bool {
+        if wait {
+            turn(self.raw);
+        }
+        true
+    }
+
+    /// From here on, errors of this kind are held back for [Device::pop_error_scope]
+    /// instead of going to the device. Scopes nest.
+    pub fn push_error_scope(&self, filter: ErrorFilter) {
+        unchecked {
+            sys::wgpuDevicePushErrorScope(self.raw, filter as i32);
+        }
+    }
+
+    /// Ends the scope pushed last and gives the first error it held back, `None` when the
+    /// calls since were right. In a browser this waits for the answer by letting the page's
+    /// events run.
+    pub fn pop_error_scope(&self) -> Option<Error> {
+        let at = pending();
+        let asked = sys::WGPUPopErrorScopeCallbackInfo {
+            mode: CallbackMode::AllowSpontaneous as i32,
+            callback: on_popped,
+            userdata1: at as *u8,
+            ..sys::WGPUPopErrorScopeCallbackInfo::init()
+        };
+        unchecked {
+            sys::wgpuDevicePopErrorScope(self.raw, asked);
+        }
+        scope_answer(settle(at, self.raw))
+    }
+
+    /// Ends the `count` scopes pushed last and gives what each held back, in the order the
+    /// scopes were pushed. All of them are asked about before any answer is waited for, so
+    /// a browser lets the page's events run once for the lot: the way to hear about many
+    /// objects made one after another (a scope pushed before each, each made with an
+    /// `_unchecked` constructor) at the price of one wait.
+    pub fn pop_error_scopes(&self, count: usize) -> Vec<Option<Error>> {
+        let mut asked: Vec<*Pending> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let at = pending();
+            let info = sys::WGPUPopErrorScopeCallbackInfo {
+                mode: CallbackMode::AllowSpontaneous as i32,
+                callback: on_popped,
+                userdata1: at as *u8,
+                ..sys::WGPUPopErrorScopeCallbackInfo::init()
+            };
+            unchecked {
+                sys::wgpuDevicePopErrorScope(self.raw, info);
+            }
+            asked.push(at);
+        }
+        // the scope pushed last was ended first
+        let mut answers: Vec<Option<Error>> = Vec::with_capacity(count);
+        let mut i = count;
+        while i > 0 {
+            i -= 1;
+            answers.push(scope_answer(settle(asked[i], self.raw)));
+        }
+        answers
+    }
+
+    /// The errors no scope held back, oldest first, and forgets them. The device keeps the
+    /// first 64 between two calls.
+    pub fn take_errors(&self) -> Vec<Error> {
+        unchecked { replace(&mut (*self.sink).errors, Vec::new()) }
+    }
+
+    /// How many errors no scope held back since the device was made.
+    pub fn error_count(&self) -> u64 {
+        unchecked { (*self.sink).count }
+    }
+
+    /// Whether the device prints each error no scope held back on the standard error as it
+    /// comes. It does at first.
+    pub fn set_errors_printed(&self, printed: bool) {
+        unchecked {
+            (*self.sink).quiet = !printed;
+        }
+    }
+
+    /// Why the device is gone, `None` while it works. A lost device makes nothing more: a
+    /// program makes a new one of a new adapter.
+    pub fn lost(&self) -> Option<String> {
+        unchecked {
+            if (*self.sink).lost {
+                Some((*self.sink).lost_message.clone())
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Frees what the device holds now, and makes every later call with it or with what it
+    /// made an error.
+    pub fn destroy(&self) {
+        unchecked {
+            sys::wgpuDeviceDestroy(self.raw);
+        }
+    }
+
+    /// The device of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUDeviceImpl {
+        self.raw
+    }
+
+    /// Ends the validation scope a constructor began: the object, or the error with the
+    /// object given back.
+    fn checked(&self) -> Result<(), Error> {
+        match self.pop_error_scope() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Where a device takes its work: command buffers to run, and data for buffers and
+/// textures.
+pub struct Queue {
+    raw: *sys::WGPUQueueImpl,
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuQueueRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Queue {
+    fn clone(&self) -> Queue {
+        unchecked {
+            sys::wgpuQueueAddRef(self.raw);
+        }
+        Queue { raw: self.raw }
+    }
+}
+
+impl Queue {
+    /// Hands the commands of one buffer to the device to run.
+    pub fn submit(&self, commands: CommandBuffer) {
+        unchecked {
+            sys::wgpuQueueSubmit(self.raw, 1, &commands.raw as **sys::WGPUCommandBufferImpl);
+        }
+    }
+
+    /// Hands the commands of several buffers to the device to run, in their order.
+    pub fn submit_all(&self, commands: Vec<CommandBuffer>) {
+        let mut raws = Vec::with_capacity(commands.len());
+        for buffer in commands.iter() {
+            raws.push(buffer.raw);
+        }
+        unchecked {
+            sys::wgpuQueueSubmit(self.raw, raws.len(), raws.as_ptr());
+        }
+    }
+
+    /// Copies bytes into a buffer made with `BUFFER_USAGE_COPY_DST`, before the commands
+    /// submitted next. `offset` and the number of bytes are multiples of 4.
+    pub fn write_buffer(&self, buffer: &Buffer, offset: u64, data: [u8]) {
+        unchecked {
+            sys::wgpuQueueWriteBuffer(self.raw, buffer.raw, offset, data.ptr(), data.len());
+        }
+    }
+
+    /// Copies texels into a part of a texture made with `TEXTURE_USAGE_COPY_DST`. `layout`
+    /// says how the rows lie in `data`; `size` is the part written.
+    pub fn write_texture(&self, destination: &TexelCopyTextureInfo, data: [u8], layout: &TexelCopyBufferLayout, size: Extent3d) {
+        let to = destination.to_sys();
+        let rows = layout.to_sys();
+        let extent = size.to_sys();
+        unchecked {
+            sys::wgpuQueueWriteTexture(
+                self.raw,
+                &to as *sys::WGPUTexelCopyTextureInfo,
+                data.ptr(),
+                data.len(),
+                &rows as *sys::WGPUTexelCopyBufferLayout,
+                &extent as *sys::WGPUExtent3D,
+            );
+        }
+    }
+
+    /// Waits until the device has run all that was submitted so far. In a browser it waits
+    /// by letting the page's events run.
+    pub fn wait_idle(&self, device: &Device) -> Result<(), Error> {
+        let at = pending();
+        let asked = sys::WGPUQueueWorkDoneCallbackInfo {
+            mode: CallbackMode::AllowSpontaneous as i32,
+            callback: on_work_done,
+            userdata1: at as *u8,
+            ..sys::WGPUQueueWorkDoneCallbackInfo::init()
+        };
+        unchecked {
+            sys::wgpuQueueOnSubmittedWorkDone(self.raw, asked);
+        }
+        match settle(at, device.raw) {
+            None => Err(Error::Timeout(String::from("the queue did not say that its work is done"))),
+            Some(answer) => {
+                let Pending { done: _, status, kind: _, handle: _, message } = answer;
+                if status == QueueWorkDoneStatus::Success as i32 {
+                    Ok(())
+                } else {
+                    Err(Error::Internal(message))
+                }
+            }
+        }
+    }
+
+    /// How many nanoseconds one tick of a timestamp query is.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn timestamp_period(&self) -> f32 {
+        unchecked { sys::wgpuQueueGetTimestampPeriod(self.raw) }
+    }
+
+    /// How many nanoseconds one tick of a timestamp query is: a browser counts in
+    /// nanoseconds.
+    #[cfg(arch = "wasm32")]
+    pub fn timestamp_period(&self) -> f32 {
+        1.0
+    }
+
+    /// The queue of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUQueueImpl {
+        self.raw
+    }
+}

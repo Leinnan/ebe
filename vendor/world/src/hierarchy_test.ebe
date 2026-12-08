@@ -1,0 +1,206 @@
+// Tests of change ticks, removals, parents and children, and transform propagation.
+
+struct Spot {
+    x: f32,
+}
+
+struct Local {
+    offset: f32,
+}
+
+struct Global {
+    at: f32,
+}
+
+/// How many entities the watching system saw changed and added, run after run.
+struct Seen {
+    changed: Vec<usize>,
+    added: Vec<usize>,
+}
+
+fn watch(w: &mut World) {
+    let changed = Query::<Read<Spot>>::new().changed::<Spot>().count(w);
+    let added = Query::<Read<Spot>>::new().added::<Spot>().count(w);
+    let seen = w.resource_or_insert_with(|| Seen { changed: Vec::new(), added: Vec::new() });
+    seen.changed.push(changed);
+    seen.added.push(added);
+}
+
+/// Moves the entities whose position is below 1, once each.
+fn nudge(w: &mut World) {
+    Query::<Write<Spot>>::new().for_each(w, |_world, _entity, p| {
+        if p.x < 1.0 {
+            p.x += 1.0;
+        }
+    });
+}
+
+#[test]
+fn queries_see_what_changed_since_their_system_last_ran() {
+    let mut s = Schedule::new();
+    s.add("watch", watch);
+    s.add("nudge", nudge);
+    let mut w = World::new();
+    let entity = w.spawn();
+    w.insert(entity, Spot { x: 0.0 });
+    let entity = w.spawn();
+    w.insert(entity, Spot { x: 5.0 });
+    s.run(&mut w);
+    // both are new to the first run; the nudge after it changes one, seen on the second run
+    s.run(&mut w);
+    s.run(&mut w);
+    let entity = w.spawn();
+    w.insert(entity, Spot { x: 7.0 });
+    s.run(&mut w);
+    let seen = w.resource::<Seen>();
+    assert_eq(format("{:?}", seen.changed.as_slice()), "[2, 1, 0, 1]");
+    assert_eq(format("{:?}", seen.added.as_slice()), "[2, 0, 0, 1]");
+}
+
+#[test]
+fn a_mut_knows_whether_it_changed() {
+    let mut w = World::new();
+    let e = w.spawn();
+    w.insert(e, Spot { x: 0.0 });
+    w.begin_system(w.change_tick());
+    assert(!w.is_changed::<Spot>(e));
+    assert_eq(w.edit_component::<Spot, bool>(e, |p| -> bool { p.is_changed() }), Some(false));
+    w.edit_component::<Spot, ()>(e, |value| { value.x = 2.0; }).unwrap();
+    w.begin_system(w.change_tick() - 1);
+    assert(w.is_changed::<Spot>(e));
+    assert(!w.is_added::<Spot>(e));
+    w.edit_component::<Spot, ()>(e, |p| { p.bypass().x = 3.0; }).unwrap();
+    w.begin_system(w.change_tick());
+    assert(!w.is_changed::<Spot>(e));
+    assert_eq(w.component::<Spot>(e).unwrap().x, 3.0);
+}
+
+#[test]
+fn removals_are_read_with_a_cursor() {
+    let mut w = World::new();
+    let a = w.spawn();
+    w.insert(a, Spot { x: 0.0 });
+    let b = w.spawn();
+    w.insert(b, Spot { x: 1.0 });
+    let c = w.spawn();
+    w.insert(c, Spot { x: 2.0 });
+    let mut cursor = Cursor::new();
+    w.remove::<Spot>(a);
+    w.despawn(b);
+    let mut gone: Vec<Entity> = Vec::new();
+    for e in w.removed::<Spot>(&mut cursor) {
+        gone.push(*e);
+    }
+    assert_eq(gone.len(), 2);
+    assert(gone[0] == a && gone[1] == b);
+    assert_eq(w.removed::<Spot>(&mut cursor).count(), 0);
+    // kept for two updates, as messages are
+    w.update_messages();
+    w.remove::<Spot>(c);
+    let mut late = Cursor::new();
+    assert_eq(w.removed::<Spot>(&mut late).count(), 3);
+    w.update_messages();
+    w.update_messages();
+    assert_eq(w.removed::<Spot>(&mut late).count(), 0);
+}
+
+#[test]
+fn parents_and_children_stay_in_step() {
+    let mut w = World::new();
+    let root = w.spawn();
+    let a = w.spawn();
+    w.set_parent(a, root);
+    let b = w.spawn();
+    w.add_child(root, b);
+    assert_eq(w.children(root).len(), 2);
+    assert(w.parent(a).unwrap() == root);
+    assert(w.component::<ChildOf>(b).unwrap().parent() == root);
+    // moving a child takes it from its old parent
+    w.set_parent(b, a);
+    assert_eq(w.children(root).len(), 1);
+    assert(w.children(a)[0] == b);
+    assert(w.root(b) == root);
+    assert_eq(w.descendants(root).len(), 2);
+    // a parent that loses its last child loses its Children
+    w.remove_parent(b);
+    assert(!w.has::<Children>(a));
+    assert(w.parent(b).is_none());
+    assert(w.is_alive(b));
+}
+
+#[test(panics = "which is itself below it")]
+fn a_parent_cannot_go_below_its_child() {
+    let mut w = World::new();
+    let root = w.spawn();
+    let child = w.spawn();
+    w.set_parent(child, root);
+    w.set_parent(root, child);
+}
+
+#[test]
+fn despawning_a_parent_despawns_what_is_below_it() {
+    let mut w = World::new();
+    let keep = w.spawn();
+    let root = w.spawn();
+    w.set_parent(root, keep);
+    let child = w.spawn();
+    w.set_parent(child, root);
+    let grandchild = w.spawn();
+    w.set_parent(grandchild, child);
+    w.insert(grandchild, Name::new("hand"));
+    assert(w.despawn(root));
+    assert(!w.is_alive(child));
+    assert(!w.is_alive(grandchild));
+    assert_eq(w.count::<Name>(), 0);
+    // and the parent above forgets it
+    assert(w.is_alive(keep));
+    assert(!w.has::<Children>(keep));
+    assert_eq(w.len(), 1);
+}
+
+#[test]
+fn names_read_as_text() {
+    let name = Name::new("Wojmił");
+    assert_eq(name.as_str(), "Wojmił");
+    assert_eq(format("{}", name), "Wojmił");
+}
+
+fn to_global(local: &Local) -> Global {
+    Global { at: local.offset }
+}
+
+fn compose(parent: &Global, local: &Local) -> Global {
+    Global { at: parent.at + local.offset }
+}
+
+#[test]
+fn transforms_are_carried_down_to_children() {
+    let mut w = World::new();
+    let root = w.spawn();
+    w.insert(root, Local { offset: 10.0 });
+    let arm = w.spawn();
+    w.insert(arm, Local { offset: 2.0 });
+    w.set_parent(arm, root);
+    let hand = w.spawn();
+    w.insert(hand, Local { offset: 0.5 });
+    w.set_parent(hand, arm);
+    // a child without a Local stops the walk down its branch
+    let marker = w.spawn();
+    w.set_parent(marker, root);
+    let below_marker = w.spawn();
+    w.insert(below_marker, Local { offset: 1.0 });
+    w.set_parent(below_marker, marker);
+    let lone = w.spawn();
+    w.insert(lone, Local { offset: -3.0 });
+    propagate::<Local, Global>(&mut w, to_global, compose);
+    assert_eq(w.component::<Global>(root).unwrap().at, 10.0);
+    assert_eq(w.component::<Global>(arm).unwrap().at, 12.0);
+    assert_eq(w.component::<Global>(hand).unwrap().at, 12.5);
+    assert_eq(w.component::<Global>(lone).unwrap().at, -3.0);
+    assert(!w.has::<Global>(marker));
+    assert(!w.has::<Global>(below_marker));
+    // moving the root moves everything below it on the next propagation
+    w.edit_component::<Local, ()>(root, |value| { value.offset = 0.0; }).unwrap();
+    propagate::<Local, Global>(&mut w, to_global, compose);
+    assert_eq(w.component::<Global>(hand).unwrap().at, 2.5);
+}

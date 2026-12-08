@@ -122,6 +122,9 @@ pub struct Env {
     file_scopes: Vec<Option<Arc<PackageScope>>>,
     /// All package paths that exist in the workspace (resolved or not).
     pub(super) packages: BTreeSet<String>,
+    /// The project's own name (`[package] name`), which its own sources may put before a
+    /// path of theirs as code that depends on it does: `use imgui::sys;` inside imgui.
+    self_name: Option<String>,
     /// The impls of each trait, by the head of the type they are for.
     impl_index: HashMap<(DefId, HeadKey), Vec<ImplId>>,
     /// For each owner, the owners whose impls its code sees: itself, what it depends on
@@ -175,6 +178,7 @@ impl Env {
             file_pkg: HashMap::new(),
             file_scopes: Vec::new(),
             packages,
+            self_name: None,
             impl_index: HashMap::new(),
             owners: HashMap::new(),
             cycles: Vec::new(),
@@ -331,6 +335,12 @@ impl Env {
         let scope = self.file_scope(id.file)?;
         scope.fns.get(&id).or_else(|| scope.statics.get(&id).map(|s| &s.init))
     }
+    /// The note of a `#[deprecated]` definition (empty when it gives none), or `None` when
+    /// the definition is not deprecated.
+    pub fn deprecated(&self, id: DefId) -> Option<&str> {
+        read(|| Read::Deprecated(id));
+        self.file_scope(id.file)?.deprecated.get(&id).map(String::as_str)
+    }
     pub fn static_sig(&self, id: DefId) -> Option<&StaticSig> {
         read(|| Read::Static(id));
         self.file_scope(id.file)?.statics.get(&id)
@@ -338,6 +348,11 @@ impl Env {
     pub fn const_sig(&self, id: DefId) -> Option<&ConstSig> {
         read(|| Read::Constant(id));
         self.file_scope(id.file)?.consts.get(&id)
+    }
+    /// The type alias `id` names, if it is one.
+    pub fn alias(&self, id: DefId) -> Option<&AliasSig> {
+        read(|| Read::Alias(id));
+        self.file_scope(id.file)?.aliases.get(&id)
     }
     pub fn trait_def(&self, id: DefId) -> Option<&TraitDef> {
         read(|| Read::Trait(id));
@@ -529,6 +544,22 @@ impl Env {
         self.packages.contains(pkg)
     }
 
+    /// Lets the project's own sources name their root package `name`, unless a package of
+    /// the workspace already has that name.
+    pub fn set_self_name(&mut self, name: Option<String>) {
+        self.self_name = name.filter(|n| !n.is_empty() && !self.packages.contains(n.as_str()));
+        // part of the package list's fingerprint, which `Read::SelfName` is checked by
+        let mut hasher = blake3::Hasher::new();
+        let _ = postcard::to_io(&self.packages, &mut hasher);
+        let _ = postcard::to_io(&self.self_name, &mut hasher);
+        self.packages_hash = *hasher.finalize().as_bytes();
+    }
+
+    pub(super) fn self_name(&self) -> Option<&str> {
+        read(|| Read::SelfName);
+        self.self_name.as_deref()
+    }
+
     pub(super) fn package_prefix_len(&self, path: &[String]) -> usize {
         (1..=path.len())
             .rev()
@@ -590,6 +621,7 @@ impl Env {
             Read::Type(pkg, name) => add(hash, self.named(pkg, name, true)),
             Read::Value(pkg, name) => add(hash, self.named(pkg, name, false)),
             Read::PackageExists(pkg) => add(hash, self.has_package(pkg)),
+            Read::SelfName => add(hash, self.self_name.as_deref()),
             Read::ScopeExists(pkg) => add(hash, self.has_scope(pkg)),
             Read::Scope(pkg) => add(hash, self.scopes.get(pkg).map(Arc::as_ref)),
             Read::Scopes => add(hash, self.scopes.iter().map(|(k, v)| (k, v.as_ref())).collect::<BTreeMap<_, _>>()),
@@ -607,6 +639,8 @@ impl Env {
             Read::Impls(trait_id, head, viewer) => add(hash, self.visible_impls(*trait_id, head, viewer)),
             Read::FileImpls(file) => add(hash, self.impls_in(*file)),
             Read::MethodTraits(file, name) => add(hash, self.traits_with_method(*file, name)),
+            Read::Alias(id) => add(hash, self.alias(*id)),
+            Read::Deprecated(id) => add(hash, self.deprecated(*id)),
         }
     }
 

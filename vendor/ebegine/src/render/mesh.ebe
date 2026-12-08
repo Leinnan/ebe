@@ -1,0 +1,719 @@
+//! Meshes: [MeshBuilder] collects vertices and triangles in code, [Mesh] is a built mesh on
+//! the GPU, and [DynamicMesh] is one whose shape changes from frame to frame.
+//!
+//! Every mesh has the same vertex, so every material can draw every mesh: a position, a
+//! normal, texture coordinates, a colour, a tangent and a second set of texture
+//! coordinates, [VERTEX_SIZE] bytes in all. What a mesh has no use for costs a few bytes
+//! and is there for a material to read as it likes: a batch of sprites keeps a value for
+//! each sprite in the second texture coordinates.
+
+use core::Cell;
+use core::math3d::{Aabb3, Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Buffer, BufferDesc, BufferKind, Gpu, VertexAttr, VertexFormat};
+use gfx_core::{Color, Rect};
+
+/// The size of a vertex in bytes: a position (12), a normal (12), texture coordinates (8),
+/// a colour (4), a tangent (16) and second texture coordinates (8).
+pub const VERTEX_SIZE: u32 = 60;
+
+/// How many 32-bit words a packed vertex is.
+pub const VERTEX_WORDS: usize = 15;
+
+/// The attributes of a vertex, at locations 0 to 5 of a shader: `position: vec3f`,
+/// `normal: vec3f`, `uv: vec2f`, `color: vec4f` (bytes, read as 0 to 1), `tangent: vec4f`
+/// and `uv1: vec2f`.
+pub fn vertex_attrs() -> [VertexAttr; 6] {
+    [
+        VertexAttr::new(0, VertexFormat::F32x3, 0),
+        VertexAttr::new(1, VertexFormat::F32x3, 12),
+        VertexAttr::new(2, VertexFormat::F32x2, 24),
+        VertexAttr::new(3, VertexFormat::U8x4Norm, 32),
+        VertexAttr::new(4, VertexFormat::F32x4, 36),
+        VertexAttr::new(5, VertexFormat::F32x2, 52),
+    ]
+}
+
+/// How many bones of a skin bend a mesh on the Baseline tier ([DrawList::skin]).
+pub const MAX_BONES: usize = 128;
+
+/// The size in bytes of what a skinned mesh keeps for a vertex beside the vertex itself:
+/// four bones (8) and how much each moves it (16).
+pub const SKIN_SIZE: u32 = 24;
+
+/// The attributes of a skinned vertex, at locations 11 and 12 of a shader:
+/// `joints: vec4<u32>` and `weights: vec4f`.
+pub fn skin_attrs() -> [VertexAttr; 2] {
+    [VertexAttr::new(11, VertexFormat::U16x4, 0), VertexAttr::new(12, VertexFormat::F32x4, 8)]
+}
+
+/// The number the next mesh gets ([Mesh::id]).
+#[thread_local]
+static NEXT_MESH: Cell<u64> = Cell::new(1);
+
+fn next_mesh_id() -> u64 {
+    let id = NEXT_MESH.get();
+    NEXT_MESH.set(id + 1);
+    id
+}
+
+/// A colour as the four bytes of a vertex, red in the lowest.
+pub fn color_word(color: Color) -> u32 {
+    (color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16) | ((color.a as u32) << 24)
+}
+
+/// Vertices (position, normal, texture coordinates and colour, and optionally a second set
+/// of texture coordinates, tangents and bone weights) and triangles of three vertex indices
+/// each, counterclockwise seen from the front.
+pub struct MeshBuilder {
+    /// The vertex positions.
+    pub positions: Vec<Vec3>,
+    /// A normal for each vertex; zero until set or computed by
+    /// [MeshBuilder::compute_normals].
+    pub normals: Vec<Vec3>,
+    /// Texture coordinates for each vertex.
+    pub uvs: Vec<Vec2>,
+    /// A colour for each vertex, white unless given.
+    pub colors: Vec<Color>,
+    /// Three indices a triangle.
+    pub indices: Vec<u32>,
+    /// A second set of texture coordinates: one for each vertex, or none, and then the
+    /// built mesh has the first set there too.
+    pub uvs1: Vec<Vec2>,
+    /// Tangents, `w` the handedness: one for each vertex, or none. Worked out by
+    /// [MeshBuilder::build] when [MeshBuilder::use_tangents] is set and they are not given.
+    pub tangents: Vec<Vec4>,
+    /// Four bone indices a vertex for skinning, or none.
+    pub joints: Vec<[u16; 4]>,
+    /// Four bone weights a vertex, beside [MeshBuilder::joints].
+    pub weights: Vec<Vec4>,
+    /// Whether the built mesh gets tangents worked out from its texture coordinates, for
+    /// normal maps.
+    pub use_tangents: bool,
+    /// Shapes the mesh is moved towards ([MeshBuilder::morph_target]): with them the built mesh
+    /// is one [DrawList::draw_morphed] moves.
+    pub morphs: Vec<MorphShape>,
+}
+
+/// A shape a mesh is moved towards, by the weight a draw gives it: how far each vertex
+/// moves, and how its normal turns, with all of it. One of each a vertex, or none.
+pub struct MorphShape {
+    /// How far each vertex moves at the full weight: one a vertex, or none.
+    pub positions: Vec<Vec3>,
+    /// How each vertex's normal turns at the full weight: one a vertex, or none.
+    pub normals: Vec<Vec3>,
+}
+
+impl MeshBuilder {
+    /// No vertices and no triangles.
+    pub fn new() -> MeshBuilder {
+        MeshBuilder { positions: Vec::new(), normals: Vec::new(), uvs: Vec::new(), colors: Vec::new(), indices: Vec::new(), uvs1: Vec::new(), tangents: Vec::new(), joints: Vec::new(), weights: Vec::new(), use_tangents: false, morphs: Vec::new() }
+    }
+
+    /// How many vertices it has.
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// How many triangles it has.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Whether it has no triangles.
+    pub fn is_empty(&self) -> bool {
+        self.indices.len() == 0
+    }
+
+    /// Forgets every vertex and triangle, keeping the room they took.
+    pub fn clear(&mut self) {
+        self.positions.clear();
+        self.normals.clear();
+        self.uvs.clear();
+        self.colors.clear();
+        self.indices.clear();
+        self.uvs1.clear();
+        self.tangents.clear();
+        self.joints.clear();
+        self.weights.clear();
+        self.morphs.clear();
+    }
+
+    /// Adds a shape the mesh is moved towards: how far each vertex moves with all of it, and
+    /// how its normal turns (none, or one for each vertex). A face that smiles, a door
+    /// that bulges. The built mesh is moved only on [Tier::High].
+    pub fn morph_target(&mut self, positions: [Vec3], normals: [Vec3]) {
+        let mut shape = MorphShape { positions: Vec::with_capacity(positions.len()), normals: Vec::with_capacity(normals.len()) };
+        shape.positions.extend_from_slice(positions);
+        shape.normals.extend_from_slice(normals);
+        self.morphs.push(shape);
+    }
+
+    // the morph targets as the GPU reads them: for each target and vertex, how far it moves
+    // and how its normal turns, a vector of four each
+    fn packed_morphs(&self) -> Vec<f32> {
+        let n = self.positions.len();
+        let mut numbers: Vec<f32> = Vec::with_capacity(self.morphs.len() * n * 8);
+        for shape in self.morphs.iter() {
+            for v in 0..n {
+                let p = if v < shape.positions.len() { shape.positions[v] } else { Vec3::ZERO };
+                let q = if v < shape.normals.len() { shape.normals[v] } else { Vec3::ZERO };
+                numbers.extend_from_slice([p.x, p.y, p.z, 0.0, q.x, q.y, q.z, 0.0].as_slice());
+            }
+        }
+        numbers
+    }
+
+    /// Adds a vertex and gives its index.
+    pub fn vertex(&mut self, position: Vec3, normal: Vec3, uv: Vec2) -> u32 {
+        self.positions.push(position);
+        self.normals.push(normal);
+        self.uvs.push(uv);
+        self.colors.push(Color::white());
+        (self.positions.len() - 1) as u32
+    }
+
+    /// Adds a vertex with a colour and gives its index.
+    pub fn vertex_colored(&mut self, position: Vec3, normal: Vec3, uv: Vec2, color: Color) -> u32 {
+        let i = self.vertex(position, normal, uv);
+        self.colors[i as usize] = color;
+        i
+    }
+
+    /// Gives vertex `index` its second texture coordinates. The other vertices that have
+    /// none get their first ones there.
+    pub fn set_uv1(&mut self, index: u32, uv1: Vec2) {
+        while self.uvs1.len() < self.uvs.len() {
+            self.uvs1.push(self.uvs[self.uvs1.len()]);
+        }
+        if (index as usize) < self.uvs1.len() {
+            self.uvs1[index as usize] = uv1;
+        }
+    }
+
+    /// Adds the triangle of vertices `a`, `b` and `c`, counterclockwise seen from the front.
+    pub fn triangle(&mut self, a: u32, b: u32, c: u32) {
+        self.indices.push(a);
+        self.indices.push(b);
+        self.indices.push(c);
+    }
+
+    /// Adds the quad of vertices `a`, `b`, `c` and `d`, counterclockwise seen from the front,
+    /// as two triangles.
+    pub fn quad(&mut self, a: u32, b: u32, c: u32, d: u32) {
+        self.triangle(a, b, c);
+        self.triangle(a, c, d);
+    }
+
+    /// Adds a flat quad of four new vertices: its corners counterclockwise seen from the
+    /// front, the top left, the bottom left, the bottom right and the top right of `uv`, a
+    /// part of a texture in texture coordinates. The normal is the quad's own.
+    pub fn quad_of(&mut self, corners: [Vec3; 4], uv: Rect, color: Color) {
+        let normal = (corners[1] - corners[0]).cross(corners[3] - corners[0]).normalize_or_zero();
+        let a = self.vertex_colored(corners[0], normal, Vec2::new(uv.x, uv.y), color);
+        let b = self.vertex_colored(corners[1], normal, Vec2::new(uv.x, uv.y + uv.height), color);
+        let c = self.vertex_colored(corners[2], normal, Vec2::new(uv.x + uv.width, uv.y + uv.height), color);
+        let d = self.vertex_colored(corners[3], normal, Vec2::new(uv.x + uv.width, uv.y), color);
+        self.quad(a, b, c, d);
+    }
+
+    /// Adds a grid of `columns` by `rows` quads over `size` in X and Z, centred on the
+    /// origin, with heights from `height(x, z)` and texture coordinates from 0 to 1 across it.
+    /// Normals are computed from the heights.
+    pub fn grid(&mut self, size: Vec2, columns: u32, rows: u32, height: |f32, f32| -> f32) {
+        let first = self.positions.len() as u32;
+        for row in 0..rows + 1 {
+            for col in 0..columns + 1 {
+                let u = col as f32 / columns as f32;
+                let v = row as f32 / rows as f32;
+                let x = (u - 0.5) * size.x;
+                let z = (v - 0.5) * size.y;
+                self.vertex(Vec3::new(x, height(x, z), z), Vec3::ZERO, Vec2::new(u, v));
+            }
+        }
+        let stride = columns + 1;
+        for row in 0..rows {
+            for col in 0..columns {
+                let a = first + row * stride + col;
+                // counterclockwise seen from above (+Y), as Z grows towards the viewer
+                self.quad(a, a + stride, a + stride + 1, a + 1);
+            }
+        }
+        self.compute_normals_from(first as usize);
+    }
+
+    /// Adds a flat square of `size` in X and Z, centred on `center`, facing up.
+    pub fn plane(&mut self, center: Vec3, size: Vec2) {
+        let (hx, hz) = (size.x * 0.5, size.y * 0.5);
+        let a = self.vertex(center + Vec3::new(-hx, 0.0, -hz), Vec3::Y, Vec2::new(0.0, 0.0));
+        let b = self.vertex(center + Vec3::new(-hx, 0.0, hz), Vec3::Y, Vec2::new(0.0, 1.0));
+        let c = self.vertex(center + Vec3::new(hx, 0.0, hz), Vec3::Y, Vec2::new(1.0, 1.0));
+        let d = self.vertex(center + Vec3::new(hx, 0.0, -hz), Vec3::Y, Vec2::new(1.0, 0.0));
+        self.quad(a, b, c, d);
+    }
+
+    /// Adds a box of `size` centred on `center`, each face with its own vertices, normals and
+    /// texture coordinates from 0 to 1.
+    pub fn cuboid(&mut self, center: Vec3, size: Vec3) {
+        let h = size * 0.5;
+        let axes = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+        for n in axes.as_slice().iter() {
+            let n = *n;
+            // two axes along the face, so that u x v is the normal
+            let u = if n.y.abs() > 0.5 { Vec3::X } else { Vec3::Y.cross(n) };
+            let v = n.cross(u);
+            let c = center + n * h;
+            let (du, dv) = (u * h, v * h);
+            let a = self.vertex(c - du - dv, n, Vec2::new(0.0, 1.0));
+            let b = self.vertex(c + du - dv, n, Vec2::new(1.0, 1.0));
+            let cc = self.vertex(c + du + dv, n, Vec2::new(1.0, 0.0));
+            let d = self.vertex(c - du + dv, n, Vec2::new(0.0, 0.0));
+            self.quad(a, b, cc, d);
+        }
+    }
+
+    /// Adds a sphere of `radius` centred on `center`, of `rings` bands from pole to pole and
+    /// `segments` around.
+    pub fn sphere(&mut self, center: Vec3, radius: f32, rings: u32, segments: u32) {
+        let first = self.positions.len() as u32;
+        for ring in 0..rings + 1 {
+            let v = ring as f32 / rings as f32;
+            let theta = v * f32::PI;
+            for seg in 0..segments + 1 {
+                let u = seg as f32 / segments as f32;
+                let phi = u * f32::PI * 2.0;
+                let n = Vec3::new(theta.sin() * phi.cos(), theta.cos(), -theta.sin() * phi.sin());
+                self.vertex(center + n * radius, n, Vec2::new(u, v));
+            }
+        }
+        let stride = segments + 1;
+        for ring in 0..rings {
+            for seg in 0..segments {
+                let a = first + ring * stride + seg;
+                self.quad(a, a + stride, a + stride + 1, a + 1);
+            }
+        }
+    }
+
+    /// Adds a cylinder from `from` to `to`, of `radius` and `segments` sides, with its ends
+    /// closed.
+    pub fn cylinder(&mut self, from: Vec3, to: Vec3, radius: f32, segments: u32) {
+        let axis = (to - from).normalize_or_zero();
+        let side = if axis.y.abs() > 0.99 { Vec3::X } else { Vec3::Y.cross(axis).normalize_or_zero() };
+        let other = axis.cross(side);
+        let first = self.positions.len() as u32;
+        for seg in 0..segments + 1 {
+            let u = seg as f32 / segments as f32;
+            let angle = u * f32::PI * 2.0;
+            let n = side * angle.cos() + other * angle.sin();
+            self.vertex(from + n * radius, n, Vec2::new(u, 1.0));
+            self.vertex(to + n * radius, n, Vec2::new(u, 0.0));
+        }
+        for seg in 0..segments {
+            let a = first + seg * 2;
+            self.quad(a, a + 2, a + 3, a + 1);
+        }
+        // the ends: a fan each, with vertices of their own for the flat normals
+        let ends = [(from, axis * -1.0), (to, axis)];
+        for end in ends.as_slice().iter() {
+            let (center, n) = *end;
+            let middle = self.vertex(center, n, Vec2::new(0.5, 0.5));
+            let rim = self.positions.len() as u32;
+            for seg in 0..segments + 1 {
+                let angle = seg as f32 / segments as f32 * f32::PI * 2.0;
+                let (c, s) = (angle.cos(), angle.sin());
+                self.vertex(center + (side * c + other * s) * radius, n, Vec2::new(0.5 + c * 0.5, 0.5 + s * 0.5));
+            }
+            for seg in 0..segments {
+                if n.dot(axis) > 0.0 {
+                    self.triangle(middle, rim + seg, rim + seg + 1);
+                } else {
+                    self.triangle(middle, rim + seg + 1, rim + seg);
+                }
+            }
+        }
+    }
+
+    /// Adds every vertex and triangle of `other`, placed by `transform`.
+    pub fn append(&mut self, other: &MeshBuilder, transform: Mat4) {
+        let first = self.positions.len() as u32;
+        let normal_matrix = transform.inverse().transpose();
+        let with_uv1 = self.uvs1.len() > 0 || other.uvs1.len() > 0;
+        if with_uv1 {
+            while self.uvs1.len() < self.uvs.len() {
+                self.uvs1.push(self.uvs[self.uvs1.len()]);
+            }
+        }
+        for i in 0..other.positions.len() {
+            self.positions.push(transform.transform_point3(other.positions[i]));
+            self.normals.push(normal_matrix.transform_vector3(other.normals[i]).normalize_or_zero());
+            self.uvs.push(other.uvs[i]);
+            self.colors.push(other.colors[i]);
+            if with_uv1 {
+                self.uvs1.push(if i < other.uvs1.len() { other.uvs1[i] } else { other.uvs[i] });
+            }
+            if i < other.tangents.len() {
+                let t = other.tangents[i];
+                let d = transform.transform_vector3(Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
+                self.tangents.push(Vec4::new(d.x, d.y, d.z, t.w));
+            }
+            if i < other.joints.len() && i < other.weights.len() {
+                self.joints.push(other.joints[i]);
+                self.weights.push(other.weights[i]);
+            }
+        }
+        for i in other.indices.iter() {
+            self.indices.push(first + *i);
+        }
+        self.use_tangents = self.use_tangents || other.use_tangents;
+    }
+
+    /// Sets every normal to the average of the faces around its vertex, weighted by their
+    /// area: smooth shading where triangles share vertices.
+    pub fn compute_normals(&mut self) {
+        self.compute_normals_from(0);
+    }
+
+    fn compute_normals_from(&mut self, first: usize) {
+        for i in first..self.normals.len() {
+            self.normals[i] = Vec3::ZERO;
+        }
+        let mut t = 0;
+        while t + 2 < self.indices.len() {
+            let (a, b, c) = (self.indices[t] as usize, self.indices[t + 1] as usize, self.indices[t + 2] as usize);
+            t += 3;
+            if a < first && b < first && c < first {
+                continue;
+            }
+            // the cross product's length is twice the area: bigger faces count for more
+            let n = (self.positions[b] - self.positions[a]).cross(self.positions[c] - self.positions[a]);
+            self.normals[a] = self.normals[a] + n;
+            self.normals[b] = self.normals[b] + n;
+            self.normals[c] = self.normals[c] + n;
+        }
+        for i in first..self.normals.len() {
+            self.normals[i] = self.normals[i].normalize_or_zero();
+        }
+    }
+
+    /// The smallest box around the vertices, or `None` for none.
+    pub fn bounds(&self) -> Option<Aabb3> {
+        Aabb3::from_points(self.positions.as_slice())
+    }
+
+    /// Works out a tangent for each vertex from the texture coordinates, its `w` the
+    /// handedness, as normal maps need; [MeshBuilder::build] does it when
+    /// [MeshBuilder::use_tangents] is set and none were given.
+    pub fn compute_tangents(&mut self) {
+        self.tangents = self.tangents_from_uvs();
+    }
+
+    fn tangents_from_uvs(&self) -> Vec<Vec4> {
+        let n = self.positions.len();
+        let mut tan: Vec<Vec3> = Vec::with_capacity(n);
+        let mut bit: Vec<Vec3> = Vec::with_capacity(n);
+        for _ in 0..n {
+            tan.push(Vec3::ZERO);
+            bit.push(Vec3::ZERO);
+        }
+        let mut t = 0;
+        while t + 2 < self.indices.len() {
+            let (a, b, c) = (self.indices[t] as usize, self.indices[t + 1] as usize, self.indices[t + 2] as usize);
+            t += 3;
+            let (e1, e2) = (self.positions[b] - self.positions[a], self.positions[c] - self.positions[a]);
+            let (d1, d2) = (self.uvs[b] - self.uvs[a], self.uvs[c] - self.uvs[a]);
+            let det = d1.x * d2.y - d2.x * d1.y;
+            let r = if det.abs() < 1e-12 { 1.0 } else { 1.0 / det };
+            let sdir = (e1 * d2.y - e2 * d1.y) * r;
+            let tdir = (e2 * d1.x - e1 * d2.x) * r;
+            let corners = [a, b, c];
+            for v in corners.as_slice().iter() {
+                tan[*v] = tan[*v] + sdir;
+                bit[*v] = bit[*v] + tdir;
+            }
+        }
+        let mut out: Vec<Vec4> = Vec::with_capacity(n);
+        for i in 0..n {
+            let nm = self.normals[i];
+            let tg = (tan[i] - nm * nm.dot(tan[i])).normalize_or_zero();
+            let w = if nm.cross(tg).dot(bit[i]) < 0.0 { -1.0 } else { 1.0 };
+            out.push(Vec4::new(tg.x, tg.y, tg.z, w));
+        }
+        out
+    }
+
+    /// The vertices as the GPU reads them: [VERTEX_WORDS] words each, floats as their bits.
+    /// A vertex without a tangent has `(1, 0, 0, 1)` there, and one without second texture
+    /// coordinates its first ones.
+    pub fn packed_vertices(&self) -> Vec<u32> {
+        let n = self.positions.len();
+        let worked_out = if self.use_tangents && self.tangents.len() != n { self.tangents_from_uvs() } else { Vec::new() };
+        let mut out: Vec<u32> = Vec::with_capacity(n * VERTEX_WORDS);
+        for i in 0..n {
+            let (p, nm, uv) = (self.positions[i], self.normals[i], self.uvs[i]);
+            let tangent = if self.tangents.len() == n {
+                self.tangents[i]
+            } else if worked_out.len() == n {
+                worked_out[i]
+            } else {
+                Vec4::new(1.0, 0.0, 0.0, 1.0)
+            };
+            let uv1 = if i < self.uvs1.len() { self.uvs1[i] } else { uv };
+            out.push(p.x.to_bits());
+            out.push(p.y.to_bits());
+            out.push(p.z.to_bits());
+            out.push(nm.x.to_bits());
+            out.push(nm.y.to_bits());
+            out.push(nm.z.to_bits());
+            out.push(uv.x.to_bits());
+            out.push(uv.y.to_bits());
+            out.push(color_word(self.colors[i]));
+            out.push(tangent.x.to_bits());
+            out.push(tangent.y.to_bits());
+            out.push(tangent.z.to_bits());
+            out.push(tangent.w.to_bits());
+            out.push(uv1.x.to_bits());
+            out.push(uv1.y.to_bits());
+        }
+        out
+    }
+
+    /// The bones and weights of the vertices as a skinned [Mesh] keeps them, six words a
+    /// vertex ([SKIN_SIZE] bytes): four bones of 16 bits, then four weights. Empty unless
+    /// every vertex has both.
+    pub fn packed_skin(&self) -> Vec<u32> {
+        let n = self.positions.len();
+        let mut out: Vec<u32> = Vec::new();
+        if n == 0 || self.joints.len() != n || self.weights.len() != n {
+            return out;
+        }
+        for i in 0..n {
+            let (j, w) = (self.joints[i], self.weights[i]);
+            out.push(j[0] as u32 | ((j[1] as u32) << 16));
+            out.push(j[2] as u32 | ((j[3] as u32) << 16));
+            out.push(w.x.to_bits());
+            out.push(w.y.to_bits());
+            out.push(w.z.to_bits());
+            out.push(w.w.to_bits());
+        }
+        out
+    }
+
+    /// Builds the mesh on the GPU. `label` names it in error messages and GPU debuggers.
+    /// With bones and weights for every vertex ([MeshBuilder::joints],
+    /// [MeshBuilder::weights]) the mesh is one a skin can bend ([DrawList::draw_skinned]).
+    pub fn build(&self, gpu: &Gpu, label: str) -> Mesh {
+        let bounds = match self.bounds() {
+            Some(b) => b,
+            None => Aabb3::new(Vec3::ZERO, Vec3::ZERO),
+        };
+        let skin = self.packed_skin();
+        let mesh = if skin.len() > 0 { Mesh::from_packed_skinned(gpu, label, self.packed_vertices().as_slice(), self.indices.as_slice(), bounds, skin.as_slice()) } else { Mesh::from_packed(gpu, label, self.packed_vertices().as_slice(), self.indices.as_slice(), bounds) };
+        if self.morphs.len() == 0 || self.positions.len() == 0 {
+            return mesh;
+        }
+        // what it may be moved to: the box grown by the farthest any target moves a vertex
+        let mut reach = 0.0f32;
+        for shape in self.morphs.iter() {
+            for p in shape.positions.iter() {
+                reach = reach.max(p.abs().max_element());
+            }
+        }
+        let grown = Aabb3::from_center_half_size(bounds.center(), bounds.half_size() + Vec3::new(reach, reach, reach));
+        let deltas = self.packed_morphs();
+        let morph = gpu.buffer_of(&BufferDesc::storage(label, deltas.len() as u64 * 4));
+        gpu.write_buffer(&morph, 0, gpu::bytes_of(deltas.as_slice()));
+        Mesh { morph: Some(morph), morph_targets: self.morphs.len() as u32, bounds: grown, ..mesh }
+    }
+}
+
+impl Default for MeshBuilder {
+    fn default() -> MeshBuilder {
+        MeshBuilder::new()
+    }
+}
+
+/// A mesh on the GPU with the box around it. Copies of one (`mesh.clone()`) are the same
+/// mesh, and its memory is freed with the last of them.
+pub struct Mesh {
+    id: u64,
+    vertices: Buffer,
+    indices: Buffer,
+    index_count: u32,
+    vertex_count: u32,
+    bounds: Aabb3,
+    // the bones and weights of each vertex, for a mesh that a skin bends
+    skin: Option<Buffer>,
+    // how far each vertex moves with each of its morph targets, and how many it has
+    morph: Option<Buffer>,
+    morph_targets: u32,
+    // whether its buffers keep what they were made with: not a [DynamicMesh]'s
+    fixed: bool,
+}
+
+impl Mesh {
+    /// A mesh of vertices already packed ([MeshBuilder::packed_vertices]) and their
+    /// triangles, with the box around them.
+    pub fn from_packed(gpu: &Gpu, label: str, vertices: [u32], indices: [u32], bounds: Aabb3) -> Mesh {
+        // a buffer cannot be empty: an empty mesh has room for a vertex and a triangle
+        let vertex_buffer = if vertices.len() == 0 { gpu.buffer(label, BufferKind::Vertex, VERTEX_SIZE as u64) } else { gpu.buffer_with(label, BufferKind::Vertex, gpu::bytes_of(vertices)) };
+        let index_buffer = if indices.len() == 0 { gpu.buffer(label, BufferKind::Index, 12) } else { gpu.buffer_with(label, BufferKind::Index, gpu::bytes_of(indices)) };
+        Mesh { id: next_mesh_id(), vertices: vertex_buffer, indices: index_buffer, index_count: indices.len() as u32, vertex_count: (vertices.len() / VERTEX_WORDS) as u32, bounds, skin: None, morph: None, morph_targets: 0, fixed: true }
+    }
+
+    /// As [Mesh::from_packed], with the bones and weights of each vertex
+    /// ([MeshBuilder::packed_skin]): a mesh that a skin bends.
+    pub fn from_packed_skinned(gpu: &Gpu, label: str, vertices: [u32], indices: [u32], bounds: Aabb3, skin: [u32]) -> Mesh {
+        let mesh = Mesh::from_packed(gpu, label, vertices, indices, bounds);
+        if skin.len() == 0 || skin.len() / 6 != vertices.len() / VERTEX_WORDS {
+            return mesh;
+        }
+        Mesh { skin: Some(gpu.buffer_with(label, BufferKind::Vertex, gpu::bytes_of(skin))), ..mesh }
+    }
+
+    /// How many shapes it is moved towards ([MeshBuilder::morph_target]).
+    pub fn morph_targets(&self) -> usize {
+        self.morph_targets as usize
+    }
+
+    /// Whether its vertices and indices stay as they were made: false for the mesh of a
+    /// [DynamicMesh], which is sent a new shape each frame.
+    pub fn is_fixed(&self) -> bool {
+        self.fixed
+    }
+
+    /// Whether its vertices have bones and weights, so that a skin can bend it.
+    pub fn is_skinned(&self) -> bool {
+        self.skin.is_some()
+    }
+
+    /// A number no other mesh has had, the same for the copies of this one.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The box around its vertices, in its own space.
+    pub fn bounds(&self) -> Aabb3 {
+        self.bounds
+    }
+
+    /// The same mesh with `bounds` as the box around it: for one whose material moves its
+    /// vertices, which would otherwise be left out when its own box is out of view.
+    pub fn with_bounds(&self, bounds: Aabb3) -> Mesh {
+        Mesh { bounds, ..self.clone() }
+    }
+
+    /// A mesh of the same vertices (and bones and morph targets, sharing their buffers) and
+    /// the box around them, drawn with other triangles: `indices`, three a triangle, of its
+    /// vertices. What [MeshLods] makes its simpler levels with.
+    pub fn with_indices(&self, gpu: &Gpu, label: str, indices: [u32]) -> Mesh {
+        let index_buffer = if indices.len() == 0 { gpu.buffer(label, BufferKind::Index, 12) } else { gpu.buffer_with(label, BufferKind::Index, gpu::bytes_of(indices)) };
+        Mesh { id: next_mesh_id(), indices: index_buffer, index_count: indices.len() as u32, ..self.clone() }
+    }
+
+    /// How many vertices it has.
+    pub fn vertex_count(&self) -> usize {
+        self.vertex_count as usize
+    }
+
+    /// How many indices it draws: three a triangle.
+    pub fn index_count(&self) -> u32 {
+        self.index_count
+    }
+
+    /// How many triangles it has.
+    pub fn triangle_count(&self) -> usize {
+        self.index_count as usize / 3
+    }
+
+    /// The buffer of its vertices, [VERTEX_SIZE] bytes each, for draws made by hand.
+    pub fn vertex_buffer(&self) -> &Buffer {
+        &self.vertices
+    }
+
+    /// The buffer of its indices, 32 bits each.
+    pub fn index_buffer(&self) -> &Buffer {
+        &self.indices
+    }
+}
+
+/// A mesh whose shape changes from frame to frame, such as a ribbon of track marks or a
+/// batch of sprites: made once with room for a shape, then sent each new shape with
+/// [DynamicMesh::update]. A shape larger than the room makes more.
+///
+/// What is drawn is the shape last sent before the frame is finished, whenever in the
+/// frame it was drawn: send one shape a frame.
+pub struct DynamicMesh {
+    mesh: Mesh,
+    label: String,
+    max_vertices: usize,
+    max_indices: usize,
+}
+
+impl DynamicMesh {
+    /// Room for `max_vertices` vertices and `max_triangles` triangles.
+    pub fn new(gpu: &Gpu, label: str, max_vertices: usize, max_triangles: usize) -> DynamicMesh {
+        let (max_vertices, max_indices) = (max_vertices.max(1), max_triangles.max(1) * 3);
+        let mesh = Mesh {
+            id: next_mesh_id(),
+            vertices: gpu.buffer(label, BufferKind::Vertex, max_vertices as u64 * VERTEX_SIZE as u64),
+            indices: gpu.buffer(label, BufferKind::Index, max_indices as u64 * 4),
+            index_count: 0,
+            vertex_count: 0,
+            bounds: Aabb3::new(Vec3::ZERO, Vec3::ZERO),
+            skin: None,
+            morph: None,
+            morph_targets: 0,
+            fixed: false,
+        };
+        DynamicMesh { mesh, label: String::from(label), max_vertices, max_indices }
+    }
+
+    /// Sends the shape of `builder`.
+    pub fn update(&mut self, gpu: &Gpu, builder: &MeshBuilder) {
+        let bounds = match builder.bounds() {
+            Some(b) => b,
+            None => Aabb3::new(Vec3::ZERO, Vec3::ZERO),
+        };
+        self.update_packed(gpu, builder.packed_vertices().as_slice(), builder.indices.as_slice(), bounds);
+    }
+
+    /// Sends a shape of vertices already packed ([MeshBuilder::packed_vertices]) and their
+    /// triangles, with the box around them.
+    pub fn update_packed(&mut self, gpu: &Gpu, vertices: [u32], indices: [u32], bounds: Aabb3) {
+        let vertex_count = vertices.len() / VERTEX_WORDS;
+        if vertex_count > self.max_vertices {
+            self.max_vertices = vertex_count.max(self.max_vertices * 2);
+            self.mesh.vertices = gpu.buffer(self.label.as_str(), BufferKind::Vertex, self.max_vertices as u64 * VERTEX_SIZE as u64);
+        }
+        if indices.len() > self.max_indices {
+            self.max_indices = indices.len().max(self.max_indices * 2);
+            self.mesh.indices = gpu.buffer(self.label.as_str(), BufferKind::Index, self.max_indices as u64 * 4);
+        }
+        if vertices.len() > 0 {
+            gpu.write_buffer(&self.mesh.vertices, 0, gpu::bytes_of(vertices));
+        }
+        if indices.len() > 0 {
+            gpu.write_buffer(&self.mesh.indices, 0, gpu::bytes_of(indices));
+        }
+        self.mesh.vertex_count = vertex_count as u32;
+        self.mesh.index_count = indices.len() as u32;
+        self.mesh.bounds = bounds;
+    }
+
+    /// The mesh of the last shape, to draw. A copy of it keeps drawing as many triangles
+    /// as the shape had when the copy was made.
+    pub fn mesh(&self) -> &Mesh {
+        &self.mesh
+    }
+
+    /// How many triangles the last shape has.
+    pub fn triangle_count(&self) -> usize {
+        self.mesh.triangle_count()
+    }
+
+    /// How many vertices there is room for.
+    pub fn capacity(&self) -> usize {
+        self.max_vertices
+    }
+}

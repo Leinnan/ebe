@@ -1,0 +1,275 @@
+// A scene as a gltf::Document: nodes one for one, meshes triangulated with a primitive per
+// material, one skin per skinned mesh, materials from ufbx's PBR maps, textures as images,
+// and animation stacks baked into keys.
+
+use core::math3d::{Vec2, Vec3, Vec4};
+use gltf;
+use gltf::{AlphaMode, Animation, Channel, Document, Image, Material, Path, Primitive, Skin, Texture, TextureRef};
+
+fn floats_of(raw: *Built_t, part: usize, which: u32, count: usize, width: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    out.resize(count * width, 0.0);
+    unchecked {
+        ebe_ufbx_built_floats(raw, part, which, out.as_ptr());
+    }
+    out
+}
+
+fn vec3s(f: [f32]) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = Vec::with_capacity(f.len() / 3);
+    let mut i = 0;
+    while i + 2 < f.len() {
+        out.push(Vec3::new(f[i], f[i + 1], f[i + 2]));
+        i += 3;
+    }
+    out
+}
+
+fn vec2s(f: [f32]) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::with_capacity(f.len() / 2);
+    let mut i = 0;
+    while i + 1 < f.len() {
+        out.push(Vec2::new(f[i], f[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+fn vec4s(f: [f32]) -> Vec<Vec4> {
+    let mut out: Vec<Vec4> = Vec::with_capacity(f.len() / 4);
+    let mut i = 0;
+    while i + 3 < f.len() {
+        out.push(Vec4::new(f[i], f[i + 1], f[i + 2], f[i + 3]));
+        i += 4;
+    }
+    out
+}
+
+fn mime_of(file: str) -> String {
+    let lower = file.to_lower();
+    if lower.ends_with(".png") {
+        String::from("image/png")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        String::from("image/jpeg")
+    } else if lower.ends_with(".ktx2") {
+        String::from("image/ktx2")
+    } else if lower.ends_with(".tga") {
+        String::from("image/x-tga")
+    } else {
+        String::from("application/octet-stream")
+    }
+}
+
+fn texture_ref(id: i64) -> Option<TextureRef> {
+    if id < 0 { None } else { Some(TextureRef::of(id as usize)) }
+}
+
+impl Scene {
+    // mesh `mesh` as glTF primitives, one per material part
+    fn mesh_of(&self, mesh: usize) -> Result<gltf::Mesh, String> {
+        let mut error: [u8; 512] = [0; 512];
+        let raw = unchecked { ebe_ufbx_build_mesh(self.raw, mesh, error.as_mut_slice().ptr(), 512) };
+        if raw.is_null() {
+            return Err(format("ufbx: mesh {}: {}", mesh, message(error.as_slice()).as_str().trim()));
+        }
+        let mut out = gltf::Mesh::new(unchecked { name_of(self.raw, WHAT_MESHES, mesh) }.as_str());
+        let parts = unchecked { ebe_ufbx_built_parts(raw) };
+        for part in 0..parts {
+            let mut info: [i64; 4] = [0; 4];
+            unchecked {
+                ebe_ufbx_built_part(raw, part, info.as_mut_slice().ptr());
+            }
+            let (vertices, count, has) = (info[0] as usize, info[1] as usize, info[3]);
+            let mut p = Primitive::new();
+            p.positions = vec3s(floats_of(raw, part, 0, vertices, 3).as_slice());
+            if has & 1 != 0 {
+                p.normals = vec3s(floats_of(raw, part, 1, vertices, 3).as_slice());
+            }
+            if has & 2 != 0 {
+                p.uvs = vec2s(floats_of(raw, part, 2, vertices, 2).as_slice());
+            }
+            if has & 4 != 0 {
+                p.uvs1 = vec2s(floats_of(raw, part, 3, vertices, 2).as_slice());
+            }
+            if has & 8 != 0 {
+                p.colors = vec4s(floats_of(raw, part, 4, vertices, 4).as_slice());
+            }
+            if has & 16 != 0 {
+                p.weights = vec4s(floats_of(raw, part, 5, vertices, 4).as_slice());
+                let mut joints: Vec<u16> = Vec::new();
+                joints.resize(vertices * 4, 0);
+                unchecked {
+                    ebe_ufbx_built_joints(raw, part, joints.as_ptr());
+                }
+                for v in 0..vertices {
+                    p.joints.push([joints[v * 4], joints[v * 4 + 1], joints[v * 4 + 2], joints[v * 4 + 3]]);
+                }
+            }
+            p.indices.resize(count, 0);
+            unchecked {
+                ebe_ufbx_built_indices(raw, part, p.indices.as_ptr());
+            }
+            p.material = if info[2] < 0 { None } else { Some(info[2] as usize) };
+            out.primitives.push(p);
+        }
+        unchecked {
+            ebe_ufbx_built_free(raw);
+        }
+        Ok(out)
+    }
+
+    // material `index` from ufbx's PBR maps
+    fn material_of(&self, index: usize) -> Material {
+        let mut v: [f64; 12] = [0.0; 12];
+        let mut t: [i64; 6] = [0; 6];
+        unchecked {
+            ebe_ufbx_material(self.raw, index, v.as_mut_slice().ptr(), t.as_mut_slice().ptr());
+        }
+        let mut m = Material::new(unchecked { name_of(self.raw, WHAT_MATERIALS, index) }.as_str());
+        let factor = v[4] as f32;
+        let opacity = (v[11] as f32).clamp(0.0, 1.0);
+        m.base_color = Vec4::new(v[0] as f32 * factor, v[1] as f32 * factor, v[2] as f32 * factor, v[3] as f32 * opacity);
+        m.roughness = (v[5] as f32).clamp(0.0, 1.0);
+        m.metallic = (v[6] as f32).clamp(0.0, 1.0);
+        m.emissive = Vec3::new(v[7] as f32, v[8] as f32, v[9] as f32) * v[10] as f32;
+        m.base_color_texture = texture_ref(t[0]);
+        m.normal_texture = texture_ref(t[1]);
+        m.emissive_texture = texture_ref(t[2]);
+        if m.base_color.w < 0.999 || t[3] >= 0 {
+            m.alpha_mode = AlphaMode::Blend;
+        }
+        m
+    }
+
+    // stack `stack` baked at `rate` keys a second where its curves are not linear
+    fn animation_of(&self, stack: usize, rate: f64) -> Result<Animation, String> {
+        let mut error: [u8; 512] = [0; 512];
+        let raw = unchecked { ebe_ufbx_bake(self.raw, stack, rate, error.as_mut_slice().ptr(), 512) };
+        if raw.is_null() {
+            return Err(format("ufbx: stack {}: {}", self.stacks[stack].name, message(error.as_slice()).as_str().trim()));
+        }
+        let mut info: [f64; 2] = [0.0; 2];
+        unchecked {
+            ebe_ufbx_baked_info(raw, info.as_mut_slice().ptr());
+        }
+        let mut channels: Vec<Channel> = Vec::new();
+        let mut longest: f32 = 0.0;
+        for n in 0..info[1] as usize {
+            let mut counts: [i64; 4] = [0; 4];
+            unchecked {
+                ebe_ufbx_baked_node(raw, n, counts.as_mut_slice().ptr());
+            }
+            let node = counts[0] as usize;
+            for which in 0..3 {
+                let keys = counts[1 + which] as usize;
+                if keys == 0 {
+                    continue;
+                }
+                let mut times: Vec<f64> = Vec::new();
+                times.resize(keys, 0.0);
+                let mut values: Vec<f64> = Vec::new();
+                values.resize(keys * 4, 0.0);
+                unchecked {
+                    ebe_ufbx_baked_keys(raw, n, which as u32, times.as_ptr(), values.as_ptr());
+                }
+                let mut channel = Channel { node, path: if which == 0 { Path::Translation } else if which == 1 { Path::Rotation } else { Path::Scale }, times: Vec::with_capacity(keys), values: Vec::with_capacity(keys), step: false, weights: Vec::new() };
+                for k in 0..keys {
+                    channel.times.push(times[k] as f32);
+                    channel.values.push(Vec4::new(values[k * 4] as f32, values[k * 4 + 1] as f32, values[k * 4 + 2] as f32, values[k * 4 + 3] as f32));
+                    longest = longest.max(times[k] as f32);
+                }
+                channels.push(channel);
+            }
+        }
+        unchecked {
+            ebe_ufbx_baked_free(raw);
+        }
+        Ok(Animation { name: self.stacks[stack].name.clone(), channels, duration: longest.max(info[0] as f32) })
+    }
+
+    /// The whole scene as a glTF document:
+    ///
+    /// - its nodes one for one, the same numbers as [Scene::nodes], the root the
+    ///   document's only root;
+    /// - its meshes triangulated, one primitive for each material a mesh uses, the same
+    ///   corners merged, UVs as glTF has them (v down); a mesh with no triangles (all of
+    ///   them with [LoadOptions::rig]) is left out, as glTF wants at least one primitive,
+    ///   and its nodes draw nothing;
+    /// - a skin for each skinned mesh (on the nodes that draw it), its joints the clusters
+    ///   numbered as the vertices' joints are, with their inverse bind matrices, each
+    ///   vertex's four strongest weights summing to 1 (all on the first joint for a vertex
+    ///   the skin leaves out); a rig keeps its skins without the meshes;
+    /// - materials from the file's PBR values (or those ufbx works out from Phong ones):
+    ///   base colour and factor, opacity (blended below 1), roughness, metalness, emission,
+    ///   with their textures;
+    /// - an image and a texture for each texture the file names, the image's name its file
+    ///   and its bytes those embedded (empty when the file is beside the FBX file: read it
+    ///   from [Scene::textures]' `file`);
+    /// - each animation stack baked into keys, `rate` a second where its curves are not
+    ///   linear, from the stack's start.
+    ///
+    /// An error when ufbx cannot build a mesh or bake a stack, or when a skin's cluster is
+    /// tied to no node.
+    pub fn to_document(&self, rate: f64) -> Result<Document, String> {
+        let mut doc = Document { nodes: Vec::new(), meshes: Vec::new(), materials: Vec::new(), textures: Vec::new(), samplers: Vec::new(), images: Vec::new(), skins: Vec::new(), animations: Vec::new(), roots: Vec::new() };
+        let meshes = self.mesh_count();
+        // the document's number for each of the file's meshes, none for one without triangles
+        let mut mesh_at: Vec<Option<usize>> = Vec::with_capacity(meshes);
+        for m in 0..meshes {
+            let mesh = self.mesh_of(m)?;
+            if mesh.primitives.is_empty() {
+                mesh_at.push(None);
+            } else {
+                mesh_at.push(Some(doc.meshes.len()));
+                doc.meshes.push(mesh);
+            }
+        }
+        let materials = unchecked { ebe_ufbx_count(self.raw, WHAT_MATERIALS) };
+        for m in 0..materials {
+            doc.materials.push(self.material_of(m));
+        }
+        let files = self.textures();
+        for f in files.iter() {
+            doc.textures.push(Texture { image: Some(doc.images.len()), sampler: None });
+            doc.images.push(Image { name: f.file.clone(), mime_type: mime_of(f.file.as_str()), bytes: f.bytes.clone(), uri: if f.bytes.is_empty() { f.file.clone() } else { String::new() } });
+        }
+        // a skin for each skinned mesh, by mesh
+        let mut skin_of: Vec<Option<usize>> = Vec::new();
+        for m in 0..meshes {
+            let joints = unchecked { ebe_ufbx_skin_joints(self.raw, m) };
+            if joints == 0 {
+                skin_of.push(None);
+                continue;
+            }
+            let mut skin = Skin { name: unchecked { name_of(self.raw, WHAT_MESHES, m) }, joints: Vec::with_capacity(joints), inverse_bind: Vec::with_capacity(joints), skeleton: None };
+            for j in 0..joints {
+                let mut matrix: [f64; 16] = [0.0; 16];
+                let node = unchecked { ebe_ufbx_skin_joint(self.raw, m, j, matrix.as_mut_slice().ptr()) };
+                if node < 0 {
+                    return Err(format("ufbx: mesh {}: cluster {} of its skin is tied to no node", skin.name, j));
+                }
+                skin.joints.push(node as usize);
+                skin.inverse_bind.push(matrix_of(matrix));
+            }
+            skin_of.push(Some(doc.skins.len()));
+            doc.skins.push(skin);
+        }
+        for n in self.nodes.iter() {
+            // glTF ties a skin to a node that draws a mesh
+            let (mesh, skin) = match n.mesh {
+                Some(m) if m < mesh_at.len() && mesh_at[m].is_some() => (mesh_at[m], skin_of[m]),
+                _ => (None, None),
+            };
+            doc.nodes.push(gltf::Node { name: n.name.clone(), parent: n.parent, children: n.children.clone(), local: n.local, mesh, skin });
+        }
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].parent.is_none() {
+                doc.roots.push(i);
+            }
+        }
+        for s in 0..self.stacks.len() {
+            doc.animations.push(self.animation_of(s, rate)?);
+        }
+        Ok(doc)
+    }
+}

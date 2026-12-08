@@ -1,0 +1,222 @@
+//! A racing game's HUD and menu drawn with gamekit: signed-distance shapes for the panels, the
+//! speed gauge and a round minimap, layout helpers to place them in the corners, and a grid
+//! menu that the arrows, WASD, a d-pad or a gamepad's stick move through. Its sounds are made in
+//! code and played through gamekit's mixer: the menu's blips, your engine's drone rising with
+//! the speed, a rival's engine placed where the rival is, and music that crossfades between
+//! the menu and the race.
+//!
+//! Tab opens and closes the menu; in it, Enter, Space or a gamepad's A chooses and Escape or B
+//! goes back.
+//!
+//!     hud                         run it
+//!     hud --screenshot shot.png   save the 120th frame with the menu open and quit
+
+use core::process::ExitCode;
+use core::math3d::Vec3;
+use gamekit::{Bus, ButtonStyle, Corner, Fill, Focus, Grid, Listener, Look, Mixer, Play, Shapes, SoundId, Style, Ui, anchored, inset};
+use raylib;
+use raylib::{Color, Rectangle, Vector2, Vector4};
+
+const LEVELS: [str; 6] = ["Alpine", "Glacier", "Pine run", "Night", "Ridge", "Canyon"];
+
+fn main(args: Vec<String>) -> ExitCode {
+    let mut screenshot: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--screenshot" => {
+                screenshot = if i + 1 < args.len() { Some(args[i + 1].clone()) } else { None };
+                i += 1;
+            }
+            other => {
+                eprintln("unknown argument `{}`", other);
+                return ExitCode::failure();
+            }
+        }
+        i += 1;
+    }
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::set_config_flags(raylib::FLAG_WINDOW_RESIZABLE | raylib::FLAG_MSAA_4X_HINT);
+    raylib::init_window(1280, 720, "HUD");
+    raylib::set_exit_key(0);
+    if screenshot.is_none() {
+        raylib::set_target_fps(60);
+    }
+    let shapes = match Shapes::new() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("{}", e);
+            return ExitCode::failure();
+        }
+    };
+    raylib::init_audio_device();
+    let mut mixer = Mixer::new();
+    mixer.falloff.far = 25.0;
+    let blip = sound(&mut mixer, blip_wav(880.0, 0.08), Bus::Sfx, 4);
+    let choose = sound(&mut mixer, blip_wav(523.0, 0.35), Bus::Sfx, 2);
+    let drone = sound(&mut mixer, engine_wav(), Bus::Sfx, 2);
+    let menu_music = music_wav([220.0, 174.6, 261.6, 196.0].as_slice(), false);
+    let race_music = music_wav([146.8, 146.8, 174.6, 130.8].as_slice(), true);
+    let mut menu_was = !screenshot.is_some();
+    let engine = mixer.play_with(drone, Play::new().volume(0.35).looped());
+    let rival = mixer.play_with(drone, Play::new().pitch(1.3, 0.0).looped().at(Vec3::ZERO));
+    let mut ui = Ui::new(raylib::font_default());
+    let mut style = ButtonStyle::new(Look::flat(Color::hex_rgba(0x1B2433D0)).with_border(2.0, Color::hex(0x3A4A66)), Color::hex(0xDDE6F5), 22.0);
+    style.hover_look = Some(Look::flat(Color::hex_rgba(0x2B4A7AE0)).with_border(2.0, Color::hex(0x8FC1FF)));
+    let mut focus = Focus::new();
+    let mut menu = screenshot.is_some();
+    let mut chosen = 0;
+    let mut time = 0.0;
+    let mut frame = 0;
+    while !raylib::window_should_close() {
+        let dt = if screenshot.is_some() { 1.0 / 60.0 } else { raylib::frame_time() };
+        time += dt;
+        if raylib::is_key_pressed(raylib::KEY_TAB) {
+            menu = !menu;
+        }
+        let screen = Rectangle::new(0.0, 0.0, raylib::screen_width() as f32, raylib::screen_height() as f32);
+        // a lap of a made-up race: the speed rises and falls, the racers go round the loop
+        let speed = 70.0 + 50.0 * (time * 0.7).sin();
+        let lap = time * 0.08;
+        if menu != menu_was {
+            menu_was = menu;
+            let bytes = if menu { &menu_music } else { &race_music };
+            if let Ok(mut m) = raylib::load_music_stream_from_memory(".wav", bytes.as_slice()) {
+                m.set_looping(true);
+                mixer.play_music(m, 1.5);
+            }
+        }
+        // the listener rides with the player, facing along the loop; the rival is ahead of them
+        let (here, ahead) = (track(lap), track(lap + 0.002));
+        mixer.listener = Listener::looking_at(Vec3::new(here.x / 10.0, 0.0, here.y / 10.0), Vec3::new(ahead.x / 10.0, 0.0, ahead.y / 10.0), Vec3::Y);
+        let there = track(lap + 0.03);
+        mixer.set_position(rival, Vec3::new(there.x / 10.0, 0.0, there.y / 10.0));
+        mixer.set_pitch(engine, 0.6 + speed / 140.0);
+        mixer.set_volume(rival, if menu { 0.0 } else { 0.8 });
+        mixer.set_volume(engine, if menu { 0.1 } else { 0.35 });
+        mixer.update(dt);
+
+        raylib::begin_drawing();
+        raylib::clear_background(Color::hex(0x0B1018));
+        shapes.rounded_rect(screen, 0.0, Style::filled(Fill::Linear(Color::hex(0x2E4A6E), Color::hex(0x0B1018), f32::PI * 0.5)));
+        ui.begin(dt);
+
+        // top left: a leaning panel with the position and the lap
+        let place = anchored(screen, Corner::TopLeft, 260.0, 64.0, 24.0);
+        shapes.slanted(place, 0.25, 8.0, Style::filled(Fill::Linear(Color::hex(0xE8463C), Color::hex(0x9C1F2A), 0.0)).with_stroke(2.0, Color::hex(0xFFB0A0)));
+        ui.text("2nd", Vector2::new(place.x + 28.0, place.y + 12.0), 40.0, Color::hex(0xFFFFFF));
+        ui.text(format("lap {} / 3", (lap as i32).min(2) + 1).as_str(), Vector2::new(place.x + 120.0, place.y + 22.0), 22.0, Color::hex(0xFFE0D8));
+
+        // bottom right: the speed gauge, an arc that fills with speed over a dim ring
+        let gauge = anchored(screen, Corner::BottomRight, 200.0, 200.0, 24.0);
+        let center = Vector2::new(gauge.x + 100.0, gauge.y + 100.0);
+        shapes.circle(center, 98.0, Style::filled(Fill::Radial(Color::hex_rgba(0x0E1624E0), Color::hex_rgba(0x1E2C44E0))).with_stroke(2.0, Color::hex(0x3A4A66)));
+        let start = -f32::PI * 0.75;
+        shapes.arc(center, 78.0, 14.0, start, -start, Style::solid(Color::hex_rgba(0xFFFFFF22)));
+        let filled = start + (speed / 140.0).clamp(0.0, 1.0) * f32::PI * 1.5;
+        shapes.arc(center, 78.0, 14.0, start, filled, Style::filled(Fill::Linear(Color::hex(0x5BE3FF), Color::hex(0xFF5B8A), 0.0)));
+        let text = format("{:.0}", speed);
+        ui.text_centered(text.as_str(), Rectangle::new(center.x - 60.0, center.y - 30.0, 120.0, 50.0), 48.0, Color::hex(0xFFFFFF));
+        ui.text_centered("km/h", Rectangle::new(center.x - 60.0, center.y + 18.0, 120.0, 24.0), 18.0, Color::hex(0x9FB3D1));
+
+        // top right: a round minimap that turns with the player
+        let map = anchored(screen, Corner::TopRight, 220.0, 220.0, 24.0);
+        minimap(&shapes, map, lap);
+
+        // bottom left: a tip, wrapped to its panel
+        let tip = anchored(screen, Corner::BottomLeft, 340.0, 120.0, 24.0);
+        shapes.rounded_corners(tip, Vector4::new(16.0, 4.0, 16.0, 4.0), Style::solid(Color::hex_rgba(0x0E1624C8)).with_stroke(1.5, Color::hex(0x3A4A66)));
+        ui.text_wrapped("Lean into the bends and brake before them, not in them: a sled that slides sideways loses more speed than one that slows down.", inset(tip, 14.0), 18.0, Color::hex(0xC9D6EA));
+
+        if menu {
+            shapes.rounded_rect(screen, 0.0, Style::solid(Color::hex_rgba(0x05080DB0)));
+            let panel = anchored(screen, Corner::Center, 660.0, 330.0, 0.0);
+            shapes.rounded_rect(panel, 18.0, Style::filled(Fill::Linear(Color::hex(0x1A2638), Color::hex(0x0F1622), f32::PI * 0.5)).with_stroke(2.0, Color::hex(0x4C6A99)));
+            shapes.rounded_rect(panel, 18.0, Style::outline(10.0, Color::hex_rgba(0x8FC1FF30)).soft(14.0));
+            ui.text_centered("Choose a course", Rectangle::new(panel.x, panel.y + 18.0, panel.width, 40.0), 30.0, Color::hex(0xFFFFFF));
+            let grid = Grid::filling(inset(Rectangle::new(panel.x, panel.y + 70.0, panel.width, 230.0), 24.0), 3, 80.0, 16.0);
+            let before = focus.index;
+            focus.update_grid(3, LEVELS.len() as i32, dt);
+            if focus.index != before {
+                mixer.play_with(blip, Play::new().pitch(1.0, 0.05));
+            }
+            for k in 0..LEVELS.len() {
+                if ui.menu_button(LEVELS[k], grid.cell(k as i32), LEVELS[k], style, &mut focus, k as i32) {
+                    chosen = k;
+                    menu = false;
+                    mixer.play(choose);
+                }
+            }
+            if focus.back {
+                menu = false;
+            }
+        } else {
+            ui.text(format("course: {}   (Tab for the menu)", LEVELS[chosen]).as_str(), Vector2::new(place.x, place.y + 80.0), 18.0, Color::hex(0x9FB3D1));
+        }
+        ui.end();
+        raylib::end_drawing();
+        frame += 1;
+        if frame == 120 {
+            if let Some(path) = &screenshot {
+                raylib::take_screenshot(path.as_str());
+                break;
+            }
+        }
+    }
+    shapes.unload();
+    mixer.unload();
+    raylib::close_audio_device();
+    raylib::close_window();
+    ExitCode::success()
+}
+
+/// A sound made in code, onto `bus` with `voices` playings at once.
+fn sound(mixer: &mut Mixer, wav: Vec<u8>, bus: Bus, voices: usize) -> SoundId {
+    let wave = raylib::load_wave_from_memory(".wav", wav.as_slice()).unwrap();
+    let id = mixer.add(raylib::load_sound_from_wave(wave), bus, voices);
+    raylib::unload_wave(wave);
+    id
+}
+
+/// A point on the race's loop, `t` laps round it, in metres from its middle.
+fn track(t: f32) -> Vector2 {
+    let a = t * f32::TAU;
+    Vector2::new(a.cos() * 120.0 + (a * 2.0).sin() * 30.0, a.sin() * 70.0)
+}
+
+/// The minimap in `rect`: the loop and the racers on it, turned so the player heads up, and
+/// cut off at the map's edge.
+fn minimap(shapes: &Shapes, rect: Rectangle, lap: f32) {
+    let center = Vector2::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+    let radius = rect.width * 0.5;
+    shapes.circle(center, radius, Style::filled(Fill::Radial(Color::hex_rgba(0x1E3A2EE0), Color::hex_rgba(0x0C1A14E0))).with_stroke(3.0, Color::hex(0xCFE8DA)));
+    let player = track(lap);
+    let ahead = track(lap + 0.002);
+    let heading = (ahead.y - player.y).atan2(ahead.x - player.x);
+    // the player heads up the map: turn everything by the heading's difference from up
+    let turn = -f32::PI * 0.5 - heading;
+    let (c, s) = (turn.cos(), turn.sin());
+    let scale = 0.7;
+    let place = |p: Vector2| -> Vector2 {
+        let d = Vector2::new(p.x - player.x, p.y - player.y);
+        Vector2::new(center.x + (d.x * c - d.y * s) * scale, center.y + (d.x * s + d.y * c) * scale)
+    };
+    let inside = |p: Vector2| -> bool { (p.x - center.x) * (p.x - center.x) + (p.y - center.y) * (p.y - center.y) < (radius - 8.0) * (radius - 8.0) };
+    for k in 0..160 {
+        let p = place(track(k as f32 / 160.0));
+        if inside(p) {
+            shapes.circle(p, 4.0, Style::solid(Color::hex_rgba(0xE8F1FF90)));
+        }
+    }
+    let racers = [0.03, -0.02, 0.06];
+    let colors = [0x5BE3FF, 0xFFD25B, 0xB78BFF];
+    for k in 0..racers.len() {
+        let p = place(track(lap + racers[k]));
+        if inside(p) {
+            shapes.circle(p, 7.0, Style::solid(Color::hex(colors[k])).with_stroke(2.0, Color::hex(0x0B1018)));
+        }
+    }
+    // the player, a ring with a soft glow in the middle
+    shapes.circle(center, 14.0, Style::solid(Color::hex_rgba(0xFF5B5B50)).soft(10.0));
+    shapes.ring(center, 7.0, 4.0, Style::solid(Color::hex(0xFF5B5B)));
+}

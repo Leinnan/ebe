@@ -1,0 +1,315 @@
+//! Turnkey runtime developer overlay ([DevOverlay]): profiler HUD, live `world_imgui`
+//! scene editor with RON export & undo/redo, environment/post tweaker, audio bus mixer,
+//! and toast notifications.
+
+use ebegine::audio::{Bus, Mixer};
+use ebegine::input::{Input, KEY_F1};
+use ebegine::kit::History;
+use ebegine::post::PostSettings;
+use ebegine::render::{FrameGraph, LampStats, Lighting, SceneSettings, Stats};
+use ebegine::sprite::Scene2d;
+use ebegine_world::{Prefab, SceneFile, Transform3d};
+use imgui;
+use imgui::{Vec2 as ImVec2, Vec4 as ImVec4};
+use world::{Entity, World};
+use world_imgui::Inspector;
+
+const FRAME_HISTORY: usize = 120;
+
+struct Toast {
+    message: String,
+    remaining: f32,
+}
+
+/// Turnkey runtime dev overlay combining GPU/CPU profiling, ECS scene inspection, live
+/// lighting/post/audio editing, and an interactive [TransformGizmo].
+pub struct DevOverlay {
+    /// Whether the overlay panels are currently visible.
+    pub visible: bool,
+    /// Show the profiler HUD window.
+    pub show_profiler: bool,
+    /// Show the world hierarchy & component inspector window.
+    pub show_inspector: bool,
+    /// Show the lighting, post-processing, and scene settings window.
+    pub show_environment: bool,
+    /// Show the audio bus mixer & meter window.
+    pub show_audio: bool,
+    /// Embedded `world_imgui` inspector.
+    pub inspector: Inspector,
+    /// Interactive 3D transform manipulator for the selected entity.
+    pub gizmo: TransformGizmo,
+    frame_ms: Vec<f32>,
+    last_fps: f32,
+    history: History<Vec<u8>>,
+    toasts: Vec<Toast>,
+}
+
+impl DevOverlay {
+    /// Creates a new overlay (initially visible, all core panels enabled).
+    pub fn new() -> DevOverlay {
+        let mut frame_ms: Vec<f32> = Vec::with_capacity(FRAME_HISTORY);
+        for _ in 0..FRAME_HISTORY {
+            frame_ms.push(0.0);
+        }
+        DevOverlay {
+            visible: true,
+            show_profiler: true,
+            show_inspector: true,
+            show_environment: true,
+            show_audio: false,
+            inspector: Inspector::new(),
+            gizmo: TransformGizmo::new(),
+            frame_ms,
+            last_fps: 60.0,
+            history: History::new(32),
+            toasts: Vec::new(),
+        }
+    }
+
+    /// Toggles [DevOverlay::visible] when `key` (typically `KEY_F1`) is pressed.
+    pub fn toggle_on_key(&mut self, input: &Input, key: i32) {
+        if input.key_pressed(key) {
+            self.visible = !self.visible;
+        }
+    }
+
+    /// Convenience shortcut toggling visibility on `F1`.
+    pub fn handle_default_toggle(&mut self, input: &Input) {
+        self.toggle_on_key(input, KEY_F1);
+    }
+
+    /// Records the frame delta `dt` (seconds) into the rolling 120-frame sparkline buffer
+    /// and advances toast timers.
+    pub fn record_frame(&mut self, dt: f32) {
+        let ms = (dt * 1000.0).clamp(0.0, 250.0);
+        self.frame_ms.remove(0);
+        self.frame_ms.push(ms);
+        if dt > 0.0001 {
+            let instant = 1.0 / dt;
+            self.last_fps = self.last_fps * 0.9 + instant * 0.1;
+        }
+        let mut i = 0;
+        while i < self.toasts.len() {
+            self.toasts[i].remaining -= dt;
+            if self.toasts[i].remaining <= 0.0 {
+                self.toasts.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Queues a temporary notification message shown in the toast overlay (e.g. after asset
+    /// hot-reload or saving a RON scene).
+    pub fn toast(&mut self, message: str, seconds: f32) {
+        self.toasts.push(Toast { message: String::from(message), remaining: seconds.max(0.5) });
+    }
+
+    /// Number of currently active toast notifications.
+    pub fn toast_count(&self) -> usize {
+        self.toasts.len()
+    }
+
+    /// Currently smoothed FPS.
+    pub fn fps(&self) -> f32 {
+        self.last_fps
+    }
+
+    /// Currently selected entity in the scene inspector, if any.
+    pub fn selected(&self) -> Option<Entity> {
+        self.inspector.selected()
+    }
+
+    /// Captures an undo snapshot of `roots` in `world`.
+    pub fn push_undo(&mut self, world: &World, roots: [Entity], label: str) {
+        if let Ok(Prefab { bytes }) = Prefab::capture(world, roots) {
+            self.history.record(bytes, None, label, None);
+        }
+    }
+
+    /// Draws the Profiler HUD ImGui window (FPS, frame-time sparkline, GPU pass breakdown,
+    /// 3D `Renderer::Stats`/`LampStats`, and 2D `Scene2d` stats).
+    pub fn draw_profiler(
+        &self,
+        graph: Option<&FrameGraph>,
+        stats: Option<Stats>,
+        lamps: Option<LampStats>,
+        scene2d: Option<&Scene2d>,
+    ) {
+        if !self.visible || !self.show_profiler {
+            return;
+        }
+        if imgui::begin("Profiler") {
+            let last_ms = self.frame_ms[self.frame_ms.len() - 1];
+            imgui::text(format("FPS: {:.1}  ({:.2} ms)", self.last_fps, last_ms).as_str());
+            imgui::plot_lines_ex("##frame_ms", self.frame_ms.as_slice(), "ms", 0.0, 33.3, ImVec2::new(220.0, 48.0));
+
+            if let Some(st) = stats {
+                if imgui::collapsing_header("3D Renderer", 0) {
+                    imgui::text(format("Draws: {}  Instances: {}", st.draws, st.instances).as_str());
+                    imgui::text(format("Triangles: {}  Culled: {}", st.triangles, st.culled).as_str());
+                    imgui::text(format("Views: {}  GPU tested: {}", st.views, st.gpu_tested).as_str());
+                }
+            }
+            if let Some(lp) = lamps {
+                imgui::text(format("Lights: {}  Unshadowed: {}  Dropped: {}", lp.lights, lp.unshadowed, lp.dropped).as_str());
+            }
+            if let Some(s2) = scene2d {
+                if imgui::collapsing_header("2D Scene", 0) {
+                    imgui::text(format("Sprites: {}", s2.sprite_count()).as_str());
+                }
+            }
+            if let Some(g) = graph {
+                if imgui::collapsing_header("GPU Passes", 0) {
+                    let total = g.total_ms();
+                    imgui::text(format("GPU Total: {:.2} ms  Targets: {}", total, g.target_count()).as_str());
+                    let denom = total.max(0.01);
+                    for p in g.times().iter() {
+                        let frac = (p.ms / denom).clamp(0.0, 1.0);
+                        let label = format("{}: {:.2} ms", p.name, p.ms);
+                        imgui::progress_bar_ex(frac, ImVec2::new(200.0, 14.0), label.as_str());
+                    }
+                }
+            }
+        }
+        imgui::end();
+    }
+
+    /// Draws the live ECS Scene Inspector + gizmo mode toolbar + RON export button.
+    /// Returns `Some(ron_text)` on the frame the user clicks **Export RON** for `roots`.
+    pub fn draw_scene_editor(&mut self, world: &mut World, roots: [Entity]) -> Option<String> {
+        if !self.visible || !self.show_inspector {
+            return None;
+        }
+        let mut exported: Option<String> = None;
+        if imgui::begin("Scene Editor") {
+            if imgui::small_button("Translate") {
+                self.gizmo.mode = GizmoMode::Translate;
+            }
+            if imgui::small_button("Rotate") {
+                self.gizmo.mode = GizmoMode::Rotate;
+            }
+            if imgui::small_button("Scale") {
+                self.gizmo.mode = GizmoMode::Scale;
+            }
+            if imgui::small_button("Export RON") {
+                match SceneFile::to_ron(world, roots) {
+                    Ok(ron) => {
+                        self.toast("Exported scene RON", 2.5);
+                        exported = Some(ron);
+                    }
+                    Err(e) => self.toast(e.as_str(), 4.0),
+                }
+            }
+            if let Some(sel) = self.inspector.selected() {
+                world.edit_component::<Transform3d, ()>(sel, |t| {
+                    let mut p = [t.translation.x, t.translation.y, t.translation.z];
+                    if imgui::drag_f32x3("Position", &mut p) {
+                        t.translation.x = p[0];
+                        t.translation.y = p[1];
+                        t.translation.z = p[2];
+                    }
+                    let mut sc = [t.scale.x, t.scale.y, t.scale.z];
+                    if imgui::drag_f32x3("Scale", &mut sc) {
+                        t.scale.x = sc[0];
+                        t.scale.y = sc[1];
+                        t.scale.z = sc[2];
+                    }
+                });
+            }
+            let _ = self.inspector.contents(world);
+        }
+        imgui::end();
+        exported
+    }
+
+    /// Draws live sliders and toggles for [ebegine::render::Lighting], [ebegine::post::PostSettings],
+    /// and [SceneSettings].
+    pub fn draw_environment(
+        &self,
+        lighting: &mut Lighting,
+        post: &mut PostSettings,
+        scene: &mut SceneSettings,
+    ) {
+        if !self.visible || !self.show_environment {
+            return;
+        }
+        if imgui::begin("Environment & Post") {
+            if imgui::collapsing_header("Lighting", 0) {
+                if let Some(sun) = &mut lighting.sun {
+                    let _ = imgui::slider_f32("Sun Intensity", &mut sun.intensity, 0.0, 10.0);
+                    let _ = imgui::checkbox("Sun Shadows", &mut sun.shadows);
+                }
+                let mut amb = [lighting.ambient.x, lighting.ambient.y, lighting.ambient.z];
+                if imgui::color_edit3("Ambient", &mut amb) {
+                    lighting.ambient.x = amb[0];
+                    lighting.ambient.y = amb[1];
+                    lighting.ambient.z = amb[2];
+                }
+            }
+            if imgui::collapsing_header("Post-Processing", 0) {
+                let _ = imgui::slider_f32("Exposure", &mut post.exposure, 0.05, 5.0);
+                let _ = imgui::checkbox("Bloom", &mut post.bloom.enabled);
+                if post.bloom.enabled {
+                    let _ = imgui::slider_f32("Bloom Intensity", &mut post.bloom.intensity, 0.0, 2.0);
+                    let _ = imgui::slider_f32("Bloom Threshold", &mut post.bloom.threshold, 0.0, 4.0);
+                }
+                let _ = imgui::slider_f32("Vignette", &mut post.vignette, 0.0, 1.0);
+                let _ = imgui::slider_f32("Grain", &mut post.grain, 0.0, 0.25);
+                let _ = imgui::slider_f32("Desaturate", &mut post.desaturate, 0.0, 1.0);
+            }
+            if imgui::collapsing_header("Scene Pipeline", 0) {
+                let _ = imgui::checkbox("Shadows", &mut scene.shadows);
+                let _ = imgui::checkbox("Sky", &mut scene.sky);
+                let _ = imgui::checkbox("Prepass", &mut scene.prepass);
+                let _ = imgui::checkbox("Jitter (TAA)", &mut scene.jitter);
+                let _ = imgui::checkbox("Volumetric Mist", &mut scene.mist);
+                let _ = imgui::checkbox("GPU Culling", &mut scene.gpu_culling);
+                let _ = imgui::checkbox("HZB Occlusion", &mut scene.occlusion_culling);
+            }
+        }
+        imgui::end();
+    }
+
+    /// Draws live bus volume sliders and peak meters for an [ebegine::audio::Mixer].
+    pub fn draw_audio_mixer(&self, mixer: &mut Mixer) {
+        if !self.visible || !self.show_audio {
+            return;
+        }
+        if imgui::begin("Audio Mixer") {
+            let master_id = mixer.master();
+            let mut master_vol = mixer.bus_gain(master_id);
+            if imgui::slider_f32("Master", &mut master_vol, 0.0, 1.5) {
+                mixer.set_bus_gain(master_id, master_vol);
+            }
+            let peak = mixer.take_bus_peak(master_id).clamp(0.0, 1.0);
+            imgui::progress_bar_ex(peak, ImVec2::new(200.0, 10.0), "master peak");
+
+            let names = ["Effects", "Music", "Announcer", "Voice"];
+            let buses = Bus::all();
+            for i in 0..buses.len() {
+                let id = mixer.bus_id(buses[i]);
+                let mut vol = mixer.bus_gain(id);
+                if imgui::slider_f32(names[i], &mut vol, 0.0, 1.5) {
+                    mixer.set_bus_gain(id, vol);
+                }
+                let p = mixer.take_bus_peak(id).clamp(0.0, 1.0);
+                imgui::progress_bar_ex(p, ImVec2::new(200.0, 8.0), "");
+            }
+        }
+        imgui::end();
+    }
+
+    /// Draws active toast notifications (if any).
+    pub fn draw_toasts(&self) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        if imgui::begin("Notifications") {
+            for t in self.toasts.iter() {
+                imgui::text_colored(ImVec4::new(0.95, 0.85, 0.35, 1.0), t.message.as_str());
+            }
+        }
+        imgui::end();
+    }
+}

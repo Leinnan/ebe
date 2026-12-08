@@ -1,7 +1,7 @@
 //! The libui package and the example that uses it.
 //!
 //! The example is compiled from a copy in a temporary directory, so these tests never touch
-//! `examples/ledger/.ebe` or compete with a daemon that is serving it.
+//! `vendor/libui/.ebe` or compete with a daemon that is serving it.
 
 mod common;
 
@@ -22,18 +22,11 @@ fn manifest(name: &str) -> String {
     )
 }
 
-/// A copy of `examples/ledger` that points at the package in this repository.
+/// A copy of `vendor/libui/examples/ledger` that points at the package in this repository.
 fn example() -> Workspace {
-    let main = include_str!("../../../examples/ledger/src/main.ebe");
-    let ledger = include_str!("../../../examples/ledger/src/ledger.ebe");
+    let main = include_str!("../../../vendor/libui/examples/ledger/main.ebe");
+    let ledger = include_str!("../../../vendor/libui/examples/ledger/ledger.ebe");
     Workspace::with_manifest(&manifest("ledger"), &[("src/main.ebe", main), ("src/ledger.ebe", ledger)])
-}
-
-#[test]
-fn the_example_declares_the_package_in_this_repository() {
-    let ws = ebe_engine::Workspace::load(&repo("examples/ledger")).unwrap();
-    assert!(ws.errors.is_empty(), "{:?}", ws.errors);
-    assert_eq!(ws.deps["libui"].root, repo("vendor/libui"));
 }
 
 /// The bindings and the example type-check. This needs no C compiler and no display.
@@ -96,8 +89,8 @@ fn the_bindings_declare_the_functions_of_the_header() {
 /// Every native source of the package exists, and nothing upstream builds is left out.
 #[test]
 fn the_manifest_lists_the_sources_upstream_builds() {
-    let ws = ebe_engine::Workspace::load(&repo("examples/ledger")).unwrap();
-    let native = ws.deps["libui"].manifest.native.as_ref().unwrap();
+    let ws = ebe_engine::Workspace::load(&repo("vendor/libui")).unwrap();
+    let native = ws.manifest.native.as_ref().unwrap();
     let root = repo("vendor/libui");
     let mut listed = BTreeSet::new();
     for section in [Some(native), native.macos.as_deref(), native.linux.as_deref(), native.windows.as_deref()].into_iter().flatten() {

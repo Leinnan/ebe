@@ -1,0 +1,4073 @@
+// A retained UI: nodes laid out by `ebegine::layout`, each with a look, text or a picture and
+// a part to play (a button, a checkbox, a slider, a text field, a scroll view, a list, tabs),
+// which the pointer, the keyboard and gamepads work and which report what happened to them
+// as events. See [Tree].
+
+use core::math3d::{Vec2, Vec4};
+use core::sync::Arc;
+use ebegine::draw2d::{EffectId, Fill, Shape, ShapeStyle};
+use ebegine::gpu::Blend;
+use ebegine::input;
+use ebegine::input::{Input, KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_LEFT, KEY_LEFT_CONTROL, KEY_LEFT_SHIFT, KEY_LEFT_SUPER, KEY_RIGHT, KEY_RIGHT_CONTROL, KEY_RIGHT_SHIFT, KEY_RIGHT_SUPER, KEY_SPACE, KEY_TAB, KEY_UP, KEY_V, KEY_X, MOUSE_BUTTON_LEFT};
+use ebegine::kit::{Ease, PackedAtlas};
+use ebegine::layout::{Align, Display, Edges, FlexDirection, Justify, Layout, NodeId, Overflow, Position, Size, Space, Style, Val};
+use ebegine::text;
+use ebegine::text::{Font, Laid, Span, TextDecor};
+use gfx_core::{Color, Rect};
+
+/// Which side of its box a line of text keeps to.
+#[copy]
+#[reflect]
+pub enum TextAlign {
+    /// Kept to the left side.
+    Left,
+    /// Centred.
+    Center,
+    /// Kept to the right side.
+    Right,
+}
+
+/// How a node's text is drawn.
+#[copy]
+pub struct TextStyle {
+    /// Its height, in units.
+    pub size: f32,
+    /// Its colour as usual.
+    pub color: Color,
+    /// The colour while the widget it is part of is hovered or focused; `None` keeps `color`.
+    pub hover_color: Option<Color>,
+    /// The colour while that widget is disabled; `None` keeps `color`.
+    pub disabled_color: Option<Color>,
+    /// Which of the UI's font families draws it.
+    pub family: Family,
+    /// Which side of its box each line keeps to.
+    pub align: TextAlign,
+    /// Whether it breaks into lines to fit the width it is given.
+    pub wrap: bool,
+    /// Its outline and shadow, drawn from the distance fields of its glyphs.
+    pub decor: TextDecor,
+}
+
+impl TextStyle {
+    /// Text of `size` in `color`, in family 0, kept left, wrapped.
+    pub fn new(size: f32, color: Color) -> TextStyle {
+        TextStyle { size, color, hover_color: None, disabled_color: None, family: Family::new(0), align: TextAlign::Left, wrap: true, decor: TextDecor::none() }
+    }
+
+    /// The style with each line centred.
+    pub fn centered(self) -> TextStyle {
+        TextStyle { align: TextAlign::Center, ..self }
+    }
+
+    /// On one line, however long.
+    pub fn single_line(self) -> TextStyle {
+        TextStyle { wrap: false, ..self }
+    }
+
+    /// The style drawn in `family`.
+    pub fn in_family(self, family: Family) -> TextStyle {
+        TextStyle { family, ..self }
+    }
+
+    /// The style in `color` while its widget is hovered or focused.
+    pub fn with_hover(self, color: Color) -> TextStyle {
+        TextStyle { hover_color: Some(color), ..self }
+    }
+
+    /// The style with an outline `width` units wide in `color` round its glyphs.
+    pub fn with_outline(self, width: f32, color: Color) -> TextStyle {
+        TextStyle { decor: self.decor.outlined(width, color), ..self }
+    }
+
+    /// The style with a shadow in `color` `offset` units away, its edge fading over
+    /// `softness` units: bevy_ui's `TextShadow`.
+    pub fn with_shadow(self, offset: Vec2, softness: f32, color: Color) -> TextStyle {
+        TextStyle { decor: self.decor.shadowed(offset, softness, color), ..self }
+    }
+}
+
+/// How a node looks in each state it can be in: as usual, hovered or focused, held down,
+/// selected (a list's chosen line, the open tab), and disabled. A state with no look of its
+/// own looks as usual; the colours fade between the usual look and the hovered or held one.
+#[copy]
+pub struct Paint {
+    /// The look as usual; `None` draws nothing.
+    pub normal: Option<Look>,
+    /// The look while hovered or focused; `None` keeps `normal`.
+    pub hover: Option<Look>,
+    /// The look while held down; `None` keeps `normal`.
+    pub press: Option<Look>,
+    /// The look while selected; `None` keeps `normal`.
+    pub selected: Option<Look>,
+    /// The look while disabled; `None` keeps `normal`.
+    pub disabled: Option<Look>,
+    /// Rounded corners this many units across, for flat looks.
+    pub radius: f32,
+    /// Rounded corners this many hundredths of the node's shorter side across, in place of
+    /// `radius` when it is more than 0: bevy_ui's `border_radius` in percent.
+    pub radius_percent: f32,
+    /// A shadow under the box.
+    pub shadow: Option<BoxShadow>,
+    /// A line round the box, outside it.
+    pub outline: Option<Outline>,
+    /// A shape program that draws the box in place of a flat look, in the look's colour:
+    /// the SDF skins of bevy_smud.
+    pub skin: Option<Skin>,
+    /// A second colour a flat look runs to across the box.
+    pub gradient: Option<Gradient>,
+}
+
+/// What a flat look's colour runs to across a node's box: bevy_ui's `LinearGradient` of two
+/// stops. The look's own colour (in whichever state the node is) is where it starts.
+#[copy]
+pub struct Gradient {
+    /// The colour at the far side.
+    pub to: Color,
+    /// The direction it runs in, in radians from left to right, clockwise on the screen:
+    /// 0 runs left to right, `PI / 2.0` top to bottom.
+    pub angle: f32,
+}
+
+/// A shadow under a node's box, bevy_ui's `BoxShadow`: `offset` units away, the box grown
+/// by `spread` on every side, its edge fading over `blur` units.
+#[copy]
+pub struct BoxShadow {
+    /// Its colour.
+    pub color: Color,
+    /// How far it is moved from the box.
+    pub offset: Vec2,
+    /// How many units its edge fades over.
+    pub blur: f32,
+    /// How much bigger than the box it is on each side.
+    pub spread: f32,
+    /// The colour while the node is hovered or focused, faded to as its look is.
+    pub hover_color: Option<Color>,
+}
+
+impl BoxShadow {
+    /// A shadow of `color`, `offset` away, fading over `blur` units.
+    pub fn new(color: Color, offset: Vec2, blur: f32) -> BoxShadow {
+        BoxShadow { color, offset, blur, spread: 0.0, hover_color: None }
+    }
+
+    /// The same shadow grown by `spread` units on every side.
+    pub fn spread(self, spread: f32) -> BoxShadow {
+        BoxShadow { spread, ..self }
+    }
+
+    /// The same shadow in `color` while its node is hovered or focused: a glow that
+    /// brightens.
+    pub fn with_hover(self, color: Color) -> BoxShadow {
+        BoxShadow { hover_color: Some(color), ..self }
+    }
+}
+
+/// A line `width` units wide round a node's box, `offset` units outside it: bevy_ui's
+/// `Outline`.
+#[copy]
+pub struct Outline {
+    /// How thick the line is.
+    pub width: f32,
+    /// How far outside the box it starts.
+    pub offset: f32,
+    /// Its colour.
+    pub color: Color,
+}
+
+/// A shape program of the UI's batch ([ebegine::draw2d::Draw2d::shape_program]) drawing a
+/// node's box: its shape is [Shape::Custom] of `params`, filled with the node's look's
+/// colour, `aux` its second colour.
+#[copy]
+pub struct Skin {
+    /// The shape program from `Draw2d::shape_program`.
+    pub program: EffectId,
+    /// The numbers the program reads as `params`.
+    pub params: Vec4,
+    /// Its second colour.
+    pub aux: Color,
+}
+
+/// What [Tree::animate] moves a node's look to.
+#[copy]
+pub enum Prop {
+    /// How opaque it and what is in it are, from 0 to 1.
+    Opacity(f32),
+    /// How far it is drawn from where the layout puts it, in units.
+    Offset(Vec2),
+    /// How much bigger it and what is in it are drawn each way, about its middle.
+    Scale(Vec2),
+    /// How far it and what is in it are turned about its middle, in radians, clockwise on
+    /// the screen.
+    Rotation(f32),
+    /// The colour of its flat look as usual, in place of its paint's.
+    Background(Color),
+    /// The colour of its text, in place of its text style's.
+    TextColor(Color),
+    /// The colour of the shadow under its box, in place of its paint's: a glow that pulses.
+    /// A node whose paint has no shadow shows none.
+    ShadowColor(Color),
+}
+
+/// A property of a node on its way to a value.
+#[copy]
+struct Anim {
+    /// Which property: 0 opacity, 1 offset, 2 scale, 3 rotation, 4 background, 5 text colour,
+    /// 6 shadow colour.
+    which: u32,
+    from: Vec4,
+    to: Vec4,
+    seconds: f32,
+    delay: f32,
+    elapsed: f32,
+    ease: Ease,
+    /// Whether it has taken its starting value: when its delay is over.
+    started: bool,
+}
+
+impl Paint {
+    /// Nothing drawn.
+    pub fn none() -> Paint {
+        Paint { normal: None, hover: None, press: None, selected: None, disabled: None, radius: 0.0, radius_percent: 0.0, shadow: None, outline: None, skin: None, gradient: None }
+    }
+
+    /// A flat colour in every state.
+    pub fn flat(color: Color) -> Paint {
+        Paint { normal: Some(Look::flat(color)), ..Paint::none() }
+    }
+
+    /// `look` as usual, and in every state with no look of its own.
+    pub fn of(look: Look) -> Paint {
+        Paint { normal: Some(look), ..Paint::none() }
+    }
+
+    /// The paint with `look` while hovered or focused.
+    pub fn with_hover(self, look: Look) -> Paint {
+        Paint { hover: Some(look), ..self }
+    }
+
+    /// The paint with `look` while held down.
+    pub fn with_press(self, look: Look) -> Paint {
+        Paint { press: Some(look), ..self }
+    }
+
+    /// The paint with `look` while selected.
+    pub fn with_selected(self, look: Look) -> Paint {
+        Paint { selected: Some(look), ..self }
+    }
+
+    /// The paint with `look` while disabled.
+    pub fn with_disabled(self, look: Look) -> Paint {
+        Paint { disabled: Some(look), ..self }
+    }
+
+    /// The paint with its corners rounded `radius` units across.
+    pub fn rounded_percent(self, percent: f32) -> Paint {
+        Paint { radius_percent: percent, ..self }
+    }
+
+    /// The paint with a shadow under its box.
+    pub fn with_shadow(self, shadow: BoxShadow) -> Paint {
+        Paint { shadow: Some(shadow), ..self }
+    }
+
+    /// The paint with a line round its box.
+    pub fn with_outline(self, width: f32, offset: f32, color: Color) -> Paint {
+        Paint { outline: Some(Outline { width, offset, color }), ..self }
+    }
+
+    /// The paint drawn by a shape program in its looks' colours (white unless they say).
+    pub fn skinned(self, program: EffectId, params: Vec4, aux: Color) -> Paint {
+        let normal = match self.normal {
+            Some(look) => Some(look),
+            None => Some(Look::flat(Color::white())),
+        };
+        Paint { skin: Some(Skin { program, params, aux }), normal, ..self }
+    }
+
+    /// The paint with its flat looks running to `to` across the box, along `angle` radians
+    /// from left to right, clockwise on the screen (`PI / 2.0` runs top to bottom).
+    pub fn with_gradient(self, to: Color, angle: f32) -> Paint {
+        Paint { gradient: Some(Gradient { to, angle }), ..self }
+    }
+
+    /// The radius of the corners of a box of this size.
+    pub fn radius_for(self, rect: Rect) -> f32 {
+        if self.radius_percent > 0.0 { rect.width.min(rect.height) * self.radius_percent / 100.0 } else { self.radius }
+    }
+
+    /// The paint with rounded corners `radius` units across.
+    pub fn rounded(self, radius: f32) -> Paint {
+        Paint { radius, ..self }
+    }
+}
+
+/// What a [Tree]'s widgets look like unless told otherwise.
+#[copy]
+pub struct Theme {
+    /// How the text of checkboxes and list lines looks; its size sizes checkboxes too.
+    pub text: TextStyle,
+    /// How buttons look.
+    pub button: Paint,
+    /// How a button's label looks.
+    pub button_text: TextStyle,
+    /// How a checkbox's box looks.
+    pub check_box: Paint,
+    /// The colour of the mark in a checkbox that is on.
+    pub check_mark: Color,
+    /// How a slider's track looks.
+    pub slider_track: Paint,
+    /// How a slider's track looks up to its knob.
+    pub slider_fill: Paint,
+    /// How a slider's knob looks.
+    pub slider_knob: Paint,
+    /// How wide and high a slider's knob is.
+    pub knob_size: f32,
+    /// How text fields look.
+    pub input: Paint,
+    /// How the text typed into a text field looks.
+    pub input_text: TextStyle,
+    /// The colour of a text field's placeholder, shown while it is empty.
+    pub placeholder: Color,
+    /// The colour of a text field's caret.
+    pub caret: Color,
+    /// How a list's lines look; `selected` is the chosen one's look.
+    pub list_item: Paint,
+    /// How the headers of tabs look; `selected` is the open tab's look.
+    pub tab: Paint,
+    /// How the name on a tab's header looks.
+    pub tab_text: TextStyle,
+    /// The colour of a scroll view's scrollbar track.
+    pub scrollbar: Color,
+    /// The colour of the part of a scrollbar that stands for what is in view.
+    pub scrollbar_thumb: Color,
+    /// How wide a scrollbar is, in units.
+    pub scrollbar_width: f32,
+    /// How a tooltip's box looks.
+    pub tooltip: Paint,
+    /// How a tooltip's text looks.
+    pub tooltip_text: TextStyle,
+    /// Seconds the pointer rests on a node before its tooltip shows.
+    pub tooltip_delay: f32,
+    /// Seconds the colours of hover and press take to fade.
+    pub fade: f32,
+    /// What fills a node chosen by holding it ([Tree::set_hold]) from the left as it is held.
+    pub hold_fill: Color,
+}
+
+impl Theme {
+    /// Light text on dark grey panels with a blue accent.
+    pub fn dark() -> Theme {
+        let text = Color::rgb(230, 230, 235);
+        let accent = Color::rgb(70, 130, 220);
+        let face = Color::rgb(52, 54, 64);
+        let face_hover = Color::rgb(68, 72, 86);
+        let face_press = Color::rgb(40, 42, 50);
+        let button = Paint::flat(face).with_hover(Look::flat(face_hover)).with_press(Look::flat(face_press)).with_selected(Look::flat(accent)).with_disabled(Look::flat(Color::rgb(44, 44, 48))).rounded(4.0);
+        Theme {
+            text: TextStyle::new(18.0, text),
+            button,
+            button_text: TextStyle { disabled_color: Some(Color::rgb(120, 120, 128)), ..TextStyle::new(18.0, text).centered().single_line() },
+            check_box: Paint::of(Look::flat(Color::rgb(24, 24, 30)).with_border(1.0, Color::rgb(100, 104, 120))).with_hover(Look::flat(Color::rgb(36, 38, 48)).with_border(1.0, accent)).rounded(3.0),
+            check_mark: accent,
+            slider_track: Paint::flat(Color::rgb(30, 30, 36)).rounded(3.0),
+            slider_fill: Paint::flat(accent).rounded(3.0),
+            slider_knob: Paint::flat(text).with_hover(Look::flat(Color::white())).rounded(8.0),
+            knob_size: 16.0,
+            input: Paint::of(Look::flat(Color::rgb(24, 24, 30)).with_border(1.0, Color::rgb(80, 82, 96))).with_hover(Look::flat(Color::rgb(28, 28, 36)).with_border(1.0, accent)),
+            input_text: TextStyle::new(18.0, text).single_line(),
+            placeholder: Color::rgb(120, 120, 128),
+            caret: text,
+            list_item: Paint::none().with_hover(Look::flat(face_hover)).with_selected(Look::flat(accent)),
+            tab: Paint::flat(face).with_hover(Look::flat(face_hover)).with_selected(Look::flat(accent)),
+            tab_text: TextStyle::new(18.0, text).centered().single_line(),
+            scrollbar: Color::rgba(255, 255, 255, 20),
+            scrollbar_thumb: Color::rgba(255, 255, 255, 90),
+            scrollbar_width: 6.0,
+            tooltip: Paint::of(Look::flat(Color::rgba(16, 16, 20, 235)).with_border(1.0, Color::rgb(90, 90, 100))).rounded(3.0),
+            tooltip_text: TextStyle::new(16.0, text),
+            tooltip_delay: 0.5,
+            fade: 0.12,
+            hold_fill: Color::rgba(255, 255, 255, 70),
+        }
+    }
+}
+
+/// What happened to a node of a [Tree] during an update.
+#[copy]
+pub enum Event {
+    /// The pointer came onto it.
+    Hovered,
+    /// The pointer left it.
+    Unhovered,
+    /// The mouse button went down on it.
+    Pressed,
+    /// It was clicked, or activated from the keyboard or a gamepad.
+    Clicked,
+    /// Its value changed: a checkbox, a slider, a text field, a list's choice, the open tab.
+    Changed,
+    /// Return was pressed in a text field.
+    Submitted,
+    /// It took the keyboard's and gamepads' focus.
+    Focused,
+    /// It lost the focus.
+    Unfocused,
+    /// A text field started taking typing: the time to show an on-screen keyboard (or to
+    /// call `Window::start_text_input`), over [Tree::rect] of the field.
+    EditStarted,
+    /// A text field stopped taking typing.
+    EditEnded,
+    /// It started being dragged.
+    DragStarted,
+    /// It was dropped: on the drop target under the pointer, or on none.
+    Dropped(Option<NodeId>),
+    /// Escape (or a gamepad's back button, through [Tree::cancel]) was pressed while it was
+    /// the top modal scope.
+    Cancelled,
+}
+
+/// An [Event] and the node it happened to.
+#[copy]
+pub struct UiEvent {
+    /// The node it happened to.
+    pub node: NodeId,
+    /// What happened.
+    pub event: Event,
+}
+
+/// Where a node's text is ([Tree::laid_text]).
+pub struct LaidText {
+    /// How wide its widest line is, in units.
+    pub width: f32,
+    /// How high its lines are together, in units.
+    pub height: f32,
+    /// The height of its smallest letters, in units: its style's size, or the smallest
+    /// among the spans of rich text that are not blank.
+    pub size: f32,
+    /// The box of each glyph that has ink, and the colour it is drawn in.
+    pub glyphs: Vec<(Rect, Color)>,
+}
+
+/// What a node is to someone who cannot see it: what a screen reader calls it.
+#[copy]
+#[reflect]
+pub enum Role {
+    /// Nothing of its own: passed over unless it has a label.
+    None,
+    /// Text to be read.
+    Label,
+    /// A picture.
+    Image,
+    /// Something to press.
+    Button,
+    /// Something that is on or off.
+    Toggle,
+    /// A value to move between two ends.
+    Slider,
+    /// A field to type in.
+    TextInput,
+    /// A list to choose a line of.
+    List,
+    /// The header of a tab.
+    Tab,
+}
+
+impl Eq for Role {
+    fn eq(&self, other: &Role) -> bool {
+        role_number(*self) == role_number(*other)
+    }
+}
+
+fn role_number(r: Role) -> i32 {
+    match r {
+        Role::None => 0,
+        Role::Label => 1,
+        Role::Image => 2,
+        Role::Button => 3,
+        Role::Toggle => 4,
+        Role::Slider => 5,
+        Role::TextInput => 6,
+        Role::List => 7,
+        Role::Tab => 8,
+    }
+}
+
+/// A node as a screen reader would tell it: one entry of [Tree::accessible].
+pub struct Accessible {
+    /// The node.
+    pub node: NodeId,
+    /// What it is.
+    pub role: Role,
+    /// What it is called: its label ([Tree::set_label]), or else its text.
+    pub label: String,
+    /// Where it is drawn on the screen, in units.
+    pub rect: Rect,
+    /// Whether it takes no input now.
+    pub disabled: bool,
+    /// Whether it is on (a checkbox) or chosen (a list's line, the open tab).
+    pub on: bool,
+    /// Whether it has the focus.
+    pub focused: bool,
+    /// A slider's value.
+    pub value: f32,
+}
+
+#[copy]
+enum Kind {
+    Panel,
+    Button,
+    Toggle,
+    Slider,
+    TextInput,
+    Scroll,
+    List,
+    Tabs,
+}
+
+impl Eq for Kind {
+    fn eq(&self, other: &Kind) -> bool {
+        kind_number(*self) == kind_number(*other)
+    }
+}
+
+fn kind_number(k: Kind) -> i32 {
+    match k {
+        Kind::Panel => 0,
+        Kind::Button => 1,
+        Kind::Toggle => 2,
+        Kind::Slider => 3,
+        Kind::TextInput => 4,
+        Kind::Scroll => 5,
+        Kind::List => 6,
+        Kind::Tabs => 7,
+    }
+}
+
+struct Item {
+    kind: Kind,
+    paint: Paint,
+    text: String,
+    text_style: Option<TextStyle>,
+    /// The runs of a rich label; none for plain text.
+    spans: Vec<Span>,
+    image: Option<(Image, Rect, Color)>,
+    blocks: bool,
+    focusable: bool,
+    disabled: bool,
+    selected: bool,
+    on: bool,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    cursor: usize,
+    text_scroll: f32,
+    placeholder: String,
+    secret: bool,
+    max_chars: usize,
+    tooltip: Option<String>,
+    draggable: bool,
+    drop_target: bool,
+    // the nodes a widget is made of (a button's label, a slider's fill and knob, a
+    // checkbox's box, tabs' headers), and a tab's pages
+    parts: Vec<NodeId>,
+    pages: Vec<NodeId>,
+    choice: Option<usize>,
+    owner: Option<NodeId>,
+    hover: f32,
+    press: f32,
+    opacity: f32,
+    shown_opacity: f32,
+    offset: Vec2,
+    scale: Vec2,
+    rotation: f32,
+    background: Option<Color>,
+    text_tint: Option<Color>,
+    anims: Vec<Anim>,
+    // seconds hover and press take to fade (0: the theme's), and their curve
+    transition: f32,
+    ease: Ease,
+    // how much bigger it is drawn while hovered and while held
+    hover_scale: f32,
+    press_scale: f32,
+    // the tint of its picture while hovered and while held
+    image_hover: Option<Color>,
+    image_press: Option<Color>,
+    // what it and its ancestors' scales, turns and offsets make of the layout's units, as
+    // two rows of a matrix
+    affine: [f32; 6],
+    tag: u64,
+    // seconds it must be held to be chosen (0: chosen at once), and how long it has been
+    hold: f32,
+    held: f32,
+    // seconds its held look takes to fade (0: as long as `transition`)
+    press_transition: f32,
+    // its picture's corners: units across, or hundredths of its shorter side when
+    // `image_radius_percent` is more than 0
+    image_radius: f32,
+    image_radius_percent: f32,
+    // how it mixes with what is under it (`None`: as the batch does)
+    blend: Option<Blend>,
+    // the colour of its shadow, in place of its paint's
+    shadow_tint: Option<Color>,
+    // what a screen reader calls it and takes it for (`None`: by its kind)
+    label: Option<String>,
+    role: Option<Role>,
+    // what its text was last laid out for, and the lines of wrapped text or the runs of rich
+    // text that came of it: kept from one draw to the next while its text, its style and
+    // its width stay the same (see `Tree::keep_text`)
+    laid_for: Option<TextFit>,
+    lines: Vec<String>,
+    laid: Option<Laid>,
+}
+
+// what laying out a node's text depends on, beside the text: its width and its style
+#[copy]
+struct TextFit {
+    width: f32,
+    size: f32,
+    family: usize,
+    spacing: f32,
+    wrap: bool,
+    align: TextAlign,
+}
+
+fn text_fit(width: f32, style: TextStyle, spacing: f32) -> TextFit {
+    TextFit { width, size: style.size, family: style.family.index, spacing, wrap: style.wrap, align: style.align }
+}
+
+fn same_fit(a: Option<TextFit>, b: TextFit) -> bool {
+    match a {
+        Some(a) => a.width == b.width && a.size == b.size && a.family == b.family && a.spacing == b.spacing && a.wrap == b.wrap && a.align == b.align,
+        None => false,
+    }
+}
+
+// how far along the spare width a line of rich text goes for `align`
+fn align_share(align: TextAlign) -> f32 {
+    match align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => 0.5,
+        TextAlign::Right => 1.0,
+    }
+}
+
+impl Item {
+    fn new() -> Item {
+        Item {
+            kind: Kind::Panel,
+            paint: Paint::none(),
+            text: String::new(),
+            text_style: None,
+            spans: Vec::new(),
+            image: None,
+            blocks: false,
+            focusable: false,
+            disabled: false,
+            selected: false,
+            on: false,
+            value: 0.0,
+            min: 0.0,
+            max: 1.0,
+            step: 0.0,
+            cursor: 0,
+            text_scroll: 0.0,
+            placeholder: String::new(),
+            secret: false,
+            max_chars: 0,
+            tooltip: None,
+            draggable: false,
+            drop_target: false,
+            parts: Vec::new(),
+            pages: Vec::new(),
+            choice: None,
+            owner: None,
+            hover: 0.0,
+            press: 0.0,
+            opacity: 1.0,
+            shown_opacity: 1.0,
+            offset: Vec2::ZERO,
+            scale: Vec2::new(1.0, 1.0),
+            rotation: 0.0,
+            background: None,
+            text_tint: None,
+            anims: Vec::new(),
+            transition: 0.0,
+            ease: Ease::Linear,
+            hover_scale: 1.0,
+            press_scale: 1.0,
+            image_hover: None,
+            image_press: None,
+            affine: IDENTITY,
+            tag: 0,
+            hold: 0.0,
+            held: 0.0,
+            press_transition: 0.0,
+            image_radius: 0.0,
+            image_radius_percent: 0.0,
+            blend: None,
+            shadow_tint: None,
+            label: None,
+            role: None,
+            laid_for: None,
+            lines: Vec::new(),
+            laid: None,
+        }
+    }
+
+    fn interactive(&self) -> bool {
+        match self.kind {
+            Kind::Panel => self.draggable || self.drop_target || self.tooltip.is_some() || self.focusable,
+            Kind::Scroll => false,
+            Kind::List => false,
+            Kind::Tabs => false,
+            _ => true,
+        }
+    }
+}
+
+struct Drag {
+    node: NodeId,
+    start: Vec2,
+    active: bool,
+}
+
+/// A press that may turn into scrolling: the scroll view under it, where the pointer and
+/// the view's scroll were when it went down, and how fast it scrolls, in units a second.
+#[copy]
+struct Pan {
+    node: NodeId,
+    start: Vec2,
+    scroll: Vec2,
+    active: bool,
+    speed: Vec2,
+}
+
+/// How far a press moves along a scroll view before it scrolls it instead of pressing.
+const PAN_START: f32 = 8.0;
+
+/// A retained UI: a tree of nodes that stays from frame to frame, laid out by flexbox and
+/// grid ([ebegine::layout], as Bevy's UI is), drawn through a [Ui] and worked by the pointer
+/// and the keyboard.
+///
+/// Each node has a `layout::Style` for the layout and a [Paint] for its looks; text, a picture or a
+/// part to play make it a label, an image or a widget. The builders ([Tree::button],
+/// [Tree::checkbox], [Tree::slider], [Tree::text_input], [Tree::scroll_view], [Tree::list],
+/// [Tree::tabs]) put together the nodes of a widget from the [Theme]. Each frame
+/// [Tree::update] lays the tree out, works it with the input and gathers [UiEvent]s, which
+/// [Tree::take_events] hands over; [Tree::draw] draws it.
+///
+/// ```ebe no_run
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::assets::Source;
+/// # use ebegine::audio::{Bus, Mixer};
+/// # use ebegine::input::Input;
+/// # use ebegine::layout::Style;
+/// # use ebegine::text::Font;
+/// # use gfx_core::Color;
+/// # fn start() {}
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let font = Font::new(app.gpu(), Source::resources().bytes("fonts/Body.ttf")?)?;
+/// # let mut ui = Ui::new(app.gpu(), app.format(), font)?;
+/// # let input = Input::new();
+/// # let mut mixer = Mixer::new_or_silent()?;
+/// # let dt = frame.dt;
+/// let mut tree = Tree::for_ui(&ui);
+/// let menu = tree.add_screen(Style::css("width: 100%; height: 100%; justify-content: center; align-items: center")?);
+/// let column = tree.panel(menu, Style::css("flex-direction: column; padding: 16px; row-gap: 8px")?, Paint::flat(Color::rgb(20, 20, 28)));
+/// let play = tree.button(column, Style::css("width: 220px; height: 44px")?, "Play");
+/// let music = tree.slider(column, Style::css("width: 220px; height: 24px")?, 0.0, 1.0, 0.8);
+/// // each frame:
+/// tree.update(&input, ui.screen_rect(), ui.scale(), dt);
+/// for e in tree.take_events().iter() {
+///     if e.node == play && e.event == Event::Clicked { start(); }
+///     if e.node == music && e.event == Event::Changed { mixer.set_bus_volume(Bus::Music, tree.value(music)); }
+/// }
+/// ui.begin(app.gpu(), &input, frame.width(), frame.height(), dt);
+/// tree.draw(&mut ui);
+/// ```
+///
+/// A widget's state lives in the tree ([Tree::is_on], [Tree::value], [Tree::text],
+/// [Tree::choice]); the game sets it with the same names' setters. Nodes under a modal scope
+/// ([Tree::push_modal]) are the only ones the pointer and the focus reach. A node made
+/// draggable is dragged by the pointer and reported dropped on the drop target under it, as
+/// an inventory moves items. A node with a tooltip shows it after the pointer rests on it.
+
+/// What [Tree::draw] can leave out ([Tree::set_hidden]): one bit for each kind of paint.
+pub const PAINT_FILL: u32 = 1;
+pub const PAINT_SKIN: u32 = 2;
+pub const PAINT_GRADIENT: u32 = 4;
+pub const PAINT_IMAGE: u32 = 8;
+pub const PAINT_TEXT: u32 = 16;
+pub const PAINT_SHADOW: u32 = 32;
+pub const PAINT_OUTLINE: u32 = 64;
+
+pub struct Tree {
+    /// The layout of the nodes: rectangles, scrolling and styles.
+    pub layout: Layout,
+    /// What widgets look like when they are made.
+    pub theme: Theme,
+    items: Vec<Item>,
+    root: NodeId,
+    fonts: Vec<Arc<Font>>,
+    spacing: f32,
+    screen: Rect,
+    pointer: Vec2,
+    hovered: Option<NodeId>,
+    pressed: Option<NodeId>,
+    focused: Option<NodeId>,
+    editing: bool,
+    drag: Option<Drag>,
+    scroll_drag: Option<(NodeId, f32)>,
+    modals: Vec<NodeId>,
+    rested: f32,
+    tooltip: Option<(String, Vec2)>,
+    events: Vec<UiEvent>,
+    over: bool,
+    time: f32,
+    // seconds until a stick held over moves the focus again
+    nav_repeat: f32,
+    // what chooses is held on a gamepad this frame, and a hold was completed and is not let
+    // go of yet
+    pad_hold: bool,
+    hold_done: bool,
+    // animations jump to their ends
+    reduce_motion: bool,
+    // box shadows are drawn
+    shadows: bool,
+    // kinds of paint [Tree::draw] leaves out ([Tree::set_hidden]): a probe for what a
+    // screen's interface costs
+    hidden: u32,
+    // the focused node looks hovered: the keyboard or a gamepad moved the focus last
+    focus_shown: bool,
+    // the pointer is a finger, which points at nothing once it is lifted
+    touch_pointer: bool,
+    raw_pointer: Vec2,
+    // a mouse scrolls by dragging too
+    drag_scroll: bool,
+    pan: Option<Pan>,
+    // a scroll view gliding on after a drag, and how fast
+    fling: Option<(NodeId, Vec2)>,
+    // text is not drawn: a tool looks at the screen without it
+    text_hidden: bool,
+}
+
+impl Tree {
+    /// A tree that measures text with `fonts` (family 0 first), as [Font::measurer] makes
+    /// them: on a server or in a test, fonts made by [Font::measuring].
+    pub fn new(fonts: Vec<Font>) -> Tree {
+        let mut layout = Layout::new();
+        let screen_style = Style { width: Val::Percent(100.0), height: Val::Percent(100.0), ..Style::new() };
+        let root = layout.add(screen_style);
+        let mut shared: Vec<Arc<Font>> = Vec::new();
+        let mut rest = fonts;
+        while rest.len() > 0 {
+            shared.push(Arc::new(rest.remove(0)));
+        }
+        let mut tree = Tree {
+            layout,
+            theme: Theme::dark(),
+            items: Vec::new(),
+            root,
+            fonts: shared,
+            spacing: 1.0,
+            screen: Rect::new(0.0, 0.0, 0.0, 0.0),
+            pointer: Vec2::new(-1.0e6, -1.0e6),
+            hovered: None,
+            pressed: None,
+            focused: None,
+            editing: false,
+            drag: None,
+            scroll_drag: None,
+            modals: Vec::new(),
+            rested: 0.0,
+            tooltip: None,
+            events: Vec::new(),
+            over: false,
+            time: 0.0,
+            nav_repeat: -2.0,
+            pad_hold: false,
+            hold_done: false,
+            reduce_motion: false,
+            shadows: true,
+            hidden: 0,
+            focus_shown: true,
+            touch_pointer: false,
+            raw_pointer: Vec2::new(-1.0e6, -1.0e6),
+            drag_scroll: false,
+            pan: None,
+            fling: None,
+            text_hidden: false,
+        };
+        tree.item_mut(root);
+        tree
+    }
+
+    /// A tree that measures text as `ui` draws it, in each of its families.
+    pub fn for_ui(ui: &Ui) -> Tree {
+        let mut fonts: Vec<Font> = Vec::new();
+        for font in ui.fonts.iter() {
+            fonts.push(font.measurer());
+        }
+        let mut tree = Tree::new(fonts);
+        tree.spacing = ui.spacing;
+        tree
+    }
+
+    /// Another family to measure text in: the measurer of the font given to
+    /// [Ui::add_family], in the same order.
+    pub fn add_family(&mut self, font: Font) -> Family {
+        self.fonts.push(Arc::new(font));
+        Family::new(self.fonts.len() - 1)
+    }
+
+    fn item_mut(&mut self, id: NodeId) -> &mut Item {
+        let i = id.index();
+        while self.items.len() <= i {
+            self.items.push(Item::new());
+        }
+        &mut self.items[i]
+    }
+
+    fn item(&self, id: NodeId) -> &Item {
+        &self.items[id.index()]
+    }
+
+    fn fresh(&mut self, id: NodeId) {
+        let i = id.index();
+        while self.items.len() <= i {
+            self.items.push(Item::new());
+        }
+        self.items[i] = Item::new();
+    }
+
+    // building
+
+    /// The node that is the whole screen; [Tree::add_screen] hangs nodes under it.
+    pub fn screen(&self) -> NodeId {
+        self.root
+    }
+
+    /// A node laid out against the whole screen, as a root node is in Bevy: at the top left
+    /// or where its insets put it, its percentages of the screen, as big as its content
+    /// where its size is `Auto`. Screens added later are drawn over earlier ones.
+    pub fn add_screen(&mut self, style: Style) -> NodeId {
+        let s = Style { position: Position::Absolute, ..style };
+        self.add(self.root, s)
+    }
+
+    /// A node with `style` and nothing drawn, last under `parent`.
+    pub fn add(&mut self, parent: NodeId, style: Style) -> NodeId {
+        let id = self.layout.add(style);
+        self.fresh(id);
+        self.layout.add_child(parent, id);
+        id
+    }
+
+    /// A panel: a node drawn in `paint`, which takes the pointer where it is drawn.
+    pub fn panel(&mut self, parent: NodeId, style: Style, paint: Paint) -> NodeId {
+        let id = self.add(parent, style);
+        let item = self.item_mut(id);
+        item.paint = paint;
+        item.blocks = paint.normal.is_some();
+        id
+    }
+
+    /// Text, measured by its font: as wide as it is when `style` leaves the width `Auto`,
+    /// wrapped to the width it is given.
+    pub fn label(&mut self, parent: NodeId, style: Style, text: str, text_style: TextStyle) -> NodeId {
+        let id = self.add(parent, style);
+        self.item_mut(id).text_style = Some(text_style);
+        self.set_text(id, text);
+        id
+    }
+
+    /// Rich text: `spans` in their own sizes, colours and families on shared baselines,
+    /// measured as [Tree::label] measures text. `text_style` gives only the alignment and
+    /// whether it wraps. [text::markup] makes spans of tagged text:
+    ///
+    /// ```ebe no_run
+    /// # use ebegine::layout::Style;
+    /// # use ebegine::text;
+    /// # use ebegine::text::{Font, Span};
+    /// # use gfx_core::Color;
+    /// # let mut tree = Tree::new(Vec::new());
+    /// # let dialog = tree.add_screen(Style::new());
+    /// let base = Span::new("", 16.0, Color::white());
+    /// let line = text::markup("Talk to [color=#ffcc00]Mira[/color].", &base)?;
+    /// tree.rich_label(dialog, Style::new(), line, TextStyle::new(16.0, Color::white()));
+    /// ```
+    pub fn rich_label(&mut self, parent: NodeId, style: Style, spans: Vec<Span>, text_style: TextStyle) -> NodeId {
+        let id = self.add(parent, style);
+        self.item_mut(id).text_style = Some(text_style);
+        self.set_spans(id, spans);
+        id
+    }
+
+    /// Change the runs of a rich label.
+    pub fn set_spans(&mut self, node: NodeId, spans: Vec<Span>) {
+        let mut text = String::new();
+        for span in spans.iter() {
+            text.push_str(span.text.as_str());
+        }
+        let item = self.item_mut(node);
+        item.text = text;
+        item.spans = spans;
+        item.laid_for = None;
+        self.measure_label(node);
+    }
+
+    /// The part `source` (in texels) of `image` stretched over the node's content box,
+    /// tinted. A picture has no size of its own: give it one in `style`.
+    pub fn image(&mut self, parent: NodeId, style: Style, image: Image, source: Rect, tint: Color) -> NodeId {
+        let id = self.add(parent, style);
+        self.item_mut(id).image = Some((image, source, tint));
+        id
+    }
+
+    /// A button with `text` centred on it, in the theme's looks. Its content is laid out as
+    /// a flex row; more can go under it.
+    pub fn button(&mut self, parent: NodeId, style: Style, text: str) -> NodeId {
+        let id = self.button_with(parent, style, self.theme.button);
+        let label_style = Style { flex_grow: 1.0, ..Style::new() };
+        let label = self.label(id, label_style, text, self.theme.button_text);
+        self.item_mut(label).owner = Some(id);
+        self.item_mut(id).parts.push(label);
+        id
+    }
+
+    /// A button with nothing on it, drawn in `paint`: for an inventory slot, an icon button,
+    /// a card. Its content is the game's.
+    pub fn button_with(&mut self, parent: NodeId, style: Style, paint: Paint) -> NodeId {
+        let s = Style { justify_content: if style.justify_content == Justify::Default { Justify::Center } else { style.justify_content }, align_items: if style.align_items == Align::Default { Align::Center } else { style.align_items }, ..style };
+        let id = self.add(parent, s);
+        let item = self.item_mut(id);
+        item.kind = Kind::Button;
+        item.paint = paint;
+        item.blocks = true;
+        item.focusable = true;
+        id
+    }
+
+    /// A checkbox: a box and `text` beside it, which a click turns on and off.
+    pub fn checkbox(&mut self, parent: NodeId, text: str, on: bool) -> NodeId {
+        let row = Style { align_items: Align::Center, column_gap: Val::Px(8.0), ..Style::new() };
+        let id = self.add(parent, row);
+        let side = self.theme.text.size + 2.0;
+        let box_style = Style { width: Val::Px(side), height: Val::Px(side), flex_shrink: 0.0, ..Style::new() };
+        let b = self.panel(id, box_style, self.theme.check_box);
+        let label = self.label(id, Style::new(), text, self.theme.text);
+        let item = self.item_mut(id);
+        item.kind = Kind::Toggle;
+        item.on = on;
+        item.blocks = true;
+        item.focusable = true;
+        item.parts.push(b);
+        item.parts.push(label);
+        self.item_mut(b).owner = Some(id);
+        self.item_mut(b).blocks = false;
+        self.item_mut(label).owner = Some(id);
+        id
+    }
+
+    /// A slider from `min` to `max` at `value`: a track across the node, filled up to the
+    /// knob. Dragging, clicking on the track and the arrow keys move it.
+    pub fn slider(&mut self, parent: NodeId, style: Style, min: f32, max: f32, value: f32) -> NodeId {
+        let id = self.add(parent, style);
+        let track_style = Style { position: Position::Absolute, inset: Edges::new(Val::Px(0.0), Val::Px(0.0), Val::Percent(50.0), Val::Auto), height: Val::Px(6.0), margin: Edges::new(Val::Px(0.0), Val::Px(0.0), Val::Px(-3.0), Val::Px(0.0)), ..Style::new() };
+        let track = self.panel(id, track_style, self.theme.slider_track);
+        let fill = self.panel(track, Style { height: Val::Percent(100.0), ..Style::new() }, self.theme.slider_fill);
+        let k = self.theme.knob_size;
+        let knob_style = Style { position: Position::Absolute, inset: Edges::new(Val::Percent(0.0), Val::Auto, Val::Percent(50.0), Val::Auto), width: Val::Px(k), height: Val::Px(k), margin: Edges::new(Val::Px(-k / 2.0), Val::Px(0.0), Val::Px(-k / 2.0), Val::Px(0.0)), ..Style::new() };
+        let knob = self.panel(id, knob_style, self.theme.slider_knob);
+        for part in [track, fill, knob] {
+            self.item_mut(part).owner = Some(id);
+            self.item_mut(part).blocks = false;
+        }
+        let item = self.item_mut(id);
+        item.kind = Kind::Slider;
+        item.blocks = true;
+        item.focusable = true;
+        item.min = min;
+        item.max = max;
+        item.parts.push(fill);
+        item.parts.push(knob);
+        self.set_value(id, value);
+        id
+    }
+
+    /// A text field showing `placeholder` while it is empty. A click or the focus starts
+    /// editing; Return submits, Escape stops.
+    pub fn text_input(&mut self, parent: NodeId, style: Style, placeholder: str) -> NodeId {
+        let padded = if style.padding.left == Val::Px(0.0) && style.padding.top == Val::Px(0.0) { Style { padding: Edges::new(Val::Px(6.0), Val::Px(6.0), Val::Px(4.0), Val::Px(4.0)), ..style } } else { style };
+        let s = Style { overflow_x: Overflow::Clip, ..padded };
+        let id = self.layout.add(s);
+        self.fresh(id);
+        self.layout.add_child(parent, id);
+        let item = self.item_mut(id);
+        item.kind = Kind::TextInput;
+        item.paint = self.theme.input;
+        item.text_style = Some(self.theme.input_text);
+        item.blocks = true;
+        item.focusable = true;
+        item.placeholder = String::from(placeholder);
+        self.measure_text_input(id);
+        id
+    }
+
+    /// A box whose content scrolls on the axes `style` sets `overflow` to scroll (down, when
+    /// it sets neither), with the wheel and by dragging its scroll bar.
+    pub fn scroll_view(&mut self, parent: NodeId, style: Style) -> NodeId {
+        let scrolls = style.overflow_x == Overflow::Scroll || style.overflow_y == Overflow::Scroll;
+        let s = if scrolls { style } else { Style { overflow_y: Overflow::Scroll, overflow_x: Overflow::Clip, ..style } };
+        let id = self.add(parent, s);
+        let item = self.item_mut(id);
+        item.kind = Kind::Scroll;
+        item.blocks = true;
+        id
+    }
+
+    /// A list of lines to choose one of, scrolling down when they overflow it: a click or
+    /// the arrow keys choose.
+    pub fn list(&mut self, parent: NodeId, style: Style, lines: [str]) -> NodeId {
+        let s = Style { flex_direction: FlexDirection::Column, overflow_y: Overflow::Scroll, overflow_x: Overflow::Clip, ..style };
+        let id = self.add(parent, s);
+        let item = self.item_mut(id);
+        item.kind = Kind::List;
+        item.blocks = true;
+        for line in lines {
+            self.list_add(id, line);
+        }
+        id
+    }
+
+    /// Another line at the end of a list; its node.
+    pub fn list_add(&mut self, list: NodeId, text: str) -> NodeId {
+        let line_style = Style { padding: Edges::new(Val::Px(8.0), Val::Px(8.0), Val::Px(4.0), Val::Px(4.0)), flex_shrink: 0.0, ..Style::new() };
+        let line = self.button_with(list, line_style, self.theme.list_item);
+        let s = Style { justify_content: Justify::FlexStart, ..self.layout.style(line).clone() };
+        self.layout.set_style(line, s);
+        let label = self.label(line, Style { flex_grow: 1.0, ..Style::new() }, text, self.theme.text);
+        self.item_mut(label).owner = Some(line);
+        let item = self.item_mut(line);
+        item.owner = Some(list);
+        item.focusable = false;
+        item.parts.push(label);
+        self.item_mut(list).parts.push(line);
+        self.item_mut(list).focusable = true;
+        line
+    }
+
+    /// Tabs: a row of headers named `names` over pages, of which the chosen one is shown.
+    /// [Tree::tab_page] gives a page to fill.
+    pub fn tabs(&mut self, parent: NodeId, style: Style, names: [str]) -> NodeId {
+        let s = Style { flex_direction: FlexDirection::Column, ..style };
+        let id = self.add(parent, s);
+        let row = self.add(id, Style { column_gap: Val::Px(2.0), flex_shrink: 0.0, ..Style::new() });
+        let pages = self.add(id, Style { flex_grow: 1.0, flex_direction: FlexDirection::Column, min_height: Val::Px(0.0), ..Style::new() });
+        let mut headers: Vec<NodeId> = Vec::new();
+        let mut contents: Vec<NodeId> = Vec::new();
+        for name in names {
+            let header = self.button_with(row, Style { padding: Edges::new(Val::Px(14.0), Val::Px(14.0), Val::Px(6.0), Val::Px(6.0)), ..Style::new() }, self.theme.tab);
+            let label = self.label(header, Style::new(), name, self.theme.tab_text);
+            self.item_mut(label).owner = Some(header);
+            self.item_mut(header).parts.push(label);
+            self.item_mut(header).owner = Some(id);
+            headers.push(header);
+            // no taller than the tabs leave it, or a scroll view on it grows instead of scrolling
+            let page = self.add(pages, Style { flex_grow: 1.0, flex_direction: FlexDirection::Column, min_height: Val::Px(0.0), ..Style::new() });
+            contents.push(page);
+        }
+        let item = self.item_mut(id);
+        item.kind = Kind::Tabs;
+        item.parts = headers;
+        item.pages = contents;
+        self.select_tab(id, 0, false);
+        id
+    }
+
+    /// The page of tab `index`.
+    pub fn tab_page(&self, tabs: NodeId, index: usize) -> NodeId {
+        self.item(tabs).pages[index]
+    }
+
+    /// Remove `node` and everything under it.
+    pub fn remove(&mut self, node: NodeId) {
+        if node == self.root {
+            return;
+        }
+        if self.focused == Some(node) {
+            self.set_focus(None);
+        }
+        self.layout.remove(node);
+        self.modals.retain(|m: &NodeId| -> bool { *m != node });
+    }
+
+    // state
+
+    /// The text of a label, a button, a checkbox or a text field.
+    pub fn text(&self, node: NodeId) -> str {
+        let target = self.text_node(node);
+        self.item(target).text.as_str()
+    }
+
+    /// Change the text of a label, a button, a checkbox or a text field.
+    pub fn set_text(&mut self, node: NodeId, text: str) {
+        let target = self.text_node(node);
+        {
+            let existing = self.item(target);
+            if existing.text.as_str() == text && existing.spans.is_empty() {
+                return;
+            }
+        }
+        let item = self.item_mut(target);
+        item.text = String::from(text);
+        item.spans = Vec::new();
+        item.laid_for = None;
+        match item.kind {
+            Kind::TextInput => {
+                let count = item.text.chars().count();
+                if item.cursor > count {
+                    item.cursor = count;
+                }
+                self.measure_text_input(target);
+            }
+            _ => self.measure_label(target),
+        }
+    }
+
+    fn text_node(&self, node: NodeId) -> NodeId {
+        let item = self.item(node);
+        match item.kind {
+            Kind::Button => if item.parts.len() > 0 { item.parts[0] } else { node },
+            Kind::Toggle => item.parts[1],
+            _ => node,
+        }
+    }
+
+    fn measure_label(&mut self, node: NodeId) {
+        let item = self.item(node);
+        let style = match item.text_style {
+            Some(s) => s,
+            None => return,
+        };
+        let spacing = self.spacing;
+        if !item.spans.is_empty() {
+            let spans = copy_spans(item.spans.as_slice());
+            let mut fonts: Vec<Arc<Font>> = Vec::new();
+            for font in self.fonts.iter() {
+                fonts.push(font.share());
+            }
+            let measure = |kw: Option<f32>, kh: Option<f32>, aw: Space, _ah: Space| -> Size { rich_size(fonts.as_slice(), spans.as_slice(), spacing, style.wrap, kw, kh, aw) };
+            self.layout.set_measure(node, Some(measure));
+            return;
+        }
+        let family = if style.family.index < self.fonts.len() { style.family.index } else { 0 };
+        let font = self.fonts[family].share();
+        let text = item.text.clone();
+        let measure = |kw: Option<f32>, kh: Option<f32>, aw: Space, _ah: Space| -> Size { text_size(font.as_ref(), text.as_str(), style.size, spacing, style.wrap, kw, kh, aw) };
+        self.layout.set_measure(node, Some(measure));
+    }
+
+    fn measure_text_input(&mut self, node: NodeId) {
+        let item = self.item(node);
+        let size = match item.text_style {
+            Some(s) => s.size,
+            None => self.theme.input_text.size,
+        };
+        let measure = |kw: Option<f32>, kh: Option<f32>, _aw: Space, _ah: Space| -> Size { Size::new(kw.unwrap_or(120.0), kh.unwrap_or(size)) };
+        self.layout.set_measure(node, Some(measure));
+    }
+
+    /// Whether a checkbox (or a toggle) is on.
+    pub fn is_on(&self, node: NodeId) -> bool {
+        self.item(node).on
+    }
+
+    /// Turn a checkbox (or a toggle) on or off, without a `Changed` event.
+    pub fn set_on(&mut self, node: NodeId, on: bool) {
+        self.item_mut(node).on = on;
+    }
+
+    /// Where a slider is, from its `min` to its `max`.
+    pub fn value(&self, node: NodeId) -> f32 {
+        self.item(node).value
+    }
+
+    /// Move a slider to `value`, kept in its range and on its steps.
+    pub fn set_value(&mut self, node: NodeId, value: f32) {
+        let item = self.item_mut(node);
+        let mut v = value.max(item.min.min(item.max)).min(item.max.max(item.min));
+        if item.step > 0.0 {
+            v = item.min + ((v - item.min) / item.step).round() * item.step;
+            v = v.max(item.min.min(item.max)).min(item.max.max(item.min));
+        }
+        item.value = v;
+        let t = if item.max != item.min { (v - item.min) / (item.max - item.min) } else { 0.0 };
+        if item.parts.len() == 2 {
+            let fill = item.parts[0];
+            let knob = item.parts[1];
+            self.layout.style_mut(fill).width = Val::Percent(t * 100.0);
+            self.layout.style_mut(knob).inset.left = Val::Percent(t * 100.0);
+        }
+    }
+
+    /// A slider's steps: values it stops at between `min` and `max`; 0 for none.
+    pub fn set_step(&mut self, node: NodeId, step: f32) {
+        self.item_mut(node).step = step;
+        let v = self.item(node).value;
+        self.set_value(node, v);
+    }
+
+    /// The chosen line of a list, or the open tab of tabs.
+    pub fn choice(&self, node: NodeId) -> Option<usize> {
+        self.item(node).choice
+    }
+
+    /// Choose line `index` of a list (`None` for none), or open tab `index`.
+    pub fn set_choice(&mut self, node: NodeId, index: Option<usize>) {
+        match self.item(node).kind {
+            Kind::Tabs => self.select_tab(node, index.unwrap_or(0), false),
+            _ => self.select_line(node, index, false),
+        }
+    }
+
+    /// Hide or show text typed into a text field, as for a password.
+    pub fn set_secret(&mut self, node: NodeId, secret: bool) {
+        self.item_mut(node).secret = secret;
+    }
+
+    /// The most characters a text field takes; 0 for no limit.
+    pub fn set_max_chars(&mut self, node: NodeId, count: usize) {
+        self.item_mut(node).max_chars = count;
+    }
+
+    /// Whether a node takes no clicks and no focus, and looks so.
+    pub fn set_disabled(&mut self, node: NodeId, disabled: bool) {
+        self.item_mut(node).disabled = disabled;
+        if disabled && self.focused == Some(node) {
+            self.set_focus(None);
+        }
+    }
+
+    /// Whether a node is disabled ([Tree::set_disabled]).
+    pub fn is_disabled(&self, node: NodeId) -> bool {
+        self.item(node).disabled
+    }
+
+    /// Whether a node looks selected, as a list's chosen line does.
+    pub fn set_selected(&mut self, node: NodeId, selected: bool) {
+        self.item_mut(node).selected = selected;
+    }
+
+    /// Show a node or hide it (`display: none`, taking no room).
+    pub fn set_visible(&mut self, node: NodeId, visible: bool) {
+        let want = if visible { Display::Flex } else { Display::None };
+        if self.layout.style(node).display != want {
+            self.layout.style_mut(node).display = want;
+        }
+    }
+
+    /// Give a node `paint` to look by; one with a usual look also stops the pointer.
+    pub fn set_paint(&mut self, node: NodeId, paint: Paint) {
+        let item = self.item_mut(node);
+        item.paint = paint;
+        if paint.normal.is_some() {
+            item.blocks = true;
+        }
+    }
+
+    /// Whether the pointer stops at a node (and what is under it gets no clicks).
+    pub fn set_blocks(&mut self, node: NodeId, blocks: bool) {
+        self.item_mut(node).blocks = blocks;
+    }
+
+    /// Whether the focus can rest on a node.
+    pub fn set_focusable(&mut self, node: NodeId, focusable: bool) {
+        self.item_mut(node).focusable = focusable;
+    }
+
+    /// Text shown by the pointer after it rests on the node.
+    pub fn set_tooltip(&mut self, node: NodeId, text: Option<str>) {
+        let item = self.item_mut(node);
+        item.tooltip = match text {
+            Some(t) => Some(String::from(t)),
+            None => None,
+        };
+        item.blocks = true;
+    }
+
+    /// Whether the pointer can drag the node: see [Event::DragStarted] and [Event::Dropped].
+    pub fn set_draggable(&mut self, node: NodeId, draggable: bool) {
+        let item = self.item_mut(node);
+        item.draggable = draggable;
+        item.blocks = true;
+    }
+
+    /// Whether a dragged node can be dropped on this one.
+    pub fn set_drop_target(&mut self, node: NodeId, target: bool) {
+        let item = self.item_mut(node);
+        item.drop_target = target;
+        item.blocks = true;
+    }
+
+    /// A number of the game's on a node, such as the index of the item in an inventory slot.
+    pub fn set_tag(&mut self, node: NodeId, tag: u64) {
+        self.item_mut(node).tag = tag;
+    }
+
+    /// The number set on a node with [Tree::set_tag]; 0 unless set.
+    pub fn tag(&self, node: NodeId) -> u64 {
+        self.item(node).tag
+    }
+
+    /// Fade a node and what is under it to `opacity` over `seconds`.
+    pub fn fade_to(&mut self, node: NodeId, opacity: f32, seconds: f32) {
+        self.animate(node, Prop::Opacity(opacity), seconds, Ease::CubicOut, 0.0);
+    }
+
+    /// Slide a node and what is in it, as drawn, `offset` units from where the layout puts
+    /// it, over `seconds`.
+    pub fn slide_to(&mut self, node: NodeId, offset: Vec2, seconds: f32) {
+        self.animate(node, Prop::Offset(offset), seconds, Ease::CubicOut, 0.0);
+    }
+
+    /// Moves a property of a node's look to a value over `seconds` along `ease`, starting
+    /// `delay` seconds from now, from what it is when it starts; an animation of the same
+    /// property before it stops. Scales, turns and offsets carry what is in the node with
+    /// it, and the pointer finds the node where it is drawn. With [Tree::set_reduce_motion]
+    /// the property takes its value at once.
+    pub fn animate(&mut self, node: NodeId, prop: Prop, seconds: f32, ease: Ease, delay: f32) {
+        let (which, to) = prop_parts(prop);
+        let instant = self.reduce_motion || (seconds <= 0.0 && delay <= 0.0);
+        let item = self.item_mut(node);
+        let mut k = item.anims.len();
+        while k > 0 {
+            k -= 1;
+            if item.anims[k].which == which {
+                item.anims.remove(k);
+            }
+        }
+        if instant {
+            set_prop(item, which, to);
+            return;
+        }
+        let from = get_prop(item, which);
+        item.anims.push(Anim { which, from, to, seconds: seconds.max(0.0), delay: delay.max(0.0), elapsed: 0.0, ease, started: delay <= 0.0 });
+    }
+
+    /// Sets a property of a node's look at once, stopping its animation.
+    pub fn set_prop(&mut self, node: NodeId, prop: Prop) {
+        self.animate(node, prop, 0.0, Ease::Linear, 0.0);
+    }
+
+    /// How opaque a node is of itself, before its ancestors' opacity.
+    pub fn opacity(&self, node: NodeId) -> f32 {
+        self.item(node).opacity
+    }
+
+    /// How far a node is drawn from where the layout puts it.
+    pub fn offset(&self, node: NodeId) -> Vec2 {
+        self.item(node).offset
+    }
+
+    /// How much bigger a node is drawn each way, before its hovered and held scales.
+    pub fn scale(&self, node: NodeId) -> Vec2 {
+        self.item(node).scale
+    }
+
+    /// How far a node is turned, in radians.
+    pub fn rotation(&self, node: NodeId) -> f32 {
+        self.item(node).rotation
+    }
+
+    /// Whether a property of a node is still on its way, or waiting to start.
+    pub fn is_animating(&self, node: NodeId) -> bool {
+        self.item(node).anims.len() > 0
+    }
+
+    /// Animations take their values at once: a setting for those whom motion troubles.
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        self.reduce_motion = reduce;
+        if reduce {
+            for item in self.items.iter_mut() {
+                while item.anims.len() > 0 {
+                    let a = item.anims.remove(0);
+                    set_prop(item, a.which, a.to);
+                }
+            }
+        }
+    }
+
+    /// Whether animations take their values at once.
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
+    /// How long a node's colours take to fade into their hovered and held looks, and along
+    /// which curve: bevy_hui's `delay` and `ease`. 0 seconds keeps the theme's.
+    pub fn set_transition(&mut self, node: NodeId, seconds: f32, ease: Ease) {
+        let item = self.item_mut(node);
+        item.transition = seconds.max(0.0);
+        item.ease = ease;
+    }
+
+    /// How long a node's held look takes to come, when that is not as long as
+    /// [Tree::set_transition] says for its hovered one: a press that answers at once under
+    /// a slower hover. Letting go takes the transition's time, as the hover does. 0 seconds
+    /// keeps the transition's for both.
+    pub fn set_press_transition(&mut self, node: NodeId, seconds: f32) {
+        self.item_mut(node).press_transition = seconds.max(0.0);
+    }
+
+    /// Rounds the corners of a node's picture, `radius` units across: bevy_ui's
+    /// `border_radius` on an image. 0 leaves them square.
+    pub fn set_image_radius(&mut self, node: NodeId, radius: f32) {
+        let item = self.item_mut(node);
+        item.image_radius = radius.max(0.0);
+        item.image_radius_percent = 0.0;
+    }
+
+    /// Rounds the corners of a node's picture by `percent` hundredths of its shorter side:
+    /// 50 makes a square picture a disc.
+    pub fn set_image_radius_percent(&mut self, node: NodeId, percent: f32) {
+        let item = self.item_mut(node);
+        item.image_radius = 0.0;
+        item.image_radius_percent = percent.max(0.0);
+    }
+
+    /// How a node mixes with what is under it: [ebegine::gpu::Blend::Additive] for a glint
+    /// or a glow that lightens. Its children mix as usual; `None` is as usual again.
+    pub fn set_blend(&mut self, node: NodeId, blend: Option<Blend>) {
+        self.item_mut(node).blend = blend;
+    }
+
+    /// How a node mixes with what is under it, when [Tree::set_blend] said: `None` as
+    /// usual.
+    pub fn blend(&self, node: NodeId) -> Option<Blend> {
+        let i = node.index();
+        if i < self.items.len() { self.items[i].blend } else { None }
+    }
+
+    /// Whether box shadows are drawn: off for a slow GPU, where each is a blurred quad
+    /// bigger than its box.
+    pub fn set_shadows(&mut self, on: bool) {
+        self.shadows = on;
+    }
+
+    /// Whether box shadows are drawn.
+    pub fn shadows(&self) -> bool {
+        self.shadows
+    }
+
+    /// Kinds of paint [Tree::draw] leaves out, as `PAINT_*` added together: for measuring
+    /// what a screen's interface costs on a GPU (Rust's `UI_HIDE` stripped the same kinds).
+    /// The tree keeps its paints: only what a frame draws changes.
+    pub fn set_hidden(&mut self, kinds: u32) {
+        self.hidden = kinds;
+    }
+
+    /// What [Tree::draw] leaves out ([Tree::set_hidden]).
+    pub fn hidden(&self) -> u32 {
+        self.hidden
+    }
+
+    /// Whether `kind` is left out of a frame ([Tree::set_hidden]).
+    fn hides(&self, kind: u32) -> bool {
+        self.hidden & kind != 0
+    }
+
+    /// Whether the focused node looks hovered. The tree shows the focus once the keyboard or
+    /// a gamepad moves or uses it, and stops once the pointer presses: a button pressed by a
+    /// mouse or a finger does not stay lit. A text field being typed in always shows it. A
+    /// game played by touch starts with it off.
+    pub fn set_focus_shown(&mut self, shown: bool) {
+        self.focus_shown = shown;
+    }
+
+    /// Whether the focused node looks hovered now.
+    pub fn focus_shown(&self) -> bool {
+        self.focus_shown
+    }
+
+    /// Whether dragging with the mouse scrolls the scroll view under it, as a finger always
+    /// does: a press that moves 8 units along the view scrolls it and presses
+    /// nothing, and the view glides on when let go. Sliders, text fields and draggable
+    /// nodes keep their own drags.
+    pub fn set_drag_scroll(&mut self, on: bool) {
+        self.drag_scroll = on;
+    }
+
+    /// Whether a scroll view is being scrolled by a drag.
+    pub fn is_panning(&self) -> bool {
+        match self.pan {
+            Some(p) => p.active,
+            None => false,
+        }
+    }
+
+    /// Whether text is drawn. With it off every node keeps its place and its box and draws
+    /// no text: for a tool that compares the screen with and without its words, as a
+    /// contrast check does.
+    pub fn set_text_shown(&mut self, shown: bool) {
+        self.text_hidden = !shown;
+    }
+
+    /// Whether text is drawn ([Tree::set_text_shown]).
+    pub fn text_shown(&self) -> bool {
+        !self.text_hidden
+    }
+
+    /// Whether the pointer stops at a node ([Tree::set_blocks]).
+    pub fn blocks(&self, node: NodeId) -> bool {
+        self.item(node).blocks
+    }
+
+    /// Whether a node is something to work rather than to look at: a button, a toggle, a
+    /// slider, a text field, or a panel that is dragged, dropped on, focused or has a
+    /// tooltip. The pointer's events go to the nearest such node at or above the one it is
+    /// on.
+    pub fn is_interactive(&self, node: NodeId) -> bool {
+        self.item(node).interactive()
+    }
+
+    /// How much bigger a node is drawn while hovered and while held
+    /// ([Tree::set_state_scale]): 1 and 1 for one that does not change.
+    pub fn state_scale(&self, node: NodeId) -> (f32, f32) {
+        let item = self.item(node);
+        (item.hover_scale, item.press_scale)
+    }
+
+    /// A node's picture and the part of it shown, in texels. `None` for a node without one.
+    pub fn image_source(&self, node: NodeId) -> Option<(Image, Rect)> {
+        match self.item(node).image {
+            Some((image, source, _)) => Some((image, source)),
+            None => None,
+        }
+    }
+
+    /// Where a node's text is as it is drawn now: how big its lines are together, and the
+    /// box and colour of every glyph that has ink, in the layout's units before the node's
+    /// own scale, turn and offset (as [Layout::rect] is). `None` for a node without text.
+    /// A text field tells the text typed in it, or its placeholder.
+    pub fn laid_text(&self, node: NodeId) -> Option<LaidText> {
+        let item = self.item(node);
+        let style = item.text_style?;
+        let content = self.layout.content_rect(node);
+        let mut out = LaidText { width: 0.0, height: 0.0, size: style.size, glyphs: Vec::new() };
+        let family = if style.family.index < self.fonts.len() { style.family.index } else { 0 };
+        let font = self.fonts[family].as_ref();
+        let color = item.text_tint.unwrap_or(style.color);
+        if item.kind == Kind::TextInput {
+            let (shown, tint, scroll) = if item.text.is_empty() { (item.placeholder.clone(), self.theme.placeholder, 0.0) } else { (self.shown_text(node), color, item.text_scroll) };
+            let at = Vec2::new((content.x - scroll).round(), (content.y + (content.height - style.size) / 2.0).round());
+            out.width = font.width(shown.as_str(), style.size, self.spacing);
+            out.height = if shown.is_empty() { 0.0 } else { style.size };
+            for b in font.glyph_boxes(shown.as_str(), style.size, self.spacing).iter() {
+                out.glyphs.push((Rect::new(at.x + b.x, at.y + b.y, b.width, b.height), tint));
+            }
+            return Some(out);
+        }
+        if !item.spans.is_empty() {
+            let width = if style.wrap { Some(content.width + 0.5) } else { None };
+            let mut laid = rich_laid(self.fonts.as_slice(), item.spans.as_slice(), self.spacing, width);
+            let at = match style.align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => 0.5,
+                TextAlign::Right => 1.0,
+            };
+            laid.align(content.width, at);
+            let top = if laid.height < content.height && style.align == TextAlign::Center { content.y + (content.height - laid.height) / 2.0 } else { content.y };
+            let origin = Vec2::new(content.x.round(), top.round());
+            out.width = laid.width;
+            out.height = laid.height;
+            let mut smallest = f32::INFINITY;
+            for span in item.spans.iter() {
+                if !span.text.as_str().trim().is_empty() {
+                    smallest = smallest.min(span.size);
+                }
+            }
+            if smallest < f32::INFINITY {
+                out.size = smallest;
+            }
+            for piece in laid.pieces.iter() {
+                let span = &item.spans[piece.span];
+                let face = self.fonts[if span.font < self.fonts.len() { span.font } else { 0 }].as_ref();
+                for b in face.glyph_boxes(piece.text.as_str(), span.size, self.spacing).iter() {
+                    out.glyphs.push((Rect::new(origin.x + piece.x + b.x, origin.y + piece.y + b.y, b.width, b.height), span.color));
+                }
+            }
+            return Some(out);
+        }
+        if item.text.is_empty() {
+            return Some(out);
+        }
+        let lines = if style.wrap { font.wrap(item.text.as_str(), style.size, self.spacing, content.width + 0.5) } else { split_lines(item.text.as_str()) };
+        let step = font.line_height(style.size);
+        let lines_h = step * lines.len() as f32 - font.line_gap;
+        let top = if lines_h < content.height && style.align == TextAlign::Center { content.y + (content.height - lines_h) / 2.0 } else { content.y };
+        out.height = lines_h.max(0.0);
+        for k in 0..lines.len() {
+            let w = font.width(lines[k].as_str(), style.size, self.spacing);
+            out.width = out.width.max(w);
+            let x = match style.align {
+                TextAlign::Left => content.x,
+                TextAlign::Center => content.x + (content.width - w) / 2.0,
+                TextAlign::Right => content.x + content.width - w,
+            };
+            let at = Vec2::new(x.round(), (top + k as f32 * step).round());
+            for b in font.glyph_boxes(lines[k].as_str(), style.size, self.spacing).iter() {
+                out.glyphs.push((Rect::new(at.x + b.x, at.y + b.y, b.width, b.height), color));
+            }
+        }
+        Some(out)
+    }
+
+    /// A node's paint, as it was given.
+    pub fn paint(&self, node: NodeId) -> Paint {
+        self.item(node).paint
+    }
+
+    /// The colour of a node's flat look as usual, as it is drawn now: where an animation of
+    /// [Prop::Background] has brought it, or else its paint's. `None` for a node that draws
+    /// no box.
+    pub fn background(&self, node: NodeId) -> Option<Color> {
+        let item = self.item(node);
+        match item.background {
+            Some(c) => Some(c),
+            None => match item.paint.normal {
+                Some(look) => Some(look.color),
+                None => None,
+            },
+        }
+    }
+
+    /// The colour of a node's text as usual, as it is drawn now ([Prop::TextColor] or its
+    /// style's). `None` for a node without text.
+    pub fn text_color(&self, node: NodeId) -> Option<Color> {
+        let item = self.item(node);
+        match item.text_style {
+            Some(style) => Some(item.text_tint.unwrap_or(style.color)),
+            None => None,
+        }
+    }
+
+    /// How a node's text is drawn. `None` for a node without text.
+    pub fn text_style(&self, node: NodeId) -> Option<TextStyle> {
+        self.item(node).text_style
+    }
+
+    /// The tint of a node's picture as usual. `None` for a node without one.
+    pub fn image_tint(&self, node: NodeId) -> Option<Color> {
+        match self.item(node).image {
+            Some((_, _, tint)) => Some(tint),
+            None => None,
+        }
+    }
+
+    /// The colour of the shadow under a node's box as usual, as it is drawn now
+    /// ([Prop::ShadowColor] or its paint's). `None` for a node without one.
+    pub fn shadow_color(&self, node: NodeId) -> Option<Color> {
+        let item = self.item(node);
+        match item.paint.shadow {
+            Some(shadow) => Some(item.shadow_tint.unwrap_or(shadow.color)),
+            None => None,
+        }
+    }
+
+    /// What a screen reader calls a node, in place of its text: a button that is only a
+    /// picture, a slider. `None` goes back to its text.
+    pub fn set_label(&mut self, node: NodeId, label: Option<str>) {
+        self.item_mut(node).label = match label {
+            Some(text) => Some(String::from(text)),
+            None => None,
+        };
+    }
+
+    /// What a screen reader calls a node: its label, or else its text, or else the text of
+    /// its first part that has some (a button's label).
+    pub fn label_of(&self, node: NodeId) -> String {
+        let item = self.item(node);
+        match &item.label {
+            Some(label) => return label.clone(),
+            None => {}
+        }
+        if !item.text.is_empty() {
+            return item.text.clone();
+        }
+        for part in item.parts.iter() {
+            let text = self.item(*part).text.as_str();
+            if !text.is_empty() {
+                return String::from(text);
+            }
+        }
+        String::new()
+    }
+
+    /// What a screen reader takes a node for, in place of what its kind says; `None` goes
+    /// back to that.
+    pub fn set_role(&mut self, node: NodeId, role: Option<Role>) {
+        self.item_mut(node).role = role;
+    }
+
+    /// What a screen reader takes a node for: what [Tree::set_role] says, or by its kind (a
+    /// button, a checkbox, a slider, a text field, a list, a tab's header), a picture or
+    /// text for a node that is only that.
+    pub fn role(&self, node: NodeId) -> Role {
+        let item = self.item(node);
+        match item.role {
+            Some(role) => return role,
+            None => {}
+        }
+        match item.kind {
+            Kind::Button => {
+                let tab = match item.owner {
+                    Some(o) => self.item(o).kind == Kind::Tabs,
+                    None => false,
+                };
+                if tab { Role::Tab } else { Role::Button }
+            }
+            Kind::Toggle => Role::Toggle,
+            Kind::Slider => Role::Slider,
+            Kind::TextInput => Role::TextInput,
+            Kind::List => Role::List,
+            _ => {
+                if item.owner.is_some() {
+                    // a part of a widget is told with it
+                    Role::None
+                } else if item.text_style.is_some() && (!item.text.is_empty() || !item.spans.is_empty()) {
+                    Role::Label
+                } else if item.image.is_some() && item.label.is_some() {
+                    Role::Image
+                } else if item.label.is_some() && item.focusable {
+                    Role::Button
+                } else {
+                    Role::None
+                }
+            }
+        }
+    }
+
+    /// The nodes a screen reader would tell, in the order they are drawn: those shown, in
+    /// the modal scope, that have a role, each with [Tree::label_of] it.
+    pub fn accessible(&self) -> Vec<Accessible> {
+        let mut out: Vec<Accessible> = Vec::new();
+        for id in self.layout.paint_order(self.root).iter() {
+            let id = *id;
+            let i = id.index();
+            if i >= self.items.len() || self.layout.is_hidden(id) || !self.in_scope(id) {
+                continue;
+            }
+            let role = self.role(id);
+            if role == Role::None {
+                continue;
+            }
+            let item = &self.items[i];
+            if item.shown_opacity <= 0.0 || self.layout.visible_rect(id).is_none() {
+                continue;
+            }
+            let label = self.label_of(id);
+            let on = item.on || item.selected;
+            out.push(Accessible { node: id, role, label, rect: self.drawn_rect(id), disabled: item.disabled, on, focused: self.focused == Some(id), value: item.value });
+        }
+        out
+    }
+
+    /// How much bigger a node and what is in it are drawn while hovered or focused and
+    /// while held, about its middle, fading as its colours do: 1 for no change.
+    pub fn set_state_scale(&mut self, node: NodeId, hover: f32, press: f32) {
+        let item = self.item_mut(node);
+        item.hover_scale = hover;
+        item.press_scale = press;
+    }
+
+    /// The tint of a node's picture while hovered or focused and while held, fading as its
+    /// colours do: bevy_hui's `hover:image_color` and `pressed:image_color`.
+    pub fn set_image_states(&mut self, node: NodeId, hover: Option<Color>, press: Option<Color>) {
+        let item = self.item_mut(node);
+        item.image_hover = hover;
+        item.image_press = press;
+    }
+
+    /// The tint of a node's picture as usual.
+    pub fn set_image_tint(&mut self, node: NodeId, tint: Color) {
+        let item = self.item_mut(node);
+        match item.image {
+            Some((image, source, _)) => item.image = Some((image, source, tint)),
+            None => {}
+        }
+    }
+
+    /// Shows the frame `key` of a packed atlas on a node, its picture being the atlas's
+    /// texture as the UI holds it ([Ui::add_image]). False when the atlas has no such frame.
+    pub fn set_image_named(&mut self, node: NodeId, image: Image, atlas: &PackedAtlas, key: str, tint: Color) -> bool {
+        match atlas.source(key) {
+            Some(source) => {
+                self.item_mut(node).image = Some((image, source, tint));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A node showing the frame `key` of a packed atlas ([Tree::set_image_named]); a node
+    /// without a picture when the atlas has no such frame.
+    pub fn image_named(&mut self, parent: NodeId, style: Style, image: Image, atlas: &PackedAtlas, key: str, tint: Color) -> NodeId {
+        let node = self.add(parent, style);
+        let _ = self.set_image_named(node, image, atlas, key, tint);
+        node
+    }
+
+    /// Where a node is drawn on the screen, in units: its rectangle through its own and its
+    /// ancestors' scales, turns and offsets, as the box round it when turned.
+    pub fn drawn_rect(&self, node: NodeId) -> Rect {
+        bounds(self.item(node).affine, self.layout.rect(node))
+    }
+
+    /// The part of the screen a node is cut to as it is drawn, in units: what its clipping
+    /// ancestors leave it ([Layout::clip]), moved as the nearest of them is. The offset,
+    /// scale and turn of the node, and of what stands between it and that ancestor, move it
+    /// inside the cut and leave the cut where it is. `None` when nothing clips it.
+    pub fn drawn_clip(&self, node: NodeId) -> Option<Rect> {
+        let clip = self.layout.clip(node)?;
+        Some(bounds(self.clip_affine(node), clip))
+    }
+
+    // the transform of what clips a node: that of the nearest ancestor that cuts its
+    // children
+    fn clip_affine(&self, node: NodeId) -> [f32; 6] {
+        let mut at = self.layout.parent(node);
+        while let Some(p) = at {
+            let style = self.layout.style(p);
+            if style.overflow_x.clips() || style.overflow_y.clips() {
+                return if p.index() < self.items.len() { self.items[p.index()].affine } else { IDENTITY };
+            }
+            at = self.layout.parent(p);
+        }
+        IDENTITY
+    }
+
+    /// Where a node is on the screen, in units.
+    pub fn rect(&self, node: NodeId) -> Rect {
+        self.layout.rect(node)
+    }
+
+    /// The node under the pointer that takes it, if any.
+    pub fn hovered(&self) -> Option<NodeId> {
+        self.hovered
+    }
+
+    /// Whether the node is the one under the pointer that takes it.
+    pub fn is_hovered(&self, node: NodeId) -> bool {
+        self.hovered == Some(node)
+    }
+
+    /// Whether the pointer is held down on the node.
+    pub fn is_pressed(&self, node: NodeId) -> bool {
+        self.pressed == Some(node)
+    }
+
+    /// The tooltip showing, and where its top left corner is.
+    pub fn tooltip(&self) -> Option<(str, Vec2)> {
+        match &self.tooltip {
+            Some((text, at)) => Some((text.as_str(), *at)),
+            None => None,
+        }
+    }
+
+    /// The node that has the focus.
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    /// Give `node` the focus (or take it from all with `None`).
+    pub fn focus(&mut self, node: Option<NodeId>) {
+        self.set_focus(node);
+    }
+
+    /// The node being dragged.
+    pub fn dragged(&self) -> Option<NodeId> {
+        match &self.drag {
+            Some(d) => if d.active { Some(d.node) } else { None },
+            None => None,
+        }
+    }
+
+    /// Whether the pointer is on the UI (or dragging in it): the game leaves the clicks to
+    /// the UI then.
+    pub fn wants_pointer(&self) -> bool {
+        self.over || self.pressed.is_some() || self.dragged().is_some()
+    }
+
+    /// Whether a text field is taking typing: the game leaves the keys to the UI then.
+    pub fn wants_keyboard(&self) -> bool {
+        self.editing
+    }
+
+    /// Make `node` a modal scope: until it is popped, only it and what is under it take the
+    /// pointer and the focus, and Escape sends it [Event::Cancelled]. The focus moves into
+    /// it.
+    pub fn push_modal(&mut self, node: NodeId) {
+        self.modals.push(node);
+        let first = self.focusables();
+        if first.len() > 0 {
+            self.set_focus(Some(first[0]));
+        } else {
+            self.set_focus(None);
+        }
+    }
+
+    /// End the top modal scope.
+    pub fn pop_modal(&mut self) -> Option<NodeId> {
+        let top = self.modals.pop();
+        self.set_focus(None);
+        top
+    }
+
+    /// The top modal scope.
+    pub fn modal(&self) -> Option<NodeId> {
+        if self.modals.len() > 0 { Some(self.modals[self.modals.len() - 1]) } else { None }
+    }
+
+    /// What Escape does, for a gamepad's back button: sends the top modal scope
+    /// [Event::Cancelled], or takes the focus away.
+    pub fn cancel(&mut self) {
+        match self.modal() {
+            Some(m) => self.events.push(UiEvent { node: m, event: Event::Cancelled }),
+            None => self.set_focus(None),
+        }
+    }
+
+    /// Activate the focused node, as Return does: for a gamepad's confirm button.
+    pub fn activate_focused(&mut self) {
+        match self.focused {
+            Some(f) => self.activate(f),
+            None => {}
+        }
+    }
+
+    /// The events since the last call, oldest first.
+    pub fn take_events(&mut self) -> Vec<UiEvent> {
+        core::replace(&mut self.events, Vec::new())
+    }
+
+    /// Whether `event` happened to `node` among `events`.
+    pub fn happened(events: [UiEvent], node: NodeId, event: Event) -> bool {
+        for e in events {
+            if e.node == node && same_event(e.event, event) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // each frame
+
+    /// Lay the tree out in `screen` (in units, as [Ui::screen_rect] gives it), work it with
+    /// `input` (whose pointer is in pixels, `scale` to a unit) and step its animations by
+    /// `dt` seconds.
+    pub fn update(&mut self, input: &Input, screen: Rect, scale: f32, dt: f32) {
+        self.time += dt;
+        self.screen = screen;
+        self.relayout();
+        let down = input.mouse_down(MOUSE_BUTTON_LEFT) && !input.mouse_taken();
+        let pressed_now = input.mouse_pressed(MOUSE_BUTTON_LEFT) && !input.mouse_taken();
+        // a finger on the screen moves the pointer as a mouse would, and leaves it where it
+        // was lifted: there the pointer is on nothing, until a finger or a mouse moves it
+        let fingers = input.touches().len() > 0;
+        let raw = input.mouse() * (1.0 / scale);
+        let lifting = input.mouse_released(MOUSE_BUTTON_LEFT) || self.pressed.is_some() || self.pan.is_some();
+        if fingers {
+            self.touch_pointer = true;
+        } else if self.touch_pointer && !down && !lifting && raw.distance(self.raw_pointer) > 0.01 {
+            self.touch_pointer = false;
+        }
+        self.raw_pointer = raw;
+        let lifted = self.touch_pointer && !fingers && !down && !lifting;
+        let pointer = if input.mouse_taken() || lifted { Vec2::new(-1.0e6, -1.0e6) } else { raw };
+        let moved = pointer.distance(self.pointer) > 0.01;
+        self.pointer = pointer;
+        let released_now = input.mouse_released(MOUSE_BUTTON_LEFT) || (!down && (self.pressed.is_some() || self.pan.is_some()));
+
+        // what is under the pointer; nothing while it scrolls a view
+        let hit = self.hit(pointer);
+        self.over = hit.is_some();
+        let target = match hit {
+            Some(h) => if self.is_panning() { None } else { self.target_of(h) },
+            None => None,
+        };
+        if !same_node(target, self.hovered) {
+            match self.hovered {
+                Some(old) => self.events.push(UiEvent { node: old, event: Event::Unhovered }),
+                None => {}
+            }
+            match target {
+                Some(new) => self.events.push(UiEvent { node: new, event: Event::Hovered }),
+                None => {}
+            }
+            self.hovered = target;
+            self.rested = 0.0;
+            self.tooltip = None;
+        } else if !moved {
+            self.rested += dt;
+        } else {
+            self.rested = 0.0;
+            self.tooltip = None;
+        }
+
+        // the button going down
+        if pressed_now {
+            self.focus_shown = false;
+            self.fling = None;
+            self.pan = None;
+            match target {
+                Some(t) => {
+                    if !self.item(t).disabled {
+                        self.pressed = Some(t);
+                        self.events.push(UiEvent { node: t, event: Event::Pressed });
+                        if self.item(t).focusable || self.item(t).kind == Kind::TextInput {
+                            self.set_focus(Some(t));
+                        } else {
+                            match self.item(t).owner {
+                                Some(o) => if self.item(o).focusable { self.set_focus(Some(o)) } else { self.set_focus(None) },
+                                None => self.set_focus(None),
+                            }
+                        }
+                        if self.item(t).kind == Kind::Slider {
+                            self.slide_to_pointer(t);
+                        }
+                        if self.item(t).kind == Kind::TextInput {
+                            self.place_caret(t, pointer.x);
+                        }
+                        if self.item(t).draggable {
+                            self.drag = Some(Drag { node: t, start: pointer, active: false });
+                        }
+                    }
+                }
+                None => self.set_focus(None),
+            }
+            // a scroll bar's thumb
+            match self.scrollbar_at(pointer) {
+                Some((node, grab)) => {
+                    self.scroll_drag = Some((node, grab));
+                }
+                None => {}
+            }
+            // a press that may come to scroll the view it is in
+            if (self.touch_pointer || self.drag_scroll) && self.scroll_drag.is_none() && self.drag.is_none() {
+                let own_drag = match self.pressed {
+                    Some(p) => self.item(p).kind == Kind::Slider || self.item(p).kind == Kind::TextInput,
+                    None => false,
+                };
+                if !own_drag {
+                    match self.scroller_at(pointer, Vec2::new(1.0, 1.0)) {
+                        Some(node) => {
+                            let (sx, sy) = self.layout.scroll(node);
+                            self.pan = Some(Pan { node, start: pointer, scroll: Vec2::new(sx, sy), active: false, speed: Vec2::ZERO });
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
+        // the button held
+        if down {
+            match self.pressed {
+                Some(p) => {
+                    if self.item(p).kind == Kind::Slider && moved {
+                        self.slide_to_pointer(p);
+                    }
+                }
+                None => {}
+            }
+            let mut start_drag = false;
+            match &self.drag {
+                Some(d) => {
+                    if !d.active && pointer.distance(d.start) > 4.0 {
+                        start_drag = true;
+                    }
+                }
+                None => {}
+            }
+            if start_drag {
+                let node = match &self.drag {
+                    Some(d) => d.node,
+                    None => self.root,
+                };
+                match &mut self.drag {
+                    Some(d) => d.active = true,
+                    None => {}
+                }
+                self.events.push(UiEvent { node, event: Event::DragStarted });
+            }
+            match self.scroll_drag {
+                Some((node, grab)) => self.drag_scrollbar(node, grab, pointer),
+                None => {}
+            }
+            match self.pan {
+                Some(pan) => self.drag_scroll_view(pan, pointer, dt),
+                None => {}
+            }
+        }
+
+        // the button coming up
+        if released_now {
+            let dragging = self.dragged();
+            match dragging {
+                Some(node) => {
+                    let onto = self.drop_target_at(pointer, node);
+                    self.events.push(UiEvent { node, event: Event::Dropped(onto) });
+                }
+                None => match self.pressed {
+                    Some(p) => {
+                        if same_node(target, Some(p)) && !self.item(p).disabled {
+                            self.activate(p);
+                        }
+                    }
+                    None => {}
+                },
+            }
+            self.pressed = None;
+            self.drag = None;
+            self.scroll_drag = None;
+            // a view let go of while it scrolls glides on
+            match self.pan {
+                Some(pan) => {
+                    if pan.active && !self.reduce_motion && pan.speed.length() > 40.0 {
+                        self.fling = Some((pan.node, pan.speed));
+                    }
+                }
+                None => {}
+            }
+            self.pan = None;
+        }
+        match self.fling {
+            Some((node, speed)) => {
+                if !self.layout.contains(node) {
+                    self.fling = None;
+                } else {
+                    let (bx, by) = self.layout.scroll(node);
+                    self.layout.scroll_by(node, speed.x * dt, speed.y * dt);
+                    let (ax, ay) = self.layout.scroll(node);
+                    let slower = speed * (1.0 - (dt * 4.0).min(1.0));
+                    let stuck = (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.01;
+                    self.fling = if stuck || slower.length() < 20.0 { None } else { Some((node, slower)) };
+                }
+            }
+            None => {}
+        }
+
+        // the wheel
+        let wheel = input.wheel();
+        if wheel.x != 0.0 || wheel.y != 0.0 {
+            match self.scroller_at(pointer, wheel) {
+                Some(node) => {
+                    self.layout.scroll_by(node, -wheel.x * 40.0, -wheel.y * 40.0);
+                    self.over = true;
+                    self.fling = None;
+                }
+                None => {}
+            }
+        }
+
+        // the keyboard
+        self.keys(input);
+
+        // what is chosen by holding it
+        let key_hold = !input.keyboard_taken() && !self.editing && (input.key_down(KEY_ENTER) || input.key_down(KEY_SPACE));
+        let mut holding: Option<NodeId> = None;
+        match self.pressed {
+            Some(p) => {
+                if down && same_node(target, Some(p)) && self.item(p).hold > 0.0 {
+                    holding = Some(p);
+                }
+            }
+            None => {}
+        }
+        if holding.is_none() && (key_hold || self.pad_hold) {
+            match self.focused {
+                Some(f) => {
+                    if self.item(f).hold > 0.0 && !self.item(f).disabled {
+                        holding = Some(f);
+                    }
+                }
+                None => {}
+            }
+        }
+        self.pad_hold = false;
+        let held_index = match holding {
+            Some(h) => h.index(),
+            None => usize::MAX,
+        };
+        for i in 0..self.items.len() {
+            let item = &mut self.items[i];
+            if item.hold > 0.0 && i != held_index {
+                item.held = (item.held - dt * 3.0).max(0.0);
+            }
+        }
+        match holding {
+            Some(h) => {
+                if !self.hold_done {
+                    let item = self.item_mut(h);
+                    item.held += dt;
+                    if item.held >= item.hold {
+                        item.held = item.hold;
+                        self.hold_done = true;
+                        self.fire(h);
+                    }
+                }
+            }
+            None => self.hold_done = false,
+        }
+
+        // the tooltip
+        match self.hovered {
+            Some(h) => {
+                if self.tooltip.is_none() && self.rested >= self.theme.tooltip_delay && self.dragged().is_none() {
+                    match &self.item(h).tooltip {
+                        Some(text) => self.tooltip = Some((text.clone(), Vec2::new(pointer.x + 12.0, pointer.y + 18.0))),
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+
+        // animations
+        let rate = if self.theme.fade > 0.0 { dt / self.theme.fade } else { 1.0 };
+        let hovered = self.hovered;
+        let pressed = self.pressed;
+        let focused = self.focused;
+        let focus_shown = self.focus_shown;
+        for i in 0..self.items.len() {
+            let item = &mut self.items[i];
+            // the focus looks like a hover while it is shown, and on a text field always
+            let has_focus = match focused {
+                Some(f) => f.index() == i && (focus_shown || item.kind == Kind::TextInput),
+                None => false,
+            };
+            let is_hover = match hovered {
+                Some(h) => h.index() == i,
+                None => false,
+            } || has_focus;
+            let is_press = match pressed {
+                Some(p) => p.index() == i && is_hover,
+                None => false,
+            };
+            let step = if item.transition > 0.0 { dt / item.transition } else { rate };
+            // a press comes at its own pace and goes at the hover's
+            let press_step = if is_press && item.press_transition > 0.0 { dt / item.press_transition } else { step };
+            item.hover = step_toward(item.hover, if is_hover { 1.0 } else { 0.0 }, step);
+            item.press = step_toward(item.press, if is_press { 1.0 } else { 0.0 }, press_step);
+            step_anims(item, dt);
+        }
+        self.relayout();
+        let root = self.root;
+        self.spread_opacity(root, 1.0);
+        self.spread_affine(root, IDENTITY);
+    }
+
+    // what each node's own and its ancestors' offsets, scales and turns make of the
+    // layout's units
+    fn spread_affine(&mut self, node: NodeId, parent: [f32; 6]) {
+        let i = node.index();
+        if i >= self.items.len() {
+            return;
+        }
+        let r = self.layout.rect(node);
+        let item = &self.items[i];
+        let hover = item.ease.apply(item.hover.clamp(0.0, 1.0));
+        let press = item.ease.apply(item.press.clamp(0.0, 1.0));
+        let state = (1.0 + (item.hover_scale - 1.0) * hover) * (1.0 + (item.press_scale - 1.0) * press);
+        let scale = Vec2::new(item.scale.x * state, item.scale.y * state);
+        let local = place(item.offset, Vec2::new(r.x + r.width * 0.5, r.y + r.height * 0.5), scale, item.rotation);
+        let m = multiply(parent, local);
+        self.items[i].affine = m;
+        let count = self.layout.children(node).len();
+        let mut k = 0;
+        while k < count {
+            let c = self.layout.children(node)[k];
+            self.spread_affine(c, m);
+            k += 1;
+        }
+    }
+
+    // Skips work when nothing in the layout or viewport changed since the last compute.
+    fn relayout(&mut self) {
+        self.layout.compute(self.root, self.screen.width, self.screen.height);
+        self.keep_text(self.root);
+    }
+
+    // lay out the text of `node` and the nodes under it that are shown, where its width, its
+    // style or the text itself changed since the last time: drawing then reuses the lines
+    // and runs, and allocates nothing for them
+    fn keep_text(&mut self, node: NodeId) {
+        if node.index() >= self.items.len() || self.layout.is_hidden(node) {
+            return;
+        }
+        self.keep_text_of(node);
+        let count = self.layout.children(node).len();
+        let mut k = 0;
+        while k < count {
+            let c = self.layout.children(node)[k];
+            self.keep_text(c);
+            k += 1;
+        }
+    }
+
+    fn keep_text_of(&mut self, id: NodeId) {
+        let i = id.index();
+        let Some(style) = self.items[i].text_style else { return };
+        if self.items[i].kind == Kind::TextInput || self.items[i].text.is_empty() {
+            return;
+        }
+        let content = self.layout.content_rect(id);
+        let fit = text_fit(content.width, style, self.spacing);
+        if same_fit(self.items[i].laid_for, fit) {
+            return;
+        }
+        if !self.items[i].spans.is_empty() {
+            let width = if style.wrap { Some(content.width + 0.5) } else { None };
+            let mut laid = rich_laid(self.fonts.as_slice(), self.items[i].spans.as_slice(), self.spacing, width);
+            laid.align(content.width, align_share(style.align));
+            self.items[i].laid = Some(laid);
+            self.items[i].lines = Vec::new();
+        } else {
+            let family = if style.family.index < self.fonts.len() { style.family.index } else { 0 };
+            let font = self.fonts[family].as_ref();
+            let text = self.items[i].text.as_str();
+            // one line that fits is drawn as it is, with nothing to keep
+            let one = !text.contains("\n") && (!style.wrap || font.width(text, style.size, self.spacing) <= content.width + 0.5);
+            let lines = if one { Vec::new() } else if style.wrap { font.wrap(text, style.size, self.spacing, content.width + 0.5) } else { split_lines(text) };
+            self.items[i].lines = lines;
+            self.items[i].laid = None;
+        }
+        self.items[i].laid_for = Some(fit);
+    }
+
+    fn spread_opacity(&mut self, node: NodeId, parent: f32) {
+        let i = node.index();
+        if i >= self.items.len() {
+            return;
+        }
+        let o = parent * self.items[i].opacity;
+        self.items[i].shown_opacity = o;
+        let count = self.layout.children(node).len();
+        let mut k = 0;
+        while k < count {
+            let c = self.layout.children(node)[k];
+            self.spread_opacity(c, o);
+            k += 1;
+        }
+    }
+
+    // the topmost node under `p` that takes the pointer, in the modal scope
+    fn hit(&self, p: Vec2) -> Option<NodeId> {
+        let fallback: Vec<NodeId>;
+        let order: [NodeId] = match self.layout.paint_order_slice(self.root) {
+            Some(s) => s,
+            None => {
+                fallback = self.layout.paint_order(self.root);
+                fallback.as_slice()
+            }
+        };
+        let dragged = self.dragged();
+        let mut k = order.len();
+        while k > 0 {
+            k -= 1;
+            let id = order[k];
+            let i = id.index();
+            if i >= self.items.len() || !self.items[i].blocks {
+                continue;
+            }
+            let in_dragged = match dragged {
+                Some(d) => self.is_within(id, d),
+                None => false,
+            };
+            if in_dragged {
+                continue;
+            }
+            match self.layout.visible_rect(id) {
+                Some(r) => {
+                    // the pointer in the layout's units of this node, before its transform
+                    let p = apply(invert(self.items[i].affine), p);
+                    if p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height {
+                        if self.in_scope(id) {
+                            return Some(id);
+                        }
+                        return None;
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    // the widget a hit node belongs to
+    fn target_of(&self, node: NodeId) -> Option<NodeId> {
+        let mut at = Some(node);
+        loop {
+            match at {
+                Some(n) => {
+                    if self.item(n).interactive() {
+                        return Some(n);
+                    }
+                    if n == self.root {
+                        return None;
+                    }
+                    at = self.layout.parent(n);
+                }
+                None => return None,
+            }
+        }
+    }
+
+    fn is_within(&self, node: NodeId, ancestor: NodeId) -> bool {
+        let mut at = Some(node);
+        loop {
+            match at {
+                Some(n) => {
+                    if n == ancestor {
+                        return true;
+                    }
+                    at = self.layout.parent(n);
+                }
+                None => return false,
+            }
+        }
+    }
+
+    fn in_scope(&self, node: NodeId) -> bool {
+        match self.modal() {
+            Some(m) => self.layout.contains(m) && self.is_within(node, m),
+            None => true,
+        }
+    }
+
+    fn drop_target_at(&self, p: Vec2, dragged: NodeId) -> Option<NodeId> {
+        let order = self.layout.paint_order(self.root);
+        let mut k = order.len();
+        while k > 0 {
+            k -= 1;
+            let id = order[k];
+            let i = id.index();
+            if i >= self.items.len() || !self.items[i].drop_target || self.is_within(id, dragged) || !self.in_scope(id) {
+                continue;
+            }
+            match self.layout.visible_rect(id) {
+                Some(r) => {
+                    if p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height {
+                        return Some(id);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    // the innermost node under `p` that can scroll the way the wheel turns
+    fn scroller_at(&self, p: Vec2, wheel: Vec2) -> Option<NodeId> {
+        let order = self.layout.paint_order(self.root);
+        let mut k = order.len();
+        while k > 0 {
+            k -= 1;
+            let id = order[k];
+            match self.layout.visible_rect(id) {
+                Some(r) => {
+                    if !(p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height) || !self.in_scope(id) {
+                        continue;
+                    }
+                    let mut at = Some(id);
+                    loop {
+                        match at {
+                            Some(n) => {
+                                let s = self.layout.style(n);
+                                let (mx, my) = self.layout.max_scroll(n);
+                                if (wheel.y != 0.0 && s.overflow_y == Overflow::Scroll && my > 0.0) || (wheel.x != 0.0 && s.overflow_x == Overflow::Scroll && mx > 0.0) {
+                                    return Some(n);
+                                }
+                                at = self.layout.parent(n);
+                            }
+                            None => return None,
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    // a vertical scroll bar: the track along the right of the padding box
+    fn scrollbar_rects(&self, node: NodeId) -> Option<(Rect, Rect)> {
+        let s = self.layout.style(node);
+        if s.overflow_y != Overflow::Scroll || self.layout.is_hidden(node) {
+            return None;
+        }
+        let (_, my) = self.layout.max_scroll(node);
+        if my <= 0.0 {
+            return None;
+        }
+        let pad = self.layout.padding_rect(node);
+        let w = self.theme.scrollbar_width;
+        let track = Rect::new(pad.x + pad.width - w - 2.0, pad.y + 2.0, w, pad.height - 4.0);
+        let content = self.layout.content_size(node).height;
+        let thumb_h = (track.height * pad.height / content).max(w * 3.0).min(track.height);
+        let (_, sy) = self.layout.scroll(node);
+        let thumb_y = track.y + (track.height - thumb_h) * sy / my;
+        Some((track, Rect::new(track.x, thumb_y, w, thumb_h)))
+    }
+
+    fn scrollbar_at(&self, p: Vec2) -> Option<(NodeId, f32)> {
+        let order = self.layout.paint_order(self.root);
+        let mut k = order.len();
+        while k > 0 {
+            k -= 1;
+            let id = order[k];
+            if !self.in_scope(id) {
+                continue;
+            }
+            match self.scrollbar_rects(id) {
+                Some((track, thumb)) => {
+                    let grow = Rect::new(track.x - 4.0, track.y, track.width + 8.0, track.height);
+                    if p.x >= grow.x && p.x < grow.x + grow.width && p.y >= grow.y && p.y < grow.y + grow.height {
+                        let grab = if p.y >= thumb.y && p.y < thumb.y + thumb.height { p.y - thumb.y } else { thumb.height / 2.0 };
+                        return Some((id, grab));
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    fn drag_scrollbar(&mut self, node: NodeId, grab: f32, p: Vec2) {
+        match self.scrollbar_rects(node) {
+            Some((track, thumb)) => {
+                let (sx, _) = self.layout.scroll(node);
+                let (_, my) = self.layout.max_scroll(node);
+                let room = track.height - thumb.height;
+                let t = if room > 0.0 { ((p.y - grab - track.y) / room).max(0.0).min(1.0) } else { 0.0 };
+                self.layout.set_scroll(node, sx, t * my);
+            }
+            None => {}
+        }
+    }
+
+    // a press held and moved in a scroll view: once it has gone far enough along the view
+    // it scrolls it, and what it pressed is let go of unchosen
+    fn drag_scroll_view(&mut self, pan: Pan, pointer: Vec2, dt: f32) {
+        if !self.layout.contains(pan.node) {
+            self.pan = None;
+            return;
+        }
+        let mut pan = pan;
+        let (mx, my) = self.layout.max_scroll(pan.node);
+        let style = self.layout.style(pan.node);
+        let can_x = style.overflow_x == Overflow::Scroll && mx > 0.0;
+        let can_y = style.overflow_y == Overflow::Scroll && my > 0.0;
+        let d = pointer - pan.start;
+        if !pan.active {
+            let along = if can_y && (!can_x || d.y.abs() >= d.x.abs()) { d.y.abs() } else if can_x { d.x.abs() } else { 0.0 };
+            if along > PAN_START {
+                pan.active = true;
+                self.pressed = None;
+                self.drag = None;
+            }
+        }
+        if pan.active {
+            let (bx, by) = self.layout.scroll(pan.node);
+            let x = if can_x { (pan.scroll.x - d.x).clamp(0.0, mx) } else { bx };
+            let y = if can_y { (pan.scroll.y - d.y).clamp(0.0, my) } else { by };
+            self.layout.set_scroll(pan.node, x, y);
+            if dt > 0.0 {
+                let now = Vec2::new((x - bx) / dt, (y - by) / dt);
+                pan.speed = pan.speed * 0.6 + now * 0.4;
+            }
+            self.over = true;
+        }
+        self.pan = Some(pan);
+    }
+
+    fn slide_to_pointer(&mut self, node: NodeId) {
+        let r = self.layout.content_rect(node);
+        let t = if r.width > 0.0 { ((self.pointer.x - r.x) / r.width).max(0.0).min(1.0) } else { 0.0 };
+        let item = self.item(node);
+        let before = item.value;
+        let v = item.min + t * (item.max - item.min);
+        self.set_value(node, v);
+        if self.item(node).value != before {
+            self.events.push(UiEvent { node, event: Event::Changed });
+        }
+    }
+
+    // chooses a node, unless it is chosen by holding it
+    fn activate(&mut self, node: NodeId) {
+        if self.item(node).hold > 0.0 {
+            return;
+        }
+        self.fire(node);
+    }
+
+    fn fire(&mut self, node: NodeId) {
+        let item = self.item(node);
+        if item.disabled {
+            return;
+        }
+        match item.kind {
+            Kind::Toggle => {
+                let on = !item.on;
+                self.item_mut(node).on = on;
+                self.events.push(UiEvent { node, event: Event::Changed });
+                self.events.push(UiEvent { node, event: Event::Clicked });
+            }
+            Kind::TextInput => {
+                self.start_editing(node);
+            }
+            Kind::List => {}
+            _ => {
+                self.events.push(UiEvent { node, event: Event::Clicked });
+                match item.owner {
+                    Some(owner) => match self.item(owner).kind {
+                        Kind::List => {
+                            let index = position_of(&self.item(owner).parts, node);
+                            self.select_line(owner, index, true);
+                        }
+                        Kind::Tabs => {
+                            match position_of(&self.item(owner).parts, node) {
+                                Some(index) => self.select_tab(owner, index, true),
+                                None => {}
+                            }
+                        }
+                        _ => {}
+                    },
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn select_line(&mut self, list: NodeId, index: Option<usize>, report: bool) {
+        let before = self.item(list).choice;
+        let parts = self.item(list).parts.clone();
+        let chosen = match index {
+            Some(i) => if i < parts.len() { Some(i) } else { None },
+            None => None,
+        };
+        for k in 0..parts.len() {
+            self.item_mut(parts[k]).selected = chosen == Some(k);
+        }
+        self.item_mut(list).choice = chosen;
+        match chosen {
+            Some(k) => self.scroll_into_view(list, parts[k]),
+            None => {}
+        }
+        if report && before != chosen {
+            self.events.push(UiEvent { node: list, event: Event::Changed });
+        }
+    }
+
+    fn select_tab(&mut self, tabs: NodeId, index: usize, report: bool) {
+        let before = self.item(tabs).choice;
+        let headers = self.item(tabs).parts.clone();
+        let pages = self.item(tabs).pages.clone();
+        if index >= pages.len() {
+            return;
+        }
+        for k in 0..pages.len() {
+            self.item_mut(headers[k]).selected = k == index;
+            self.layout.style_mut(pages[k]).display = if k == index { Display::Flex } else { Display::None };
+        }
+        self.item_mut(tabs).choice = Some(index);
+        if report && before != Some(index) {
+            self.events.push(UiEvent { node: tabs, event: Event::Changed });
+        }
+    }
+
+    /// Scroll `scroller` so that `node` (under it) can be seen whole, as far as it fits.
+    pub fn scroll_into_view(&mut self, scroller: NodeId, node: NodeId) {
+        let pad = self.layout.padding_rect(scroller);
+        let r = self.layout.rect(node);
+        let (sx, sy) = self.layout.scroll(scroller);
+        let mut y = sy;
+        if r.y < pad.y {
+            y = sy - (pad.y - r.y);
+        } else if r.y + r.height > pad.y + pad.height {
+            y = sy + (r.y + r.height - pad.y - pad.height);
+        }
+        let mut x = sx;
+        if r.x < pad.x {
+            x = sx - (pad.x - r.x);
+        } else if r.x + r.width > pad.x + pad.width {
+            x = sx + (r.x + r.width - pad.x - pad.width);
+        }
+        self.layout.set_scroll(scroller, x, y);
+    }
+
+    fn set_focus(&mut self, node: Option<NodeId>) {
+        if same_node(node, self.focused) {
+            return;
+        }
+        if self.editing {
+            match self.focused {
+                Some(f) => self.events.push(UiEvent { node: f, event: Event::EditEnded }),
+                None => {}
+            }
+            self.editing = false;
+        }
+        match self.focused {
+            Some(old) => self.events.push(UiEvent { node: old, event: Event::Unfocused }),
+            None => {}
+        }
+        self.focused = node;
+        match node {
+            Some(new) => {
+                self.events.push(UiEvent { node: new, event: Event::Focused });
+                if self.item(new).kind == Kind::TextInput {
+                    self.start_editing(new);
+                }
+                match self.layout.parent(new) {
+                    Some(_) => self.reveal(new),
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    // scroll every scroll view the node is in so that it shows
+    fn reveal(&mut self, node: NodeId) {
+        let mut at = self.layout.parent(node);
+        loop {
+            match at {
+                Some(p) => {
+                    let s = self.layout.style(p);
+                    if s.overflow_y == Overflow::Scroll || s.overflow_x == Overflow::Scroll {
+                        self.scroll_into_view(p, node);
+                    }
+                    at = self.layout.parent(p);
+                }
+                None => return,
+            }
+        }
+    }
+
+    fn start_editing(&mut self, node: NodeId) {
+        if self.editing {
+            return;
+        }
+        self.editing = true;
+        let count = self.item(node).text.chars().count();
+        self.item_mut(node).cursor = count;
+        self.events.push(UiEvent { node, event: Event::EditStarted });
+    }
+
+    // the focusable nodes in the modal scope, in the order of the tree
+    fn focusables(&self) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::new();
+        let start = match self.modal() {
+            Some(m) => m,
+            None => self.root,
+        };
+        self.collect_focusable(start, &mut out);
+        out
+    }
+
+    fn collect_focusable(&self, node: NodeId, out: &mut Vec<NodeId>) {
+        if self.layout.style(node).display == Display::None {
+            return;
+        }
+        let i = node.index();
+        if i < self.items.len() && self.items[i].focusable && !self.items[i].disabled {
+            out.push(node);
+        }
+        for c in self.layout.children(node).iter() {
+            self.collect_focusable(*c, out);
+        }
+    }
+
+    /// Move the focus to the next focusable node in the order of the tree (`forward`), or
+    /// the one before, wrapping around.
+    pub fn focus_next(&mut self, forward: bool) {
+        let all = self.focusables();
+        if all.len() == 0 {
+            return;
+        }
+        let at = match self.focused {
+            Some(f) => position_of(&all, f),
+            None => None,
+        };
+        let next = match at {
+            Some(i) => if forward { (i + 1) % all.len() } else { (i + all.len() - 1) % all.len() },
+            None => if forward { 0 } else { all.len() - 1 },
+        };
+        self.set_focus(Some(all[next]));
+    }
+
+    /// Move the focus a step left (`dx` -1), right, up (`dy` -1) or down, as the arrows and
+    /// a gamepad do: within a slider left and right change its value, within a list up and
+    /// down change its choice until its ends, and otherwise the focus goes to the nearest
+    /// focusable node that way in the modal scope, by its laid out box (a node beside it
+    /// before one further away across). With no focus it goes to the first node. Whether
+    /// anything changed.
+    pub fn move_focus(&mut self, dx: i32, dy: i32) -> bool {
+        let focused = match self.focused {
+            Some(f) => f,
+            None => {
+                let all = self.focusables();
+                if all.len() == 0 {
+                    return false;
+                }
+                self.set_focus(Some(all[0]));
+                return true;
+            }
+        };
+        let kind = self.item(focused).kind;
+        if kind == Kind::Slider && dx != 0 {
+            let item = self.item(focused);
+            let step = if item.step > 0.0 { item.step } else { (item.max - item.min) / 20.0 };
+            let before = item.value;
+            self.set_value(focused, before + step * dx as f32);
+            if self.item(focused).value != before {
+                self.events.push(UiEvent { node: focused, event: Event::Changed });
+                return true;
+            }
+            return false;
+        }
+        if kind == Kind::List && dy != 0 {
+            let count = self.item(focused).parts.len() as i32;
+            let next = match self.item(focused).choice {
+                Some(i) => i as i32 + dy,
+                None => if dy > 0 { 0 } else { -1 },
+            };
+            if next >= 0 && next < count {
+                self.select_line(focused, Some(next as usize), true);
+                return true;
+            }
+        }
+        if self.editing && dy == 0 {
+            // left and right move the caret
+            return false;
+        }
+        match self.nearest(focused, dx, dy) {
+            Some(n) => {
+                self.set_focus(Some(n));
+                true
+            }
+            None => false,
+        }
+    }
+
+    // the focusable node nearest to `from` in the direction asked for
+    fn nearest(&self, from: NodeId, dx: i32, dy: i32) -> Option<NodeId> {
+        let a = self.layout.rect(from);
+        let (ax, ay) = (a.x + a.width * 0.5, a.y + a.height * 0.5);
+        let mut best: Option<(NodeId, f32)> = None;
+        for c in self.focusables().iter() {
+            let c = *c;
+            if c == from {
+                continue;
+            }
+            let b = self.layout.rect(c);
+            if b.width <= 0.0 && b.height <= 0.0 {
+                continue;
+            }
+            let (bx, by) = (b.x + b.width * 0.5, b.y + b.height * 0.5);
+            // how far it is ahead, the gap to it that way, how far apart across, and how far
+            // their middles are apart across
+            let (ahead, gap, across, off) = if dx != 0 {
+                let gap = if dx > 0 { b.x - (a.x + a.width) } else { a.x - (b.x + b.width) };
+                ((bx - ax) * dx as f32, gap.max(0.0), apart(a.y, a.height, b.y, b.height), (by - ay).abs())
+            } else {
+                let gap = if dy > 0 { b.y - (a.y + a.height) } else { a.y - (b.y + b.height) };
+                ((by - ay) * dy as f32, gap.max(0.0), apart(a.x, a.width, b.x, b.width), (bx - ax).abs())
+            };
+            if ahead <= 0.5 {
+                continue;
+            }
+            let score = gap + across * 3.0 + off * 0.1;
+            let better = match best {
+                Some((_, s)) => score < s,
+                None => true,
+            };
+            if better {
+                best = Some((c, score));
+            }
+        }
+        match best {
+            Some((n, _)) => Some(n),
+            None => None,
+        }
+    }
+
+    /// Work the tree with what a gamepad asks for this frame ([Nav::pads]): the d-pad and the
+    /// stick (repeating while it is held over) move the focus as [Tree::move_focus] does,
+    /// choosing activates the focused node, going back is [Tree::cancel], the shoulder
+    /// buttons turn the page of the tabs the focus is in ([Tree::turn_page]), and holding
+    /// fills a node chosen by holding. Call it before [Tree::update], which reads the
+    /// keyboard and the pointer itself.
+    pub fn navigate(&mut self, nav: &Nav, dt: f32) {
+        let (mut dx, mut dy) = (nav.dx, nav.dy);
+        let (sx, sy) = (nav.stick.x, nav.stick.y);
+        // a stick held over moves at once, then after a third of a second, then every fifth
+        if sx.abs() > 0.5 || sy.abs() > 0.5 {
+            self.nav_repeat -= dt;
+            if self.nav_repeat <= 0.0 {
+                self.nav_repeat = if self.nav_repeat < -1.0 { 0.35 } else { 0.18 };
+                if sy.abs() >= sx.abs() {
+                    dy = if sy > 0.0 { 1 } else { -1 };
+                } else {
+                    dx = if sx > 0.0 { 1 } else { -1 };
+                }
+            }
+        } else {
+            self.nav_repeat = -2.0;
+        }
+        if dx != 0 || dy != 0 || nav.page != 0 || nav.choose || nav.hold {
+            self.focus_shown = true;
+        }
+        if dx != 0 {
+            self.move_focus(dx, 0);
+        }
+        if dy != 0 {
+            self.move_focus(0, dy);
+        }
+        if nav.page != 0 {
+            self.turn_page(nav.page);
+        }
+        if nav.choose {
+            self.activate_focused();
+        }
+        if nav.back {
+            self.cancel();
+        }
+        self.pad_hold = nav.hold;
+    }
+
+    /// Open the tab before (`step` -1) or after (1) the open one, of the tabs the focus is
+    /// in, or else the first tabs shown in the modal scope. A focus left on the page that
+    /// closed goes to the first focusable node of the new one, or its header. Whether a tab
+    /// opened.
+    pub fn turn_page(&mut self, step: i32) -> bool {
+        let tabs = match self.tabs_here() {
+            Some(t) => t,
+            None => return false,
+        };
+        let count = self.item(tabs).pages.len() as i32;
+        let at = match self.item(tabs).choice {
+            Some(i) => i as i32,
+            None => 0,
+        };
+        let next = (at + step).clamp(0, count - 1);
+        if next == at || count == 0 {
+            return false;
+        }
+        self.select_tab(tabs, next as usize, true);
+        match self.focused {
+            Some(f) => {
+                if !self.shown(f) {
+                    let page = self.item(tabs).pages[next as usize];
+                    let mut inside: Vec<NodeId> = Vec::new();
+                    self.collect_focusable(page, &mut inside);
+                    let header = self.item(tabs).parts[next as usize];
+                    self.set_focus(Some(if inside.len() > 0 { inside[0] } else { header }));
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    // the tabs the focus is in (on a header or a page), or the first shown in the scope
+    fn tabs_here(&self) -> Option<NodeId> {
+        let mut at = self.focused;
+        loop {
+            match at {
+                Some(n) => {
+                    let item = self.item(n);
+                    if item.kind == Kind::Tabs {
+                        return Some(n);
+                    }
+                    match item.owner {
+                        Some(o) => {
+                            if self.item(o).kind == Kind::Tabs {
+                                return Some(o);
+                            }
+                        }
+                        None => {}
+                    }
+                    at = self.layout.parent(n);
+                }
+                None => break,
+            }
+        }
+        let start = match self.modal() {
+            Some(m) => m,
+            None => self.root,
+        };
+        self.find_tabs(start)
+    }
+
+    fn find_tabs(&self, node: NodeId) -> Option<NodeId> {
+        if self.layout.style(node).display == Display::None {
+            return None;
+        }
+        let i = node.index();
+        if i < self.items.len() && self.items[i].kind == Kind::Tabs {
+            return Some(node);
+        }
+        for c in self.layout.children(node).iter() {
+            match self.find_tabs(*c) {
+                Some(t) => return Some(t),
+                None => {}
+            }
+        }
+        None
+    }
+
+    // whether neither the node nor what it is under is hidden
+    fn shown(&self, node: NodeId) -> bool {
+        let mut at = Some(node);
+        loop {
+            match at {
+                Some(n) => {
+                    if self.layout.style(n).display == Display::None {
+                        return false;
+                    }
+                    at = self.layout.parent(n);
+                }
+                None => return true,
+            }
+        }
+    }
+
+    /// Make `node` chosen only by holding it down for `seconds` (the pointer on it, Return
+    /// or Space while it has the focus, or a gamepad's choose button through
+    /// [Tree::navigate]): for what cannot be undone. It fills with [Theme::hold_fill] as it
+    /// is held, empties when let go of early, and sends [Event::Clicked] when full. 0 makes
+    /// it chosen at once again.
+    pub fn set_hold(&mut self, node: NodeId, seconds: f32) {
+        let item = self.item_mut(node);
+        item.hold = seconds.max(0.0);
+        item.held = 0.0;
+    }
+
+    /// How far a node chosen by holding is held, from 0 to 1.
+    pub fn hold_progress(&self, node: NodeId) -> f32 {
+        let item = self.item(node);
+        if item.hold > 0.0 { (item.held / item.hold).min(1.0) } else { 0.0 }
+    }
+
+    fn keys(&mut self, input: &Input) {
+        let hit = |key: i32| -> bool { input.key_pressed(key) || input.key_repeated(key) };
+        let command = input.key_down(KEY_LEFT_CONTROL) || input.key_down(KEY_RIGHT_CONTROL) || input.key_down(KEY_LEFT_SUPER) || input.key_down(KEY_RIGHT_SUPER);
+        let shift = input.key_down(KEY_LEFT_SHIFT) || input.key_down(KEY_RIGHT_SHIFT);
+        if self.editing {
+            match self.focused {
+                Some(f) => {
+                    self.edit(f, input, command);
+                    return;
+                }
+                None => self.editing = false,
+            }
+        }
+        if input.keyboard_taken() {
+            return;
+        }
+        if input.key_pressed(KEY_TAB) {
+            self.focus_shown = true;
+            self.focus_next(!shift);
+            return;
+        }
+        if input.key_pressed(KEY_ESCAPE) {
+            self.cancel();
+            return;
+        }
+        if hit(KEY_LEFT) || hit(KEY_RIGHT) || hit(KEY_UP) || hit(KEY_DOWN) || input.key_pressed(KEY_ENTER) || input.key_pressed(KEY_SPACE) {
+            self.focus_shown = true;
+        }
+        let focused = match self.focused {
+            Some(f) => f,
+            None => return,
+        };
+        let kind = self.item(focused).kind;
+        if input.key_pressed(KEY_ENTER) || input.key_pressed(KEY_SPACE) {
+            self.activate(focused);
+            return;
+        }
+        let _ = kind;
+        if hit(KEY_LEFT) {
+            self.move_focus(-1, 0);
+        } else if hit(KEY_RIGHT) {
+            self.move_focus(1, 0);
+        } else if hit(KEY_UP) {
+            self.move_focus(0, -1);
+        } else if hit(KEY_DOWN) {
+            self.move_focus(0, 1);
+        }
+    }
+
+    fn edit(&mut self, node: NodeId, input: &Input, command: bool) {
+        let hit = |key: i32| -> bool { input.key_pressed(key) || input.key_repeated(key) };
+        let mut chars: Vec<char> = self.item(node).text.chars().collect();
+        let mut cursor = self.item(node).cursor.min(chars.len());
+        let before = chars.len();
+        let mut changed = false;
+        if input.key_pressed(KEY_ESCAPE) {
+            self.set_focus(None);
+            return;
+        }
+        if input.key_pressed(KEY_ENTER) {
+            self.events.push(UiEvent { node, event: Event::Submitted });
+            return;
+        }
+        if input.key_pressed(KEY_TAB) {
+            self.focus_next(true);
+            return;
+        }
+        let max = self.item(node).max_chars;
+        let mut typed = String::new();
+        if command && input.key_pressed(KEY_V) {
+            typed.push_str(input::clipboard().as_str());
+        } else if command && (input.key_pressed(KEY_C) || input.key_pressed(KEY_X)) {
+            if !self.item(node).secret {
+                input::set_clipboard(self.item(node).text.as_str());
+            }
+            if input.key_pressed(KEY_X) {
+                chars.clear();
+                cursor = 0;
+                changed = before > 0;
+            }
+        } else if command && input.key_pressed(KEY_A) {
+            cursor = chars.len();
+        } else {
+            typed.push_str(input.text());
+        }
+        for c in typed.chars() {
+            if c == '\n' || c == '\r' || (max > 0 && chars.len() >= max) {
+                continue;
+            }
+            chars.insert(cursor, c);
+            cursor += 1;
+            changed = true;
+        }
+        if hit(KEY_BACKSPACE) && cursor > 0 {
+            chars.remove(cursor - 1);
+            cursor -= 1;
+            changed = true;
+        }
+        if hit(KEY_DELETE) && cursor < chars.len() {
+            chars.remove(cursor);
+            changed = true;
+        }
+        if hit(KEY_LEFT) && cursor > 0 {
+            cursor -= 1;
+        }
+        if hit(KEY_RIGHT) && cursor < chars.len() {
+            cursor += 1;
+        }
+        if input.key_pressed(KEY_HOME) {
+            cursor = 0;
+        }
+        if input.key_pressed(KEY_END) {
+            cursor = chars.len();
+        }
+        if changed {
+            let mut text = String::new();
+            for c in chars.iter() {
+                text.push_char(*c);
+            }
+            self.item_mut(node).text = text;
+            self.item_mut(node).laid_for = None;
+            self.events.push(UiEvent { node, event: Event::Changed });
+        }
+        self.item_mut(node).cursor = cursor;
+        self.keep_caret_in_view(node);
+    }
+
+    // the text of a field as drawn: dots for a secret
+    fn shown_text(&self, node: NodeId) -> String {
+        let item = self.item(node);
+        if !item.secret {
+            return item.text.clone();
+        }
+        let mut s = String::new();
+        for _ in item.text.chars() {
+            s.push_char('*');
+        }
+        s
+    }
+
+    fn caret_x(&self, node: NodeId) -> f32 {
+        let item = self.item(node);
+        let style = match item.text_style {
+            Some(s) => s,
+            None => self.theme.input_text,
+        };
+        let shown = self.shown_text(node);
+        let mut prefix = String::new();
+        let mut k = 0;
+        for c in shown.chars() {
+            if k >= item.cursor {
+                break;
+            }
+            prefix.push_char(c);
+            k += 1;
+        }
+        let family = if style.family.index < self.fonts.len() { style.family.index } else { 0 };
+        self.fonts[family].width(prefix.as_str(), style.size, self.spacing)
+    }
+
+    fn keep_caret_in_view(&mut self, node: NodeId) {
+        let x = self.caret_x(node);
+        let width = self.layout.content_rect(node).width;
+        let item = self.item_mut(node);
+        if x - item.text_scroll > width - 2.0 {
+            item.text_scroll = x - width + 2.0;
+        }
+        if x - item.text_scroll < 0.0 {
+            item.text_scroll = x;
+        }
+        if item.text_scroll < 0.0 {
+            item.text_scroll = 0.0;
+        }
+    }
+
+    fn place_caret(&mut self, node: NodeId, px: f32) {
+        let item = self.item(node);
+        let style = match item.text_style {
+            Some(s) => s,
+            None => self.theme.input_text,
+        };
+        let family = if style.family.index < self.fonts.len() { style.family.index } else { 0 };
+        let content = self.layout.content_rect(node);
+        let local = px - content.x + item.text_scroll;
+        let shown = self.shown_text(node);
+        let mut prefix = String::new();
+        let mut best = 0;
+        let mut k = 0;
+        let mut last = 0.0;
+        for c in shown.chars() {
+            prefix.push_char(c);
+            k += 1;
+            let w = self.fonts[family].width(prefix.as_str(), style.size, self.spacing);
+            if local >= (last + w) / 2.0 {
+                best = k;
+            }
+            last = w;
+        }
+        self.item_mut(node).cursor = best;
+    }
+
+    // drawing
+
+    /// Draw the tree into `ui`'s batch, back to front, each node cut to what its ancestors
+    /// clip it to; then scroll bars, the dragged node and the tooltip. Call between
+    /// [Ui::begin] and the flush, after [Tree::update].
+    pub fn draw(&self, ui: &mut Ui) {
+        let fallback: Vec<NodeId>;
+        let order: [NodeId] = match self.layout.paint_order_slice(self.root) {
+            Some(s) => s,
+            None => {
+                fallback = self.layout.paint_order(self.root);
+                fallback.as_slice()
+            }
+        };
+        let dragged = self.dragged();
+        let base_alpha = ui.alpha;
+        for id in order.iter() {
+            let ghost = match dragged {
+                Some(d) => self.is_within(*id, d),
+                None => false,
+            };
+            let alpha = if ghost { 0.35 } else { 1.0 };
+            self.draw_node(ui, *id, Vec2::ZERO, base_alpha * alpha, true);
+        }
+        for id in order.iter() {
+            match self.scrollbar_rects(*id) {
+                Some((track, thumb)) => {
+                    let scale = ui.scale();
+                    let clip = self.layout.clip(*id);
+                    match clip {
+                        Some(c) => ui.draw.push_scissor(Rect::new(c.x * scale, c.y * scale, c.width * scale, c.height * scale)),
+                        None => {}
+                    }
+                    ui.alpha = base_alpha * self.items[id.index()].shown_opacity;
+                    let track_color = ui.fade(self.theme.scrollbar);
+                    let thumb_color = ui.fade(self.theme.scrollbar_thumb);
+                    ui.draw.rounded_rect(track, track.width / 2.0, track_color);
+                    ui.draw.rounded_rect(thumb, thumb.width / 2.0, thumb_color);
+                    if clip.is_some() {
+                        ui.draw.pop_scissor();
+                    }
+                }
+                None => {}
+            }
+        }
+        match &self.drag {
+            Some(d) => {
+                if d.active {
+                    let offset = self.pointer - d.start;
+                    let sub = self.layout.paint_order(d.node);
+                    for id in sub.iter() {
+                        self.draw_node(ui, *id, offset, base_alpha * 0.9, false);
+                    }
+                }
+            }
+            None => {}
+        }
+        match &self.tooltip {
+            Some((text, at)) => {
+                let style = self.theme.tooltip_text;
+                let family = if style.family.index < self.fonts.len() { style.family.index } else { 0 };
+                let font = self.fonts[family].as_ref();
+                let max_w = (self.screen.width * 0.4).max(160.0);
+                let size = text_size(font, text.as_str(), style.size, self.spacing, true, None, None, Space::Definite(max_w));
+                let pad = 6.0;
+                let mut x = at.x;
+                let mut y = at.y;
+                if x + size.width + pad * 2.0 > self.screen.width {
+                    x = (self.screen.width - size.width - pad * 2.0).max(0.0);
+                }
+                if y + size.height + pad * 2.0 > self.screen.height {
+                    y = (at.y - 24.0 - size.height - pad * 2.0).max(0.0);
+                }
+                let r = Rect::new(x, y, size.width + pad * 2.0, size.height + pad * 2.0);
+                ui.alpha = base_alpha;
+                self.draw_paint(ui, r, self.theme.tooltip, None, false, false);
+                self.draw_text(ui, text.as_str(), None, Rect::new(x + pad, y + pad, size.width, size.height), style, style.color);
+            }
+            None => {}
+        }
+        ui.alpha = base_alpha;
+    }
+
+    fn draw_node(&self, ui: &mut Ui, id: NodeId, offset: Vec2, alpha: f32, clipped: bool) {
+        let i = id.index();
+        if i >= self.items.len() || self.layout.is_hidden(id) {
+            return;
+        }
+        let item = &self.items[i];
+        let r0 = self.layout.rect(id);
+        let r = Rect::new(r0.x + offset.x, r0.y + offset.y, r0.width, r0.height);
+        let clip = if clipped { self.layout.clip(id) } else { None };
+        // the camera, then the node's transform
+        let camera = ui.draw.transform();
+        let moved = !is_identity(item.affine);
+        let view = if moved { multiply(camera, item.affine) } else { camera };
+        match clip {
+            Some(c) => {
+                if c.width <= 0.0 || c.height <= 0.0 {
+                    return;
+                }
+                // cut where the ancestors are drawn: the node's own transform moves it
+                // inside the cut
+                ui.draw.push_scissor(bounds(multiply(camera, self.clip_affine(id)), c));
+            }
+            None => {}
+        }
+        if moved {
+            ui.draw.set_transform(view);
+        }
+        ui.alpha = alpha * item.shown_opacity;
+        // the state that colours it: its own, or the widget's it is part of
+        let state_node = match item.owner {
+            Some(o) => if item.paint.normal.is_none() && item.paint.hover.is_none() { o } else { id },
+            None => id,
+        };
+        let state = &self.items[state_node.index()];
+        let disabled = item.disabled || state.disabled;
+        let mut paint = item.paint;
+        match item.background {
+            Some(color) => {
+                paint.normal = match paint.normal {
+                    Some(look) => Some(Look { color, ..look }),
+                    None => Some(Look::flat(color)),
+                };
+            }
+            None => {}
+        }
+        match (item.shadow_tint, paint.shadow) {
+            (Some(color), Some(shadow)) => paint.shadow = Some(BoxShadow { color, ..shadow }),
+            _ => {}
+        }
+        let blend = ui.draw.blend();
+        match item.blend {
+            Some(b) => ui.draw.set_blend(b),
+            None => {}
+        }
+        self.draw_paint(ui, r, paint, Some(state), disabled, item.selected);
+        if item.hold > 0.0 && item.held > 0.0 {
+            let fill = ui.fade(self.theme.hold_fill);
+            ui.draw.rect(Rect::new(r.x, r.y, r.width * (item.held / item.hold).min(1.0), r.height), fill);
+        }
+        // a checkbox's mark
+        match item.owner {
+            Some(o) => {
+                let owner = &self.items[o.index()];
+                if owner.kind == Kind::Toggle && owner.on && owner.parts.len() > 0 && owner.parts[0] == id {
+                    let color = ui.fade(self.theme.check_mark);
+                    let inset = r.width * 0.22;
+                    ui.draw.rounded_rect(Rect::new(r.x + inset, r.y + inset, r.width - inset * 2.0, r.height - inset * 2.0), 2.0, color);
+                }
+            }
+            None => {}
+        }
+        let content0 = self.layout.content_rect(id);
+        let content = Rect::new(content0.x + offset.x, content0.y + offset.y, content0.width, content0.height);
+        match if self.hides(PAINT_IMAGE) { None } else { item.image } {
+            Some((image, source, tint)) => {
+                let (hover, press) = if disabled { (0.0, 0.0) } else { (state.ease.apply(state.hover), state.ease.apply(state.press)) };
+                let mut color = tint;
+                match item.image_hover {
+                    Some(h) => color = color.lerp(h, hover),
+                    None => {}
+                }
+                match item.image_press {
+                    Some(p) => color = color.lerp(p, press),
+                    None => {}
+                }
+                let radius = if item.image_radius_percent > 0.0 { content.width.min(content.height) * item.image_radius_percent / 100.0 } else { item.image_radius };
+                if radius > 0.0 {
+                    ui.icon_rounded(image, source, content, radius, color);
+                } else {
+                    ui.icon(image, source, content, color);
+                }
+            }
+            None => {}
+        }
+        match if self.text_hidden || self.hides(PAINT_TEXT) { None } else { item.text_style } {
+            Some(style) => {
+                let base = match item.text_tint {
+                    Some(tint) => TextStyle { color: tint, ..style },
+                    None => style,
+                };
+                let color = text_color(base, state.ease.apply(state.hover), disabled);
+                if item.kind == Kind::TextInput {
+                    self.draw_input(ui, id, content, style, color);
+                } else if !item.spans.is_empty() {
+                    self.draw_rich(ui, item, content, style);
+                } else {
+                    self.draw_text(ui, item.text.as_str(), Some(item), content, style, color);
+                }
+            }
+            None => {}
+        }
+        if item.blend.is_some() {
+            ui.draw.set_blend(blend);
+        }
+        if moved {
+            ui.draw.set_transform(camera);
+        }
+        if clip.is_some() {
+            ui.draw.pop_scissor();
+        }
+    }
+
+    fn draw_paint(&self, ui: &mut Ui, r: Rect, paint: Paint, state: Option<&Item>, disabled: bool, selected: bool) {
+        let base = if disabled && paint.disabled.is_some() { paint.disabled } else if selected && paint.selected.is_some() { paint.selected } else { paint.normal };
+        // a selected look (the open tab, a list's chosen line) stays as it is under the pointer
+        let keeps = selected && paint.selected.is_some();
+        let (hover, press) = match state {
+            Some(s) => if disabled || keeps { (0.0, 0.0) } else { (s.ease.apply(s.hover), s.ease.apply(s.press)) },
+            None => (0.0, 0.0),
+        };
+        let radius = paint.radius_for(r);
+        match if self.shadows && !self.hides(PAINT_SHADOW) { paint.shadow } else { None } {
+            Some(shadow) => {
+                let color = match shadow.hover_color {
+                    Some(h) => shadow.color.lerp(h, hover),
+                    None => shadow.color,
+                };
+                if color.a > 0 {
+                    let faded = ui.fade(color);
+                    let grow = shadow.spread;
+                    let box_rect = Rect::new(r.x + shadow.offset.x - grow, r.y + shadow.offset.y - grow, r.width + grow * 2.0, r.height + grow * 2.0);
+                    let blur = shadow.blur * ui.draw.zoom();
+                    ui.draw.shape(box_rect, Shape::rounded((radius + grow).max(0.0)), ShapeStyle::solid(faded).soft(blur));
+                }
+            }
+            None => {}
+        }
+        let mut look = base;
+        match paint.hover {
+            Some(h) => {
+                if hover > 0.0 {
+                    look = Some(blend(base, h, hover));
+                }
+            }
+            None => {}
+        }
+        match paint.press {
+            Some(p) => {
+                if press > 0.0 {
+                    look = Some(blend(look, p, press));
+                }
+            }
+            None => {}
+        }
+        match look {
+            Some(l) => {
+                match paint.skin {
+                    Some(skin) => {
+                        if !self.hides(PAINT_SKIN) {
+                            let color = ui.fade(l.color);
+                            let aux = ui.fade(skin.aux);
+                            ui.draw.set_effect(Some(skin.program));
+                            ui.draw.shape(r, Shape::Custom(skin.params), ShapeStyle::solid(color).with_stroke(0.0, aux));
+                            ui.draw.set_effect(None);
+                        }
+                    }
+                    None => {
+                        if l.image.is_some() && self.hides(PAINT_IMAGE) {
+                            // a panel that shows a picture
+                        } else if l.image.is_none() && paint.gradient.is_some() {
+                            let to = match paint.gradient {
+                                Some(g) => g,
+                                None => Gradient { to: l.color, angle: 0.0 },
+                            };
+                            // nothing to draw: a clear gradient with no border
+                            if !self.hides(PAINT_GRADIENT) && (l.color.a > 0 || to.to.a > 0 || l.border > 0.0) {
+                                let fill = Fill::Linear(ui.fade(l.color), ui.fade(to.to), to.angle);
+                                let border = ui.fade(l.border_color);
+                                ui.draw.shape(r, Shape::rounded(radius), ShapeStyle::filled(fill).with_stroke(l.border, border));
+                            }
+                        } else if l.image.is_none() && radius > 0.0 {
+                            let color = ui.fade(l.color);
+                            // a clear fill covers pixels for nothing; a phone's GPU pays for each
+                            if color.a > 0 && !self.hides(PAINT_FILL) {
+                                ui.draw.rounded_rect(r, radius, color);
+                            }
+                            if l.border > 0.0 && !self.hides(PAINT_FILL) {
+                                let border = ui.fade(l.border_color);
+                                ui.draw.rounded_rect_lines(r, radius, l.border, border);
+                            }
+                        } else if !self.hides(PAINT_FILL) {
+                            ui.panel(r, l);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        match paint.outline {
+            Some(outline) => {
+                if outline.width > 0.0 && outline.color.a > 0 && !self.hides(PAINT_OUTLINE) {
+                    let grow = outline.offset + outline.width;
+                    let ring = Rect::new(r.x - grow, r.y - grow, r.width + grow * 2.0, r.height + grow * 2.0);
+                    let color = ui.fade(outline.color);
+                    if radius > 0.0 {
+                        ui.draw.rounded_rect_lines(ring, radius + grow, outline.width, color);
+                    } else {
+                        ui.draw.rect_lines(ring, outline.width, color);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    // `text` in `content`; `kept` is the node whose text it is, with the lines `keep_text`
+    // laid out for it
+    fn draw_text(&self, ui: &mut Ui, text: str, kept: Option<&Item>, content: Rect, style: TextStyle, color: Color) {
+        if text.is_empty() {
+            return;
+        }
+        let family = if style.family.index < self.fonts.len() { style.family.index } else { 0 };
+        let font = self.fonts[family].as_ref();
+        // Fast path: single-line text fitting in one line skips wrap_text and Vec<String> allocations.
+        if !text.contains("\n") {
+            let w = font.width(text, style.size, self.spacing);
+            if !style.wrap || w <= content.width + 0.5 {
+                let step = font.line_height(style.size);
+                let previous = ui.family();
+                ui.use_family(style.family);
+                let x = match style.align {
+                    TextAlign::Left => content.x,
+                    TextAlign::Center => content.x + (content.width - w) / 2.0,
+                    TextAlign::Right => content.x + content.width - w,
+                };
+                let lines_h = step - font.line_gap;
+                let top = if lines_h < content.height && style.align == TextAlign::Center { content.y + (content.height - lines_h) / 2.0 } else { content.y };
+                let at = Vec2::new(x.round(), top.round());
+                if style.decor.is_none() {
+                    ui.text(text, at, style.size, color);
+                } else {
+                    ui.text_decorated(text, at, style.size, color, style.decor);
+                }
+                ui.use_family(previous);
+                return;
+            }
+        }
+        // the lines `keep_text` laid out for this width and style, or else laid out now
+        let fresh: Vec<String>;
+        let fit = text_fit(content.width, style, self.spacing);
+        let lines: [String] = match kept {
+            Some(item) if same_fit(item.laid_for, fit) => item.lines.as_slice(),
+            _ => {
+                fresh = if style.wrap { font.wrap(text, style.size, self.spacing, content.width + 0.5) } else { split_lines(text) };
+                fresh.as_slice()
+            }
+        };
+        let step = font.line_height(style.size);
+        let previous = ui.family();
+        ui.use_family(style.family);
+        for k in 0..lines.len() {
+            let w = font.width(lines[k].as_str(), style.size, self.spacing);
+            let x = match style.align {
+                TextAlign::Left => content.x,
+                TextAlign::Center => content.x + (content.width - w) / 2.0,
+                TextAlign::Right => content.x + content.width - w,
+            };
+            let lines_h = step * lines.len() as f32 - font.line_gap;
+            let top = if lines_h < content.height && style.align == TextAlign::Center { content.y + (content.height - lines_h) / 2.0 } else { content.y };
+            let at = Vec2::new(x.round(), (top + k as f32 * step).round());
+            if style.decor.is_none() {
+                ui.text(lines[k].as_str(), at, style.size, color);
+            } else {
+                ui.text_decorated(lines[k].as_str(), at, style.size, color, style.decor);
+            }
+        }
+        ui.use_family(previous);
+    }
+
+    fn draw_rich(&self, ui: &mut Ui, item: &Item, content: Rect, style: TextStyle) {
+        let spans = item.spans.as_slice();
+        // the runs `keep_text` laid out for this width and style, or else laid out now
+        if same_fit(item.laid_for, text_fit(content.width, style, self.spacing)) {
+            match &item.laid {
+                Some(laid) => {
+                    let top = if laid.height < content.height && style.align == TextAlign::Center { content.y + (content.height - laid.height) / 2.0 } else { content.y };
+                    ui.rich_text(spans, laid, Vec2::new(content.x.round(), top.round()));
+                    return;
+                }
+                None => {}
+            }
+        }
+        let width = if style.wrap { Some(content.width + 0.5) } else { None };
+        let mut laid = rich_laid(self.fonts.as_slice(), spans, self.spacing, width);
+        laid.align(content.width, align_share(style.align));
+        let top = if laid.height < content.height && style.align == TextAlign::Center { content.y + (content.height - laid.height) / 2.0 } else { content.y };
+        ui.rich_text(spans, &laid, Vec2::new(content.x.round(), top.round()));
+    }
+
+    fn draw_input(&self, ui: &mut Ui, id: NodeId, content: Rect, style: TextStyle, color: Color) {
+        let item = &self.items[id.index()];
+        let scale = ui.scale();
+        ui.draw.push_scissor(Rect::new(content.x * scale, content.y * scale, content.width * scale, content.height * scale));
+        let y = content.y + (content.height - style.size) / 2.0;
+        let previous = ui.family();
+        ui.use_family(style.family);
+        if item.text.is_empty() {
+            if !item.placeholder.is_empty() {
+                ui.text(item.placeholder.as_str(), Vec2::new(content.x, y.round()), style.size, self.theme.placeholder);
+            }
+        } else {
+            let shown = self.shown_text(id);
+            ui.text(shown.as_str(), Vec2::new((content.x - item.text_scroll).round(), y.round()), style.size, color);
+        }
+        ui.use_family(previous);
+        let editing = self.editing && self.focused == Some(id);
+        if editing && ((self.time * 2.0) as i32) % 2 == 0 {
+            let x = content.x + self.caret_x(id) - item.text_scroll;
+            let caret = ui.fade(self.theme.caret);
+            ui.draw.rect(Rect::new(x.round(), y, 1.5, style.size), caret);
+        }
+        ui.draw.pop_scissor();
+    }
+}
+
+fn text_color(style: TextStyle, hover: f32, disabled: bool) -> Color {
+    if disabled {
+        return style.disabled_color.unwrap_or(style.color);
+    }
+    match style.hover_color {
+        Some(h) => style.color.lerp(h, hover),
+        None => style.color,
+    }
+}
+
+fn blend(base: Option<Look>, over: Look, t: f32) -> Look {
+    match base {
+        Some(b) => {
+            let pick = if t >= 0.5 { over } else { b };
+            Look { color: b.color.lerp(over.color, t), border_color: b.border_color.lerp(over.border_color, t), ..pick }
+        }
+        None => Look { color: over.color.with_alpha(over.color.a as f32 / 255.0 * t), border_color: over.border_color.with_alpha(over.border_color.a as f32 / 255.0 * t), ..over },
+    }
+}
+
+fn step_toward(v: f32, to: f32, rate: f32) -> f32 {
+    if v < to {
+        (v + rate).min(to)
+    } else {
+        (v - rate).max(to)
+    }
+}
+
+fn same_node(a: Option<NodeId>, b: Option<NodeId>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_event(a: Event, b: Event) -> bool {
+    match (a, b) {
+        (Event::Hovered, Event::Hovered) => true,
+        (Event::Unhovered, Event::Unhovered) => true,
+        (Event::Pressed, Event::Pressed) => true,
+        (Event::Clicked, Event::Clicked) => true,
+        (Event::Changed, Event::Changed) => true,
+        (Event::Submitted, Event::Submitted) => true,
+        (Event::Focused, Event::Focused) => true,
+        (Event::Unfocused, Event::Unfocused) => true,
+        (Event::EditStarted, Event::EditStarted) => true,
+        (Event::EditEnded, Event::EditEnded) => true,
+        (Event::DragStarted, Event::DragStarted) => true,
+        (Event::Dropped(x), Event::Dropped(y)) => same_node(x, y),
+        (Event::Cancelled, Event::Cancelled) => true,
+        _ => false,
+    }
+}
+
+impl Eq for Event {
+    fn eq(&self, other: &Event) -> bool {
+        same_event(*self, *other)
+    }
+}
+
+fn position_of(list: &Vec<NodeId>, node: NodeId) -> Option<usize> {
+    for k in 0..list.len() {
+        if list[k] == node {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn split_lines(text: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        out.push(String::from(line));
+    }
+    out
+}
+
+// How far apart two spans of a line are (0 when they overlap).
+fn apart(a: f32, a_length: f32, b: f32, b_length: f32) -> f32 {
+    (a.max(b) - (a + a_length).min(b + b_length)).max(0.0)
+}
+
+fn copy_spans(spans: [Span]) -> Vec<Span> {
+    let mut copy: Vec<Span> = Vec::new();
+    for span in spans.iter() {
+        copy.push(span.styled(span.text.as_str()));
+    }
+    copy
+}
+
+// Spans laid out in the families of the tree (family 0 for one it has not).
+fn rich_laid(fonts: [Arc<Font>], spans: [Span], spacing: f32, width: Option<f32>) -> Laid {
+    let count = fonts.len();
+    let measure = |font: usize, text: str, size: f32| -> f32 { fonts[if font < count { font } else { 0 }].as_ref().measure(text, size, spacing).x };
+    let ascent = |font: usize, size: f32| -> f32 { fonts[if font < count { font } else { 0 }].as_ref().ascent(size) };
+    text::lay_out(spans, width, spacing, fonts[0].as_ref().line_gap, measure, ascent)
+}
+
+// How big rich text is, as text_size measures plain text.
+fn rich_size(fonts: [Arc<Font>], spans: [Span], spacing: f32, wrap: bool, kw: Option<f32>, kh: Option<f32>, aw: Space) -> Size {
+    let width = if !wrap {
+        None
+    } else {
+        match kw {
+            Some(w) => Some(w + 0.5),
+            None => match aw {
+                Space::Definite(w) => Some(w + 0.5),
+                Space::MinContent => Some(0.5),
+                Space::MaxContent => None,
+            },
+        }
+    };
+    let laid = rich_laid(fonts, spans, spacing, width);
+    Size::new(kw.unwrap_or(laid.width.ceil()), kh.unwrap_or(laid.height))
+}
+
+// How big `text` is: on one line, or wrapped to the width known or available (to its
+// longest word when as narrow as can be).
+fn text_size(font: &Font, text: str, size: f32, spacing: f32, wrap: bool, kw: Option<f32>, kh: Option<f32>, aw: Space) -> Size {
+    if text.is_empty() {
+        return Size::new(kw.unwrap_or(0.0), kh.unwrap_or(size));
+    }
+    let step = font.line_height(size);
+    if !wrap {
+        let m = font.measure(text, size, spacing);
+        return Size::new(kw.unwrap_or(m.x), kh.unwrap_or(m.y));
+    }
+    let limit = match kw {
+        Some(w) => w,
+        None => match aw {
+            Space::Definite(w) => w,
+            Space::MinContent => 0.0,
+            Space::MaxContent => f32::INFINITY,
+        },
+    };
+    if !text.contains("\n") {
+        let w = font.width(text, size, spacing);
+        if w <= limit + 0.5 {
+            let height = step - font.line_gap;
+            return Size::new(kw.unwrap_or(w.ceil()), kh.unwrap_or(height));
+        }
+    }
+    let lines = font.wrap(text, size, spacing, limit + 0.5);
+    let mut widest: f32 = 0.0;
+    for line in lines.iter() {
+        widest = widest.max(font.width(line.as_str(), size, spacing));
+    }
+    let count = if lines.len() == 0 { 1 } else { lines.len() };
+    let height = step * count as f32 - font.line_gap;
+    Size::new(kw.unwrap_or(widest.ceil()), kh.unwrap_or(height))
+}
+
+/// The matrix that changes nothing.
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+fn is_identity(m: [f32; 6]) -> bool {
+    m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 0.0 && m[4] == 1.0 && m[5] == 0.0
+}
+
+/// `a` after `b`: what `b` makes of a point, then `a`.
+fn multiply(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [a[0] * b[0] + a[1] * b[3], a[0] * b[1] + a[1] * b[4], a[0] * b[2] + a[1] * b[5] + a[2], a[3] * b[0] + a[4] * b[3], a[3] * b[1] + a[4] * b[4], a[3] * b[2] + a[4] * b[5] + a[5]]
+}
+
+fn apply(m: [f32; 6], p: Vec2) -> Vec2 {
+    Vec2::new(m[0] * p.x + m[1] * p.y + m[2], m[3] * p.x + m[4] * p.y + m[5])
+}
+
+/// The matrix that undoes `m`; the identity for one that flattens everything.
+fn invert(m: [f32; 6]) -> [f32; 6] {
+    let det = m[0] * m[4] - m[1] * m[3];
+    if det.abs() < 1.0e-12 {
+        return [0.0, 0.0, -1.0e9, 0.0, 0.0, -1.0e9];
+    }
+    let (a, b, d, e) = (m[4] / det, -m[1] / det, -m[3] / det, m[0] / det);
+    [a, b, -(a * m[2] + b * m[5]), d, e, -(d * m[2] + e * m[5])]
+}
+
+/// A node's own transform: scaled and turned about `center`, then moved by `offset`.
+fn place(offset: Vec2, center: Vec2, scale: Vec2, rotation: f32) -> [f32; 6] {
+    let (sin, cos) = (rotation.sin(), rotation.cos());
+    let (a, b, d, e) = (cos * scale.x, -sin * scale.y, sin * scale.x, cos * scale.y);
+    [a, b, center.x + offset.x - (a * center.x + b * center.y), d, e, center.y + offset.y - (d * center.x + e * center.y)]
+}
+
+/// The box round a rectangle taken through `m`.
+fn bounds(m: [f32; 6], r: Rect) -> Rect {
+    let corners = [apply(m, Vec2::new(r.x, r.y)), apply(m, Vec2::new(r.x + r.width, r.y)), apply(m, Vec2::new(r.x + r.width, r.y + r.height)), apply(m, Vec2::new(r.x, r.y + r.height))];
+    let (mut x0, mut y0, mut x1, mut y1) = (corners[0].x, corners[0].y, corners[0].x, corners[0].y);
+    for c in corners.iter() {
+        x0 = x0.min(c.x);
+        y0 = y0.min(c.y);
+        x1 = x1.max(c.x);
+        y1 = y1.max(c.y);
+    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+fn color4(c: Color) -> Vec4 {
+    Vec4::new(c.r as f32, c.g as f32, c.b as f32, c.a as f32)
+}
+
+fn color_of(v: Vec4) -> Color {
+    let byte = |x: f32| -> u8 { (x + 0.5).max(0.0).min(255.0) as u8 };
+    Color::rgba(byte(v.x), byte(v.y), byte(v.z), byte(v.w))
+}
+
+/// Which property a [Prop] is, and its value as four numbers.
+fn prop_parts(prop: Prop) -> (u32, Vec4) {
+    match prop {
+        Prop::Opacity(o) => (0, Vec4::new(o, 0.0, 0.0, 0.0)),
+        Prop::Offset(v) => (1, Vec4::new(v.x, v.y, 0.0, 0.0)),
+        Prop::Scale(v) => (2, Vec4::new(v.x, v.y, 0.0, 0.0)),
+        Prop::Rotation(r) => (3, Vec4::new(r, 0.0, 0.0, 0.0)),
+        Prop::Background(c) => (4, color4(c)),
+        Prop::TextColor(c) => (5, color4(c)),
+        Prop::ShadowColor(c) => (6, color4(c)),
+    }
+}
+
+fn get_prop(item: &Item, which: u32) -> Vec4 {
+    match which {
+        0 => Vec4::new(item.opacity, 0.0, 0.0, 0.0),
+        1 => Vec4::new(item.offset.x, item.offset.y, 0.0, 0.0),
+        2 => Vec4::new(item.scale.x, item.scale.y, 0.0, 0.0),
+        3 => Vec4::new(item.rotation, 0.0, 0.0, 0.0),
+        4 => match item.background {
+            Some(c) => color4(c),
+            None => match item.paint.normal {
+                Some(look) => color4(look.color),
+                None => Vec4::new(0.0, 0.0, 0.0, 0.0),
+            },
+        },
+        5 => match item.text_tint {
+            Some(c) => color4(c),
+            None => match item.text_style {
+                Some(style) => color4(style.color),
+                None => Vec4::new(255.0, 255.0, 255.0, 255.0),
+            },
+        },
+        _ => match item.shadow_tint {
+            Some(c) => color4(c),
+            None => match item.paint.shadow {
+                Some(shadow) => color4(shadow.color),
+                None => Vec4::new(0.0, 0.0, 0.0, 0.0),
+            },
+        },
+    }
+}
+
+fn set_prop(item: &mut Item, which: u32, v: Vec4) {
+    match which {
+        0 => item.opacity = v.x,
+        1 => item.offset = Vec2::new(v.x, v.y),
+        2 => item.scale = Vec2::new(v.x, v.y),
+        3 => item.rotation = v.x,
+        4 => item.background = Some(color_of(v)),
+        5 => item.text_tint = Some(color_of(v)),
+        _ => item.shadow_tint = Some(color_of(v)),
+    }
+}
+
+/// Moves a node's animations on by `dt` seconds, setting what they move; those at their
+/// ends go.
+fn step_anims(item: &mut Item, dt: f32) {
+    let mut k = 0;
+    while k < item.anims.len() {
+        let mut a = item.anims[k];
+        a.elapsed += dt;
+        let running = a.elapsed - a.delay;
+        if running < 0.0 {
+            item.anims[k] = a;
+            k += 1;
+            continue;
+        }
+        if !a.started {
+            a.from = get_prop(item, a.which);
+            a.started = true;
+        }
+        let t = if a.seconds > 0.0 { (running / a.seconds).min(1.0) } else { 1.0 };
+        let eased = a.ease.apply(t);
+        set_prop(item, a.which, a.from + (a.to - a.from) * eased);
+        if t >= 1.0 {
+            item.anims.remove(k);
+        } else {
+            item.anims[k] = a;
+            k += 1;
+        }
+    }
+}

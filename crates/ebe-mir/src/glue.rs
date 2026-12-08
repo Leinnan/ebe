@@ -53,6 +53,27 @@ pub struct GlueLang {
     pub test_finish_result: Option<DefId>,
     /// `core::hot::start`: what a hot build's `main` calls first, to let patches in.
     pub hot_start: Option<DefId>,
+    /// `core::main_returned`: what `main` calls with the exit code once the program's own
+    /// `main` has returned, which reports leaked memory in a development build.
+    pub main_returned: Option<DefId>,
+    /// `core::panic_bounds` and `panic_range`, which the checks of indexing and slicing
+    /// call: a function built without them has the checks taken out.
+    pub panic_bounds: Option<DefId>,
+    pub panic_range: Option<DefId>,
+    /// `core::coverage_register`, which a function built with coverage calls the first time
+    /// it runs, and `core::coverage_write`, which the entry point calls before it returns
+    /// when `coverage` says the build counts.
+    pub coverage_register: Option<DefId>,
+    pub coverage_write: Option<DefId>,
+    /// Set by the caller, not found: the program's own functions count what runs.
+    pub coverage: bool,
+    /// Core hooks for runtime tracing.
+    pub trace_init: Option<DefId>,
+    pub trace_enter: Option<DefId>,
+    pub trace_exit: Option<DefId>,
+    pub trace_write: Option<DefId>,
+    /// Set by the caller, not found: the program's own functions record enter/exit timestamps.
+    pub trace: bool,
 }
 
 impl GlueLang {
@@ -97,6 +118,17 @@ impl GlueLang {
             test_finish: env.core_package_fn(TESTING, "finish"),
             test_finish_result: env.core_package_fn(TESTING, "finish_result"),
             hot_start: env.core_package_fn("core/hot", "start"),
+            main_returned: env.core_fn("main_returned"),
+            panic_bounds: env.core_fn("panic_bounds"),
+            panic_range: env.core_fn("panic_range"),
+            coverage_register: env.core_fn("coverage_register"),
+            coverage_write: env.core_fn("coverage_write"),
+            coverage: false,
+            trace_init: env.core_fn("trace_init"),
+            trace_enter: env.core_fn("trace_enter"),
+            trace_exit: env.core_fn("trace_exit"),
+            trace_write: env.core_fn("trace_write"),
+            trace: false,
         })
     }
 }
@@ -280,6 +312,9 @@ pub fn build_main(main: DefId, env: &Env, lang: &GlueLang) -> Body {
 pub fn build_main_with(main: DefId, env: &Env, lang: &GlueLang, hot: bool) -> Body {
     let (argc, argv) = (Ty::Int(IntTy::I32), Ty::ptr(Ty::ptr(Ty::U8)));
     let mut g = G::new(vec![argc, argv], Ty::Int(IntTy::I32));
+    if let (true, Some(init)) = (lang.trace, lang.trace_init) {
+        g.call(Callee::Fn(init, Vec::new()), Vec::new(), Ty::Unit);
+    }
     if let (true, Some(start)) = (hot, lang.hot_start) {
         g.call(Callee::Fn(start, Vec::new()), Vec::new(), Ty::Unit);
     }
@@ -318,6 +353,10 @@ pub fn build_main_with(main: DefId, env: &Env, lang: &GlueLang, hot: bool) -> Bo
             g.set(RETURN, Rvalue::Use(Operand::Const(Const::Int(0, Ty::Int(IntTy::I32)))));
         }
     }
+    write_coverage(&mut g, lang);
+    if let Some(returned) = lang.main_returned {
+        g.call_into(Callee::Fn(returned, Vec::new()), vec![copy(RETURN)], Place::local(RETURN));
+    }
     g.term(Term::Return);
     g.finish("main".to_string(), 2)
 }
@@ -331,6 +370,9 @@ pub fn build_main_with(main: DefId, env: &Env, lang: &GlueLang, hot: bool) -> Bo
 pub fn build_test_main(tests: &[(DefId, String)], env: &Env, lang: &GlueLang) -> Body {
     let int = Ty::Int(IntTy::I32);
     let mut g = G::new(vec![int.clone(), Ty::ptr(Ty::ptr(Ty::U8))], int.clone());
+    if let (true, Some(init)) = (lang.trace, lang.trace_init) {
+        g.call(Callee::Fn(init, Vec::new()), Vec::new(), Ty::Unit);
+    }
     let index = g.call(Callee::Fn(lang.test_index, Vec::new()), vec![copy(1), copy(2)], int.clone());
     let dispatch = g.cur;
     let mut cases = Vec::new();
@@ -378,6 +420,7 @@ pub fn build_test_main(tests: &[(DefId, String)], env: &Env, lang: &GlueLang) ->
             g.call(Callee::Fn(*test, Vec::new()), Vec::new(), ret.clone());
             g.set(RETURN, Rvalue::Use(Operand::Const(Const::Int(0, int.clone()))));
         }
+        write_coverage(&mut g, lang);
         g.term(Term::Return);
     }
     let unknown = g.block();
@@ -387,6 +430,16 @@ pub fn build_test_main(tests: &[(DefId, String)], env: &Env, lang: &GlueLang) ->
     g.start(dispatch);
     g.term(Term::Switch { value: copy(index), cases, default: unknown });
     g.finish("test main".to_string(), 2)
+}
+
+/// Hand what the functions built with coverage or tracing recorded to the runtime, which writes it out.
+fn write_coverage(g: &mut G, lang: &GlueLang) {
+    if let (true, Some(write)) = (lang.coverage, lang.coverage_write) {
+        g.call(Callee::Fn(write, Vec::new()), Vec::new(), Ty::Unit);
+    }
+    if let (true, Some(write)) = (lang.trace, lang.trace_write) {
+        g.call(Callee::Fn(write, Vec::new()), Vec::new(), Ty::Unit);
+    }
 }
 
 fn konst_bool(g: &mut G, value: bool) {

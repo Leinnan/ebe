@@ -5,8 +5,10 @@
 //! -ast-dump=json`, keeping the declarations whose names carry the library's prefixes. The
 //! values of the enumeration constants and of the object-like macros come from a C program
 //! that prints each of them: a macro that is not a constant expression does not compile and
-//! is left out. Run on macOS when the library is updated (see `dump_api` in `tests/sdl3.rs` and
-//! `tests/box3d.rs`).
+//! is left out. A `static const` of the headers (WebGPU's flags) is a constant too, and a
+//! macro that initializes a struct (WebGPU's `WGPU_.._INIT`) gives the struct's description
+//! the value of every member. Run on macOS when the library is updated (see `dump_api` in
+//! `tests/sdl3.rs`, `tests/box3d.rs` and `tests/wgpu.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,8 +22,8 @@ pub struct Library<'a> {
     pub includes: &'a [&'a str],
     /// `-I` directories.
     pub search: Vec<PathBuf>,
-    /// The directory of the library's own headers, where functions are attributed to files.
-    pub headers: PathBuf,
+    /// The directories of the library's own headers, where functions are attributed to files.
+    pub headers: Vec<PathBuf>,
     /// Prefixes of the names that belong to the library.
     pub prefixes: &'a [&'a str],
     /// Macros that look constant but depend on the system the dump runs on, by prefix.
@@ -31,6 +33,9 @@ pub struct Library<'a> {
     /// What comes before a function's declaration in the headers (`SDLCALL`, `B3_API`): the
     /// function named before the next `(` is declared in that header.
     pub marker: &'a str,
+    /// What the definition of a macro that initializes a struct starts with, before the
+    /// struct's name and a comma (`_wgpu_MAKE_INIT_STRUCT(`). Empty: the library has none.
+    pub init_marker: &'a str,
 }
 
 fn owned(lib: &Library, name: &str) -> bool {
@@ -71,8 +76,16 @@ pub fn dump(lib: &Library, scratch: &Path) -> String {
     for (i, decl) in decls.iter().enumerate() {
         api.top_level(lib, decl, decls.get(i + 1));
     }
-    api.macros_in_order = candidate_macros(lib, scratch);
+    let macros = macro_definitions(lib, scratch);
+    api.macros_in_order = candidate_macros(lib, &macros);
     let values = evaluate(lib, scratch, &api);
+    for v in &mut api.variables {
+        let name = v["name"].as_str().unwrap().to_string();
+        let (ty, value) = values.get(&name).unwrap_or_else(|| panic!("no value for {name}"));
+        v["type"] = json!(ty);
+        v["value"] = json!(value);
+    }
+    initial_values(lib, scratch, &mut api, &macros);
     for e in &mut api.enums {
         for c in e["constants"].as_array_mut().unwrap() {
             let name = c["name"].as_str().unwrap().to_string();
@@ -89,20 +102,26 @@ pub fn dump(lib: &Library, scratch: &Path) -> String {
         .filter_map(|name| values.get(name).map(|(ty, value)| json!({"name": name, "type": ty, "value": value})))
         .collect();
 
-    let headers = function_headers(&lib.headers, lib.marker);
+    let mut headers = BTreeMap::new();
+    for dir in &lib.headers {
+        function_headers(dir, lib.marker, &mut headers);
+    }
     for f in &mut api.functions {
         let name = f["name"].as_str().unwrap();
         if let Some(header) = headers.get(name) {
             f["header"] = json!(header);
         }
     }
-    let doc = json!({
+    let mut doc = json!({
         "typedefs": api.typedefs,
         "records": api.records,
         "enums": api.enums,
         "functions": api.functions,
         "constants": constants,
     });
+    if !api.variables.is_empty() {
+        doc["variables"] = json!(api.variables);
+    }
     let mut text = serde_json::to_string_pretty(&doc).unwrap();
     text.push('\n');
     text
@@ -116,6 +135,8 @@ struct Api {
     record_index: BTreeMap<String, usize>,
     enums: Vec<Value>,
     functions: Vec<Value>,
+    /// The `static const` values of the headers.
+    variables: Vec<Value>,
     /// Object-like macros of the library, by name.
     macros_in_order: Vec<String>,
 }
@@ -127,7 +148,9 @@ fn doc(node: &Value) -> Option<String> {
         let mut text = String::new();
         collect_text(para, &mut text);
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !text.is_empty() {
+        // `@{` and `@}` open and close a group of declarations for Doxygen, in a comment
+        // that clang reads as the start of the next declaration's
+        if !text.is_empty() && text != "@ {" && text != "@ }" {
             return Some(text);
         }
     }
@@ -274,6 +297,9 @@ impl Api {
                 } else {
                     name
                 };
+                // clang gives a constant without a comment the one of the constant before it
+                // (only a comma is between them): a comment is the first constant's it is on
+                let mut last_doc = None;
                 let constants: Vec<Value> = decl["inner"]
                     .as_array()
                     .into_iter()
@@ -281,9 +307,11 @@ impl Api {
                     .filter(|n| n["kind"] == "EnumConstantDecl")
                     .map(|c| {
                         let mut v = json!({"name": c["name"]});
-                        if let Some(d) = doc(c) {
+                        let d = doc(c);
+                        if let Some(d) = d.as_ref().filter(|_| d != last_doc) {
                             v["doc"] = json!(d);
                         }
+                        last_doc = d;
                         v
                     })
                     .collect();
@@ -298,6 +326,15 @@ impl Api {
                     e["doc"] = json!(d);
                 }
                 self.enums.push(e);
+            }
+            "VarDecl" if owned(lib, name) && decl["storageClass"] == "static" => {
+                let ty = qual_type(decl);
+                let Some(ty) = ty.strip_prefix("const ") else { return };
+                let mut v = json!({"name": name, "of": ty});
+                if let Some(d) = doc(decl) {
+                    v["doc"] = json!(d);
+                }
+                self.variables.push(v);
             }
             "TypedefDecl" if owned(lib, name) => {
                 let ty = qual_type(decl);
@@ -335,8 +372,7 @@ impl Api {
 }
 
 /// The header each function is declared in, from `marker .. name(` in the header files.
-fn function_headers(dir: &Path, marker: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+fn function_headers(dir: &Path, marker: &str, out: &mut BTreeMap<String, String>) {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
     files.sort();
     for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "h")) {
@@ -356,11 +392,10 @@ fn function_headers(dir: &Path, marker: &str) -> BTreeMap<String, String> {
             }
         }
     }
-    out
 }
 
-/// The macros of the library that might be constants, from `cc -dM -E`.
-fn candidate_macros(lib: &Library, scratch: &Path) -> Vec<String> {
+/// Every object-like macro the headers define, with its definition, from `cc -dM -E`.
+fn macro_definitions(lib: &Library, scratch: &Path) -> Vec<(String, String)> {
     let source = scratch.join("macros.c");
     std::fs::write(&source, prologue(lib)).unwrap();
     let mut cmd = Command::new(cc());
@@ -368,21 +403,39 @@ fn candidate_macros(lib: &Library, scratch: &Path) -> Vec<String> {
     search_args(lib, &mut cmd);
     let out = cmd.arg(&source).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let mut names = Vec::new();
+    let mut macros = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Some(rest) = line.strip_prefix("#define ") else { continue };
         let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
         let value = rest[name.len()..].trim();
-        // function-like macros, empty ones and include guards are no constants
-        if rest[name.len()..].starts_with('(') || value.is_empty() || name.ends_with("_h_") || name.ends_with("_H") {
+        // function-like macros and empty ones are no constants
+        if rest[name.len()..].starts_with('(') || value.is_empty() {
             continue;
         }
-        if owned(lib, &name) && !lib.platform.iter().any(|p| name.starts_with(p)) {
-            names.push(name);
-        }
+        macros.push((name, value.to_string()));
     }
-    names.sort();
-    names
+    macros.sort();
+    macros
+}
+
+/// The struct a macro initializes, when its definition starts with the library's marker.
+fn initialized<'m>(lib: &Library, definition: &'m str) -> Option<&'m str> {
+    if lib.init_marker.is_empty() {
+        return None;
+    }
+    let rest = definition.strip_prefix(lib.init_marker)?;
+    Some(rest[..rest.find(',')?].trim())
+}
+
+/// The macros of the library that might be constants.
+fn candidate_macros(lib: &Library, macros: &[(String, String)]) -> Vec<String> {
+    macros
+        .iter()
+        // include guards are no constants, and a struct's initializer is described with it
+        .filter(|(name, value)| !name.ends_with("_h_") && !name.ends_with("_H") && initialized(lib, value).is_none())
+        .filter(|(name, _)| owned(lib, name) && !lib.platform.iter().any(|p| name.starts_with(p)))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 const EVALUATOR: &str = r#"
@@ -410,6 +463,7 @@ fn evaluate(lib: &Library, scratch: &Path, api: &Api) -> BTreeMap<String, (Strin
         .iter()
         .flat_map(|e| e["constants"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()))
         .collect();
+    names.extend(api.variables.iter().map(|v| v["name"].as_str().unwrap().to_string()));
     names.extend(api.macros_in_order.iter().cloned());
     let mut seen = BTreeSet::new();
     names.retain(|n| seen.insert(n.clone()));
@@ -459,6 +513,107 @@ fn evaluate(lib: &Library, scratch: &Path, api: &Api) -> BTreeMap<String, (Strin
         assert!(any, "the evaluator does not compile, and not because of a macro:\n{stderr}");
     }
     panic!("the evaluator still does not compile");
+}
+
+const INITIAL: &str = r#"
+#include <stdio.h>
+#include <string.h>
+static void lf(const char *n, const void *p, int z, int s) {
+    double v;
+    if (z == 4) { float f; memcpy(&f, p, 4); v = f; } else memcpy(&v, p, 8);
+    printf("%s %.17g\n", n, v);
+}
+static void li(const char *n, const void *p, int z, int s) {
+    unsigned long long v = 0;
+    memcpy(&v, p, z);
+    if (s && z < 8) v = (unsigned long long)((long long)(v << (64 - z * 8)) >> (64 - z * 8));
+    if (s) printf("%s %lld\n", n, (long long)v);
+    else printf("%s %llu\n", n, v);
+}
+#define SIGNED(x) _Generic((x), signed char: 1, short: 1, int: 1, long: 1, long long: 1, default: 0)
+#define L(n, x) _Generic((x), float: lf, double: lf, default: li)(n, &(x), (int)sizeof(x), SIGNED(x));
+int main(void) {
+"#;
+
+/// The struct or union a member's type is, by value, through typedefs.
+fn record_of<'a>(api: &'a Api, ty: &str) -> Option<&'a Value> {
+    let mut ty = ty.to_string();
+    loop {
+        if ty.contains(['*', '(', '[']) {
+            return None;
+        }
+        let mut base = ty.trim();
+        for word in ["const ", "struct ", "union "] {
+            base = base.strip_prefix(word).unwrap_or(base).trim_start();
+        }
+        if let Some(&i) = api.record_index.get(base) {
+            return api.records[i].get("fields").map(|_| &api.records[i]);
+        }
+        ty = api.typedefs.iter().find(|t| t["name"] == base)?["type"].as_str()?.to_string();
+    }
+}
+
+/// The members of a struct that hold one value, as C paths (`label.length`): those of the
+/// structs inside it too, and nothing of a union or an array.
+fn leaves(api: &Api, fields: &[Value], prefix: &str, out: &mut Vec<String>) {
+    for f in fields {
+        let Some(name) = f["name"].as_str() else { continue };
+        let path = format!("{prefix}{name}");
+        let nested = match f.get("record") {
+            Some(r) => Some(r),
+            None => record_of(api, f["type"].as_str().unwrap()),
+        };
+        match nested {
+            Some(r) if r["kind"] == "struct" => leaves(api, r["fields"].as_array().unwrap(), &format!("{path}."), out),
+            Some(_) => {}
+            None if f["type"].as_str().unwrap().contains('[') || f["bitfield"] == true => {}
+            None => out.push(path),
+        }
+    }
+}
+
+/// Gives each struct that a macro of the library initializes an `init`: the macro, and the
+/// value it sets every member to, as a number (a pointer is its address, so 0 when null).
+fn initial_values(lib: &Library, scratch: &Path, api: &mut Api, macros: &[(String, String)]) {
+    let mut c = prologue(lib);
+    c.push_str(INITIAL);
+    let mut found = Vec::new();
+    for (name, definition) in macros {
+        let Some(ty) = initialized(lib, definition) else { continue };
+        let Some(&i) = api.record_index.get(ty) else { continue };
+        let Some(fields) = api.records[i]["fields"].as_array() else { continue };
+        let mut paths = Vec::new();
+        leaves(api, fields, "", &mut paths);
+        c.push_str(&format!("{{ {ty} v = {name};\n"));
+        for path in paths {
+            c.push_str(&format!("L(\"{ty} {path}\", v.{path})\n"));
+        }
+        c.push_str("}\n");
+        found.push((i, name));
+    }
+    if found.is_empty() {
+        return;
+    }
+    for (i, name) in found {
+        api.records[i]["init"] = json!({"macro": name, "values": {}});
+    }
+    c.push_str("return 0;\n}\n");
+    let source = scratch.join("initial.c");
+    let exe = scratch.join(format!("initial{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&source, &c).unwrap();
+    let mut cmd = Command::new(cc());
+    cmd.arg("-w");
+    search_args(lib, &mut cmd);
+    let out = cmd.arg(&source).arg("-o").arg(&exe).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(&exe).output().unwrap();
+    assert!(run.status.success());
+    for line in String::from_utf8_lossy(&run.stdout).lines() {
+        let mut parts = line.splitn(3, ' ');
+        let (ty, path, value) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let i = api.record_index[ty];
+        api.records[i]["init"]["values"][path] = json!(value);
+    }
 }
 
 fn decode_hex(text: &str) -> String {

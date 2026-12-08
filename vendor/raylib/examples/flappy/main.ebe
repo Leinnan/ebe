@@ -1,0 +1,320 @@
+//! Gap Hopper: a small flappy-style game built on the raylib package.
+//!
+//! A square falls under gravity and hops when you press Space or click. Gates scroll in from
+//! the right; every gate you get through scores a point, and touching a gate or the ground
+//! ends the round.
+
+use core::math;
+use raylib;
+use raylib::{Color, Rectangle, Vector2};
+
+const SCREEN_W: i32 = 480;
+const SCREEN_H: i32 = 640;
+const GROUND_H: f32 = 80.0;
+
+const HOPPER_X: f32 = 130.0;
+const HOPPER_SIZE: f32 = 30.0;
+const GRAVITY: f32 = 1500.0;
+const HOP_SPEED: f32 = 470.0;
+const MAX_FALL_SPEED: f32 = 700.0;
+
+const GATE_COUNT: i32 = 4;
+const GATE_W: f32 = 72.0;
+const GATE_GAP: f32 = 175.0;
+const GATE_SPACING: f32 = 240.0;
+const SCROLL_SPEED: f32 = 170.0;
+
+/// A pair of bars with an opening centred on `gap_y`.
+#[copy]
+struct Gate {
+    x: f32,
+    gap_y: f32,
+    passed: bool,
+}
+
+impl Gate {
+    fn random_at(x: f32) -> Gate {
+        let low = 150;
+        let high = SCREEN_H - GROUND_H as i32 - 150;
+        Gate { x: x, gap_y: raylib::random_value(low, high) as f32, passed: false }
+    }
+
+    fn upper(&self) -> Rectangle {
+        Rectangle::new(self.x, 0.0, GATE_W, self.gap_y - GATE_GAP / 2.0)
+    }
+
+    fn lower(&self) -> Rectangle {
+        let top = self.gap_y + GATE_GAP / 2.0;
+        Rectangle::new(self.x, top, GATE_W, floor_y() - top)
+    }
+}
+
+/// Gameplay Phase
+enum Phase {
+    /// Waiting for the first hop.
+    Ready,
+    Playing,
+    /// The round is lost; `since` counts the seconds since it ended.
+    Over { since: f32 },
+}
+
+struct Game {
+    phase: Phase,
+    y: f32,
+    speed: f32,
+    gates: Vec<Gate>,
+    score: i32,
+    best: i32,
+    /// Seconds since the program started, for the idle animation.
+    clock: f32,
+    /// How far the ground has scrolled.
+    travelled: f32,
+}
+
+fn floor_y() -> f32 {
+    SCREEN_H as f32 - GROUND_H
+}
+
+impl Game {
+    fn new() -> Game {
+        let mut game = Game {
+            phase: Phase::Ready,
+            y: 0.0,
+            speed: 0.0,
+            gates: Vec::new(),
+            score: 0,
+            best: 0,
+            clock: 0.0,
+            travelled: 0.0,
+        };
+        game.restart();
+        game
+    }
+
+    fn restart(&mut self) {
+        self.phase = Phase::Ready;
+        self.y = floor_y() / 2.0 - HOPPER_SIZE / 2.0;
+        self.speed = 0.0;
+        self.score = 0;
+        self.gates.clear();
+        for i in 0..GATE_COUNT {
+            self.gates.push(Gate::random_at(SCREEN_W as f32 + 160.0 + i as f32 * GATE_SPACING));
+        }
+    }
+
+    fn hopper(&self) -> Rectangle {
+        Rectangle::new(HOPPER_X, self.y, HOPPER_SIZE, HOPPER_SIZE)
+    }
+
+    /// Advance the game by `dt` seconds. `hop` is whether the player asked for a hop.
+    fn update(&mut self, dt: f32, hop: bool) {
+        self.clock += dt;
+        match &self.phase {
+            Phase::Ready => {
+                // bob gently until the first hop
+                let wave = math::sin(self.clock as f64 * 4.0) as f32;
+                self.y = floor_y() / 2.0 - HOPPER_SIZE / 2.0 + wave * 8.0;
+                self.travelled += SCROLL_SPEED * dt;
+                if hop {
+                    self.phase = Phase::Playing;
+                    self.speed = 0.0 - HOP_SPEED;
+                }
+            }
+            Phase::Playing => {
+                if hop {
+                    self.speed = 0.0 - HOP_SPEED;
+                }
+                self.fall(dt);
+                self.travelled += SCROLL_SPEED * dt;
+                self.move_gates(dt);
+                if self.crashed() {
+                    if self.score > self.best {
+                        self.best = self.score;
+                    }
+                    self.phase = Phase::Over { since: 0.0 };
+                }
+            }
+            Phase::Over { since } => {
+                let elapsed = *since + dt;
+                self.fall(dt);
+                // a short pause so the hop that was meant to save you does not restart
+                if hop && elapsed > 0.5 {
+                    self.restart();
+                } else {
+                    self.phase = Phase::Over { since: elapsed };
+                }
+            }
+        }
+    }
+
+    fn fall(&mut self, dt: f32) {
+        self.speed += GRAVITY * dt;
+        if self.speed > MAX_FALL_SPEED {
+            self.speed = MAX_FALL_SPEED;
+        }
+        self.y += self.speed * dt;
+        if self.y < 0.0 {
+            self.y = 0.0;
+            self.speed = 0.0;
+        }
+        let lowest = floor_y() - HOPPER_SIZE;
+        if self.y > lowest {
+            self.y = lowest;
+        }
+    }
+
+    fn move_gates(&mut self, dt: f32) {
+        let mut last_x = 0.0f32;
+        for gate in &self.gates {
+            if gate.x > last_x {
+                last_x = gate.x;
+            }
+        }
+        for gate in &mut self.gates {
+            gate.x -= SCROLL_SPEED * dt;
+            if !gate.passed && gate.x + GATE_W < HOPPER_X {
+                gate.passed = true;
+                self.score += 1;
+            }
+            if gate.x + GATE_W < 0.0 {
+                // off the left edge: send it back in on the right
+                *gate = Gate::random_at(last_x + GATE_SPACING);
+                last_x = gate.x;
+            }
+        }
+    }
+
+    fn crashed(&self) -> bool {
+        if self.y >= floor_y() - HOPPER_SIZE {
+            return true;
+        }
+        let hopper = self.hopper();
+        for gate in &self.gates {
+            if raylib::check_collision_recs(hopper, gate.upper())
+                || raylib::check_collision_recs(hopper, gate.lower())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn draw(&self) {
+        let floor = floor_y() as i32;
+        raylib::clear_background(Color::rgb(24, 20, 48));
+        raylib::draw_rectangle_gradient_v(0, 0, SCREEN_W, floor, Color::rgb(24, 20, 48), Color::rgb(108, 62, 110));
+        self.draw_stars();
+        for gate in &self.gates {
+            draw_bar(gate.upper(), true);
+            draw_bar(gate.lower(), false);
+        }
+        self.draw_ground();
+        self.draw_hopper();
+        self.draw_text();
+    }
+
+    fn draw_stars(&self) {
+        // a fixed scatter of stars that drifts slowly to the left
+        for i in 0..40 {
+            let drift = (self.travelled * 0.08) as i32;
+            let x = SCREEN_W - 1 - (i * 97 + drift) % SCREEN_W;
+            let y = (i * 53 + i * i * 7) % (floor_y() as i32 - 120);
+            let size = 1 + i % 3;
+            raylib::draw_rectangle(x, y, size, size, Color::rgba(255, 244, 214, 170));
+        }
+    }
+
+    fn draw_ground(&self) {
+        let floor = floor_y() as i32;
+        raylib::draw_rectangle(0, floor, SCREEN_W, GROUND_H as i32, Color::rgb(46, 38, 66));
+        raylib::draw_rectangle(0, floor, SCREEN_W, 6, Color::rgb(240, 170, 90));
+        let stripe = 48;
+        let shift = self.travelled as i32 % stripe;
+        let mut x = 0 - shift;
+        while x < SCREEN_W {
+            raylib::draw_rectangle(x, floor + 22, 26, 6, Color::rgb(70, 58, 96));
+            raylib::draw_rectangle(x + 24, floor + 48, 26, 6, Color::rgb(70, 58, 96));
+            x += stripe;
+        }
+    }
+
+    fn draw_hopper(&self) {
+        // lean into the direction of travel
+        let mut tilt = self.speed / MAX_FALL_SPEED * 50.0;
+        if tilt < 0.0 - 25.0 {
+            tilt = 0.0 - 25.0;
+        }
+        let half = HOPPER_SIZE / 2.0;
+        let centre = Vector2::new(HOPPER_X + half, self.y + half);
+        let body = Rectangle::new(centre.x, centre.y, HOPPER_SIZE, HOPPER_SIZE);
+        let colour = match &self.phase {
+            Phase::Over { .. } => Color::rgb(150, 150, 170),
+            _ => Color::rgb(255, 214, 84),
+        };
+        raylib::draw_rectangle_pro(body, Vector2::new(half, half), tilt, colour);
+        let inner = Rectangle::new(centre.x, centre.y, HOPPER_SIZE - 12.0, HOPPER_SIZE - 12.0);
+        raylib::draw_rectangle_pro(inner, Vector2::new(half - 6.0, half - 6.0), tilt, Color::rgb(46, 38, 66));
+    }
+
+    fn draw_text(&self) {
+        let score = format("{}", self.score);
+        draw_centred(score.as_str(), 48, 64, Color::rgb(255, 244, 214));
+        match &self.phase {
+            Phase::Ready => {
+                draw_centred("GAP HOPPER", 190, 40, Color::rgb(255, 214, 84));
+                draw_centred("Space or click to hop", 400, 20, Color::rgb(255, 244, 214));
+            }
+            Phase::Playing => {}
+            Phase::Over { since } => {
+                draw_centred("Bumped!", 200, 44, Color::rgb(240, 110, 100));
+                let best = format("Best {}", self.best);
+                draw_centred(best.as_str(), 262, 24, Color::rgb(255, 244, 214));
+                if *since > 0.5 {
+                    draw_centred("Space or click to try again", 400, 20, Color::rgb(255, 244, 214));
+                }
+            }
+        }
+    }
+}
+
+/// One bar of a gate, with a lighter lip on the side that faces the opening.
+fn draw_bar(bar: Rectangle, lip_at_bottom: bool) {
+    if bar.height <= 0.0 {
+        return;
+    }
+    raylib::draw_rectangle_rec(bar, Color::rgb(62, 150, 160));
+    raylib::draw_rectangle_rec(Rectangle::new(bar.x + 8.0, bar.y, 10.0, bar.height), Color::rgb(96, 190, 196));
+    let lip_y = if lip_at_bottom { bar.y + bar.height - 18.0 } else { bar.y };
+    let lip = Rectangle::new(bar.x - 6.0, lip_y, bar.width + 12.0, 18.0);
+    raylib::draw_rectangle_rec(lip, Color::rgb(130, 214, 210));
+}
+
+fn draw_centred(text: str, y: i32, size: i32, colour: Color) {
+    let x = (SCREEN_W - raylib::measure_text(text, size)) / 2;
+    raylib::draw_text(text, x + 2, y + 2, size, Color::rgba(0, 0, 0, 120));
+    raylib::draw_text(text, x, y, size, colour);
+}
+
+fn main() {
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::init_window(SCREEN_W, SCREEN_H, "Gap Hopper");
+    raylib::use_app_icon();
+    raylib::set_target_fps(60);
+
+    let mut game = Game::new();
+    while !raylib::window_should_close() {
+        let hop = raylib::is_key_pressed(raylib::KEY_SPACE)
+            || raylib::is_mouse_button_pressed(raylib::MOUSE_BUTTON_LEFT);
+        // a long frame (a dragged window, say) must not teleport the hopper through a gate
+        let mut dt = raylib::frame_time();
+        if dt > 0.033 {
+            dt = 0.033;
+        }
+        game.update(dt, hop);
+
+        raylib::begin_drawing();
+        game.draw();
+        raylib::end_drawing();
+    }
+    raylib::close_window();
+}

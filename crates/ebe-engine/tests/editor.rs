@@ -337,6 +337,58 @@ fn signature_help() {
     assert!(engine.signature_help(&main, at(MAIN, "let p = Point", 0, 4)).is_none());
 }
 
+#[test]
+fn completion_respects_shadowing_and_expression_scopes() {
+    let text = r#"
+fn example(param: i32) {
+    let name = 1;
+    { let name = true; let private = 1; inside(); }
+    if let Some(branch) = Some(3) { yes(); } else { no(); }
+    let next = { initializer(); 1 };
+    outside();
+}
+"#;
+    let ws = Workspace::single(text);
+    let engine = ws.engine();
+    let main = ws.path("src/main.ebe");
+    let names = |marker| engine.completions(&main, at(text, marker, 0, 0));
+    let inside = names("inside()");
+    assert!(inside.iter().any(|c| c.label == "name" && c.detail.as_deref() == Some("bool")), "{inside:?}");
+    assert!(inside.iter().any(|c| c.label == "private"));
+    assert!(inside.iter().any(|c| c.label == "param"));
+    assert!(names("yes()").iter().any(|c| c.label == "branch"));
+    assert!(!names("no()").iter().any(|c| c.label == "branch"));
+    assert!(!names("initializer()").iter().any(|c| c.label == "next"));
+    let outside = names("outside()");
+    assert!(outside.iter().any(|c| c.label == "name" && c.detail.as_deref() == Some("i32")), "{outside:?}");
+    assert!(!outside.iter().any(|c| c.label == "private"));
+}
+
+#[test]
+fn signature_help_counts_only_arguments_of_the_current_call() {
+    let text = r#"
+fn named(a: str, b: i32, c: i32) {}
+fn add(x: i32, y: i32) -> i32 { x + y }
+fn main() {
+    named("a,b)", /* comma, and parens () */ add(1, 2), 3);
+}
+"#;
+    let ws = Workspace::single(text);
+    let engine = ws.engine();
+    let path = ws.path("src/main.ebe");
+    let signature = |marker, column| engine.signature_help(&path, at(text, marker, 0, column)).unwrap();
+    let outer = signature("add(1, 2), 3", 0);
+    assert_eq!((outer.label.as_str(), outer.active), ("fn named(a: str, b: i32, c: i32)", 1));
+    let inner = signature("add(1, 2), 3", 7);
+    assert_eq!((inner.label.as_str(), inner.active), ("fn add(x: i32, y: i32) -> i32", 1));
+    assert_eq!(signature(", 3);", 2).active, 2);
+
+    let incomplete = text.replace("add(1, 2), 3);", "add(1, 2), ");
+    engine.set_overlay(&path, incomplete.clone());
+    let at = at(&incomplete, "add(1, 2), ", 0, 11);
+    assert_eq!(engine.signature_help(&path, at).unwrap().active, 2);
+}
+
 const TRAITS: &str = r#"/// Something with an area.
 trait Shape {
     fn area(&self) -> f64;
@@ -505,4 +557,57 @@ fn navigation_across_a_project() {
     let texts: Vec<&str> = steps.iter().map(|(a, b)| &NAV[*a as usize..*b as usize]).collect();
     assert_eq!(&texts[..3], ["side", "self.side", "self.side * self.side"]);
     assert!(texts.last().unwrap().starts_with("use core::Cell;"));
+}
+
+const EXAMPLES: &str = r#"/// Twice the number.
+///
+/// ```no_run
+/// # let base = 3;
+/// println("{}", twice(base));
+/// ```
+///
+/// ```toml
+/// # a comment stays
+/// ```
+fn twice(n: i32) -> i32 { n * 2 }
+
+//// not part of the doc
+fn main() {
+    println("{}", twice(1));
+}
+"#;
+
+#[test]
+fn a_hover_shows_examples_as_the_pages_do() {
+    let ws = Workspace::new(&[("src/main.ebe", EXAMPLES)]);
+    let engine = ws.engine();
+    let main = ws.path("src/main.ebe");
+    let hover = engine.hover(&main, at(EXAMPLES, "twice(1)", 0, 1)).unwrap().contents;
+    assert!(hover.contains("```ebe\nprintln(\"{}\", twice(base));\n```"), "{hover}");
+    assert!(!hover.contains("let base"), "{hover}");
+    assert!(hover.contains("```toml\n# a comment stays\n```"), "{hover}");
+}
+
+const SNIPPET: &str = r#"/// Opens it.
+///
+/// ```ebe file="examples/blink.ebe" region="open"
+/// ```
+fn open() -> i32 { 1 }
+
+fn main() {
+    println("{}", open());
+}
+"#;
+
+#[test]
+fn a_hover_shows_the_example_files_a_comment_names() {
+    let ws = Workspace::new(&[
+        ("src/main.ebe", SNIPPET),
+        ("examples/blink.ebe", "fn main() {\n    // region: open\n    let w = open();\n    // endregion\n}\n"),
+    ]);
+    let engine = ws.engine();
+    let main = ws.path("src/main.ebe");
+    let hover = engine.hover(&main, at(SNIPPET, "open())", 0, 1)).unwrap().contents;
+    assert!(hover.contains("```ebe\nlet w = open();\n```"), "{hover}");
+    assert!(!hover.contains("file="), "{hover}");
 }

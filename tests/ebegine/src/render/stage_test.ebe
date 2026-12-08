@@ -1,0 +1,136 @@
+// What the tests of the 3D renderer share: a renderer without a window that draws into a
+// texture of 64 by 64, whose texels are read back, and a camera that sees the square from
+// -1 to 1 of the XY plane, so that the point (x, y) is the texel ((x + 1) * 32, (1 - y) * 32).
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, Gpu, PassDesc, Texture, TextureDesc};
+use ebegine::render::{Camera, DrawList, Material, MaterialDesc, Mesh, MeshBuilder, Renderer, Target, View, Viewport, unlit_params};
+use ebegine::shader::Library;
+use gfx_core::{Color, Rect};
+
+/// A renderer and the targets it draws into.
+struct Stage {
+    gpu: Gpu,
+    library: Library,
+    renderer: Renderer,
+    color: Texture,
+    depth: Texture,
+}
+
+fn stage(format: Format) -> Stage {
+    let gpu = Gpu::headless().unwrap();
+    let mut library = Library::new();
+    let renderer = match Renderer::new(&gpu, &mut library) {
+        Ok(renderer) => renderer,
+        Err(error) => panic("no renderer: {}", error.message()),
+    };
+    let color = gpu.texture(&TextureDesc::target(64, 64, format));
+    let depth = gpu.texture(&TextureDesc::depth(64, 64));
+    Stage { gpu, library, renderer, color, depth }
+}
+
+/// The camera of the tests: no perspective, 5 units in front of the origin.
+fn front() -> View {
+    Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+/// Starts a frame, clears the targets to black, draws `list` as `view` sees it and gives
+/// the texels.
+fn show(stage: &mut Stage, view: &View, list: &DrawList) -> Vec<u8> {
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("test");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+        stage.renderer.draw(&stage.gpu, &pass, Target::of(stage.color.view(), Some(stage.depth.view())), view, list);
+        pass.end();
+    }
+    stage.gpu.submit(encoder);
+    stage.gpu.read_texture(&stage.color, 0, 0).unwrap()
+}
+
+/// The red, green and blue of the texel at `x`, `y`.
+fn at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 64 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+fn close(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    let near = |a: u8, b: u8| -> bool {
+        let (a, b) = (a as i32, b as i32);
+        a - b <= 2 && b - a <= 2
+    };
+    near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2)
+}
+
+/// An unlit material of one colour, in linear light.
+fn plain(stage: &Stage, color: Vec4) -> MaterialDesc {
+    MaterialDesc::new(stage.renderer.unlit()).with_params(gpu::bytes_of(unlit_params(color).as_slice()))
+}
+
+fn red(stage: &Stage) -> Material {
+    stage.renderer.material(&stage.gpu, &plain(stage, Vec4::new(1.0, 0.0, 0.0, 1.0)))
+}
+
+fn green(stage: &Stage) -> Material {
+    stage.renderer.material(&stage.gpu, &plain(stage, Vec4::new(0.0, 1.0, 0.0, 1.0)))
+}
+
+/// A square of `size` in the XY plane, centred on the origin and facing +Z, with the whole
+/// of a texture on it.
+fn plate_builder(size: f32, color: Color) -> MeshBuilder {
+    let h = size * 0.5;
+    let mut builder = MeshBuilder::new();
+    builder.quad_of([Vec3::new(-h, h, 0.0), Vec3::new(-h, -h, 0.0), Vec3::new(h, -h, 0.0), Vec3::new(h, h, 0.0)], Rect::new(0.0, 0.0, 1.0, 1.0), color);
+    builder
+}
+
+fn plate(stage: &Stage, size: f32) -> Mesh {
+    plate_builder(size, Color::white()).build(&stage.gpu, "plate")
+}
+
+/// Whether nothing went wrong on the GPU or in the renderer.
+fn clean(stage: &mut Stage) -> bool {
+    let errors = stage.renderer.take_errors();
+    for error in errors.iter() {
+        println("renderer: {}", error);
+    }
+    for error in stage.gpu.take_errors().iter() {
+        println("gpu: {}", error);
+    }
+    errors.len() == 0 && stage.gpu.error_count() == 0
+}
+
+#[test]
+fn a_frame_is_drawn_from_so_many_views_and_no_more() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("test");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+        let target = Target::of(stage.color.view(), Some(stage.depth.view()));
+        // 300 views, each a little to the right of the one before, where a frame has
+        // places for 256; and each drawn twice, the second time from the place of the first
+        for i in 0..300 {
+            let right = i as f32 * 0.001;
+            let view = Camera::orthographic(2.0).looking_at(Vec3::new(right, 0.0, 5.0), Vec3::new(right, 0.0, 0.0), Vec3::Y).seen_in(Viewport::new(64, 64));
+            stage.renderer.draw(&stage.gpu, &pass, target, &view, &list);
+            stage.renderer.draw(&stage.gpu, &pass, target, &view, &list);
+        }
+        pass.end();
+    }
+    stage.gpu.submit(encoder);
+    // the views past the last place are left out, which is said once, and nothing went
+    // wrong on the GPU
+    let errors = stage.renderer.take_errors();
+    assert_eq(errors.len(), 1);
+    assert(errors[0].as_str().contains("256 views"));
+    assert_eq(stage.gpu.error_count(), 0);
+    // the frame after has its places again
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert(clean(&mut stage));
+}

@@ -1,0 +1,317 @@
+// Tests of observers and triggers, component hooks, disabled entities, queries of five and
+// six components, and sub-states.
+
+struct Blow {
+    damage: i32,
+}
+
+struct Life {
+    now: i32,
+}
+
+struct Shield {
+    points: i32,
+}
+
+struct Fell {}
+
+#[test]
+fn observers_run_when_events_are_triggered() {
+    let mut w = World::new();
+    let a = w.spawn();
+    w.insert(a, Life { now: 10 });
+    let b = w.spawn();
+    w.insert(b, Life { now: 10 });
+    w.observe(|w: &mut World, hit: &On<Blow>| {
+        let target = hit.entity();
+        let died = w.edit_component::<Life, bool>(target, |hp| -> bool {
+            hp.now -= hit.damage;
+            hp.now <= 0
+        }).unwrap();
+        if died {
+            w.trigger_on(target, Fell {});
+        }
+    });
+    w.observe(|w: &mut World, died: &On<Fell>| {
+        log(w, "died");
+        w.despawn(died.entity());
+    });
+    w.trigger_on(a, Blow { damage: 3 });
+    assert_eq(w.component::<Life>(a).unwrap().now, 7);
+    assert_eq(w.component::<Life>(b).unwrap().now, 10);
+    // an observer triggering another runs it before the first trigger returns
+    w.trigger_on(b, Blow { damage: 12 });
+    assert(!w.is_alive(b));
+    assert_eq(lines(&w), "died");
+    assert_eq(w.observer_count::<Blow>(), 1);
+}
+
+#[test]
+fn entity_observers_hear_only_their_entity_and_go_with_it() {
+    let mut w = World::new();
+    let a = w.spawn();
+    let b = w.spawn();
+    w.observe_entity(a, |w: &mut World, hit: &On<Blow>| log(w, format("a {}", hit.damage).as_str()));
+    w.observe(|w: &mut World, hit: &On<Blow>| log(w, format("any {}", hit.damage).as_str()));
+    w.trigger_on(a, Blow { damage: 1 });
+    w.trigger_on(b, Blow { damage: 2 });
+    w.trigger(Blow { damage: 3 });
+    assert_eq(lines(&w), "a 1 any 1 any 2 any 3");
+    assert_eq(w.observer_count::<Blow>(), 2);
+    w.despawn(a);
+    assert_eq(w.observer_count::<Blow>(), 1);
+}
+
+#[test]
+fn observers_stopped_or_added_while_running_wait_for_the_end() {
+    let mut w = World::new();
+    w.insert_resource(0u32);
+    let first = w.observe(|w: &mut World, _hit: &On<Blow>| {
+        *w.resource_mut::<u32>() += 1;
+        // adding an observer while observers run: it hears the next trigger, not this one
+        if *w.resource::<u32>() == 1 {
+            w.observe(|w: &mut World, _hit: &On<Blow>| log(w, "late"));
+        }
+    });
+    w.trigger(Blow { damage: 0 });
+    assert_eq(lines(&w), "");
+    w.trigger(Blow { damage: 0 });
+    assert_eq(lines(&w), "late");
+    assert(w.unobserve(first));
+    assert(!w.unobserve(first));
+    w.trigger(Blow { damage: 0 });
+    assert_eq(*w.resource::<u32>(), 2);
+    assert_eq(lines(&w), "late late");
+}
+
+#[test]
+fn deferred_triggers_wait_for_apply_deferred() {
+    let mut w = World::new();
+    let a = w.spawn();
+    w.insert(a, Life { now: 1 });
+    w.observe(|w: &mut World, _died: &On<Fell>| log(w, "died"));
+    Query::<Read<Life>>::new().for_each(&mut w, |world, e, _hp| {
+        world.defer_trigger_on(e, Fell {});
+    });
+    assert_eq(lines(&w), "");
+    w.apply_deferred();
+    assert_eq(lines(&w), "died");
+    w.despawn(a);
+    w.defer_trigger_on(a, Fell {});
+    w.apply_deferred();
+    assert_eq(lines(&w), "died");
+}
+
+#[test]
+fn hooks_run_when_components_come_and_go() {
+    let mut w = World::new();
+    w.on_add::<Life>(|w: &mut World, e: Entity| {
+        let now = w.component::<Life>(e).unwrap().now;
+        log(w, format("add {}", now).as_str());
+    });
+    w.on_insert::<Life>(|w: &mut World, e: Entity| {
+        let now = w.component::<Life>(e).unwrap().now;
+        log(w, format("insert {}", now).as_str());
+    });
+    w.on_remove::<Life>(|w: &mut World, e: Entity| {
+        // the component is still there
+        let now = w.component::<Life>(e).unwrap().now;
+        log(w, format("remove {}", now).as_str());
+    });
+    let e = w.spawn();
+    w.insert(e, Life { now: 1 });
+    w.insert(e, Shield { points: 2 });
+    w.insert(e, Life { now: 2 });
+    w.remove::<Life>(e);
+    w.remove::<Life>(e);
+    w.insert(e, Life { now: 3 });
+    w.despawn(e);
+    assert_eq(lines(&w), "add 1 insert 1 insert 2 remove 2 add 3 insert 3 remove 3");
+}
+
+#[test]
+fn a_remove_hook_may_take_other_things_away() {
+    let mut w = World::new();
+    let shadow = w.spawn();
+    w.insert_resource(shadow);
+    // the entity owning a UI root takes the root's node with it, as a game ties nodes to entities
+    w.on_remove::<Shield>(|w: &mut World, _e: Entity| {
+        let other = *w.resource::<Entity>();
+        w.despawn(other);
+    });
+    let e = w.spawn();
+    w.insert(e, Shield { points: 1 });
+    w.despawn(e);
+    assert(!w.is_alive(shadow));
+}
+
+#[test]
+fn disabled_entities_are_left_out_of_queries() {
+    let mut w = World::new();
+    let a = w.spawn();
+    w.insert(a, Life { now: 1 });
+    w.insert(a, Shield { points: 1 });
+    let b = w.spawn();
+    w.insert(b, Life { now: 2 });
+    w.insert(b, Shield { points: 2 });
+    w.disable(b);
+    assert(w.is_disabled(b) && !w.is_disabled(a));
+    assert_eq(Query::<Read<Life>>::new().count(&mut w), 1);
+    assert_eq(Query::<(Read<Life>, Read<Shield>)>::new().count(&mut w), 1);
+    assert_eq(Query::<Read<Life>>::new().with_disabled().count(&mut w), 2);
+    // naming Disabled sees them
+    assert_eq(Query::<Read<Life>>::new().with::<Disabled>().count(&mut w), 1);
+    assert_eq(Query::<(Read<Life>, Read<Disabled>)>::new().count(&mut w), 1);
+    assert_eq(Query::<Read<Disabled>>::new().count(&mut w), 1);
+    // get still sees them
+    assert_eq(w.component::<Life>(b).unwrap().now, 2);
+    w.enable(b);
+    assert_eq(Query::<Read<Life>>::new().count(&mut w), 2);
+}
+
+struct C1 {
+    v: i32,
+}
+struct C2 {
+    v: i32,
+}
+struct C3 {
+    v: i32,
+}
+struct C4 {
+    v: i32,
+}
+struct C5 {
+    v: i32,
+}
+struct C6 {
+    v: i32,
+}
+
+#[test]
+fn queries_go_through_five_and_six_components() {
+    let mut w = World::new();
+    let full = w.spawn();
+    w.insert(full, C1 { v: 1 });
+    w.insert(full, C2 { v: 2 });
+    w.insert(full, C3 { v: 3 });
+    w.insert(full, C4 { v: 4 });
+    w.insert(full, C5 { v: 5 });
+    w.insert(full, C6 { v: 6 });
+    let entity = w.spawn();
+    w.insert(entity, C1 { v: 1 });
+    w.insert(entity, C2 { v: 2 });
+    w.insert(entity, C3 { v: 3 });
+    w.insert(entity, C4 { v: 4 });
+    w.insert(entity, C5 { v: 5 });
+    let entity = w.spawn();
+    w.insert(entity, C1 { v: 1 });
+    w.insert(entity, C2 { v: 2 });
+    assert_eq(Query::<(Read<C1>, Read<C2>, Read<C3>, Read<C4>, Read<C5>)>::new().count(&mut w), 2);
+    let mut seen = 0;
+    let total = &mut seen;
+    Query::<(Read<C1>, Read<C2>, Read<C3>, Read<C4>, Read<C5>, Write<C6>)>::new().for_each(&mut w, |_world, e, row| {
+        let (a, b, c, d, f, g) = row;
+        assert(e == full);
+        g.v = a.v + b.v + c.v + d.v + f.v;
+        *total += 1;
+    });
+    assert_eq(seen, 1);
+    assert_eq(w.component::<C6>(full).unwrap().v, 15);
+    assert_eq(Query::<(Read<C1>, Read<C2>, Read<C3>, Read<C4>, Read<C5>)>::new().without::<C6>().count(&mut w), 1);
+    w.disable(full);
+    assert_eq(Query::<(Read<C1>, Read<C2>, Read<C3>, Read<C4>, Read<C5>, Read<C6>)>::new().count(&mut w), 0);
+}
+
+#[copy]
+enum Screen {
+    Title,
+    Gameplay,
+}
+
+#[copy]
+enum Play {
+    Running,
+    Paused,
+}
+
+#[test]
+fn sub_states_exist_only_while_their_parent_is_in_its_state() {
+    let mut r = Runner::new();
+    r.add_state(Screen::Title);
+    r.add_sub_state(Screen::Gameplay, Play::Running);
+    r.on_enter(Screen::Gameplay, "enter gameplay", |w| log(w, "+gameplay"));
+    r.on_exit(Screen::Gameplay, "leave gameplay", |w| log(w, "-gameplay"));
+    r.on_enter(Play::Running, "enter running", |w| log(w, "+running"));
+    r.on_exit(Play::Running, "leave running", |w| log(w, "-running"));
+    r.on_enter(Play::Paused, "enter paused", |w| log(w, "+paused"));
+    r.on_exit(Play::Paused, "leave paused", |w| log(w, "-paused"));
+    r.add(Stage::Update, "tick", |w| log(w, "tick")).run_if(in_state(Play::Running));
+    r.update_by(0.0);
+    assert(!r.world.has_resource::<State<Play>>());
+    r.world.resource_mut::<State<Screen>>().set(Screen::Gameplay);
+    r.update_by(0.0);
+    assert(r.world.resource::<State<Play>>().is(&Play::Running));
+    r.world.resource_mut::<State<Play>>().set(Play::Paused);
+    r.update_by(0.0);
+    r.world.resource_mut::<State<Screen>>().set(Screen::Title);
+    r.update_by(0.0);
+    assert(!r.world.has_resource::<State<Play>>());
+    // entering again starts it over at its first value
+    r.world.resource_mut::<State<Screen>>().set(Screen::Gameplay);
+    r.update_by(0.0);
+    assert_eq(lines(&r.world), "+gameplay +running tick -running +paused -gameplay -paused +gameplay +running tick");
+}
+
+#[test(panics = "during its lifecycle transition")]
+fn a_remove_hook_cannot_remove_the_same_component_again() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Shield { points: 2 });
+    world.on_remove::<Shield>(|w: &mut World, entity: Entity| { w.remove::<Shield>(entity); });
+    world.remove::<Shield>(e);
+}
+
+#[test(panics = "during its lifecycle transition")]
+fn a_despawn_hook_cannot_despawn_the_same_entity_again() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Shield { points: 2 });
+    world.on_remove::<Shield>(|w: &mut World, entity: Entity| { w.despawn(entity); });
+    world.despawn(e);
+}
+
+#[test]
+fn hooks_added_during_dispatch_run_on_the_next_dispatch() {
+    let mut world = World::new();
+    world.on_insert::<Shield>(|w: &mut World, _e: Entity| {
+        log(w, "first");
+        w.on_insert::<Shield>(|w: &mut World, _e: Entity| log(w, "late"));
+    });
+    let e = world.spawn();
+    world.insert(e, Shield { points: 1 });
+    assert_eq(lines(&world), "first");
+    world.insert(e, Shield { points: 2 });
+    assert_eq(lines(&world), "first first late");
+}
+
+#[test]
+fn cascading_despawn_notifies_each_relationship_removal_once() {
+    let mut world = World::new();
+    world.on_remove::<ChildOf>(|w: &mut World, child: Entity| {
+        assert(w.parent(child).is_some());
+        log(w, "child");
+    });
+    world.on_remove::<Children>(|w: &mut World, parent: Entity| {
+        assert_eq(w.children(parent).len(), 2);
+        log(w, "parent");
+    });
+    let parent = world.spawn();
+    let first = world.spawn();
+    let second = world.spawn();
+    world.set_parent(first, parent);
+    world.set_parent(second, parent);
+    world.despawn(parent);
+    assert_eq(world.len(), 0);
+    assert_eq(lines(&world), "parent child child");
+}

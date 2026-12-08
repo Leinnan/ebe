@@ -1,0 +1,817 @@
+//! MessagePack: values as compact bytes, as Rust's `rmp-serde` writes them for `serde` types.
+//!
+//! [to_vec] writes a `#[reflect]` value and [from_slice] reads one, the way `rmp_serde::to_vec`
+//! and `rmp_serde::from_slice` do, so that data written by a Rust program reads here and the
+//! other way round:
+//!
+//! - a struct is an array of its fields in order ([to_vec_named] writes a map of their names
+//!   instead, as `rmp_serde::to_vec_named` does), a tuple and a fixed array are arrays;
+//! - integers take the fewest bytes that hold them, an `f32` four and an `f64` eight;
+//! - `None` and `()` are nil, and `Some(x)` is `x`;
+//! - a variant without fields is its name, and one with fields a map from its name to them:
+//!   the one field, an array of several, or the fields of a record as a struct's are;
+//! - a `Map` is a map, with its keys sorted so the same map gives the same bytes.
+//!
+//! Reading takes a struct as an array or as a map. Fields at the end of an array that is too
+//! short get their `#[default]`, so a struct can grow fields at its end and still read what
+//! was written before; elements past its fields, and keys of a map it has no fields for, are
+//! skipped. Fields named by `#[msgpack(..)]`:
+//!
+//! - `rename = "name"` and, on the type, `rename_all = "snake_case"` (and the other cases of
+//!   [core::reflect::recase]): the names of variants, and of fields in a map;
+//! - `skip`: neither written nor read; reading gives it its `#[default]`;
+//! - `skip_empty`: not written when empty (`None`, nothing in it, zero, `false`, or a struct
+//!   of such fields), as `serde`'s `skip_serializing_if` does. In an array that leaves the
+//!   element out, so use it at the end of a struct only, with a `#[default]`;
+//! - `transparent` on a struct of one field: written as that field, as a `serde` newtype is.
+//!
+//! ```
+//! use core::msgpack;
+//! use core::reflect;
+//!
+//! #[reflect]
+//! struct Player { name: String, level: u8, gold: Option<u32> }
+//!
+//! let bytes = msgpack::to_vec(&Player { name: String::from("Ana"), level: 3, gold: None }).unwrap();
+//! assert(bytes.as_slice() == [0x93, 0xa3, b'A', b'n', b'a', 3, 0xc0].as_slice());
+//! let back: Player = msgpack::from_slice(bytes.as_slice()).unwrap();
+//! assert(back.name.as_str() == "Ana" && back.gold.is_none());
+//! ```
+//!
+//! [Value] is any MessagePack value, for data without a type of its own, and [Reader] and the
+//! `write_*` functions read and write values one at a time.
+
+/// Why bytes could not be read or a value written.
+pub struct Error {
+    /// What went wrong, in words, after the path of the field when there is one:
+    /// `players[0].level: 300 does not fit in a `u8``.
+    pub message: String,
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.message.as_str());
+    }
+}
+
+fn fail<T>(message: String) -> Result<T, Error> {
+    Err(Error { message })
+}
+
+/// Values nested deeper than this are refused, so that no input can exhaust the stack.
+const MAX_NESTING: usize = 256;
+
+// --- writing ------------------------------------------------------------------------------------
+
+fn push_be(out: &mut Vec<u8>, value: u64, bytes: u32) {
+    let mut i = bytes;
+    while i > 0 {
+        i -= 1;
+        out.push((value >>(i * 8)) as u8);
+    }
+}
+
+/// Append nil: `None`, `()`.
+pub fn write_nil(out: &mut Vec<u8>) {
+    out.push(0xc0);
+}
+
+/// Append `true` or `false`.
+pub fn write_bool(out: &mut Vec<u8>, value: bool) {
+    out.push(if value { 0xc3 } else { 0xc2 });
+}
+
+/// Append an integer in the fewest bytes, as a number without a sign when it is not
+/// negative.
+pub fn write_int(out: &mut Vec<u8>, value: i64) {
+    if value >= 0 {
+        write_uint(out, value as u64);
+    } else if value >= -32 {
+        out.push(value as u8);
+    } else if value >= -128 {
+        out.push(0xd0);
+        push_be(out, value as u64, 1);
+    } else if value >= -32768 {
+        out.push(0xd1);
+        push_be(out, value as u64, 2);
+    } else if value >= -2147483648 {
+        out.push(0xd2);
+        push_be(out, value as u64, 4);
+    } else {
+        out.push(0xd3);
+        push_be(out, value as u64, 8);
+    }
+}
+
+/// Append a number without a sign in the fewest bytes.
+pub fn write_uint(out: &mut Vec<u8>, value: u64) {
+    if value < 128 {
+        out.push(value as u8);
+    } else if value < 256 {
+        out.push(0xcc);
+        push_be(out, value, 1);
+    } else if value < 65536 {
+        out.push(0xcd);
+        push_be(out, value, 2);
+    } else if value < 4294967296 {
+        out.push(0xce);
+        push_be(out, value, 4);
+    } else {
+        out.push(0xcf);
+        push_be(out, value, 8);
+    }
+}
+
+/// Append an `f32`, in four bytes.
+pub fn write_f32(out: &mut Vec<u8>, value: f32) {
+    out.push(0xca);
+    push_be(out, value.to_bits() as u64, 4);
+}
+
+/// Append an `f64`, in eight bytes.
+pub fn write_f64(out: &mut Vec<u8>, value: f64) {
+    out.push(0xcb);
+    push_be(out, value.to_bits(), 8);
+}
+
+/// Append text.
+pub fn write_str(out: &mut Vec<u8>, text: str) {
+    let n = text.len();
+    if n < 32 {
+        out.push(0xa0 | n as u8);
+    } else if n < 256 {
+        out.push(0xd9);
+        push_be(out, n as u64, 1);
+    } else if n < 65536 {
+        out.push(0xda);
+        push_be(out, n as u64, 2);
+    } else {
+        out.push(0xdb);
+        push_be(out, n as u64, 4);
+    }
+    out.extend_from_slice(text.bytes());
+}
+
+/// Append bytes as a binary value.
+pub fn write_bin(out: &mut Vec<u8>, bytes: [u8]) {
+    let n = bytes.len();
+    if n < 256 {
+        out.push(0xc4);
+        push_be(out, n as u64, 1);
+    } else if n < 65536 {
+        out.push(0xc5);
+        push_be(out, n as u64, 2);
+    } else {
+        out.push(0xc6);
+        push_be(out, n as u64, 4);
+    }
+    out.extend_from_slice(bytes);
+}
+
+/// Append the start of an array of `len` values, which are appended next.
+pub fn write_array_len(out: &mut Vec<u8>, len: usize) {
+    if len < 16 {
+        out.push(0x90 | len as u8);
+    } else if len < 65536 {
+        out.push(0xdc);
+        push_be(out, len as u64, 2);
+    } else {
+        out.push(0xdd);
+        push_be(out, len as u64, 4);
+    }
+}
+
+/// Append the start of a map of `len` keys, each appended next followed by its value.
+pub fn write_map_len(out: &mut Vec<u8>, len: usize) {
+    if len < 16 {
+        out.push(0x80 | len as u8);
+    } else if len < 65536 {
+        out.push(0xde);
+        push_be(out, len as u64, 2);
+    } else {
+        out.push(0xdf);
+        push_be(out, len as u64, 4);
+    }
+}
+
+/// Append an extension value: bytes with a type number of the application's choosing
+/// (0 to 127; negative numbers are MessagePack's own, -1 for timestamps).
+pub fn write_ext(out: &mut Vec<u8>, kind: i8, data: [u8]) {
+    let n = data.len();
+    if n == 1 {
+        out.push(0xd4);
+    } else if n == 2 {
+        out.push(0xd5);
+    } else if n == 4 {
+        out.push(0xd6);
+    } else if n == 8 {
+        out.push(0xd7);
+    } else if n == 16 {
+        out.push(0xd8);
+    } else if n < 256 {
+        out.push(0xc7);
+        push_be(out, n as u64, 1);
+    } else if n < 65536 {
+        out.push(0xc8);
+        push_be(out, n as u64, 2);
+    } else {
+        out.push(0xc9);
+        push_be(out, n as u64, 4);
+    }
+    out.push(kind as u8);
+    out.extend_from_slice(data);
+}
+
+// --- reading ------------------------------------------------------------------------------------
+
+/// The start of one value, as a [Reader] finds it. Text, bytes and extensions come whole; the
+/// values of an array or a map follow it, to be read one by one.
+pub enum Head {
+    /// Nil.
+    Nil,
+    /// A boolean.
+    Bool(bool),
+    /// A negative integer.
+    Int(i64),
+    /// An integer that is not negative.
+    Uint(u64),
+    /// A 32-bit float.
+    F32(f32),
+    /// A 64-bit float.
+    F64(f64),
+    /// A string, borrowed from the data.
+    Str(str),
+    /// Binary data, borrowed from the data.
+    Bin([u8]),
+    /// An array of this many values.
+    Array(usize),
+    /// A map of this many keys, each followed by its value.
+    Map(usize),
+    /// An extension: its type number and its bytes.
+    Ext(i8, [u8]),
+}
+
+impl Head {
+    /// What sort of value it is, for messages: "an integer", "a map".
+    pub fn type_name(&self) -> str {
+        match self {
+            Head::Nil => "nil",
+            Head::Bool(_) => "a boolean",
+            Head::Int(_) => "an integer",
+            Head::Uint(_) => "an integer",
+            Head::F32(_) => "a float",
+            Head::F64(_) => "a float",
+            Head::Str(_) => "a string",
+            Head::Bin(_) => "binary data",
+            Head::Array(_) => "an array",
+            Head::Map(_) => "a map",
+            Head::Ext(_, _) => "an extension",
+        }
+    }
+}
+
+/// Reads MessagePack values one after another from bytes.
+pub struct Reader {
+    data: [u8],
+    at: usize,
+}
+
+impl Reader {
+    /// A reader at the start of `data`.
+    pub fn new(data: [u8]) -> Reader {
+        Reader { data, at: 0 }
+    }
+
+    /// How many bytes have been read.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
+    /// Whether every byte has been read.
+    pub fn is_done(&self) -> bool {
+        self.at >= self.data.len()
+    }
+
+    /// Whether the next value is nil, without reading it.
+    pub fn next_is_nil(&self) -> bool {
+        self.at < self.data.len() && self.data[self.at] == 0xc0
+    }
+
+    fn short<T>(&self) -> Result<T, Error> {
+        fail(format("the data ends in the middle of a value, at byte {}", self.data.len()))
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<[u8], Error> {
+        if n > self.data.len() - self.at {
+            return self.short();
+        }
+        let part = self.data[self.at..self.at + n];
+        self.at += n;
+        Ok(part)
+    }
+
+    fn number(&mut self, n: usize) -> Result<u64, Error> {
+        let part = self.bytes(n)?;
+        let mut value: u64 = 0;
+        for b in part {
+            value = (value << 8) | b as u64;
+        }
+        Ok(value)
+    }
+
+    fn text(&mut self, n: usize) -> Result<Head, Error> {
+        let start = self.at;
+        let part = self.bytes(n)?;
+        match str::from_utf8(part) {
+            Ok(text) => Ok(Head::Str(text)),
+            Err(_) => fail(format("the string at byte {} is not UTF-8", start)),
+        }
+    }
+
+    fn ext(&mut self, n: usize) -> Result<Head, Error> {
+        let kind = self.number(1)? as u8 as i8;
+        Ok(Head::Ext(kind, self.bytes(n)?))
+    }
+
+    /// Read the start of the next value.
+    pub fn head(&mut self) -> Result<Head, Error> {
+        if self.at >= self.data.len() {
+            return self.short();
+        }
+        let at = self.at;
+        let m = self.data[at];
+        self.at += 1;
+        if m < 0x80 {
+            return Ok(Head::Uint(m as u64));
+        }
+        if m >= 0xe0 {
+            return Ok(Head::Int(m as i8 as i64));
+        }
+        if m < 0x90 {
+            return Ok(Head::Map((m & 0x0f) as usize));
+        }
+        if m < 0xa0 {
+            return Ok(Head::Array((m & 0x0f) as usize));
+        }
+        if m < 0xc0 {
+            return self.text((m & 0x1f) as usize);
+        }
+        match m {
+            0xc0 => Ok(Head::Nil),
+            0xc2 => Ok(Head::Bool(false)),
+            0xc3 => Ok(Head::Bool(true)),
+            0xc4 => {
+                let n = self.number(1)? as usize;
+                Ok(Head::Bin(self.bytes(n)?))
+            }
+            0xc5 => {
+                let n = self.number(2)? as usize;
+                Ok(Head::Bin(self.bytes(n)?))
+            }
+            0xc6 => {
+                let n = self.number(4)? as usize;
+                Ok(Head::Bin(self.bytes(n)?))
+            }
+            0xc7 => {
+                let n = self.number(1)? as usize;
+                self.ext(n)
+            }
+            0xc8 => {
+                let n = self.number(2)? as usize;
+                self.ext(n)
+            }
+            0xc9 => {
+                let n = self.number(4)? as usize;
+                self.ext(n)
+            }
+            0xca => Ok(Head::F32(f32::from_bits(self.number(4)? as u32))),
+            0xcb => Ok(Head::F64(f64::from_bits(self.number(8)?))),
+            0xcc => Ok(Head::Uint(self.number(1)?)),
+            0xcd => Ok(Head::Uint(self.number(2)?)),
+            0xce => Ok(Head::Uint(self.number(4)?)),
+            0xcf => Ok(Head::Uint(self.number(8)?)),
+            0xd0 => Ok(signed(self.number(1)? as u8 as i8 as i64)),
+            0xd1 => Ok(signed(self.number(2)? as u16 as i16 as i64)),
+            0xd2 => Ok(signed(self.number(4)? as u32 as i32 as i64)),
+            0xd3 => Ok(signed(self.number(8)? as i64)),
+            0xd4 => self.ext(1),
+            0xd5 => self.ext(2),
+            0xd6 => self.ext(4),
+            0xd7 => self.ext(8),
+            0xd8 => self.ext(16),
+            0xd9 => {
+                let n = self.number(1)? as usize;
+                self.text(n)
+            }
+            0xda => {
+                let n = self.number(2)? as usize;
+                self.text(n)
+            }
+            0xdb => {
+                let n = self.number(4)? as usize;
+                self.text(n)
+            }
+            0xdc => Ok(Head::Array(self.number(2)? as usize)),
+            0xdd => Ok(Head::Array(self.number(4)? as usize)),
+            0xde => Ok(Head::Map(self.number(2)? as usize)),
+            0xdf => Ok(Head::Map(self.number(4)? as usize)),
+            _ => fail(format("byte {} (0x{:02x}) does not start a MessagePack value", at, m)),
+        }
+    }
+
+    /// Read past the next value, and everything in it.
+    pub fn skip(&mut self) -> Result<(), Error> {
+        // the values still to skip, counted instead of recursing
+        let mut left: u64 = 1;
+        while left > 0 {
+            left -= 1;
+            match self.head()? {
+                Head::Array(n) => left += n as u64,
+                Head::Map(n) => left += 2 * n as u64,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the next value whole.
+    pub fn value(&mut self) -> Result<Value, Error> {
+        self.value_at(1)
+    }
+
+    fn value_at(&mut self, depth: usize) -> Result<Value, Error> {
+        if depth > MAX_NESTING {
+            return fail(format("the value at byte {} is nested too deeply", self.at));
+        }
+        let made = match self.head()? {
+            Head::Nil => Value::Nil,
+            Head::Bool(b) => Value::Bool(b),
+            Head::Int(n) => Value::Int(n),
+            Head::Uint(n) => Value::Uint(n),
+            Head::F32(n) => Value::F32(n),
+            Head::F64(n) => Value::F64(n),
+            Head::Str(s) => Value::Str(String::from(s)),
+            Head::Bin(b) => Value::Bin(b.to_vec()),
+            Head::Array(n) => {
+                // every value takes a byte at least: a length past the data is no reason to
+                // allocate
+                let mut items: Vec<Value> = Vec::with_capacity(n.min(self.data.len() - self.at));
+                let mut i = 0;
+                while i < n {
+                    items.push(self.value_at(depth + 1)?);
+                    i += 1;
+                }
+                Value::Array(items)
+            }
+            Head::Map(n) => {
+                let mut entries: Vec<(Value, Value)> = Vec::with_capacity(n.min(self.data.len() - self.at));
+                let mut i = 0;
+                while i < n {
+                    let key = self.value_at(depth + 1)?;
+                    let value = self.value_at(depth + 1)?;
+                    entries.push((key, value));
+                    i += 1;
+                }
+                Value::Map(entries)
+            }
+            Head::Ext(kind, data) => Value::Ext(kind, data.to_vec()),
+        };
+        Ok(made)
+    }
+}
+
+/// A negative number as [Head::Int], any other as [Head::Uint], as written by `rmp`, which
+/// gives non-negative numbers no sign.
+fn signed(n: i64) -> Head {
+    if n < 0 { Head::Int(n) } else { Head::Uint(n as u64) }
+}
+
+/// The value `bytes` hold, which must be all of them.
+pub fn parse(bytes: [u8]) -> Result<Value, Error> {
+    let mut reader = Reader::new(bytes);
+    let value = reader.value()?;
+    if !reader.is_done() {
+        return fail(format("{} bytes follow the value", bytes.len() - reader.position()));
+    }
+    Ok(value)
+}
+
+// --- values -------------------------------------------------------------------------------------
+
+/// Any MessagePack value.
+pub enum Value {
+    /// Nil.
+    Nil,
+    /// A boolean.
+    Bool(bool),
+    /// An integer; [parse] gives negative ones only, and non-negative ones as [Value::Uint].
+    Int(i64),
+    /// An integer that is not negative.
+    Uint(u64),
+    /// A 32-bit float.
+    F32(f32),
+    /// A 64-bit float.
+    F64(f64),
+    /// A string.
+    Str(String),
+    /// Binary data.
+    Bin(Vec<u8>),
+    /// An array, its values in order.
+    Array(Vec<Value>),
+    /// The keys with their values, in the order they come.
+    Map(Vec<(Value, Value)>),
+    /// An extension: its type number and its bytes.
+    Ext(i8, Vec<u8>),
+}
+
+impl Value {
+    /// What sort of value it is, for messages: "an integer", "a map".
+    pub fn type_name(&self) -> str {
+        match self {
+            Value::Nil => "nil",
+            Value::Bool(_) => "a boolean",
+            Value::Int(_) => "an integer",
+            Value::Uint(_) => "an integer",
+            Value::F32(_) => "a float",
+            Value::F64(_) => "a float",
+            Value::Str(_) => "a string",
+            Value::Bin(_) => "binary data",
+            Value::Array(_) => "an array",
+            Value::Map(_) => "a map",
+            Value::Ext(_, _) => "an extension",
+        }
+    }
+
+    /// Whether it is nil.
+    pub fn is_nil(&self) -> bool {
+        match self {
+            Value::Nil => true,
+            _ => false,
+        }
+    }
+
+    /// The value of a boolean.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The integer, if it is one that fits in an `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            Value::Uint(n) => if *n <= 9223372036854775807 { Some(*n as i64) } else { None },
+            _ => None,
+        }
+    }
+
+    /// The integer, if it is one that is not negative.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Int(n) => if *n >= 0 { Some(*n as u64) } else { None },
+            Value::Uint(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The number, a float or an integer.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::F32(n) => Some(*n as f64),
+            Value::F64(n) => Some(*n),
+            Value::Int(n) => Some(*n as f64),
+            Value::Uint(n) => Some(*n as f64),
+            _ => None,
+        }
+    }
+
+    /// The text of a string.
+    pub fn as_str(&self) -> Option<str> {
+        match self {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The values of an array.
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The value of the key that is the text `key`, in a map.
+    pub fn get(&self, key: str) -> Option<&Value> {
+        match self {
+            Value::Map(entries) => {
+                for e in entries.iter() {
+                    if e._0.as_str() == Some(key) {
+                        return Some(&e._1);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The element at `index`, in an array.
+    pub fn at(&self, index: usize) -> Option<&Value> {
+        match self {
+            Value::Array(items) => items.get(index),
+            _ => None,
+        }
+    }
+
+    /// Append the value.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Value::Nil => write_nil(out),
+            Value::Bool(b) => write_bool(out, *b),
+            Value::Int(n) => write_int(out, *n),
+            Value::Uint(n) => write_uint(out, *n),
+            Value::F32(n) => write_f32(out, *n),
+            Value::F64(n) => write_f64(out, *n),
+            Value::Str(s) => write_str(out, s.as_str()),
+            Value::Bin(b) => write_bin(out, b.as_slice()),
+            Value::Array(items) => {
+                write_array_len(out, items.len());
+                for item in items.iter() {
+                    item.write(out);
+                }
+            }
+            Value::Map(entries) => {
+                write_map_len(out, entries.len());
+                for e in entries.iter() {
+                    e._0.write(out);
+                    e._1.write(out);
+                }
+            }
+            Value::Ext(kind, data) => write_ext(out, *kind, data.as_slice()),
+        }
+    }
+
+    /// The value as bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        self.write(&mut out);
+        out
+    }
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Value {
+        match self {
+            Value::Nil => Value::Nil,
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Int(n) => Value::Int(*n),
+            Value::Uint(n) => Value::Uint(*n),
+            Value::F32(n) => Value::F32(*n),
+            Value::F64(n) => Value::F64(*n),
+            Value::Str(s) => Value::Str(s.clone()),
+            Value::Bin(b) => Value::Bin(b.clone()),
+            Value::Array(items) => {
+                let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(item.clone());
+                }
+                Value::Array(out)
+            }
+            Value::Map(entries) => {
+                let mut out: Vec<(Value, Value)> = Vec::with_capacity(entries.len());
+                for e in entries.iter() {
+                    out.push((e._0.clone(), e._1.clone()));
+                }
+                Value::Map(out)
+            }
+            Value::Ext(kind, data) => Value::Ext(*kind, data.clone()),
+        }
+    }
+}
+
+impl Eq for Value {
+    /// The same value, written the same way: `Int(1)` and `Uint(1)` are the same number, an
+    /// `F32` and an `F64` are not the same.
+    fn eq(&self, other: &Value) -> bool {
+        match self {
+            Value::Nil => other.is_nil(),
+            Value::Bool(b) => other.as_bool() == Some(*b),
+            Value::Int(n) => other.as_i64() == Some(*n) && !is_float(other),
+            Value::Uint(n) => other.as_u64() == Some(*n) && !is_float(other),
+            Value::F32(n) => match other {
+                Value::F32(m) => n.to_bits() == m.to_bits(),
+                _ => false,
+            },
+            Value::F64(n) => match other {
+                Value::F64(m) => n.to_bits() == m.to_bits(),
+                _ => false,
+            },
+            Value::Str(s) => other.as_str() == Some(s.as_str()),
+            Value::Bin(b) => match other {
+                Value::Bin(c) => b.as_slice() == c.as_slice(),
+                _ => false,
+            },
+            Value::Array(items) => match other {
+                Value::Array(others) => {
+                    if items.len() != others.len() {
+                        return false;
+                    }
+                    let mut i = 0;
+                    while i < items.len() {
+                        if !(items[i] == others[i]) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            Value::Map(entries) => match other {
+                Value::Map(others) => {
+                    if entries.len() != others.len() {
+                        return false;
+                    }
+                    let mut i = 0;
+                    while i < entries.len() {
+                        if !(entries[i]._0 == others[i]._0) || !(entries[i]._1 == others[i]._1) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            Value::Ext(kind, data) => match other {
+                Value::Ext(k, d) => *kind == *k && data.as_slice() == d.as_slice(),
+                _ => false,
+            },
+        }
+    }
+}
+
+fn is_float(value: &Value) -> bool {
+    match value {
+        Value::F32(_) => true,
+        Value::F64(_) => true,
+        _ => false,
+    }
+}
+
+impl Fmt for Value {
+    /// The value in a form close to JSON, for looking at data: binary data and extensions
+    /// in hexadecimal, `f32` numbers marked.
+    fn fmt(&self, out: &mut String) {
+        match self {
+            Value::Nil => out.push_str("nil"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Int(n) => format_into(out, "{}", *n),
+            Value::Uint(n) => format_into(out, "{}", *n),
+            Value::F32(n) => format_into(out, "{}f32", *n),
+            Value::F64(n) => format_into(out, "{}", *n),
+            Value::Str(s) => format_into(out, "{:?}", s.as_str()),
+            Value::Bin(b) => {
+                out.push_str("bin:");
+                for byte in b.iter() {
+                    format_into(out, "{:02x}", *byte);
+                }
+            }
+            Value::Array(items) => {
+                out.push_byte(b'[');
+                let mut i = 0;
+                while i < items.len() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    items[i].fmt(out);
+                    i += 1;
+                }
+                out.push_byte(b']');
+            }
+            Value::Map(entries) => {
+                out.push_byte(b'{');
+                let mut i = 0;
+                while i < entries.len() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    entries[i]._0.fmt(out);
+                    out.push_str(": ");
+                    entries[i]._1.fmt(out);
+                    i += 1;
+                }
+                out.push_byte(b'}');
+            }
+            Value::Ext(kind, data) => {
+                format_into(out, "ext({}):", *kind);
+                for byte in data.iter() {
+                    format_into(out, "{:02x}", *byte);
+                }
+            }
+        }
+    }
+}

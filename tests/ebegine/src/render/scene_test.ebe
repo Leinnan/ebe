@@ -1,0 +1,191 @@
+// A whole view in one call: the passes `render_view` makes, the targets it keeps for each
+// view, and what a shader knows of the frame before.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{Camera, DrawList, FrameGraph, KindDesc, Lighting, MaterialDesc, SceneSettings, SceneTargets, Shadows, Sun, View, ViewId, Viewport};
+
+/// One frame of one view: the scene as bytes, without a sky.
+fn frame_of(stage: &mut Stage, graph: &mut FrameGraph, id: ViewId, view: &View, lighting: &Lighting, list: &DrawList, samples: u32) -> SceneTargets {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, ..SceneSettings::new().with_format(Format::Rgba8).multisampled(samples) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, id, view, lighting, list, &settings);
+    stage.gpu.submit(encoder);
+    scene
+}
+
+#[test]
+fn a_view_is_drawn_in_one_call_with_its_passes_named() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, 1);
+    assert_eq((scene.color.width(), scene.color.height(), scene.depth.width()), (64, 64, 64));
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert_eq((at(texels.as_slice(), 32, 32), at(texels.as_slice(), 4, 4)), ((255, 0, 0), (0, 0, 0)));
+    // no light casts shadows: the scene is the only pass, after its prepass where the
+    // tier has one
+    let high = stage.gpu.tier().at_least(Tier::High);
+    let first = if high { 1 } else { 0 };
+    assert_eq(graph.passes().len(), first + 1);
+    assert_eq(graph.passes()[first].as_str(), "scene");
+    assert(graph.has("scene") && graph.has("scene depth") && !graph.has("scene samples"));
+    // what only a prepass leaves is there with it
+    assert_eq((scene.normal.is_some(), scene.motion.is_some(), scene.reversed), (high, high, high));
+    assert_eq((scene.jitter.x, scene.jitter.y), (0.0, 0.0));
+
+    // a sun with shadows in two slices: its maps first, each a pass of the graph's
+    let lighting = Lighting { sun: Some(Sun::new(Vec3::new(-0.3, -1.0, -0.2))), shadows: Shadows { cascades: 2, size: 64, ..Shadows::new() }, ..Lighting::new() };
+    let _ = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &lighting, &list, 1);
+    assert_eq(stage.renderer.shadow_views(), 2);
+    assert_eq(graph.passes().len(), first + 3);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str(), graph.passes()[first + 2].as_str()), ("sun shadows 0", "sun shadows 1", "scene"));
+    if high {
+        assert_eq(graph.passes()[2].as_str(), "scene prepass");
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn each_view_has_targets_of_its_own_that_last() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red, green) = (plate(&stage, 1.0), red(&stage), green(&stage));
+    let (mut reds, mut greens) = (DrawList::new(), DrawList::new());
+    reds.draw(&plate, &red, Mat4::IDENTITY);
+    greens.draw(&plate, &green, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    // two players, the second on a smaller part of the screen that does not start at
+    // its corner: its targets are of that size, and it is drawn over the whole of them
+    let second = Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport { x: 64, y: 16, width: 32, height: 32 });
+    let mut ids: Vec<u64> = Vec::new();
+    for _ in 0..2 {
+        graph.begin();
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("frame");
+        let settings = SceneSettings { sky: false, ..SceneSettings::new().with_format(Format::Rgba8) };
+        let one = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &reds, &settings);
+        let two = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::new(1), &second, &Lighting::new(), &greens, &settings);
+        stage.gpu.submit(encoder);
+        assert_eq((one.color.width(), two.color.width(), two.color.height()), (64, 32, 32));
+        assert(one.color.view().id() != two.color.view().id());
+        let texels = stage.gpu.read_texture(&one.color, 0, 0).unwrap();
+        assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+        // 32 texels a row in the second view's
+        let texels = stage.gpu.read_texture(&two.color, 0, 0).unwrap();
+        let middle = (16 * 32 + 16) * 4;
+        assert_eq((texels[middle], texels[middle + 1], texels[middle + 2]), (0, 255, 0));
+        assert_eq((texels[0], texels[1]), (0, 0));
+        ids.push(one.color.view().id());
+        ids.push(two.color.view().id());
+        if stage.gpu.tier().at_least(Tier::High) {
+            assert_eq(graph.passes().len(), 4);
+            assert_eq((graph.passes()[1].as_str(), graph.passes()[2].as_str(), graph.passes()[3].as_str()), ("scene", "scene 1 prepass", "scene 1"));
+        } else {
+            assert_eq(graph.passes().len(), 2);
+            assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str()), ("scene", "scene 1"));
+        }
+    }
+    // the same textures the frame after
+    assert_eq((ids[0], ids[1]), (ids[2], ids[3]));
+    assert(graph.has("scene 1") && graph.has("scene 1 depth"));
+    assert_eq(ViewId::new(0).index(), ViewId::MAIN.index());
+    assert(clean(&mut stage));
+}
+
+/// Green where the view is where it was a frame ago, red where it has moved; blue where
+/// depth is greater at the far plane than at the near one.
+const MOVED: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let d = view.clip_from_world_steady[3] - view.clip_from_world_before[3];
+    let j = view.clip_from_world_steady[3] - view.clip_from_world[3];
+    s.color = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), dot(d, d) + dot(j, j) + dot(view.jitter, view.jitter) > 0.000001);
+    s.color.b = view.depth.y - view.depth.x;
+    return s;
+}
+";
+
+/// The number of the frame as red, a 255th a frame.
+const NUMBERED: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = vec3f(view.frame.x / 255.0, 0.0, 0.0);
+    return s;
+}
+";
+
+#[test]
+fn a_view_knows_where_it_was_a_frame_ago() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("moved", MOVED);
+    stage.library.add("numbered", NUMBERED);
+    let moved = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("moved")).unwrap();
+    let numbered = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("numbered")).unwrap();
+    let plate = plate(&stage, 1.0);
+    let shows = stage.renderer.material(&stage.gpu, &MaterialDesc::new(moved));
+    let counts = stage.renderer.material(&stage.gpu, &MaterialDesc::new(numbered));
+    let mut list = DrawList::new();
+    list.draw(&plate, &shows, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let aside = Camera::orthographic(2.0).looking_at(Vec3::new(0.25, 0.0, 5.0), Vec3::new(0.25, 0.0, 0.0), Vec3::Y).seen_in(Viewport::new(64, 64));
+    // the first frame has none before it; then the camera stays, steps aside, and stays
+    let views = [front(), front(), aside, aside, front()];
+    let moved = [false, false, true, false, true];
+    // a view drawn after a prepass has its depth the other way round
+    let blue = if stage.gpu.tier().at_least(Tier::High) { 0u8 } else { 255u8 };
+    for step in 0..5 {
+        let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &views[step], &Lighting::new(), &list, 1);
+        let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+        assert_eq(scene.reversed, blue == 0);
+        assert_eq(at(texels.as_slice(), 32, 32), if moved[step] { (255u8, 0u8, blue) } else { (0u8, 255u8, blue) });
+    }
+    // another view has a memory of its own
+    let scene = frame_of(&mut stage, &mut graph, ViewId::new(3), &aside, &Lighting::new(), &list, 1);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, blue));
+    // and a view drawn pass by pass has none: it is where it is
+    let texels = show(&mut stage, &aside, &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 255));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 255));
+
+    // frames are counted from the renderer's first
+    list.clear();
+    list.draw(&plate, &counts, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    let first = at(texels.as_slice(), 32, 32).0;
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq((first, at(texels.as_slice(), 32, 32).0), (9, 10));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_view_of_several_samples_is_resolved() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    // turned, so that its edges cross texels
+    list.draw(&plate, &red, Mat4::from_rotation_z(0.3));
+    let mut graph = FrameGraph::new();
+    let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, 4);
+    assert_eq((scene.color.samples(), scene.depth.samples()), (1, 4));
+    assert(graph.has("scene samples"));
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    // somewhere along an edge a texel is partly covered
+    let mut partly = 0;
+    for y in 0..64 {
+        for x in 0..64 {
+            let red = at(texels.as_slice(), x, y).0;
+            if red > 20 && red < 235 {
+                partly += 1;
+            }
+        }
+    }
+    assert(partly > 8);
+    assert(clean(&mut stage));
+}

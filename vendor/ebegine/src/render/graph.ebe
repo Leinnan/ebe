@@ -1,0 +1,353 @@
+//! A frame's targets and passes by name.
+
+use ebegine::gpu::{ComputePass, Encoder, Format, Gpu, GpuTimer, PassDesc, PassTime, RenderPass, Texture, TextureDesc};
+
+// a target kept from frame to frame
+struct Kept {
+    name: String,
+    texture: Texture,
+    sampled: bool,
+    target: bool,
+    readable: bool,
+    // how many frames have begun since it was last asked for
+    idle: u32,
+}
+
+// two targets under one name that take turns: what is drawn this frame, and what was
+// drawn the frame before
+struct KeptHistory {
+    name: String,
+    textures: [Texture; 2],
+    sampled: bool,
+    target: bool,
+    readable: bool,
+    // which of the two is this frame's
+    now: usize,
+    // the frame it last took a turn in, and how many frames it has been asked for in a row
+    frame: u64,
+    age: u32,
+    idle: u32,
+}
+
+/// A target with a memory: what [FrameGraph::history] gives.
+pub struct History {
+    /// What this frame draws into.
+    pub now: Texture,
+    /// What the frame before drew into `now`.
+    pub before: Texture,
+    /// Whether `before` holds nothing yet: the first frame, or the first after the target
+    /// changed its size or went a few frames unasked for.
+    pub fresh: bool,
+}
+
+/// The targets a frame draws into on its way to the screen, by name, and the passes it
+/// makes, in order.
+///
+/// A game that draws its scene into a texture, then that texture onto the screen, needs
+/// targets of the window's size that are made again when the window's changes. The graph
+/// keeps them: [FrameGraph::target] gives the texture of a name, the same one each frame
+/// while what is asked for stays the same, and frees those no frame asks for any more.
+/// Passes begun through [FrameGraph::pass] are named, in GPU debuggers and in
+/// [FrameGraph::passes], and timed on the GPU when the graph is told to
+/// ([FrameGraph::time_passes]).
+///
+/// ```ebe no_run
+/// # use core::math3d::{Vec3, Vec4};
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, PassDesc};
+/// # use ebegine::shader::Library;
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let mut library = Library::new();
+/// # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+/// # let mut graph = FrameGraph::new();
+/// # let list = DrawList::new();
+/// # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+/// # let sky = Vec4::new(0.45, 0.65, 0.9, 1.0);
+/// graph.begin();
+/// let (w, h) = (frame.width(), frame.height());
+/// let scene = graph.color(app.gpu(), "scene", w, h, Format::Rgba8Srgb);
+/// let depth = graph.depth(app.gpu(), "scene depth", w, h, 1);
+/// {
+///     let pass = graph.pass(frame.encoder(), "scene", &PassDesc::with_depth([ColorAttachment::clear(scene.view(), sky)].as_slice(), DepthAttachment::clear(depth.view())));
+///     renderer.draw(app.gpu(), &pass, Target::of(scene.view(), Some(depth.view())), &view, &list);
+/// }
+/// ```
+pub struct FrameGraph {
+    kept: Vec<Kept>,
+    histories: Vec<KeptHistory>,
+    // how many frames have begun
+    frame: u64,
+    // the names of the passes begun this frame are the first `pass_count`; the rest are
+    // kept, so that a frame of the same passes as the one before reuses their strings
+    passes: Vec<String>,
+    pass_count: usize,
+    timer: Option<GpuTimer>,
+    // what `times` gives without a timer
+    untimed: Vec<PassTime>,
+}
+
+// how many frames a target nobody asks for is kept: a pass skipped for a frame or two
+// does not cost a new texture
+const IDLE_FRAMES: u32 = 3;
+
+impl FrameGraph {
+    /// No targets and no passes.
+    pub fn new() -> FrameGraph {
+        FrameGraph { kept: Vec::new(), histories: Vec::new(), frame: 0, passes: Vec::new(), pass_count: 0, timer: None, untimed: Vec::new() }
+    }
+
+    /// Has every pass begun through the graph timed on the GPU under its name, the first
+    /// `passes` of a frame: the engine's own passes among them, whose descriptions a game
+    /// does not write. Such a frame starts with [FrameGraph::begin_timed] and ends with
+    /// [FrameGraph::end]; [FrameGraph::times] has the answers. Without timestamp queries
+    /// ([Caps::timestamps]) nothing is timed.
+    pub fn time_passes(&mut self, gpu: &Gpu, passes: u32) {
+        self.timer = Some(gpu.timer(passes));
+    }
+
+    /// Whether its passes are timed.
+    pub fn is_timed(&self) -> bool {
+        match &self.timer {
+            Some(timer) => timer.is_supported(),
+            None => false,
+        }
+    }
+
+    /// As [FrameGraph::begin], and takes the times that have come from the GPU since.
+    pub fn begin_timed(&mut self, gpu: &Gpu) {
+        self.begin();
+        match &mut self.timer {
+            Some(timer) => timer.begin(gpu),
+            None => {}
+        }
+    }
+
+    /// Ends a timed frame: records on `encoder`, after the frame's last pass, the copy of
+    /// its times to where they are read from.
+    pub fn end(&mut self, encoder: &Encoder) {
+        match &mut self.timer {
+            Some(timer) => timer.resolve(encoder),
+            None => {}
+        }
+    }
+
+    /// How long each pass took on the GPU in the last frame whose answer has come, in the
+    /// order they were begun. Empty until one has, and when nothing is timed.
+    pub fn times(&self) -> [PassTime] {
+        match &self.timer {
+            Some(timer) => timer.times(),
+            None => self.untimed.as_slice(),
+        }
+    }
+
+    /// The time of all the timed passes together, in milliseconds.
+    pub fn total_ms(&self) -> f32 {
+        match &self.timer {
+            Some(timer) => timer.total_ms(),
+            None => 0.0,
+        }
+    }
+
+    /// Starts a frame: forgets the passes of the last one and frees the targets that no
+    /// frame has asked for in a while.
+    pub fn begin(&mut self) {
+        self.pass_count = 0;
+        self.frame += 1;
+        let mut index = 0;
+        while index < self.kept.len() {
+            self.kept[index].idle += 1;
+            if self.kept[index].idle > IDLE_FRAMES {
+                // the memory goes with the last copy of the texture
+                let _ = self.kept.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        let mut index = 0;
+        while index < self.histories.len() {
+            self.histories[index].idle += 1;
+            if self.histories[index].idle > IDLE_FRAMES {
+                let _ = self.histories.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// The target called `name` with what the frame before drew into it: two textures as
+    /// `desc` has them that take turns, for what joins a frame to the ones before it
+    /// (anti-aliasing over time, reflections of the last frame). Asked for again in the
+    /// same frame it gives the same answer. A frame that does not ask lets the memory go
+    /// stale: after one, `fresh` is true again.
+    pub fn history(&mut self, gpu: &Gpu, name: str, desc: &TextureDesc) -> History {
+        let mut found = self.histories.len();
+        for index in 0..self.histories.len() {
+            if self.histories[index].name.as_str() == name {
+                found = index;
+                break;
+            }
+        }
+        if found < self.histories.len() {
+            let fits = {
+                let kept = &self.histories[found];
+                let texture = &kept.textures[0];
+                texture.width() == desc.width
+                    && texture.height() == desc.height
+                    && texture.layers() == desc.layers
+                    && texture.mips() == desc.mips
+                    && texture.samples() == desc.samples
+                    && texture.format().number() == desc.format.number()
+                    && kept.sampled == desc.sampled
+                    && kept.target == desc.target
+                    && kept.readable == desc.readable
+            };
+            if !fits {
+                let _ = self.histories.remove(found);
+                found = self.histories.len();
+            }
+        }
+        if found == self.histories.len() {
+            let first = gpu.texture(&TextureDesc { label: name, ..*desc });
+            let second = gpu.texture(&TextureDesc { label: name, ..*desc });
+            self.histories.push(KeptHistory { name: String::from(name), textures: [first, second], sampled: desc.sampled, target: desc.target, readable: desc.readable, now: 0, frame: self.frame, age: 0, idle: 0 });
+        } else if self.histories[found].frame != self.frame {
+            // its turn: what was this frame's is now the one before, unless a frame went
+            // by in which nothing was drawn into it
+            let kept = &mut self.histories[found];
+            kept.age = if kept.frame + 1 == self.frame { kept.age + 1 } else { 0 };
+            kept.now = 1 - kept.now;
+            kept.frame = self.frame;
+        }
+        let kept = &mut self.histories[found];
+        kept.idle = 0;
+        History { now: kept.textures[kept.now].clone(), before: kept.textures[1 - kept.now].clone(), fresh: kept.age == 0 }
+    }
+
+    /// The texture called `name`, as `desc` has it: the one of the frame before when that
+    /// fits, a new one otherwise. Its texels are whatever was last
+    /// drawn there.
+    pub fn target(&mut self, gpu: &Gpu, name: str, desc: &TextureDesc) -> Texture {
+        for index in 0..self.kept.len() {
+            if self.kept[index].name.as_str() != name {
+                continue;
+            }
+            if fits(&self.kept[index], desc) {
+                self.kept[index].idle = 0;
+                return self.kept[index].texture.clone();
+            }
+            let _ = self.kept.remove(index);
+            break;
+        }
+        let texture = gpu.texture(&TextureDesc { label: name, ..*desc });
+        self.kept.push(Kept { name: String::from(name), texture: texture.clone(), sampled: desc.sampled, target: desc.target, readable: desc.readable, idle: 0 });
+        texture
+    }
+
+    /// A colour target called `name` that shaders can read afterwards.
+    pub fn color(&mut self, gpu: &Gpu, name: str, width: u32, height: u32, format: Format) -> Texture {
+        self.target(gpu, name, &TextureDesc::target(width.max(1), height.max(1), format))
+    }
+
+    /// A colour target of `samples` samples a texel, to resolve into another.
+    pub fn multisampled(&mut self, gpu: &Gpu, name: str, width: u32, height: u32, format: Format, samples: u32) -> Texture {
+        self.target(gpu, name, &TextureDesc::multisampled(width.max(1), height.max(1), format, samples))
+    }
+
+    /// A depth target called `name`, of `samples` samples a texel (1 without
+    /// multisampling), which nothing reads afterwards.
+    pub fn depth(&mut self, gpu: &Gpu, name: str, width: u32, height: u32, samples: u32) -> Texture {
+        self.target(gpu, name, &TextureDesc { samples, ..TextureDesc::depth(width.max(1), height.max(1)) })
+    }
+
+    /// A depth-stencil target ([Format::Depth24Stencil8]) called `name`, of `samples` samples
+    /// a texel, for passes that use stencil masking or tests.
+    pub fn depth_stencil(&mut self, gpu: &Gpu, name: str, width: u32, height: u32, samples: u32) -> Texture {
+        self.target(gpu, name, &TextureDesc { samples, ..TextureDesc::depth_stencil(width.max(1), height.max(1)) })
+    }
+
+    /// Begins the pass called `name` on `encoder`, timed under that name when the graph
+    /// times its passes.
+    pub fn pass(&mut self, encoder: &Encoder, name: str, desc: &PassDesc) -> RenderPass {
+        self.note_pass(name);
+        let timing = match &mut self.timer {
+            Some(timer) => timer.time(name),
+            None => desc.timing,
+        };
+        encoder.render_pass(&PassDesc { label: name, timing, ..*desc })
+    }
+
+    /// Begins the compute pass called `name` on `encoder`, timed under that name when the
+    /// graph times its passes. Only on a device with compute shaders ([Caps::compute]).
+    pub fn compute_pass(&mut self, encoder: &Encoder, name: str) -> ComputePass {
+        self.note_pass(name);
+        let timing = match &mut self.timer {
+            Some(timer) => timer.time(name),
+            None => None,
+        };
+        encoder.compute_pass(name, timing)
+    }
+
+    /// Begins the pass called `name` on `encoder`, timed by `timer` under that name.
+    pub fn pass_timed(&mut self, encoder: &Encoder, timer: &mut GpuTimer, name: str, desc: &PassDesc) -> RenderPass {
+        self.note_pass(name);
+        encoder.render_pass(&PassDesc { label: name, timing: timer.time(name), ..*desc })
+    }
+
+    /// The names of the passes begun since [FrameGraph::begin], in order.
+    pub fn passes(&self) -> [String] {
+        self.passes.as_slice()[..self.pass_count]
+    }
+
+    // adds a pass's name to the frame's, in the string a pass had at this place before when
+    // there is one: the same name is left as it is, another written over it
+    fn note_pass(&mut self, name: str) {
+        let at = self.pass_count;
+        self.pass_count += 1;
+        if at == self.passes.len() {
+            self.passes.push(String::from(name));
+        } else if self.passes[at].as_str() != name {
+            self.passes[at].clear();
+            self.passes[at].push_str(name);
+        }
+    }
+
+    /// How many targets it keeps: a target with a history counts as two.
+    pub fn target_count(&self) -> usize {
+        self.kept.len() + self.histories.len() * 2
+    }
+
+    /// Whether it keeps a target called `name`.
+    pub fn has(&self, name: str) -> bool {
+        for kept in self.kept.iter() {
+            if kept.name.as_str() == name {
+                return true;
+            }
+        }
+        for kept in self.histories.iter() {
+            if kept.name.as_str() == name {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Default for FrameGraph {
+    fn default() -> FrameGraph {
+        FrameGraph::new()
+    }
+}
+
+fn fits(kept: &Kept, desc: &TextureDesc) -> bool {
+    let texture = &kept.texture;
+    texture.width() == desc.width
+        && texture.height() == desc.height
+        && texture.layers() == desc.layers
+        && texture.mips() == desc.mips
+        && texture.samples() == desc.samples
+        && texture.format().number() == desc.format.number()
+        && kept.sampled == desc.sampled
+        && kept.target == desc.target
+        && kept.readable == desc.readable
+}

@@ -1,0 +1,65 @@
+//! Game states, such as the menu, loading, racing and the results.
+
+use core::replace;
+
+/// A change of state to act on: leave `from`, if there was one, and enter `to`.
+#[reflect]
+pub struct Transition<S> {
+    /// The state left, or `None` for the first state.
+    pub from: Option<S>,
+    /// The state entered.
+    pub to: S,
+}
+
+/// The current state of a game, an enum of its own, and the change asked for. A change asked
+/// for with [States::set] takes effect at the next [States::transition], which hands it out
+/// once; the first call hands out the initial state, with no state to leave, and a change asked
+/// for before it comes at the call after.
+#[reflect]
+pub struct States<S> {
+    current: S,
+    next: Option<S>,
+    started: bool,
+}
+
+impl<S: Eq + Clone> States<S> {
+    /// Starts in `initial`, which the first [States::transition] enters.
+    pub fn new(initial: S) -> States<S> {
+        States { current: initial, next: None, started: false }
+    }
+
+    /// The current state.
+    pub fn current(&self) -> &S {
+        &self.current
+    }
+
+    /// Whether the current state is `state`.
+    pub fn is(&self, state: &S) -> bool {
+        self.current == *state
+    }
+
+    /// Asks for a change to `next` at the next [States::transition]. Asking for the current
+    /// state changes nothing; the last of several asks wins.
+    pub fn set(&mut self, next: S) {
+        self.next = Some(next);
+    }
+
+    /// The change to act on now, if any: the initial state the first time, then each state
+    /// asked for with [States::set] that differs from the current one.
+    pub fn transition(&mut self) -> Option<Transition<S>> {
+        if !self.started {
+            self.started = true;
+            return Some(Transition { from: None, to: self.current.clone() });
+        }
+        match self.next.take() {
+            Some(next) => {
+                if next == self.current {
+                    return None;
+                }
+                let from = replace(&mut self.current, next.clone());
+                Some(Transition { from: Some(from), to: next })
+            }
+            None => None,
+        }
+    }
+}

@@ -1,0 +1,166 @@
+// Writing zip archives.
+
+use core::compress;
+
+/// Puts a zip archive together in memory, an entry at a time.
+///
+/// Entries are stored or compressed with DEFLATE ([core::compress::deflate]), with the
+/// time of every entry 1980-01-01 00:00, so the same files always give the same archive.
+/// An archive is at most 4 GiB and 65535 entries (no zip64).
+///
+/// ```
+/// use core::zip;
+///
+/// let mut writer = zip::Writer::new();
+/// writer.add("readme.txt", "read me, read me, read me".bytes(), zip::Method::Deflated).unwrap();
+/// writer.add_dir("maps/").unwrap();
+/// writer.add("maps/a.png", [137u8, 80, 78, 71].as_slice(), zip::Method::Stored).unwrap();
+/// let archive = zip::Archive::new(writer.finish().unwrap()).unwrap();
+/// assert(archive.read_text("readme.txt").unwrap().as_str() == "read me, read me, read me");
+/// ```
+pub struct Writer {
+    out: Vec<u8>,
+    /// The central directory, written as entries are added.
+    central: Vec<u8>,
+    count: usize,
+    level: u32,
+}
+
+/// Unix permissions as the external attributes of the central directory: `rw-r--r--` for
+/// a file, `rwxr-xr-x` for a directory (with MS-DOS's directory bit).
+const FILE_ATTRIBUTES: u32 = 0o100644 << 16;
+const DIR_ATTRIBUTES: u32 = 0o40755 << 16 | 0x10;
+
+/// 1980-01-01 in MS-DOS's form, the earliest date a zip archive can hold.
+const DOS_DATE: u32 = 0x21;
+
+fn put16(out: &mut Vec<u8>, v: u32) {
+    out.push(v as u8);
+    out.push((v >> 8) as u8);
+}
+
+fn put32(out: &mut Vec<u8>, v: u32) {
+    put16(out, v & 0xffff);
+    put16(out, v >> 16);
+}
+
+impl Writer {
+    /// An empty archive, which compresses at [core::compress::DEFAULT_LEVEL].
+    pub fn new() -> Writer {
+        Writer { out: Vec::new(), central: Vec::new(), count: 0, level: compress::DEFAULT_LEVEL }
+    }
+
+    /// Compress the entries added from now on at `level`, 1 to 9.
+    pub fn set_level(&mut self, level: u32) {
+        self.level = level.max(1).min(9);
+    }
+
+    /// Add a file named `name` (a path with `/` between the parts) holding `bytes`, kept by
+    /// `method`: [Method::Stored] or [Method::Deflated].
+    pub fn add(&mut self, name: str, bytes: [u8], method: Method) -> Result<(), Error> {
+        let (number, data): (u32, Vec<u8>) = match method {
+            Method::Stored => (0, bytes.to_vec()),
+            Method::Deflated => (8, compress::deflate(bytes, self.level)),
+            Method::Other(m) => return fail(format("`{}`: method {} cannot be written", name, m)),
+        };
+        self.entry(name, number, compress::crc32(bytes), data.as_slice(), bytes.len(), FILE_ATTRIBUTES)
+    }
+
+    /// Add a directory; its name ends with `/`, which is added when missing.
+    pub fn add_dir(&mut self, name: str) -> Result<(), Error> {
+        let named = if name.ends_with("/") { String::from(name) } else { format("{}/", name) };
+        let empty: [u8] = "".bytes();
+        self.entry(named.as_str(), 0, 0, empty, 0, DIR_ATTRIBUTES)
+    }
+
+    /// How many entries have been added.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    fn entry(&mut self, name: str, method: u32, crc: u32, data: [u8], size: usize, attributes: u32) -> Result<(), Error> {
+        if name.len() == 0 || name.len() > 65535 {
+            return fail(format("`{}` cannot be the name of an entry", name));
+        }
+        if self.count >= 65535 {
+            return fail(String::from("an archive holds at most 65535 entries"));
+        }
+        let offset = self.out.len();
+        if offset as u64 + 30 + name.len() as u64 + data.len() as u64 > 0xffffffff || size as u64 > 0xffffffff {
+            return fail(format("`{}` would take the archive past 4 GiB", name));
+        }
+        // bit 11: the name is UTF-8, when it is not ASCII
+        let mut flags = 0u32;
+        for b in name.bytes() {
+            if b >= 128 {
+                flags = 0x0800;
+            }
+        }
+        let needed = if method == 8 || attributes == DIR_ATTRIBUTES { 20 } else { 10 };
+        // the local header
+        put32(&mut self.out, 0x04034b50);
+        put16(&mut self.out, needed);
+        put16(&mut self.out, flags);
+        put16(&mut self.out, method);
+        put16(&mut self.out, 0);
+        put16(&mut self.out, DOS_DATE);
+        put32(&mut self.out, crc);
+        put32(&mut self.out, data.len() as u32);
+        put32(&mut self.out, size as u32);
+        put16(&mut self.out, name.len() as u32);
+        put16(&mut self.out, 0);
+        self.out.extend_from_slice(name.bytes());
+        self.out.extend_from_slice(data);
+        // its record in the central directory, made by a Unix system
+        put32(&mut self.central, 0x02014b50);
+        put16(&mut self.central, 3 << 8 | 20);
+        put16(&mut self.central, needed);
+        put16(&mut self.central, flags);
+        put16(&mut self.central, method);
+        put16(&mut self.central, 0);
+        put16(&mut self.central, DOS_DATE);
+        put32(&mut self.central, crc);
+        put32(&mut self.central, data.len() as u32);
+        put32(&mut self.central, size as u32);
+        put16(&mut self.central, name.len() as u32);
+        put16(&mut self.central, 0);
+        put16(&mut self.central, 0);
+        put16(&mut self.central, 0);
+        put16(&mut self.central, 0);
+        put32(&mut self.central, attributes);
+        put32(&mut self.central, offset as u32);
+        self.central.extend_from_slice(name.bytes());
+        self.count += 1;
+        Ok(())
+    }
+
+    /// The archive's bytes, with its central directory at the end.
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
+        let Writer { out, central, count, level: _ } = self;
+        let mut out = out;
+        let offset = out.len();
+        if offset as u64 + central.len() as u64 + 22 > 0xffffffff {
+            return fail(String::from("the archive would be larger than 4 GiB"));
+        }
+        out.extend_from_slice(central.as_slice());
+        put32(&mut out, 0x06054b50);
+        put16(&mut out, 0);
+        put16(&mut out, 0);
+        put16(&mut out, count as u32);
+        put16(&mut out, count as u32);
+        put32(&mut out, central.len() as u32);
+        put32(&mut out, offset as u32);
+        put16(&mut out, 0);
+        Ok(out)
+    }
+}
+
+/// XOR every byte with `key`: what some games do to their paks so that they do not open as
+/// zip archives at a glance. Doing it twice gives the bytes back.
+pub fn xor(bytes: [mut u8], key: u8) {
+    let mut i = 0;
+    while i < bytes.len() {
+        bytes[i] = bytes[i] ^ key;
+        i += 1;
+    }
+}

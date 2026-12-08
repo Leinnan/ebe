@@ -1,0 +1,136 @@
+// Tests of compression and decompression, against frames written by the zstd command.
+
+/// The first frame records the input size. The second compresses six copies of
+/// the line from stdin with `zstd -19 --check` and leaves the input size unknown.
+const FIRST_FRAME_LEN: usize = 67;
+const CLI_FRAMES: [u8; 135] = [40, 181, 47, 253, 36, 54, 177, 1, 0, 87, 111, 114, 107, 115, 104, 111, 112, 32, 114, 101, 112, 111, 114, 116, 58, 32, 116, 104, 101, 32, 115, 97, 109, 112, 108, 101, 32, 112, 97, 110, 101, 108, 32, 105, 115, 32, 114, 101, 97, 100, 121, 32, 102, 111, 114, 32, 116, 101, 115, 116, 115, 46, 32, 107, 27, 123, 60, 40, 181, 47, 253, 4, 104, 189, 1, 0, 98, 67, 11, 17, 176, 185, 1, 119, 178, 190, 75, 22, 49, 212, 28, 193, 164, 88, 55, 89, 137, 6, 186, 250, 117, 30, 241, 26, 246, 180, 26, 163, 43, 67, 31, 97, 50, 245, 203, 58, 108, 30, 62, 141, 87, 244, 228, 137, 1, 0, 182, 144, 85, 5, 5, 46, 134, 93, 254];
+
+const LINE: str = "Workshop report: the sample panel is ready for tests. ";
+
+fn outcome<T>(result: Result<T, Error>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(e) => format("{}", e),
+    }
+}
+
+fn line_times(n: usize) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < n {
+        out.push_str(LINE);
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn frames_from_the_zstd_command_read_back() {
+    let frames = CLI_FRAMES.as_slice();
+    let (first, second) = frames.split_at(FIRST_FRAME_LEN);
+    assert(content_size(first).unwrap() == Some(54));
+    assert(content_size(second).unwrap().is_none());
+    assert(content_size(frames).unwrap().is_none());
+    assert(decompress(first, 1000).unwrap().as_slice() == LINE.bytes());
+    assert(decompress(second, 1000).unwrap().as_slice() == line_times(6).as_str().bytes());
+    let both = decompress(frames, 1000).unwrap();
+    assert(both.as_slice() == line_times(7).as_str().bytes());
+    let mut room: [u8; 54] = [0; 54];
+    assert_eq(decompress_into(first, room.as_mut_slice()).unwrap(), 54);
+    assert(room.as_slice() == LINE.bytes());
+}
+
+#[test]
+fn compressed_data_reads_back_at_every_level() {
+    let text = line_times(500);
+    let data = text.as_str().bytes();
+    let levels: [i32; 7] = [-5, 1, 3, 9, 19, 22, 0];
+    for level in levels {
+        let packed = compress(data, level).unwrap();
+        assert(packed.len() < data.len() / 20);
+        assert(content_size(packed.as_slice()).unwrap() == Some(data.len() as u64));
+        assert(decompress(packed.as_slice(), data.len()).unwrap().as_slice() == data);
+    }
+    assert(min_level() < 0);
+    assert_eq(max_level(), 22);
+    assert_eq(version(), "1.5.7");
+    assert(compress_bound(1000) >= 1000);
+}
+
+#[test]
+fn empty_and_random_data_round_trip() {
+    let empty = compress("".bytes(), DEFAULT_LEVEL).unwrap();
+    assert(empty.len() > 0);
+    assert_eq(decompress(empty.as_slice(), 0).unwrap().len(), 0);
+    assert_eq(decompress("".bytes(), 0).unwrap().len(), 0);
+    // bytes that do not compress come out a little larger, and still read back
+    let mut noise: Vec<u8> = Vec::new();
+    let mut state: u32 = 12345;
+    let mut i = 0;
+    while i < 70000 {
+        state = state * 1664525 + 1013904223;
+        noise.push((state >> 24) as u8);
+        i += 1;
+    }
+    let packed = compress(noise.as_slice(), 3).unwrap();
+    assert(packed.len() <= compress_bound(noise.len()));
+    assert(decompress(packed.as_slice(), noise.len()).unwrap() == noise);
+}
+
+#[test]
+fn contexts_are_reused_and_set_up() {
+    let mut compressor = Compressor::new(1).unwrap();
+    let mut decompressor = Decompressor::new().unwrap();
+    let mut n = 1;
+    while n < 40 {
+        let text = line_times(n);
+        let packed = compressor.compress(text.as_str().bytes()).unwrap();
+        assert(decompressor.decompress(packed.as_slice(), 100000).unwrap().as_slice() == text.as_str().bytes());
+        n += 7;
+    }
+    compressor.set_level(19).unwrap();
+    compressor.set_checksum(true).unwrap();
+    compressor.set_content_size(false).unwrap();
+    let packed = compressor.compress(LINE.bytes()).unwrap();
+    assert(content_size(packed.as_slice()).unwrap().is_none());
+    assert(decompressor.decompress(packed.as_slice(), 54).unwrap().as_slice() == LINE.bytes());
+}
+
+#[test]
+fn streams_compress_piece_by_piece() {
+    let mut encoder = Encoder::new(3).unwrap();
+    let mut early: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 2000 {
+        encoder.write(LINE.bytes()).unwrap();
+        if i == 1000 {
+            early = encoder.take();
+        }
+        i += 1;
+    }
+    let mut frame = early;
+    frame.extend_from_slice(encoder.finish().unwrap().as_slice());
+    assert(content_size(frame.as_slice()).unwrap().is_none());
+    let back = decompress(frame.as_slice(), 2000 * 54).unwrap();
+    assert(back.as_slice() == line_times(2000).as_str().bytes());
+    assert_eq(outcome(decompress(frame.as_slice(), 1000)), "the frames hold more than the limit of 1000 bytes");
+    let mut sized = Encoder::with_size(3, 54).unwrap();
+    sized.write(LINE.bytes()).unwrap();
+    let frame = sized.finish().unwrap();
+    assert(content_size(frame.as_slice()).unwrap() == Some(54));
+}
+
+#[test]
+fn damaged_and_foreign_data_is_an_error() {
+    assert_eq(outcome(decompress("not zstd at all".bytes(), 100)), "the data is not a zstd frame");
+    let frames = CLI_FRAMES.as_slice();
+    let first = frames.split_at(67)._0;
+    assert_eq(outcome(decompress(first, 10)), "the frames hold 54 bytes, more than the limit of 10");
+    let cut = frames.split_at(100)._0;
+    assert(decompress(cut, 1000).is_err());
+    let mut flipped: Vec<u8> = frames.to_vec();
+    flipped[130] = flipped[130] ^ 0xFF;
+    assert(decompress(flipped.as_slice(), 1000).is_err());
+    let mut small: [u8; 10] = [0; 10];
+    assert_eq(outcome(decompress_into(first, small.as_mut_slice())), "Destination buffer is too small");
+}

@@ -87,7 +87,9 @@ fn the_socket_directory_is_private() {
     let out = p.ebe(&["run"]);
     assert_eq!(text(&out.stdout), "Hello, world!\n", "{}", text(&out.stderr));
     assert_eq!(mode(&dir), 0o700);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "one socket");
+    let sockets = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sock"));
+    assert_eq!(sockets.count(), 1, "one socket");
 
     // a file where the directory should be is refused rather than replaced
     let _ = p.ebe(&["daemon", "stop"]);
@@ -139,7 +141,7 @@ fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
 }
 
 #[cfg(unix)]
-fn drains_blocked_link(name: &str, args: &[&str], expected: &str, clean: bool) {
+fn drains_blocked_link(name: &str, args: &[&str], expected: &str, clean: bool, race_start: bool) {
     let project = Project::new(name);
     let cc = project.base.join("gated-cc");
     std::fs::write(&cc, r#"#!/bin/sh
@@ -153,13 +155,15 @@ done
 exec /usr/bin/cc "$@"
 "#).unwrap();
     std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let build = project.command(&["build"])
+    let build_args: &[&str] = if race_start { &["build", "--no-default-features"] } else { &["build"] };
+    let build = project.command(build_args)
         .env("CC", &cc)
         .env("EBE_TEST_LINK_GATE", &project.base)
         .stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().unwrap();
     wait_until("the linker", || project.base.join("entered").exists());
-    let socket = std::fs::read_dir(project.runtime.join("ebe")).unwrap().next().unwrap().unwrap().path();
+    let socket = std::fs::read_dir(project.runtime.join("ebe")).unwrap().filter_map(Result::ok)
+        .map(|entry| entry.path()).find(|path| path.extension().is_some_and(|ext| ext == "sock")).unwrap();
 
     let mut control = project.command(args)
         .stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -168,13 +172,25 @@ exec /usr/bin/cc "$@"
     assert!(control.try_wait().unwrap().is_none(), "control replied before the build finished");
     assert!(project.root.join(".ebe").exists());
 
+    let queued = race_start.then(|| {
+        project.command(&["check", "--target", "wasm"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    });
     std::fs::write(project.base.join("release"), "").unwrap();
     let built = build.wait_with_output().unwrap();
     assert!(built.status.success(), "{}", text(&built.stderr));
     let result = control.wait_with_output().unwrap();
     assert!(result.status.success(), "{}", text(&result.stderr));
     assert_eq!(text(&result.stdout), expected);
-    assert_eq!(project.root.join(".ebe").exists(), !clean);
+    if let Some(queued) = queued {
+        let checked = queued.wait_with_output().unwrap();
+        assert!(checked.status.success(), "{}", text(&checked.stderr));
+        let running = daemon_lines(&project, "");
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert!(running[0].contains("wasm32-emscripten"), "{running:?}");
+        assert_eq!(text(&project.ebe(&["lsp", "current"]).stdout).trim(), "host");
+    } else {
+        assert_eq!(project.root.join(".ebe").exists(), !clean);
+    }
     let restarted = project.ebe(&["run"]);
     assert!(restarted.status.success(), "{}", text(&restarted.stderr));
     assert_eq!(text(&restarted.stdout), "Hello, world!\n");
@@ -183,13 +199,19 @@ exec /usr/bin/cc "$@"
 #[cfg(unix)]
 #[test]
 fn stop_waits_for_an_active_build_and_allows_immediate_restart() {
-    drains_blocked_link("stop-busy", &["daemon", "stop"], "Daemon stopped.\n", false);
+    drains_blocked_link("stop-busy", &["daemon", "stop"], "Daemon stopped.\n", false, false);
 }
 
 #[cfg(unix)]
 #[test]
 fn clean_waits_for_an_active_build_and_allows_immediate_restart() {
-    drains_blocked_link("clean-busy", &["clean"], "Removed .ebe\n", true);
+    drains_blocked_link("clean-busy", &["clean"], "Removed .ebe\n", true, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_drains_configured_builds_while_a_new_configuration_starts() {
+    drains_blocked_link("clean-race", &["clean"], "Removed .ebe\n", true, true);
 }
 
 /// A panic in the compiler reaches the command as an internal compiler error that names the
@@ -301,4 +323,138 @@ fn old_builds_are_removed() {
     assert!(recent.exists());
     assert!(!project.root.join(".ebe/core").exists());
     assert!(!project.root.join(".ebe/cache.redb").exists());
+}
+
+/// What an installer runs before it replaces `ebe`: every daemon of the user stops, of any
+/// workspace and build, from wherever the command runs.
+#[test]
+fn stop_everywhere_stops_every_build_from_outside_a_project() {
+    let p = Project::new("everywhere");
+    let out = p.ebe(&["check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    // a second build (in tests, a salt stands in for another compiler)
+    let out = p.command(&["check"]).env("EBE_BUILD_ID_SALT", "other").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = p.ebe(&["daemon", "status"]);
+    assert_eq!(text(&out.stdout).lines().count(), 2, "{}", text(&out.stdout));
+    let out = p.command(&["daemon", "stop", "--everywhere"]).current_dir(&p.base).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "Stopped 2 daemons.\n");
+    let out = p.ebe(&["daemon", "status"]);
+    assert_eq!(text(&out.stdout), "No daemon is running for this workspace.\n");
+    let out = p.command(&["daemon", "stop", "--everywhere"]).current_dir(&p.base).output().unwrap();
+    assert_eq!(text(&out.stdout), "No daemon is running.\n");
+}
+
+#[test]
+fn explicit_and_recent_build_configurations_are_workspace_state() {
+    let p = Project::new("lsp-config");
+    let manifest = p.root.join("ebe.toml");
+    let mut contents = std::fs::read_to_string(&manifest).unwrap();
+    contents.push_str("\n[features]\nfast = []\neditor = []\n");
+    std::fs::write(&manifest, contents).unwrap();
+    let current = || -> serde_json::Value {
+        let out = p.ebe(&["lsp", "current", "--json"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(current()["target"], "host");
+    let selected = p.ebe(&["lsp", "select", "web", "--features", "fast,editor", "--features", "fast", "--no-default-features"]);
+    assert!(selected.status.success(), "{}", text(&selected.stderr));
+    let selected = current();
+    assert_eq!(selected, serde_json::json!({
+        "target": "wasm32-emscripten", "features": ["editor", "fast"], "noDefaultFeatures": true,
+    }));
+    assert!(daemon_lines(&p, "").is_empty());
+
+    assert!(p.ebe(&["check", "--target", "wasm"]).status.success());
+    assert!(p.ebe(&["test", "--features", "fast", "--no-run"]).status.success());
+    assert_eq!(current(), selected);
+    let build = p.ebe(&["build", "--no-default-features", "--features", "editor,fast"]);
+    assert!(build.status.success(), "{}", text(&build.stderr));
+    assert_eq!(current()["target"], "host");
+    assert_eq!(current()["features"], selected["features"]);
+    let before = daemon_lines(&p, "");
+    assert_eq!(before.len(), 3, "{before:?}");
+
+    let build = p.ebe(&["build", "--features", "fast", "--features", "editor", "--no-default-features"]);
+    assert!(build.status.success(), "{}", text(&build.stderr));
+    assert_eq!(daemon_lines(&p, ""), before);
+    std::fs::write(p.root.join("src/main.ebe"), "fn main() { let x: i32 = true; }").unwrap();
+    assert!(!p.ebe(&["run"]).status.success());
+    assert_eq!(current(), serde_json::json!({"target": "host", "features": [], "noDefaultFeatures": false}));
+    assert!(!p.ebe(&["bundle", "--features", "editor"]).status.success());
+    assert_eq!(current()["features"], serde_json::json!(["editor"]));
+    assert!(p.ebe(&["daemon", "stop"]).status.success());
+    assert!(daemon_lines(&p, "").is_empty());
+    assert_eq!(current()["features"], serde_json::json!(["editor"]));
+    assert!(p.ebe(&["clean"]).status.success());
+    assert_eq!(current()["features"], serde_json::json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_builds_use_the_submitting_terminals_linker_environment() {
+    let p = Project::new("lsp-context");
+    let args = ["build", "--no-default-features"];
+    let first = p.ebe(&args);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let before = daemon_lines(&p, "");
+    assert_eq!(before.len(), 1);
+    let broken_cc = p.base.join("broken-cc");
+    std::fs::write(&broken_cc, "#!/bin/sh\necho configured-linker-was-used >&2\nexit 19\n").unwrap();
+    std::fs::set_permissions(&broken_cc, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let second = p.command(&args).env("CC", &broken_cc).output().unwrap();
+    assert!(!second.status.success());
+    assert!(text(&second.stderr).contains("configured-linker-was-used"), "{}", text(&second.stderr));
+    let after = daemon_lines(&p, "");
+    assert_eq!(after.len(), 1);
+    assert_ne!(before, after);
+    let third = p.ebe(&args);
+    assert!(third.status.success(), "{}", text(&third.stderr));
+}
+
+/// What a terminal, an editor or a benchmark tool sets besides is no part of a build: the
+/// configured daemon keeps serving, and its builds stay as they were.
+#[cfg(unix)]
+#[test]
+fn configured_builds_keep_their_daemon_when_another_variable_changes() {
+    let p = Project::new("other-variable");
+    let args = ["build", "--no-default-features"];
+    let first = p.ebe(&args);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let before = daemon_lines(&p, "");
+    assert_eq!(before.len(), 1);
+    for run in ["1", "2"] {
+        let again = p.command(&args).env("HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET", run).env("TERM_SESSION_ID", run).output().unwrap();
+        assert!(again.status.success(), "{}", text(&again.stderr));
+    }
+    assert_eq!(daemon_lines(&p, ""), before);
+}
+
+#[test]
+fn different_feature_selections_build_side_by_side() {
+    let p = Project::new("configurations");
+    let manifest = p.root.join("ebe.toml");
+    let mut contents = std::fs::read_to_string(&manifest).unwrap();
+    contents.push_str("\n[features]\neditor = []\n");
+    std::fs::write(&manifest, contents).unwrap();
+
+    let build = |features: &[&str]| {
+        p.command(&["build", "--format", "json"]).args(features).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let default = build(&[]);
+    let configured = build(&["--features", "editor"]);
+    let executable = |build: std::process::Child| {
+        let out = build.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let output = text(&out.stdout).lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|line| line["output"].as_str().map(PathBuf::from)).unwrap();
+        assert!(output.is_file(), "{}", output.display());
+        output
+    };
+    assert_ne!(executable(default), executable(configured));
+    assert_eq!(daemon_lines(&p, "").len(), 2);
 }

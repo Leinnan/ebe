@@ -1,0 +1,59 @@
+// See-through kinds that read how far the solid things behind them are: water clearer
+// where it is shallow.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{DrawList, FrameGraph, KindDesc, Lighting, MaterialDesc, Queue, SceneSettings, ViewId};
+
+// red as deep as what is behind it, a quarter a unit; green where that is not known
+const DEPTH_RED: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let d = depth_behind(in);
+    s.color = select(vec3f(0.0, 1.0, 0.0), vec3f(d / 4.0, 0.0, 0.0), d >= 0.0);
+    s.alpha = 1.0;
+    return s;
+}
+";
+
+#[test]
+fn a_see_through_kind_reads_how_deep_what_is_behind_it_is_on_the_high_tier() {
+    for tier in [Tier::Baseline, Tier::High] {
+        let mut stage = stage_at(tier);
+        if !stage.gpu.tier().at_least(tier) {
+            continue;
+        }
+        stage.library.add("test_depth_red", DEPTH_RED);
+        let desc = KindDesc::new("test_depth_red").reading_depth();
+        assert(desc.depth_behind);
+        let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &desc).unwrap();
+        let water = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_queue(Queue::Transparent));
+        assert(water.reads_depth());
+        let (near, far) = (red(&stage), green(&stage));
+        let plate = plate(&stage, 1.0);
+        let mut list = DrawList::new();
+        // the water over all of the view, a plate half a unit behind it on the left and
+        // one three units behind on the right
+        list.draw(&plate, &near, Mat4::from_translation(Vec3::new(-0.5, 0.0, -0.5)) * Mat4::from_scale(Vec3::new(1.0, 2.0, 1.0)));
+        list.draw(&plate, &far, Mat4::from_translation(Vec3::new(0.5, 0.0, -3.0)) * Mat4::from_scale(Vec3::new(1.0, 2.0, 1.0)));
+        list.draw(&plate, &water, Mat4::from_scale(Vec3::new(2.0, 2.0, 1.0)));
+        let mut graph = FrameGraph::new();
+        graph.begin();
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("frame");
+        let settings = SceneSettings { sky: false, ..SceneSettings::new().with_format(Format::Rgba16Float) };
+        let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, &settings);
+        stage.gpu.submit(encoder);
+        let left = halves(&stage, &scene.color, 16, 32, 3);
+        let right = halves(&stage, &scene.color, 48, 32, 3);
+        if tier == Tier::High {
+            assert(scene.seen.is_some());
+            assert((left[0] - 0.125).abs() < 0.01 && left[1] < 0.01);
+            assert((right[0] - 0.75).abs() < 0.01 && right[1] < 0.01);
+        } else {
+            // the Baseline tier keeps no such depth: the kind is told it is not known
+            assert(left[1] > 0.99 && right[1] > 0.99);
+        }
+        assert(clean(&mut stage));
+    }
+}

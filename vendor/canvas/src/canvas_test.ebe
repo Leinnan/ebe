@@ -1,0 +1,120 @@
+use core::fs;
+use core::math3d::Vec2;
+use gfx_core::Rect;
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.0e-4
+}
+
+#[test]
+fn placed_corners_without_rotation_move_by_the_origin() {
+    let c = placed_corners(Rect::new(10.0, 20.0, 30.0, 40.0), Vec2::new(5.0, 5.0), 0.0);
+    assert(near(c[0].x, 5.0) && near(c[0].y, 15.0));
+    assert(near(c[1].x, 5.0) && near(c[1].y, 55.0));
+    assert(near(c[2].x, 35.0) && near(c[2].y, 55.0));
+    assert(near(c[3].x, 35.0) && near(c[3].y, 15.0));
+}
+
+#[test]
+fn placed_corners_turn_about_the_position() {
+    // a quarter turn about its centre (origin half the size): the top left goes to the top right
+    let c = placed_corners(Rect::new(50.0, 50.0, 20.0, 10.0), Vec2::new(10.0, 5.0), 90.0);
+    assert(near(c[0].x, 55.0) && near(c[0].y, 40.0));
+    assert(near(c[2].x, 45.0) && near(c[2].y, 60.0));
+}
+
+#[test]
+fn source_uvs_flip_and_mirror_as_raylib() {
+    let u = source_uvs(Rect::new(0.0, 0.0, 64.0, 32.0), 64.0, 32.0);
+    assert(near(u[0].x, 0.0) && near(u[0].y, 0.0));
+    assert(near(u[2].x, 1.0) && near(u[2].y, 1.0));
+    // a negative height (a render target) puts the bottom row at the top
+    let f = source_uvs(Rect::new(0.0, 0.0, 64.0, -32.0), 64.0, 32.0);
+    assert(near(f[0].y, 1.0) && near(f[1].y, 0.0));
+    // a negative width mirrors
+    let m = source_uvs(Rect::new(0.0, 0.0, -64.0, 32.0), 64.0, 32.0);
+    assert(near(m[0].x, 1.0) && near(m[3].x, 0.0));
+}
+
+#[test]
+fn scissors_intersect() {
+    let s = intersect_scissor((0, 0, 100, 100), (50, 25, 100, 50));
+    assert_eq(s, (50, 25, 50, 50));
+    let none = intersect_scissor((0, 0, 10, 10), (20, 20, 5, 5));
+    assert_eq(none.2, 0);
+}
+
+fn glyph(cp: u32, width: f32, advance: i32) -> Glyph {
+    Glyph { codepoint: cp, offset_x: 1, offset_y: 2, advance_x: advance, rect: Rect::new(0.0, 0.0, width, 20.0) }
+}
+
+#[test]
+fn glyphs_pack_without_overlap() {
+    let mut glyphs: Vec<Glyph> = Vec::new();
+    for i in 0..60 {
+        glyphs.push(glyph(32 + i as u32, 10.0 + (i % 7) as f32, 12));
+    }
+    let (w, h) = pack_glyphs(glyphs.as_mut_slice(), 24, 4);
+    assert(w >= 64 && h >= 64);
+    for i in 0..glyphs.len() {
+        let a = glyphs[i].rect;
+        assert(a.x >= 4.0 && a.y >= 4.0 && a.x + a.width + 4.0 <= w as f32 && a.y + 24.0 + 4.0 <= h as f32);
+        for j in (i + 1)..glyphs.len() {
+            let b = glyphs[j].rect;
+            let apart = a.x + a.width + 8.0 <= b.x || b.x + b.width + 8.0 <= a.x || a.y + 24.0 + 8.0 <= b.y || b.y + 24.0 + 8.0 <= a.y;
+            assert(apart);
+        }
+    }
+}
+
+fn test_glyph(cp: u32) -> Option<Glyph> {
+    if cp == 67 { Some(glyph(cp, 6.0, 0)) } else { Some(glyph(cp, 8.0, 10)) }
+}
+
+#[test]
+fn measure_glyphs_follows_measure_text_ex() {
+    // two glyphs advancing 10 and one advancing by its width (6 + offset 1), base size 20 at 40
+    let m = measure_glyphs("ABC", 40.0, 2.0, 20, test_glyph);
+    assert(near(m.x, (10.0 + 10.0 + 7.0) * 2.0 + 2.0 * 2.0));
+    assert(near(m.y, 40.0));
+    // a newline adds the size and two pixels; the widest line counts
+    let two = measure_glyphs("AB\nA", 40.0, 0.0, 20, test_glyph);
+    assert(near(two.x, 40.0) && near(two.y, 82.0));
+}
+
+#[test]
+fn a_font_rasterizes_with_raylib_metrics() {
+    let bytes = match fs::read("../../vendor/imgui_sdl3/examples/sketch/assets/DroidSans.ttf") {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let data = match rasterize_font(bytes.as_slice(), 32, [].as_slice()) {
+        Ok(d) => d,
+        Err(e) => panic("{}", e),
+    };
+    assert_eq(data.glyphs.len(), 95);
+    assert(data.atlas_width >= 64 && data.atlas_height >= 64);
+    let space = data.glyphs[0];
+    assert_eq(space.codepoint, 32);
+    assert(space.advance_x > 0 && space.rect.height == 32.0);
+    // capitals sit on the baseline: their tops below the line's top, their bottoms near the ascent
+    let h = data.glyphs[(72 - 32) as usize];
+    assert(h.offset_y > 0 && h.offset_y as f32 + h.rect.height <= 32.0);
+    assert(h.advance_x > h.rect.width as i32 / 2);
+    // the atlas holds coverage where the glyph is
+    let mut covered = 0;
+    for y in 0..h.rect.height as i32 {
+        for x in 0..h.rect.width as i32 {
+            if data.atlas[((h.rect.y as i32 + y) * data.atlas_width + h.rect.x as i32 + x) as usize] > 128 {
+                covered += 1;
+            }
+        }
+    }
+    assert(covered > 20);
+}
+
+#[test]
+fn something_that_is_not_a_font_is_refused() {
+    let junk: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    assert(rasterize_font(junk.as_slice(), 16, [].as_slice()).is_err());
+}

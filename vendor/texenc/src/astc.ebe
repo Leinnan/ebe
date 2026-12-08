@@ -1,0 +1,48 @@
+// ASTC blocks of 4 by 4 through Arm's astcenc (native/shim/astc.cpp).
+
+extern "C" {
+    fn ebe_astc_encode(out: *u8, out_len: usize, rgba: *u8, width: u32, height: u32, srgb: i32, quality: f32, threads: u32) -> i32;
+    fn ebe_astc_decode(out: *u8, blocks: *u8, len: usize, width: u32, height: u32, srgb: i32) -> i32;
+    fn ebe_astc_error(status: i32) -> *u8;
+    fn strlen(text: *u8) -> usize;
+}
+
+fn astc_error(status: i32) -> String {
+    let name = unchecked { ebe_astc_error(status) };
+    unchecked { String::from_utf8_lossy(slice_from_raw(name, strlen(name))) }
+}
+
+/// The ASTC blocks of 4 by 4 of the picture `rgba`, `width` by `height`, encoded by astcenc
+/// at `quality`: 16 bytes a block, rows of blocks from the top. `srgb` says the colours are
+/// sRGB (base colours), so that the encoder weighs its errors as they will be seen. The
+/// work is split over the machine's cores.
+pub fn encode_astc(width: u32, height: u32, rgba: [u8], srgb: bool, quality: Quality) -> Vec<u8> {
+    check_picture(width, height, rgba);
+    let (w, h) = (width.max(1), height.max(1));
+    let mut out: Vec<u8> = Vec::new();
+    out.resize(block_count(w, h) * 16, 0);
+    let status = unchecked { ebe_astc_encode(out.as_ptr(), out.len(), rgba.ptr(), w, h, if srgb { 1 } else { 0 }, quality.astc(), 0) };
+    if status != 0 {
+        // the sizes and the settings are this package's own: astcenc refusing them is a bug here
+        panic("astcenc: {}", astc_error(status));
+    }
+    out
+}
+
+/// The picture of the ASTC blocks of 4 by 4 `blocks`, `width` by `height`; `srgb` as they
+/// were encoded (the texels come back as stored, sRGB colours still sRGB). An error when
+/// there are too few blocks.
+pub fn decode_astc(width: u32, height: u32, blocks: [u8], srgb: bool) -> Result<Vec<u8>, String> {
+    let (w, h) = (width.max(1), height.max(1));
+    let count = block_count(w, h);
+    if blocks.len() < count * 16 {
+        return Err(format("{} bytes are too few for {} ASTC blocks", blocks.len(), count));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.resize((w as usize) * (h as usize) * 4, 0);
+    let status = unchecked { ebe_astc_decode(out.as_ptr(), blocks.ptr(), count * 16, w, h, if srgb { 1 } else { 0 }) };
+    if status != 0 {
+        return Err(format("astcenc: {}", astc_error(status)));
+    }
+    Ok(out)
+}

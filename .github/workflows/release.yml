@@ -1,8 +1,9 @@
 name: Release
 
-# A tag `vX.Y.Z` builds `ebe` for every platform, checks that each binary can build and run
-# a program, and publishes a GitHub release with the archives, their checksums, build
-# provenance and the VS Code extension. Started by hand, it does all of that except
+# A tag `vX.Y.Z` builds the archive of every platform (build-dist.yml: `ebe` with LLVM, the
+# vendor packages and the licences, each checked and installed on its platform), and
+# publishes a GitHub release with the archives, their checksums, build provenance and the
+# VS Code extension. Started by hand, it does all of that except
 # publishing, unless asked to.
 
 on:
@@ -66,62 +67,14 @@ jobs:
           name: notes
           path: notes.md
 
+  # every platform's archive, as nightlies are built, with the stable channel
   build:
-    name: Build (${{ matrix.target }})
+    name: Build
     needs: gate
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: macos-15, target: aarch64-apple-darwin, archive: tar.gz }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin, archive: tar.gz }
-          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
-          - { runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, archive: tar.gz }
-          - { runner: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Build
-        shell: bash
-        run: cargo build --locked --profile dist -p ebe --target ${{ matrix.target }}
-      # The binary on its own, as an install leaves it: it must build and run a program.
-      - name: Smoke test
-        shell: bash
-        run: |
-          exe=ebe
-          if [[ "$RUNNER_OS" == "Windows" ]]; then exe=ebe.exe; fi
-          bin="$GITHUB_WORKSPACE/target/${{ matrix.target }}/dist/$exe"
-          "$bin" --version
-          cd "$RUNNER_TEMP"
-          "$bin" new hello
-          cd hello
-          "$bin" run | tee out.txt
-          grep -q "Hello" out.txt
-          "$bin" daemon stop --all
-      - name: Package
-        shell: bash
-        run: |
-          name="ebe-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp "target/${{ matrix.target }}/dist/ebe.exe" "dist/$name/"
-          else
-            cp "target/${{ matrix.target }}/dist/ebe" "dist/$name/"
-          fi
-          cp README.md CHANGELOG.md "dist/$name/"
-          cd dist
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            7z a -tzip "$name.zip" "$name" > /dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ebe-${{ matrix.target }}
-          path: dist/ebe-${{ matrix.target }}.${{ matrix.archive }}
+    uses: ./.github/workflows/build-dist.yml
+    with:
+      channel: stable
+      ref: ${{ github.sha }}
 
   vscode:
     name: VS Code extension

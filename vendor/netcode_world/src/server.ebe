@@ -1,0 +1,699 @@
+// The server's side: what each client has of the world, and the snapshots that bring it up
+// to date.
+
+use core::msgpack;
+use core::reflect::Ref;
+use netcode::{seq_diff, ClientId, Delivery, DisconnectReason, Reader, SendError, Server, ServerEvent, Tick, Writer};
+use world::{Entity, Query, Read, World};
+
+/// What happened on a [NetServer] since [NetServer::events] was last called. Messages of
+/// the protocol go to the world instead, as [FromClient] values.
+pub enum NetServerEvent {
+    /// A client connected, with the data it sent along; [HOST] for the host client.
+    Connected(ClientId, Vec<u8>),
+    /// A client is gone.
+    Disconnected(ClientId, DisconnectReason),
+    /// A client sent bytes of the game's own ([NetClient::send_raw]): its inputs, say.
+    Raw(ClientId, Vec<u8>),
+}
+
+/// How many snapshot packets a server remembers for each client, to know what an
+/// acknowledgement confirms.
+const SENT_SLOTS: usize = 1024;
+
+/// What a client has of one component of an entity, as far as the server knows.
+struct KnownComponent {
+    number: u16,
+    /// The change tick of the newest value the client acknowledged; 0 for none.
+    acked: u64,
+    /// A value was sent that may have arrived.
+    maybe: bool,
+}
+
+/// What a client has of one entity, as far as the server knows.
+struct Known {
+    entity: Entity,
+    /// The client acknowledged a packet that spawned it.
+    spawned: bool,
+    role: Role,
+    role_acked: u8,
+    components: Vec<KnownComponent>,
+    priority: f32,
+    /// It is to go: despawned on the server, or no longer for this client.
+    gone: bool,
+    seen: u32,
+}
+
+impl Known {
+    fn new(entity: Entity, role: Role) -> Known {
+        Known { entity, spawned: false, role, role_acked: 255, components: Vec::new(), priority: 0.0, gone: false, seen: 0 }
+    }
+
+    fn component(&mut self, number: u16) -> &mut KnownComponent {
+        let mut at = self.components.len();
+        for i in 0..self.components.len() {
+            if self.components[i].number == number {
+                at = i;
+            }
+        }
+        if at == self.components.len() {
+            self.components.push(KnownComponent { number, acked: 0, maybe: false });
+        }
+        &mut self.components[at]
+    }
+
+    fn find(&self, number: u16) -> Option<&KnownComponent> {
+        for c in self.components.iter() {
+            if c.number == number {
+                return Some(c);
+            }
+        }
+        None
+    }
+}
+
+#[copy]
+struct SentComponent {
+    number: u16,
+    tick: u64,
+    removed: bool,
+}
+
+struct SentEntry {
+    bits: u64,
+    spawn: bool,
+    despawn: bool,
+    role: u8,
+    components: Vec<SentComponent>,
+}
+
+struct SentPacket {
+    number: u16,
+    used: bool,
+    acked: bool,
+    entries: Vec<SentEntry>,
+}
+
+/// One client's view of the world.
+struct View {
+    client: ClientId,
+    rooms: Vec<u32>,
+    known: Map<u64, Known>,
+    sent: Vec<SentPacket>,
+    next_packet: u16,
+}
+
+impl View {
+    fn new(client: ClientId) -> View {
+        let mut sent = Vec::with_capacity(SENT_SLOTS);
+        for _ in 0..SENT_SLOTS {
+            sent.push(SentPacket { number: 0, used: false, acked: false, entries: Vec::new() });
+        }
+        View { client, rooms: Vec::new(), known: Map::new(), sent, next_packet: 1 }
+    }
+
+    fn acknowledge(&mut self, newest: u16, bits: u32) {
+        self.acknowledge_packet(newest);
+        for i in 0..32u32 {
+            if bits & (1u32 << i) != 0 {
+                self.acknowledge_packet(newest.wrapping_sub(i as u16 + 1));
+            }
+        }
+    }
+
+    fn acknowledge_packet(&mut self, number: u16) {
+        // only packets sent
+        if seq_diff(number, self.next_packet) >= 0 {
+            return;
+        }
+        let slot = number as usize % SENT_SLOTS;
+        if !self.sent[slot].used || self.sent[slot].number != number || self.sent[slot].acked {
+            return;
+        }
+        self.sent[slot].acked = true;
+        let entries = core::replace(&mut self.sent[slot].entries, Vec::new());
+        for entry in entries.iter() {
+            let gone = match self.known.get_mut(&entry.bits) {
+                Some(known) => {
+                    if entry.despawn {
+                        known.gone
+                    } else {
+                        if !known.gone {
+                            if entry.spawn {
+                                known.spawned = true;
+                            }
+                            known.role_acked = entry.role;
+                            for c in entry.components.iter() {
+                                let kc = known.component(c.number);
+                                if c.removed {
+                                    kc.acked = 0;
+                                    kc.maybe = false;
+                                } else if c.tick > kc.acked {
+                                    kc.acked = c.tick;
+                                }
+                            }
+                        }
+                        false
+                    }
+                }
+                None => false,
+            };
+            if gone {
+                self.known.remove(&entry.bits);
+            }
+        }
+    }
+}
+
+/// One component's part of a record: its number, whether it was removed, its value.
+struct Item {
+    number: u16,
+    removed: bool,
+    tick: u64,
+    bytes: Vec<u8>,
+}
+
+/// A snapshot packet being written.
+struct Packet {
+    w: Writer,
+    record: SentPacket,
+}
+
+/// A `netcode::Server` that replicates a world: for each client, the entities whose
+/// [Replicate] names it, with their components of the [Protocol], sent when they change
+/// until the client acknowledges them; spawns, despawns and removals with them.
+///
+/// ```no_run
+/// # use netcode::{Server, Tick, UdpTransport};
+/// # use world::World;
+/// # let protocol = Protocol::new("my-game/1");
+/// # let udp = UdpTransport::bind("0.0.0.0", 7777)?;
+/// # let mut world = World::new();
+/// # let now = 0.0;
+/// # let tick: Tick = 0;
+/// let mut net = NetServer::new(Server::new(Box::new(udp), protocol.config()), protocol);
+/// loop {
+///     net.update(&mut world, now);
+///     for event in net.events().into_iter() {
+///         // .. players joining and leaving, inputs ..
+///     }
+///     // run the game's systems, which read world.read::<FromClient<ChatSay>>(..)
+///     if tick % 3 == 0 {
+///         net.replicate(&mut world, tick);       // 20 snapshots a second at 60 ticks
+///     }
+///     net.flush(now);
+/// }
+/// ```
+///
+/// A listen-server's own player is the host client ([NetServer::add_host]): it shares the
+/// server's world, so nothing is replicated to it, and messages to and from it go straight
+/// into the world.
+pub struct NetServer {
+    net: Server,
+    protocol: Protocol,
+    views: Vec<View>,
+    host: bool,
+    host_rooms: Vec<u32>,
+    events: Vec<NetServerEvent>,
+    max_packets: usize,
+    round: u32,
+}
+
+impl NetServer {
+    /// Replication on `net`, which must run with `protocol.config()`'s protocol id.
+    pub fn new(net: Server, protocol: Protocol) -> NetServer {
+        NetServer { net, protocol, views: Vec::new(), host: false, host_rooms: Vec::new(), events: Vec::new(), max_packets: 32, round: 0 }
+    }
+
+    /// The connections underneath: for stats, and the transport.
+    pub fn server(&mut self) -> &mut Server {
+        &mut self.net
+    }
+
+    /// The protocol.
+    pub fn protocol(&self) -> &Protocol {
+        &self.protocol
+    }
+
+    /// Send at most `n` datagrams to a client for one snapshot (32 by default); what does
+    /// not fit waits for the next, the entities that waited longest first.
+    pub fn set_max_packets(&mut self, n: usize) {
+        self.max_packets = n.max(1);
+    }
+
+    /// Add the host client, which plays in the server's own world, with `data` as a remote
+    /// client sends it when it connects; [NetServerEvent::Connected] with [HOST] follows.
+    pub fn add_host(&mut self, data: [u8]) -> ClientId {
+        if !self.host {
+            self.host = true;
+            self.events.push(NetServerEvent::Connected(HOST, data.to_vec()));
+        }
+        HOST
+    }
+
+    /// Take the host client away.
+    pub fn remove_host(&mut self) {
+        if self.host {
+            self.host = false;
+            self.host_rooms.clear();
+            self.events.push(NetServerEvent::Disconnected(HOST, DisconnectReason::Local));
+        }
+    }
+
+    /// Whether there is a host client.
+    pub fn has_host(&self) -> bool {
+        self.host
+    }
+
+    /// The clients connected now, the host client first.
+    pub fn clients(&self) -> Vec<ClientId> {
+        let mut out = Vec::new();
+        if self.host {
+            out.push(HOST);
+        }
+        for v in self.views.iter() {
+            out.push(v.client);
+        }
+        out
+    }
+
+    fn view_index(&self, client: ClientId) -> Option<usize> {
+        for i in 0..self.views.len() {
+            if self.views[i].client == client {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Put a client in a room, for entities and messages with [Target::Room].
+    pub fn join_room(&mut self, client: ClientId, room: u32) {
+        if client == HOST {
+            if !self.host_rooms.contains(&room) {
+                self.host_rooms.push(room);
+            }
+        } else if let Some(i) = self.view_index(client) {
+            if !self.views[i].rooms.contains(&room) {
+                self.views[i].rooms.push(room);
+            }
+        }
+    }
+
+    /// Take a client out of a room: entities it got for being in it are despawned there.
+    pub fn leave_room(&mut self, client: ClientId, room: u32) {
+        if client == HOST {
+            self.host_rooms.retain(|r| *r != room);
+        } else if let Some(i) = self.view_index(client) {
+            self.views[i].rooms.retain(|r| *r != room);
+        }
+    }
+
+    /// The rooms a client is in.
+    pub fn rooms(&self, client: ClientId) -> Vec<u32> {
+        if client == HOST {
+            return self.host_rooms.clone();
+        }
+        match self.view_index(client) {
+            Some(i) => self.views[i].rooms.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Take in what arrived: connections, acknowledgements, and messages, which go into
+    /// `world` as [FromClient] values.
+    pub fn update(&mut self, world: &mut World, now: f64) {
+        self.net.update(now);
+        for event in self.net.events().into_iter() {
+            match event {
+                ServerEvent::Connected(client, data) => {
+                    self.views.push(View::new(client));
+                    let mut w = Writer::new();
+                    w.write_u8(TAG_WELCOME);
+                    w.write_varint(client as u64);
+                    let _ = self.net.send(client, Delivery::Reliable, w.bytes());
+                    self.events.push(NetServerEvent::Connected(client, data));
+                }
+                ServerEvent::Disconnected(client, reason) => {
+                    if let Some(i) = self.view_index(client) {
+                        self.views.remove(i);
+                    }
+                    self.events.push(NetServerEvent::Disconnected(client, reason));
+                }
+                ServerEvent::Message(client, bytes) => self.message(world, client, bytes),
+            }
+        }
+    }
+
+    fn message(&mut self, world: &mut World, client: ClientId, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut r = Reader::new(bytes.as_slice());
+        let _ = r.read_u8();
+        match bytes[0] {
+            TAG_RAW => self.events.push(NetServerEvent::Raw(client, r.read_rest().to_vec())),
+            TAG_ACK => {
+                let newest = r.read_u16();
+                let bits = r.read_u32();
+                if let (Ok(newest), Ok(bits)) = (newest, bits) {
+                    if let Some(i) = self.view_index(client) {
+                        self.views[i].acknowledge(newest, bits);
+                    }
+                }
+            }
+            TAG_MESSAGE => {
+                let number = match r.read_varint() {
+                    Ok(n) => n as usize,
+                    Err(_) => return,
+                };
+                if number >= self.protocol.messages.len() {
+                    return;
+                }
+                let rule = &self.protocol.messages[number];
+                let value = match msgpack::read(r.read_rest(), rule.info) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                (rule.to_server)(world, client, value);
+            }
+            _ => {}
+        }
+    }
+
+    /// What happened since the last call, oldest first.
+    pub fn events(&mut self) -> Vec<NetServerEvent> {
+        core::replace(&mut self.events, Vec::new())
+    }
+
+    /// Queue bytes of the game's own for a client; they arrive as [NetClientEvent::Raw].
+    pub fn send_raw(&mut self, client: ClientId, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
+        let mut w = Writer::with_capacity(bytes.len() + 1);
+        w.write_u8(TAG_RAW);
+        w.write_raw(bytes);
+        self.net.send(client, delivery, w.bytes())
+    }
+
+    /// Send a message of the protocol to the clients `to` names. The host client, if `to`
+    /// names it, gets it in the world straight away.
+    pub fn send_message<T>(&mut self, world: &mut World, to: Target, message: T) {
+        let number = self.protocol.message_index::<T>();
+        let delivery = self.protocol.messages[number].delivery;
+        let mut w = Writer::new();
+        w.write_u8(TAG_MESSAGE);
+        w.write_varint(number as u64);
+        let mut body: Vec<u8> = Vec::new();
+        if msgpack::write(core::reflect::of(&message), false, &mut body).is_err() {
+            panic("the message `{}` cannot be written", type_name::<T>());
+        }
+        w.write_raw(body.as_slice());
+        for i in 0..self.views.len() {
+            if to.includes(self.views[i].client, self.views[i].rooms.as_slice()) {
+                let client = self.views[i].client;
+                let _ = self.net.send(client, delivery, w.bytes());
+            }
+        }
+        if self.host && to.includes(HOST, self.host_rooms.as_slice()) {
+            world.send(message);
+        }
+    }
+
+    /// What the host client does to send the server a message: it goes into the world as a
+    /// [FromClient] from [HOST].
+    pub fn host_send<T>(&mut self, world: &mut World, message: T) {
+        world.send(FromClient { client: HOST, message });
+    }
+
+    /// Send what is queued.
+    pub fn flush(&mut self, now: f64) {
+        self.net.flush(now);
+    }
+
+    /// End a client's connection.
+    pub fn disconnect(&mut self, client: ClientId, now: f64) {
+        if client == HOST {
+            self.remove_host();
+        } else {
+            self.net.disconnect(client, now);
+        }
+    }
+
+    /// Tell every client the server is going.
+    pub fn shutdown(&mut self, now: f64) {
+        self.remove_host();
+        self.net.shutdown(now);
+    }
+
+    /// The entities a client has been sent and has not been told are gone, with how it
+    /// treats each: for tests and debugging.
+    pub fn known_by(&self, client: ClientId) -> Vec<(Entity, Role)> {
+        let mut out = Vec::new();
+        if let Some(i) = self.view_index(client) {
+            for item in self.views[i].known.iter() {
+                if !item._1.gone {
+                    out.push((item._1.entity, item._1.role));
+                }
+            }
+        }
+        out
+    }
+
+    /// Send every client a snapshot of tick `tick`: what changed since what it
+    /// acknowledged, what it newly gets, what it no longer has. Call it at the snapshot
+    /// rate, after the tick's systems.
+    pub fn replicate(&mut self, world: &mut World, tick: Tick) {
+        self.round += 1;
+        let mut targets: Vec<(Entity, Replicate)> = Vec::new();
+        let visible = &mut targets;
+        Query::<Read<Replicate>>::new().for_each(world, |_world, entity, replicate| {
+            visible.push((entity, *replicate));
+        });
+        let room = self.net.max_unreliable();
+        for vi in 0..self.views.len() {
+            self.replicate_view(world, vi, tick, targets.as_slice(), room);
+        }
+    }
+
+    fn replicate_view(&mut self, world: &mut World, vi: usize, tick: Tick, targets: [(Entity, Replicate)], room: usize) {
+        let round = self.round;
+        let client = self.views[vi].client;
+        // who gets what now
+        for t in targets {
+            let role = match t._1.role_for(client, self.views[vi].rooms.as_slice()) {
+                Some(role) => role,
+                None => continue,
+            };
+            let bits = t._0.to_bits();
+            let view = &mut self.views[vi];
+            let fresh = match view.known.get(&bits) {
+                Some(k) => k.gone,
+                None => true,
+            };
+            if fresh {
+                view.known.insert(bits, Known::new(t._0, role));
+            }
+            let known = view.known.get_mut(&bits).unwrap();
+            known.seen = round;
+            known.role = role;
+            known.priority += if known.spawned { t._1.priority } else { t._1.priority + 10.0 };
+            if role.bits() == Role::Predicted.bits() {
+                known.priority += 100.0;
+            }
+        }
+        // what goes, by how long it waited
+        let mut order: Vec<(f32, u64)> = Vec::new();
+        let mut keys: Vec<u64> = Vec::new();
+        for item in self.views[vi].known.iter() {
+            keys.push(*item._0);
+        }
+        for bits in keys.iter() {
+            let known = self.views[vi].known.get_mut(bits).unwrap();
+            if known.seen != round && !known.gone {
+                known.gone = true;
+                known.priority += 10.0;
+            }
+            if known.gone {
+                known.priority += 1.0;
+            }
+            order.push((known.priority, *bits));
+        }
+        order.as_mut_slice().sort_by(by_priority);
+
+        let mut packets: Vec<Packet> = Vec::new();
+        let first = self.start_packet(vi, tick);
+        packets.push(first);
+        let mut full = false;
+        for o in order.iter() {
+            if full {
+                break;
+            }
+            let bits = o._1;
+            let items = self.pending(world, vi, bits, room, tick);
+            let known = self.views[vi].known.get(&bits).unwrap();
+            let spawn = !known.spawned && !known.gone;
+            let despawn = known.gone;
+            let role = known.role.bits();
+            if items.is_empty() && !spawn && !despawn && known.role_acked == role {
+                continue;
+            }
+            let mut flags = role;
+            if spawn {
+                flags = flags | FLAG_SPAWN;
+            }
+            if despawn {
+                flags = flags | FLAG_DESPAWN;
+            }
+            let header = varint_len(Entity::from_bits(bits).index() as u64) + varint_len(Entity::from_bits(bits).generation() as u64) + 2;
+            let mut next = 0usize;
+            let mut done = false;
+            while !done {
+                // a record, or the part of one that fits this packet
+                let first_size = if next < items.len() { item_size(&items[next]) } else { 0 };
+                let mut p = packets.len() - 1;
+                if packets[p].w.len() + header + first_size > room {
+                    if packets.len() >= self.max_packets {
+                        full = true;
+                        break;
+                    }
+                    let fresh = self.start_packet(vi, tick);
+                    packets.push(fresh);
+                    p += 1;
+                }
+                let packet = &mut packets[p];
+                write_entity(&mut packet.w, bits);
+                packet.w.write_u8(flags);
+                let mut entry = SentEntry { bits, spawn, despawn, role, components: Vec::new() };
+                while next < items.len() {
+                    let item = &items[next];
+                    if packet.w.len() + item_size(item) + 1 > room {
+                        break;
+                    }
+                    packet.w.write_varint(((item.number as u64 + 1) << 1) | if item.removed { 1 } else { 0 });
+                    if !item.removed {
+                        packet.w.write_bytes(item.bytes.as_slice());
+                    }
+                    entry.components.push(SentComponent { number: item.number, tick: item.tick, removed: item.removed });
+                    next += 1;
+                }
+                packet.w.write_varint(0);
+                packet.record.entries.push(entry);
+                done = next >= items.len();
+            }
+            if done {
+                let known = self.views[vi].known.get_mut(&bits).unwrap();
+                known.priority = 0.0;
+                for item in items.iter() {
+                    if !item.removed {
+                        known.component(item.number).maybe = true;
+                    }
+                }
+            }
+        }
+        let client = self.views[vi].client;
+        for packet in packets.into_iter() {
+            let Packet { w, record } = packet;
+            let slot = record.number as usize % SENT_SLOTS;
+            self.views[vi].sent[slot] = record;
+            let _ = self.net.send(client, Delivery::Unreliable, w.bytes());
+        }
+    }
+
+    fn start_packet(&mut self, vi: usize, tick: Tick) -> Packet {
+        let view = &mut self.views[vi];
+        let number = view.next_packet;
+        view.next_packet = number.wrapping_add(1);
+        let mut w = Writer::new();
+        w.write_u8(TAG_SNAPSHOT);
+        w.write_u16(number);
+        w.write_varint(tick as u64);
+        Packet { w, record: SentPacket { number, used: true, acked: false, entries: Vec::new() } }
+    }
+
+    /// The components of an entity a client is to be sent. Values too large for a
+    /// snapshot go reliably at once and are left out.
+    fn pending(&mut self, world: &mut World, vi: usize, bits: u64, room: usize, snapshot_tick: Tick) -> Vec<Item> {
+        let mut items: Vec<Item> = Vec::new();
+        let client = self.views[vi].client;
+        let known = self.views[vi].known.get_mut(&bits).unwrap();
+        if known.gone {
+            return items;
+        }
+        let entity = known.entity;
+        let predicted = known.role.bits() == Role::Predicted.bits();
+        let role = known.role.bits();
+        let mut reliable: Vec<Vec<u8>> = Vec::new();
+        for n in 0..self.protocol.components.len() {
+            let rule = &self.protocol.components[n];
+            let number = n as u16;
+            match world.changed_tick(entity, rule.info.id) {
+                Some(changed) => {
+                    let acked = match known.find(number) {
+                        Some(kc) => kc.acked,
+                        None => 0,
+                    };
+                    let due = match rule.sync {
+                        SyncMode::Always => changed > acked || (predicted && rule.predicted),
+                        SyncMode::Once => acked == 0,
+                    };
+                    if !due {
+                        continue;
+                    }
+                    let mut bytes: Vec<u8> = Vec::new();
+                    let out = &mut bytes;
+                    let mut encoded = false;
+                    let success = &mut encoded;
+                    (rule.visit)(world, entity, &|value: Ref| {
+                        *success = msgpack::write(value, false, out).is_ok();
+                    });
+                    if !encoded {
+                        continue;
+                    }
+                    if bytes.len() + 16 > room / 2 {
+                        // too large for a snapshot: reliably, which needs no acknowledgement
+                        let mut w = Writer::with_capacity(bytes.len() + 24);
+                        w.write_u8(TAG_COMPONENT);
+                        w.write_varint(snapshot_tick as u64);
+                        write_entity(&mut w, bits);
+                        w.write_u8(role);
+                        w.write_varint(number as u64);
+                        w.write_bytes(bytes.as_slice());
+                        reliable.push(w.into_bytes());
+                        let kc = known.component(number);
+                        kc.acked = changed;
+                        kc.maybe = true;
+                        continue;
+                    }
+                    items.push(Item { number, removed: false, tick: changed, bytes });
+                }
+                None => {
+                    let on_client = match known.find(number) {
+                        Some(kc) => kc.acked > 0 || kc.maybe,
+                        None => false,
+                    };
+                    if on_client {
+                        items.push(Item { number, removed: true, tick: 0, bytes: Vec::new() });
+                    }
+                }
+            }
+        }
+        for message in reliable.iter() {
+            let _ = self.net.send(client, Delivery::Reliable, message.as_slice());
+        }
+        items
+    }
+}
+
+fn item_size(item: &Item) -> usize {
+    let key = varint_len(((item.number as u64 + 1) << 1) | 1);
+    if item.removed { key } else { key + varint_len(item.bytes.len() as u64) + item.bytes.len() }
+}
+
+/// Higher priority first.
+fn by_priority(a: &(f32, u64), b: &(f32, u64)) -> Ordering {
+    if a._0 > b._0 {
+        Ordering::Less
+    } else if a._0 < b._0 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}

@@ -1,0 +1,266 @@
+//! A sled race on procedural mountain terrain, rendered with ebegine and simulated with Box3D.
+//!
+//! The land is a Box3D height field with the road cut into it, and the road a mesh made from a
+//! chain of Bézier curves. Each sled is a box held up by four raycast springs, its runners
+//! biting sideways and gliding along. The simulation runs at a fixed 64 ticks a second and the
+//! frames draw the sleds between ticks. ebegine draws it: the sun with shadows in slices,
+//! fog, thousands of trees with two levels of detail, falling snow, spray, and a picture
+//! finished with a tone map, a glow and smoothed edges.
+//!
+//! You drive the red sled: A/D or the arrows steer, W pushes off, S or Space brakes, R puts the
+//! sled back on the road; a gamepad's left stick steers, A pushes, the left trigger brakes.
+//! The other sleds are bots. Escape quits.
+//!
+//!     ebegine-sled                         race the bots
+//!     ebegine-sled --split 2               two views (up to 4), each following a sled
+//!     ebegine-sled --auto                  a bot drives your sled too
+//!     ebegine-sled --quality low           low, medium or high shadows and glow
+//!     ebegine-sled --no-post               the picture as it is drawn, not finished
+//!     ebegine-sled --frames 120            draw 120 frames of a sixtieth of a second with
+//!                                          bots on every sled, and quit: the same each run
+//!     ebegine-sled --headless              no window: draw to a texture
+//!     ebegine-sled --screenshot shot.png   save the frame before the last (the 300th
+//!                                          unless --frames says otherwise) and quit
+//!     ebegine-sled --simulate 3000         run 3000 ticks without drawing and print the race
+
+use core::process::ExitCode;
+use ebegine::app::{App, AppDesc};
+use ebegine::assets::Source;
+use ebegine::input;
+use ebegine::input::{ActionId, ActionMap, Binding, Devices, Input, Pads, PlayerInput};
+use ebegine::kit::FixedStep;
+
+struct Options {
+    screenshot: Option<String>,
+    frames: Option<u64>,
+    views: usize,
+    sleds: usize,
+    auto: bool,
+    post: bool,
+    headless: bool,
+    quality: Quality,
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    let mut options = Options { screenshot: None, frames: None, views: 1, sleds: 4, auto: false, post: true, headless: false, quality: Quality::High };
+    let mut simulate: Option<u64> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let next = if i + 1 < args.len() { Some(args[i + 1].clone()) } else { None };
+        match args[i].as_str() {
+            "--screenshot" => {
+                options.screenshot = next;
+                i += 1;
+            }
+            "--frames" => {
+                options.frames = next.map(|s: String| -> u64 { s.as_str().parse_uint().unwrap_or(300) });
+                i += 1;
+            }
+            "--simulate" => {
+                simulate = next.map(|s: String| -> u64 { s.as_str().parse_int().unwrap_or(3000) as u64 });
+                i += 1;
+            }
+            "--split" => {
+                options.views = next.map(|s: String| -> usize { s.as_str().parse_int().unwrap_or(2) as usize }).unwrap_or(2).clamp(1, 4);
+                i += 1;
+            }
+            "--sleds" => {
+                options.sleds = next.map(|s: String| -> usize { s.as_str().parse_int().unwrap_or(4) as usize }).unwrap_or(4).clamp(1, 8);
+                i += 1;
+            }
+            "--quality" => {
+                options.quality = match next {
+                    Some(q) => match q.as_str() {
+                        "low" => Quality::Low,
+                        "medium" => Quality::Medium,
+                        _ => Quality::High,
+                    },
+                    None => Quality::High,
+                };
+                i += 1;
+            }
+            "--auto" => options.auto = true,
+            "--no-post" => options.post = false,
+            "--headless" => options.headless = true,
+            other => {
+                eprintln("unknown argument `{}`", other);
+                return ExitCode::failure();
+            }
+        }
+        i += 1;
+    }
+    options.sleds = options.sleds.max(options.views);
+    if let Some(ticks) = simulate {
+        return run_headless(options.sleds, ticks);
+    }
+    // a run of so many frames, or one that ends in a screenshot, is the same every time
+    if options.screenshot.is_some() && options.frames.is_none() {
+        options.frames = Some(300);
+    }
+    if options.frames.is_some() {
+        options.auto = true;
+    }
+    let code = match run(&options) {
+        Ok(_) => ExitCode::success(),
+        Err(why) => {
+            eprintln("ebegine-sled: {}", why);
+            ExitCode::failure()
+        }
+    };
+    println("done");
+    code
+}
+
+/// What the player's keys and gamepad are called.
+struct Driving {
+    map: ActionMap,
+    steer: ActionId,
+    push: ActionId,
+    brake: ActionId,
+    back: ActionId,
+}
+
+fn driving() -> Driving {
+    let mut map = ActionMap::new();
+    let steer = map.axis("steer", [Binding::Keys(input::KEY_A, input::KEY_D), Binding::Keys(input::KEY_LEFT, input::KEY_RIGHT), Binding::Axis(input::PAD_AXIS_LEFT_X)].as_slice());
+    let push = map.button("push", [Binding::Key(input::KEY_W), Binding::Key(input::KEY_UP), Binding::Button(input::PAD_BUTTON_RIGHT_FACE_DOWN)].as_slice());
+    let brake = map.axis("brake", [Binding::Key(input::KEY_S), Binding::Key(input::KEY_DOWN), Binding::Key(input::KEY_SPACE), Binding::Trigger(input::PAD_AXIS_LEFT_TRIGGER)].as_slice());
+    let back = map.button("back on the road", [Binding::Key(input::KEY_R)].as_slice());
+    Driving { map, steer, push, brake, back }
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(1280, 720) } else { AppDesc::new("ebegine sled", 1280, 720) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+    let mut pads = Pads::new();
+    let driving = driving();
+    let mut player = PlayerInput::new(Devices::all());
+
+    let font = Source::resources().bytes("assets/DroidSans.ttf").map_err(|e| String::from(e.message()))?;
+    let mut sim = Sim::new(options.sleds);
+    let mut scene = Scene::new(app.gpu(), app.format(), font, &sim, options.views, options.quality, options.post)?;
+    let mut step = FixedStep::new(TICK_HZ);
+    let mut time = 0.0;
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        player.update(&driving.map, &keys, pads.poll().as_slice());
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        let dt = if options.frames.is_some() { 1.0 / 60.0 } else { frame.dt };
+        time += dt;
+        if player.pressed(driving.back) {
+            sim.respawn(0);
+        }
+        for _ in 0..step.advance(dt) {
+            let mut controls = Vec::with_capacity(sim.sleds.len());
+            for i in 0..sim.sleds.len() {
+                let mine = Controls { steer: player.value(driving.steer).clamp(-1.0, 1.0), push: player.down(driving.push), brake: player.value(driving.brake).clamp(0.0, 1.0) };
+                controls.push(if i == 0 && !options.auto { mine } else { sim.drive(i) });
+            }
+            sim.step(controls.as_slice());
+            for i in 0..sim.sleds.len() {
+                scene.poses[i].push(sim.transform(i));
+            }
+        }
+        scene.update(&sim, dt, step.alpha());
+        let (width, height) = (frame.width(), frame.height());
+        scene.draw(app.gpu(), frame.encoder(), frame.view(), width, height, app.scale(), &sim, &keys, step.alpha(), time, dt, app.fps());
+        app.finish(frame);
+
+        drawn += 1;
+        match options.frames {
+            Some(most) => {
+                if drawn + 2 == most {
+                    match &options.screenshot {
+                        Some(path) => app.screenshot(path.as_str()),
+                        None => {}
+                    }
+                }
+                if drawn + 1 == most {
+                    report(&mut app, &mut scene, &sim, width, height, options.headless)?;
+                }
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {
+                // a page says once that it draws
+                if drawn == 30 {
+                    report(&mut app, &mut scene, &sim, width, height, false)?;
+                }
+            }
+        }
+    }
+    sim.world.destroy();
+    Ok(())
+}
+
+/// Prints what is drawn and what went wrong, and from a frame drawn without a window what
+/// some of it looks like.
+fn report(app: &mut App, scene: &mut Scene, sim: &Sim, width: u32, height: u32, headless: bool) -> Result<(), String> {
+    let mut wrong = app.gpu().error_count() as usize;
+    for error in scene.take_errors().iter() {
+        eprintln("ebegine-sled: {}", error);
+        wrong += 1;
+    }
+    println("drawing {}x{}, {} errors", width, height, wrong);
+    let (near, far, maps) = scene.drawn;
+    let views = if scene.views() == 1 { String::from("1 view") } else { format("{} views", scene.views()) };
+    println("{} of {} sleds among {} trees, {} near and {} far, {} shadow maps", views, sim.sleds.len(), scene.tree_count(), near, far, maps);
+    println("the leader is {} m down the road", sim.distance(0).max(sim.distance(sim.sleds.len() - 1)) as i32);
+    if headless {
+        let image = app.captured().map_err(|e| String::from(e.message()))?;
+        // the sky at the top, the snow at the bottom, and the HUD's panel
+        let (w, h) = (width as i32, height as i32);
+        let (sky, snow, panel) = (image.get(w / 2, 6), image.get(w / 2, h - 6), image.get(12, 12));
+        println("sky {} {} {}, snow {} {} {}, panel {} {} {}", sky.r, sky.g, sky.b, snow.r, snow.g, snow.b, panel.r, panel.g, panel.b);
+    }
+    Ok(())
+}
+
+/// Runs the race for `ticks` ticks with bots on every sled, printing it each second; fails
+/// unless the leader got at least a third of the way down.
+fn run_headless(sleds: usize, ticks: u64) -> ExitCode {
+    let mut sim = Sim::new(sleds);
+    let mut top = Vec::new();
+    for _ in 0..sleds {
+        top.push(0.0);
+    }
+    println("road {:.0} m to the finish, {} sleds", sim.finish(), sleds);
+    for t in 0..ticks {
+        let mut controls = Vec::with_capacity(sleds);
+        for i in 0..sleds {
+            controls.push(sim.drive(i));
+        }
+        sim.step(controls.as_slice());
+        for i in 0..sleds {
+            top[i] = sim.speed(i).max(top[i]);
+        }
+        if (t + 1) % (TICK_HZ as u64 * 5) == 0 {
+            let mut line = format("{:>5.1} s", (t + 1) as f32 / TICK_HZ);
+            for i in 0..sleds {
+                line.push_str(format("   sled {} {:>4.0} m {:>4.1} m/s", i, sim.distance(i), sim.speed(i)).as_str());
+            }
+            println("{}", line);
+        }
+    }
+    let mut best = 0.0;
+    for i in 0..sleds {
+        let s = &sim.sleds[i];
+        let time = match s.finished {
+            Some(t) => format("finished in {:.1} s", t as f32 / TICK_HZ),
+            None => format("{:.0} m down", sim.distance(i)),
+        };
+        println("sled {}: {}, top speed {:.1} m/s, {} respawns", i, time, top[i], s.respawns);
+        best = sim.distance(i).max(best);
+    }
+    sim.world.destroy();
+    if best >= sim.finish() / 3.0 { ExitCode::success() } else { ExitCode::failure() }
+}

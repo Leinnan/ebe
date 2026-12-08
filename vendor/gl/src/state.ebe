@@ -1,0 +1,156 @@
+//! The fixed-function state draws use: blending, depth, culling, the viewport.
+
+/// How what is drawn mixes with what is there.
+#[copy]
+#[reflect]
+pub enum Blend {
+    /// Replaces it.
+    Off,
+    /// Over it by alpha, as straight alpha.
+    Alpha,
+    /// Over it by alpha, colours already multiplied by alpha.
+    Premultiplied,
+    /// Added to it, scaled by alpha.
+    Additive,
+    /// Added to it as it is.
+    Add,
+    /// Multiplied with it.
+    Multiply,
+}
+
+/// Sets how drawing blends.
+pub fn set_blend(blend: Blend) {
+    unchecked {
+        match blend {
+            Blend::Off => glDisable(BLEND),
+            Blend::Alpha => {
+                glEnable(BLEND);
+                glBlendEquation(FUNC_ADD);
+                glBlendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA);
+            }
+            Blend::Premultiplied => {
+                glEnable(BLEND);
+                glBlendEquation(FUNC_ADD);
+                glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA);
+            }
+            Blend::Additive => {
+                glEnable(BLEND);
+                glBlendEquation(FUNC_ADD);
+                glBlendFunc(SRC_ALPHA, ONE);
+            }
+            Blend::Add => {
+                glEnable(BLEND);
+                glBlendEquation(FUNC_ADD);
+                glBlendFunc(ONE, ONE);
+            }
+            Blend::Multiply => {
+                glEnable(BLEND);
+                glBlendEquation(FUNC_ADD);
+                glBlendFunc(DST_COLOR, ZERO);
+            }
+        }
+    }
+}
+
+/// Whether drawing tests against and writes the depth.
+pub fn set_depth(test: bool, write: bool) {
+    unchecked {
+        if test {
+            glEnable(DEPTH_TEST);
+            glDepthFunc(LEQUAL);
+        } else {
+            glDisable(DEPTH_TEST);
+        }
+        glDepthMask(if write { TRUE } else { FALSE });
+    }
+}
+
+/// Whether the back faces of triangles (clockwise, seen from the camera) are left out.
+pub fn set_cull(back: bool) {
+    unchecked {
+        if back {
+            glEnable(CULL_FACE);
+            glCullFace(BACK);
+        } else {
+            glDisable(CULL_FACE);
+        }
+    }
+}
+
+/// Draws into the rectangle at `x`, `y` (from the bottom left) of the bound framebuffer.
+pub fn set_viewport(x: i32, y: i32, width: i32, height: i32) {
+    unchecked { glViewport(x, y, width, height) };
+}
+
+/// Clips drawing to the rectangle at `x`, `y` (from the bottom left), or not at all.
+pub fn set_scissor(rect: Option<(i32, i32, i32, i32)>) {
+    unchecked {
+        match rect {
+            Some((x, y, w, h)) => {
+                glEnable(SCISSOR_TEST);
+                glScissor(x, y, w, h);
+            }
+            None => glDisable(SCISSOR_TEST),
+        }
+    }
+}
+
+/// Leaves the state as a 2D batch expects it, raylib's rlgl among them: straight-alpha
+/// blending, no depth test (depth writes on), back faces culled with counter-clockwise front
+/// faces, no scissor, texture unit 0 active, no vertex array, program or framebuffer bound,
+/// and the viewport over `width` by `height`. Call after drawing with GL directly in a frame
+/// another renderer shares.
+pub fn reset_2d_state(width: i32, height: i32) {
+    set_blend(Blend::Alpha);
+    unchecked {
+        glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA);
+        glDisable(DEPTH_TEST);
+        glDepthFunc(LEQUAL);
+        glDepthMask(TRUE);
+        glEnable(CULL_FACE);
+        glCullFace(BACK);
+        glFrontFace(CCW);
+        glDisable(SCISSOR_TEST);
+        glDisable(POLYGON_OFFSET_FILL);
+        glColorMask(TRUE, TRUE, TRUE, TRUE);
+        glBindVertexArray(0);
+        glBindBuffer(ARRAY_BUFFER, 0);
+        glBindBuffer(ELEMENT_ARRAY_BUFFER, 0);
+        glUseProgram(0);
+        glBindFramebuffer(FRAMEBUFFER, 0);
+        glActiveTexture(TEXTURE0);
+        glViewport(0, 0, width, height);
+    }
+}
+
+/// Clears the bound framebuffer's colour to `r`, `g`, `b`, `a` and its depth.
+pub fn clear(r: f32, g: f32, b: f32, a: f32) {
+    unchecked {
+        glClearColor(r, g, b, a);
+        glDepthMask(TRUE);
+        glClear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+    }
+}
+
+/// Clears only the depth of the bound framebuffer.
+pub fn clear_depth() {
+    unchecked {
+        glDepthMask(TRUE);
+        glClear(DEPTH_BUFFER_BIT);
+    }
+}
+
+/// Draws `count` indices (32-bit) of the bound vertex array as triangles.
+pub fn draw_indexed(count: i32) {
+    unchecked { glDrawElements(TRIANGLES, count, UNSIGNED_INT, null::<u8>()) };
+}
+
+/// Draws `count` indices of the bound vertex array as triangles, `instances` times.
+pub fn draw_indexed_instanced(count: i32, instances: i32) {
+    unchecked { glDrawElementsInstanced(TRIANGLES, count, UNSIGNED_INT, null::<u8>(), instances) };
+}
+
+/// Draws `count` vertices of the bound vertex array as `mode` primitives.
+pub fn draw_arrays(mode: u32, count: i32) {
+    unchecked { glDrawArrays(mode, 0, count) };
+}

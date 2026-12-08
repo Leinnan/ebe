@@ -1,0 +1,44 @@
+// Phase 2B tests: LightRenderer2d ambient, point light attenuation, and 2D occluder shadows.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::sprite::{Light2dSettings, LightRenderer2d, Occluder2d, PointLight2d, Scene2d, Sprite, TextureId, View2d};
+use gfx_core::Color;
+
+#[test]
+fn light2d_illuminates_open_side_and_casts_shadow_behind_occluder() {
+    let gpu = Gpu::headless().unwrap();
+    let scene_tex = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8Srgb));
+    let out_tex = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8Srgb));
+
+    let mut scene = Scene2d::new(&gpu, Format::Rgba8Srgb, 1).unwrap();
+    let mut lighting = LightRenderer2d::new(&gpu, Format::Rgba8Srgb).unwrap();
+
+    // Fill the whole 64x64 scene with flat white sprites
+    let view = View2d::pixels(64, 64);
+    scene.begin(&gpu, 64, 64, view, 0.0);
+    scene.add(Sprite::new(TextureId::white(), Vec2::new(32.0, 32.0), Vec2::new(64.0, 64.0)).tinted(Color::white()));
+
+    // Point light at (16, 32), radius 60; vertical wall occluder at x = 32 blocking the right half
+    let lights = [PointLight2d::point(Vec2::new(16.0, 32.0), 60.0, Vec4::new(1.0, 1.0, 1.0, 1.0), 1.5).with_shadows(true)];
+    let occluders = [Occluder2d::segment(Vec2::new(32.0, 8.0), Vec2::new(32.0, 56.0))];
+    let settings = Light2dSettings::new().with_ambient(Vec4::new(0.05, 0.05, 0.05, 1.0));
+
+    let encoder = gpu.encoder("light2d");
+    {
+        let pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(scene_tex.view(), Vec4::new(1.0, 1.0, 1.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+    }
+    lighting.render_lightmap(&gpu, &encoder, 64, 64, view, &settings, lights.as_slice(), occluders.as_slice());
+    lighting.composite(&gpu, &encoder, scene_tex.view(), out_tex.view());
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&out_tex, 0, 0).unwrap();
+    // Lit pixel near light at (20, 32) should be bright
+    let lit = (32 * 64 + 20) * 4;
+    // Shadowed pixel directly behind wall at (44, 32) should stay near dim ambient
+    let shad = (32 * 64 + 44) * 4;
+    assert(pixels[lit] > 180);
+    assert(pixels[shad] < 90);
+    assert(pixels[lit] > pixels[shad] + 90);
+}

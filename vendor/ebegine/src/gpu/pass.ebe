@@ -1,0 +1,442 @@
+//! Encoders and render passes: what a frame records and submits. Compute passes are in
+//! `compute.ebe`.
+
+use core::math3d::Vec4;
+use wgpu;
+
+/// What a pass does with a colour target before it draws.
+#[copy]
+pub enum Load {
+    /// Fills it with a colour (linear light and alpha).
+    Clear(Vec4),
+    /// Keeps what is there.
+    Keep,
+}
+
+/// A colour target of a pass.
+#[copy]
+pub struct ColorAttachment {
+    /// What is drawn to.
+    pub view: &TextureView,
+    /// For a multisampled `view`: the one-sample texture its samples are averaged into
+    /// when the pass ends.
+    pub resolve: Option<&TextureView>,
+    /// What happens to the target first.
+    pub load: Load,
+    /// Whether what was drawn is kept after the pass. False for a multisampled target that
+    /// is only there to be resolved.
+    pub store: bool,
+    /// For a `view` of one level of a [TextureKind::D3] texture: the depth of the slice
+    /// that is drawn to.
+    pub slice: Option<u32>,
+}
+
+impl ColorAttachment {
+    /// Starts from a colour.
+    pub fn clear(view: &TextureView, color: Vec4) -> ColorAttachment {
+        ColorAttachment { view, resolve: None, load: Load::Clear(color), store: true, slice: None }
+    }
+
+    /// Draws over what is there.
+    pub fn keep(view: &TextureView) -> ColorAttachment {
+        ColorAttachment { view, resolve: None, load: Load::Keep, store: true, slice: None }
+    }
+
+    /// Draws to a multisampled target, cleared first, and resolves it into `into`.
+    pub fn resolved(view: &TextureView, into: &TextureView, color: Vec4) -> ColorAttachment {
+        ColorAttachment { view, resolve: Some(into), load: Load::Clear(color), store: false, slice: None }
+    }
+
+    /// Draws to one slice of a block of texels, cleared first: `view` is one level of a
+    /// [TextureKind::D3] texture ([ViewDesc::level]).
+    pub fn slice(view: &TextureView, slice: u32, color: Vec4) -> ColorAttachment {
+        ColorAttachment { view, resolve: None, load: Load::Clear(color), store: true, slice: Some(slice) }
+    }
+}
+
+/// The depth (and optional stencil) target of a pass.
+#[copy]
+pub struct DepthAttachment {
+    /// The depth or depth-stencil texture.
+    pub view: &TextureView,
+    /// The depth it starts from (1 is the far end), or `None` to keep what is there.
+    pub clear: Option<f32>,
+    /// Whether the depth is kept after the pass: true when a later pass reads or tests it.
+    pub store: bool,
+    /// The pass tests the depth and never writes it, so its shaders may read the same
+    /// texture: every pipeline drawn with has [DepthState::write] false. `clear` and
+    /// `store` say nothing then.
+    pub read_only: bool,
+    /// For a format with stencil ([Format::Depth24Stencil8]): the stencil value to clear
+    /// to, or `None` to keep what is there. Ignored for depth-only formats.
+    pub stencil_clear: Option<u32>,
+    /// Whether the stencil values are kept after the pass.
+    pub stencil_store: bool,
+    /// The pass tests stencil without writing it.
+    pub stencil_read_only: bool,
+}
+
+impl DepthAttachment {
+    /// Starts from the far end, and is not kept.
+    pub fn clear(view: &TextureView) -> DepthAttachment {
+        DepthAttachment { view, clear: Some(1.0), store: false, read_only: false, stencil_clear: Some(0), stencil_store: false, stencil_read_only: false }
+    }
+
+    /// Starts from the far end, and is kept for later passes: shadow maps, depth that
+    /// see-through things test afterwards.
+    pub fn clear_and_store(view: &TextureView) -> DepthAttachment {
+        DepthAttachment { view, clear: Some(1.0), store: true, read_only: false, stencil_clear: Some(0), stencil_store: true, stencil_read_only: false }
+    }
+
+    /// Starts from a depth of the caller's and is kept: 0 for depth that runs from 1 at
+    /// the near end to 0 far away.
+    pub fn clear_to(view: &TextureView, depth: f32) -> DepthAttachment {
+        DepthAttachment { view, clear: Some(depth), store: true, read_only: false, stencil_clear: Some(0), stencil_store: true, stencil_read_only: false }
+    }
+
+    /// Clears both depth and stencil on a depth-stencil target and stores both.
+    pub fn clear_stencil(view: &TextureView, depth: f32, stencil: u32) -> DepthAttachment {
+        DepthAttachment { view, clear: Some(depth), store: true, read_only: false, stencil_clear: Some(stencil), stencil_store: true, stencil_read_only: false }
+    }
+
+    /// Keeps the depth (and stencil, if any) an earlier pass left.
+    pub fn keep(view: &TextureView) -> DepthAttachment {
+        DepthAttachment { view, clear: None, store: true, read_only: false, stencil_clear: None, stencil_store: true, stencil_read_only: false }
+    }
+
+    /// Tests against the depth an earlier pass left without writing it, so that the
+    /// shaders of this pass may read it too.
+    pub fn read(view: &TextureView) -> DepthAttachment {
+        DepthAttachment { view, clear: None, store: true, read_only: true, stencil_clear: None, stencil_store: true, stencil_read_only: true }
+    }
+}
+
+/// What [Encoder::render_pass] begins.
+pub struct PassDesc {
+    /// A name for error messages and GPU debuggers.
+    pub label: str,
+    /// The colour targets, at most 4; none for a pass that only fills depth.
+    pub colors: [ColorAttachment],
+    /// The depth target.
+    pub depth: Option<DepthAttachment>,
+    /// Where the times of its start and end go, from [GpuTimer::time]; `None` for a pass
+    /// that is not timed.
+    pub timing: Option<PassTiming>,
+}
+
+impl PassDesc {
+    /// A pass to colour targets, without depth.
+    pub fn new(colors: [ColorAttachment]) -> PassDesc {
+        PassDesc { label: "", colors, depth: None, timing: None }
+    }
+
+    /// A pass to colour targets with a depth target.
+    pub fn with_depth(colors: [ColorAttachment], depth: DepthAttachment) -> PassDesc {
+        PassDesc { label: "", colors, depth: Some(depth), timing: None }
+    }
+}
+
+/// Records the passes of a frame, in order. [Gpu::submit] runs them.
+pub struct Encoder {
+    raw: wgpu::CommandEncoder,
+}
+
+impl Encoder {
+    /// Begins a pass. Its draws are recorded until the pass is dropped (or
+    /// [RenderPass::end]), and one pass is open at a time.
+    pub fn render_pass(&self, desc: &PassDesc) -> RenderPass {
+        let mut colors: Vec<wgpu::RenderPassColorAttachment> = Vec::new();
+        for color in desc.colors.iter() {
+            let (load_op, clear_value) = match color.load {
+                Load::Clear(c) => (wgpu::LoadOp::Clear, wgpu::Color::new(c.x as f64, c.y as f64, c.z as f64, c.w as f64)),
+                Load::Keep => (wgpu::LoadOp::Load, wgpu::Color::black()),
+            };
+            let resolve_target = match color.resolve {
+                Some(into) => Some(&into.raw),
+                None => None,
+            };
+            colors.push(wgpu::RenderPassColorAttachment {
+                view: &color.view.raw,
+                depth_slice: color.slice,
+                resolve_target,
+                load_op,
+                store_op: if color.store { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                clear_value,
+            });
+        }
+        let depth_stencil_attachment = match desc.depth {
+            Some(depth) => {
+                let is_stencil_only = depth.view.format() == Format::Stencil8;
+                let has_stencil = depth.view.format().has_stencil();
+                let (depth_load_op, depth_store_op, depth_clear_value, depth_read_only) = if is_stencil_only {
+                    (wgpu::LoadOp::Undefined, wgpu::StoreOp::Undefined, 1.0, false)
+                } else if depth.read_only {
+                    (wgpu::LoadOp::Undefined, wgpu::StoreOp::Undefined, 1.0, true)
+                } else {
+                    let (load, clear_val) = match depth.clear {
+                        Some(v) => (wgpu::LoadOp::Clear, v),
+                        None => (wgpu::LoadOp::Load, 1.0),
+                    };
+                    let store = if depth.store { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+                    (load, store, clear_val, false)
+                };
+                let (stencil_load_op, stencil_store_op, stencil_clear_value, stencil_read_only) = if !has_stencil {
+                    (wgpu::LoadOp::Undefined, wgpu::StoreOp::Undefined, 0u32, false)
+                } else if depth.stencil_read_only {
+                    (wgpu::LoadOp::Undefined, wgpu::StoreOp::Undefined, 0u32, true)
+                } else {
+                    let (load, clear_val) = match depth.stencil_clear {
+                        Some(v) => (wgpu::LoadOp::Clear, v),
+                        None => (wgpu::LoadOp::Load, 0u32),
+                    };
+                    let store = if depth.stencil_store { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+                    (load, store, clear_val, false)
+                };
+                Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth.view.raw,
+                    depth_load_op,
+                    depth_store_op,
+                    depth_clear_value,
+                    depth_read_only,
+                    stencil_load_op,
+                    stencil_store_op,
+                    stencil_clear_value,
+                    stencil_read_only,
+                })
+            }
+            None => None,
+        };
+        let timestamp_writes = match desc.timing {
+            Some(timing) => Some(wgpu::PassTimestampWrites { query_set: timing.set, beginning_of_pass_write_index: Some(timing.first), end_of_pass_write_index: Some(timing.first + 1) }),
+            None => None,
+        };
+        let raw = self.raw.begin_render_pass(&wgpu::RenderPassDescriptor { label: desc.label, depth_stencil_attachment, timestamp_writes, ..wgpu::RenderPassDescriptor::new(colors.as_slice()) });
+        RenderPass { raw }
+    }
+
+    /// Copies one image of one level of a texture into another of the same size and
+    /// format, between passes.
+    pub fn copy_texture(&self, from: &Texture, from_layer: u32, to: &Texture, to_layer: u32, mip: u32) {
+        let source = wgpu::TexelCopyTextureInfo { mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z: from_layer }, ..wgpu::TexelCopyTextureInfo::new(&from.raw) };
+        let destination = wgpu::TexelCopyTextureInfo { mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z: to_layer }, ..wgpu::TexelCopyTextureInfo::new(&to.raw) };
+        self.raw.copy_texture_to_texture(&source, &destination, wgpu::Extent3d::new(level_size(from.width, mip), level_size(from.height, mip)));
+    }
+
+    /// Copies the level `from_mip` of one image of a texture into the level `to_mip` of
+    /// another of the same format, where that level is as large: how a texture is moved
+    /// into one with more levels or fewer, between passes. Block formats copy whole blocks.
+    pub fn copy_texture_level(&self, from: &Texture, from_layer: u32, from_mip: u32, to: &Texture, to_layer: u32, to_mip: u32) {
+        let source = wgpu::TexelCopyTextureInfo { mip_level: from_mip, origin: wgpu::Origin3d { x: 0, y: 0, z: from_layer }, ..wgpu::TexelCopyTextureInfo::new(&from.raw) };
+        let destination = wgpu::TexelCopyTextureInfo { mip_level: to_mip, origin: wgpu::Origin3d { x: 0, y: 0, z: to_layer }, ..wgpu::TexelCopyTextureInfo::new(&to.raw) };
+        let (block_width, block_height, _) = from.format.block();
+        let width = (level_size(from.width, from_mip) + block_width - 1) / block_width * block_width;
+        let height = (level_size(from.height, from_mip) + block_height - 1) / block_height * block_height;
+        self.raw.copy_texture_to_texture(&source, &destination, wgpu::Extent3d::new(width, height));
+    }
+
+    /// Copies `size` bytes of a [BufferDesc::readable] buffer into another, between passes.
+    /// The offsets and the size are multiples of 4.
+    pub fn copy_buffer(&self, from: &Buffer, from_offset: u64, to: &Buffer, to_offset: u64, size: u64) {
+        self.raw.copy_buffer_to_buffer(&from.raw, from_offset, &to.raw, to_offset, size);
+    }
+
+    /// Zeroes `size` bytes of a buffer from `offset`, between passes: counts that a compute
+    /// shader adds to each frame.
+    pub fn clear_buffer(&self, buffer: &Buffer, offset: u64, size: u64) {
+        self.raw.clear_buffer(&buffer.raw, offset, size);
+    }
+
+    /// The wgpu encoder itself. Not portable.
+    pub fn raw(&self) -> &wgpu::CommandEncoder {
+        &self.raw
+    }
+}
+
+impl Gpu {
+    /// Begins recording.
+    pub fn encoder(&self, label: str) -> Encoder {
+        Encoder { raw: self.device.create_command_encoder(label) }
+    }
+
+    /// Hands what an encoder recorded to the GPU to run.
+    pub fn submit(&self, encoder: Encoder) {
+        let Encoder { raw } = encoder;
+        self.queue.submit(raw.finish());
+    }
+}
+
+/// An open pass: draws go to its targets.
+pub struct RenderPass {
+    raw: wgpu::RenderPass,
+}
+
+impl RenderPass {
+    /// The pipeline of the draws that follow.
+    pub fn pipeline(&self, pipeline: &Pipeline) {
+        self.raw.set_pipeline(&pipeline.raw);
+    }
+
+    /// The bind group of `@group(index)` for the draws that follow.
+    pub fn bind(&self, index: u32, group: &BindGroup) {
+        self.raw.set_bind_group(index, &group.raw, [].as_slice());
+    }
+
+    /// A bind group with dynamic uniforms: `offsets` has the place in its buffer of each,
+    /// in the order of their bindings.
+    pub fn bind_at(&self, index: u32, group: &BindGroup, offsets: [u32]) {
+        self.raw.set_bind_group(index, &group.raw, offsets);
+    }
+
+    /// The vertex buffer of a slot, whole.
+    pub fn vertices(&self, slot: u32, buffer: &Buffer) {
+        self.raw.set_vertex_buffer(slot, &buffer.raw, 0, wgpu::WHOLE_SIZE);
+    }
+
+    /// The vertex buffer of a slot, from a byte offset on: how draws without a base vertex
+    /// reach meshes that share a buffer.
+    pub fn vertices_from(&self, slot: u32, buffer: &Buffer, offset: u64) {
+        self.raw.set_vertex_buffer(slot, &buffer.raw, offset, wgpu::WHOLE_SIZE);
+    }
+
+    /// The index buffer of the indexed draws that follow.
+    pub fn indices(&self, buffer: &Buffer, format: IndexFormat) {
+        self.raw.set_index_buffer(&buffer.raw, format.raw(), 0, wgpu::WHOLE_SIZE);
+    }
+
+    /// The index buffer of the indexed draws that follow, starting at a byte offset.
+    pub fn indices_from(&self, buffer: &Buffer, format: IndexFormat, offset: u64) {
+        self.raw.set_index_buffer(&buffer.raw, format.raw(), offset, wgpu::WHOLE_SIZE);
+    }
+
+    /// The part of the targets draws land in, in pixels from the top left. The whole target
+    /// until this is called.
+    pub fn viewport(&self, x: f32, y: f32, width: f32, height: f32) {
+        self.raw.set_viewport(x, y, width, height, 0.0, 1.0);
+    }
+
+    /// The part of the targets draws land in, with an explicit depth range `min_depth..max_depth`
+    /// (both in `0.0..=1.0`): useful for viewmodels, skyboxes or layered overlays.
+    pub fn viewport_depth(&self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
+        self.raw.set_viewport(x, y, width, height, min_depth, max_depth);
+    }
+
+    /// The reference value used by stencil comparisons and [StencilOp::Replace] writes.
+    pub fn set_stencil_reference(&self, reference: u32) {
+        self.raw.set_stencil_reference(reference);
+    }
+
+    /// The constant colour used by [BlendFactor::Constant] and [BlendFactor::OneMinusConstant].
+    pub fn set_blend_constant(&self, color: Vec4) {
+        self.raw.set_blend_constant(wgpu::Color::new(color.x as f64, color.y as f64, color.z as f64, color.w as f64));
+    }
+
+    /// The rectangle outside which nothing is drawn, in pixels from the top left. It must
+    /// lie inside the target.
+    pub fn scissor(&self, x: u32, y: u32, width: u32, height: u32) {
+        self.raw.set_scissor_rect(x, y, width, height);
+    }
+
+    /// Draws `vertices` vertices from the first, `instances` times.
+    pub fn draw(&self, vertices: u32, instances: u32) {
+        self.raw.draw(vertices, instances, 0, 0);
+    }
+
+    /// Draws `vertices` vertices starting at `first`, `instances` times.
+    pub fn draw_from(&self, first: u32, vertices: u32, instances: u32) {
+        self.raw.draw(vertices, instances, first, 0);
+    }
+
+    /// Draws `vertices` vertices from the first, `instances` times, the instances counted
+    /// from `first_instance` on: that is where a shader's `@builtin(instance_index)`
+    /// starts. Only where [Caps::indirect] says so ([Tier::High]).
+    pub fn draw_instances_from(&self, vertices: u32, first_instance: u32, instances: u32) {
+        self.raw.draw(vertices, instances, 0, first_instance);
+    }
+
+    /// Draws `indices` indices from the first, `instances` times.
+    pub fn draw_indexed(&self, indices: u32, instances: u32) {
+        self.raw.draw_indexed(indices, instances, 0, 0, 0);
+    }
+
+    /// Draws `indices` indices starting at the index `first`, `instances` times.
+    pub fn draw_indexed_from(&self, first: u32, indices: u32, instances: u32) {
+        self.raw.draw_indexed(indices, instances, first, 0, 0);
+    }
+
+    /// Draws `indices` indices starting at the index `first`, each counted from the vertex
+    /// `base_vertex` on, `instances` times: how meshes that share their buffers are drawn.
+    /// Only where [Caps::indirect] says so ([Tier::High]).
+    pub fn draw_indexed_at(&self, first: u32, indices: u32, base_vertex: i32, instances: u32) {
+        self.raw.draw_indexed(indices, instances, first, base_vertex, 0);
+    }
+
+    /// Draws `indices` indices from the first, `instances` times, the instances counted
+    /// from `first_instance` on: that is where a shader's `@builtin(instance_index)`
+    /// starts, and which instance a vertex buffer stepped by instance is first read for.
+    /// Only where [Caps::indirect] says so ([Tier::High]).
+    pub fn draw_indexed_instances_from(&self, indices: u32, first_instance: u32, instances: u32) {
+        self.raw.draw_indexed(indices, instances, 0, 0, first_instance);
+    }
+
+    /// Draws with numbers read from a [BufferKind::Indirect] buffer at `offset`: four of 32
+    /// bits, the count of vertices, the count of instances, the first vertex and the first
+    /// instance (which is 0). A compute shader can have written them. Only where
+    /// [Caps::indirect] says so.
+    pub fn draw_indirect(&self, buffer: &Buffer, offset: u64) {
+        self.raw.draw_indirect(&buffer.raw, offset);
+    }
+
+    /// An indexed draw with numbers read from a [BufferKind::Indirect] buffer at `offset`:
+    /// five of 32 bits, the count of indices, the count of instances, the first index, the
+    /// base vertex and the first instance (which is 0). Only where [Caps::indirect] says
+    /// so.
+    pub fn draw_indexed_indirect(&self, buffer: &Buffer, offset: u64) {
+        self.raw.draw_indexed_indirect(&buffer.raw, offset);
+    }
+
+    /// `count` indexed indirect draws whose arguments follow each other in `buffer` from
+    /// `offset`, five words each: in one call where [Caps::multi_draw], else one by one.
+    pub fn multi_draw_indexed_indirect(&self, buffer: &Buffer, offset: u64, count: u32) {
+        multi_draw(&self.raw, buffer, offset, count);
+    }
+
+    /// As many indexed indirect draws as the word at `count_offset` of `count_buffer` says,
+    /// at most `max_count`, their arguments as [RenderPass::multi_draw_indexed_indirect]
+    /// reads them. Only where [Caps::multi_draw_count].
+    pub fn multi_draw_indexed_indirect_count(&self, buffer: &Buffer, offset: u64, count_buffer: &Buffer, count_offset: u64, max_count: u32) {
+        multi_draw_count(&self.raw, buffer, offset, count_buffer, count_offset, max_count);
+    }
+
+    /// Ends the pass now, which dropping it does too.
+    pub fn end(&mut self) {
+        self.raw.end();
+    }
+
+    /// The wgpu pass itself. Not portable.
+    pub fn raw(&self) -> &wgpu::RenderPass {
+        &self.raw
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn multi_draw(pass: &wgpu::RenderPass, buffer: &Buffer, offset: u64, count: u32) {
+    pass.multi_draw_indexed_indirect(&buffer.raw, offset, count);
+}
+
+// the browser's WebGPU has no such call: the draws one by one
+#[cfg(arch = "wasm32")]
+fn multi_draw(pass: &wgpu::RenderPass, buffer: &Buffer, offset: u64, count: u32) {
+    for draw in 0..count {
+        pass.draw_indexed_indirect(&buffer.raw, offset + draw as u64 * 20);
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn multi_draw_count(pass: &wgpu::RenderPass, buffer: &Buffer, offset: u64, count_buffer: &Buffer, count_offset: u64, max_count: u32) {
+    pass.multi_draw_indexed_indirect_count(&buffer.raw, offset, &count_buffer.raw, count_offset, max_count);
+}
+
+#[cfg(arch = "wasm32")]
+fn multi_draw_count(_pass: &wgpu::RenderPass, _buffer: &Buffer, _offset: u64, _count_buffer: &Buffer, _count_offset: u64, _max_count: u32) {
+    panic("multi_draw_indexed_indirect_count: the browser has no such call");
+}

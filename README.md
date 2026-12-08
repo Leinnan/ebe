@@ -76,17 +76,17 @@ See [docs/language/](docs/language/README.md) for the full language reference, a
 
 **Requirements:** a C compiler driver for linking: `cc` on macOS and Linux, `clang` with the Visual Studio Build Tools on Windows (x86-64).
 
-Install a release (macOS and Linux on x86-64 and arm64, Windows on x86-64) into `~/.ebe/bin`; the script checks the download against the release's `SHA256SUMS`:
+Install the latest nightly (macOS and Linux on x86-64 and arm64, Windows on x86-64) into `~/.ebe`: the compiler, with the LLVM backend built in, and the [vendor packages](docs/packages-and-native.md#vendor-packages) that `{ vendor = true }` dependencies use. The script checks the download against the release's `SHA256SUMS`; run it again to update:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ebe-lang/ebe/main/install.sh | sh
+curl -fsSL https://ebe.mevlyshkin.com/install.sh | sh
 ```
 
 ```powershell
-irm https://raw.githubusercontent.com/ebe-lang/ebe/main/install.ps1 | iex
+irm https://ebe.mevlyshkin.com/install.ps1 | iex
 ```
 
-`EBE_VERSION=0.2.0` picks a version and `EBE_HOME` another directory. Release binaries generate code with Cranelift only. To build from source instead, with a Rust toolchain:
+`EBE_VERSION=nightly-2026-12-05` pins a nightly, `EBE_CHANNEL=stable` installs the latest tagged release, and `EBE_HOME` picks another directory (see [docs/distribution.md](docs/distribution.md)). To build from source instead, with a Rust toolchain:
 
 ```bash
 cargo install --path crates/ebe
@@ -105,8 +105,8 @@ cd hello && ebe run
 
 | Command | What it does |
 |---|---|
-| `ebe new <name> [--lib]` | Create a project (`ebe.toml`, `.gitignore`, `src/main.ebe`), or a library with a function and a test. `ebe init` makes the current directory one. |
-| `ebe add <dir or git address> [--tag/--branch/--rev] [--dir]` | Declare a dependency in `ebe.toml` and fetch it; `ebe update [names]` moves git dependencies on to their branch or tag, `ebe tree` shows them. |
+| `ebe new <name>` | Create a project. `ebe init` uses the current directory. Both support `--lib`, `--template <app\|lib>`, `--template-path`, and `--template-git`. See [project templates](docs/getting-started.md#project-templates). |
+| `ebe add <dir or git address> [--tag/--branch/--rev] [--dir]` | Declare a dependency in `ebe.toml` and pin Git sources in `ebe.lock`. `ebe update [names]` refreshes moving refs, and `ebe tree` shows the current pins. See [Git dependencies](docs/packages-and-native.md#git-dependencies). |
 | `ebe check` | Report errors and warnings without linking an executable. |
 | `ebe build` | Compile to `.ebe/build/<name>` with Cranelift. |
 | `ebe build --release --backend llvm` | Build with LLVM O3 when the compiler is installed with LLVM support. |
@@ -128,9 +128,9 @@ Working with a coding agent? [Use Ebe with your coding agent](docs/agents.md) co
 
 A project is a directory with an `ebe.toml` and a `src/` tree. Every directory under `src/` is a **package**; all files in a directory share one namespace, and items/fields are package-private unless marked `pub`.
 
-### Path dependencies
+### Dependencies
 
-Projects can import sibling or vendored packages by path in `ebe.toml`. Imports are explicit and non-transitive:
+Projects import sibling packages by path, packages from git repositories, and the packages that come with the compiler (everything under [`vendor/`](vendor/)) with `vendor = true`. Imports are explicit and non-transitive:
 
 ```toml
 [package]
@@ -138,16 +138,19 @@ name = "game"
 version = "0.1.0"
 
 [dependencies]
-raylib = { path = "vendor/raylib" }
+raylib = { vendor = true }
+geo = { path = "../geo" }
 ```
 
 ### Native C & Objective-C libraries (`[native]`)
 
-Any package can declare C (`.c`), C++ (`.cpp`) or Objective-C (`.m`) sources, headers, defines, flags, system libraries (by name or through `pkg-config`), and macOS frameworks directly in `ebe.toml` — with optional `[native.macos]`, `[native.linux]` and `[native.windows]` overrides. Ebe compiles them into cached static archives (`.a`, `.lib` on Windows) and only rebuilds when a source, header, or manifest option changes.
+Any package can declare C (`.c`), C++ (`.cpp`) or Objective-C (`.m`) sources, headers, defines, flags, system libraries (by name or through `pkg-config`), and macOS frameworks directly in `ebe.toml` — with optional `[native.macos]`, `[native.linux]`, `[native.windows]`, `[native.ios]` and `[native.android]` overrides. Ebe compiles them into cached static archives (`.a`, `.lib` on Windows) and only rebuilds when a source, header, or manifest option changes.
 
 `extern "C"` functions support passing and returning `#[copy]` structs **by value** using the platform C ABI. For a complete real-world example, see [`vendor/raylib/`](vendor/raylib/ebe.toml), which compiles raylib 6.2 from source and wraps it in idiomatic Ebe.
 
-C can call back into Ebe as well: a named function is passed wherever C expects a function pointer, and closures travel behind the usual `void *data`. [`vendor/libui/`](vendor/libui/README.md) builds a native GUI toolkit this way (AppKit on macOS, GTK 3 on Linux, Win32 on Windows), and [`examples/ledger/`](examples/ledger/src/main.ebe) is a small application written with it. [`vendor/imgui/`](vendor/imgui/README.md) binds Dear ImGui, a C++ library, through generated declarations, with backends on raylib and on GLFW; [`examples/explorer/`](examples/explorer/src/main.ebe) and [`examples/particles/`](examples/particles/src/main.ebe) use them. [`vendor/sdl3/`](vendor/sdl3/README.md) builds SDL 3 from source for macOS, Linux, Windows and the browser, with SDL_image, SDL_ttf, SDL_mixer and an ImGui backend beside it; [`examples/sketch/`](examples/sketch/src/main.ebe) uses all of them. [`vendor/box3d/`](vendor/box3d/README.md) builds the Box3D physics engine, whose callbacks take structs by value, and steps its worlds on a pool of Ebe threads; [`examples/physics/`](examples/physics/src/main.ebe) draws one with raylib.
+C can call back into Ebe as well: a named function is passed wherever C expects a function pointer, and closures travel behind the usual `void *data`. [`vendor/libui/`](vendor/libui/README.md) builds a native GUI toolkit this way (AppKit on macOS, GTK 3 on Linux, Win32 on Windows), and [`vendor/libui/examples/ledger/`](vendor/libui/examples/ledger/main.ebe) is a small application written with it. [`vendor/imgui/`](vendor/imgui/README.md) binds Dear ImGui, a C++ library, through generated declarations, with backends on raylib and on GLFW; [`vendor/imgui_glfw/examples/explorer/`](vendor/imgui_glfw/examples/explorer/main.ebe) and [`vendor/imgui_raylib/examples/particles/`](vendor/imgui_raylib/examples/particles/main.ebe) use them. [`vendor/sdl3/`](vendor/sdl3/README.md) builds SDL 3 from source for macOS, Linux, Windows and the browser, with SDL_image, SDL_ttf, SDL_mixer and an ImGui backend beside it; [`vendor/imgui_sdl3/examples/sketch/`](vendor/imgui_sdl3/examples/sketch/main.ebe) uses all of them. [`vendor/box3d/`](vendor/box3d/README.md) builds the Box3D physics engine, whose callbacks take structs by value, and steps its worlds on a pool of Ebe threads; [`vendor/box3d_raylib/examples/physics/`](vendor/box3d_raylib/examples/physics/main.ebe) draws one with raylib, and [`vendor/gamekit_sdl/examples/physics/`](vendor/gamekit_sdl/examples/physics/main.ebe) on SDL3 and OpenGL, with the packages a port moves to off raylib ([docs/porting-from-rust-bevy.md](docs/porting-from-rust-bevy.md#on-sdl3-and-opengl)). [`vendor/engine3d/`](vendor/engine3d/README.md) is a 3D runtime on raylib for games ported from engines such as Bevy (lighting with cascaded shadows, post-processing, instancing, particles, skinning, split screen); [`vendor/engine3d/examples/sled/`](vendor/engine3d/examples/sled/main.ebe) races sleds down a mountain with it and Box3D, on the desktop and in the browser. [`vendor/wgpu/`](vendor/wgpu/README.md) is WebGPU: wgpu, built from its Rust source, on the desktop and the browser's own in a page, under one API shaped like Rust's wgpu; [`vendor/wgpu_sdl3/examples/triangle/`](vendor/wgpu_sdl3/examples/triangle/main.ebe) draws with it in an SDL window. [`vendor/ebegine/`](vendor/ebegine/README.md) is a game engine on it and SDL 3 (a frame loop, input, sound, 2D, text, a game UI, lit meshes with shadows, post-processing) for the desktop and for browsers with WebGPU; [`vendor/ebegine/examples/sled/`](vendor/ebegine/examples/sled/main.ebe) is the sled race on it, and [docs/ebegine.md](docs/ebegine.md) says how a game moves to it from raylib. [`vendor/tracy/`](vendor/tracy/README.md) builds the Tracy profiler's client, so a program shows its zones, frames and plots in the Tracy GUI while it runs ([`vendor/tracy/examples/demo/`](vendor/tracy/examples/demo/main.ebe)). [`vendor/zstd/`](vendor/zstd/README.md) builds Zstandard compression from source ([`vendor/zstd/examples/squash/`](vendor/zstd/examples/squash/main.ebe)). [`vendor/lua/`](vendor/lua/README.md) embeds Lua 5.4, sandboxed, with closures and handles scripts call and Lua's errors kept out of Ebe's frames ([`vendor/lua/examples/quest/`](vendor/lua/examples/quest/main.ebe)). [`vendor/yarn/`](vendor/yarn/README.md) runs Yarn Spinner dialogues compiled ahead by Yarn Spinner's own compiler, with options, commands, functions, variables and markup ([`vendor/yarn/examples/village/`](vendor/yarn/examples/village/main.ebe)). [`vendor/i18n/`](vendor/i18n/README.md) reads translations from CSV tables, with `{name}` slots, plural forms and the system's language ([`vendor/i18n/examples/phrasebook/`](vendor/i18n/examples/phrasebook/main.ebe)). [`vendor/world/`](vendor/world/README.md) is an entity store after Bevy's ECS: entities with components of any types, queries, resources, messages, schedules, change detection and a hierarchy, with a registry that saves and loads by description; [`vendor/world_imgui/`](vendor/world_imgui/README.md) inspects one with Dear ImGui ([`vendor/world_imgui/examples/inspector/`](vendor/world_imgui/examples/inspector/main.ebe)), and [`vendor/netcode_world/`](vendor/netcode_world/README.md) replicates one to clients over `vendor/netcode`, with predicted and interpolated entities, typed messages and a host client ([`vendor/netcode_world/examples/arena/`](vendor/netcode_world/examples/arena/main.ebe)). [`vendor/mcp/`](vendor/mcp/README.md) lets agents drive a running program over the Model Context Protocol: tools with JSON Schemas made from `#[reflect]` types, served over streamable HTTP and run on the program's own thread, and a bridge for clients that start servers on standard input and output ([`vendor/mcp/examples/counter/`](vendor/mcp/examples/counter/main.ebe)).
+
+[Porting a game from Rust and Bevy](docs/porting-from-rust-bevy.md) maps Bevy, Avian, glam and serde onto these packages. It covers both the vendored ECS and plain structs with ordered system calls.
 
 ```toml
 [native]
@@ -180,6 +183,30 @@ Run `just build-extensions` from the repository root to build both extensions, o
 }
 ```
 
+Zed follows the target and features from the workspace’s most recent `ebe run`, `ebe build`, or
+`ebe bundle`. To pin Zed to a configuration, add this to the project’s `.zed/settings.json`
+and restart the language server:
+
+```json
+{
+  "lsp": {
+    "ebe": {
+      "settings": {
+        "configuration": {
+          "target": "ios-sim",
+          "features": ["editor"],
+          "noDefaultFeatures": true
+        }
+      }
+    }
+  }
+}
+```
+
+Omitted fields use the host target and manifest default features. Set `configuration` to
+`null` to resume following builds. From the project directory, `ebe lsp current` shows the
+workspace selection and `ebe lsp select` changes it without building.
+
 [`editors/vscode`](editors/vscode/) is a VS Code extension. Build it with `just build-vscode` and install it with `code --install-extension editors/vscode/ebe-0.1.0.vsix` (`ebe` must be on your `PATH`, or set `ebe.path`). Besides the language server it adds Run/Build/Check/Test commands and tasks, and a **Run test** lens above `#[test]` functions.
 
 Any other LSP-capable editor works by launching `ebe lsp` in the project directory. The language server provides live diagnostics, hover types/signatures, go-to-definition (including into `core/`), completion, signature help, document symbols, find references, rename, semantic tokens, and formatting.
@@ -201,7 +228,7 @@ Any other LSP-capable editor works by launching `ebe lsp` in the project directo
 - **Unsaved buffers stay in memory.** The language server analyses live editor buffers without touching disk; builds always compile on-disk files, and only on-disk results are persisted to `redb`.
 - **Native backends & sharded glue.** Each source file compiles to one object file; monomorphised generics and compiler-derived glue (`==`, hashing, formatting, `clone`, `drop`) are emitted into shard objects and linked with the system `cc` driver alongside any cached `[native]` archives.
 - **Core library in Ebe.** [`core/`](core/) is embedded in the compiler binary and checked like user code, on top of `libc` via `extern "C"`. A program is linked with the part of it that it uses.
-- **Every core.** Files are parsed, checked and compiled side by side, and `ebe build --timings` shows where the time of a command went.
+- **Every core.** Files are parsed, checked and compiled side by side. A build that takes a while shows what it is doing on one line of the terminal (`native   compiling C 87/364  sdl3: SDL_blit.c  12.4s`), and `ebe build --timings` shows where the time of a command went.
 
 ### Workspace layout
 
@@ -253,7 +280,13 @@ The Rust tests cover the parser, formatter, and cache; compile-and-run programs 
 
 ## Status and limits
 
-Programs build for the browser with `ebe build --target wasm32-emscripten` (see [Building for the browser](docs/packages-and-native.md#building-for-the-browser)). Programs carry debug information for lldb and gdb: lines and local variables, from both backends (none on Windows yet). Not implemented yet: user-defined macros, cross-compilation to other systems, ARM64 Windows, and pseudo-terminals (`term::Pty`) on Windows. See [current limits](docs/language/formatting-and-limits.md#current-limits) for current language details.
+Programs build for the browser with `ebe build --target wasm32-emscripten` (see [Building for the browser](docs/packages-and-native.md#building-for-the-browser)), and for iPhones and Android phones with `--target ios`, `ios-sim` and `android`, as plain programs or as apps that `ebe run` installs and starts (see [Building for iPhone and Android](docs/mobile.md)). Programs carry debug information for lldb and gdb: lines and local variables, from both backends (none on Windows yet). Not implemented yet: user-defined macros, cross-compilation between desktop systems, ARM64 Windows, and pseudo-terminals (`term::Pty`) on Windows. See [current limits](docs/language/formatting-and-limits.md#current-limits) for current language details.
+
+---
+
+## License
+
+Ebe is licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. The packages under [`vendor/`](vendor/) bundle third-party libraries that keep their own licences; each sits next to the code it covers.
 
 ---
 

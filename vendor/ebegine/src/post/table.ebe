@@ -1,0 +1,241 @@
+//! Colour tables: the colours of a finished picture looked up in a table a colourist made
+//! ([GradingTable]), as films are graded.
+//!
+//! A table holds, for colours spread evenly over the cube of display colours, the colour
+//! each becomes; colours between are mixed from the eight around them. Colourists make
+//! them in a grading tool and keep them as `.cube` files ([parse_cube]); a game's artists
+//! often paint them as a strip of slices over a screenshot ([GradingTable::from_strip]).
+//! [Post::set_grading_table] gives one to the post-processing, which looks the picture's
+//! colours up in it after the tone map, as much as [PostSettings::graded] says.
+//!
+//! ```ebe no_run
+//! # use core::fs;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::post;
+//! # use ebegine::shader::Library;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let mut library = Library::new();
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let mut settings = PostSettings::film();
+//! let table = post::parse_cube(fs::read_to_string("assets/dusk.cube")?.as_str())?;
+//! post.set_grading_table(app.gpu(), &table);
+//! settings.graded = 1.0;
+//! ```
+
+use core::math3d::Vec3;
+use ebegine::gpu::{Format, Gpu, Texture, TextureDesc};
+use ebegine::render;
+
+/// The most texels to a side a [GradingTable] has.
+pub const MOST_TABLE_SIZE: u32 = 64;
+
+/// A table of colours: for each of `size` x `size` x `size` display colours spread evenly
+/// from black to white, red fastest, then green, then blue, the colour it becomes.
+pub struct GradingTable {
+    /// How many colours to a side, 2 to [MOST_TABLE_SIZE].
+    pub size: u32,
+    /// The colours, `size` cubed of them, each part from 0 to 1.
+    pub colors: Vec<Vec3>,
+}
+
+impl GradingTable {
+    /// The table that leaves every colour as it is, of `size` colours to a side.
+    pub fn identity(size: u32) -> GradingTable {
+        let n = size.clamp(2, MOST_TABLE_SIZE);
+        let step = 1.0 / (n - 1) as f32;
+        let mut colors: Vec<Vec3> = Vec::with_capacity((n * n * n) as usize);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    colors.push(Vec3::new(r as f32 * step, g as f32 * step, b as f32 * step));
+                }
+            }
+        }
+        GradingTable { size: n, colors }
+    }
+
+    /// The table painted as a strip: `size` squares of `size` by `size` texels side by
+    /// side, the first for no blue and the last for all of it, red growing to the right
+    /// within each and green downwards, as the strips of 256 by 16 that many tools paint.
+    /// `rgba` is the strip's bytes, four a texel, rows from the top.
+    pub fn from_strip(width: u32, height: u32, rgba: [u8]) -> Result<GradingTable, String> {
+        let n = height;
+        if n < 2 || n > MOST_TABLE_SIZE || width != n * n {
+            return Err(format("a strip of a table is n squares of n by n texels side by side, not {} by {}", width, height));
+        }
+        if rgba.len() != (width * height * 4) as usize {
+            return Err(format("a strip of {} by {} texels is {} bytes, not {}", width, height, width * height * 4, rgba.len()));
+        }
+        let mut colors: Vec<Vec3> = Vec::with_capacity((n * n * n) as usize);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let at = ((g * width + b * n + r) * 4) as usize;
+                    colors.push(Vec3::new(rgba[at] as f32 / 255.0, rgba[at + 1] as f32 / 255.0, rgba[at + 2] as f32 / 255.0));
+                }
+            }
+        }
+        Ok(GradingTable { size: n, colors })
+    }
+
+    // the colour of the texel at `r`, `g`, `b`
+    fn texel(&self, r: u32, g: u32, b: u32) -> Vec3 {
+        let n = self.size;
+        self.colors[((b * n + g) * n + r) as usize]
+    }
+
+    /// What `color` (each part from 0 to 1) becomes: mixed from the eight colours of the
+    /// table around it.
+    pub fn look_up(&self, color: Vec3) -> Vec3 {
+        let last = (self.size - 1) as f32;
+        let at = Vec3::new(color.x.clamp(0.0, 1.0), color.y.clamp(0.0, 1.0), color.z.clamp(0.0, 1.0)) * last;
+        let (r0, g0, b0) = (at.x.floor().min(last - 1.0), at.y.floor().min(last - 1.0), at.z.floor().min(last - 1.0));
+        let (fr, fg, fb) = (at.x - r0, at.y - g0, at.z - b0);
+        let (r, g, b) = (r0 as u32, g0 as u32, b0 as u32);
+        let mix = |a: Vec3, c: Vec3, t: f32| -> Vec3 { a + (c - a) * t };
+        let low = mix(mix(self.texel(r, g, b), self.texel(r + 1, g, b), fr), mix(self.texel(r, g + 1, b), self.texel(r + 1, g + 1, b), fr), fg);
+        let high = mix(mix(self.texel(r, g, b + 1), self.texel(r + 1, g, b + 1), fr), mix(self.texel(r, g + 1, b + 1), self.texel(r + 1, g + 1, b + 1), fr), fg);
+        mix(low, high, fb)
+    }
+
+    // the table again over colours from 0 to 1 when its own were from `low` to `high`
+    fn over_whole(self, low: Vec3, high: Vec3) -> GradingTable {
+        if low == Vec3::ZERO && high == Vec3::ONE {
+            return self;
+        }
+        let n = self.size;
+        let step = 1.0 / (n - 1) as f32;
+        let mut colors: Vec<Vec3> = Vec::with_capacity(self.colors.len());
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let c = Vec3::new(r as f32 * step, g as f32 * step, b as f32 * step);
+                    let part = (c - low) / (high - low).max(Vec3::splat(0.000001));
+                    colors.push(self.look_up(part));
+                }
+            }
+        }
+        GradingTable { size: n, colors }
+    }
+}
+
+// the numbers of a line of a `.cube` file after its first word, `count` of them
+fn cube_numbers(words: [str], count: usize, line: usize) -> Result<Vec<f32>, String> {
+    if words.len() != count {
+        return Err(format("line {} of the table has {} numbers, not {}", line, words.len(), count));
+    }
+    let mut out: Vec<f32> = Vec::with_capacity(count);
+    for word in words.iter() {
+        match word.parse_float() {
+            Ok(v) => out.push(v as f32),
+            Err(_) => return Err(format("line {} of the table has {} where a number should be", line, word)),
+        }
+    }
+    Ok(out)
+}
+
+/// The table of a `.cube` file, as Resolve, Photoshop and the other grading tools write
+/// them: `LUT_3D_SIZE n`, then n cubed lines of red, green and blue, red fastest;
+/// `TITLE`, `DOMAIN_MIN` and `DOMAIN_MAX` where they are, and `#` before what is not
+/// read. A table over other colours than 0 to 1 is made one over 0 to 1. Tables of one
+// whether `word` starts with a capital letter, as the words of a .cube header do
+fn starts_upper(word: str) -> bool {
+    match word.chars().next() {
+        Some(c) => c.is_uppercase(),
+        None => false,
+    }
+}
+
+/// dimension (`LUT_1D_SIZE`) are not taken.
+pub fn parse_cube(text: str) -> Result<GradingTable, String> {
+    let mut size = 0u32;
+    let (mut low, mut high) = (Vec3::ZERO, Vec3::ONE);
+    let mut colors: Vec<Vec3> = Vec::new();
+    let mut number = 0usize;
+    for raw in text.lines() {
+        number += 1;
+        let line = match raw.split_once("#") {
+            Some((before, _)) => before.trim(),
+            None => raw.trim(),
+        };
+        if line.len() == 0 {
+            continue;
+        }
+        let words: Vec<str> = line.split_whitespace().collect();
+        let first = words[0];
+        if first == "TITLE" {
+            continue;
+        } else if first == "LUT_1D_SIZE" {
+            return Err(String::from("a table of one dimension is not taken: only LUT_3D_SIZE"));
+        } else if first == "LUT_3D_SIZE" {
+            let found = cube_numbers(words.as_slice()[1..], 1, number)?;
+            let n = found[0];
+            if n < 2.0 || n > MOST_TABLE_SIZE as f32 || n != n.floor() {
+                return Err(format("a table is 2 to {} colours to a side, not {}", MOST_TABLE_SIZE, n));
+            }
+            size = n as u32;
+        } else if first == "DOMAIN_MIN" {
+            let found = cube_numbers(words.as_slice()[1..], 3, number)?;
+            low = Vec3::new(found[0], found[1], found[2]);
+        } else if first == "DOMAIN_MAX" {
+            let found = cube_numbers(words.as_slice()[1..], 3, number)?;
+            high = Vec3::new(found[0], found[1], found[2]);
+        } else if starts_upper(first) {
+            // another word of the header, which this does not need
+            continue;
+        } else {
+            let found = cube_numbers(words.as_slice(), 3, number)?;
+            colors.push(Vec3::new(found[0].clamp(0.0, 1.0), found[1].clamp(0.0, 1.0), found[2].clamp(0.0, 1.0)));
+        }
+    }
+    if size == 0 {
+        return Err(String::from("the table does not say its size: no LUT_3D_SIZE"));
+    }
+    let want = (size * size * size) as usize;
+    if colors.len() != want {
+        return Err(format("a table of {} to a side has {} colours, not {}", size, want, colors.len()));
+    }
+    if high.x <= low.x || high.y <= low.y || high.z <= low.z {
+        return Err(String::from("the table's DOMAIN_MAX is not above its DOMAIN_MIN"));
+    }
+    Ok(GradingTable { size, colors }.over_whole(low, high))
+}
+
+// the half floats of a colour, four of them
+fn push_color(out: &mut Vec<u8>, c: Vec3) {
+    for v in [c.x, c.y, c.z, 1.0] {
+        let half = render::half_bits(v);
+        out.push((half & 0xff) as u8);
+        out.push((half >> 8) as u8);
+    }
+}
+
+/// The texture `table` is looked up in: a block of `size` cubed texels where `volume`,
+/// else its slices of blue side by side in one image `size` squared wide.
+pub fn table_texture(gpu: &Gpu, table: &GradingTable, volume: bool) -> Texture {
+    let n = table.size;
+    if volume {
+        let texture = gpu.texture(&TextureDesc { label: "grading table", ..TextureDesc::volume(n, n, n, Format::Rgba16Float) });
+        for b in 0..n {
+            let mut bytes: Vec<u8> = Vec::with_capacity((n * n * 8) as usize);
+            for g in 0..n {
+                for r in 0..n {
+                    push_color(&mut bytes, table.texel(r, g, b));
+                }
+            }
+            gpu.write_texture(&texture, b, 0, bytes.as_slice());
+        }
+        return texture;
+    }
+    let texture = gpu.texture(&TextureDesc { label: "grading table", ..TextureDesc::new(n * n, n, Format::Rgba16Float) });
+    let mut bytes: Vec<u8> = Vec::with_capacity((n * n * n * 8) as usize);
+    for g in 0..n {
+        for b in 0..n {
+            for r in 0..n {
+                push_color(&mut bytes, table.texel(r, g, b));
+            }
+        }
+    }
+    gpu.write_texture(&texture, 0, 0, bytes.as_slice());
+    texture
+}

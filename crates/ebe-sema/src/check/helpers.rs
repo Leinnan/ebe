@@ -669,7 +669,10 @@ impl<'a> Checker<'a> {
             return false;
         }
         match ty {
-            Ty::Adt(adt, _) => self.env.method(*adt, name).is_none() && !self.has_trait_method(ty, name),
+            Ty::Adt(adt, _) => {
+                self.env.method(*adt, name).is_none_or(|m| self.env.fn_sig(m).is_none())
+                    && !self.has_trait_method(ty, name)
+            }
             _ => self.bound_methods(ty, name).is_empty(),
         }
     }
@@ -744,6 +747,32 @@ impl<'a> Checker<'a> {
             BinOp::Div => ("Div", "div"),
             BinOp::Rem => ("Rem", "rem"),
             _ => return None,
+        })
+    }
+
+    /// The number type, `ty` itself or one an open literal can become, whose impl of the
+    /// operator trait `trait_name` takes a value of the struct or enum `other`.
+    pub(super) fn number_with_operator(&self, trait_name: &str, ty: &Ty, other: DefId) -> Option<Ty> {
+        use crate::infer::VarKind;
+        let candidates: Vec<Ty> = match (self.shallow(ty), self.infer.open_kind(ty)) {
+            (t @ (Ty::Int(_) | Ty::Float(_)), _) => vec![t],
+            (_, Some(VarKind::Float)) => vec![Ty::Float(FloatTy::F32), Ty::Float(FloatTy::F64)],
+            (_, Some(VarKind::Int)) => [
+                IntTy::I32, IntTy::I64, IntTy::U32, IntTy::U64, IntTy::Isize, IntTy::Usize, IntTy::I8, IntTy::I16, IntTy::U8, IntTy::U16,
+            ]
+            .into_iter()
+            .map(Ty::Int)
+            .collect(),
+            _ => return None,
+        };
+        let env = self.env;
+        let trait_id = self.resolver.core_type(trait_name)?;
+        let viewer = env.owner_of(self.file);
+        candidates.into_iter().find(|t| {
+            let Some(head) = crate::scope::head_key(t) else { return false };
+            env.impls_for(trait_id, &head, viewer)
+                .iter()
+                .any(|imp| matches!(imp.trait_ref.args.first(), Some(Ty::Adt(id, _)) if *id == other))
         })
     }
 

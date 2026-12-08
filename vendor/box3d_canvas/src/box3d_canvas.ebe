@@ -1,0 +1,151 @@
+//! Box3D on canvas. [CanvasDraw] is a `box3d::DebugDraw` that draws a physics world with
+//! canvas's immediate 3D: call `world.draw(&mut draw, &options)` between `canvas::begin_3d`
+//! and `canvas::end_3d` (or inside a camera that calls them), then [CanvasDraw::draw_labels]
+//! after it for the text. It draws what `box3d_raylib::RaylibDraw` drew, with the same
+//! segment counts.
+
+use box3d;
+use box3d::{AABB, DebugDraw, Shape, Transform, Vec3};
+use canvas;
+use core::math3d;
+use core::math3d::{Mat4, Vec2, Vec4};
+use gfx_core::{Color, Rect};
+
+/// A Box3D colour (`0xRRGGBB`), `alpha` opaque (0 to 1).
+pub fn color(rgb: u32, alpha: f32) -> Color {
+    let mut c = Color::hex(rgb & 0xFFFFFF);
+    c.a = (alpha.max(0.0).min(1.0) * 255.0) as u8;
+    c
+}
+
+fn v(p: Vec3) -> math3d::Vec3 {
+    p.to_math3d()
+}
+
+/// Where `point` lands in `viewport` (logical pixels) seen through `view_projection`;
+/// `None` behind the camera.
+pub fn world_to_screen(view_projection: Mat4, viewport: Rect, point: math3d::Vec3) -> Option<Vec2> {
+    let clip = view_projection.mul_vec4(Vec4::new(point.x, point.y, point.z, 1.0));
+    if clip.w <= 1.0e-6 {
+        return None;
+    }
+    let x = clip.x / clip.w;
+    let y = clip.y / clip.w;
+    Some(Vec2::new(viewport.x + (x + 1.0) * 0.5 * viewport.width, viewport.y + (1.0 - y) * 0.5 * viewport.height))
+}
+
+/// Draws a Box3D world with canvas. Solids are drawn see-through by Box3D's alpha with their
+/// outlines; the triangles of meshes and height fields are filled, shaded by how they face
+/// the light, with their edges on top. Text is collected while drawing and drawn by
+/// [CanvasDraw::draw_labels].
+pub struct CanvasDraw {
+    /// Where the camera is (edges are drawn a little toward it).
+    pub eye: math3d::Vec3,
+    /// The camera's view and projection, which place the text.
+    pub view_projection: Mat4,
+    /// The view the camera draws into, in logical pixels.
+    pub viewport: Rect,
+    /// How long the axes of a transform are drawn.
+    pub axis_length: f32,
+    /// How opaque the triangles of meshes and height fields are filled, 0 to 1; 0 draws only
+    /// their edges.
+    pub fill_alpha: f32,
+    /// Whether the edges of triangles are drawn.
+    pub triangle_edges: bool,
+    /// Where the light that shades triangles comes from: a unit vector toward it.
+    pub light: Vec3,
+    labels: Vec<(Vec2, String, Color)>,
+}
+
+impl CanvasDraw {
+    /// A drawer for the world seen from `eye` through `view_projection`, into `viewport`.
+    pub fn new(eye: math3d::Vec3, view_projection: Mat4, viewport: Rect) -> CanvasDraw {
+        CanvasDraw { eye, view_projection, viewport, axis_length: 0.3, fill_alpha: 0.85, triangle_edges: true, light: Vec3::new(0.4, 0.8, 0.45).normalize(), labels: Vec::new() }
+    }
+
+    /// Draws the text collected since the last call, in 2D (after `canvas::end_3d`).
+    pub fn draw_labels(&mut self) {
+        for (at, text, c) in self.labels.iter() {
+            canvas::draw_text(text.as_str(), at.x as i32, at.y as i32, 16, *c);
+        }
+        self.labels.clear();
+    }
+}
+
+impl DebugDraw for CanvasDraw {
+    fn segment(&mut self, p1: Vec3, p2: Vec3, c: u32) {
+        canvas::draw_line_3d(v(p1), v(p2), color(c, 1.0));
+    }
+
+    fn transform(&mut self, t: Transform) {
+        let o = v(t.p);
+        let l = self.axis_length;
+        canvas::draw_line_3d(o, v(t.apply(Vec3::new(l, 0.0, 0.0))), Color::rgb(230, 41, 55));
+        canvas::draw_line_3d(o, v(t.apply(Vec3::new(0.0, l, 0.0))), Color::rgb(0, 228, 48));
+        canvas::draw_line_3d(o, v(t.apply(Vec3::new(0.0, 0.0, l))), Color::rgb(0, 121, 241));
+    }
+
+    fn point(&mut self, p: Vec3, size: f32, c: u32) {
+        canvas::draw_sphere_ex(v(p), size * 0.005, 4, 6, color(c, 1.0));
+    }
+
+    fn sphere(&mut self, center: Vec3, radius: f32, c: u32, alpha: f32) {
+        canvas::draw_sphere_ex(v(center), radius, 10, 14, color(c, alpha * 0.5));
+        canvas::draw_sphere_wires(v(center), radius, 10, 14, color(c, 1.0));
+    }
+
+    fn capsule(&mut self, p1: Vec3, p2: Vec3, radius: f32, c: u32, alpha: f32) {
+        canvas::draw_capsule(v(p1), v(p2), radius, 8, 12, color(c, alpha * 0.5));
+        canvas::draw_capsule_wires(v(p1), v(p2), radius, 8, 12, color(c, 1.0));
+    }
+
+    fn bounds(&mut self, aabb: AABB, c: u32) {
+        canvas::draw_bounding_box(v(aabb.lower), v(aabb.upper), color(c, 1.0));
+    }
+
+    fn cuboid(&mut self, extents: Vec3, t: Transform, c: u32) {
+        let e = extents;
+        let mut p: Vec<math3d::Vec3> = Vec::with_capacity(8);
+        for i in 0..8 {
+            let x = if i & 1 == 0 { -e.x } else { e.x };
+            let y = if i & 2 == 0 { -e.y } else { e.y };
+            let z = if i & 4 == 0 { -e.z } else { e.z };
+            p.push(v(t.apply(Vec3::new(x, y, z))));
+        }
+        let edges: [(usize, usize); 12] = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+        let col = color(c, 1.0);
+        for (a, b) in edges {
+            canvas::draw_line_3d(p[a], p[b], col);
+        }
+    }
+
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, rgb: u32) {
+        if self.fill_alpha > 0.0 {
+            // lit from `light` on either side, never quite dark
+            let n = (b - a).cross(c - a).normalize();
+            let lit = 0.35 + 0.65 * n.dot(self.light).abs();
+            let base = color(rgb, self.fill_alpha);
+            let fill = Color::rgba((base.r as f32 * lit) as u8, (base.g as f32 * lit) as u8, (base.b as f32 * lit) as u8, base.a);
+            canvas::draw_triangle_3d(v(a), v(b), v(c), fill);
+        }
+        if self.triangle_edges {
+            // a little toward the camera, so the fill does not hide the edges in places
+            let eye = Vec3::from_math3d(self.eye);
+            let (ea, eb, ec) = (a + (eye - a) * 0.002, b + (eye - b) * 0.002, c + (eye - c) * 0.002);
+            let edge = color(rgb, 1.0);
+            canvas::draw_line_3d(v(ea), v(eb), edge);
+            canvas::draw_line_3d(v(eb), v(ec), edge);
+            canvas::draw_line_3d(v(ec), v(ea), edge);
+        }
+    }
+
+    fn text(&mut self, p: Vec3, text: str, c: u32) {
+        if let Some(at) = world_to_screen(self.view_projection, self.viewport, v(p)) {
+            self.labels.push((at, text.to_string(), color(c, 1.0)));
+        }
+    }
+
+    fn shape(&mut self, shape: Shape, t: Transform, c: u32, bounds: AABB) {
+        box3d::draw_shape(self, shape, t, c, bounds);
+    }
+}

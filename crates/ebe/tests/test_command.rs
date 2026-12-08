@@ -215,7 +215,116 @@ fn doc_examples_run_as_tests() {
     assert!(!out.status.success());
     let errors = String::from_utf8_lossy(&out.stderr);
     assert!(errors.contains("mismatched types") && errors.contains("src/main.ebe:2:"), "{errors}");
-    // the project's own tests are not run by --doc, nor examples by a plain run
+    // a plain run runs the project's tests, then its examples, which this one stops
     let out = p.ebe(&["test"]);
+    assert!(!out.status.success());
     assert!(stdout(&out).contains("running 0 tests"), "{}", stdout(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("src/main.ebe:2:"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // an example names the package without a `use`, declares items, and uses `?`
+    std::fs::create_dir_all(p.root.join("src/geo")).unwrap();
+    std::fs::write(
+        p.root.join("src/geo/geo.ebe"),
+        "/// The middle of two numbers.\n///\n/// ```\n/// use demo::geo;\n///\n/// struct Pair { a: i32, b: i32 }\n///\n/// let p = Pair { a: 2, b: 4 };\n/// assert_eq(geo::middle(p.a, p.b)?, 3);\n/// ```\npub fn middle(a: i32, b: i32) -> Result<i32, str> { Ok((a + b) / 2) }\n",
+    )
+    .unwrap();
+    std::fs::write(p.root.join("src/main.ebe"), "/// ```\n/// use demo::geo;\n/// assert_eq(geo::middle(1, 3).unwrap(), 2);\n/// ```\nfn main() {}\n").unwrap();
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    assert!(text.contains("test geo::doc_geo_line_3 ... ok") && text.contains("test doc_main_line_1 ... ok"), "{text}");
+
+    // `// =>` checks a value as `{:?}` shows it, and `// Output:` what the example prints
+    std::fs::remove_dir_all(p.root.join("src/geo")).unwrap();
+    let checked = "/// ```\n/// double(2)          // => 4\n/// let s = \"a\\\"b\"; // => \"a\\\"b\"\n/// println(\"{}\", double(3));\n/// // Output:\n/// // 6\n/// ```\nfn double(x: i32) -> i32 { x * 2 }\n\nfn main() {}\n";
+    std::fs::write(p.root.join("src/main.ebe"), checked).unwrap();
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("test doc_main_line_1 ... ok"), "{}", stdout(&out));
+    std::fs::write(p.root.join("src/main.ebe"), checked.replace("// => 4", "// => 5").replace("// // 6", "// // 7")).unwrap();
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(!out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("left: \"4\"") && text.contains("right: \"5\"") && text.contains("the value at src/main.ebe:2"), "{text}");
+    std::fs::write(p.root.join("src/main.ebe"), checked.replace("// // 6", "// // 7")).unwrap();
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(!out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("printed other lines than its `// Output:` comment says") && text.contains("    7\n  printed:\n    6"), "{text}");
+
+    // a plain run runs the examples after the tests, unless its filters pick none of them
+    std::fs::write(p.root.join("src/main.ebe"), format!("{checked}\n#[test]\nfn an_ordinary_test() {{}}\n")).unwrap();
+    let out = p.ebe(&["test"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    let (tests, examples) = text.split_once("The examples in doc comments:\n").expect(&text);
+    assert!(tests.contains("test an_ordinary_test ... ok") && !tests.contains("doc_main"), "{text}");
+    assert!(examples.contains("test doc_main_line_1 ... ok") && !examples.contains("an_ordinary_test ... ok"), "{text}");
+    let out = p.ebe(&["test", "ordinary"]);
+    assert!(out.status.success() && !stdout(&out).contains("doc comments"), "{}", stdout(&out));
+}
+
+#[test]
+fn examples_run_build_and_are_tested() {
+    let p = Project::new("examples");
+    std::fs::create_dir_all(p.root.join("src/geo")).unwrap();
+    std::fs::create_dir_all(p.root.join("examples/shelf/assets")).unwrap();
+    std::fs::create_dir_all(p.root.join("examples/shelf/count")).unwrap();
+    std::fs::write(p.root.join("src/geo/geo.ebe"), "pub fn middle(a: i32, b: i32) -> i32 { (a + b) / 2 }\n").unwrap();
+    // an example of a file, which says what it prints
+    std::fs::write(
+        p.root.join("examples/hello.ebe"),
+        "use demo::geo;\n\nfn main() {\n    println(\"{}\", geo::middle(2, 4));\n}\n\n// Output:\n// 3\n",
+    )
+    .unwrap();
+    // one of a directory, which reads its own assets, and has a second program
+    std::fs::write(p.root.join("examples/shelf/assets/books.txt"), "7\n").unwrap();
+    std::fs::write(
+        p.root.join("examples/shelf/main.ebe"),
+        "use core::fs;\n\nfn main() {\n    println(\"{} books\", fs::read_to_string(\"assets/books.txt\").unwrap().trim());\n}\n",
+    )
+    .unwrap();
+    std::fs::write(p.root.join("examples/shelf/count/count.ebe"), "fn main() {\n    println(\"counting\");\n}\n").unwrap();
+    let manifest = std::fs::read_to_string(p.root.join("ebe.toml")).unwrap();
+    std::fs::write(p.root.join("ebe.toml"), format!("{manifest}\n[example.shelf-count]\npackage = \"shelf/count\"\n")).unwrap();
+
+    let out = p.ebe(&["run", "--example", "hello"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\n");
+    // a directory example runs in its directory
+    let out = p.ebe(&["run", "--example", "shelf"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7 books\n", "{}", String::from_utf8_lossy(&out.stderr));
+    let out = p.ebe(&["run", "--example", "shelf-count"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "counting\n", "{}", String::from_utf8_lossy(&out.stderr));
+    let out = p.ebe(&["run", "--example", "nope"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("this package has no example `nope`; its examples are `hello`, `shelf`, `shelf-count`"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = p.ebe(&["build", "--examples"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(p.root.join(".ebe/build/examples").join(format!("shelf-count{}", std::env::consts::EXE_SUFFIX)).is_file());
+
+    // `ebe test` builds them all and runs the ones that say what they print
+    let out = p.ebe(&["test"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    assert!(text.contains("The examples:\nrunning 1 test\ntest examples::hello ... ok"), "{text}");
+    std::fs::write(
+        p.root.join("examples/hello.ebe"),
+        "use demo::geo;\n\nfn main() {\n    println(\"{}\", geo::middle(2, 4));\n}\n\n// Output:\n// 4\n",
+    )
+    .unwrap();
+    let out = p.ebe(&["test"]);
+    assert!(!out.status.success());
+    assert!(stdout(&out).contains("note: test printed other lines than its `// Output:` comment says\n  expected:\n    4\n  printed:\n    3"), "{}", stdout(&out));
+    // and one that does not build fails the run
+    std::fs::write(p.root.join("examples/hello.ebe"), "fn main() {\n    let x: i32 = \"no\";\n}\n").unwrap();
+    let out = p.ebe(&["test"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).replace('\\', "/").contains("examples/hello.ebe:2"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // `ebe fmt` formats them with the package
+    std::fs::write(p.root.join("examples/hello.ebe"), "fn main()   {\n}\n").unwrap();
+    let out = p.ebe(&["fmt", "--check"]);
+    assert!(stdout(&out).replace('\\', "/").contains("would reformat examples/hello.ebe"), "{}", stdout(&out));
 }

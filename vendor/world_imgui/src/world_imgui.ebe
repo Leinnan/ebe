@@ -1,0 +1,249 @@
+//! An inspector over a `world::World`, drawn with Dear ImGui: the world's entities on the
+//! left, as a tree of parents and children named by their `world::Name`s, and on the right
+//! the components of the one picked, each as `imgui::inspect` shows a `#[reflect]` value,
+//! editable. Components of types the world has not registered (`World::register`) are
+//! listed by name only. Registered resources (`World::register_resource`) open under their
+//! own header.
+//!
+//! Changing a component or a resource through the inspector marks it changed, as writing
+//! through a `world::Mut` does, so the systems that watch for changes see it.
+//!
+//! ```text
+//! let mut inspector = Inspector::new();
+//! // each frame, between the backend's new frame and its render:
+//! inspector.draw("World", &mut world);
+//! ```
+//!
+//! The package draws no frames itself: it goes with whichever ImGui backend the program
+//! has, such as `ebegine_imgui`.
+
+use imgui;
+use imgui::TextFilter;
+use world::{ChildOf, Children, Entity, Name, World};
+
+/// What the inspector remembers between frames: which entity is picked and the filter.
+pub struct Inspector {
+    selected: Option<Entity>,
+    filter: TextFilter,
+    /// The ancestors of an entity picked by [Inspector::select], to open on the next frame.
+    reveal: Vec<Entity>,
+}
+
+impl Inspector {
+    /// An inspector with nothing picked.
+    pub fn new() -> Inspector {
+        Inspector { selected: None, filter: TextFilter::new(), reveal: Vec::new() }
+    }
+
+    /// The entity picked, if it is still alive in the world last drawn.
+    pub fn selected(&self) -> Option<Entity> {
+        self.selected
+    }
+
+    /// Pick an entity, or none. The tree opens down to it on the next frame it is drawn.
+    pub fn select(&mut self, entity: Option<Entity>) {
+        self.selected = entity;
+        self.reveal.clear();
+        if let Some(e) = entity {
+            self.reveal.push(e);
+        }
+    }
+
+    /// Draw the inspector as a window titled `title`, and the changes made in it; true when
+    /// something was changed or despawned.
+    pub fn draw(&mut self, title: str, world: &mut World) -> bool {
+        imgui::set_next_window_size(imgui::vec2(640.0, 420.0), imgui::COND_FIRST_USE_EVER);
+        let mut changed = false;
+        if imgui::begin(title) {
+            changed = self.contents(world);
+        }
+        imgui::end();
+        changed
+    }
+
+    /// Draw the inspector into the window or child region that is open: for a program that
+    /// puts it in a window of its own.
+    pub fn contents(&mut self, world: &mut World) -> bool {
+        if let Some(e) = self.selected {
+            if !world.is_alive(e) {
+                self.selected = None;
+            }
+        }
+        self.filter.draw_with_hint("##entities", "filter entities");
+        let room = imgui::content_region_avail();
+        let list_width = (room.x * 0.4).max(120.0);
+        imgui::begin_child_ex("entities", imgui::vec2(list_width, 0.0), imgui::CHILD_FLAGS_BORDERS | imgui::CHILD_FLAGS_RESIZE_X, 0);
+        self.entity_list(world);
+        imgui::end_child();
+        imgui::same_line();
+        let mut changed = false;
+        imgui::begin_child("components", imgui::vec2(0.0, 0.0));
+        match self.selected {
+            Some(e) => changed = self.components(world, e),
+            None => imgui::text_disabled("pick an entity"),
+        }
+        if resources(world) {
+            changed = true;
+        }
+        storage(world);
+        imgui::end_child();
+        changed
+    }
+
+    fn entity_list(&mut self, world: &World) {
+        imgui::text_disabled(format("{} entities", world.len()).as_str());
+        let all = world.entities();
+        if self.filter.is_active() {
+            // a flat list of those whose labels pass
+            for e in &all {
+                let text = label(world, *e);
+                if self.filter.pass(text.as_str()) {
+                    if imgui::selectable(text.as_str(), self.selected == Some(*e)) {
+                        self.selected = Some(*e);
+                    }
+                }
+            }
+            return;
+        }
+        if self.reveal.len() == 1 {
+            let picked = self.reveal[0];
+            let mut up = world.parent(picked);
+            while let Some(at) = up {
+                self.reveal.push(at);
+                up = world.parent(at);
+            }
+        }
+        for e in &all {
+            if !world.has::<ChildOf>(*e) {
+                self.entity_node(world, *e);
+            }
+        }
+        self.reveal.clear();
+    }
+
+    fn entity_node(&mut self, world: &World, e: Entity) {
+        let children = world.children(e);
+        let mut flags = imgui::TREE_NODE_FLAGS_OPEN_ON_ARROW | imgui::TREE_NODE_FLAGS_SPAN_AVAIL_WIDTH;
+        if children.len() == 0 {
+            flags = flags | imgui::TREE_NODE_FLAGS_LEAF | imgui::TREE_NODE_FLAGS_NO_TREE_PUSH_ON_OPEN;
+        }
+        if self.selected == Some(e) {
+            flags = flags | imgui::TREE_NODE_FLAGS_SELECTED;
+        }
+        if self.reveal.len() > 1 && self.reveal.as_slice()[1..self.reveal.len()].contains(&e) {
+            imgui::set_next_item_open(true, 0);
+        }
+        let id = format("{}", e);
+        let open = imgui::tree_node_with_id(id.as_str(), flags, label(world, e).as_str());
+        if imgui::is_item_clicked() && !imgui::is_item_toggled_open() {
+            self.selected = Some(e);
+        }
+        if self.reveal.len() > 0 && self.reveal[0] == e {
+            imgui::set_scroll_here_y(0.5);
+        }
+        if open && children.len() > 0 {
+            for child in children {
+                self.entity_node(world, child);
+            }
+            imgui::tree_pop();
+        }
+    }
+
+    fn components(&mut self, world: &mut World, e: Entity) -> bool {
+        imgui::text(label(world, e).as_str());
+        imgui::same_line();
+        if imgui::small_button("despawn") {
+            world.despawn(e);
+            self.selected = None;
+            return true;
+        }
+        let mut changed = false;
+        let mut hidden: Vec<str> = Vec::new();
+        for id in &world.component_ids(e) {
+            let name = match world.registration(*id) {
+                Some(registration) => registration.name(),
+                None => {
+                    hidden.push(world.component_type_name(*id).unwrap_or("?"));
+                    continue;
+                }
+            };
+            if *id == type_id::<ChildOf>() || *id == type_id::<Children>() {
+                world.with_reflected(e, *id, |value| { imgui::inspect_ref(name, value); });
+            } else {
+                let modified = &mut changed;
+                world.edit_reflected(e, *id, |value| -> bool {
+                    let edited = imgui::inspect(name, value);
+                    *modified = *modified || edited;
+                    edited
+                });
+            }
+        }
+        if hidden.len() > 0 {
+            hidden.sort();
+            imgui::separator_text("not registered");
+            for name in &hidden {
+                imgui::text_disabled(*name);
+            }
+        }
+        changed
+    }
+}
+
+/// How an entity is listed: its name and its number, or its number.
+pub fn label(world: &World, e: Entity) -> String {
+    world.with_component::<Name, String>(e, |name: &Name| -> String {
+        format("{} ({})", name, e)
+    }).unwrap_or_else(|| format("{}", e))
+}
+
+fn resources(world: &mut World) -> bool {
+    if world.resource_registrations().len() == 0 {
+        return false;
+    }
+    if !imgui::collapsing_header("resources", 0) {
+        return false;
+    }
+    let mut changed = false;
+    let mut at = 0;
+    while at < world.resource_registrations().len() {
+        let info = world.resource_registrations()[at].info();
+        let (id, name) = (info.id, info.name);
+        at += 1;
+        match world.reflect_resource_mut(id) {
+            Some(value) => {
+                if imgui::inspect(name, value) {
+                    world.mark_resource_changed(id);
+                    changed = true;
+                }
+            }
+            None => imgui::text_disabled(format("{}: none", name).as_str()),
+        }
+    }
+    changed
+}
+
+/// The tables, groups and observers of the world, from [World::stats].
+fn storage(world: &World) {
+    if !imgui::collapsing_header("storage", 0) {
+        return;
+    }
+    let stats = world.stats();
+    imgui::text(format("{} entities, {} tables, {} KiB", stats.entities, stats.tables.len(), (stats.bytes + 1023) / 1024).as_str());
+    imgui::text_disabled(format("{} resources, {} observers, {} hooked types, {} relationships, {} deferred", stats.resources, stats.observers, stats.hooked_types, stats.relationships, stats.deferred).as_str());
+    for group in &stats.groups {
+        imgui::text_disabled(format("group ({}): {} entities", ", ".join(group._0.as_slice()), group._1).as_str());
+    }
+    for table in &stats.tables {
+        let mut marks = String::new();
+        if table.grouped {
+            marks.push_str(" grouped");
+        }
+        if table.hooked {
+            marks.push_str(" hooked");
+        }
+        if table.relationship {
+            marks.push_str(" relationship");
+        }
+        imgui::text(format("{}: {} ({} B){}", table.name, table.len, table.bytes, marks).as_str());
+    }
+}

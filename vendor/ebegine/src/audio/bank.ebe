@@ -1,0 +1,115 @@
+//! Named sound cues with shuffled variations and shared playback settings.
+
+use core::math3d::Vec3;
+use core::rand::Rng;
+
+/// Playback defaults shared by all variations of a cue.
+#[copy]
+pub struct CueOptions {
+    /// Output bus for cue playings.
+    pub bus: Bus,
+    /// Volume multiplier.
+    pub volume: f32,
+    /// Random pitch spread around the recording's pitch.
+    pub pitch_jitter: f32,
+    /// Optional distance falloff override for positional cue playings.
+    pub falloff: Option<Falloff>,
+    /// Reuse a cue's first playing until the next mixer update.
+    pub once_a_frame: bool,
+}
+
+impl CueOptions {
+    /// Full volume on the effects bus with the mixer's falloff.
+    pub fn new() -> CueOptions {
+        CueOptions { bus: Bus::Effects, volume: 1.0, pitch_jitter: 0.0, falloff: None, once_a_frame: false }
+    }
+}
+
+struct SoundCue {
+    options: CueOptions,
+    variations: Vec<SoundId>,
+    remaining: usize,
+    last: Option<usize>,
+    frame: Option<u64>,
+    voice: VoiceId,
+}
+
+/// A named set of cues. Load the variations into the same mixer you play the bank through.
+pub struct SoundBank {
+    cues: Map<String, SoundCue>,
+    rng: Rng,
+}
+
+impl SoundBank {
+    /// An empty bank with a random shuffle seed.
+    pub fn new() -> SoundBank {
+        SoundBank { cues: Map::new(), rng: Rng::from_entropy() }
+    }
+
+    /// An empty bank with repeatable shuffles.
+    pub fn with_seed(seed: u64) -> SoundBank {
+        SoundBank { cues: Map::new(), rng: Rng::new(seed) }
+    }
+
+    /// Adds a cue or changes its options while keeping its variations.
+    pub fn add_cue(&mut self, name: str, options: CueOptions) {
+        if let Some(cue) = self.cues.get_mut(&String::from(name)) {
+            cue.options = options;
+        } else {
+            self.cues.insert(String::from(name), SoundCue {
+                options, variations: Vec::new(), remaining: 0, last: None, frame: None, voice: VoiceId::none(),
+            });
+        }
+    }
+
+    /// Adds a variation, returning false for an unknown cue or duplicate sound.
+    pub fn add_variation(&mut self, name: str, sound: SoundId) -> bool {
+        let Some(cue) = self.cues.get_mut(&String::from(name)) else { return false };
+        if cue.variations.iter().any(|id| id.index == sound.index) {
+            return false;
+        }
+        cue.variations.push(sound);
+        cue.remaining = 0;
+        true
+    }
+
+    /// Plays the next variation. Unknown and empty cues return [VoiceId::none].
+    pub fn play(&mut self, mixer: &mut Mixer, name: str) -> VoiceId {
+        self.play_cue(mixer, name, None)
+    }
+
+    /// Plays the next variation at a world-space position.
+    pub fn play_at(&mut self, mixer: &mut Mixer, name: str, position: Vec3) -> VoiceId {
+        self.play_cue(mixer, name, Some(position))
+    }
+
+    fn play_cue(&mut self, mixer: &mut Mixer, name: str, position: Option<Vec3>) -> VoiceId {
+        let Some(cue) = self.cues.get_mut(&String::from(name)) else { return VoiceId::none() };
+        if cue.variations.is_empty() {
+            return VoiceId::none();
+        }
+        let frame = mixer.frame_index();
+        if cue.options.once_a_frame && cue.frame == Some(frame) {
+            return cue.voice;
+        }
+        if cue.remaining == 0 {
+            self.rng.shuffle(cue.variations.as_mut_slice());
+            cue.remaining = cue.variations.len();
+            // The previous round's last sound must not be the new round's first.
+            if cue.remaining > 1 && cue.last == Some(cue.variations[cue.remaining - 1].index) {
+                let other = self.rng.index(cue.remaining - 1);
+                cue.variations.swap(other, cue.remaining - 1);
+            }
+        }
+        cue.remaining -= 1;
+        let sound = cue.variations[cue.remaining];
+        let play = Play { position, ..Play::new().volume(cue.options.volume).pitch(1.0, cue.options.pitch_jitter) };
+        let voice = mixer.play_routed(sound, play, Some(cue.options.bus), cue.options.falloff);
+        if !voice.is_none() {
+            cue.last = Some(sound.index);
+            cue.frame = Some(frame);
+            cue.voice = voice;
+        }
+        voice
+    }
+}

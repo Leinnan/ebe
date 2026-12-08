@@ -1,0 +1,1613 @@
+//! Many sprites in a 2D world, drawn as instances: thousands of actors, projectiles and
+//! effects a frame, each with its own place, depth, turn, size, part of a texture, colour,
+//! tag and four numbers of its own, in materials written in WGSL.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec2;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::gpu::{ColorAttachment, Filter, PassDesc};
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let hero_texture = app.gpu().texture_from_rgba("hero", 1, 1, [255u8, 200, 100, 255].as_slice(), true, false);
+//! # let player = Vec2::new(100.0, 40.0);
+//! let mut scene = Scene2d::new(app.gpu(), app.format(), 1)?;
+//! let hero = scene.texture(hero_texture.view(), Filter::Nearest, false);
+//! // each frame:
+//! let view = View2d::fixed_height(player, 660.0);
+//! scene.begin(app.gpu(), frame.width(), frame.height(), view, frame.time as f32);
+//! scene.add(Sprite::new(hero, player, Vec2::new(48.0, 48.0)).at_z(2.0).anchored(Vec2::new(0.5, 1.0)));
+//! {
+//!     let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::keep(frame.view())].as_slice()));
+//!     scene.draw(app.gpu(), &pass);
+//! }
+//! ```
+//!
+//! [ebegine::draw2d] builds four vertices of each quad on the CPU every frame; a scene
+//! sends one record of 96 bytes for each sprite and the GPU makes the quad. Sprites are
+//! drawn in the order of their `z`, those of one `z` in the order they were added, except
+//! that sprites of the same `z` are grouped by material and texture so that each group is
+//! one draw call; [Scene2d::set_y_sort] orders them by height instead, the lower in front.
+//! There is no depth buffer: what is drawn later covers what was drawn before.
+//!
+//! The world is seen through a [View2d]: a point of the world at the middle of the target,
+//! how many units of the world the target is high, a turn, and which way `y` goes.
+//! [View2d::fixed_height] is Bevy's orthographic camera with a fixed vertical size (`y`
+//! up); [View2d::pixels] puts the world's units on the target's pixels, `y` down, as
+//! [ebegine::draw2d] does.
+//!
+//! Beside sprites a scene draws [Shape2d]s and [Mesh2d]s (trails, beams, the ground) and
+//! text ([Scene2d::add_text]) in the same order of depth, and a [WorldTarget] draws the world
+//! at a fraction of the window's size, with several samples a pixel, under an interface at
+//! full size.
+//!
+//! # Materials
+//!
+//! Without a material of its own a sprite is its texture multiplied by its colour, blended
+//! by alpha ([Scene2d::plain] gives the others). A kind of material is a module of a
+//! [shader::Library] with either or both of
+//!
+//! ```wgsl
+//! fn vertex2d(v: SpriteVertex) -> SpriteVertex {
+//!     var out = v;
+//!     out.local.y *= 1.0 + 0.05 * sin(frame2d.time * 6.0 + v.custom.x);
+//!     return out;
+//! }
+//! fn fragment2d(in: Sprite2d) -> vec4f {
+//!     return in.texel * in.color * params.tint;
+//! }
+//! ```
+//!
+//! made with [Scene2d::kind] from a [KindDesc] that says which of them it has. The vertex
+//! stage changes a sprite's corners before they are placed in the world: `local` is the
+//! corner's place about the sprite's anchor in units of the world (`y` up in a view with
+//! `y` up), `corner` its place across the picture (0 to 1, from the top left), and it may
+//! change `uv`, `color`, `custom` and set `extra0` and `extra1`, which reach `fragment2d`.
+//! `Sprite2d` has `uv`, `corner`, `local`, `world` (the place in the world), `pixel` (on
+//! the target), `color`, `custom`, `tag`, `extra0`, `extra1` and `texel`, the sprite's
+//! texture at `uv`. `frame2d` has `time`, `size` (the target's, in pixels) and
+//! `world_per_pixel`; `sprite_texture` and `sprite_sampler` are the sprite's texture.
+//!
+//! A kind may declare `@group(2) @binding(0) var<uniform>` of a struct of its own, and
+//! after it textures of its own with their samplers at bindings 1 and 2, 3 and 4 and so on
+//! (a `texture_2d_array<f32>` where its [KindDesc] says [gpu::TextureKind::Array]). Each
+//! material made of the kind ([Scene2d::material]) has its own copy of the struct
+//! ([Scene2d::set_params]) and its own textures ([Scene2d::set_material_texture]); a kind
+//! has one blend mode, which may be [gpu::Blend::Custom].
+//!
+//! Colours are linear light: the target encodes them as sRGB when its format does, and the
+//! shader does when it does not, so a colour looks the same on either.
+
+use core::math3d::{Mat4, Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Address, Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorTarget, Compare, Cull, DepthState, Filter, Format, Gpu, IndexFormat, LayoutEntry, Pipeline, PipelineDesc, RenderPass, Sampler, SamplerDesc, StencilState, Texture, TextureDesc, TextureKind, TextureView, VertexAttr, ViewDesc, VertexFormat, VertexLayout};
+use ebegine::shader;
+use ebegine::shader::Library;
+use gfx_core;
+use gfx_core::{Color, Rect};
+
+/// The scene's shader: the module `sprite2d` of a library, which a material's module may
+/// `#import` for the names it declares.
+pub const SPRITE2D_WGSL: str = "
+struct Frame2d {
+    clip_from_world: mat4x4f,
+    size: vec2f,
+    time: f32,
+    // 1 when +y goes down the target
+    y_down: f32,
+    world_per_pixel: f32,
+    // 1 when the shader turns linear light into sRGB itself
+    encode: f32,
+    unused: vec2f,
+}
+@group(0) @binding(0) var<uniform> frame2d: Frame2d;
+@group(1) @binding(0) var sprite_texture: texture_2d<f32>;
+@group(1) @binding(1) var sprite_sampler: sampler;
+
+// A corner of a sprite, as a material's vertex stage gets and gives it.
+struct SpriteVertex {
+    local: vec2f,
+    corner: vec2f,
+    uv: vec2f,
+    color: vec4f,
+    custom: vec4f,
+    tag: u32,
+    position: vec2f,
+    z: f32,
+    axes: vec4f,
+    size: vec2f,
+    extra0: vec4f,
+    extra1: vec4f,
+}
+
+// A pixel of a sprite, as a material's fragment stage gets it.
+struct Sprite2d {
+    uv: vec2f,
+    corner: vec2f,
+    local: vec2f,
+    world: vec2f,
+    pixel: vec2f,
+    color: vec4f,
+    custom: vec4f,
+    extra0: vec4f,
+    extra1: vec4f,
+    tag: u32,
+    texel: vec4f,
+}
+
+#ifdef PLAIN_SPRITE
+struct Varyings2d {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+#else
+struct Varyings2d {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) corner: vec2f,
+    @location(2) local: vec2f,
+    @location(3) world: vec2f,
+    @location(4) color: vec4f,
+    @location(5) custom: vec4f,
+    @location(6) extra0: vec4f,
+    @location(7) extra1: vec4f,
+    @location(8) @interpolate(flat) tag: u32,
+}
+#endif
+
+// sRGB of linear light, for targets that do not encode it themselves.
+fn encode_srgb2d(linear: vec3f) -> vec3f {
+    let c = max(linear, vec3f(0.0));
+    let low = c * 12.92;
+    let high = 1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055;
+    return select(high, low, c <= vec3f(0.0031308));
+}
+
+@vertex fn vs(
+    @builtin(vertex_index) index: u32,
+    @location(0) position_z: vec3f,
+    @location(1) tag: u32,
+    @location(2) axes: vec4f,
+    @location(3) size_anchor: vec4f,
+    @location(4) uv_rect: vec4f,
+    @location(5) color: vec4f,
+    @location(6) custom: vec4f,
+) -> Varyings2d {
+    var corners = array<vec2f, 6>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
+    let corner = corners[index];
+    let up = select(1.0, -1.0, frame2d.y_down > 0.5);
+    var v: SpriteVertex;
+    v.local = vec2f((corner.x - size_anchor.z) * size_anchor.x, (size_anchor.w - corner.y) * size_anchor.y * up);
+    v.corner = corner;
+    v.uv = mix(uv_rect.xy, uv_rect.zw, corner);
+    v.color = color;
+    v.custom = custom;
+    v.tag = tag;
+    v.position = position_z.xy;
+    v.z = position_z.z;
+    v.axes = axes;
+    v.size = size_anchor.xy;
+    v.extra0 = vec4f(0.0);
+    v.extra1 = vec4f(0.0);
+    return place2d(v);
+}
+
+// A vertex of a mesh, placed by its draw's record as a sprite's corner is: its place is
+// `local` (times the record's size), its uv picks within the record's part of the texture,
+// its colour multiplies the record's, and its own four numbers start `extra1`.
+@vertex fn vs_mesh(
+    @location(0) position_z: vec3f,
+    @location(1) tag: u32,
+    @location(2) axes: vec4f,
+    @location(3) size_anchor: vec4f,
+    @location(4) uv_rect: vec4f,
+    @location(5) color: vec4f,
+    @location(6) custom: vec4f,
+    @location(7) at: vec2f,
+    @location(8) uv: vec2f,
+    @location(9) tint: vec4f,
+    @location(10) data: vec4f,
+) -> Varyings2d {
+    var v: SpriteVertex;
+    v.local = at * size_anchor.xy;
+    v.corner = uv;
+    v.uv = mix(uv_rect.xy, uv_rect.zw, uv);
+    v.color = color * tint;
+    v.custom = custom;
+    v.tag = tag;
+    v.position = position_z.xy;
+    v.z = position_z.z;
+    v.axes = axes;
+    v.size = size_anchor.xy;
+    v.extra0 = vec4f(0.0);
+    v.extra1 = data;
+    return place2d(v);
+}
+
+fn place2d(vertex: SpriteVertex) -> Varyings2d {
+    var v = vertex;
+#ifdef VERTEX2D
+    v = vertex2d(v);
+#endif
+    let world = v.position + v.axes.xy * v.local.x + v.axes.zw * v.local.y;
+    var out: Varyings2d;
+    out.clip = frame2d.clip_from_world * vec4f(world, 0.0, 1.0);
+    out.uv = v.uv;
+    out.color = v.color;
+#ifndef PLAIN_SPRITE
+    out.corner = v.corner;
+    out.local = v.local;
+    out.world = world;
+    out.custom = v.custom;
+    out.extra0 = v.extra0;
+    out.extra1 = v.extra1;
+    out.tag = v.tag;
+#endif
+    return out;
+}
+
+@fragment fn fs(in: Varyings2d) -> @location(0) vec4f {
+    let texel = textureSample(sprite_texture, sprite_sampler, in.uv);
+#ifdef FRAGMENT2D
+    var s: Sprite2d;
+    s.uv = in.uv;
+    s.corner = in.corner;
+    s.local = in.local;
+    s.world = in.world;
+    s.pixel = in.clip.xy;
+    s.color = in.color;
+    s.custom = in.custom;
+    s.extra0 = in.extra0;
+    s.extra1 = in.extra1;
+    s.tag = in.tag;
+    s.texel = texel;
+    let color = fragment2d(s);
+#else
+    let color = texel * in.color;
+#endif
+#ifdef ENCODE_SRGB
+    return vec4f(encode_srgb2d(color.rgb), color.a);
+#else
+    return color;
+#endif
+}
+";
+
+/// What a scene could not make.
+pub enum Error {
+    /// The GPU refused a pipeline.
+    Gpu(gpu::Error),
+    /// A material's module is missing or does not compile.
+    Shader(shader::Error),
+}
+
+impl Error {
+    /// What went wrong.
+    pub fn message(&self) -> str {
+        match self {
+            Error::Gpu(error) => error.message(),
+            Error::Shader(error) => error.message(),
+        }
+    }
+}
+
+/// How the world is seen: the point `center` of the world is at the middle of the target,
+/// which is `height` units of the world high, turned by `rotation` radians.
+#[copy]
+pub struct View2d {
+    /// The point of the world at the middle of the target.
+    pub center: Vec2,
+    /// How many units of the world the target is high; its width follows from its shape.
+    pub height: f32,
+    /// The turn of the view: the world is seen turned the other way.
+    pub rotation: f32,
+    /// Whether `y` goes down the target, as in pixels, rather than up, as in Bevy.
+    pub y_down: bool,
+}
+
+impl View2d {
+    /// A view `height` units high about `center`, `y` up: Bevy's orthographic camera with
+    /// a fixed vertical size.
+    pub fn fixed_height(center: Vec2, height: f32) -> View2d {
+        View2d { center, height, rotation: 0.0, y_down: false }
+    }
+
+    /// The target's pixels as units, from its top left corner, `y` down.
+    pub fn pixels(width: u32, height: u32) -> View2d {
+        View2d { center: Vec2::new(width as f32 * 0.5, height as f32 * 0.5), height: height as f32, rotation: 0.0, y_down: true }
+    }
+
+    /// How many units of the world a pixel of a target `height` pixels high is.
+    pub fn world_per_pixel(self, height: u32) -> f32 {
+        let h = if height > 0 { height as f32 } else { 1.0 };
+        if self.height > 0.0 { self.height / h } else { 1.0 }
+    }
+
+    /// The matrix that takes the world to the clip space of a target of this size.
+    pub fn clip_from_world(self, width: u32, height: u32) -> Mat4 {
+        let s = self.world_per_pixel(height);
+        let w = if width > 0 { width as f32 } else { 1.0 };
+        let h = if height > 0 { height as f32 } else { 1.0 };
+        let a = 2.0 / (s * w);
+        let b = if self.y_down { -2.0 / (s * h) } else { 2.0 / (s * h) };
+        let (sin, cos) = (self.rotation.sin(), self.rotation.cos());
+        let (cx, cy) = (self.center.x, self.center.y);
+        Mat4::from_cols(Vec4::new(a * cos, -b * sin, 0.0, 0.0), Vec4::new(a * sin, b * cos, 0.0, 0.0), Vec4::new(0.0, 0.0, 1.0, 0.0), Vec4::new(-a * (cos * cx + sin * cy), -b * (cos * cy - sin * cx), 0.0, 1.0))
+    }
+
+    /// Where a point of the world is on a target of this size, in pixels from its top left.
+    pub fn to_screen(self, world: Vec2, width: u32, height: u32) -> Vec2 {
+        let s = self.world_per_pixel(height);
+        let d = world - self.center;
+        let (sin, cos) = (self.rotation.sin(), self.rotation.cos());
+        let r = Vec2::new(cos * d.x + sin * d.y, cos * d.y - sin * d.x);
+        let y = if self.y_down { r.y / s } else { -r.y / s };
+        Vec2::new(width as f32 * 0.5 + r.x / s, height as f32 * 0.5 + y)
+    }
+
+    /// The point of the world at a place on a target of this size, in pixels from its top
+    /// left: where the pointer is in the world.
+    pub fn to_world(self, screen: Vec2, width: u32, height: u32) -> Vec2 {
+        let s = self.world_per_pixel(height);
+        let rx = (screen.x - width as f32 * 0.5) * s;
+        let below = (screen.y - height as f32 * 0.5) * s;
+        let ry = if self.y_down { below } else { -below };
+        let (sin, cos) = (self.rotation.sin(), self.rotation.cos());
+        Vec2::new(self.center.x + cos * rx - sin * ry, self.center.y + sin * rx + cos * ry)
+    }
+
+    /// The part of the world a target of this size shows, as its lowest and highest
+    /// corners (of the box about it when the view is turned).
+    pub fn visible(self, width: u32, height: u32) -> (Vec2, Vec2) {
+        let s = self.world_per_pixel(height);
+        let half = Vec2::new(width as f32 * 0.5 * s, height as f32 * 0.5 * s);
+        let (sin, cos) = (self.rotation.sin().abs(), self.rotation.cos().abs());
+        let reach = Vec2::new(half.x * cos + half.y * sin, half.x * sin + half.y * cos);
+        (self.center - reach, self.center + reach)
+    }
+}
+
+/// A texture a scene draws sprites of ([Scene2d::texture]).
+#[copy]
+pub struct TextureId {
+    index: u32,
+}
+
+impl TextureId {
+    /// The texture of one white texel every scene has first ([Scene2d::white]).
+    pub fn white() -> TextureId {
+        TextureId { index: 0 }
+    }
+}
+
+/// A kind of material: its shader, pipeline and blend ([Scene2d::kind]).
+#[copy]
+pub struct KindId {
+    index: u32,
+}
+
+/// A material: a kind with its own parameters and textures ([Scene2d::material]).
+#[copy]
+pub struct MaterialId {
+    index: u32,
+}
+
+impl MaterialId {
+    /// The material every scene has first: the texture times the colour, blended by alpha.
+    pub fn plain() -> MaterialId {
+        MaterialId { index: 0 }
+    }
+}
+
+/// How [Scene2d] orders sprites before drawing (MonoGame `SpriteSortMode` parity).
+#[copy]
+pub enum SortMode {
+    /// Ascending `z`, grouping equal `z` by material and texture (the default).
+    BackToFront,
+    /// Descending `z`, grouping equal `z` by material and texture (pairs with depth testing).
+    FrontToBack,
+    /// Strict submission order with no sorting.
+    Deferred,
+    /// Group primarily by material and texture to minimise draw calls, breaking ties by `z`.
+    Texture,
+    /// Ascending `z`, then by screen height so lower sprites stand in front of higher ones.
+    YSort,
+}
+
+/// What [Scene2d::with_desc] makes: colour format, multisampling and optional depth/stencil
+/// target format so 2D sprites can participate in depth or stencil passes.
+#[copy]
+pub struct Scene2dDesc {
+    /// Format of the colour target.
+    pub format: Format,
+    /// Samples per texel (1, or 4 for MSAA).
+    pub samples: u32,
+    /// Optional depth or depth-stencil target format (`Format::Depth24Stencil8` for stencil
+    /// masking).
+    pub depth: Option<Format>,
+}
+
+impl Scene2dDesc {
+    /// One sample per texel, no depth or stencil target.
+    pub fn new(format: Format) -> Scene2dDesc {
+        Scene2dDesc { format, samples: 1, depth: None }
+    }
+
+    /// With a depth or depth-stencil target format.
+    pub fn with_depth(self, depth: Format) -> Scene2dDesc {
+        Scene2dDesc { depth: Some(depth), ..self }
+    }
+
+    /// With `samples` samples per texel.
+    pub fn with_samples(self, samples: u32) -> Scene2dDesc {
+        Scene2dDesc { samples, ..self }
+    }
+}
+
+/// What a kind of material is made of: see the package's notes.
+pub struct KindDesc {
+    /// The library module with `vertex2d` and/or `fragment2d`.
+    pub module: str,
+    /// Whether the module has `fn vertex2d(v: SpriteVertex) -> SpriteVertex`.
+    pub vertex: bool,
+    /// Whether the module has `fn fragment2d(in: Sprite2d) -> vec4f`.
+    pub fragment: bool,
+    /// The size in bytes of the module's uniform struct, 0 when it has none.
+    pub params_size: u64,
+    /// The kinds of the module's own textures, in the order of their bindings.
+    pub textures: [TextureKind],
+    /// How what is drawn mixes with what is there.
+    pub blend: Blend,
+    /// Optional depth/stencil state when the scene was made with a depth/stencil target.
+    pub depth: Option<DepthState>,
+    /// Stencil reference value bound for draws of this kind when stencil is active.
+    pub stencil_ref: u32,
+    /// Optional colour write mask ([gpu::ColorMask::ALL] by default; use `ColorMask::NONE`
+    /// when writing a stencil mask without colouring the target).
+    pub color_mask: u64,
+}
+
+impl KindDesc {
+    /// A kind of `module` with a fragment stage, no parameters, no textures of its own,
+    /// blended by alpha.
+    pub fn new(module: str) -> KindDesc {
+        KindDesc {
+            module,
+            vertex: false,
+            fragment: true,
+            params_size: 0,
+            textures: [].as_slice(),
+            blend: Blend::Alpha,
+            depth: None,
+            stencil_ref: 0,
+            color_mask: gpu::ColorMask::ALL,
+        }
+    }
+
+    /// Uses `depth` (including stencil rules) on a scene made with [Scene2dDesc::with_depth].
+    pub fn with_depth(self, depth: DepthState) -> KindDesc {
+        KindDesc { depth: Some(depth), ..self }
+    }
+
+    /// Sets the stencil reference value used when drawing this kind.
+    pub fn with_stencil_ref(self, reference: u32) -> KindDesc {
+        KindDesc { stencil_ref: reference, ..self }
+    }
+
+    /// Restricts which colour channels this kind writes ([gpu::ColorMask]).
+    pub fn with_color_mask(self, mask: u64) -> KindDesc {
+        KindDesc { color_mask: mask, ..self }
+    }
+}
+
+/// One sprite: where it is, how it is turned and sized, which part of which texture it
+/// shows and in what material. Made with [Sprite::new] and the methods that change one
+/// thing of it.
+#[copy]
+pub struct Sprite {
+    /// Which texture.
+    pub texture: TextureId,
+    /// Which material; the scene's plain material by alpha unless set.
+    pub material: MaterialId,
+    /// Where the anchor is in the world.
+    pub position: Vec2,
+    /// The depth: sprites of a higher `z` are drawn over those of a lower.
+    pub z: f32,
+    /// The size in units of the world, before `scale`.
+    pub size: Vec2,
+    /// The point of the picture at `position`: (0, 0) its top left corner, (1, 1) its
+    /// bottom right, (0.5, 1) its feet.
+    pub anchor: Vec2,
+    /// The turn about the anchor, in radians: anticlockwise when `y` is up, clockwise on
+    /// the screen when it is down.
+    pub rotation: f32,
+    /// How much bigger it is drawn than `size` each way; a negative one mirrors it.
+    pub scale: Vec2,
+    /// The part of the texture, from 0 to 1 across it.
+    pub uv: Rect,
+    /// Whether the picture is mirrored left to right.
+    pub flip_x: bool,
+    /// Whether the picture is mirrored top to bottom.
+    pub flip_y: bool,
+    /// The colour the texture is multiplied by, in linear light.
+    pub color: Vec4,
+    /// Bits a material reads as it likes (`in.tag`): a hit flash, a status, a seed.
+    pub tag: u32,
+    /// Four numbers a material reads as it likes (`in.custom`).
+    pub custom: Vec4,
+}
+
+impl Sprite {
+    /// The whole of `texture` over `size` units, its middle at `position`, at depth 0, in
+    /// white, in the plain material.
+    pub fn new(texture: TextureId, position: Vec2, size: Vec2) -> Sprite {
+        Sprite {
+            texture,
+            material: MaterialId { index: 0 },
+            position,
+            z: 0.0,
+            size,
+            anchor: Vec2::new(0.5, 0.5),
+            rotation: 0.0,
+            scale: Vec2::new(1.0, 1.0),
+            uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            flip_x: false,
+            flip_y: false,
+            color: Vec4::new(1.0, 1.0, 1.0, 1.0),
+            tag: 0,
+            custom: Vec4::new(0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    /// A placement of a shape or mesh ([Scene2d::add_shape]): its points at `position` a
+    /// unit a unit, showing the whole of `texture`.
+    pub fn placing(texture: TextureId, position: Vec2) -> Sprite {
+        Sprite::new(texture, position, Vec2::new(1.0, 1.0))
+    }
+
+    /// The same sprite at depth `z`.
+    pub fn at_z(self, z: f32) -> Sprite {
+        Sprite { z, ..self }
+    }
+
+    /// The same sprite in another material.
+    pub fn in_material(self, material: MaterialId) -> Sprite {
+        Sprite { material, ..self }
+    }
+
+    /// The same sprite with another point of the picture at its position.
+    pub fn anchored(self, anchor: Vec2) -> Sprite {
+        Sprite { anchor, ..self }
+    }
+
+    /// The same sprite turned by `rotation` radians.
+    pub fn turned(self, rotation: f32) -> Sprite {
+        Sprite { rotation, ..self }
+    }
+
+    /// The same sprite scaled.
+    pub fn scaled(self, scale: Vec2) -> Sprite {
+        Sprite { scale, ..self }
+    }
+
+    /// The same sprite showing another part of its texture, from 0 to 1 across it (what
+    /// [ebegine::kit::Atlas::uv] and [ebegine::kit::PackedAtlas::uv] give).
+    pub fn showing(self, uv: Rect) -> Sprite {
+        Sprite { uv, ..self }
+    }
+
+    /// A sprite showing the pixel rectangle `source` of `texture` at `position`, sized to
+    /// `source`'s pixel dimensions.
+    pub fn from_pixels(scene: &Scene2d, texture: TextureId, position: Vec2, source: Rect) -> Sprite {
+        Sprite::new(texture, position, Vec2::new(source.width.abs(), source.height.abs())).showing(scene.uv_of(texture, source))
+    }
+
+    /// The same sprite showing the pixel rectangle `source` of its texture.
+    pub fn source_pixels(self, scene: &Scene2d, source: Rect) -> Sprite {
+        Sprite { uv: scene.uv_of(self.texture, source), ..self }
+    }
+
+    /// The same sprite, mirrored or not each way.
+    pub fn flipped(self, flip_x: bool, flip_y: bool) -> Sprite {
+        Sprite { flip_x, flip_y, ..self }
+    }
+
+    /// The same sprite multiplied by a colour (sRGB bytes, turned into linear light).
+    pub fn tinted(self, color: Color) -> Sprite {
+        Sprite { color: linear(color), ..self }
+    }
+
+    /// The same sprite multiplied by a colour in linear light, which may be brighter than
+    /// white.
+    pub fn tinted_linear(self, color: Vec4) -> Sprite {
+        Sprite { color, ..self }
+    }
+
+    /// The same sprite with other bits for its material.
+    pub fn tagged(self, tag: u32) -> Sprite {
+        Sprite { tag, ..self }
+    }
+
+    /// The same sprite with other numbers for its material.
+    pub fn with_custom(self, custom: Vec4) -> Sprite {
+        Sprite { custom, ..self }
+    }
+}
+
+/// A colour of sRGB bytes in linear light, as sprites hold colours.
+pub fn linear(color: Color) -> Vec4 {
+    Vec4::new(gfx_core::decode_srgb(color.r as f32 / 255.0), gfx_core::decode_srgb(color.g as f32 / 255.0), gfx_core::decode_srgb(color.b as f32 / 255.0), color.a as f32 / 255.0)
+}
+
+/// How many words of four bytes a sprite's record is.
+const WORDS: usize = 24;
+
+/// The attributes of a sprite's record; whoever makes a pipeline keeps them while it is
+/// made.
+fn instance_attrs() -> [VertexAttr; 7] {
+    [
+        VertexAttr::new(0, VertexFormat::F32x3, 0),
+        VertexAttr::new(1, VertexFormat::U32, 12),
+        VertexAttr::new(2, VertexFormat::F32x4, 16),
+        VertexAttr::new(3, VertexFormat::F32x4, 32),
+        VertexAttr::new(4, VertexFormat::F32x4, 48),
+        VertexAttr::new(5, VertexFormat::F32x4, 64),
+        VertexAttr::new(6, VertexFormat::F32x4, 80),
+    ]
+}
+
+/// How many floats a vertex of a mesh is: a place, texture coordinates, a colour and four
+/// numbers of its own.
+const MESH_FLOATS: usize = 12;
+
+/// The attributes of a vertex of a mesh, after those of its record.
+fn mesh_attrs() -> [VertexAttr; 4] {
+    [VertexAttr::new(7, VertexFormat::F32x2, 0), VertexAttr::new(8, VertexFormat::F32x2, 8), VertexAttr::new(9, VertexFormat::F32x4, 16), VertexAttr::new(10, VertexFormat::F32x4, 32)]
+}
+
+/// A texture of the scene with its sampler's bind group.
+struct Used {
+    view: TextureView,
+    sampler: usize,
+    group: Option<BindGroup>,
+}
+
+/// A kind of material.
+struct Kind {
+    module: String,
+    vertex: bool,
+    fragment: bool,
+    blend: Blend,
+    depth: Option<DepthState>,
+    stencil_ref: u32,
+    color_mask: u64,
+    pipeline: Pipeline,
+    mesh_pipeline: Pipeline,
+    /// The layout of group 2, when the kind reads anything of its own.
+    layout: Option<BindLayout>,
+    params_size: u64,
+    /// The kinds of its own textures.
+    textures: Vec<TextureKind>,
+}
+
+/// A material: a kind and what it reads.
+struct Material {
+    kind: usize,
+    params: Option<Buffer>,
+    textures: Vec<Option<(TextureView, usize)>>,
+    group: Option<BindGroup>,
+}
+
+/// Where a sprite goes in the order of drawing, and which it is.
+#[copy]
+struct Item {
+    key: u64,
+    index: u32,
+}
+
+/// A run of sprites drawn with one call, or one mesh.
+struct Run {
+    first: u32,
+    count: u32,
+    material: u32,
+    texture: u32,
+    /// Which of the draw's meshes, or -1 for sprites.
+    mesh: i32,
+    scissor: Option<(u32, u32, u32, u32)>,
+}
+
+/// The triangles of a mesh drawn this frame.
+enum Triangles {
+    /// A [Mesh2d]'s buffers and how many indices.
+    Kept(Buffer, Buffer, u32),
+    /// A [Shape2d] copied into the frame's buffers: its first vertex, first index and how
+    /// many indices.
+    Copied(u32, u32, u32),
+}
+
+/// Sprites in a 2D world drawn as instances. See the package's notes.
+pub struct Scene2d {
+    format: Format,
+    samples: u32,
+    depth_format: Option<Format>,
+    frame_layout: BindLayout,
+    texture_layout: BindLayout,
+    frame_buffer: Buffer,
+    frame_group: BindGroup,
+    white: Texture,
+    /// A white texel as an array of one layer, for a material's array texture not given.
+    white_array: TextureView,
+    /// By filter and addressing: nearest, linear, nearest repeating, linear repeating, plus
+    /// any custom samplers added via [Scene2d::texture_with_sampler].
+    samplers: Vec<Sampler>,
+    textures: Vec<Used>,
+    kinds: Vec<Kind>,
+    materials: Vec<Material>,
+    /// The plain material of each blend mode made so far, by [blend_slot].
+    plain: Vec<Option<MaterialId>>,
+    /// The material of glyphs, once text is drawn, and the textures of fonts' pages by
+    /// their views and filters.
+    glyphs: Option<MaterialId>,
+    glyph_pages: Vec<(u64, TextureId)>,
+
+    /// The records of the sprites added since the last draw, in the order they came.
+    words: Vec<u32>,
+    /// Each one's material and texture.
+    looks: Vec<(u32, u32)>,
+    /// Each one's scissor rectangle.
+    item_scissors: Vec<Option<(u32, u32, u32, u32)>>,
+    items: Vec<Item>,
+    /// The records in the order they are drawn.
+    sorted: Vec<u32>,
+    runs: Vec<Run>,
+    instance_buffer: Option<Buffer>,
+    /// How many records the buffer holds of this frame's.
+    sent: usize,
+    /// For each record, which of `meshes` it places, or -1 for a sprite.
+    mesh_of: Vec<i32>,
+    meshes: Vec<Triangles>,
+    /// The vertices and indices of the frame's shapes, and how many the buffers hold.
+    shape_vertices: Vec<f32>,
+    shape_indices: Vec<u32>,
+    shape_vertex_buffer: Option<Buffer>,
+    shape_index_buffer: Option<Buffer>,
+    shape_sent: (usize, usize),
+    sort_mode: SortMode,
+    scissors: Vec<(u32, u32, u32, u32)>,
+
+    width: u32,
+    height: u32,
+    view: View2d,
+    drawn_sprites: usize,
+    drawn_calls: usize,
+}
+
+fn blend_slot(blend: Blend) -> usize {
+    match blend {
+        Blend::Replace => 0,
+        Blend::Alpha => 1,
+        Blend::Premultiplied => 2,
+        Blend::Additive => 3,
+        Blend::Multiply => 4,
+        Blend::Sum => 5,
+        Blend::Max => 6,
+        Blend::Min => 7,
+        Blend::Multiply2x => 8,
+        Blend::Custom(_, _) => 9,
+    }
+}
+
+/// A depth as an unsigned number in the same order.
+fn order_bits(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits & 0x80000000 != 0 { !bits } else { bits | 0x80000000 }
+}
+
+impl Scene2d {
+    /// A scene for passes whose colour target has this format ([ebegine::app::App::format]
+    /// for the screen) and this many samples a texel (1, or 4 for a multisampled target).
+    pub fn new(gpu: &Gpu, format: Format, samples: u32) -> Result<Scene2d, Error> {
+        Scene2d::with_desc(gpu, &Scene2dDesc { format, samples, depth: None })
+    }
+
+    /// A scene configured by [Scene2dDesc], supporting an optional depth or depth-stencil
+    /// target for depth sorting or stencil masking.
+    pub fn with_desc(gpu: &Gpu, desc: &Scene2dDesc) -> Result<Scene2d, Error> {
+        let format = desc.format;
+        let samples = desc.samples;
+        let frame_layout = gpu.bind_layout("sprite frame", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+        let texture_layout = gpu.bind_layout("sprite texture", [LayoutEntry::texture(0, 1)].as_slice());
+        let frame_buffer = gpu.buffer("sprite frame", BufferKind::Uniform, 96);
+        let frame_group = gpu.bind_group("sprite frame", &frame_layout, [Bind::uniform(0, &frame_buffer)].as_slice());
+        let white = gpu.texture_from_rgba("white", 1, 1, [255u8, 255, 255, 255].as_slice(), false, false);
+        let layers = gpu.texture(&TextureDesc { label: "white layers", kind: TextureKind::Array, ..TextureDesc::new(1, 1, Format::Rgba8) });
+        gpu.write_texture(&layers, 0, 0, [255u8, 255, 255, 255].as_slice());
+        let white_array = layers.view_of(&ViewDesc::new(TextureKind::Array));
+        let mut samplers: Vec<Sampler> = Vec::new();
+        samplers.push(gpu.sampler(&SamplerDesc::nearest()));
+        samplers.push(gpu.sampler(&SamplerDesc::linear()));
+        samplers.push(gpu.sampler(&SamplerDesc { address: Address::Repeat, ..SamplerDesc::nearest() }));
+        samplers.push(gpu.sampler(&SamplerDesc { address: Address::Repeat, ..SamplerDesc::linear() }));
+        let mut plain: Vec<Option<MaterialId>> = Vec::new();
+        for _ in 0..10 {
+            plain.push(None);
+        }
+        let mut scene = Scene2d {
+            format,
+            samples: if samples > 1 { samples } else { 1 },
+            depth_format: desc.depth,
+            frame_layout,
+            texture_layout,
+            frame_buffer,
+            frame_group,
+            white,
+            white_array,
+            samplers,
+            textures: Vec::new(),
+            kinds: Vec::new(),
+            materials: Vec::new(),
+            plain,
+            glyphs: None,
+            glyph_pages: Vec::new(),
+            words: Vec::new(),
+            looks: Vec::new(),
+            item_scissors: Vec::new(),
+            items: Vec::new(),
+            sorted: Vec::new(),
+            runs: Vec::new(),
+            instance_buffer: None,
+            sent: 0,
+            mesh_of: Vec::new(),
+            meshes: Vec::new(),
+            shape_vertices: Vec::new(),
+            shape_indices: Vec::new(),
+            shape_vertex_buffer: None,
+            shape_index_buffer: None,
+            shape_sent: (0, 0),
+            sort_mode: SortMode::BackToFront,
+            scissors: Vec::new(),
+            width: 1,
+            height: 1,
+            view: View2d::pixels(1, 1),
+            drawn_sprites: 0,
+            drawn_calls: 0,
+        };
+        // the plain material by alpha is material 0, what a sprite has unless told otherwise
+        let white_view = scene.white.view().clone();
+        scene.texture(&white_view, Filter::Linear, false);
+        let mut library = Library::new();
+        match scene.make_plain(gpu, &mut library, Blend::Alpha) {
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        // the glyphs' material now: in a browser a pipeline made in the middle of a frame
+        // costs the frame its canvas
+        library.add("glyph2d", GLYPH2D_WGSL);
+        let glyphs = match scene.kind(gpu, &mut library, &KindDesc::new("glyph2d")) {
+            Ok(kind) => kind,
+            Err(error) => return Err(error),
+        };
+        scene.glyphs = Some(scene.material(gpu, glyphs));
+        Ok(scene)
+    }
+
+    fn make_plain(&mut self, gpu: &Gpu, library: &mut Library, blend: Blend) -> Result<MaterialId, Error> {
+        let slot = blend_slot(blend);
+        if slot < 9 {
+            match self.plain[slot] {
+                Some(id) => return Ok(id),
+                None => {}
+            }
+        }
+        let kind = match self.build_kind(gpu, library, "", false, false, 0, [].as_slice(), blend, None, 0, gpu::ColorMask::ALL) {
+            Ok(kind) => kind,
+            Err(error) => return Err(error),
+        };
+        let id = self.material(gpu, kind);
+        if slot < 9 {
+            self.plain[slot] = Some(id);
+        }
+        Ok(id)
+    }
+
+    /// The plain material (texture times colour) of a blend mode: `Blend::Additive` for
+    /// glows, [Blend::Max] for masks of light. Ask for it before the frame loop, as for a
+    /// [Scene2d::kind]: in a browser a pipeline made in the middle of a frame costs the frame
+    /// its canvas.
+    pub fn plain(&mut self, gpu: &Gpu, blend: Blend) -> Result<MaterialId, Error> {
+        let mut library = Library::new();
+        self.make_plain(gpu, &mut library, blend)
+    }
+
+    /// The format of the targets the scene draws to.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// How many samples a texel the scene's targets have.
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// A texture to draw sprites of, read with a filter and, where texture coordinates go
+    /// past its edge, repeated or not. Keep the id: making it again makes another.
+    pub fn texture(&mut self, view: &TextureView, filter: Filter, repeat: bool) -> TextureId {
+        let sampler = sampler_index(filter, repeat);
+        self.textures.push(Used { view: view.clone(), sampler, group: None });
+        TextureId { index: (self.textures.len() - 1) as u32 }
+    }
+
+    /// A texture to draw sprites of, read through a custom [SamplerDesc] (split filters,
+    /// mirror/clamp-V repeat-U, anisotropy, LOD clamps).
+    pub fn texture_with_sampler(&mut self, gpu: &Gpu, view: &TextureView, desc: &SamplerDesc) -> TextureId {
+        let sampler = self.samplers.len();
+        self.samplers.push(gpu.sampler(desc));
+        self.textures.push(Used { view: view.clone(), sampler, group: None });
+        TextureId { index: (self.textures.len() - 1) as u32 }
+    }
+
+    /// Puts another texture in place of one, as when a target is made again at a new size.
+    pub fn set_texture(&mut self, id: TextureId, view: &TextureView) {
+        let used = &mut self.textures[id.index as usize];
+        used.view = view.clone();
+        used.group = None;
+    }
+
+    /// A texture of one white texel: sprites of it are plain colour.
+    pub fn white(&self) -> TextureId {
+        TextureId { index: 0 }
+    }
+
+    /// The width and height of a texture in texels.
+    pub fn texture_size(&self, id: TextureId) -> (u32, u32) {
+        let view = &self.textures[id.index as usize].view;
+        (view.width(), view.height())
+    }
+
+    /// The part `source` of a texture, in texels, from 0 to 1 across it, as [Sprite::uv]
+    /// holds it.
+    pub fn uv_of(&self, id: TextureId, source: Rect) -> Rect {
+        let (w, h) = self.texture_size(id);
+        let (w, h) = (w as f32, h as f32);
+        Rect::new(source.x / w, source.y / h, source.width / w, source.height / h)
+    }
+
+    fn build_kind(&mut self, gpu: &Gpu, library: &mut Library, module: str, vertex: bool, fragment: bool, params_size: u64, textures: [TextureKind], blend: Blend, depth: Option<DepthState>, stencil_ref: u32, color_mask: u64) -> Result<KindId, Error> {
+        if !library.has("sprite2d") {
+            library.add("sprite2d", SPRITE2D_WGSL);
+        }
+        let mut defines: Vec<str> = Vec::new();
+        let root = if module.len() == 0 {
+            String::from("sprite2d")
+        } else {
+            let root = format("sprite2d with {}", module);
+            library.add(root.as_str(), format("#import sprite2d\n#import {}\n", module).as_str());
+            root
+        };
+        if vertex {
+            defines.push("VERTEX2D");
+        }
+        if fragment {
+            defines.push("FRAGMENT2D");
+        } else {
+            defines.push("PLAIN_SPRITE");
+        }
+        if !self.format.is_srgb() {
+            defines.push("ENCODE_SRGB");
+        }
+        let shader = match library.build(gpu, root.as_str(), defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let mut entries: Vec<LayoutEntry> = Vec::new();
+        if params_size > 0 {
+            entries.push(LayoutEntry::uniform(0, gpu::BOTH));
+        }
+        let mut slot = 0;
+        while slot < textures.len() {
+            let binding = 1 + slot as u32 * 2;
+            entries.push(LayoutEntry::texture_of(binding, binding + 1, textures[slot]));
+            slot += 1;
+        }
+        let label = if module.len() == 0 { "sprite" } else { module };
+        let layout = if entries.len() > 0 { Some(gpu.bind_layout(label, entries.as_slice())) } else { None };
+        let pipeline = match self.kind_pipeline(gpu, &shader, &layout, label, blend, depth, color_mask, false) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let mesh_pipeline = match self.kind_pipeline(gpu, &shader, &layout, label, blend, depth, color_mask, true) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let mut kinds: Vec<TextureKind> = Vec::new();
+        for kind in textures.iter() {
+            kinds.push(*kind);
+        }
+        self.kinds.push(Kind {
+            module: String::from(module),
+            vertex,
+            fragment,
+            blend,
+            depth,
+            stencil_ref,
+            color_mask,
+            pipeline,
+            mesh_pipeline,
+            layout,
+            params_size,
+            textures: kinds,
+        });
+        Ok(KindId { index: (self.kinds.len() - 1) as u32 })
+    }
+
+    /// The pipeline of a kind for sprites, or for meshes.
+    fn kind_pipeline(&self, gpu: &Gpu, shader: &gpu::Shader, layout: &Option<BindLayout>, label: str, blend: Blend, depth: Option<DepthState>, color_mask: u64, mesh: bool) -> Result<Pipeline, gpu::Error> {
+        let attrs = instance_attrs();
+        let corner_attrs = mesh_attrs();
+        let sprite_buffers = [VertexLayout::instanced(96, attrs.as_slice())];
+        let mesh_buffers = [VertexLayout::instanced(96, attrs.as_slice()), VertexLayout::new(48, corner_attrs.as_slice())];
+        let buffers = if mesh { mesh_buffers.as_slice() } else { sprite_buffers.as_slice() };
+        let entry = if mesh { "vs_mesh" } else { "vs" };
+        let targets = [ColorTarget::blended(self.format, blend).with_mask(color_mask)];
+        let resolved_depth = match depth {
+            Some(d) => Some(d),
+            None => match self.depth_format {
+                Some(fmt) => Some(DepthState { write: false, compare: Compare::Always, stencil: StencilState::disabled(), ..DepthState::new(fmt) }),
+                None => None,
+            },
+        };
+        match layout {
+            Some(own) => gpu.pipeline(&PipelineDesc { label, cull: Cull::None, samples: self.samples, depth: resolved_depth, vertex_entry: entry, ..PipelineDesc::new(shader, [&self.frame_layout, &self.texture_layout, own].as_slice(), buffers, targets.as_slice()) }),
+            None => gpu.pipeline(&PipelineDesc { label, cull: Cull::None, samples: self.samples, depth: resolved_depth, vertex_entry: entry, ..PipelineDesc::new(shader, [&self.frame_layout, &self.texture_layout].as_slice(), buffers, targets.as_slice()) }),
+        }
+    }
+
+    /// Makes a kind of material of a module of `library` (see the package's notes). Make
+    /// kinds before the frame loop: in a browser making one waits for the browser's
+    /// compiler by letting the page run, and the page takes back the canvas of a frame being
+    /// drawn.
+    pub fn kind(&mut self, gpu: &Gpu, library: &mut Library, desc: &KindDesc) -> Result<KindId, Error> {
+        self.build_kind(gpu, library, desc.module, desc.vertex, desc.fragment, desc.params_size, desc.textures, desc.blend, desc.depth, desc.stencil_ref, desc.color_mask)
+    }
+
+    /// Recompiles every custom material kind whose module lives in `library` (for
+    /// hot-reloading after [Library::changed] returns true). Returns how many kinds were
+    /// rebuilt; on any compile error every existing pipeline stays active.
+    pub fn reload(&mut self, gpu: &Gpu, library: &mut Library) -> Result<usize, Error> {
+        if !library.has("sprite2d") {
+            library.add("sprite2d", SPRITE2D_WGSL);
+        }
+        let mut rebuilt: Vec<(usize, Pipeline, Pipeline)> = Vec::new();
+        for i in 0..self.kinds.len() {
+            let module = self.kinds[i].module.as_str();
+            if module.len() == 0 || module == "glyph2d" || !library.has(module) {
+                continue;
+            }
+            let root = format("sprite2d with {}", module);
+            library.add(root.as_str(), format("#import sprite2d\n#import {}\n", module).as_str());
+            let mut defines: Vec<str> = Vec::new();
+            if self.kinds[i].vertex {
+                defines.push("VERTEX2D");
+            }
+            if self.kinds[i].fragment {
+                defines.push("FRAGMENT2D");
+            } else {
+                defines.push("PLAIN_SPRITE");
+            }
+            if !self.format.is_srgb() {
+                defines.push("ENCODE_SRGB");
+            }
+            let shader = match library.build(gpu, root.as_str(), defines.as_slice()) {
+                Ok(s) => s,
+                Err(error) => return Err(Error::Shader(error)),
+            };
+            let k = &self.kinds[i];
+            let pipeline = match self.kind_pipeline(gpu, &shader, &k.layout, module, k.blend, k.depth, k.color_mask, false) {
+                Ok(p) => p,
+                Err(error) => return Err(Error::Gpu(error)),
+            };
+            let mesh_pipeline = match self.kind_pipeline(gpu, &shader, &k.layout, module, k.blend, k.depth, k.color_mask, true) {
+                Ok(p) => p,
+                Err(error) => return Err(Error::Gpu(error)),
+            };
+            rebuilt.push((i, pipeline, mesh_pipeline));
+        }
+        let count = rebuilt.len();
+        for (i, p, mp) in rebuilt.into_iter() {
+            self.kinds[i].pipeline = p;
+            self.kinds[i].mesh_pipeline = mp;
+        }
+        Ok(count)
+    }
+
+    /// A material of a kind, with its parameters zero and its textures white until they are
+    /// set.
+    pub fn material(&mut self, gpu: &Gpu, kind: KindId) -> MaterialId {
+        let k = &self.kinds[kind.index as usize];
+        let params = if k.params_size > 0 { Some(gpu.buffer("sprite material", BufferKind::Uniform, (k.params_size + 15) / 16 * 16)) } else { None };
+        let mut textures: Vec<Option<(TextureView, usize)>> = Vec::new();
+        for _ in 0..k.textures.len() {
+            textures.push(None);
+        }
+        self.materials.push(Material { kind: kind.index as usize, params, textures, group: None });
+        MaterialId { index: (self.materials.len() - 1) as u32 }
+    }
+
+    /// Writes a material's uniform struct: `bytes` as WGSL lays the struct out.
+    pub fn set_params(&mut self, gpu: &Gpu, material: MaterialId, bytes: [u8]) {
+        match &self.materials[material.index as usize].params {
+            Some(buffer) => gpu.write_buffer(buffer, 0, bytes),
+            None => {}
+        }
+    }
+
+    /// Gives a material one of its own textures, by its place among them from 0.
+    pub fn set_material_texture(&mut self, material: MaterialId, slot: usize, view: &TextureView, filter: Filter, repeat: bool) {
+        let m = &mut self.materials[material.index as usize];
+        if slot < m.textures.len() {
+            m.textures[slot] = Some((view.clone(), sampler_index(filter, repeat)));
+            m.group = None;
+        }
+    }
+
+    /// Orders sprites of one depth by height, the lower drawn over the higher (in a view
+    /// with `y` up; the other way in one with `y` down), rather than grouping them by
+    /// material. Shorthand for [Scene2d::set_sort_mode] with [SortMode::YSort] /
+    /// [SortMode::BackToFront].
+    pub fn set_y_sort(&mut self, on: bool) {
+        self.sort_mode = if on { SortMode::YSort } else { SortMode::BackToFront };
+    }
+
+    /// Chooses how sprites are ordered before drawing ([SortMode]).
+    pub fn set_sort_mode(&mut self, mode: SortMode) {
+        self.sort_mode = mode;
+    }
+
+    /// The current [SortMode].
+    pub fn sort_mode(&self) -> SortMode {
+        self.sort_mode
+    }
+
+    /// Clips sprites added from now on to `rect` (in target pixels, intersected with any
+    /// enclosing scissor) until [Scene2d::pop_scissor].
+    pub fn push_scissor(&mut self, rect: Rect) {
+        let (mut x0, mut y0) = (rect.x.max(0.0), rect.y.max(0.0));
+        let (mut x1, mut y1) = ((rect.x + rect.width).min(self.width as f32), (rect.y + rect.height).min(self.height as f32));
+        if self.scissors.len() > 0 {
+            let (x, y, w, h) = self.scissors[self.scissors.len() - 1];
+            x0 = x0.max(x as f32);
+            y0 = y0.max(y as f32);
+            x1 = x1.min((x + w) as f32);
+            y1 = y1.min((y + h) as f32);
+        }
+        let (x0, y0) = (x0.floor(), y0.floor());
+        let (w, h) = ((x1.ceil() - x0).max(0.0), (y1.ceil() - y0).max(0.0));
+        self.scissors.push((x0 as u32, y0 as u32, w as u32, h as u32));
+    }
+
+    /// Ends the last [Scene2d::push_scissor].
+    pub fn pop_scissor(&mut self) {
+        let _ = self.scissors.pop();
+    }
+
+    /// Starts a frame for a target of this size in pixels, seen through `view`: forgets the
+    /// sprites. `time` is what materials see as their time, in seconds.
+    pub fn begin(&mut self, gpu: &Gpu, width: u32, height: u32, view: View2d, time: f32) {
+        let w = if width > 0 { width } else { 1 };
+        let h = if height > 0 { height } else { 1 };
+        self.view = view;
+        self.begin_with_matrix(gpu, w, h, view.clip_from_world(w, h), view.y_down, view.world_per_pixel(h), time);
+    }
+
+    /// Starts a frame using an arbitrary clip-from-world matrix (MonoGame
+    /// `SpriteBatch.Begin(transformMatrix: ...)` parity for skew, isometric or custom 2D
+    /// projections).
+    pub fn begin_matrix(&mut self, gpu: &Gpu, width: u32, height: u32, clip_from_world: Mat4, y_down: bool, time: f32) {
+        let w = if width > 0 { width } else { 1 };
+        let h = if height > 0 { height } else { 1 };
+        self.view = View2d { center: Vec2::ZERO, height: h as f32, rotation: 0.0, y_down };
+        self.begin_with_matrix(gpu, w, h, clip_from_world, y_down, 1.0, time);
+    }
+
+    fn begin_with_matrix(&mut self, gpu: &Gpu, width: u32, height: u32, clip: Mat4, y_down_flag: bool, world_per_pixel: f32, time: f32) {
+        self.width = width;
+        self.height = height;
+        let mut frame: Vec<f32> = Vec::with_capacity(24);
+        frame.extend_from_slice(clip.to_cols_array().as_slice());
+        let encode = if self.format.is_srgb() { 0.0 } else { 1.0 };
+        let y_down = if y_down_flag { 1.0 } else { 0.0 };
+        frame.extend_from_slice([self.width as f32, self.height as f32, time, y_down, world_per_pixel, encode, 0.0, 0.0].as_slice());
+        gpu.write_buffer(&self.frame_buffer, 0, gpu::bytes_of(frame.as_slice()));
+        self.words.clear();
+        self.looks.clear();
+        self.item_scissors.clear();
+        self.items.clear();
+        self.mesh_of.clear();
+        self.meshes.clear();
+        self.shape_vertices.clear();
+        self.shape_indices.clear();
+        self.shape_sent = (0, 0);
+        self.sent = 0;
+        self.scissors.clear();
+        self.drawn_sprites = 0;
+        self.drawn_calls = 0;
+    }
+
+    /// The view the frame was begun with.
+    pub fn view(&self) -> View2d {
+        self.view
+    }
+
+    /// The size of the target the frame was begun for, in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// How many sprites wait to be drawn.
+    pub fn len(&self) -> usize {
+        self.looks.len()
+    }
+
+    /// How many sprites the frame has drawn so far.
+    pub fn sprite_count(&self) -> usize {
+        self.drawn_sprites
+    }
+
+    /// How many draw calls the frame has made so far.
+    pub fn call_count(&self) -> usize {
+        self.drawn_calls
+    }
+
+    /// Adds a sprite to the frame.
+    pub fn add(&mut self, sprite: Sprite) {
+        self.record(sprite, -1);
+    }
+
+    /// Adds a shape to the frame, placed as `placement` places a sprite: its points are
+    /// units about `placement.position`, times its size, turned and scaled; its texture
+    /// coordinates pick within `placement.uv` of its texture; its colours multiply
+    /// `placement.color`. [Sprite::placing] makes a placement. The shape is copied: change
+    /// it and add it again as often as it changes, for a trail or a beam.
+    pub fn add_shape(&mut self, shape: &Shape2d, placement: Sprite) {
+        if shape.indices.len() == 0 {
+            return;
+        }
+        let first_vertex = (self.shape_vertices.len() / MESH_FLOATS) as u32;
+        let first_index = self.shape_indices.len() as u32;
+        self.shape_vertices.extend_from_slice(shape.vertices.as_slice());
+        self.shape_indices.extend_from_slice(shape.indices.as_slice());
+        self.meshes.push(Triangles::Copied(first_vertex, first_index, shape.indices.len() as u32));
+        self.record(placement, (self.meshes.len() - 1) as i32);
+    }
+
+    /// Adds a mesh kept on the GPU to the frame, placed as [Scene2d::add_shape] places a
+    /// shape. For what does not change from frame to frame: the ground, a level's walls.
+    pub fn add_mesh(&mut self, mesh: &Mesh2d, placement: Sprite) {
+        match (&mesh.vertices, &mesh.indices) {
+            (Some(vertices), Some(indices)) => {
+                if mesh.count == 0 {
+                    return;
+                }
+                self.meshes.push(Triangles::Kept(vertices.clone(), indices.clone(), mesh.count));
+                self.record(placement, (self.meshes.len() - 1) as i32);
+            }
+            _ => {}
+        }
+    }
+
+    fn record(&mut self, sprite: Sprite, mesh: i32) {
+        let (sin, cos) = (sprite.rotation.sin(), sprite.rotation.cos());
+        let (sx, sy) = (sprite.scale.x, sprite.scale.y);
+        let (mut u0, mut u1) = (sprite.uv.x, sprite.uv.x + sprite.uv.width);
+        let (mut v0, mut v1) = (sprite.uv.y, sprite.uv.y + sprite.uv.height);
+        if sprite.flip_x {
+            let swap = u0;
+            u0 = u1;
+            u1 = swap;
+        }
+        if sprite.flip_y {
+            let swap = v0;
+            v0 = v1;
+            v1 = swap;
+        }
+        let w = &mut self.words;
+        w.push(sprite.position.x.to_bits());
+        w.push(sprite.position.y.to_bits());
+        w.push(sprite.z.to_bits());
+        w.push(sprite.tag);
+        w.push((cos * sx).to_bits());
+        w.push((sin * sx).to_bits());
+        w.push((-sin * sy).to_bits());
+        w.push((cos * sy).to_bits());
+        w.push(sprite.size.x.to_bits());
+        w.push(sprite.size.y.to_bits());
+        w.push(sprite.anchor.x.to_bits());
+        w.push(sprite.anchor.y.to_bits());
+        w.push(u0.to_bits());
+        w.push(v0.to_bits());
+        w.push(u1.to_bits());
+        w.push(v1.to_bits());
+        w.push(sprite.color.x.to_bits());
+        w.push(sprite.color.y.to_bits());
+        w.push(sprite.color.z.to_bits());
+        w.push(sprite.color.w.to_bits());
+        w.push(sprite.custom.x.to_bits());
+        w.push(sprite.custom.y.to_bits());
+        w.push(sprite.custom.z.to_bits());
+        w.push(sprite.custom.w.to_bits());
+        let (material, texture) = (sprite.material.index, sprite.texture.index);
+        let index = self.looks.len() as u32;
+        let mat_tex = ((material as u64 & 0xffff) << 16) | (texture as u64 & 0xffff);
+        let key = match self.sort_mode {
+            SortMode::BackToFront => ((order_bits(sprite.z) as u64) << 32) | mat_tex,
+            SortMode::FrontToBack => (((!order_bits(sprite.z)) as u64) << 32) | mat_tex,
+            SortMode::Deferred => index as u64,
+            SortMode::Texture => (mat_tex << 32) | (order_bits(sprite.z) as u64),
+            SortMode::YSort => {
+                let height = if self.view.y_down { sprite.position.y } else { -sprite.position.y };
+                ((order_bits(sprite.z) as u64) << 32) | (order_bits(height) as u64)
+            }
+        };
+        let scissor = if self.scissors.len() > 0 { Some(self.scissors[self.scissors.len() - 1]) } else { None };
+        self.items.push(Item { key, index });
+        self.looks.push((material, texture));
+        self.item_scissors.push(scissor);
+        self.mesh_of.push(mesh);
+    }
+
+    /// Draws into a pass the sprites added since the last draw of the frame, in order.
+    pub fn draw(&mut self, gpu: &Gpu, pass: &RenderPass) {
+        let count = self.looks.len();
+        if count == 0 {
+            return;
+        }
+        // in order of depth, unless they came in that order
+        let mut ordered = true;
+        let mut i = 1;
+        while i < count {
+            if self.items[i].key < self.items[i - 1].key {
+                ordered = false;
+                break;
+            }
+            i += 1;
+        }
+        if !ordered {
+            self.items.as_mut_slice().sort_by_key(|item: &Item| item.key);
+        }
+        // the records in that order, and the runs of one material, texture and scissor
+        self.sorted.clear();
+        self.runs.clear();
+        let base = self.sent as u32;
+        let mut n = 0;
+        while n < count {
+            let index = self.items[n].index as usize;
+            let start = index * WORDS;
+            self.sorted.extend_from_slice(self.words[start..start + WORDS]);
+            let (material, texture) = self.looks[index];
+            let mesh = self.mesh_of[index];
+            let scissor = self.item_scissors[index];
+            let joins = mesh < 0 && match self.runs.last() {
+                Some(run) => run.mesh < 0 && run.material == material && run.texture == texture && run.scissor == scissor,
+                None => false,
+            };
+            if joins {
+                let last = self.runs.len() - 1;
+                self.runs[last].count += 1;
+            } else {
+                self.runs.push(Run { first: base + n as u32, count: 1, material, texture, mesh, scissor });
+            }
+            n += 1;
+        }
+        // the buffer: what is new goes after what it holds, or all of it into a bigger one
+        let needed = ((self.sent + count) * WORDS * 4) as u64;
+        let fits = match &self.instance_buffer {
+            Some(buffer) => buffer.size() >= needed,
+            None => false,
+        };
+        if !fits {
+            if self.sent > 0 {
+                // a bigger buffer holds only this draw's records
+                let mut r = 0;
+                while r < self.runs.len() {
+                    self.runs[r].first -= base;
+                    r += 1;
+                }
+                self.sent = 0;
+            }
+            self.instance_buffer = Some(gpu.buffer("sprites", BufferKind::Vertex, (needed * 2).max(96 * 1024)));
+        }
+        match &self.instance_buffer {
+            Some(buffer) => {
+                gpu.write_buffer(buffer, (self.sent * WORDS * 4) as u64, gpu::bytes_of(self.sorted.as_slice()));
+                pass.vertices(0, buffer);
+            }
+            None => return,
+        }
+        self.sent += count;
+        self.send_shapes(gpu);
+
+        self.make_groups(gpu);
+        pass.bind(0, &self.frame_group);
+        // which pipeline is bound (a kind's, twice over and one more for meshes), and where
+        // the records are bound from
+        let mut kind_bound = usize::MAX;
+        let mut records_at = 0u64;
+        let mut material_bound = u32::MAX;
+        let mut texture_bound = u32::MAX;
+        let has_stencil = match self.depth_format {
+            Some(fmt) => fmt.has_stencil(),
+            None => false,
+        };
+        let mut r = 0;
+        while r < self.runs.len() {
+            let run = &self.runs[r];
+            let material = &self.materials[run.material as usize];
+            let pipeline = material.kind * 2 + if run.mesh >= 0 { 1 } else { 0 };
+            if pipeline != kind_bound {
+                let kind = &self.kinds[material.kind];
+                pass.pipeline(if run.mesh >= 0 { &kind.mesh_pipeline } else { &kind.pipeline });
+                if has_stencil {
+                    pass.set_stencil_reference(kind.stencil_ref);
+                }
+                kind_bound = pipeline;
+            }
+            match run.scissor {
+                Some((x, y, w, h)) => pass.scissor(x, y, w, h),
+                None => pass.scissor(0, 0, self.width, self.height),
+            }
+            if run.texture != texture_bound {
+                match &self.textures[run.texture as usize].group {
+                    Some(group) => pass.bind(1, group),
+                    None => {}
+                }
+                texture_bound = run.texture;
+            }
+            if run.material != material_bound {
+                match &material.group {
+                    Some(group) => pass.bind(2, group),
+                    None => {}
+                }
+                material_bound = run.material;
+            }
+            if run.mesh < 0 {
+                if records_at != 0 {
+                    match &self.instance_buffer {
+                        Some(buffer) => pass.vertices(0, buffer),
+                        None => {}
+                    }
+                    records_at = 0;
+                }
+                pass.draw_instances_from(6, run.first, run.count);
+            } else {
+                // the mesh's record is its one instance
+                let at = run.first as u64 * 96;
+                if records_at != at {
+                    match &self.instance_buffer {
+                        Some(buffer) => pass.vertices_from(0, buffer, at),
+                        None => {}
+                    }
+                    records_at = at;
+                }
+                match &self.meshes[run.mesh as usize] {
+                    Triangles::Kept(vertices, indices, count) => {
+                        pass.vertices(1, vertices);
+                        pass.indices(indices, IndexFormat::U32);
+                        pass.draw_indexed_from(0, *count, 1);
+                    }
+                    Triangles::Copied(first_vertex, first_index, count) => match (&self.shape_vertex_buffer, &self.shape_index_buffer) {
+                        (Some(vertices), Some(indices)) => {
+                            pass.vertices_from(1, vertices, *first_vertex as u64 * (MESH_FLOATS * 4) as u64);
+                            pass.indices(indices, IndexFormat::U32);
+                            pass.draw_indexed_from(*first_index, *count, 1);
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            r += 1;
+        }
+        pass.scissor(0, 0, self.width, self.height);
+        self.drawn_sprites += count;
+        self.drawn_calls += self.runs.len();
+        self.words.clear();
+        self.looks.clear();
+        self.item_scissors.clear();
+        self.items.clear();
+        self.mesh_of.clear();
+        self.meshes.clear();
+    }
+
+    /// Sends the shapes added since the last draw after those the buffers hold, or all of the
+    /// frame's into bigger buffers.
+    fn send_shapes(&mut self, gpu: &Gpu) {
+        let (sent_vertices, sent_indices) = self.shape_sent;
+        if self.shape_indices.len() == sent_indices {
+            return;
+        }
+        let vertex_bytes = (self.shape_vertices.len() * 4) as u64;
+        let index_bytes = (self.shape_indices.len() * 4) as u64;
+        let vertices_fit = match &self.shape_vertex_buffer {
+            Some(buffer) => buffer.size() >= vertex_bytes,
+            None => false,
+        };
+        let indices_fit = match &self.shape_index_buffer {
+            Some(buffer) => buffer.size() >= index_bytes,
+            None => false,
+        };
+        let (from_vertex, from_index) = if vertices_fit && indices_fit {
+            (sent_vertices, sent_indices)
+        } else {
+            if !vertices_fit {
+                self.shape_vertex_buffer = Some(gpu.buffer("2d shapes", BufferKind::Vertex, (vertex_bytes * 2).max(65536)));
+            }
+            if !indices_fit {
+                self.shape_index_buffer = Some(gpu.buffer("2d shape indices", BufferKind::Index, (index_bytes * 2).max(16384)));
+            }
+            (0, 0)
+        };
+        match (&self.shape_vertex_buffer, &self.shape_index_buffer) {
+            (Some(vertices), Some(indices)) => {
+                gpu.write_buffer(vertices, (from_vertex * 4) as u64, gpu::bytes_of(self.shape_vertices[from_vertex..self.shape_vertices.len()]));
+                gpu.write_buffer(indices, (from_index * 4) as u64, gpu::bytes_of(self.shape_indices[from_index..self.shape_indices.len()]));
+            }
+            _ => {}
+        }
+        self.shape_sent = (self.shape_vertices.len(), self.shape_indices.len());
+    }
+
+    /// The bind groups of textures and materials made or changed since the last draw.
+    fn make_groups(&mut self, gpu: &Gpu) {
+        let mut i = 0;
+        while i < self.textures.len() {
+            if self.textures[i].group.is_none() {
+                let used = &self.textures[i];
+                let group = gpu.bind_group("sprite texture", &self.texture_layout, [Bind::texture(0, &used.view, 1, &self.samplers[used.sampler])].as_slice());
+                self.textures[i].group = Some(group);
+            }
+            i += 1;
+        }
+        let mut m = 0;
+        while m < self.materials.len() {
+            if self.materials[m].group.is_none() {
+                let material = &self.materials[m];
+                let kind = &self.kinds[material.kind];
+                match &kind.layout {
+                    Some(layout) => {
+                        let mut binds: Vec<Bind> = Vec::new();
+                        match &material.params {
+                            Some(buffer) => binds.push(Bind::uniform(0, buffer)),
+                            None => {}
+                        }
+                        let mut slot = 0;
+                        while slot < material.textures.len() {
+                            let binding = 1 + slot as u32 * 2;
+                            match &material.textures[slot] {
+                                Some((view, sampler)) => binds.push(Bind::texture(binding, view, binding + 1, &self.samplers[*sampler])),
+                                None => {
+                                    let white = match kind.textures[slot] {
+                                        TextureKind::Array => &self.white_array,
+                                        _ => self.white.view(),
+                                    };
+                                    binds.push(Bind::texture(binding, white, binding + 1, &self.samplers[1]))
+                                }
+                            }
+                            slot += 1;
+                        }
+                        let group = gpu.bind_group("sprite material", layout, binds.as_slice());
+                        self.materials[m].group = Some(group);
+                    }
+                    None => {}
+                }
+            }
+            m += 1;
+        }
+    }
+}
+
+fn sampler_index(filter: Filter, repeat: bool) -> usize {
+    let by_filter = match filter {
+        Filter::Nearest => 0,
+        Filter::Linear => 1,
+    };
+    by_filter + if repeat { 2 } else { 0 }
+}

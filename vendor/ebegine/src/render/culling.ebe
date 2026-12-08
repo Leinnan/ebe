@@ -1,0 +1,658 @@
+//! What the GPU finds in view of the solid things a view draws, on the High tier
+//! ([SceneSettings::gpu_culling]): every instance of the meshes that can be drawn so is
+//! tested against the view in a compute pass, which writes the places of those in view and
+//! how many each draw has; the draws are then indirect, one for each material and mesh,
+//! from meshes kept together in one pool. What is skinned, morphed, ordered, see-through,
+//! refracting, a decal's drawing or of a mesh that changes stays with the CPU.
+//!
+//! With [SceneSettings::occlusion_culling] what is hidden is left out too, in two turns:
+//! first against the farthest depth of each part of the picture of the frame before (the
+//! view's `hzb`, a texture with every smaller level), and what that finds hidden is
+//! tested again against the depth of what the first turn drew, before it is drawn after.
+
+use core::Ordering;
+use core::math3d::{Frustum, Mat4, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferDesc, BufferKind, ComputePipeline, ComputePipelineDesc, Encoder, Format, Gpu, LayoutEntry, Sample, Texture, TextureDesc};
+use ebegine::shader::Library;
+
+// what one draw of the GPU's takes in its arguments: indices, instances, first index, base
+// vertex, first instance
+const ARGS_WORDS: u64 = 5;
+// the size of a batch's box and first place: two vectors of four
+const BATCH_SIZE: u64 = 32;
+// the size of a candidate: its record's place and its batch
+const CANDIDATE_SIZE: u64 = 8;
+// the room of one cull's numbers, a multiple of what uniforms are bound at
+const NUMBERS_STRIDE: u64 = 256;
+// what of that room the numbers take: six planes, eight whole numbers and two matrices
+const NUMBERS_SIZE: u64 = 256;
+// the threads of a group of the compute shader
+const CULL_GROUP: u32 = 64;
+// the size of a vertex of a mesh, as the pool keeps them
+const POOL_VERTEX: u64 = 60;
+// how a cull tests: against the view alone, or also against what hid things a frame ago
+const CULL_VIEW: u32 = 0;
+const CULL_HIDDEN: u32 = 1;
+
+// where a mesh is in the pool: its first index and its first vertex
+#[copy]
+struct PoolPlace {
+    first_index: u32,
+    base_vertex: u32,
+}
+
+// The meshes the GPU draws indirectly, together in one buffer of vertices and one of
+// indices, each copied in when first drawn so.
+struct MeshPool {
+    vertices: Buffer,
+    indices: Buffer,
+    vertices_used: u64,
+    indices_used: u64,
+    places: Map<u64, PoolPlace>,
+}
+
+fn pool_buffer(gpu: &Gpu, label: str, size: u64, index: bool) -> Buffer {
+    gpu.buffer_of(&BufferDesc { vertex: !index, index, readable: true, ..BufferDesc::new(label, size) })
+}
+
+impl MeshPool {
+    fn new(gpu: &Gpu) -> MeshPool {
+        MeshPool { vertices: pool_buffer(gpu, "mesh pool vertices", 4096 * POOL_VERTEX, false), indices: pool_buffer(gpu, "mesh pool indices", 16384 * 4, true), vertices_used: 0, indices_used: 0, places: Map::new() }
+    }
+
+    // where `mesh` is in the pool, copied in by `encoder` the first time: the pool grows,
+    // keeping what it has, when it is full
+    fn place_of(&mut self, gpu: &Gpu, encoder: &Encoder, mesh: &Mesh) -> PoolPlace {
+        match self.places.get(&mesh.id()) {
+            Some(place) => return *place,
+            None => {}
+        }
+        let (vertices, indices) = (mesh.vertex_count() as u64, mesh.index_count() as u64);
+        if (self.vertices_used + vertices) * POOL_VERTEX > self.vertices.size() {
+            let grown = pool_buffer(gpu, "mesh pool vertices", ((self.vertices_used + vertices) * POOL_VERTEX).max(self.vertices.size() * 2), false);
+            encoder.copy_buffer(&self.vertices, 0, &grown, 0, self.vertices_used * POOL_VERTEX);
+            self.vertices = grown;
+        }
+        if (self.indices_used + indices) * 4 > self.indices.size() {
+            let grown = pool_buffer(gpu, "mesh pool indices", ((self.indices_used + indices) * 4).max(self.indices.size() * 2), true);
+            encoder.copy_buffer(&self.indices, 0, &grown, 0, self.indices_used * 4);
+            self.indices = grown;
+        }
+        let place = PoolPlace { first_index: self.indices_used as u32, base_vertex: self.vertices_used as u32 };
+        if vertices > 0 {
+            encoder.copy_buffer(mesh.vertex_buffer(), 0, &self.vertices, self.vertices_used * POOL_VERTEX, vertices * POOL_VERTEX);
+        }
+        if indices > 0 {
+            encoder.copy_buffer(mesh.index_buffer(), 0, &self.indices, self.indices_used * 4, indices * 4);
+        }
+        self.vertices_used += vertices;
+        self.indices_used += indices;
+        self.places.insert(mesh.id(), place);
+        place
+    }
+}
+
+// what orders the items a cull draws: the cut-out ones after, by material, then mesh
+#[copy]
+struct CullKey {
+    class: u32,
+    kind: usize,
+    material: u64,
+    mesh: u64,
+    item: u32,
+}
+
+fn order_of_cull(a: &CullKey, b: &CullKey) -> Ordering {
+    if a.class != b.class {
+        return if a.class < b.class { Ordering::Less } else { Ordering::Greater };
+    }
+    // the materials of one kind together, for draws of one pipeline to follow each other
+    if a.kind != b.kind {
+        return if a.kind < b.kind { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.material != b.material {
+        return if a.material < b.material { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.mesh != b.mesh {
+        return if a.mesh < b.mesh { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.item < b.item { Ordering::Less } else if a.item > b.item { Ordering::Greater } else { Ordering::Equal }
+}
+
+// a draw the GPU fills: an item of the list (for its mesh and material), where its
+// arguments are, and where those of what only the second turn found are
+#[copy]
+struct CulledDraw {
+    item: u32,
+    args: u64,
+    late: u64,
+}
+
+// What a cull found for one view of one list: its draws, the buffer of their arguments,
+// the group they read their instances by, how many instances were tested, and what the
+// second turn needs where it tests what is hidden.
+struct Culled {
+    draws: Vec<CulledDraw>,
+    args: Buffer,
+    group: usize,
+    tested: u32,
+    late: Option<LateCull>,
+    // whether runs of draws of one pipeline and group are drawn in one call
+    // ([SceneSettings::multi_draw])
+    multi: bool,
+}
+
+// What the second turn of a cull reads and writes: the room of its numbers, how many
+// candidates and batches it has, and the buffers of the first.
+struct LateCull {
+    slot: u64,
+    count: u64,
+    batches: u64,
+    candidates_buffer: Buffer,
+    batches_buffer: Buffer,
+    records: Buffer,
+    args: Buffer,
+    visible: Buffer,
+    hidden: Buffer,
+    hidden_counts: Buffer,
+}
+
+// One batch of a cull: the box around its mesh, in the mesh's space, where its places
+// start among the visible ones, and its draw's arguments with no instances yet.
+#[copy]
+struct CullBatch {
+    center: Vec3,
+    half: Vec3,
+    first: u32,
+    index_count: u32,
+    first_index: u32,
+    base_vertex: u32,
+}
+
+// the groups that make a view's `hzb` of its depth: the first level, then each smaller one
+struct HzbGroups {
+    depth: u64,
+    hzb: u64,
+    groups: Vec<BindGroup>,
+}
+
+// what culls a frame: the compute pipelines and the rooms the culls of a frame take turns in
+struct Culler {
+    layout: BindLayout,
+    pipeline: ComputePipeline,
+    late_args: ComputePipeline,
+    late: ComputePipeline,
+    numbers: Buffer,
+    numbers_used: u64,
+    candidates: Buffer,
+    // the candidates the first turn found hidden, in the same places as the candidates
+    hidden: Buffer,
+    candidates_used: u64,
+    // how many of those each cull found, a number for each room of numbers
+    hidden_counts: Buffer,
+    batches: Buffer,
+    batches_used: u64,
+    args: Buffer,
+    args_used: u64,
+    // what makes an `hzb`, and what is read where there is none
+    first_layout: BindLayout,
+    first: ComputePipeline,
+    down_layout: BindLayout,
+    down: ComputePipeline,
+    hzb_groups: Vec<HzbGroups>,
+    blank: Texture,
+}
+
+// a storage buffer of `size` bytes for a cull, the arguments of the draws being indirect
+// and read back
+fn cull_buffer(gpu: &Gpu, label: str, size: u64, args: bool) -> Buffer {
+    gpu.buffer_of(&BufferDesc { storage: true, indirect: args, readable: args, ..BufferDesc::new(label, size) })
+}
+
+/// What a view's `hzb` is for a view `width` by `height`: floats of the farthest depth each
+/// texel covers, with every smaller level.
+pub fn hzb_desc(width: u32, height: u32) -> TextureDesc {
+    TextureDesc { mips: gpu::mip_count(width, height), storage: true, ..TextureDesc::target(width, height, Format::R32Float) }
+}
+
+fn cull_pipeline(gpu: &Gpu, library: &mut Library, name: str, source: str, entry: str, layout: &BindLayout) -> Result<ComputePipeline, Error> {
+    if !library.has(name) {
+        library.add(name, source);
+    }
+    let no_defines: Vec<str> = Vec::new();
+    let shader = match library.build(gpu, name, no_defines.as_slice()) {
+        Ok(shader) => shader,
+        Err(error) => return Err(Error::Shader(error)),
+    };
+    match gpu.compute_pipeline(&ComputePipelineDesc { label: entry, entry, ..ComputePipelineDesc::new(&shader, [layout].as_slice()) }) {
+        Ok(pipeline) => Ok(pipeline),
+        Err(error) => Err(Error::Gpu(error)),
+    }
+}
+
+impl Culler {
+    fn new(gpu: &Gpu, library: &mut Library) -> Result<Culler, Error> {
+        let layout = gpu.bind_layout(
+            "cull",
+            [
+                LayoutEntry::dynamic_uniform(0, gpu::COMPUTE),
+                LayoutEntry::storage(1, gpu::COMPUTE, true),
+                LayoutEntry::storage(2, gpu::COMPUTE, true),
+                LayoutEntry::storage(3, gpu::COMPUTE, true),
+                LayoutEntry::storage(4, gpu::COMPUTE, false),
+                LayoutEntry::storage(5, gpu::COMPUTE, false),
+                LayoutEntry::storage(6, gpu::COMPUTE, false),
+                LayoutEntry::storage(7, gpu::COMPUTE, false),
+                LayoutEntry::loaded(8, gpu::COMPUTE, Sample::Float),
+            ].as_slice(),
+        );
+        let pipeline = cull_pipeline(gpu, library, "cull", CULL_WGSL, "cs_cull", &layout)?;
+        let late_args = cull_pipeline(gpu, library, "cull", CULL_WGSL, "cs_late_args", &layout)?;
+        let late = cull_pipeline(gpu, library, "cull", CULL_WGSL, "cs_late", &layout)?;
+        let first_layout = gpu.bind_layout("hzb first", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Depth), LayoutEntry::written(1, Format::R32Float)].as_slice());
+        let first = cull_pipeline(gpu, library, "hzb_first", HZB_FIRST_WGSL, "cs_hzb_first", &first_layout)?;
+        let down_layout = gpu.bind_layout("hzb down", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Float), LayoutEntry::written(1, Format::R32Float)].as_slice());
+        let down = cull_pipeline(gpu, library, "hzb_down", HZB_DOWN_WGSL, "cs_hzb_down", &down_layout)?;
+        Ok(Culler {
+            layout,
+            pipeline,
+            late_args,
+            late,
+            numbers: gpu.buffer("cull numbers", BufferKind::Uniform, 8 * NUMBERS_STRIDE),
+            numbers_used: 0,
+            candidates: cull_buffer(gpu, "cull candidates", 4096 * CANDIDATE_SIZE, false),
+            hidden: cull_buffer(gpu, "cull hidden", 4096 * 4, false),
+            candidates_used: 0,
+            hidden_counts: cull_buffer(gpu, "cull hidden counts", 8 * 4, false),
+            batches: cull_buffer(gpu, "cull batches", 256 * BATCH_SIZE, false),
+            batches_used: 0,
+            args: cull_buffer(gpu, "draw arguments", 512 * ARGS_WORDS * 4, true),
+            args_used: 0,
+            first_layout,
+            first,
+            down_layout,
+            down,
+            hzb_groups: Vec::new(),
+            blank: gpu.texture(&TextureDesc { storage: true, ..TextureDesc::target(1, 1, Format::R32Float) }),
+        })
+    }
+
+    // a new frame: its culls start at the first room
+    fn begin(&mut self) {
+        self.numbers_used = 0;
+        self.candidates_used = 0;
+        self.batches_used = 0;
+        self.args_used = 0;
+    }
+
+    // tests `candidates` (the place of a record and the batch it is of, among `batches`)
+    // against `frustum` in a compute pass, writing the places of those in view into
+    // `visible` from where each batch's start, and how many each batch has into its draw's
+    // arguments. With `hidden` (the view's `hzb` of the frame before, where the view was
+    // then and where it is now) what was hidden then is kept for a second turn
+    // ([Culler::late]), whose draws' arguments follow the first's. What comes back: the
+    // buffer of the arguments, where the first batch's are, and the second turn.
+    fn cull(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, frustum: Frustum, candidates: [u32], batches: [CullBatch], records: &Buffer, visible: &Buffer, hidden: Option<(&Texture, Mat4, Mat4)>) -> (Buffer, u64, Option<LateCull>) {
+        let count = (candidates.len() / 2) as u64;
+        let n = batches.len() as u64;
+        // a room of each, the buffers that are full replaced by bigger ones: the culls before
+        // in the frame keep the ones they were given
+        if (self.numbers_used + 1) * NUMBERS_STRIDE > self.numbers.size() {
+            self.numbers = gpu.buffer("cull numbers", BufferKind::Uniform, self.numbers.size() * 2);
+            self.hidden_counts = cull_buffer(gpu, "cull hidden counts", self.numbers.size() / NUMBERS_STRIDE * 4, false);
+            self.numbers_used = 0;
+        }
+        if (self.candidates_used + count) * CANDIDATE_SIZE > self.candidates.size() {
+            let size = count.max(self.candidates.size() / CANDIDATE_SIZE * 2);
+            self.candidates = cull_buffer(gpu, "cull candidates", size * CANDIDATE_SIZE, false);
+            self.hidden = cull_buffer(gpu, "cull hidden", size * 4, false);
+            self.candidates_used = 0;
+        }
+        if (self.batches_used + n) * BATCH_SIZE > self.batches.size() {
+            let size = n.max(self.batches.size() / BATCH_SIZE * 2);
+            self.batches = cull_buffer(gpu, "cull batches", size * BATCH_SIZE, false);
+            self.batches_used = 0;
+        }
+        // the arguments of both turns
+        if (self.args_used + 2 * n) * ARGS_WORDS * 4 > self.args.size() {
+            let size = (2 * n).max(self.args.size() / (ARGS_WORDS * 4) * 2);
+            self.args = cull_buffer(gpu, "draw arguments", size * ARGS_WORDS * 4, true);
+            self.args_used = 0;
+        }
+        let (slot, first_candidate, first_batch, first_arg) = (self.numbers_used, self.candidates_used, self.batches_used, self.args_used);
+        self.numbers_used += 1;
+        self.candidates_used += count;
+        self.batches_used += n;
+        self.args_used += 2 * n;
+
+        let mode = if hidden.is_some() { CULL_HIDDEN } else { CULL_VIEW };
+        let mut numbers: Vec<f32> = Vec::with_capacity(64);
+        for plane in frustum.planes.iter() {
+            numbers.extend_from_slice([plane.normal.x, plane.normal.y, plane.normal.z, plane.d].as_slice());
+        }
+        numbers.extend_from_slice([f32::from_bits(first_candidate as u32), f32::from_bits(count as u32), f32::from_bits(first_batch as u32), f32::from_bits(n as u32)].as_slice());
+        numbers.extend_from_slice([f32::from_bits(slot as u32), f32::from_bits(mode), 0.0, 0.0].as_slice());
+        let (before, now) = match &hidden {
+            Some((_, before, now)) => (*before, *now),
+            None => (Mat4::IDENTITY, Mat4::IDENTITY),
+        };
+        numbers.extend_from_slice(before.to_cols_array().as_slice());
+        numbers.extend_from_slice(now.to_cols_array().as_slice());
+        gpu.write_buffer(&self.numbers, slot * NUMBERS_STRIDE, gpu::bytes_of(numbers.as_slice()));
+        gpu.write_buffer(&self.hidden_counts, slot * 4, gpu::bytes_of([0u32].as_slice()));
+        // the candidates name their batches among all of the frame's
+        let mut moved: Vec<u32> = Vec::with_capacity(candidates.len());
+        let mut c = 0;
+        while c < candidates.len() {
+            moved.push(candidates[c]);
+            moved.push(candidates[c + 1] + first_batch as u32);
+            c += 2;
+        }
+        gpu.write_buffer(&self.candidates, first_candidate * CANDIDATE_SIZE, gpu::bytes_of(moved.as_slice()));
+        // a batch's box names its draw's arguments; those of the second turn are `n` after,
+        // with no instances and their places after the first turn's, once it has counted them
+        let mut boxes: Vec<f32> = Vec::with_capacity(batches.len() * 8);
+        let mut args: Vec<u32> = Vec::with_capacity(batches.len() * 10);
+        let mut b = 0;
+        while b < batches.len() {
+            let batch = batches[b];
+            boxes.extend_from_slice([batch.center.x, batch.center.y, batch.center.z, f32::from_bits(batch.first), batch.half.x, batch.half.y, batch.half.z, f32::from_bits((first_arg + b as u64) as u32)].as_slice());
+            args.extend_from_slice([batch.index_count, 0, batch.first_index, batch.base_vertex, batch.first].as_slice());
+            b += 1;
+        }
+        for batch in batches.iter() {
+            args.extend_from_slice([batch.index_count, 0, batch.first_index, batch.base_vertex, batch.first].as_slice());
+        }
+        gpu.write_buffer(&self.batches, first_batch * BATCH_SIZE, gpu::bytes_of(boxes.as_slice()));
+        gpu.write_buffer(&self.args, first_arg * ARGS_WORDS * 4, gpu::bytes_of(args.as_slice()));
+
+        let before_hzb = match &hidden {
+            Some((hzb, _, _)) => *hzb,
+            None => &self.blank,
+        };
+        let group = self.group(gpu, records, visible, before_hzb);
+        if count > 0 {
+            let mut pass = graph.compute_pass(encoder, name);
+            pass.pipeline(&self.pipeline);
+            pass.bind_at(0, &group, [(slot * NUMBERS_STRIDE) as u32].as_slice());
+            pass.dispatch((count as u32 + CULL_GROUP - 1) / CULL_GROUP, 1, 1);
+            pass.end();
+        }
+        let late = if mode == CULL_HIDDEN && count > 0 {
+            Some(LateCull { slot, count, batches: n, candidates_buffer: self.candidates.clone(), batches_buffer: self.batches.clone(), records: records.clone(), args: self.args.clone(), visible: visible.clone(), hidden: self.hidden.clone(), hidden_counts: self.hidden_counts.clone() })
+        } else {
+            None
+        };
+        (self.args.clone(), first_arg * ARGS_WORDS * 4, late)
+    }
+
+    // the bind group of a cull of this frame's buffers, reading `hzb`
+    fn group(&self, gpu: &Gpu, records: &Buffer, visible: &Buffer, hzb: &Texture) -> BindGroup {
+        gpu.bind_group("cull", &self.layout, [Bind::uniform_range(0, &self.numbers, 0, NUMBERS_SIZE), Bind::storage(1, &self.candidates), Bind::storage(2, &self.batches), Bind::storage(3, records), Bind::storage(4, &self.args), Bind::storage(5, visible), Bind::storage(6, &self.hidden), Bind::storage(7, &self.hidden_counts), Bind::view(8, hzb.view())].as_slice())
+    }
+
+    // the second turn of a cull: what the first found hidden a frame ago tested against
+    // `hzb`, made of what the first turn drew; what is in view is added to the first's
+    // draws and counted in draws of its own, for what is drawn after the first turn
+    fn late(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, late: &LateCull, hzb: &Texture) {
+        let group = gpu.bind_group("cull late", &self.layout, [Bind::uniform_range(0, &self.numbers, 0, NUMBERS_SIZE), Bind::storage(1, &late.candidates_buffer), Bind::storage(2, &late.batches_buffer), Bind::storage(3, &late.records), Bind::storage(4, &late.args), Bind::storage(5, &late.visible), Bind::storage(6, &late.hidden), Bind::storage(7, &late.hidden_counts), Bind::view(8, hzb.view())].as_slice());
+        let mut pass = graph.compute_pass(encoder, name);
+        pass.bind_at(0, &group, [(late.slot * NUMBERS_STRIDE) as u32].as_slice());
+        // where the second turn's places start, and then the second turn itself
+        pass.pipeline(&self.late_args);
+        pass.dispatch((late.batches as u32 + CULL_GROUP - 1) / CULL_GROUP, 1, 1);
+        pass.pipeline(&self.late);
+        pass.dispatch((late.count as u32 + CULL_GROUP - 1) / CULL_GROUP, 1, 1);
+        pass.end();
+    }
+
+    // makes `hzb` of the depth target `depth`, in one pass of compute work called `name`:
+    // its first level the depth as floats, each smaller one the farthest of the four (or
+    // nine, at an odd edge) texels above it
+    fn build_hzb(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, depth: &Texture, hzb: &Texture) {
+        let (depth_id, hzb_id) = (depth.view().id(), hzb.view().id());
+        let mut place = self.hzb_groups.len();
+        for at in 0..self.hzb_groups.len() {
+            if self.hzb_groups[at].depth == depth_id && self.hzb_groups[at].hzb == hzb_id {
+                place = at;
+            }
+        }
+        if place == self.hzb_groups.len() {
+            // the targets of views that are gone are not kept for ever
+            if self.hzb_groups.len() >= 16 {
+                self.hzb_groups.clear();
+                place = 0;
+            }
+            let mut groups: Vec<BindGroup> = Vec::new();
+            let top = hzb.layer_view(0, 0);
+            groups.push(gpu.bind_group("hzb first", &self.first_layout, [Bind::view(0, depth.view()), Bind::view(1, &top)].as_slice()));
+            for level in 1..hzb.mips() {
+                let (above, below) = (hzb.layer_view(0, level - 1), hzb.layer_view(0, level));
+                groups.push(gpu.bind_group("hzb down", &self.down_layout, [Bind::view(0, &above), Bind::view(1, &below)].as_slice()));
+            }
+            self.hzb_groups.push(HzbGroups { depth: depth_id, hzb: hzb_id, groups });
+        }
+        let groups = &self.hzb_groups[place].groups;
+        let mut pass = graph.compute_pass(encoder, name);
+        pass.pipeline(&self.first);
+        pass.bind(0, &groups[0]);
+        let (mut width, mut height) = (hzb.width(), hzb.height());
+        pass.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        if groups.len() > 1 {
+            pass.pipeline(&self.down);
+            for level in 1..groups.len() {
+                width = (width / 2).max(1);
+                height = (height / 2).max(1);
+                pass.bind(0, &groups[level]);
+                pass.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+            }
+        }
+        pass.end();
+    }
+}
+
+/// The compute shaders that cull: a thread for each candidate, whose record's box is
+/// tested against the view's planes as the CPU tests it, and then, where the cull is told
+/// to, against the farthest depth of what was drawn where the box covers.
+pub const CULL_WGSL: str = "
+struct CullNumbers {
+    planes: array<vec4f, 6>,
+    // the first candidate of this cull, how many, its first batch, how many
+    counts: vec4<u32>,
+    // x: its room among the frame's culls, y: whether it tests what was hidden
+    more: vec4<u32>,
+    // where the view was when the hzb read by the first turn was made, and where it is now
+    before: mat4x4f,
+    now: mat4x4f,
+}
+
+struct CullBatch {
+    // w: where its places start among the visible ones
+    center: vec4f,
+    // w: where its draw's arguments are, in draws
+    half: vec4f,
+}
+
+struct InstanceRecord {
+    world0: vec4f,
+    world1: vec4f,
+    world2: vec4f,
+    tint: vec4f,
+    custom: vec4f,
+    more: vec4<u32>,
+    material: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> numbers: CullNumbers;
+@group(0) @binding(1) var<storage, read> candidates: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> batches: array<CullBatch>;
+@group(0) @binding(3) var<storage, read> instances: array<InstanceRecord>;
+@group(0) @binding(4) var<storage, read_write> args: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> visible: array<u32>;
+@group(0) @binding(6) var<storage, read_write> hidden: array<u32>;
+@group(0) @binding(7) var<storage, read_write> hidden_counts: array<atomic<u32>>;
+@group(0) @binding(8) var hzb: texture_2d<f32>;
+
+// the box of a candidate's record, in the world: its middle and half its size
+struct WorldBox {
+    center: vec3f,
+    half: vec3f,
+}
+
+fn world_box(candidate: vec2<u32>) -> WorldBox {
+    let batch = batches[candidate.y];
+    let record = instances[candidate.x];
+    let local = vec4f(batch.center.xyz, 1.0);
+    let center = vec3f(dot(record.world0, local), dot(record.world1, local), dot(record.world2, local));
+    let h = batch.half.xyz;
+    let half = vec3f(dot(abs(record.world0.xyz), h), dot(abs(record.world1.xyz), h), dot(abs(record.world2.xyz), h));
+    return WorldBox(center, half);
+}
+
+fn in_view(bounds: WorldBox) -> bool {
+    for (var i = 0u; i < 6u; i++) {
+        let plane = numbers.planes[i];
+        if (dot(plane.xyz, bounds.center) + plane.w < -dot(abs(plane.xyz), bounds.half)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// whether all of `bounds`, seen from `clip`, is behind what the hzb holds where it covers:
+// nearer is greater in it, and each texel is the farthest of what it covers
+fn hidden_in(bounds: WorldBox, clip: mat4x4f) -> bool {
+    var low = vec2f(1.0e30);
+    var high = vec2f(-1.0e30);
+    var nearest = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let side = vec3f(f32(i & 1u), f32((i >> 1u) & 1u), f32((i >> 2u) & 1u)) * 2.0 - 1.0;
+        let p = clip * vec4f(bounds.center + bounds.half * side, 1.0);
+        // a corner behind the camera: the box reaches the near plane
+        if (p.w <= 1.0e-6) {
+            return false;
+        }
+        let q = p.xyz / p.w;
+        low = min(low, q.xy);
+        high = max(high, q.xy);
+        nearest = max(nearest, q.z);
+    }
+    if (nearest >= 1.0) {
+        return false;
+    }
+    // the texels of the first level it covers, x right and y down, with one more each way
+    // for the jitter of either frame
+    let size = vec2f(textureDimensions(hzb, 0));
+    let a = clamp(vec2f(low.x * 0.5 + 0.5, 0.5 - high.y * 0.5) * size - 1.0, vec2f(0.0), size - 1.0);
+    let b = clamp(vec2f(high.x * 0.5 + 0.5, 0.5 - low.y * 0.5) * size + 1.0, vec2f(0.0), size - 1.0);
+    // the level where that is at most two texels each way
+    let levels = textureNumLevels(hzb);
+    let level = u32(clamp(ceil(log2(max(max(b.x - a.x, b.y - a.y), 1.0))), 0.0, f32(levels - 1u)));
+    let span = f32(1u << level);
+    let last = vec2i(textureDimensions(hzb, level)) - vec2i(1);
+    let first_texel = min(vec2i(floor(a / span)), last);
+    let last_texel = min(vec2i(floor(b / span)), last);
+    var farthest = 1.0;
+    for (var y = first_texel.y; y <= last_texel.y; y++) {
+        for (var x = first_texel.x; x <= last_texel.x; x++) {
+            farthest = min(farthest, textureLoad(hzb, vec2i(x, y), i32(level)).r);
+        }
+    }
+    return nearest < farthest;
+}
+
+// a candidate found in view: its place written after those of its batch found before
+fn keep(candidate: vec2<u32>) -> u32 {
+    let batch = batches[candidate.y];
+    let arg = bitcast<u32>(batch.half.w);
+    let slot = atomicAdd(&args[arg * 5u + 1u], 1u);
+    visible[bitcast<u32>(batch.center.w) + slot] = candidate.x;
+    return arg;
+}
+
+@compute @workgroup_size(64)
+fn cs_cull(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= numbers.counts.y) {
+        return;
+    }
+    let candidate = candidates[numbers.counts.x + id.x];
+    let bounds = world_box(candidate);
+    if (!in_view(bounds)) {
+        return;
+    }
+    // what was hidden a frame ago waits for the second turn
+    if (numbers.more.y == 1u && hidden_in(bounds, numbers.before)) {
+        let at = atomicAdd(&hidden_counts[numbers.more.x], 1u);
+        hidden[numbers.counts.x + at] = numbers.counts.x + id.x;
+        return;
+    }
+    keep(candidate);
+}
+
+// where the places of the second turn start in each batch: after the first turn's
+@compute @workgroup_size(64)
+fn cs_late_args(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= numbers.counts.w) {
+        return;
+    }
+    let arg = bitcast<u32>(batches[numbers.counts.z + id.x].half.w);
+    let early = atomicLoad(&args[arg * 5u + 1u]);
+    atomicAdd(&args[(arg + numbers.counts.w) * 5u + 4u], early);
+}
+
+@compute @workgroup_size(64)
+fn cs_late(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= atomicLoad(&hidden_counts[numbers.more.x])) {
+        return;
+    }
+    let candidate = candidates[hidden[numbers.counts.x + id.x]];
+    if (hidden_in(world_box(candidate), numbers.now)) {
+        return;
+    }
+    let arg = keep(candidate);
+    atomicAdd(&args[(arg + numbers.counts.w) * 5u + 1u], 1u);
+}
+";
+
+/// The first level of a view's `hzb`: its depth as floats.
+pub const HZB_FIRST_WGSL: str = "
+@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(1) var first: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8) fn cs_hzb_first(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(first);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    textureStore(first, vec2i(id.xy), vec4f(textureLoad(depth, vec2i(id.xy), 0), 0.0, 0.0, 1.0));
+}
+";
+
+/// A smaller level of a view's `hzb`: the farthest of what each texel covers.
+pub const HZB_DOWN_WGSL: str = "
+@group(0) @binding(0) var above: texture_2d<f32>;
+@group(0) @binding(1) var below: texture_storage_2d<r32float, write>;
+
+// nearer is greater
+@compute @workgroup_size(8, 8) fn cs_hzb_down(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(below);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    let over = vec2i(textureDimensions(above));
+    let last = over - vec2i(1);
+    let p = vec2i(id.xy) * 2;
+    // where the level above has an odd size its last row and column belong to no four:
+    // each four takes the row and the column after it as well
+    let wide = 2 + (over.x & 1);
+    let high = 2 + (over.y & 1);
+    var farthest = 1.0;
+    for (var y = 0; y < high; y++) {
+        for (var x = 0; x < wide; x++) {
+            farthest = min(farthest, textureLoad(above, min(p + vec2i(x, y), last), 0).r);
+        }
+    }
+    textureStore(below, vec2i(id.xy), vec4f(farthest, 0.0, 0.0, 1.0));
+}
+";

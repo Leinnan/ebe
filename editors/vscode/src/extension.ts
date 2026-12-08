@@ -4,7 +4,7 @@
 
 import * as vscode from "vscode";
 import { State } from "vscode-languageclient/node";
-import { ClientManager } from "./clients";
+import { ClientManager, LspPin } from "./clients";
 import { MANIFEST, clearRootCache, findRoot } from "./roots";
 import { EbeTaskProvider, TASK_TYPE, pickProgram, pickRoot, runCommand } from "./tasks";
 import { debugTest } from "./debugTest";
@@ -33,6 +33,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<EbeApi
     }
     const root = document.uri.scheme === "file" ? findRoot(document.uri.fsPath) : undefined;
     const client = root ? clients.get(root) : undefined;
+    const configuration = root ? clients.configuration(root) : undefined;
+    status.command = "ebe.showOutput";
     if (!root) {
       status.text = "$(warning) Ebe";
       status.tooltip = `No ${MANIFEST} above this file`;
@@ -42,6 +44,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<EbeApi
     } else if (client.state === State.Starting) {
       status.text = "$(sync~spin) Ebe";
       status.tooltip = `Starting the language server for ${root}`;
+    } else if (configuration) {
+      status.text = `$(check) Ebe: ${configuration.label}`;
+      const mode = configuration.mode === "pinned" ? "Pinned" : "Following recent builds";
+      status.tooltip = `${mode} for ${root}. Click to select an LSP configuration.`;
+      status.command = "ebe.selectLspConfiguration";
     } else {
       status.text = "$(check) Ebe";
       status.tooltip = `Language server running for ${root}`;
@@ -74,6 +81,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<EbeApi
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async (event) => {
+      if (event.affectsConfiguration("ebe.lsp.configuration")) {
+        await clients.refreshConfiguration();
+      }
       if (event.affectsConfiguration("ebe.path") || event.affectsConfiguration("ebe.trace.server")) {
         const choice = await vscode.window.showInformationMessage(
           "Ebe: restart the language servers to apply the new settings?",
@@ -92,6 +102,45 @@ export async function activate(context: vscode.ExtensionContext): Promise<EbeApi
 
   context.subscriptions.push(
     vscode.commands.registerCommand("ebe.showOutput", () => output.show()),
+    vscode.commands.registerCommand("ebe.selectLspConfiguration", async () => {
+      const root = await pickRoot();
+      if (!root) {
+        return;
+      }
+      const mode = await vscode.window.showQuickPick(["Follow recent builds", "Pin a configuration"]);
+      if (mode === "Follow recent builds") {
+        await clients.setConfiguration(root, null);
+        return;
+      }
+      if (mode !== "Pin a configuration") {
+        return;
+      }
+      const active = clients.configuration(root)?.configuration;
+      const target = await vscode.window.showInputBox({
+        prompt: "Target (host, wasm, ios, ios-sim, android, or a supported target triple)",
+        value: active?.target ?? "host",
+      });
+      if (target === undefined) {
+        return;
+      }
+      const features = await vscode.window.showInputBox({
+        prompt: "Additional features, separated by commas or spaces",
+        value: active?.features?.join(",") ?? "",
+      });
+      if (features === undefined) {
+        return;
+      }
+      const defaults = await vscode.window.showQuickPick(["Use default features", "Disable default features"]);
+      if (defaults === undefined) {
+        return;
+      }
+      const pin: LspPin = {
+        target: target.trim() || "host",
+        features: features.split(/[ ,]+/).filter(Boolean),
+        noDefaultFeatures: defaults === "Disable default features",
+      };
+      await clients.setConfiguration(root, pin);
+    }),
     vscode.commands.registerCommand("ebe.restartServer", async () => {
       const document = vscode.window.activeTextEditor?.document;
       const root = document?.uri.scheme === "file" ? findRoot(document.uri.fsPath) : undefined;
@@ -162,6 +211,119 @@ export async function activate(context: vscode.ExtensionContext): Promise<EbeApi
       runCommand("test", { root, args: ["--exact", name] }),
     ),
     vscode.commands.registerCommand("ebe.debugTest", (root: string, name: string) => debugTest(root, name)),
+    vscode.commands.registerCommand("ebe.runExample", (root: string, name: string) =>
+      runCommand("run", { root, args: ["--example", name] }),
+    ),
+    vscode.commands.registerCommand("ebe.runDocTest", (root: string, name: string) =>
+      runCommand("test", { root, args: ["--doc", "--exact", name] }),
+    ),
+    vscode.commands.registerCommand("ebe.inspect", async () => {
+      const root = await pickRoot();
+      if (!root) {
+        return;
+      }
+      await runCommand("inspect", { root, args: ["--serve", "--open"] });
+    }),
+  );
+
+  // Flowistry-style focus slicing backed by the `ebe/slice` LSP request.
+  const dimDecoration = vscode.window.createTextEditorDecorationType({ opacity: "0.35" });
+  const moveDecoration = vscode.window.createTextEditorDecorationType({
+    backgroundColor: "rgba(210, 153, 34, 0.22)",
+    border: "1px solid rgba(210, 153, 34, 0.6)",
+  });
+  const dropDecoration = vscode.window.createTextEditorDecorationType({
+    backgroundColor: "rgba(248, 81, 73, 0.22)",
+    border: "1px solid rgba(248, 81, 73, 0.6)",
+  });
+  const clearSlice = (editor?: vscode.TextEditor) => {
+    const targets = editor ? [editor] : vscode.window.visibleTextEditors;
+    for (const ed of targets) {
+      ed.setDecorations(dimDecoration, []);
+      ed.setDecorations(moveDecoration, []);
+      ed.setDecorations(dropDecoration, []);
+    }
+  };
+  interface SliceRange {
+    start: { line: number; character: number };
+    end: { line: number; character: number };
+  }
+  interface EbeSliceReply {
+    targetName: string;
+    direction: string;
+    functionRange: SliceRange;
+    focusRanges: SliceRange[];
+    moveRanges: SliceRange[];
+    dropRanges: SliceRange[];
+  }
+  const toRange = (r: SliceRange) =>
+    new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
+
+  let sliceRequest = 0;
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument(({ document }) => {
+      for (const editor of vscode.window.visibleTextEditors) {
+        if (editor.document === document) clearSlice(editor);
+      }
+    }),
+    dimDecoration,
+    moveDecoration,
+    dropDecoration,
+    vscode.commands.registerCommand("ebe.clearSlice", () => { sliceRequest++; clearSlice(); }),
+    vscode.commands.registerCommand("ebe.focusSlice", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== "ebe") {
+        return;
+      }
+      const root = findRoot(editor.document.uri.fsPath);
+      const client = root ? clients.get(root) : undefined;
+      if (!client) {
+        void vscode.window.showWarningMessage("Ebe language server is not running for this file.");
+        return;
+      }
+      const requested = ++sliceRequest;
+      const version = editor.document.version;
+      const position = editor.selection.active;
+      let reply: EbeSliceReply | null;
+      try {
+        reply = await client.sendRequest<EbeSliceReply | null>("ebe/slice", {
+          textDocument: { uri: editor.document.uri.toString() },
+          position: { line: position.line, character: position.character },
+          direction: "both",
+        });
+      } catch {
+        if (requested === sliceRequest) {
+          clearSlice(editor);
+          void vscode.window.showWarningMessage("Ebe could not load a dataflow slice for this file.");
+        }
+        return;
+      }
+      if (requested !== sliceRequest || editor.document.version !== version
+          || vscode.window.activeTextEditor !== editor || !editor.selection.active.isEqual(position)) {
+        return;
+      }
+      if (!reply) {
+        clearSlice(editor);
+        void vscode.window.showInformationMessage("No dataflow slice found at cursor.");
+        return;
+      }
+      const focusLines = new Set<number>();
+      for (const r of reply.focusRanges) {
+        for (let l = r.start.line; l <= r.end.line; l++) {
+          focusLines.add(l);
+        }
+      }
+      const dimRanges: vscode.Range[] = [];
+      for (let l = reply.functionRange.start.line; l <= reply.functionRange.end.line; l++) {
+        if (!focusLines.has(l) && l < editor.document.lineCount) {
+          dimRanges.push(editor.document.lineAt(l).range);
+        }
+      }
+      editor.setDecorations(dimDecoration, dimRanges);
+      editor.setDecorations(moveDecoration, reply.moveRanges.map(toRange));
+      editor.setDecorations(dropDecoration, reply.dropRanges.map(toRange));
+      vscode.window.setStatusBarMessage(`Ebe slice: ${reply.targetName} (${reply.direction})`, 4000);
+    }),
   );
 
   for (const document of vscode.workspace.textDocuments) {

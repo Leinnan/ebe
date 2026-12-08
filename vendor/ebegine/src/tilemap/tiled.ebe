@@ -1,0 +1,222 @@
+//! Importers for Tiled JSON (`.tmj`) and LDtk JSON (`.ldtk`) level maps into [TileMap].
+
+use core::json;
+
+/// An entity / marker object read from a Tiled object layer.
+#[reflect]
+pub struct TiledObject {
+    /// Object name.
+    #[default]
+    pub name: String,
+    /// Object type/class (`type` in Tiled JSON).
+    #[default]
+    pub kind: String,
+    /// X position in pixels.
+    #[default]
+    pub x: f32,
+    /// Y position in pixels.
+    #[default]
+    pub y: f32,
+    /// Width in pixels.
+    #[default]
+    pub width: f32,
+    /// Height in pixels.
+    #[default]
+    pub height: f32,
+}
+
+/// Result of parsing a Tiled `.tmj` JSON file.
+pub struct TiledMap {
+    /// Populated multi-layer [TileMap].
+    pub map: TileMap,
+    /// Objects extracted from all `"objectgroup"` layers.
+    pub objects: Vec<TiledObject>,
+    /// Map width in tiles.
+    pub width: i32,
+    /// Map height in tiles.
+    pub height: i32,
+}
+
+#[reflect]
+struct TiledLayerJson {
+    #[default]
+    name: String,
+    #[default]
+    kind: String,
+    #[default]
+    width: i32,
+    #[default]
+    height: i32,
+    #[default(true)]
+    visible: bool,
+    #[default]
+    data: Vec<u32>,
+    #[default]
+    objects: Vec<TiledObject>,
+}
+
+#[reflect]
+struct TiledRootJson {
+    width: i32,
+    height: i32,
+    tilewidth: f32,
+    tileheight: f32,
+    #[default]
+    layers: Vec<TiledLayerJson>,
+}
+
+/// Tiled GID flag bitmasks.
+const TILED_FLIP_H: u32 = 0x80000000;
+const TILED_FLIP_V: u32 = 0x40000000;
+const TILED_FLIP_D: u32 = 0x20000000;
+const TILED_GID_MASK: u32 = 0x1FFFFFFF;
+
+/// Parses a Tiled JSON map (`.tmj`), extracting all `"tilelayer"` layers (including
+/// horizontal, vertical, and diagonal flip bits) and `"objectgroup"` objects.
+pub fn parse_tiled_json(text: str) -> Result<TiledMap, String> {
+    // Tiled uses the JSON key `"type"` which is a reserved keyword in Ebe; normalize key names
+    // lightly before deserializing into TiledRootJson.
+    let normalized = text.replace("\"type\":", "\"kind\":");
+    let root: TiledRootJson = match json::from_str(normalized.as_str()) {
+        Ok(r) => r,
+        Err(e) => return Err(format("parse_tiled_json: {}", e)),
+    };
+    let mut map = TileMap::new(root.tilewidth, root.tileheight);
+    let mut objects: Vec<TiledObject> = Vec::new();
+    let mut z = 0.0f32;
+
+    for layer in root.layers.iter() {
+        if layer.kind.as_str() == "tilelayer" {
+            let li = map.add_layer(layer.name.as_str(), z);
+            if let Some(l) = map.layer_mut(li) {
+                l.visible = layer.visible;
+            }
+            let lw = if layer.width > 0 { layer.width } else { root.width };
+            for idx in 0..layer.data.len() {
+                let raw = layer.data[idx];
+                let gid = raw & TILED_GID_MASK;
+                if gid == 0 {
+                    continue;
+                }
+                let mut flags = 0u8;
+                if raw & TILED_FLIP_H != 0 {
+                    flags = flags | TILE_FLIP_H;
+                }
+                if raw & TILED_FLIP_V != 0 {
+                    flags = flags | TILE_FLIP_V;
+                }
+                if raw & TILED_FLIP_D != 0 {
+                    flags = flags | TILE_FLIP_D;
+                }
+                let x = (idx as i32) % lw;
+                let y = (idx as i32) / lw;
+                map.set_tile(li, x, y, gid, flags);
+            }
+            z += 1.0;
+        } else if layer.kind.as_str() == "objectgroup" {
+            for obj in layer.objects.iter() {
+                objects.push(TiledObject {
+                    name: obj.name.clone(),
+                    kind: obj.kind.clone(),
+                    x: obj.x,
+                    y: obj.y,
+                    width: obj.width,
+                    height: obj.height,
+                });
+            }
+        }
+    }
+
+    Ok(TiledMap { map, objects, width: root.width, height: root.height })
+}
+
+#[reflect]
+struct LdtkTileJson {
+    px: [i32; 2],
+    #[default]
+    f: u8,
+    t: u32,
+}
+
+#[reflect]
+struct LdtkLayerJson {
+    #[default]
+    __identifier: String,
+    #[default(16)]
+    __gridSize: i32,
+    #[default]
+    __cWid: i32,
+    #[default(true)]
+    visible: bool,
+    #[default]
+    gridTiles: Vec<LdtkTileJson>,
+    #[default]
+    autoLayerTiles: Vec<LdtkTileJson>,
+    #[default]
+    intGridCsv: Vec<u32>,
+}
+
+#[reflect]
+struct LdtkLevelJson {
+    #[default]
+    layerInstances: Vec<LdtkLayerJson>,
+}
+
+#[reflect]
+struct LdtkRootJson {
+    #[default]
+    levels: Vec<LdtkLevelJson>,
+}
+
+/// Parses level `level_index` from an LDtk JSON project file (`.ldtk`) into a [TileMap].
+/// Tile IDs are shifted by `+1` so LDtk tile `0` maps to 1-based tile ID `1`.
+pub fn parse_ldtk_level(text: str, level_index: usize) -> Result<TileMap, String> {
+    let root: LdtkRootJson = match json::from_str(text) {
+        Ok(r) => r,
+        Err(e) => return Err(format("parse_ldtk_level: {}", e)),
+    };
+    if level_index >= root.levels.len() {
+        return Err(format("parse_ldtk_level: level {} out of range ({})", level_index, root.levels.len()));
+    }
+    let level = &root.levels[level_index];
+    let grid_size = if !level.layerInstances.is_empty() { level.layerInstances[0].__gridSize.max(1) as f32 } else { 16.0 };
+    let mut map = TileMap::new(grid_size, grid_size);
+
+    // LDtk stores layers top-to-bottom; iterate in reverse so z increases front-to-back.
+    let mut z = 0.0f32;
+    let mut i = level.layerInstances.len();
+    while i > 0 {
+        i -= 1;
+        let inst = &level.layerInstances[i];
+        let gs = inst.__gridSize.max(1);
+        let li = map.add_layer(inst.__identifier.as_str(), z);
+        if let Some(l) = map.layer_mut(li) {
+            l.visible = inst.visible;
+        }
+        let tiles = if !inst.gridTiles.is_empty() { inst.gridTiles.as_slice() } else { inst.autoLayerTiles.as_slice() };
+        if !tiles.is_empty() {
+            for tile in tiles.iter() {
+                let cx = tile.px[0] / gs;
+                let cy = tile.px[1] / gs;
+                let mut flags = 0u8;
+                if tile.f & 1 != 0 {
+                    flags = flags | TILE_FLIP_H;
+                }
+                if tile.f & 2 != 0 {
+                    flags = flags | TILE_FLIP_V;
+                }
+                map.set_tile(li, cx, cy, tile.t + 1, flags);
+            }
+        } else if !inst.intGridCsv.is_empty() && inst.__cWid > 0 {
+            for idx in 0..inst.intGridCsv.len() {
+                let v = inst.intGridCsv[idx];
+                if v != 0 {
+                    map.set_tile(li, (idx as i32) % inst.__cWid, (idx as i32) / inst.__cWid, v, 0);
+                }
+            }
+        }
+        z += 1.0;
+    }
+
+    Ok(map)
+}

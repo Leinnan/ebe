@@ -1,0 +1,407 @@
+// Records as values of `#[reflect]` types.
+
+use core::fmt_float;
+use core::fmt_float32;
+use core::reflect;
+use core::reflect::{Attr, Builder, Field, Kind, Ref, TypeInfo, VariantKind};
+
+/// Every record of `text` as a `T`, read with the default [Options]: a field of the struct
+/// for each column of the same name.
+///
+/// ```
+/// use core::csv;
+///
+/// #[reflect]
+/// struct Line { id: String, text: String, #[default] weight: f32 }
+///
+/// let lines = csv::from_str::<Line>("id,text\nhello,Witaj\nbye,Bywaj\n").unwrap();
+/// assert(lines.len() == 2 && lines[1].text.as_str() == "Bywaj" && lines[0].weight == 0.0);
+/// ```
+pub fn from_str<T>(text: str) -> Result<Vec<T>, Error> {
+    from_str_with::<T>(text, Options::new())
+}
+
+/// Every record of `text` as a `T`, read as `options` say. Without headers, the fields of a
+/// row are its columns in order.
+pub fn from_str_with<T>(text: str, options: Options) -> Result<Vec<T>, Error> {
+    let values = read(text, options, type_info::<T>())?;
+    let mut out: Vec<T> = Vec::with_capacity(values.len());
+    for value in values.into_iter() {
+        match value.take::<T>() {
+            Ok(v) => out.push(v),
+            Err(other) => return fail_at(format("read a `{}` where a different type was asked for", other.info().name), 0),
+        }
+    }
+    Ok(out)
+}
+
+/// Every record of `text` as a value of the described type: a struct or a tuple.
+pub fn read(text: str, options: Options, info: &TypeInfo) -> Result<Vec<reflect::Value>, Error> {
+    match info.kind {
+        Kind::Struct | Kind::Tuple => {}
+        _ => return fail_at(format("a record is read into a struct or a tuple, not a `{}`", info.name), 0),
+    }
+    let has_headers = options.has_headers;
+    let mut reader = Reader::with_options(text, options);
+    let headers = reader.headers()?.clone();
+    // where each field of the row is in a record
+    let fields = row_fields(info);
+    let mut columns: Vec<Option<usize>> = Vec::with_capacity(fields.len());
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        let column = if csv_flag(field.attrs, "skip") {
+            None
+        } else if has_headers && info.kind == Kind::Struct {
+            headers.position(text_name(field.name, field.attrs, info.attrs).as_str())
+        } else {
+            Some(i)
+        };
+        columns.push(column);
+        i += 1;
+    }
+    let mut out: Vec<reflect::Value> = Vec::new();
+    loop {
+        let record = match reader.next_record() {
+            Some(Ok(record)) => record,
+            Some(Err(e)) => return Err(e),
+            None => return Ok(out),
+        };
+        out.push(row(&record, info, fields, columns.as_slice())?);
+    }
+}
+
+/// The fields of a struct, or the elements of a tuple.
+fn row_fields(info: &TypeInfo) -> [Field] {
+    info.fields
+}
+
+fn row(record: &Record, info: &TypeInfo, fields: [Field], columns: [Option<usize>]) -> Result<reflect::Value, Error> {
+    let mut builder = built(Builder::new(info), record.line)?;
+    let whole_default = info.attr("default").is_some();
+    let mut whole: Option<reflect::Value> = None;
+    let mut i = 0;
+    while i < fields.len() {
+        let field = fields[i];
+        let cell = match columns[i] {
+            Some(column) => record.get(column),
+            None => None,
+        };
+        let shown = text_name(field.name, field.attrs, info.attrs);
+        let value = match cell {
+            Some(text) => {
+                if text.len() == 0 && field.ty.kind != Kind::Option && field.ty.kind != Kind::String {
+                    None
+                } else {
+                    match cell_value(text, field.ty) {
+                        Ok(v) => Some(v),
+                        Err(message) => return fail_at(format("field `{}`: {}", shown, message), record.line),
+                    }
+                }
+            }
+            None => None,
+        };
+        let value = match value {
+            Some(v) => v,
+            None => {
+                // an empty or missing cell: the field's default, the struct's, `None`
+                match field_default(field, record.line)? {
+                    Some(v) => v,
+                    None => {
+                        if whole_default {
+                            if whole.is_none() {
+                                if !info.has_default() {
+                                    let why = format("`{}` does not implement `Default`", info.name);
+                                    return fail_at(format("`{}` is `#[default]`, but {}", info.name, why), 0);
+                                }
+                                whole = Some(built(reflect::Value::default_of(info), record.line)?);
+                            }
+                            let copy = match &whole {
+                                Some(made) => made.as_ref().field_at(i).to_value(),
+                                None => None,
+                            };
+                            match copy {
+                                Some(v) => v,
+                                None => return fail_at(format("field `{}`: a `{}` cannot be copied", shown, field.ty.name), record.line),
+                            }
+                        } else if field.ty.kind == Kind::Option {
+                            built(reflect::Value::none(field.ty), record.line)?
+                        } else if csv_flag(field.attrs, "skip") && field.ty.has_default() {
+                            built(reflect::Value::default_of(field.ty), record.line)?
+                        } else if columns[i].is_none() {
+                            return fail_at(format("missing column `{}`", shown), record.line);
+                        } else {
+                            return fail_at(format("field `{}` is empty", shown), record.line);
+                        }
+                    }
+                }
+            }
+        };
+        built(builder.set(i, value), record.line)?;
+        i += 1;
+    }
+    built(builder.finish(), record.line)
+}
+
+/// The value of a `#[default]` field.
+fn field_default(field: Field, line: usize) -> Result<Option<reflect::Value>, Error> {
+    let attr = match field.attr("default") {
+        Some(attr) => attr,
+        None => return Ok(None),
+    };
+    if attr.args.len() == 0 {
+        if !field.ty.has_default() {
+            let why = format("`{}` does not implement `Default`", field.ty.name);
+            return fail_at(format("field `{}` is `#[default]`, but {}", field.name, why), 0);
+        }
+        return Ok(Some(built(reflect::Value::default_of(field.ty), line)?));
+    }
+    let arg = attr.args[0];
+    let text = if arg.value.is_empty() { arg.key } else { arg.value };
+    match cell_value(text, field.ty) {
+        Ok(v) => Ok(Some(v)),
+        Err(message) => fail_at(format("the default `{}` of field `{}`: {}", text, field.name, message), 0),
+    }
+}
+
+fn built<T>(result: Result<T, reflect::Error>, line: usize) -> Result<T, Error> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => fail_at(e.message(), line),
+    }
+}
+
+/// A value of the described type from the text of one cell.
+fn cell_value(text: str, info: &TypeInfo) -> Result<reflect::Value, String> {
+    let made = match info.kind {
+        Kind::Bool => {
+            if text == "true" {
+                reflect::Value::from_bool(info, true)
+            } else if text == "false" {
+                reflect::Value::from_bool(info, false)
+            } else {
+                return Err(format("expected `true` or `false`, found `{}`", text));
+            }
+        }
+        Kind::Int => match text.parse_int() {
+            Ok(n) => reflect::Value::from_i64(info, n),
+            Err(_) => return Err(format("expected `{}`, found `{}`", info.name, text)),
+        },
+        Kind::Uint => match text.parse_uint() {
+            Ok(n) => reflect::Value::from_u64(info, n),
+            Err(_) => return Err(format("expected `{}`, found `{}`", info.name, text)),
+        },
+        Kind::Float => match text.parse_float() {
+            Ok(n) => reflect::Value::from_f64(info, if info.size == 4 { (n as f32) as f64 } else { n }),
+            Err(_) => return Err(format("expected `{}`, found `{}`", info.name, text)),
+        },
+        Kind::Char => {
+            let chars = text.chars().collect::<Vec<_>>();
+            if chars.len() != 1 {
+                return Err(format("expected one character, found `{}`", text));
+            }
+            reflect::Value::from_char(info, chars[0])
+        }
+        Kind::String => return Ok(reflect::Value::of(String::from(text))),
+        Kind::Option => {
+            if text.len() == 0 {
+                reflect::Value::none(info)
+            } else {
+                let inner = cell_value(text, info.args[0])?;
+                reflect::Value::some(info, inner)
+            }
+        }
+        Kind::Enum => {
+            for variant in info.variants {
+                if text_name(variant.name, variant.attrs, info.attrs).as_str() == text {
+                    match variant.kind {
+                        VariantKind::Unit => {}
+                        _ => return Err(format("the variant `{}` has fields, which a cell cannot hold", variant.name)),
+                    }
+                    let builder = match Builder::variant(info, variant.name) {
+                        Ok(b) => b,
+                        Err(e) => return Err(e.message()),
+                    };
+                    return match builder.finish() {
+                        Ok(v) => Ok(v),
+                        Err(e) => Err(e.message()),
+                    };
+                }
+            }
+            return Err(format("`{}` has no variant `{}`", info.name, text));
+        }
+        Kind::Struct => {
+            if csv_flag(info.attrs, "transparent") && info.fields.len() == 1 {
+                let inner = cell_value(text, info.fields[0].ty)?;
+                let mut builder = match Builder::new(info) {
+                    Ok(b) => b,
+                    Err(e) => return Err(e.message()),
+                };
+                match builder.set(0, inner) {
+                    Ok(_) => {}
+                    Err(e) => return Err(e.message()),
+                }
+                builder.finish()
+            } else {
+                return Err(format("a `{}` cannot be a cell", info.name));
+            }
+        }
+        _ => return Err(format("a `{}` cannot be a cell", info.name)),
+    };
+    match made {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.message()),
+    }
+}
+
+/// The rows as CSV text: the names of the fields as headers, then a record for each row.
+///
+/// ```
+/// use core::csv;
+///
+/// #[reflect]
+/// struct Frame { index: u32, ms: f32, #[csv(rename = "note")] label: Option<String> }
+///
+/// let mut frames: Vec<Frame> = Vec::new();
+/// frames.push(Frame { index: 0, ms: 16.6, label: None });
+/// frames.push(Frame { index: 1, ms: 8.25, label: Some(String::from("load, then draw")) });
+/// let text = csv::to_string(frames.as_slice()).unwrap();
+/// assert(text.as_str() == "index,ms,note\n0,16.6,\n1,8.25,\"load, then draw\"\n");
+/// ```
+pub fn to_string<T>(rows: [T]) -> Result<String, Error> {
+    let mut writer = Writer::new();
+    write_rows(rows, &mut writer, true)?;
+    Ok(writer.finish())
+}
+
+/// Write the rows with `writer`, with the names of the fields as headers first when
+/// `headers` says so.
+pub fn write_rows<T>(rows: [T], writer: &mut Writer, headers: bool) -> Result<(), Error> {
+    let info = type_info::<T>();
+    match info.kind {
+        Kind::Struct | Kind::Tuple => {}
+        _ => return fail_at(format("a record is written from a struct or a tuple, not a `{}`", info.name), 0),
+    }
+    if headers && info.kind == Kind::Struct {
+        for field in info.fields {
+            if !csv_flag(field.attrs, "skip") {
+                writer.write_field(text_name(field.name, field.attrs, info.attrs).as_str());
+            }
+        }
+        writer.end_record();
+    }
+    let mut i = 0;
+    while i < rows.len() {
+        write_row(reflect::of(&rows[i]), writer)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Write one struct or tuple as a record.
+pub fn write_row(row: Ref, writer: &mut Writer) -> Result<(), Error> {
+    let info = row.info();
+    let fields = info.fields;
+    let mut i = 0;
+    while i < fields.len() {
+        if !csv_flag(fields[i].attrs, "skip") {
+            let mut text = String::new();
+            cell_text(row.field_at(i), &mut text)?;
+            writer.write_field(text.as_str());
+        }
+        i += 1;
+    }
+    writer.end_record();
+    Ok(())
+}
+
+fn cell_text(value: Ref, out: &mut String) -> Result<(), Error> {
+    let info = value.info();
+    match info.kind {
+        Kind::Bool => out.push_str(if value.as_bool().unwrap() { "true" } else { "false" }),
+        Kind::Int => format_into(out, "{}", value.as_i64().unwrap()),
+        Kind::Uint => format_into(out, "{}", value.as_u64().unwrap()),
+        Kind::Float => {
+            let n = value.as_f64().unwrap();
+            if n != n {
+                out.push_str("NaN");
+            } else if n - n != 0.0 {
+                out.push_str(if n > 0.0 { "inf" } else { "-inf" });
+            } else {
+                let start = out.len();
+                if info.size == 4 {
+                    fmt_float32(out, n as f32);
+                } else {
+                    fmt_float(out, n);
+                }
+                finish_float(out, start);
+            }
+        }
+        Kind::Char => out.push_char(value.as_char().unwrap()),
+        Kind::String | Kind::Str => out.push_str(value.as_str().unwrap()),
+        Kind::Option => match value.some() {
+            Some(inner) => cell_text(inner, out)?,
+            None => {}
+        },
+        Kind::Enum => {
+            let variant = value.variant().unwrap();
+            match variant.kind {
+                VariantKind::Unit => out.push_str(text_name(variant.name, variant.attrs, info.attrs).as_str()),
+                _ => return fail_at(format("the variant `{}` has fields, which a cell cannot hold", variant.name), 0),
+            }
+        }
+        Kind::Struct => {
+            if csv_flag(info.attrs, "transparent") && info.fields.len() == 1 {
+                return cell_text(value.field_at(0), out);
+            }
+            return fail_at(format("a `{}` cannot be a cell", info.name), 0);
+        }
+        Kind::Ref => return cell_text(value.deref(), out),
+        _ => return fail_at(format("a `{}` cannot be a cell", info.name), 0),
+    }
+    Ok(())
+}
+
+/// Give a number written from `start` on a decimal point if it has neither point nor exponent,
+/// as Rust writes floats.
+fn finish_float(out: &mut String, start: usize) {
+    let bytes = out.as_str().bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' || b == b'e' || b == b'E' {
+            return;
+        }
+        i += 1;
+    }
+    out.push_str(".0");
+}
+
+fn csv_arg(attrs: [Attr], key: str) -> Option<str> {
+    for attr in attrs {
+        if attr.name == "csv" {
+            match attr.get(key) {
+                Some(value) => return Some(value),
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn csv_flag(attrs: [Attr], key: str) -> bool {
+    csv_arg(attrs, key).is_some()
+}
+
+/// The name a field or a variant has in the text: its own `rename`, or its name in the case
+/// its owner's `rename_all` asks for.
+fn text_name(name: str, attrs: [Attr], owner: [Attr]) -> String {
+    match csv_arg(attrs, "rename") {
+        Some(other) => return String::from(other),
+        None => {}
+    }
+    match csv_arg(owner, "rename_all") {
+        Some(case) => reflect::recase(name, case),
+        None => String::from(name),
+    }
+}

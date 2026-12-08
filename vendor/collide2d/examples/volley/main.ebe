@@ -1,0 +1,101 @@
+//! Bullets and enemies on `collide2d`, without a window: a gun finds what is in its line of
+//! fire with a ray cast, and its bullets are sensors that hurt the enemies they touch. The
+//! game moves every body itself; the space only says what meets what.
+//!
+//!     ebe run --example volley
+
+use collide2d::{BodyDesc, BodyId, Filter, Layers, Shape, Space};
+use core::math3d::Vec2;
+
+const WALL: u32 = 1;
+const ENEMY: u32 = 2;
+const BULLET: u32 = 4;
+
+/// Seconds a step takes.
+const STEP: f32 = 0.05;
+const BULLET_SPEED: f32 = 200.0;
+
+struct Enemy {
+    name: str,
+    body: BodyId,
+    health: i32,
+}
+
+struct Bullet {
+    body: BodyId,
+    direction: Vec2,
+}
+
+/// Say what a shot from the gun in `direction` would meet first.
+fn line_of_fire(space: &mut Space, enemies: &Vec<Enemy>, wall: BodyId, direction: Vec2) {
+    match space.cast_ray(Vec2::ZERO, direction, 500.0, &Filter::mask(ENEMY | WALL)) {
+        Some(hit) if hit.body == wall => println("the line of fire ends at the wall, {:.0} away", hit.distance),
+        Some(hit) => println("the {} is in the line of fire, {:.0} away", enemies[space.user(hit.body) as usize].name, hit.distance),
+        None => println("nothing is in the line of fire"),
+    }
+}
+
+fn main() {
+    let mut space = Space::new(16.0);
+    // the wall at the end of the range stops the bullets that miss
+    let wall = space.add(BodyDesc::new(Shape::rect(4.0, 120.0)).at(Vec2::new(140.0, 0.0)).layers(Layers::new(WALL, BULLET)));
+    let mut enemies: Vec<Enemy> = Vec::new();
+    let places = [("grunt", Vec2::new(60.0, 0.0), 1), ("brute", Vec2::new(100.0, 4.0), 2), ("scout", Vec2::new(80.0, 40.0), 1)];
+    for (i, (name, at, health)) in places.iter().enumerate() {
+        let desc = BodyDesc::new(Shape::circle(6.0)).at(*at).layers(Layers::new(ENEMY, BULLET)).user(i as u64);
+        enemies.push(Enemy { name: *name, body: space.add(desc), health: *health });
+    }
+
+    // what the gun would hit first, straight ahead and then aimed at the scout
+    let ahead = Vec2::new(1.0, 0.0);
+    let aimed = Vec2::new(80.0, 40.0).normalize();
+    line_of_fire(&mut space, &enemies, wall, ahead);
+    line_of_fire(&mut space, &enemies, wall, aimed);
+
+    let mut bullets: Vec<Bullet> = Vec::new();
+    let mut step = 0;
+    let mut fired = 0;
+    while step < 60 && (fired < 5 || !bullets.is_empty()) {
+        // a shot every fifth step: the fourth at the scout, the others ahead
+        if step % 5 == 0 && fired < 5 {
+            let direction = if fired == 3 { aimed } else { ahead };
+            let desc = BodyDesc::new(Shape::circle(2.0)).layers(Layers::new(BULLET, ENEMY | WALL)).sensor();
+            bullets.push(Bullet { body: space.add(desc), direction });
+            fired += 1;
+        }
+        for bullet in bullets.iter() {
+            space.set_position(bullet.body, space.position(bullet.body) + bullet.direction * (BULLET_SPEED * STEP));
+        }
+        space.step();
+        step += 1;
+
+        // a bullet is spent on the first thing it touches
+        let mut spent: Vec<BodyId> = Vec::new();
+        for contact in space.events().iter() {
+            if !contact.started || spent.contains(&contact.a) {
+                continue;
+            }
+            spent.push(contact.a);
+            if contact.b == wall {
+                println("step {}: a bullet hits the wall", step);
+                continue;
+            }
+            let enemy = &mut enemies[space.user(contact.b) as usize];
+            enemy.health -= 1;
+            if enemy.health > 0 {
+                println("step {}: the {} is hit, {} left", step, enemy.name, enemy.health);
+            } else {
+                println("step {}: the {} is down", step, enemy.name);
+                // out of contacts and queries from now on, as a pool puts an entity away
+                space.set_enabled(enemy.body, false);
+            }
+        }
+        for body in spent.iter() {
+            space.remove(*body);
+        }
+        bullets.retain(|bullet| !spent.contains(&bullet.body));
+    }
+    line_of_fire(&mut space, &enemies, wall, ahead);
+    let standing = enemies.iter().filter(|enemy| enemy.health > 0).count();
+    println("{} of {} enemies are standing after {} steps", standing, enemies.len(), step);
+}

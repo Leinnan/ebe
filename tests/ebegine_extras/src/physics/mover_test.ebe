@@ -1,0 +1,139 @@
+// Box3D's character moving by planes, its hull cache, and casts against kinematic
+// capsules.
+
+use box3d;
+
+fn mover_near(a: f32, b: f32, by: f32) -> bool {
+    (a - b).abs() <= by
+}
+
+fn floor_plane() -> box3d::Plane {
+    box3d::Plane { normal: box3d::Vec3::new(0.0, 1.0, 0.0), offset: 0.0 }
+}
+
+#[test]
+fn a_mover_slides_along_a_floor_and_its_velocity_is_clipped() {
+    let mut planes: Vec<box3d::CollisionPlane> = Vec::new();
+    planes.push(box3d::CollisionPlane::rigid(floor_plane()));
+    let solved = box3d::solve_planes(box3d::Vec3::new(1.0, -1.0, 0.0), &mut planes);
+    // it is left touching: Box3D's slop (5 mm) into the plane, which keeps it from jittering
+    assert(mover_near(solved.delta.x, 1.0, 0.0001) && mover_near(solved.delta.y, -0.005, 0.0005));
+    assert(planes[0].push > 0.99);
+    assert(solved.iterations >= 1 && solved.iterations <= 20);
+    let v = box3d::clip_vector(box3d::Vec3::new(2.0, -3.0, 0.5), planes.as_slice());
+    assert(mover_near(v.x, 2.0, 0.0001) && mover_near(v.y, 0.0, 0.0001) && mover_near(v.z, 0.5, 0.0001));
+    // a velocity away from the floor is kept
+    let up = box3d::clip_vector(box3d::Vec3::new(0.0, 3.0, 0.0), planes.as_slice());
+    assert(mover_near(up.y, 3.0, 0.0001));
+}
+
+#[test]
+fn a_soft_plane_pushes_only_so_far_and_leaves_the_velocity() {
+    let mut planes: Vec<box3d::CollisionPlane> = Vec::new();
+    planes.push(box3d::CollisionPlane::soft(floor_plane(), 0.25));
+    let solved = box3d::solve_planes(box3d::Vec3::new(0.0, -1.0, 0.0), &mut planes);
+    assert(mover_near(solved.delta.y, -0.75, 0.0001));
+    assert(mover_near(planes[0].push, 0.25, 0.0001));
+    let v = box3d::clip_vector(box3d::Vec3::new(0.0, -2.0, 0.0), planes.as_slice());
+    assert(mover_near(v.y, -2.0, 0.0001));
+}
+
+#[test]
+fn in_a_corner_a_mover_stays_put() {
+    let mut planes: Vec<box3d::CollisionPlane> = Vec::new();
+    planes.push(box3d::CollisionPlane::rigid(floor_plane()));
+    planes.push(box3d::CollisionPlane::rigid(box3d::Plane { normal: box3d::Vec3::new(-1.0, 0.0, 0.0), offset: 0.0 }));
+    let solved = box3d::solve_planes(box3d::Vec3::new(1.0, -1.0, 0.0), &mut planes);
+    assert(mover_near(solved.delta.x, 0.0, 0.01) && mover_near(solved.delta.y, 0.0, 0.01));
+    let v = box3d::clip_vector(box3d::Vec3::new(1.0, -1.0, 1.0), planes.as_slice());
+    assert(mover_near(v.x, 0.0, 0.0001) && mover_near(v.y, 0.0, 0.0001) && mover_near(v.z, 1.0, 0.0001));
+}
+
+#[test]
+fn the_hull_cache_makes_each_cylinder_once() {
+    let mut hulls = box3d::HullCache::new();
+    let volume = hulls.cylinder(2.0, 0.5, 0.0, 16).unwrap().volume();
+    // a sixteen-sided prism is a little less than the round cylinder
+    let round = 3.14159265 * 0.25 * 2.0;
+    assert(volume < round && volume > round * 0.95);
+    let _ = hulls.cylinder(2.0, 0.5, 0.0, 16).unwrap();
+    assert_eq(hulls.len(), 1);
+    let _ = hulls.cylinder(2.0, 0.5, 1.0, 16).unwrap();
+    assert_eq(hulls.len(), 2);
+    let world = mover_world();
+    let post = world.create_body(&box3d::BodyDef::fixed(box3d::Vec3::new(4.0, 0.0, 0.0)));
+    let _ = post.add_hull(&box3d::ShapeDef::new(), hulls.cylinder(2.0, 0.5, 0.0, 16).unwrap());
+    assert_eq(hulls.len(), 2);
+    world.destroy();
+}
+
+// a world with a floor whose top is at y = 0
+fn mover_world() -> box3d::World {
+    let mut def = box3d::WorldDef::new();
+    def.workers = 1;
+    let world = box3d::World::new(&def).unwrap();
+    let ground = world.create_body(&box3d::BodyDef::fixed(box3d::Vec3::new(0.0, -0.5, 0.0)));
+    let _ = ground.add_box(&box3d::ShapeDef::new(), box3d::Vec3::new(50.0, 0.5, 50.0));
+    world
+}
+
+#[test]
+fn a_capsule_on_the_floor_walks_without_sinking() {
+    let world = mover_world();
+    let capsule = box3d::Capsule::new(box3d::Vec3::new(0.0, 0.5, 0.0), box3d::Vec3::new(0.0, 1.5, 0.0), 0.5);
+    let mut position = box3d::Vec3::new(0.0, 0.0, 0.0);
+    // walking forward while gravity pulls down, for a second
+    for _ in 0..60 {
+        let mut planes: Vec<box3d::CollisionPlane> = Vec::new();
+        for touch in world.collide_mover(position, capsule, box3d::QueryFilter::new()).iter() {
+            planes.push(touch.rigid());
+        }
+        let solved = box3d::solve_planes(box3d::Vec3::new(2.0, -5.0, 0.0) * (1.0 / 60.0), &mut planes);
+        position = position + solved.delta;
+    }
+    assert(mover_near(position.x, 2.0, 0.01));
+    assert(position.y > -0.02 && position.y < 0.05);
+    world.destroy();
+}
+
+#[test]
+fn casts_find_kinematic_capsules() {
+    let world = mover_world();
+    let platform = world.create_body(&box3d::BodyDef { body_type: box3d::KINEMATIC_BODY, position: box3d::Vec3::new(3.0, 1.0, 0.0), ..box3d::BodyDef::new() });
+    let _ = platform.add_capsule(&box3d::ShapeDef::new(), box3d::Capsule::new(box3d::Vec3::new(0.0, 0.0, -1.0), box3d::Vec3::new(0.0, 0.0, 1.0), 0.5));
+    platform.set_linear_velocity(box3d::Vec3::new(0.0, 0.0, 1.0));
+    // a ball rolled at it from the side
+    // (a closure keeps copies of what it captures: the closest is written through a pointer)
+    let mut closest = 2.0f32;
+    let kept = &mut closest as *f32;
+    let ball = box3d::ShapeProxy::sphere(box3d::Vec3::zero(), 0.5);
+    let nearest = |hit: box3d::RayHit| -> f32 {
+        unchecked {
+            if hit.fraction < kept.read() {
+                kept.write(hit.fraction);
+            }
+        }
+        hit.fraction
+    };
+    world.cast_shape(&ball, box3d::Vec3::new(0.0, 1.0, 0.0), box3d::Vec3::new(5.0, 0.0, 0.0), box3d::QueryFilter::new(), nearest);
+    // the ball's edge meets the capsule's 2 along, of 5
+    assert(mover_near(closest, 0.4, 0.01));
+    // a character stepping down onto it from above stops on its top (snapping down)
+    let capsule = box3d::Capsule::new(box3d::Vec3::new(0.0, 0.5, 0.0), box3d::Vec3::new(0.0, 1.5, 0.0), 0.5);
+    let fraction = world.cast_mover(box3d::Vec3::new(3.0, 2.0, 0.0), capsule, box3d::Vec3::new(0.0, -2.0, 0.0), box3d::QueryFilter::new());
+    assert(mover_near(fraction, 0.25, 0.02));
+    // and its planes stand it there
+    let touching = world.collide_mover(box3d::Vec3::new(3.0, 1.49, 0.0), capsule, box3d::QueryFilter::new());
+    let mut up = false;
+    for touch in touching.iter() {
+        if touch.shape.body() == platform && touch.plane.normal.y > 0.9 {
+            up = true;
+        }
+    }
+    assert(up);
+    // after a step it is still found where it moved to
+    world.step(1.0 / 60.0, 4);
+    let after = world.cast_mover(box3d::Vec3::new(3.0, 2.0, 1.0 / 60.0), capsule, box3d::Vec3::new(0.0, -2.0, 0.0), box3d::QueryFilter::new());
+    assert(mover_near(after, 0.25, 0.02));
+    world.destroy();
+}

@@ -1,0 +1,252 @@
+//! What a room mirrors of itself: [Probe] and [Renderer::set_probes].
+//!
+//! The [Environment] is one image for the whole scene, taken from nowhere in it: a ball
+//! in a red room mirrors the sky. A view finds some of what a surface mirrors in its own
+//! picture ([Reflections]), but not what is behind the camera or hidden. A probe is an
+//! image of the scene from a place in it, drawn once (or again when the room changes,
+//! [Renderer::capture_probe]) and blurred for rough surfaces as an environment is. Each
+//! stands for a box of the scene, its room: a surface in the box mirrors the probe's
+//! image in place of the environment, read where the mirrored ray leaves the box, so
+//! that the walls are mirrored where they are and not as if they were endlessly far. The
+//! box is the room itself, wall to wall and floor to ceiling: all of it mirrors the
+//! probe's image, and beyond its sides the probe gives way to the others and to the
+//! environment. Where the boxes of several probes meet, each has its part.
+//!
+//! Only on [Tier::High], where the probes' images are the layers of one texture.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::shader::Library;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let list = DrawList::new();
+//! let filter = EnvironmentFilter::new(app.gpu(), &mut library)?;
+//! renderer.set_probes(app.gpu(), [Probe::room(Vec3::new(0.0, 2.0, 0.0), Vec3::new(12.0, 4.0, 8.0))].as_slice(), 128);
+//! // in a frame, after `renderer.begin`:
+//! renderer.capture_probe(app.gpu(), &filter, 0, &lighting, &list);
+//! ```
+
+use core::replace;
+use core::math3d::Vec3;
+use ebegine::gpu;
+use ebegine::gpu::{Buffer, BufferKind, Format, Gpu, Texture, TextureDesc, TextureKind};
+
+/// The most probes a scene has ([Renderer::set_probes]).
+pub const MAX_PROBES: usize = 32;
+
+// how many numbers the shader's Probe is
+const PROBE_NUMBERS: usize = 12;
+
+/// A place the scene is mirrored from, and the box of the scene it stands for.
+#[copy]
+pub struct Probe {
+    /// Where the scene is looked at from: inside the box, and not inside anything.
+    pub position: Vec3,
+    /// The middle of the box.
+    pub center: Vec3,
+    /// From the middle of the box to its sides: half its width, height and depth.
+    pub half: Vec3,
+    /// How far beyond the box's sides the probe still answers for some of what is
+    /// mirrored, less and less, in the world's units.
+    pub fade: f32,
+    /// How far it sees.
+    pub reach: f32,
+}
+
+impl Probe {
+    /// A probe in the middle of a room of `size` around `center`, that gives way over a
+    /// unit beyond its walls and sees 200 units far.
+    pub fn room(center: Vec3, size: Vec3) -> Probe {
+        Probe { position: center, center, half: size * 0.5, fade: 1.0, reach: 200.0 }
+    }
+
+    /// Looking from `position` instead of the middle.
+    pub fn from(self, position: Vec3) -> Probe {
+        Probe { position, ..self }
+    }
+
+    /// Giving way over `fade` units beyond the sides of its box.
+    pub fn with_fade(self, fade: f32) -> Probe {
+        Probe { fade, ..self }
+    }
+
+    /// How much of what a surface at `point` mirrors the probe answers for, 0 to 1: all
+    /// of it in the box and on its sides, none further beyond them than
+    /// [Probe::fade].
+    pub fn weight_at(self, point: Vec3) -> f32 {
+        let outside = (point - self.center).abs() - self.half;
+        let beyond = outside.x.max(outside.y).max(outside.z).max(0.0);
+        (1.0 - beyond / self.fade.max(0.0001)).max(0.0)
+    }
+}
+
+// The probes of a scene: their images as the layers of one texture, six a probe, and
+// their boxes as the shaders read them.
+struct ProbeSet {
+    list: Vec<Probe>,
+    // which of them have been drawn: the others answer for nothing
+    drawn: Vec<bool>,
+    // every probe's image blurred for rough surfaces, as an environment's
+    maps: Texture,
+    // what a probe's sides are drawn into before they are blurred
+    sides: Texture,
+    values: Buffer,
+    graph: FrameGraph,
+}
+
+// the numbers of the shader's `probes`: of those that are not drawn a box of no size
+// that answers for nothing
+fn probe_numbers(list: [Probe], drawn: [bool], last_level: u32) -> Vec<f32> {
+    let mut numbers: Vec<f32> = Vec::with_capacity(MAX_PROBES * PROBE_NUMBERS);
+    for place in 0..MAX_PROBES {
+        if place < list.len() && drawn[place] {
+            let probe = list[place];
+            numbers.extend_from_slice([probe.position.x, probe.position.y, probe.position.z, probe.fade.max(0.0001)].as_slice());
+            numbers.extend_from_slice([probe.center.x, probe.center.y, probe.center.z, last_level as f32].as_slice());
+            numbers.extend_from_slice([probe.half.x.max(0.0), probe.half.y.max(0.0), probe.half.z.max(0.0), 0.0].as_slice());
+        } else {
+            numbers.extend_from_slice([0.0f32, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].as_slice());
+        }
+    }
+    numbers
+}
+
+// The view from `position` through one face of a cube around it, 0 to 5 for +X, -X, +Y,
+// -Y, +Z and -Z, as a camera there sees it: the face's image as a cube texture has it,
+// but with left and right the other way round, so that what is drawn has its triangles
+// the usual way round. What blurs the image turns it back ([EnvironmentFilter]).
+fn probe_face_view(position: Vec3, face: u32, near: f32, far: f32, size: u32) -> View {
+    let (forward, up) = match face {
+        0 => (Vec3::X, Vec3::Y),
+        1 => (Vec3::NEG_X, Vec3::Y),
+        2 => (Vec3::Y, Vec3::NEG_Z),
+        3 => (Vec3::NEG_Y, Vec3::Z),
+        4 => (Vec3::Z, Vec3::Y),
+        _ => (Vec3::NEG_Z, Vec3::Y),
+    };
+    Camera::perspective(f32::PI * 0.5).with_range(near, far).looking_at(position, position + forward, up).seen_in(Viewport::new(size, size))
+}
+
+// the first of the numbers [ViewId] gives the six sides of a probe that is drawn
+const PROBE_VIEWS: u32 = 0x7fff0000;
+
+impl Renderer {
+    // Draws all of `list` as it is seen from `position` to six sides, lit by `lighting`,
+    // into the first level of the six layers of `sides`, each side as a camera sees it
+    // (`probe_face_view`). Drawn through `graph` and sent at once. With `lamps_kept` the
+    // lamps' shadow maps are those the call before drew for the same lighting.
+    fn draw_sides(&mut self, gpu: &Gpu, graph: &mut FrameGraph, sides: &Texture, position: Vec3, reach: f32, lighting: &Lighting, list: &DrawList, lamps_kept: bool) {
+        let side = sides.width();
+        let settings = SceneSettings { prepass: false, mist: false, ..SceneSettings::new() };
+        let encoder = gpu.encoder("probe");
+        let places = self.view_slot;
+        for face in 0..6u32 {
+            // the sun's maps are fitted to each side; the lamps' are the same for all
+            self.atlas_kept = lamps_kept || face > 0;
+            let view = probe_face_view(position, face, 0.05, reach.max(1.0), side);
+            let scene = self.render_view(gpu, &encoder, graph, ViewId::new(PROBE_VIEWS + face), &view, lighting, list, &settings);
+            encoder.copy_texture(&scene.color, 0, sides, face, 0);
+        }
+        self.atlas_kept = false;
+        gpu.submit(encoder);
+        // what the sides were drawn from is sent with them: the places of their views are
+        // the frame's again
+        self.view_slot = places;
+        self.last_view = None;
+    }
+
+    /// Sets the places the scene is mirrored from, in place of those it had: at most
+    /// [MAX_PROBES], each with an image of `side` texels on a side (a power of two, 16 to
+    /// 1024). None of them answers for anything until it is drawn
+    /// ([Renderer::capture_probe]). With none, or on a tier under [Tier::High], the
+    /// scene has no probes. It makes textures, so not in every frame.
+    pub fn set_probes(&mut self, gpu: &Gpu, probes: [Probe], side: u32) {
+        if !self.clustered || probes.len() == 0 {
+            if self.probes.is_some() {
+                self.probes = None;
+                self.regroup(gpu);
+            }
+            return;
+        }
+        let mut edge = 16u32;
+        while edge * 2 <= side && edge < 1024 {
+            edge *= 2;
+        }
+        let count = if probes.len() < MAX_PROBES { probes.len() } else { MAX_PROBES };
+        let mut list: Vec<Probe> = Vec::with_capacity(count);
+        let mut drawn: Vec<bool> = Vec::with_capacity(count);
+        for place in 0..count {
+            list.push(probes[place]);
+            drawn.push(false);
+        }
+        let levels = gpu::mip_count(edge, edge);
+        let maps = gpu.texture(&TextureDesc { label: "probes", kind: TextureKind::CubeArray, layers: 6 * count as u32, mips: levels, ..TextureDesc::target(edge, edge, Format::Rgba16Float) });
+        let sides = gpu.texture(&TextureDesc { label: "probe sides", kind: TextureKind::Cube, layers: 6, ..TextureDesc::target(edge, edge, Format::Rgba16Float) });
+        let numbers = probe_numbers(list.as_slice(), drawn.as_slice(), levels - 4);
+        let values = gpu.buffer_with("probes", BufferKind::Storage, gpu::bytes_of(numbers.as_slice()));
+        self.probes = Some(ProbeSet { list, drawn, maps, sides, values, graph: FrameGraph::new() });
+        // what is mirrored is weighed by the table an environment's light is weighed by
+        self.need_brdf(gpu);
+        self.regroup(gpu);
+    }
+
+    /// The places the scene is mirrored from ([Renderer::set_probes]).
+    pub fn probes(&self) -> Vec<Probe> {
+        match &self.probes {
+            Some(set) => set.list.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether the probe number `index` has been drawn, and answers for what surfaces in
+    /// its box mirror.
+    pub fn probe_drawn(&self, index: usize) -> bool {
+        match &self.probes {
+            Some(set) => index < set.drawn.len() && set.drawn[index],
+            None => false,
+        }
+    }
+
+    /// Draws the image of the probe number `index`: all of `list` as it is seen from the
+    /// probe's place to each of six sides, lit by `lighting`, with the sky and shadows,
+    /// then blurred by `filter` for rougher surfaces. From then on surfaces in the
+    /// probe's box mirror it. After [Renderer::begin], at any time in a frame: it is
+    /// drawn and sent at once, not with the frame's passes, and waits for nothing. Six
+    /// views of the scene with their shadows are not cheap; a room that does not change
+    /// is drawn once.
+    ///
+    /// What the probe sees mirrors what the probes drawn before it saw, itself as it was
+    /// drawn last among them: drawing them all a second time gives the light that is
+    /// mirrored twice.
+    pub fn capture_probe(&mut self, gpu: &Gpu, filter: &EnvironmentFilter, index: usize, lighting: &Lighting, list: &DrawList) {
+        let mut set = match self.probes.take() {
+            Some(set) => set,
+            None => return,
+        };
+        if index >= set.list.len() {
+            self.probes = Some(set);
+            return;
+        }
+        let probe = set.list[index];
+        set.graph.begin();
+        // the scene's groups read the probes' images while the sides are drawn: the set
+        // is the renderer's again by then
+        let (maps, sides) = (set.maps.clone(), set.sides.clone());
+        let mut graph = replace(&mut set.graph, FrameGraph::new());
+        self.probes = Some(set);
+        self.draw_sides(gpu, &mut graph, &sides, probe.position, probe.reach, lighting, list, false);
+        filter.draw_into(gpu, &sides, true, &maps, index as u32 * 6);
+        match &mut self.probes {
+            Some(set) => {
+                set.graph = graph;
+                set.drawn[index] = true;
+                let numbers = probe_numbers(set.list.as_slice(), set.drawn.as_slice(), set.maps.mips() - 4);
+                gpu.write_buffer(&set.values, 0, gpu::bytes_of(numbers.as_slice()));
+            }
+            None => {}
+        }
+    }
+}

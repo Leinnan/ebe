@@ -14,7 +14,7 @@
 //! to each other, is [core::sync]: [core::sync::Arc], [core::sync::Mutex],
 //! [core::sync::channel]. Pausing a thread is [core::time::sleep].
 
-use core::{alloc, dealloc, Cell, SendPtr};
+use core::{alloc, count_thread, dealloc, Cell, SendPtr};
 use core::io;
 use core::sync::Atomic;
 
@@ -32,18 +32,21 @@ extern "C" {
 }
 
 // Where the C library keeps threads apart from the rest of itself.
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 #[link(name = "pthread")]
 extern "C" {
     #[link_name("pthread_self")]
     fn linked_pthread_self() -> usize;
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ONLINE_PROCESSORS: i32 = 58;
 
 #[cfg(os = "linux")]
 const ONLINE_PROCESSORS: i32 = 84;
+
+#[cfg(os = "android")]
+const ONLINE_PROCESSORS: i32 = 97;
 
 #[cfg(os = "windows")]
 const ONLINE_PROCESSORS: i32 = 0;
@@ -218,6 +221,7 @@ fn thread_main(arg: *u8) -> *u8 {
         dealloc(boxed);
         job();
     }
+    count_thread(false);
     null::<u8>()
 }
 
@@ -227,9 +231,14 @@ fn thread_main(arg: *u8) -> *u8 {
 /// what `join` gives.
 ///
 /// ```
+/// use core::thread;
+///
+/// # fn expensive(n: i32) -> i32 { n * 2 }
 /// let worker = thread::spawn(|| expensive(42));
 /// let here = expensive(7);
 /// println("{} {}", here, worker.join());
+/// // Output:
+/// // 14 84
 /// ```
 ///
 /// A panic in any thread ends the whole program, and so does a system that will not start
@@ -246,7 +255,11 @@ pub fn spawn<R: Send>(f: send || -> R) -> JoinHandle<R> {
 /// with a stack of a size of its own. `spawn` says when the system will not start it.
 ///
 /// ```
-/// let worker = thread::Builder::new().name("indexer").stack_size(1 << 20).spawn(|| index(root))?;
+/// use core::thread;
+///
+/// let builder = thread::Builder::new().name("indexer").stack_size(1 << 20);
+/// let worker = builder.spawn(|| thread::current_name())?;
+/// worker.join()     // => Some("indexer")
 /// ```
 pub struct Builder {
     name: Option<String>,
@@ -320,10 +333,12 @@ fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result
         pthread_attr_init(attr);
         pthread_attr_setstacksize(attr, stack);
         let mut thread: usize = 0;
+        count_thread(true);
         let status = pthread_create(&mut thread as *usize, attr, thread_main, boxed as *u8);
         pthread_attr_destroy(attr);
         dealloc(attr);
         if status != 0 {
+            count_thread(false);
             // the thread never ran: what it would have owned goes here
             drop_in_place(boxed);
             dealloc(boxed);
@@ -341,15 +356,31 @@ fn start<R: Send>(f: send || -> R, stack: usize, name: Option<String>) -> Result
 /// the thread is to own, and pass on or send somewhere, goes to it as the argument:
 ///
 /// ```
+/// use core::thread;
+///
+/// # fn read_lines() -> Vec<String> {
+/// #     let mut lines = Vec::new();
+/// #     lines.push(String::from("one two"));
+/// #     lines.push(String::from("three four five"));
+/// #     lines
+/// # }
+/// # fn count_words(lines: Vec<String>) -> usize {
+/// #     let mut words = 0;
+/// #     for line in lines.iter() {
+/// #         words += line.split_whitespace().count();
+/// #     }
+/// #     words
+/// # }
 /// let lines: Vec<String> = read_lines();
 /// let worker = thread::spawn_with(lines, |lines| count_words(lines));
+/// worker.join()     // => 5
 /// ```
 pub fn spawn_with<T: Send, R: Send>(arg: T, f: send |T| -> R) -> JoinHandle<R> {
     let mut handed = Some(arg);
     spawn(|| match handed.take() {
-            Some(arg) => f(arg),
-            None => panic("a thread was started twice"),
-        })
+        Some(arg) => f(arg),
+        None => panic("a thread was started twice"),
+    })
 }
 
 /// Let other threads run before this one goes on.

@@ -63,6 +63,9 @@ pub fn lower(expr: Option<ast::Expr>) -> Option<ConstExpr> {
         }
         ast::Expr::Cast(c) => ConstExpr::Cast(Box::new(lower(c.expr())?), Box::new(lower_type(c.ty()))),
         ast::Expr::Struct(s) => {
+            if s.base().is_some() {
+                return None;
+            }
             let path: Option<Vec<String>> = s.path()?.segments().map(|seg| seg.text()).collect();
             let mut fields = Vec::new();
             for field in s.fields() {

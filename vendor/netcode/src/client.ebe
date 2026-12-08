@@ -1,0 +1,297 @@
+//! The side that connects to a [Server].
+
+use core::rand::Rng;
+
+/// Where a client's connection is.
+#[copy]
+pub enum ClientState {
+    /// Asking the server to connect.
+    Connecting,
+    /// Connected: messages flow.
+    Connected,
+    /// Not connected, and why.
+    Disconnected(DisconnectReason),
+}
+
+/// What happened on a client since [Client::events] was last called.
+pub enum ClientEvent {
+    /// The server took the client.
+    Connected,
+    /// The connection ended, or never began.
+    Disconnected(DisconnectReason),
+    /// The server sent a message.
+    Message(Vec<u8>),
+}
+
+/// A connection to a server over a transport. Like the server, it never waits: call
+/// [Client::update], read [Client::events], and [Client::flush] once a tick.
+///
+/// ```no_run
+/// # use core::net::SocketAddr;
+/// # let name = "Ada";
+/// # let now = 0.0;
+/// let mut udp = UdpTransport::bind("0.0.0.0", 0)?;
+/// let server = udp.peer(SocketAddr::parse("192.168.1.20:7777").unwrap());
+/// let mut client = Client::new(Box::new(udp), server, Config::named("my-game/1"), name.bytes(), now);
+/// ```
+pub struct Client {
+    transport: Box<dyn Transport>,
+    server: PeerId,
+    config: Config,
+    state: ClientState,
+    salt: u64,
+    data: Vec<u8>,
+    started: f64,
+    last_request: f64,
+    link: Option<Link>,
+    events: Vec<ClientEvent>,
+    challenge: Option<u64>,
+}
+
+const REQUEST_INTERVAL: f64 = 0.1;
+
+impl Client {
+    /// A client that starts asking `server` to connect at time `now`, sending `data` along
+    /// (at most [Config::max_connect_data] bytes), which the server sees in
+    /// [ServerEvent::Connected].
+    pub fn new(transport: Box<dyn Transport>, server: PeerId, config: Config, data: [u8], now: f64) -> Client {
+        let mut rng = Rng::from_time();
+        Client {
+            transport,
+            server,
+            config,
+            state: ClientState::Connecting,
+            salt: rng.next_u64() | 1,
+            data: data.to_vec(),
+            started: now,
+            last_request: now - REQUEST_INTERVAL,
+            link: None,
+            events: Vec::new(),
+            challenge: None,
+        }
+    }
+
+    /// Where the connection is.
+    pub fn state(&self) -> ClientState {
+        self.state
+    }
+
+    /// Whether messages can be sent.
+    pub fn is_connected(&self) -> bool {
+        match self.state {
+            ClientState::Connected => true,
+            _ => false,
+        }
+    }
+
+    /// How the connection is doing, once connected.
+    pub fn stats(&self) -> Option<Stats> {
+        match &self.link {
+            Some(link) => Some(link.stats()),
+            None => None,
+        }
+    }
+
+    /// The most bytes an unreliable message may have: what fits one datagram.
+    pub fn max_unreliable(&self) -> usize {
+        unreliable_room(self.transport.max_datagram())
+    }
+
+    /// The transport, for what only it knows.
+    pub fn transport(&mut self) -> &mut Box<dyn Transport> {
+        &mut self.transport
+    }
+
+    /// Take in every datagram that has arrived; give up when the server is silent too long.
+    pub fn update(&mut self, now: f64) {
+        loop {
+            let d = match self.transport.recv(now) {
+                Some(d) => d,
+                None => break,
+            };
+            if d.from == self.server {
+                self.datagram(d.bytes.as_slice(), now);
+            }
+        }
+        match self.state {
+            ClientState::Connecting => {
+                if now - self.started > self.config.connect_timeout {
+                    self.end(DisconnectReason::ConnectTimedOut);
+                }
+            }
+            ClientState::Connected => {
+                let silent = match &self.link {
+                    Some(link) => now - link.last_received > self.config.timeout,
+                    None => false,
+                };
+                if silent {
+                    self.end(DisconnectReason::TimedOut);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, reason: DisconnectReason) {
+        self.state = ClientState::Disconnected(reason);
+        self.link = None;
+        self.events.push(ClientEvent::Disconnected(reason));
+    }
+
+    fn datagram(&mut self, bytes: [u8], now: f64) {
+        let mut r = Reader::new(bytes);
+        match r.read_u32() {
+            Ok(p) if p == self.config.protocol_id => {}
+            _ => return,
+        }
+        let kind = match r.read_u8() {
+            Ok(k) => k,
+            Err(_) => return,
+        };
+        match self.state {
+            ClientState::Connecting => {
+                if kind != KIND_CONNECT_ACCEPT && kind != KIND_CONNECT_DENIED && kind != KIND_CHALLENGE {
+                    return;
+                }
+                match r.read_u64() {
+                    Ok(salt) if salt == self.salt => {}
+                    _ => return,
+                }
+                if kind == KIND_CHALLENGE {
+                    if let Ok(nonce) = r.read_u64() {
+                        if self.challenge != Some(nonce) {
+                            self.challenge = Some(nonce);
+                            // answer at the next flush
+                            self.last_request = now - REQUEST_INTERVAL;
+                        }
+                    }
+                    return;
+                }
+                if kind == KIND_CONNECT_DENIED {
+                    let reason = match r.read_u8() {
+                        Ok(DENIED_KEY) => DisconnectReason::Unauthorized,
+                        _ => DisconnectReason::ServerFull,
+                    };
+                    self.end(reason);
+                    return;
+                }
+                let server_salt = match r.read_u64() {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                self.link = Some(Link::new(self.salt ^ server_salt, self.transport.max_datagram(), self.config.max_message, now));
+                self.state = ClientState::Connected;
+                self.events.push(ClientEvent::Connected);
+            }
+            ClientState::Connected => {
+                let session = match r.read_u64() {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let mut broke = false;
+                let mut closed = false;
+                if let Some(link) = &mut self.link {
+                    if session != link.session {
+                        return;
+                    }
+                    if kind == KIND_PAYLOAD {
+                        broke = link.receive(&mut r, bytes.len(), now).is_err();
+                        for m in core::replace(&mut link.delivered, Vec::new()).into_iter() {
+                            self.events.push(ClientEvent::Message(m));
+                        }
+                    } else if kind == KIND_DISCONNECT {
+                        closed = true;
+                    }
+                }
+                if broke {
+                    self.send_disconnect(now);
+                    self.end(DisconnectReason::Protocol);
+                } else if closed {
+                    self.end(DisconnectReason::Closed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What happened since the last call, oldest first.
+    pub fn events(&mut self) -> Vec<ClientEvent> {
+        core::replace(&mut self.events, Vec::new())
+    }
+
+    /// Queue a message for the server; it goes with the next [Client::flush].
+    pub fn send(&mut self, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
+        match &mut self.link {
+            Some(link) => link.queue(delivery, bytes),
+            None => Err(SendError::NotConnected),
+        }
+    }
+
+    /// Send what is queued, messages due again and acknowledgements; while connecting,
+    /// ask again.
+    pub fn flush(&mut self, now: f64) {
+        match self.state {
+            ClientState::Connecting => {
+                if now - self.last_request >= REQUEST_INTERVAL {
+                    self.last_request = now;
+                    let mut w = Writer::with_capacity(CONNECT_REQUEST_SIZE);
+                    w.write_u32(self.config.protocol_id);
+                    let n = self.data.len().min(self.config.max_connect_data);
+                    match self.challenge {
+                        Some(nonce) => {
+                            w.write_u8(KIND_RESPONSE);
+                            w.write_u64(self.salt);
+                            w.write_u64(nonce);
+                            let mac = proof(self.config.key, self.config.protocol_id, self.salt, nonce, self.data.as_slice()[0..n]);
+                            w.write_raw(mac.as_slice());
+                        }
+                        None => {
+                            w.write_u8(KIND_CONNECT_REQUEST);
+                            w.write_u64(self.salt);
+                            w.write_bytes(self.data.as_slice()[0..n]);
+                        }
+                    }
+                    while w.len() < CONNECT_REQUEST_SIZE {
+                        w.write_u8(0);
+                    }
+                    self.transport.send(self.server, w.bytes(), now);
+                }
+            }
+            ClientState::Connected => {
+                let packets = match &mut self.link {
+                    Some(link) => link.build(now, self.config.protocol_id, self.config.keepalive),
+                    None => Vec::new(),
+                };
+                for p in packets.iter() {
+                    self.transport.send(self.server, p.as_slice(), now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Leave: the server is told, and [ClientEvent::Disconnected] follows with
+    /// [DisconnectReason::Local].
+    pub fn disconnect(&mut self, now: f64) {
+        self.send_disconnect(now);
+        match self.state {
+            ClientState::Disconnected(_) => {}
+            _ => self.end(DisconnectReason::Local),
+        }
+    }
+
+    fn send_disconnect(&mut self, now: f64) {
+        let session = match &self.link {
+            Some(link) => link.session,
+            None => return,
+        };
+        let mut w = Writer::new();
+        w.write_u32(self.config.protocol_id);
+        w.write_u8(KIND_DISCONNECT);
+        w.write_u64(session);
+        // three times, as it is not sent again
+        for _ in 0..3 {
+            self.transport.send(self.server, w.bytes(), now);
+        }
+    }
+}

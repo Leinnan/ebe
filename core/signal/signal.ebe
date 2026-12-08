@@ -91,29 +91,29 @@ fn signal_pipe() -> Result<(Fd, Fd), Error> {
     Ok((read, write_end))
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const SIGUSR1: i32 = 30;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const SIGUSR1: i32 = 10;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const SIGUSR2: i32 = 31;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const SIGUSR2: i32 = 12;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const SIGCHLD: i32 = 20;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const SIGCHLD: i32 = 17;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const SIGCONT: i32 = 19;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const SIGCONT: i32 = 18;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const SIGSTOP: i32 = 17;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const SIGSTOP: i32 = 19;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const SIGTSTP: i32 = 18;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const SIGTSTP: i32 = 20;
 
 impl Signal {
@@ -202,18 +202,30 @@ impl Eq for Signal {
 // C's `struct sigaction`: the handler first, then the signals blocked while it runs (none
 // here), then the flags. glibc's set of signals is 128 bytes.
 
-#[cfg(os = "macos")]
+// C's `struct sigaction`: its size, and where the handler and the flags are in it
+#[cfg(apple)]
 const ACTION_SIZE: usize = 16;
-#[cfg(os = "macos")]
+#[cfg(apple)]
+const ACTION_HANDLER: usize = 0;
+#[cfg(apple)]
 const ACTION_FLAGS: usize = 12;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const SA_RESTART: i32 = 2;
 
 #[cfg(os = "linux")]
 const ACTION_SIZE: usize = 152;
 #[cfg(os = "linux")]
-const ACTION_FLAGS: usize = 136;
+const ACTION_HANDLER: usize = 0;
 #[cfg(os = "linux")]
+const ACTION_FLAGS: usize = 136;
+// Android's is the kernel's own: the flags first, and a set of signals of one word
+#[cfg(os = "android")]
+const ACTION_SIZE: usize = 32;
+#[cfg(os = "android")]
+const ACTION_HANDLER: usize = 8;
+#[cfg(os = "android")]
+const ACTION_FLAGS: usize = 0;
+#[cfg(linux_like)]
 const SA_RESTART: i32 = 268435456;
 
 const SIG_DFL: usize = 0;
@@ -274,7 +286,7 @@ fn set_action(number: i32, handler: usize) -> Result<(), Error> {
     let mut action: [u8; ACTION_SIZE] = [0; ACTION_SIZE];
     unchecked {
         let start = action.as_mut_slice().ptr();
-        (start as *usize).write(handler);
+        (start.add(ACTION_HANDLER) as *usize).write(handler);
         (start.add(ACTION_FLAGS) as *i32).write(SA_RESTART);
         if sigaction(number, start, null::<u8>()) != 0 {
             return Err(Error::last(Signal::from_number(number).name().as_str()));
@@ -305,7 +317,9 @@ fn wanted(number: i32, except: usize) -> bool {
 /// The signals a program has asked for, as they arrive. Each one that arrives is kept until
 /// it is read; the same signal arriving twice before it is read may be kept once.
 ///
-/// ```
+/// ```no_run
+/// use core::signal::{Signal, Signals};
+///
 /// let mut signals = Signals::new([Signal::Int, Signal::Term].as_slice())?;
 /// let signal = signals.wait();          // Ctrl-C, or `kill`
 /// println("stopping on {}", signal);
@@ -447,24 +461,28 @@ fn release(slot: usize, mask: usize) {
 /// cleanly. If the signal comes again, the program ends at once with status 130, as a
 /// program that does not wait for its cleanup is expected to.
 ///
-/// ```
+/// ```no_run
+/// use core::signal;
+/// use core::sync::Atomic;
+///
 /// static STOP: Atomic<bool> = Atomic::new(false);
 ///
+/// # fn work() {}
 /// signal::on_interrupt(|| STOP.store(true))?;
 /// while !STOP.load() { work(); }
 /// ```
 pub fn on_interrupt(handler: send ||) -> Result<(), Error> {
     let signals = Signals::new([Signal::Int, Signal::Term].as_slice())?;
     let listener = thread::spawn_with((signals, handler), |pair| {
-            let (signals, handler) = pair;
-            let mut signals = signals;
-            signals.wait();
-            let worker = thread::spawn(handler);
-            worker.detach();
-            signals.wait();
-            core::flush_stdout();
-            unchecked { c_exit(130) }
-        });
+        let (signals, handler) = pair;
+        let mut signals = signals;
+        signals.wait();
+        let worker = thread::spawn(handler);
+        worker.detach();
+        signals.wait();
+        core::flush_stdout();
+        unchecked { c_exit(130) }
+    });
     listener.detach();
     Ok(())
 }

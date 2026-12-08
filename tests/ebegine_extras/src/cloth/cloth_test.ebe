@@ -1,0 +1,242 @@
+// vendor/ebegine_cloth: welding, sticks, pins, fixed steps, snapping, capsules, skins and
+// the drawn mesh.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu::Gpu;
+use ebegine::render::MeshBuilder;
+use ebegine_cloth::{Anchor, Cloth, ClothCapsule, ClothColliders, ClothConfig, ClothFrame, ClothMesh, ClothShape, ClothSkin, Pin, Sticks, StickLength, StickMode, pins_from_colors, sheet};
+use gfx_core::Color;
+
+// a sheet of `columns` by `rows`, a tenth of a unit apart, pinned by its first row
+fn pinned_sheet(columns: usize, rows: usize, step_y: Vec3, sticks: Sticks) -> Cloth {
+    let builder = sheet(columns, rows, Vec3::new(0.1, 0.0, 0.0), step_y);
+    let mut pins: Vec<Pin> = Vec::new();
+    for x in 0..columns {
+        pins.push(Pin::new(x));
+    }
+    Cloth::of(&builder, pins.as_slice(), sticks, Mat4::IDENTITY)
+}
+
+fn lowest(cloth: &Cloth) -> f32 {
+    let mut y: f32 = 1.0e9;
+    for p in cloth.positions.iter() {
+        y = y.min(p.y);
+    }
+    y
+}
+
+#[test]
+fn vertices_at_one_place_are_welded_into_one_point() {
+    let positions = [Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.00001)];
+    let indices = [0u32, 1, 2, 2, 3, 0];
+    let pins = [Pin::new(2)];
+    let none: Vec<Vec3> = Vec::new();
+    let cloth = Cloth::new(positions.as_slice(), indices.as_slice(), pins.as_slice(), Sticks::Triangles, StickLength::Auto, StickMode::Fixed, Mat4::IDENTITY, none.as_slice());
+    assert_eq(cloth.point_count(), 2);
+    assert_eq(cloth.vertex_count(), 4);
+    assert_eq(cloth.point_of(2), 0);
+    assert_eq(cloth.point_of(3), 1);
+    // the pin of vertex 2 holds the point vertex 0 shares; the one stick left is 0 to 1
+    assert_eq(cloth.inverse_mass[0], 0.0);
+    assert_eq(cloth.sticks.len(), 1);
+}
+
+#[test]
+fn sticks_follow_the_edges_of_the_mesh() {
+    let quads = pinned_sheet(66, 42, Vec3::new(0.0, -0.1, 0.0), Sticks::Quads);
+    assert_eq(quads.point_count(), 66 * 42);
+    assert_eq(quads.sticks.len(), 65 * 42 + 41 * 66);
+    let triangles = pinned_sheet(66, 42, Vec3::new(0.0, -0.1, 0.0), Sticks::Triangles);
+    assert_eq(triangles.sticks.len(), 65 * 42 + 41 * 66 + 65 * 41);
+    assert_eq(quads.pinned_count(), 66);
+    assert((quads.sticks[0].length - 0.1).abs() < 0.0001);
+}
+
+#[test]
+fn a_pinned_sheet_falls_and_hangs_below_its_pins() {
+    // flat, then let go: it swings down and hangs
+    let mut cloth = pinned_sheet(10, 10, Vec3::new(0.0, 0.0, 0.1), Sticks::Quads);
+    let pins = cloth.pin_places(&ClothFrame::at(Mat4::IDENTITY));
+    let g = Vec3::new(0.0, -9.81, 0.0) * (1.0 / 3600.0);
+    for _ in 0..900 {
+        cloth.step(pins.as_slice(), 0.98, g, 6, None);
+    }
+    for i in 0..cloth.pinned_count() {
+        assert(cloth.positions[cloth.pinned_point(i)] == pins[i]);
+    }
+    for p in cloth.positions.iter() {
+        assert(p.is_finite() && p.y <= 0.001);
+    }
+    // nine sticks of a tenth below the pins, a little stretched at most
+    assert(lowest(&cloth) < -0.85 && lowest(&cloth) > -0.95);
+    for s in cloth.sticks.iter() {
+        let length = cloth.positions[s.a as usize].distance(cloth.positions[s.b as usize]);
+        assert((length - s.length).abs() < 0.01);
+    }
+}
+
+#[test]
+fn updates_take_whole_fixed_steps_and_at_most_a_few_a_frame() {
+    let config = ClothConfig::new();
+    let frame = ClothFrame::at(Mat4::IDENTITY);
+    let mut cloth = pinned_sheet(6, 6, Vec3::new(0.0, 0.0, 0.1), Sticks::Quads);
+    let start = cloth.positions.clone();
+    // less than a step: nothing moves, the time is kept
+    cloth.update(0.01, &config, &frame, None);
+    assert(cloth.positions == start);
+    cloth.update(0.01, &config, &frame, None);
+    assert(cloth.positions != start);
+    // a long frame is four steps, as four steps by hand
+    let mut by_hand = pinned_sheet(6, 6, Vec3::new(0.0, 0.0, 0.1), Sticks::Quads);
+    let mut long = pinned_sheet(6, 6, Vec3::new(0.0, 0.0, 0.1), Sticks::Quads);
+    long.update(1.0, &config, &frame, None);
+    let pins = by_hand.pin_places(&frame);
+    let g = config.gravity * (config.time_step * config.time_step);
+    for _ in 0..4 {
+        by_hand.step(pins.as_slice(), 1.0 - config.friction, g, config.depth, None);
+    }
+    for i in 0..long.positions.len() {
+        assert(long.positions[i].abs_diff_eq(by_hand.positions[i], 0.00001));
+    }
+}
+
+#[test]
+fn settling_steps_hang_a_new_cloth_before_its_first_frame() {
+    let mut cloth = pinned_sheet(8, 8, Vec3::new(0.0, 0.0, 0.1), Sticks::Quads);
+    cloth.settle_steps = 600;
+    cloth.update(0.0, &ClothConfig::new().with(0.04, 6), &ClothFrame::at(Mat4::IDENTITY), None);
+    assert_eq(cloth.settle_steps, 0);
+    assert(lowest(&cloth) < -0.6);
+}
+
+#[test]
+fn pins_that_jump_move_the_whole_cloth_with_no_speed() {
+    let config = ClothConfig::new();
+    let mut cloth = pinned_sheet(6, 6, Vec3::new(0.0, -0.1, 0.0), Sticks::Quads);
+    cloth.update(0.05, &config, &ClothFrame::at(Mat4::IDENTITY), None);
+    let before = cloth.positions.clone();
+    let away = Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0));
+    cloth.update(0.05, &config, &ClothFrame::at(away), None);
+    for i in 0..before.len() {
+        assert(cloth.positions[i].abs_diff_eq(before[i] + Vec3::new(5.0, 0.0, 0.0), 0.0001));
+    }
+    assert(cloth.previous == cloth.positions);
+    // pins that move a little drag it: what is not pinned lags behind
+    let near = Mat4::from_translation(Vec3::new(5.2, 0.0, 0.0));
+    cloth.update(1.0 / 60.0, &config, &ClothFrame::at(near), None);
+    assert(cloth.positions[cloth.point_of(0)].abs_diff_eq(Vec3::new(5.2, 0.0, 0.0), 0.0001));
+    assert(cloth.positions[cloth.point_of(35)].x < before[35].x + 5.2 - 0.05);
+}
+
+#[test]
+fn weights_painted_in_the_vertex_colours_pin_softly() {
+    let mut builder = sheet(4, 4, Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.1));
+    for v in 0..builder.colors.len() {
+        builder.colors[v] = Color::rgba(255, 255, 255, 0);
+    }
+    builder.colors[0] = Color::rgba(255, 255, 255, 255);
+    builder.colors[1] = Color::rgba(255, 255, 255, 128);
+    let pins = pins_from_colors(builder.colors.as_slice(), 3, Anchor::new());
+    assert_eq(pins.len(), 2);
+    assert((pins[1].weight - 128.0 / 255.0).abs() < 0.0001);
+    let mut cloth = Cloth::of(&builder, pins.as_slice(), Sticks::Quads, Mat4::IDENTITY);
+    assert_eq(cloth.inverse_mass[cloth.point_of(0)], 0.0);
+    assert_eq(cloth.inverse_mass[cloth.point_of(1)], 1.0);
+    // the soft pin is pulled halfway back each step: it sags, less than a free corner
+    let frame = ClothFrame::at(Mat4::IDENTITY);
+    let config = ClothConfig::new();
+    for _ in 0..30 {
+        cloth.update(1.0 / 60.0, &config, &frame, None);
+    }
+    let soft = cloth.vertex_position(1).y;
+    let free = cloth.vertex_position(3).y;
+    assert(soft < -0.0001 && soft > free);
+}
+
+#[test]
+fn points_are_kept_outside_capsules() {
+    let capsule = ClothCapsule::tapered(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.2, 0.4);
+    let (out, n) = capsule.push_out(Vec3::new(0.0, 0.1, 1.0), 0.0).unwrap();
+    assert(out.abs_diff_eq(Vec3::new(0.0, 0.4, 1.0), 0.0001) && n.abs_diff_eq(Vec3::Y, 0.0001));
+    assert(capsule.push_out(Vec3::new(0.0, 0.25, 0.0), 0.0).is_none());
+    // a sheet pinned at one edge, falling over a bar under its middle, drapes over it
+    let mut cloth = pinned_sheet(12, 12, Vec3::new(0.0, 0.0, 0.1), Sticks::Quads);
+    let colliders = ClothColliders::new().with(ClothCapsule::new(Vec3::new(-1.0, -0.3, 0.6), Vec3::new(2.0, -0.3, 0.6), 0.15));
+    let frame = ClothFrame::at(Mat4::IDENTITY);
+    let config = ClothConfig::new();
+    for _ in 0..240 {
+        cloth.update(1.0 / 60.0, &config, &frame, Some(&colliders));
+    }
+    for p in cloth.positions.iter() {
+        let (c, r) = colliders.capsules[0].closest_with_radius(*p);
+        assert(p.distance(c) >= r + colliders.margin - 0.005);
+    }
+    // the far edge hangs down past the bar
+    let far = cloth.vertex_position(143);
+    assert(far.y < -0.4 && far.z > 0.6);
+}
+
+#[test]
+fn skinned_pins_follow_the_pose_and_snaps_go_to_the_skinned_pose() {
+    let mut builder = sheet(3, 3, Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, -0.1, 0.0));
+    for _ in 0..builder.positions.len() {
+        builder.joints.push([0, 1, 0, 0]);
+        builder.weights.push(Vec4::new(0.5, 0.5, 0.0, 0.0));
+    }
+    let skin = ClothSkin::of(&builder).unwrap();
+    let rest = [Mat4::IDENTITY, Mat4::IDENTITY];
+    let pins = [Pin::at(0, Anchor::skinned(), 1.0), Pin::at(1, Anchor::skinned(), 1.0), Pin::at(2, Anchor::skinned(), 1.0)];
+    let mut cloth = Cloth::skinned(&builder, skin, rest.as_slice(), pins.as_slice(), Sticks::Quads, StickMode::Spring(0.5, 1.0));
+    let config = ClothConfig::new();
+    // the second joint up a little: the pins go up half as far
+    let raised = [Mat4::IDENTITY, Mat4::from_translation(Vec3::new(0.0, 0.2, 0.0))];
+    cloth.update(1.0 / 60.0, &config, &ClothFrame::at(Mat4::IDENTITY).skinned(raised.to_vec()), None);
+    assert(cloth.vertex_position(1).abs_diff_eq(Vec3::new(0.1, 0.1, 0.0), 0.0001));
+    // both far away: a snap, every point where the skin puts it
+    let far = [Mat4::from_translation(Vec3::new(0.0, 0.0, 9.0)), Mat4::from_translation(Vec3::new(0.0, 0.0, 9.0))];
+    cloth.update(1.0 / 60.0, &config, &ClothFrame::at(Mat4::IDENTITY).skinned(far.to_vec()), None);
+    for v in 0..9 {
+        assert(cloth.vertex_position(v).abs_diff_eq(builder.positions[v] + Vec3::new(0.0, 0.0, 9.0), 0.0001));
+    }
+}
+
+#[test]
+fn the_shape_puts_the_vertices_where_the_points_are_with_a_lining_facing_away() {
+    let mut builder = sheet(5, 5, Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.1));
+    builder.use_tangents = true;
+    let mut cloth = pinned_sheet(5, 5, Vec3::new(0.0, 0.0, 0.1), Sticks::Quads);
+    let mut shape = ClothShape::new(&builder, true);
+    assert_eq(shape.builder.positions.len(), 50);
+    assert_eq(shape.builder.triangle_count(), 64);
+    let frame = ClothFrame::at(Mat4::IDENTITY);
+    for _ in 0..20 {
+        cloth.update(1.0 / 60.0, &ClothConfig::new(), &frame, None);
+    }
+    let at = Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0));
+    shape.update(&cloth, at);
+    for v in 0..25 {
+        let expected = cloth.vertex_position(v) - Vec3::new(0.0, 1.0, 0.0);
+        assert(shape.builder.positions[v].abs_diff_eq(expected, 0.0001));
+        assert(shape.builder.positions[v + 25] == shape.builder.positions[v]);
+        assert(shape.builder.normals[v + 25].abs_diff_eq(shape.builder.normals[v] * -1.0, 0.0001));
+        assert(shape.builder.normals[v].length() > 0.99);
+    }
+    // the sheet faces the way of its rows crossed with its columns, bent as it is
+    let p = shape.builder.positions.as_slice();
+    let across = (p[13] - p[11]).cross(p[17] - p[7]).normalize();
+    assert(shape.builder.normals[12].dot(across) > 0.9);
+    assert_eq(shape.builder.tangents.len(), 50);
+}
+
+#[test]
+fn the_mesh_is_sent_to_the_gpu_each_frame() {
+    let gpu = Gpu::headless().unwrap();
+    let builder = sheet(4, 4, Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, -0.1, 0.0));
+    let cloth = pinned_sheet(4, 4, Vec3::new(0.0, -0.1, 0.0), Sticks::Quads);
+    let mut mesh = ClothMesh::new(&gpu, "cape", &builder, false);
+    mesh.update(&gpu, &cloth, Mat4::IDENTITY);
+    assert_eq(mesh.mesh().vertex_count(), 16);
+    assert_eq(mesh.mesh().triangle_count(), 18);
+    let unused: MeshBuilder = MeshBuilder::new();
+    assert(unused.is_empty());
+}

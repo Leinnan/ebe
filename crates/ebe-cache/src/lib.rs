@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use redb::{CompactionMode, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
+pub mod shared;
+
 pub type Hash = [u8; 32];
 
 pub fn hash(bytes: &[u8]) -> Hash {
@@ -84,6 +86,26 @@ impl Stage {
         self as usize
     }
 
+    /// The stage's name, as its table is called.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Syntax => "syntax",
+            Stage::Items => "items",
+            Stage::Packages => "packages",
+            Stage::Checked => "checked",
+            Stage::Objects => "objects",
+            Stage::Instances => "instances",
+            Stage::Links => "links",
+        }
+    }
+
+    /// Whether what the stage keeps is decided by its key and fingerprint alone, wherever
+    /// the project is, so that the machine-wide cache can hold it for every project: not a
+    /// package's scope (which names the project's packages) nor a link (its outputs).
+    pub fn shareable(self) -> bool {
+        matches!(self, Stage::Syntax | Stage::Items | Stage::Checked | Stage::Objects | Stage::Instances)
+    }
+
     fn table(self) -> TableDefinition<'static, &'static str, &'static [u8]> {
         TableDefinition::new(match self {
             Stage::Syntax => "syntax",
@@ -101,7 +123,7 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
 
 /// Bump when the on-disk format of any table changes.
-const SCHEMA_VERSION: u32 = 23;
+const SCHEMA_VERSION: u32 = 30;
 
 /// Identity and change timestamps from a single metadata read. On Windows `device` and
 /// `inode` are zero and `changed` is the creation time.
@@ -187,7 +209,7 @@ fn windows_identity(path: &Path) -> Option<(u64, u64, u64)> {
 /// What the cache remembers about a source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRecord {
-    /// Stable id, never reused.
+    /// Stable id, made from the file's logical path.
     pub id: u32,
     pub stamp: FileStamp,
     pub content_hash: Hash,
@@ -208,6 +230,62 @@ pub struct Cache {
     synced_gen: AtomicU64,
     /// Entries were removed since the last compaction.
     pruned: AtomicBool,
+    /// The machine-wide cache behind this one, for the stages it can hold.
+    shared: Option<SharedTier>,
+}
+
+/// The machine-wide cache ([`shared`]) as a second tier of a project's: looked at when the
+/// project's has nothing, and given what the project's is given.
+#[derive(Clone)]
+struct SharedTier {
+    store: &'static shared::SharedStore,
+    /// The namespace prefix of this compiler build.
+    build_id: std::sync::Arc<str>,
+}
+
+impl SharedTier {
+    fn of(build_id: &str) -> Option<SharedTier> {
+        Some(SharedTier { store: shared::global()?, build_id: build_id.into() })
+    }
+
+    fn namespace(&self, stage: Stage) -> String {
+        self.store.compiler(&self.build_id, stage.name())
+    }
+
+    /// Where an entry is in the store: what the project's cache keys it by, and the
+    /// fingerprint it must have, which decides what it holds.
+    fn key(stage: Stage, key: &str, fingerprint: &Hash) -> Hash {
+        let mut fp = Fingerprint::new("shared entry");
+        fp.str(stage.name()).str(key).hash(fingerprint);
+        fp.finish()
+    }
+
+    fn get_if<T>(&self, stage: Stage, key: &str, expected: Hash, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        if !stage.shareable() {
+            return None;
+        }
+        let bytes = self.store.get(&self.namespace(stage), &Self::key(stage, key, &expected))?;
+        let value = decode(&bytes)?;
+        SHARED_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(value)
+    }
+
+    fn put(&self, entries: &[Entry]) {
+        for entry in entries.iter().filter(|e| e.stage.shareable()) {
+            // what a build computes replaces what the store held under the same key, which
+            // the build found wanting (a checked file whose dependencies are not this
+            // project's) or did not find
+            self.store.put(&self.namespace(entry.stage), &Self::key(entry.stage, &entry.key, &entry.fingerprint), entry.payload.clone());
+        }
+    }
+}
+
+/// How many entries this process took from the machine-wide cache.
+static SHARED_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// How many entries this process has taken from the machine-wide cache so far.
+pub fn shared_hits() -> u64 {
+    SHARED_HITS.load(Ordering::Relaxed)
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -285,6 +363,7 @@ impl Cache {
                         dirty_gen: AtomicU64::new(0),
                         synced_gen: AtomicU64::new(0),
                         pruned: AtomicBool::new(false),
+                        shared: SharedTier::of(build_id),
                     }),
                 }
             }
@@ -390,7 +469,7 @@ impl Cache {
     /// Open a single read transaction to serve multiple lookups without repeating
     /// transaction setup.
     pub fn read_session(&self) -> Option<ReadSession> {
-        Some(ReadSession { txn: self.db().begin_read().ok()? })
+        Some(ReadSession { txn: self.db().begin_read().ok()?, shared: self.shared.clone() })
     }
 
     /// Look up an entry and decode its payload in place when its fingerprint matches `expected`.
@@ -399,11 +478,11 @@ impl Cache {
         stage: Stage,
         key: &str,
         expected: Hash,
-        decode: impl FnOnce(&[u8]) -> Option<T>,
+        decode: impl Fn(&[u8]) -> Option<T>,
     ) -> Option<T> {
         let txn = self.db().begin_read().ok()?;
         let table = txn.open_table(stage.table()).ok()?;
-        get_if_from_table(&table, key, expected, decode)
+        get_if_tiered(&table, self.shared.as_ref(), stage, key, expected, decode)
     }
 
     /// Look up an entry; returns its fingerprint and payload.
@@ -451,7 +530,11 @@ impl Cache {
                 table.insert(e.key.as_str(), buf.as_slice()).map_err(err)?;
             }
         }
-        txn.commit().map_err(err)
+        txn.commit().map_err(err)?;
+        if let Some(shared) = &self.shared {
+            shared.put(entries);
+        }
+        Ok(())
     }
 
     pub fn keys(&self, stage: Stage) -> Vec<String> {
@@ -582,11 +665,12 @@ impl Cache {
 /// A single `redb` read transaction reused across many stage lookups.
 pub struct ReadSession {
     txn: redb::ReadTransaction,
+    shared: Option<SharedTier>,
 }
 
 impl ReadSession {
     pub fn stage(&self, stage: Stage) -> Option<StageReader> {
-        Some(StageReader { table: self.txn.open_table(stage.table()).ok()? })
+        Some(StageReader { table: self.txn.open_table(stage.table()).ok()?, stage, shared: self.shared.clone() })
     }
 
     pub fn get_if<T>(
@@ -594,16 +678,18 @@ impl ReadSession {
         stage: Stage,
         key: &str,
         expected: Hash,
-        decode: impl FnOnce(&[u8]) -> Option<T>,
+        decode: impl Fn(&[u8]) -> Option<T>,
     ) -> Option<T> {
         let table = self.txn.open_table(stage.table()).ok()?;
-        get_if_from_table(&table, key, expected, decode)
+        get_if_tiered(&table, self.shared.as_ref(), stage, key, expected, decode)
     }
 }
 
 /// A single opened stage table within a `ReadSession`.
 pub struct StageReader {
     table: redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    stage: Stage,
+    shared: Option<SharedTier>,
 }
 
 impl StageReader {
@@ -611,10 +697,27 @@ impl StageReader {
         &self,
         key: &str,
         expected: Hash,
-        decode: impl FnOnce(&[u8]) -> Option<T>,
+        decode: impl Fn(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        get_if_from_table(&self.table, key, expected, decode)
+        get_if_tiered(&self.table, self.shared.as_ref(), self.stage, key, expected, decode)
     }
+}
+
+/// An entry from the project's cache, else from the machine-wide one. `decode` is given the
+/// project's entry when the fingerprint matches; when it rejects that, or there is none, it
+/// is given the machine-wide cache's.
+fn get_if_tiered<T>(
+    table: &redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    shared: Option<&SharedTier>,
+    stage: Stage,
+    key: &str,
+    expected: Hash,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    if let Some(value) = get_if_from_table(table, key, expected, &decode) {
+        return Some(value);
+    }
+    shared?.get_if(stage, key, expected, decode)
 }
 
 fn get_if_from_table<T>(

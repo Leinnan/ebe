@@ -1,0 +1,391 @@
+// Tests of schedules, run conditions, states and the runner.
+
+/// What the systems of a test did, in order.
+struct Log {
+    lines: Vec<String>,
+}
+
+fn log(w: &mut World, line: str) {
+    w.resource_or_insert_with(|| Log { lines: Vec::new() }).lines.push(String::from(line));
+}
+
+fn lines(w: &World) -> String {
+    match w.get_resource::<Log>() {
+        Some(log) => {
+            let mut parts: Vec<str> = Vec::new();
+            for line in &log.lines {
+                parts.push(line.as_str());
+            }
+            " ".join(parts.as_slice())
+        }
+        None => String::new(),
+    }
+}
+
+#[test]
+fn systems_run_in_the_order_added_unless_told_otherwise() {
+    let mut s = Schedule::new();
+    s.add("c", |w| log(w, "c"));
+    s.add("a", |w| log(w, "a")).before("c");
+    s.add("b", |w| log(w, "b")).after("a").before("c");
+    s.add("d", |w| log(w, "d"));
+    let mut w = World::new();
+    s.run(&mut w);
+    assert_eq(lines(&w), "a b c d");
+    assert_eq(s.order(), ["a", "b", "c", "d"].as_slice().to_vec());
+}
+
+#[test]
+fn sets_order_their_systems_and_chain_names_an_order() {
+    let mut s = Schedule::new();
+    s.add("draw", |w| log(w, "draw")).in_set("render");
+    s.add("move", |w| log(w, "move")).in_set("sim");
+    s.add("read", |w| log(w, "read")).in_set("input");
+    s.add("collide", |w| log(w, "collide")).in_set("sim");
+    s.chain(["input", "sim", "render"].as_slice());
+    s.add("hud", |w| log(w, "hud")).after("render");
+    s.add("sound", |w| log(w, "sound"));
+    s.set("audio").after("sim");
+    s.system("sound").unwrap().in_set("audio");
+    let mut w = World::new();
+    s.run(&mut w);
+    assert_eq(lines(&w), "read move collide draw hud sound");
+}
+
+#[test(panics = "goes round in a cycle: a, b")]
+fn a_cycle_is_named() {
+    let mut s = Schedule::new();
+    s.add("a", |_w| {}).after("b");
+    s.add("b", |_w| {}).after("a");
+    let mut w = World::new();
+    s.run(&mut w);
+}
+
+#[test(panics = "has a system named `a` already")]
+fn system_names_are_unique() {
+    let mut s = Schedule::new();
+    s.add("a", |_w| {});
+    s.add("a", |_w| {});
+}
+
+#[test]
+fn conditions_decide_what_runs() {
+    let mut s = Schedule::new();
+    s.add("always", |w| log(w, "always"));
+    s.add("with", |w| log(w, "with")).run_if(resource_exists::<i32>());
+    s.add("without", |w| log(w, "without")).run_if(not(resource_exists::<i32>()));
+    s.add("once", |w| log(w, "once")).run_if(run_once());
+    s.add("both", |w| log(w, "both")).run_if(and(resource_exists::<i32>(), resource_exists::<u8>()));
+    s.add("either", |w| log(w, "either")).run_if(or(resource_exists::<i32>(), resource_exists::<u8>()));
+    s.add("gated", |w| log(w, "gated")).in_set("gate");
+    s.set("gate").run_if(resource_exists::<u8>());
+    let mut w = World::new();
+    s.run(&mut w);
+    assert_eq(lines(&w), "always without once");
+    w.remove_resource::<Log>();
+    w.insert_resource(1i32);
+    s.run(&mut w);
+    assert_eq(lines(&w), "always with either");
+    w.remove_resource::<Log>();
+    w.insert_resource(1u8);
+    s.run(&mut w);
+    assert_eq(lines(&w), "always with both either gated");
+}
+
+#[test]
+fn a_set_condition_is_asked_once_a_run() {
+    let mut asked = 0u32;
+    let counter = &mut asked as *u32;
+    let mut s = Schedule::new();
+    s.add("one", |_w| {}).in_set("counted");
+    s.add("two", |_w| {}).in_set("counted");
+    let count = |_w: &mut World| {
+        unchecked {
+            counter.write(counter.read() + 1);
+        }
+        true
+    };
+    s.set("counted").run_if(count);
+    let mut w = World::new();
+    s.run(&mut w);
+    s.run(&mut w);
+    assert_eq(asked, 2);
+}
+
+fn spawn_later(w: &mut World) {
+    let e = w.spawn();
+    w.defer_insert(e, 5i32);
+}
+
+fn count_numbers(w: &mut World) {
+    let n = w.count::<i32>();
+    w.insert_resource(n);
+}
+
+#[test]
+fn deferred_changes_are_made_between_systems() {
+    let mut s = Schedule::new();
+    s.add("spawn", spawn_later);
+    s.add("see", count_numbers);
+    let mut w = World::new();
+    s.run(&mut w);
+    assert_eq(*w.resource::<usize>(), 1);
+}
+
+fn watch_number(w: &mut World) {
+    if w.resource_changed::<i32>() {
+        log(w, "seen");
+    }
+}
+
+fn change_number(w: &mut World) {
+    if *w.resource::<bool>() {
+        *w.resource_mut::<i32>() += 1;
+    }
+}
+
+#[test]
+fn changes_count_for_the_systems_that_have_not_seen_them() {
+    let mut s = Schedule::new();
+    s.add("watch", watch_number);
+    s.add("change", change_number);
+    let mut w = World::new();
+    w.insert_resource(0i32);
+    w.insert_resource(true);
+    s.run(&mut w);
+    // the first run sees the insert; the second sees the change made after it last ran
+    s.run(&mut w);
+    *w.resource_mut::<bool>() = false;
+    s.run(&mut w);
+    s.run(&mut w);
+    assert_eq(lines(&w), "seen seen seen");
+}
+
+#[test]
+fn a_message_condition_says_yes_once_for_each_batch() {
+    let mut s = Schedule::new();
+    s.add("react", |w| log(w, "hit")).run_if(on_message::<u32>());
+    let mut w = World::new();
+    w.send(1u32);
+    s.run(&mut w);
+    s.run(&mut w);
+    w.send(2u32);
+    w.send(3u32);
+    s.run(&mut w);
+    assert_eq(lines(&w), "hit hit");
+}
+
+#[copy]
+enum Mode {
+    Menu,
+    Playing,
+    Paused,
+}
+
+#[test]
+fn the_runner_runs_startup_once_then_frames() {
+    let mut r = Runner::new();
+    r.add(Stage::Startup, "start", |w| log(w, "start"));
+    r.add(Stage::Last, "last", |w| log(w, "last"));
+    r.add(Stage::Update, "update", |w| log(w, "update"));
+    r.add(Stage::First, "first", |w| log(w, "first"));
+    r.add(Stage::FixedUpdate, "fixed", |w| log(w, "fixed"));
+    r.set_fixed_hz(10.0);
+    r.update_by(0.05);
+    r.update_by(0.06);
+    assert_eq(lines(&r.world), "start first update last first fixed update last");
+    let time = r.world.resource::<Time>();
+    assert_eq(time.frames(), 2);
+    assert_eq(time.ticks(), 1);
+    assert(time.overstep_fraction() > 0.09 && time.overstep_fraction() < 0.11);
+}
+
+fn add_delta(w: &mut World) {
+    let dt = w.resource::<Time>().delta() as f64;
+    *w.resource_mut::<f64>() += dt;
+}
+
+fn keep_delta(w: &mut World) {
+    let dt = w.resource::<Time>().delta();
+    w.insert_resource(dt);
+}
+
+#[test]
+fn fixed_stages_see_the_fixed_step_and_slow_frames_drop_time() {
+    let mut r = Runner::new();
+    r.set_fixed_hz(100.0);
+    r.set_max_fixed_steps(5);
+    r.world.insert_resource(0.0f64);
+    r.add(Stage::FixedUpdate, "sum", add_delta);
+    r.add(Stage::Update, "frame", keep_delta);
+    r.update_by(0.025);
+    assert_eq(r.world.resource::<Time>().ticks(), 2);
+    assert_eq(*r.world.resource::<f32>(), 0.025);
+    // a whole second at once: five ticks, and the rest dropped
+    r.update_by(1.0);
+    assert_eq(r.world.resource::<Time>().ticks(), 7);
+    assert(*r.world.resource::<f64>() > 0.069 && *r.world.resource::<f64>() < 0.071);
+    assert_eq(r.world.resource::<Time>().overstep_fraction(), 0.0);
+}
+
+/// Where the fixed reader of a test is in the messages.
+struct Heard {
+    cursor: Cursor,
+}
+
+fn send_once(w: &mut World) {
+    if w.resource::<Time>().frames() == 2 {
+        w.send(String::from("go"));
+    }
+}
+
+fn hear(w: &mut World) {
+    let mut cursor = w.resource::<Heard>().cursor;
+    let mut heard: Vec<String> = Vec::new();
+    for m in w.read::<String>(&mut cursor) {
+        heard.push(m.clone());
+    }
+    w.resource_mut::<Heard>().cursor = cursor;
+    for m in &heard {
+        log(w, m.as_str());
+    }
+}
+
+#[test]
+fn a_message_waits_for_the_fixed_tick_when_frames_come_faster() {
+    let mut r = Runner::new();
+    r.set_fixed_hz(50.0);
+    r.world.insert_resource(Heard { cursor: Cursor::new() });
+    r.add(Stage::Update, "send", send_once);
+    r.add(Stage::FixedUpdate, "hear", hear);
+    // a frame every millisecond: twenty of them to a tick, and the message goes out in
+    // the second
+    for _ in 0..19 {
+        r.update_by(0.001);
+    }
+    assert_eq(r.world.resource::<Time>().ticks(), 0);
+    assert_eq(lines(&r.world), "");
+    assert_eq(r.world.messages::<String>().len(), 1);
+    r.update_by(0.002);
+    assert_eq(r.world.resource::<Time>().ticks(), 1);
+    assert_eq(lines(&r.world), "go");
+    // read once, and gone two ticks later
+    for _ in 0..45 {
+        r.update_by(0.001);
+    }
+    assert_eq(lines(&r.world), "go");
+    assert(r.world.messages::<String>().is_empty());
+}
+
+fn enter_playing(w: &mut World) {
+    log(w, "+playing");
+    // asking for another state on the way in goes on to it in the same frame
+    if w.has_resource::<bool>() {
+        w.resource_mut::<State<Mode>>().set(Mode::Paused);
+    }
+}
+
+#[test]
+fn states_run_their_systems_on_the_way_in_and_out() {
+    let mut r = Runner::new();
+    r.add_state(Mode::Menu);
+    r.on_enter(Mode::Menu, "enter menu", |w| log(w, "+menu"));
+    r.on_exit(Mode::Menu, "leave menu", |w| log(w, "-menu"));
+    r.on_enter(Mode::Playing, "enter playing", enter_playing);
+    r.on_exit(Mode::Playing, "leave playing", |w| log(w, "-playing"));
+    r.on_enter(Mode::Paused, "enter paused", |w| log(w, "+paused"));
+    r.add(Stage::Update, "play", |w| log(w, "play")).run_if(in_state(Mode::Playing));
+    r.add(Stage::Update, "changed", |w| log(w, "changed")).run_if(state_changed::<Mode>());
+    r.update_by(0.0);
+    r.world.resource_mut::<State<Mode>>().set(Mode::Playing);
+    r.update_by(0.0);
+    r.update_by(0.0);
+    r.world.insert_resource(true);
+    r.world.resource_mut::<State<Mode>>().set(Mode::Menu);
+    r.update_by(0.0);
+    r.world.resource_mut::<State<Mode>>().set(Mode::Playing);
+    r.update_by(0.0);
+    assert_eq(
+        lines(&r.world),
+        "+menu changed -menu +playing play changed play -playing +menu changed -menu +playing -playing +paused changed",
+    );
+    let state = r.world.resource::<State<Mode>>();
+    assert(state.is(&Mode::Paused));
+    assert(state.previous().unwrap() == &Mode::Playing);
+}
+
+use core::Cell;
+
+#[thread_local]
+static SPANS_BEGUN: Cell<u32> = Cell::new(0);
+#[thread_local]
+static SPANS_ENDED: Cell<u32> = Cell::new(0);
+#[thread_local]
+static SPAN_OPEN: Cell<bool> = Cell::new(false);
+
+#[test]
+fn spans_wrap_each_system_that_runs() {
+    let mut s = Schedule::new();
+    s.add("a", |w| log(w, "a"));
+    s.add("skipped", |w| log(w, "skipped")).run_if(|_w| false);
+    s.add("b", |w| log(w, "b"));
+    let mut w = World::new();
+    w.set_system_spans(Some(SystemSpans {
+        begin: |name: str| {
+            assert(!SPAN_OPEN.get(), "spans do not nest");
+            assert(name == "a" || name == "b", "a span for a system that runs: {}", name);
+            SPAN_OPEN.set(true);
+            SPANS_BEGUN.set(SPANS_BEGUN.get() + 1);
+        },
+        end: |_name: str| {
+            assert(SPAN_OPEN.get(), "an end after its begin");
+            SPAN_OPEN.set(false);
+            SPANS_ENDED.set(SPANS_ENDED.get() + 1);
+        },
+    }));
+    assert(w.has_system_spans(), "spans set");
+    s.run(&mut w);
+    assert_eq(lines(&w).as_str(), "a b");
+    assert_eq(SPANS_BEGUN.get(), 2);
+    assert_eq(SPANS_ENDED.get(), 2);
+    w.set_system_spans(None);
+    s.run(&mut w);
+    assert_eq(SPANS_BEGUN.get(), 2);
+}
+
+#[test]
+fn a_write_between_runs_reaches_the_last_system() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, 1i32);
+    let mut seen: Vec<usize> = Vec::new();
+    let output = &mut seen;
+    let mut schedule = Schedule::new();
+    schedule.add("watch", |w: &mut World| {
+        output.push(Query::<Read<i32>>::new().changed::<i32>().count(w));
+    });
+    schedule.run(&mut world);
+    schedule.run(&mut world);
+    assert_eq(world.last_run(), 0);
+    world.edit_component::<i32, ()>(e, |n| { **n += 1; });
+    schedule.run(&mut world);
+    assert_eq(seen.as_slice(), [1usize, 0, 1].as_slice());
+}
+
+#[test]
+fn a_nested_schedule_restores_the_running_systems_change_context() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, 1i32);
+    let mut inner = Schedule::new();
+    inner.add("read", |w: &mut World| { assert(w.has::<i32>(e)); });
+    let mut outer = Schedule::new();
+    outer.add("check", |w: &mut World| {
+        let since = w.last_run();
+        inner.run(w);
+        assert_eq(w.last_run(), since);
+    });
+    outer.run(&mut world);
+    outer.run(&mut world);
+    assert_eq(world.last_run(), 0);
+}

@@ -1,0 +1,283 @@
+//! A game's own passes over the whole picture ([FullscreenPass]): a fragment shader of
+//! WGSL drawn once over a target, reading values and textures the game gives it, laid
+//! over what is there or replacing it. Between [Renderer::render_view] and [Post::apply]
+//! such passes work on the scene's light, before it is made a display's colours: god rays
+//! ([GodRays]), a blurred backdrop behind a menu ([Backdrop]), height fog, cloud shadows.
+//!
+//! The game's module imports `fullscreen`, which has the vertex shader and what it gives
+//! the fragment shader:
+//!
+//! ```wgsl
+//! struct FullscreenIn {
+//!     @builtin(position) position: vec4f, // the pixel, in the target's pixels
+//!     @location(0) uv: vec2f,             // 0 at the top left, 1 at the bottom right
+//! }
+//! ```
+//!
+//! Its values are a uniform at binding 0 of group 0; its inputs follow, the first at
+//! binding 1: a picture at `1 + 2 * i` with its linear sampler at `2 + 2 * i`, a depth or
+//! a texture loaded without a sampler at `1 + 2 * i` alone.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::gpu;
+//! # use ebegine::gpu::Format;
+//! # use ebegine::render::{Camera, DrawList, Error, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # fn main() -> Result<(), Error> {
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720)).unwrap();
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! # let (w, h) = (frame.width(), frame.height());
+//! library.add("dim", "
+//! #import fullscreen
+//! struct Dim { amount: vec4f }
+//! @group(0) @binding(0) var<uniform> dim: Dim;
+//! @group(0) @binding(1) var light: texture_2d<f32>;
+//! @group(0) @binding(2) var light_sampler: sampler;
+//! @fragment fn fs_dim(in: FullscreenIn) -> @location(0) vec4f {
+//!     return textureSample(light, light_sampler, in.uv) * dim.amount.x;
+//! }
+//! ");
+//! let mut dim = FullscreenPass::new(app.gpu(), &mut library, "dim", "fs_dim", [Input::Picture].as_slice(), 16)?;
+//! // each frame, after the view is drawn
+//! let dimmed = graph.color(app.gpu(), "dimmed", w, h, Format::Rgba16Float);
+//! dim.draw(app.gpu(), frame.encoder(), &mut graph, "dim", &dimmed, Laid::Replace, gpu::bytes_of([0.5f32, 0.0, 0.0, 0.0].as_slice()), [&scene.color].as_slice())?;
+//! # Ok(())
+//! # }
+//! ```
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Sampler, SamplerDesc, Texture, TextureView, VertexLayout};
+use ebegine::render::{Error, FrameGraph};
+use ebegine::shader::Library;
+
+/// The module `fullscreen`: the vertex shader of a [FullscreenPass], one triangle that
+/// covers the target, and `FullscreenIn`.
+pub const FULLSCREEN_WGSL: str = "
+struct FullscreenIn {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn vs_fullscreen(@builtin(vertex_index) index: u32) -> FullscreenIn {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: FullscreenIn;
+    out.position = vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+    out.uv = vec2f(p.x, 1.0 - p.y);
+    return out;
+}
+
+// how bright a colour in linear light looks
+fn fullscreen_luminance(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+";
+
+/// What a [FullscreenPass] reads, one an input.
+#[copy]
+pub enum Input {
+    /// A texture of floats read through a linear sampler: `texture_2d<f32>` at binding
+    /// `1 + 2 * i`, its `sampler` at `2 + 2 * i`.
+    Picture,
+    /// A depth target, read with `textureLoad`: `texture_depth_2d` at binding `1 + 2 * i`,
+    /// of one sample a texel.
+    Depth,
+    /// A texture of floats read with `textureLoad` alone, such as one of 32-bit floats,
+    /// which cannot be filtered: `texture_2d<f32>` at binding `1 + 2 * i`.
+    Loaded,
+}
+
+/// How a [FullscreenPass] puts what it draws over what is in the target.
+#[copy]
+pub enum Laid {
+    /// It replaces it.
+    Replace,
+    /// It is added to it: light.
+    Add,
+    /// It covers it by its alpha, its colour already multiplied by it.
+    Over,
+    /// It covers it by its alpha.
+    Alpha,
+}
+
+impl Laid {
+    fn blend(self) -> Blend {
+        match self {
+            Laid::Replace => Blend::Replace,
+            Laid::Add => Blend::Sum,
+            Laid::Over => Blend::Premultiplied,
+            Laid::Alpha => Blend::Alpha,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Laid::Replace => 0,
+            Laid::Add => 1,
+            Laid::Over => 2,
+            Laid::Alpha => 3,
+        }
+    }
+}
+
+// how many draws of one pass a frame may give values of their own
+const FULLSCREEN_SLOTS: u64 = 16;
+// the room a slot takes, as dynamic uniforms must start at a multiple of it
+const FULLSCREEN_SLOT_BYTES: u64 = 256;
+
+struct Made {
+    format: Format,
+    laid: u32,
+    pipeline: Pipeline,
+}
+
+/// A fragment shader of a game's own drawn over the whole of a target. See the package's
+/// introduction for what the shader is given.
+pub struct FullscreenPass {
+    module: String,
+    entry: String,
+    inputs: Vec<Input>,
+    layout: BindLayout,
+    shader: gpu::Shader,
+    made: Vec<Made>,
+    values: Buffer,
+    bytes: u64,
+    slot: u64,
+    linear: Sampler,
+    group: Option<BindGroup>,
+    group_ids: Vec<u64>,
+}
+
+impl FullscreenPass {
+    /// A pass of the fragment shader `entry` of `module`, a module of `library` the game
+    /// added, which imports `fullscreen` (added to `library` here if it is not there).
+    /// It reads `inputs`, and values of up to `value_bytes` bytes (at most 256).
+    pub fn new(gpu: &Gpu, library: &mut Library, module: str, entry: str, inputs: [Input], value_bytes: u64) -> Result<FullscreenPass, Error> {
+        if !library.has("fullscreen") {
+            library.add("fullscreen", FULLSCREEN_WGSL);
+        }
+        let bytes = ((value_bytes.max(16) + 15) / 16 * 16).min(FULLSCREEN_SLOT_BYTES);
+        let mut entries: Vec<LayoutEntry> = Vec::new();
+        entries.push(LayoutEntry::dynamic_uniform(0, gpu::FRAGMENT));
+        for i in 0..inputs.len() {
+            let binding = 1 + 2 * i as u32;
+            entries.push(match inputs[i] {
+                Input::Picture => LayoutEntry::texture(binding, binding + 1),
+                Input::Depth => LayoutEntry::loaded(binding, gpu::FRAGMENT, Sample::Depth),
+                Input::Loaded => LayoutEntry::loaded(binding, gpu::FRAGMENT, Sample::Float),
+            });
+        }
+        let layout = gpu.bind_layout(module, entries.as_slice());
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, module, no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let values = gpu.buffer(module, BufferKind::Uniform, FULLSCREEN_SLOT_BYTES * FULLSCREEN_SLOTS);
+        let pass = FullscreenPass {
+            module: String::from(module),
+            entry: String::from(entry),
+            inputs: inputs.to_vec(),
+            layout,
+            shader,
+            made: Vec::new(),
+            values,
+            bytes,
+            slot: 0,
+            linear: gpu.sampler(&SamplerDesc::linear()),
+            group: None,
+            group_ids: Vec::new(),
+        };
+        Ok(pass)
+    }
+
+    /// Makes the pipeline for targets of `format` laid as `laid` before the frames begin,
+    /// so that the first [FullscreenPass::draw] does not wait for it.
+    pub fn prepare(&mut self, gpu: &Gpu, format: Format, laid: Laid) -> Result<(), Error> {
+        let _ = self.pipeline(gpu, format, laid)?;
+        Ok(())
+    }
+
+    fn pipeline(&mut self, gpu: &Gpu, format: Format, laid: Laid) -> Result<usize, Error> {
+        for i in 0..self.made.len() {
+            if self.made[i].format == format && self.made[i].laid == laid.code() {
+                return Ok(i);
+            }
+        }
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let made = gpu.pipeline_now(&PipelineDesc {
+            label: self.module.as_str(),
+            vertex_entry: "vs_fullscreen",
+            fragment_entry: self.entry.as_str(),
+            cull: Cull::None,
+            ..PipelineDesc::new(&self.shader, [&self.layout].as_slice(), no_buffers.as_slice(), [ColorTarget::blended(format, laid.blend())].as_slice())
+        });
+        match made {
+            Ok(pipeline) => {
+                self.made.push(Made { format, laid: laid.code(), pipeline });
+                Ok(self.made.len() - 1)
+            }
+            Err(error) => Err(Error::Gpu(error)),
+        }
+    }
+
+    /// Draws the pass over the whole of `into` in a pass named `name` begun through
+    /// `graph` on `encoder`, laid over what is there as `laid` says (or onto black, for
+    /// [Laid::Replace]), with `values` (as many bytes as the pass was made for, at most)
+    /// and `inputs`, one for each [Input] it was made with. Up to sixteen draws of one
+    /// pass a frame each have values of their own. `into` cannot be one of `inputs`; other
+    /// than as many inputs as it was made with is a mistake that panics.
+    pub fn draw(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, into: &Texture, laid: Laid, values: [u8], inputs: [&Texture]) -> Result<(), Error> {
+        if inputs.len() != self.inputs.len() {
+            panic("a fullscreen pass was given another number of inputs than it was made for");
+        }
+        let index = self.pipeline(gpu, into.format(), laid)?;
+        let offset = self.slot * FULLSCREEN_SLOT_BYTES;
+        self.slot = (self.slot + 1) % FULLSCREEN_SLOTS;
+        let count = (values.len() as u64).min(self.bytes) as usize;
+        if count > 0 {
+            gpu.write_buffer(&self.values, offset, values[0..count]);
+        }
+        let mut ids: Vec<u64> = Vec::with_capacity(inputs.len());
+        for t in inputs.iter() {
+            ids.push(t.view().id());
+        }
+        if self.group.is_none() || self.group_ids != ids {
+            let mut binds: Vec<Bind> = Vec::new();
+            binds.push(Bind::uniform_range(0, &self.values, 0, self.bytes));
+            for i in 0..inputs.len() {
+                let binding = 1 + 2 * i as u32;
+                let view: &TextureView = inputs[i].view();
+                binds.push(match self.inputs[i] {
+                    Input::Picture => Bind::texture(binding, view, binding + 1, &self.linear),
+                    Input::Depth => Bind::view(binding, view),
+                    Input::Loaded => Bind::view(binding, view),
+                });
+            }
+            self.group = Some(gpu.bind_group(self.module.as_str(), &self.layout, binds.as_slice()));
+            self.group_ids = ids;
+        }
+        let attachment = match laid {
+            Laid::Replace => ColorAttachment::clear(into.view(), Vec4::new(0.0, 0.0, 0.0, 1.0)),
+            _ => ColorAttachment::keep(into.view()),
+        };
+        let mut pass = graph.pass(encoder, name, &PassDesc::new([attachment].as_slice()));
+        pass.pipeline(&self.made[index].pipeline);
+        match &self.group {
+            Some(group) => pass.bind_at(0, group, [offset as u32].as_slice()),
+            None => {}
+        }
+        pass.draw(3, 1);
+        pass.end();
+        Ok(())
+    }
+}

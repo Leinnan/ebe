@@ -1,0 +1,310 @@
+//! Zstandard: fast compression with ratios near those of xz, from zstd 1.5.7 built with the
+//! package. [compress] and [decompress] work on whole buffers; a [Compressor] and a
+//! [Decompressor] keep their context for many buffers, and an [Encoder] compresses a stream
+//! given piece by piece.
+//!
+//! Text is compressed into *frames*. A frame written by this package says how much it holds,
+//! so reading it allocates once; frames from elsewhere may not say, and are then read in
+//! pieces. Several frames one after another read as what they hold, joined. Decompressing
+//! always takes a limit: a frame may claim to hold far more than any program wants to
+//! allocate.
+//!
+//! ```
+//! use zstd;
+//!
+//! let text = "to be or not to be, that is the question; to be or not to be".bytes();
+//! let packed = zstd::compress(text, zstd::DEFAULT_LEVEL).unwrap();
+//! let back = zstd::decompress(packed.as_slice(), 1 << 20).unwrap();
+//! assert(back.as_slice() == text);
+//! ```
+
+/// The level [compress] is usually given: 3, zstd's own default.
+pub const DEFAULT_LEVEL: i32 = 3;
+
+/// Why data could not be compressed or decompressed.
+pub struct Error {
+    /// What went wrong, in words: zstd's own name for it, or what this package checked.
+    pub message: String,
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.message.as_str());
+    }
+}
+
+fn fail<T>(message: String) -> Result<T, Error> {
+    Err(Error { message })
+}
+
+/// `Ok(code)` when `code` is a size, zstd's error otherwise.
+fn checked(code: usize) -> Result<usize, Error> {
+    if unchecked { ZSTD_isError(code) } == 0 {
+        return Ok(code);
+    }
+    let name = unchecked { ZSTD_getErrorName(code) };
+    let text = unchecked { String::from_utf8_lossy(slice_from_raw(name, strlen(name))) };
+    fail(text)
+}
+
+/// The version of zstd built with the package: `"1.5.7"`.
+pub fn version() -> String {
+    let n = unchecked { ZSTD_versionNumber() };
+    format("{}.{}.{}", n / 10000, n / 100 % 100, n % 100)
+}
+
+/// The fastest level, a negative one: faster than 1 and compressing less.
+pub fn min_level() -> i32 {
+    unchecked { ZSTD_minCLevel() }
+}
+
+/// The level that compresses most, and slowest: 22.
+pub fn max_level() -> i32 {
+    unchecked { ZSTD_maxCLevel() }
+}
+
+/// The most that compressing `size` bytes can give.
+pub fn compress_bound(size: usize) -> usize {
+    unchecked { ZSTD_compressBound(size) }
+}
+
+/// `data` compressed into one frame at `level` (see [min_level] and [max_level]; 0 is the
+/// default, 3). The frame says how much it holds.
+pub fn compress(data: [u8], level: i32) -> Result<Vec<u8>, Error> {
+    let mut compressor = Compressor::new(level)?;
+    compressor.compress(data)
+}
+
+/// What the frames of `data` hold, joined, if that is at most `limit` bytes.
+pub fn decompress(data: [u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let mut decompressor = Decompressor::new()?;
+    decompressor.decompress(data, limit)
+}
+
+/// Decompress the frames of `data` into `out`, which must be large enough; how many bytes
+/// were written. For data whose size is known from elsewhere, as the levels of a KTX2
+/// texture are.
+pub fn decompress_into(data: [u8], out: [mut u8]) -> Result<usize, Error> {
+    let mut decompressor = Decompressor::new()?;
+    decompressor.decompress_into(data, out)
+}
+
+/// How much the frames of `data` hold together, when each says so: `Ok(None)` when one
+/// does not. An error when `data` is not zstd frames.
+pub fn content_size(data: [u8]) -> Result<Option<u64>, Error> {
+    let mut total: u64 = 0;
+    let mut at = 0;
+    while at < data.len() {
+        let rest = data.split_at(at)._1;
+        let size = unchecked { ZSTD_getFrameContentSize(rest.ptr(), rest.len()) };
+        if size == CONTENTSIZE_ERROR {
+            return fail(String::from("the data is not a zstd frame"));
+        }
+        if size == CONTENTSIZE_UNKNOWN {
+            return Ok(None);
+        }
+        let frame = checked(unchecked { ZSTD_findFrameCompressedSize(rest.ptr(), rest.len()) })?;
+        match total.checked_add(size) {
+            Some(t) => total = t,
+            None => return fail(String::from("the frames hold more than 2^64 bytes")),
+        }
+        at += frame;
+    }
+    Ok(Some(total))
+}
+
+/// Compresses buffers one after another with the same context, which saves setting one up
+/// each time.
+pub struct Compressor {
+    cctx: *u8,
+}
+
+impl Compressor {
+    /// A compressor at `level`.
+    pub fn new(level: i32) -> Result<Compressor, Error> {
+        let cctx = unchecked { ZSTD_createCCtx() };
+        if unchecked { cctx.is_null() } {
+            return fail(String::from("no memory for a zstd context"));
+        }
+        let compressor = Compressor { cctx };
+        checked(unchecked { ZSTD_CCtx_setParameter(cctx, C_COMPRESSION_LEVEL, level) })?;
+        Ok(compressor)
+    }
+
+    /// Compress at `level` from now on.
+    pub fn set_level(&mut self, level: i32) -> Result<(), Error> {
+        checked(unchecked { ZSTD_CCtx_setParameter(self.cctx, C_COMPRESSION_LEVEL, level) })?;
+        Ok(())
+    }
+
+    /// End each frame with a checksum of what it holds (4 bytes), which reading checks.
+    pub fn set_checksum(&mut self, on: bool) -> Result<(), Error> {
+        checked(unchecked { ZSTD_CCtx_setParameter(self.cctx, C_CHECKSUM_FLAG, if on { 1 } else { 0 }) })?;
+        Ok(())
+    }
+
+    /// Whether frames say how much they hold (they do unless told otherwise).
+    pub fn set_content_size(&mut self, on: bool) -> Result<(), Error> {
+        checked(unchecked { ZSTD_CCtx_setParameter(self.cctx, C_CONTENT_SIZE_FLAG, if on { 1 } else { 0 }) })?;
+        Ok(())
+    }
+
+    /// `data` as one frame.
+    pub fn compress(&mut self, data: [u8]) -> Result<Vec<u8>, Error> {
+        let bound = compress_bound(data.len());
+        let mut out: Vec<u8> = Vec::with_capacity(bound);
+        let written = checked(unchecked { ZSTD_compress2(self.cctx, out.as_ptr(), bound, data.ptr(), data.len()) })?;
+        unchecked { out.set_len(written) };
+        Ok(out)
+    }
+}
+
+impl Drop for Compressor {
+    fn drop(&mut self) {
+        unchecked { ZSTD_freeCCtx(self.cctx) };
+    }
+}
+
+/// Decompresses buffers one after another with the same context.
+pub struct Decompressor {
+    dctx: *u8,
+}
+
+impl Decompressor {
+    /// A decompressor.
+    pub fn new() -> Result<Decompressor, Error> {
+        let dctx = unchecked { ZSTD_createDCtx() };
+        if unchecked { dctx.is_null() } {
+            return fail(String::from("no memory for a zstd context"));
+        }
+        Ok(Decompressor { dctx })
+    }
+
+    /// What the frames of `data` hold, joined, if that is at most `limit` bytes.
+    pub fn decompress(&mut self, data: [u8], limit: usize) -> Result<Vec<u8>, Error> {
+        if data.len() == 0 {
+            return Ok(Vec::new());
+        }
+        match content_size(data)? {
+            Some(size) => {
+                if size > limit as u64 {
+                    return fail(format("the frames hold {} bytes, more than the limit of {}", size, limit));
+                }
+                let mut out: Vec<u8> = Vec::with_capacity(size as usize);
+                let written = checked(unchecked {
+                    ZSTD_decompressDCtx(self.dctx, out.as_ptr(), size as usize, data.ptr(), data.len())
+                })?;
+                unchecked { out.set_len(written) };
+                if written != size as usize {
+                    return fail(format("the frames said they hold {} bytes, but gave {}", size, written));
+                }
+                Ok(out)
+            }
+            None => self.stream(data, limit),
+        }
+    }
+
+    /// Decompress the frames of `data` into `out`; how many bytes were written.
+    pub fn decompress_into(&mut self, data: [u8], out: [mut u8]) -> Result<usize, Error> {
+        checked(unchecked { ZSTD_decompressDCtx(self.dctx, out.ptr(), out.len(), data.ptr(), data.len()) })
+    }
+
+    /// Frames that do not say how much they hold, a piece at a time.
+    fn stream(&mut self, data: [u8], limit: usize) -> Result<Vec<u8>, Error> {
+        checked(unchecked { ZSTD_DCtx_reset(self.dctx, RESET_SESSION_ONLY) })?;
+        let piece = unchecked { ZSTD_DStreamOutSize() };
+        let mut out: Vec<u8> = Vec::new();
+        let mut input = InBuffer { src: data.ptr(), size: data.len(), pos: 0 };
+        loop {
+            out.reserve(piece);
+            let mut output = OutBuffer { dst: unchecked { out.as_ptr().add(out.len()) }, size: piece, pos: 0 };
+            let left = checked(unchecked {
+                ZSTD_decompressStream(self.dctx, &mut output as *OutBuffer, &mut input as *InBuffer)
+            })?;
+            unchecked { out.set_len(out.len() + output.pos) };
+            if out.len() > limit {
+                return fail(format("the frames hold more than the limit of {} bytes", limit));
+            }
+            if input.pos == input.size && output.pos < piece {
+                // everything is read and nothing more is waiting to be written
+                if left != 0 {
+                    return fail(String::from("the data ends in the middle of a frame"));
+                }
+                return Ok(out);
+            }
+        }
+    }
+}
+
+impl Drop for Decompressor {
+    fn drop(&mut self) {
+        unchecked { ZSTD_freeDCtx(self.dctx) };
+    }
+}
+
+/// Compresses a stream given piece by piece into one frame, for data that is not all in
+/// memory at once. The frame does not say how much it holds unless [Encoder::with_size]
+/// was told.
+///
+/// ```
+/// use zstd;
+///
+/// let mut encoder = zstd::Encoder::new(5).unwrap();
+/// encoder.write("first part, ".bytes()).unwrap();
+/// encoder.write("second part".bytes()).unwrap();
+/// let frame = encoder.finish().unwrap();
+/// assert(zstd::decompress(frame.as_slice(), 100).unwrap().as_slice() == "first part, second part".bytes());
+/// ```
+pub struct Encoder {
+    compressor: Compressor,
+    out: Vec<u8>,
+}
+
+impl Encoder {
+    /// An encoder at `level`.
+    pub fn new(level: i32) -> Result<Encoder, Error> {
+        Ok(Encoder { compressor: Compressor::new(level)?, out: Vec::new() })
+    }
+
+    /// An encoder at `level` of exactly `size` bytes, which the frame says it holds.
+    pub fn with_size(level: i32, size: u64) -> Result<Encoder, Error> {
+        let encoder = Encoder::new(level)?;
+        checked(unchecked { ZSTD_CCtx_setPledgedSrcSize(encoder.compressor.cctx, size) })?;
+        Ok(encoder)
+    }
+
+    /// Compress the next piece of the stream.
+    pub fn write(&mut self, data: [u8]) -> Result<(), Error> {
+        self.run(data, E_CONTINUE)?;
+        Ok(())
+    }
+
+    /// What has been compressed so far, taken out of the encoder; the frame goes on.
+    pub fn take(&mut self) -> Vec<u8> {
+        core::replace(&mut self.out, Vec::new())
+    }
+
+    /// End the frame, and give what has not been taken.
+    pub fn finish(mut self) -> Result<Vec<u8>, Error> {
+        let empty: [u8] = "".bytes();
+        self.run(empty, E_END)?;
+        Ok(self.take())
+    }
+
+    fn run(&mut self, data: [u8], op: i32) -> Result<(), Error> {
+        let mut input = InBuffer { src: data.ptr(), size: data.len(), pos: 0 };
+        loop {
+            let room = compress_bound(data.len() - input.pos).max(4096);
+            self.out.reserve(room);
+            let mut output = OutBuffer { dst: unchecked { self.out.as_ptr().add(self.out.len()) }, size: room, pos: 0 };
+            let left = checked(unchecked {
+                ZSTD_compressStream2(self.compressor.cctx, &mut output as *OutBuffer, &mut input as *InBuffer, op)
+            })?;
+            unchecked { self.out.set_len(self.out.len() + output.pos) };
+            let done = if op == E_END { left == 0 } else { input.pos == input.size };
+            if done {
+                return Ok(());
+            }
+        }
+    }
+}

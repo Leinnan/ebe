@@ -1,0 +1,283 @@
+//! Images in memory.
+
+use sdl3;
+use sdl3_image;
+
+/// An image of RGBA bytes, rows top to bottom.
+pub struct Image {
+    /// Pixels across.
+    pub width: i32,
+    /// Pixels down.
+    pub height: i32,
+    /// Four bytes a pixel, `width * height * 4` in all.
+    pub pixels: Vec<u8>,
+}
+
+impl Image {
+    /// An image of `width` by `height` filled with `color`.
+    pub fn filled(width: i32, height: i32, color: Color) -> Image {
+        let n = (width.max(0) * height.max(0)) as usize;
+        let mut pixels = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            pixels.push(color.r);
+            pixels.push(color.g);
+            pixels.push(color.b);
+            pixels.push(color.a);
+        }
+        Image { width, height, pixels }
+    }
+
+    /// An image from its RGBA bytes.
+    pub fn from_rgba(width: i32, height: i32, pixels: Vec<u8>) -> Image {
+        Image { width, height, pixels }
+    }
+
+    /// The image whose file is `bytes`: PNG, JPEG, BMP, GIF, QOI, TGA and the rest SDL_image
+    /// reads, turned into RGBA.
+    pub fn decode(bytes: [u8]) -> Result<Image, String> {
+        let (image, _) = Image::decode_noting_opacity(bytes)?;
+        Ok(image)
+    }
+
+    /// The image whose file is `bytes`, as [Image::decode] gives it, and whether the file
+    /// has no alpha channel, so that every pixel is opaque without [Image::has_alpha]
+    /// looking at each.
+    pub fn decode_noting_opacity(bytes: [u8]) -> Result<(Image, bool), String> {
+        let surface = sdl3_image::load_from_bytes(bytes)?;
+        let format = surface.format();
+        let opaque = format == sdl3::PIXELFORMAT_RGB24 || format == sdl3::PIXELFORMAT_BGR24;
+        let rgba = if format == sdl3::PIXELFORMAT_RGBA32 {
+            surface
+        } else {
+            let converted = surface.convert(sdl3::PIXELFORMAT_RGBA32);
+            surface.destroy();
+            converted?
+        };
+        let (w, h, pitch) = (rgba.width(), rgba.height(), rgba.pitch());
+        let row_bytes = (w * 4) as usize;
+        let mut pixels = Vec::with_capacity(row_bytes * h as usize);
+        rgba.lock();
+        let all = rgba.bytes();
+        if pitch as usize == row_bytes {
+            pixels.extend_from_slice(all[0..row_bytes * h as usize]);
+        } else {
+            for y in 0..h {
+                let row = (y * pitch) as usize;
+                pixels.extend_from_slice(all[row..row + row_bytes]);
+            }
+        }
+        rgba.unlock();
+        rgba.destroy();
+        Ok((Image { width: w, height: h, pixels }, opaque))
+    }
+
+    /// The pixel at `x`, `y`.
+    pub fn get(&self, x: i32, y: i32) -> Color {
+        let i = ((y * self.width + x) * 4) as usize;
+        Color { r: self.pixels[i], g: self.pixels[i + 1], b: self.pixels[i + 2], a: self.pixels[i + 3] }
+    }
+
+    /// Sets the pixel at `x`, `y`.
+    pub fn set(&mut self, x: i32, y: i32, c: Color) {
+        let i = ((y * self.width + x) * 4) as usize;
+        self.pixels[i] = c.r;
+        self.pixels[i + 1] = c.g;
+        self.pixels[i + 2] = c.b;
+        self.pixels[i + 3] = c.a;
+    }
+
+    /// The image scaled to `width` by `height`, each pixel the bilinear blend of the source.
+    pub fn resized(&self, width: i32, height: i32) -> Image {
+        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        let sx = self.width as f32 / width.max(1) as f32;
+        let sy = self.height as f32 / height.max(1) as f32;
+        for y in 0..height {
+            let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (self.height - 1) as f32);
+            let y0 = fy as i32;
+            let y1 = (y0 + 1).min(self.height - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..width {
+                let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (self.width - 1) as f32);
+                let x0 = fx as i32;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let tx = fx - x0 as f32;
+                for c in 0..4 {
+                    let p = |px: i32, py: i32| -> f32 { self.pixels[((py * self.width + px) * 4 + c) as usize] as f32 };
+                    let top = p(x0, y0) + (p(x1, y0) - p(x0, y0)) * tx;
+                    let bottom = p(x0, y1) + (p(x1, y1) - p(x0, y1)) * tx;
+                    out.push((top + (bottom - top) * ty + 0.5).clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+        Image { width, height, pixels: out }
+    }
+
+    /// Whether some pixel is not fully opaque.
+    pub fn has_alpha(&self) -> bool {
+        let px = self.pixels.as_slice();
+        let n = px.len();
+        let mut i = 3;
+        while i < n {
+            if px[i] != 255 {
+                return true;
+            }
+            i += 4;
+        }
+        false
+    }
+
+    /// Gives the fully transparent pixels the colour of the opaque ones near them, keeping
+    /// their alpha: `passes` steps of growing the edge by a pixel, then the mean colour of
+    /// what is visible for the rest. Mip levels average the colours of neighbouring pixels
+    /// whatever their alpha, so without this an alpha-tested leaf texture fades toward the
+    /// colour its transparent pixels happen to have (white, often) as it gets smaller.
+    pub fn fill_transparent(&mut self, passes: i32) {
+        let w = self.width.max(0) as usize;
+        let h = self.height.max(0) as usize;
+        let n = w * h;
+        let px = self.pixels.as_mut_slice();
+        // 1 where a pixel's colour is known: visible, or grown into
+        let mut known: Vec<u8> = Vec::new();
+        known.resize(n, 0);
+        let kn = known.as_mut_slice();
+        let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0usize);
+        for i in 0..n {
+            if px[i * 4 + 3] > 0 {
+                kn[i] = 1;
+                sr += px[i * 4] as u64;
+                sg += px[i * 4 + 1] as u64;
+                sb += px[i * 4 + 2] as u64;
+                count += 1;
+            }
+        }
+        if count == 0 || count == n {
+            return;
+        }
+        let mut grown: Vec<usize> = Vec::new();
+        for _ in 0..passes {
+            grown.clear();
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    let i = row + x;
+                    if kn[i] != 0 {
+                        continue;
+                    }
+                    let (mut r, mut g, mut b, mut k) = (0u32, 0u32, 0u32, 0u32);
+                    if x > 0 && kn[i - 1] != 0 {
+                        let j = (i - 1) * 4;
+                        r += px[j] as u32;
+                        g += px[j + 1] as u32;
+                        b += px[j + 2] as u32;
+                        k += 1;
+                    }
+                    if x + 1 < w && kn[i + 1] != 0 {
+                        let j = (i + 1) * 4;
+                        r += px[j] as u32;
+                        g += px[j + 1] as u32;
+                        b += px[j + 2] as u32;
+                        k += 1;
+                    }
+                    if y > 0 && kn[i - w] != 0 {
+                        let j = (i - w) * 4;
+                        r += px[j] as u32;
+                        g += px[j + 1] as u32;
+                        b += px[j + 2] as u32;
+                        k += 1;
+                    }
+                    if y + 1 < h && kn[i + w] != 0 {
+                        let j = (i + w) * 4;
+                        r += px[j] as u32;
+                        g += px[j + 1] as u32;
+                        b += px[j + 2] as u32;
+                        k += 1;
+                    }
+                    if k > 0 {
+                        px[i * 4] = (r / k) as u8;
+                        px[i * 4 + 1] = (g / k) as u8;
+                        px[i * 4 + 2] = (b / k) as u8;
+                        grown.push(i);
+                    }
+                }
+            }
+            if grown.is_empty() {
+                break;
+            }
+            for i in grown.iter() {
+                kn[*i] = 1;
+            }
+        }
+        let count = count as u64;
+        let (mr, mg, mb) = ((sr / count) as u8, (sg / count) as u8, (sb / count) as u8);
+        for i in 0..n {
+            if kn[i] == 0 {
+                px[i * 4] = mr;
+                px[i * 4 + 1] = mg;
+                px[i * 4 + 2] = mb;
+            }
+        }
+    }
+
+    /// Multiplies each pixel's red, green and blue by its alpha (in linear light when `srgb`
+    /// is true, or in byte space when false) so textures blend cleanly with
+    /// `Blend::Premultiplied` without dark fringes along transparent edges.
+    pub fn premultiply_alpha(&mut self, srgb: bool) {
+        let px = self.pixels.as_mut_slice();
+        let n = px.len();
+        let mut i = 0;
+        while i + 3 < n {
+            let a = px[i + 3];
+            if a == 0 {
+                px[i] = 0;
+                px[i + 1] = 0;
+                px[i + 2] = 0;
+            } else if a < 255 {
+                let af = a as f32 / 255.0;
+                if srgb {
+                    for c in 0..3 {
+                        let lin = decode_srgb(px[i + c] as f32 / 255.0) * af;
+                        px[i + c] = (encode_srgb(lin) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                } else {
+                    for c in 0..3 {
+                        px[i + c] = (px[i + c] as f32 * af + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            i += 4;
+        }
+    }
+
+    /// The image upside down, as GL's textures and framebuffers have rows bottom to top.
+    pub fn flipped(&self) -> Image {
+        let row = (self.width * 4) as usize;
+        let mut out = Vec::with_capacity(self.pixels.len());
+        let mut y = self.height;
+        while y > 0 {
+            y -= 1;
+            let at = y as usize * row;
+            out.extend_from_slice(self.pixels.as_slice()[at..at + row]);
+        }
+        Image { width: self.width, height: self.height, pixels: out }
+    }
+
+    /// Saves the image as a PNG file at `path`.
+    pub fn save_png(&self, path: str) -> Result<(), String> {
+        let surface = sdl3::Surface::new(self.width, self.height, sdl3::PIXELFORMAT_RGBA32)?;
+        surface.lock();
+        let pitch = surface.pitch() as usize;
+        let row = (self.width * 4) as usize;
+        unchecked {
+            let dst = surface.pixels();
+            for y in 0..self.height as usize {
+                for i in 0..row {
+                    dst.add(y * pitch + i).write(self.pixels[y * row + i]);
+                }
+            }
+        }
+        surface.unlock();
+        let r = sdl3_image::save_png(surface, path);
+        surface.destroy();
+        r
+    }
+}

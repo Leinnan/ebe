@@ -1,0 +1,159 @@
+// Box3D on the engine without a window: a world drawn as gizmos into a texture of 64 by
+// 64, and a model's skeleton and poses as a ragdoll takes them.
+
+use box3d;
+use box3d::{BodyDef, DrawOptions, ShapeDef, World, WorldDef};
+use core::math3d::{Quat, Transform, Vec3, Vec4};
+use ebegine::gizmos::Gizmos;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::render::{Camera, Model, Renderer, Viewport};
+use ebegine::shader::Library;
+use ebegine_box3d;
+use ebegine_box3d::PhysicsDraw;
+use gfx_core::Color;
+
+static GREENMAN: [u8] = include_bytes("../../../../vendor/ebegine/examples/model/assets/greenman.glb");
+
+/// A ball called "ball" of radius 0.5 at the origin, over a floor two units under it.
+fn world() -> World {
+    let world = World::new(&WorldDef::new()).unwrap();
+    let floor = world.create_body(&BodyDef::fixed(box3d::Vec3::new(0.0, -2.5, 0.0)));
+    floor.add_box(&ShapeDef::new(), box3d::Vec3::new(4.0, 0.5, 4.0));
+    let ball = world.create_body(&BodyDef::dynamic(box3d::Vec3::new(0.0, 0.0, 0.0)));
+    ball.add_sphere(&ShapeDef::new(), box3d::Sphere::new(box3d::Vec3::zero(), 0.5));
+    ball.set_name("ball");
+    world
+}
+
+/// The red, green and blue of the texel at `x`, `y`.
+fn at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 64 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+#[test]
+fn box3d_colours_are_the_engines() {
+    assert_eq(ebegine_box3d::color(0xFF8000, 1.0), Color::rgba(255, 128, 0, 255));
+    assert_eq(ebegine_box3d::color(0x0000FF, 0.0), Color::rgba(0, 0, 255, 0));
+    // more than opaque is opaque, and anything above the colour's 24 bits is left out
+    assert_eq(ebegine_box3d::color(0xAB102030, 3.0), Color::rgba(16, 32, 48, 255));
+}
+
+#[test]
+fn a_world_is_drawn_as_gizmos() {
+    let gpu = Gpu::headless().unwrap();
+    let mut gizmos = Gizmos::new(&gpu, Format::Rgba8, Some(Format::Depth24), 1).unwrap();
+    let world = world();
+    let mut draw = PhysicsDraw::new();
+    draw.eye = Vec3::new(0.0, 0.0, 6.0);
+
+    // outlines only
+    draw.fill_alpha = 0.0;
+    gizmos.begin();
+    draw.draw(world, &mut gizmos, &DrawOptions::new());
+    let outlines = gizmos.vertex_count();
+    assert(outlines > 0);
+    // and with the ball filled
+    draw.fill_alpha = 1.0;
+    gizmos.begin();
+    draw.draw(world, &mut gizmos, &DrawOptions::new());
+    assert(gizmos.vertex_count() > outlines);
+    // nothing was written: names are not asked for
+    assert_eq(draw.labels().len(), 0);
+
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let depth = gpu.texture(&TextureDesc::depth(64, 64));
+    let view = Camera::perspective(0.8).looking_at(draw.eye, Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let encoder = gpu.encoder("physics");
+    {
+        let colors = [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))];
+        let mut pass = encoder.render_pass(&PassDesc::with_depth(colors.as_slice(), DepthAttachment::clear(depth.view())));
+        gizmos.flush(&gpu, &pass, view.clip_from_world);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let texels = gpu.read_texture(&target, 0, 0).unwrap();
+    // the ball is in the middle, in the colour Box3D gives a body that moves
+    let middle = at(texels.as_slice(), 32, 32);
+    assert(middle.0 as u32 + middle.1 as u32 + middle.2 as u32 > 60);
+    // beside it there is nothing, and under it the floor's box
+    assert_eq(at(texels.as_slice(), 4, 20), (0, 0, 0));
+    let mut floor = 0;
+    for x in 0..64 {
+        let texel = at(texels.as_slice(), x, 52);
+        if texel.0 as u32 + texel.1 as u32 + texel.2 as u32 > 0 {
+            floor += 1;
+        }
+    }
+    assert(floor > 0);
+    assert_eq(gpu.error_count(), 0);
+    world.destroy();
+}
+
+#[test]
+fn what_box3d_writes_is_kept_for_the_game() {
+    let gpu = Gpu::headless().unwrap();
+    let mut gizmos = Gizmos::new(&gpu, Format::Rgba8, None, 1).unwrap();
+    let world = world();
+    let mut draw = PhysicsDraw::new();
+    let mut options = DrawOptions::new();
+    options.body_names = true;
+    draw.draw(world, &mut gizmos, &options);
+    let mut found = false;
+    for label in draw.labels().iter() {
+        if label.text.as_str() == "ball" {
+            found = true;
+            // a little off the ball's middle
+            assert(label.at.length() < 0.1);
+            assert_eq(label.color.a, 255);
+        }
+    }
+    assert(found);
+    // the next drawing starts again
+    options.body_names = false;
+    draw.draw(world, &mut gizmos, &options);
+    assert_eq(draw.labels().len(), 0);
+    world.destroy();
+}
+
+#[test]
+fn a_models_skeleton_and_poses_are_a_ragdolls() {
+    let gpu = Gpu::headless().unwrap();
+    let mut library = Library::new();
+    let renderer = match Renderer::new(&gpu, &mut library) {
+        Ok(renderer) => renderer,
+        Err(error) => panic("no renderer: {}", error.message()),
+    };
+    let model = match Model::from_glb(&gpu, &renderer, "greenman", GREENMAN) {
+        Ok(model) => model,
+        Err(error) => panic("no model: {}", error),
+    };
+    let skeleton = match ebegine_box3d::skeleton_of(&model) {
+        Ok(skeleton) => skeleton,
+        Err(_) => panic("no skeleton"),
+    };
+    assert_eq(skeleton.len(), 12);
+    assert_eq(skeleton.name(0), model.bones[0].name.as_str());
+
+    let mut pose = model.pose();
+    let mut bones = ebegine_box3d::pose_of(&pose);
+    assert_eq(bones.len(), 12);
+    let first = pose.bone(3);
+    assert((bones[3].p.to_math3d() - first.translation).length() < 0.0001);
+    assert(bones[3].q.to_math3d().dot(first.rotation.normalize()).abs() > 0.9999);
+
+    // a ragdoll moved a bone: the pose follows, each bone as big as it was
+    pose.set_bone(3, Transform { scale: Vec3::splat(2.0), ..first });
+    bones[3].p = box3d::Vec3::new(1.0, 2.0, 3.0);
+    bones[3].q = box3d::Quat::from_math3d(Quat::from_rotation_y(1.0));
+    ebegine_box3d::set_pose(&mut pose, bones.as_slice());
+    let moved = pose.bone(3);
+    assert((moved.translation - Vec3::new(1.0, 2.0, 3.0)).length() < 0.0001);
+    assert(moved.rotation.dot(Quat::from_rotation_y(1.0)).abs() > 0.9999);
+    assert((moved.scale - Vec3::splat(2.0)).length() < 0.0001);
+    // the others stayed
+    assert((pose.bone(4).translation - bones[4].p.to_math3d()).length() < 0.0001);
+    // fewer transforms than bones place only the first ones
+    ebegine_box3d::set_pose(&mut pose, bones[..2]);
+    assert_eq(gpu.error_count(), 0);
+}

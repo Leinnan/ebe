@@ -3,19 +3,26 @@ use super::*;
 impl Env {
     /// Human readable type, for diagnostics and hover.
     pub fn display(&self, ty: &Ty, generics: &[String]) -> String {
-        self.display_with(ty, generics, false)
+        self.display_with(ty, generics, Naming::Short)
     }
 
     /// Like `display`, with every struct and enum named by its package: `shapes::Circle`,
     /// `Vec<shapes::Circle>`. Types of the program's own root package and of `core` itself
     /// stand without one. The same type has the same path in every build.
     pub fn display_path(&self, ty: &Ty) -> String {
-        self.display_with(ty, &[], true)
+        self.display_with(ty, &[], Naming::Path)
     }
 
-    fn display_with(&self, ty: &Ty, generics: &[String], qualified: bool) -> String {
+    /// The text a type's number (`type_id::<T>()`, `TypeInfo.id`) is made from: every struct,
+    /// enum and trait named by its package, `core` and the root package (written `::`)
+    /// included, so that no two types share it. The same type has the same key in every build.
+    pub fn type_key(&self, ty: &Ty) -> String {
+        self.display_with(ty, &[], Naming::Key)
+    }
+
+    fn display_with(&self, ty: &Ty, generics: &[String], naming: Naming) -> String {
         let mut out = String::new();
-        self.write_ty(ty, generics, qualified, &mut |text, _| out.push_str(text));
+        self.write_ty(ty, generics, naming, &mut |text, _| out.push_str(text));
         out
     }
 
@@ -23,16 +30,16 @@ impl Env {
     /// or an enum comes as a piece of its own, together with the type it names, so that a
     /// reader of the pieces can tell which parts of the text refer to which declaration.
     pub fn display_pieces(&self, ty: &Ty, generics: &[String], out: &mut dyn FnMut(&str, Option<DefId>)) {
-        self.write_ty(ty, generics, false, out);
+        self.write_ty(ty, generics, Naming::Short, out);
     }
 
-    fn write_ty(&self, ty: &Ty, generics: &[String], qualified: bool, out: &mut dyn FnMut(&str, Option<DefId>)) {
+    fn write_ty(&self, ty: &Ty, generics: &[String], naming: Naming, out: &mut dyn FnMut(&str, Option<DefId>)) {
         let list = |items: &[Ty], out: &mut dyn FnMut(&str, Option<DefId>)| {
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out(", ", None);
                 }
-                self.write_ty(item, generics, qualified, out);
+                self.write_ty(item, generics, naming, out);
             }
         };
         if let Some(elems) = self.tuple_elems(ty) {
@@ -48,7 +55,7 @@ impl Env {
             out("|", None);
             if *ret != Ty::Unit {
                 out(" -> ", None);
-                self.write_ty(ret, generics, qualified, out);
+                self.write_ty(ret, generics, naming, out);
             }
             return;
         }
@@ -63,10 +70,7 @@ impl Env {
             Ty::Adt(id, args) => {
                 match self.adt(*id) {
                     None => out("?", None),
-                    Some(a) if qualified && !a.package.is_empty() && a.package != CORE => {
-                        out(&format!("{}::{}", a.package.replace('/', "::"), a.name), Some(*id));
-                    }
-                    Some(a) => out(&a.name, Some(*id)),
+                    Some(a) => out(&naming.name(&a.package, &a.name), Some(*id)),
                 }
                 if !args.is_empty() {
                     out("<", None);
@@ -76,20 +80,20 @@ impl Env {
             }
             Ty::Ref(t, mutable) => {
                 out(if *mutable { "&mut " } else { "&" }, None);
-                self.write_ty(t, generics, qualified, out);
+                self.write_ty(t, generics, naming, out);
             }
             Ty::Ptr(t) => {
                 out("*", None);
-                self.write_ty(t, generics, qualified, out);
+                self.write_ty(t, generics, naming, out);
             }
             Ty::Array(t, n) => {
                 out("[", None);
-                self.write_ty(t, generics, qualified, out);
+                self.write_ty(t, generics, naming, out);
                 out(&format!("; {n}]"), None);
             }
             Ty::Slice(t, mutable) => {
                 out(if *mutable { "[mut " } else { "[" }, None);
-                self.write_ty(t, generics, qualified, out);
+                self.write_ty(t, generics, naming, out);
                 out("]", None);
             }
             Ty::FnPtr(ps, r) => {
@@ -98,7 +102,7 @@ impl Env {
                 out(")", None);
                 if **r != Ty::Unit {
                     out(" -> ", None);
-                    self.write_ty(r, generics, qualified, out);
+                    self.write_ty(r, generics, naming, out);
                 }
             }
             Ty::Param(i) => match generics.get(*i as usize) {
@@ -108,7 +112,8 @@ impl Env {
             Ty::Dyn(d) => {
                 let tr = self.trait_def(d.trait_ref.trait_id);
                 out("dyn ", None);
-                out(tr.map_or("?", |t| t.name.as_str()), Some(d.trait_ref.trait_id));
+                let name = tr.map_or_else(|| "?".to_string(), |t| naming.trait_name(&t.package, &t.name));
+                out(&name, Some(d.trait_ref.trait_id));
                 if !d.trait_ref.args.is_empty() || !d.assoc.is_empty() {
                     out("<", None);
                     list(&d.trait_ref.args, out);
@@ -118,13 +123,13 @@ impl Env {
                         }
                         let name = tr.and_then(|t| t.assoc_types.get(i)).map_or("?", String::as_str);
                         out(&format!("{name} = "), None);
-                        self.write_ty(ty, generics, qualified, out);
+                        self.write_ty(ty, generics, naming, out);
                     }
                     out(">", None);
                 }
             }
             Ty::Proj(p) => {
-                self.write_ty(&p.self_ty, generics, qualified, out);
+                self.write_ty(&p.self_ty, generics, naming, out);
                 let name = self
                     .trait_def(p.trait_ref.trait_id)
                     .and_then(|t| t.assoc_types.get(p.assoc as usize))
@@ -196,7 +201,7 @@ impl Env {
                 (0, Some(SelfKind::RefMut)) => out("&mut self", None),
                 _ => {
                     out(&format!("{name}: "), None);
-                    self.write_ty(ty, &sig.generics, false, out);
+                    self.write_ty(ty, &sig.generics, Naming::Short, out);
                 }
             }
         }
@@ -206,11 +211,11 @@ impl Env {
         out(")", None);
         if sig.ret != Ty::Unit {
             out(" -> ", None);
-            self.write_ty(&sig.ret, &sig.generics, false, out);
+            self.write_ty(&sig.ret, &sig.generics, Naming::Short, out);
         }
         for (j, bound) in own_bounds.iter().filter(|b| !is_own(&b.ty)).enumerate() {
             out(if j == 0 { " where " } else { ", " }, None);
-            self.write_ty(&bound.ty, &sig.generics, false, out);
+            self.write_ty(&bound.ty, &sig.generics, Naming::Short, out);
             out(": ", None);
             self.bound_pieces(bound, &sig.generics, out);
         }
@@ -229,7 +234,7 @@ impl Env {
             if i > 0 {
                 out(", ", None);
             }
-            self.write_ty(arg, generics, false, out);
+            self.write_ty(arg, generics, Naming::Short, out);
         }
         for (j, (i, ty)) in bound.assoc_eq.iter().enumerate() {
             if j > 0 || !bound.trait_ref.args.is_empty() {
@@ -237,7 +242,7 @@ impl Env {
             }
             let name = tr.and_then(|t| t.assoc_types.get(*i as usize)).map_or("?", String::as_str);
             out(&format!("{name} = "), None);
-            self.write_ty(ty, generics, false, out);
+            self.write_ty(ty, generics, Naming::Short, out);
         }
         out(">", None);
     }
@@ -254,8 +259,33 @@ impl Env {
             if i > 0 {
                 out(", ", None);
             }
-            self.write_ty(arg, generics, false, out);
+            self.write_ty(arg, generics, Naming::Short, out);
         }
         out(">", None);
+    }
+}
+
+/// How a type's text names structs, enums and traits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    /// By name alone, as diagnostics do.
+    Short,
+    /// By package, except types of the root package and of `core` itself.
+    Path,
+    /// By package always: the root package is the empty one, written `::Player`.
+    Key,
+}
+
+impl Naming {
+    fn name(self, package: &str, name: &str) -> String {
+        match self {
+            Naming::Short => name.to_string(),
+            Naming::Path if package.is_empty() || package == CORE => name.to_string(),
+            Naming::Path | Naming::Key => format!("{}::{}", package.replace('/', "::"), name),
+        }
+    }
+
+    fn trait_name(self, package: &str, name: &str) -> String {
+        if self == Naming::Key { self.name(package, name) } else { name.to_string() }
     }
 }

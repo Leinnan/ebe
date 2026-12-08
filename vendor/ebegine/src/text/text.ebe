@@ -1,0 +1,862 @@
+//! Text in TrueType and OpenType fonts, drawn through a [ebegine::draw2d::Draw2d].
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec2;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::assets::Source;
+//! # use ebegine::draw2d::Draw2d;
+//! # use gfx_core::Color;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let files = Source::resources();
+//! # let mut draw = Draw2d::new(app.gpu(), app.format())?;
+//! let font = Font::new(app.gpu(), files.bytes("fonts/Body.ttf")?)?;
+//! // each frame, between draw.begin and draw.flush:
+//! font.draw(&mut draw, "Hello", Vec2::new(20.0, 20.0), 32.0, 0.0, Color::white());
+//! let size = font.measure("Hello", 32.0, 0.0);
+//! ```
+//!
+//! A [Font] is a typeface. Its glyphs are drawn by stb_truetype the first time a size
+//! needs them and kept in an atlas on the GPU (one byte a texel, a megabyte a page), so
+//! text in any script the font has costs nothing until it is shown, and all text of a font
+//! is one draw call of the batch.
+//!
+//! Text is laid out as raylib lays it out: a font of size `n` is `n` pixels from its ascent
+//! to its descent, a glyph moves the pen by its advance in whole pixels plus `spacing`, and
+//! lines are `n +` [Font::line_gap] apart. Layouts made against raylib come out the same.
+//!
+//! Under a [ebegine::draw2d::Camera2d] that magnifies, text is laid out in the camera's
+//! units and its glyphs are drawn at the size they are seen at, so an interface made for
+//! 720 lines stays sharp on a screen of 2160.
+//!
+//! A game that shows text at sizes that change (a title that grows) names the sizes its
+//! glyphs are drawn at with [Font::set_sizes]: text of another size is the nearest size
+//! above it, scaled. Without them every size is drawn at its own whole number of pixels.
+//! Big text can instead be drawn from distance fields ([Font::set_field]), which stay sharp
+//! at any size from one set of glyphs.
+//!
+//! A font can fall back to others for the characters it lacks ([Font::add_fallback]): a
+//! Latin face with a Cyrillic or CJK one behind it. Pairs of letters are kerned when
+//! [Font::kerning] is on.
+//!
+//! Text in more than one style (a name in another colour, a bigger word) is a list of
+//! [Span]s, which [lay_out] lines up on shared baselines and wraps; [markup] makes them of
+//! text with `[color=#ffcc00]tags[/color]` in it.
+
+use core::Cell;
+use core::math3d::Vec2;
+use ebegine::draw2d::Draw2d;
+use ebegine::gpu::{Filter, Format, Gpu, Loader, Texture, TextureDesc, TextureView};
+use gfx_core::{Color, Rect};
+
+extern "C" {
+    fn ebegine_ttf_open(data: *u8, length: i32) -> *u8;
+    fn ebegine_ttf_close(font: *u8);
+    fn ebegine_ttf_scale(font: *u8, pixels: f32) -> f32;
+    fn ebegine_ttf_vmetrics(font: *u8, ascent: *i32, descent: *i32, line_gap: *i32);
+    fn ebegine_ttf_glyph_index(font: *u8, codepoint: i32) -> i32;
+    fn ebegine_ttf_advance(font: *u8, codepoint: i32) -> i32;
+    fn ebegine_ttf_box(font: *u8, scale: f32, codepoint: i32, x0: *i32, y0: *i32, x1: *i32, y1: *i32);
+    fn ebegine_ttf_render(font: *u8, scale: f32, codepoint: i32, out: *u8, width: i32, height: i32);
+    fn ebegine_ttf_kern(font: *u8, first: i32, second: i32) -> i32;
+    fn ebegine_ttf_sdf(font: *u8, scale: f32, codepoint: i32, padding: i32, onedge: i32, per_pixel: f32, out: *u8, capacity: i32, width: *i32, height: *i32, xoff: *i32, yoff: *i32) -> i32;
+}
+
+/// The width and height of a page of a font's atlas, in texels.
+pub const PAGE_SIZE: u32 = 1024;
+
+/// The smallest and the largest size glyphs are drawn at, in pixels; text beyond them is
+/// scaled.
+pub const SMALLEST: i32 = 4;
+
+/// See [SMALLEST].
+pub const LARGEST: i32 = 256;
+
+/// The size glyphs of distance fields are drawn at, in pixels: see [Font::set_field].
+pub const FIELD_SIZE: i32 = 64;
+
+/// The texels of a distance field around its glyph's outline, which is the half way value
+/// (128); each texel further in or out is 16 more or less.
+const FIELD_PADDING: i32 = 8;
+const FIELD_EDGE: i32 = 128;
+
+/// The texels between glyphs in the atlas, and around each one in its quad, so that
+/// scaled text has soft edges and no neighbour's.
+const GAP: u32 = 2;
+
+/// The glyph has pixels that are not in the atlas yet.
+const NOT_DRAWN: i32 = -1;
+/// The glyph has no pixels: a space.
+const EMPTY: i32 = -2;
+/// The font has neither the glyph nor a question mark to show for it.
+const MISSING: i32 = -3;
+
+/// What a font could not be made of.
+pub enum Error {
+    /// The bytes are not a font stb_truetype reads.
+    NotAFont,
+}
+
+impl Error {
+    /// What went wrong, in words.
+    pub fn message(&self) -> str {
+        match self {
+            Error::NotAFont => "not a TrueType or OpenType font",
+        }
+    }
+}
+
+/// A glyph of laid-out text ([Font::glyph_quads]).
+#[copy]
+pub struct GlyphQuad {
+    /// The page of the atlas it is on ([Font::page]).
+    pub page: usize,
+    /// Its texels on the page.
+    pub source: Rect,
+    /// Where it goes from the text's top left corner, `y` down, in the text's units.
+    pub dest: Rect,
+    /// Its texels are a distance field (a half on the outline) rather than coverage.
+    pub field: bool,
+}
+
+/// An outline round text and a shadow under it, drawn from the distance fields of its
+/// glyphs ([Font::draw_decorated]): each glyph once for its fill and outline, and once more
+/// for its shadow, whatever the widths. Widths are in the text's units (pixels for a UI) and
+/// reach at most an eighth of the text's size, the room the fields have round each glyph.
+#[copy]
+pub struct TextDecor {
+    /// The outline's colour; none while its alpha is 0 or its width is 0.
+    pub outline: Color,
+    /// How far the outline reaches out from the glyphs' edges.
+    pub outline_width: f32,
+    /// The shadow's colour; none while its alpha is 0.
+    pub shadow: Color,
+    /// How far the shadow is from the text, `y` down.
+    pub shadow_offset: Vec2,
+    /// Over how many units the shadow's edge fades: 0 for a hard shadow.
+    pub shadow_softness: f32,
+}
+
+impl TextDecor {
+    /// No outline and no shadow.
+    pub fn none() -> TextDecor {
+        TextDecor { outline: Color::rgba(0, 0, 0, 0), outline_width: 0.0, shadow: Color::rgba(0, 0, 0, 0), shadow_offset: Vec2::new(0.0, 0.0), shadow_softness: 0.0 }
+    }
+
+    /// The same with an outline `width` units wide in `color`.
+    pub fn outlined(self, width: f32, color: Color) -> TextDecor {
+        TextDecor { outline: color, outline_width: width, ..self }
+    }
+
+    /// The same with a shadow in `color` `offset` units away, its edge fading over
+    /// `softness` units.
+    pub fn shadowed(self, offset: Vec2, softness: f32, color: Color) -> TextDecor {
+        TextDecor { shadow: color, shadow_offset: offset, shadow_softness: softness, ..self }
+    }
+
+    /// Whether it has an outline.
+    pub fn has_outline(self) -> bool {
+        self.outline.a > 0 && self.outline_width > 0.0
+    }
+
+    /// Whether it has a shadow.
+    pub fn has_shadow(self) -> bool {
+        self.shadow.a > 0
+    }
+
+    /// Whether it draws anything beside the text.
+    pub fn is_none(self) -> bool {
+        !self.has_outline() && !self.has_shadow()
+    }
+}
+
+/// How many units of a distance field a pixel of its glyph at [FIELD_SIZE] is: the outline
+/// is a half, each pixel further in or out moves it this much in 255ths.
+pub const FIELD_UNITS_PER_PIXEL: f32 = 16.0;
+
+/// The widest outline or softness a field holds, in pixels of its glyph at [FIELD_SIZE]:
+/// its padding, less a little for the edge's own smoothing.
+pub const FIELD_REACH: f32 = 7.5;
+
+/// A glyph at one size: how it is placed and where it is in the atlas.
+#[copy]
+struct Glyph {
+    /// How far the pen moves, in whole pixels.
+    advance: i32,
+    /// Its pixels' corner from the pen's place at the top of the line.
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    /// The page of the atlas it is on, or one of NOT_DRAWN, EMPTY and MISSING.
+    page: i32,
+    x: u32,
+    y: u32,
+    /// The face it comes from (0 the font's own, then its fallbacks), and the character
+    /// drawn: the one asked for, or the question mark of a character no face has.
+    face: i32,
+    shown: i32,
+    /// Its texels are a distance field rather than coverage.
+    field: bool,
+}
+
+/// A font file open in stb_truetype: a fallback of a [Font].
+struct Face {
+    bytes: Vec<u8>,
+    info: *u8,
+    ascent: i32,
+}
+
+impl Drop for Face {
+    fn drop(&mut self) {
+        unchecked {
+            ebegine_ttf_close(self.info);
+        }
+    }
+}
+
+fn open_face(bytes: Vec<u8>) -> Result<Face, Error> {
+    let info = unchecked { ebegine_ttf_open(bytes.as_slice().ptr(), bytes.len() as i32) };
+    if unchecked { info.is_null() } {
+        return Err(Error::NotAFont);
+    }
+    let mut ascent = 0i32;
+    let mut descent = 0i32;
+    let mut gap = 0i32;
+    unchecked { ebegine_ttf_vmetrics(info, &mut ascent as *i32, &mut descent as *i32, &mut gap as *i32) };
+    Ok(Face { bytes, info, ascent })
+}
+
+/// A page of the atlas, filled in rows from its top.
+struct Page {
+    texture: Texture,
+    x: u32,
+    y: u32,
+    row: u32,
+}
+
+/// A typeface: it measures text, and draws it into a 2D batch.
+pub struct Font {
+    loader: Option<Loader>,
+    /// The font file, which stb_truetype reads glyphs from as they are needed.
+    bytes: Vec<u8>,
+    info: *u8,
+    ascent: i32,
+    sizes: Vec<i32>,
+    fallbacks: Vec<Face>,
+    /// Text seen at this many pixels or more is drawn from distance fields; 0 for none.
+    field_from: f32,
+    glyphs: Cell<Map<u64, Glyph>>,
+    kerns: Cell<Map<u64, i32>>,
+    pages: Cell<Vec<Page>>,
+    /// The quads [Font::draw] and [Font::draw_decorated] lay text out into, kept between
+    /// draws so that drawing text allocates nothing once it has room.
+    scratch: Cell<Vec<GlyphQuad>>,
+    /// Glyphs are read between their texels (the default), which suits text that is
+    /// scaled or placed between pixels; `false` keeps the pixels of a pixel font hard.
+    pub smooth: bool,
+    /// The pixels between lines, on top of the size (2, as raylib's).
+    pub line_gap: f32,
+    /// Pairs of letters stand as the font's kerning has them ("AV" closer than "AB"):
+    /// from its GPOS pair adjustments, or its `kern` table. Off by default, as raylib lays
+    /// text out.
+    pub kerning: bool,
+}
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        unchecked {
+            ebegine_ttf_close(self.info);
+        }
+    }
+}
+
+impl Font {
+    /// The font in `bytes`, the contents of a `.ttf` or `.otf` file.
+    pub fn new(gpu: &Gpu, bytes: Vec<u8>) -> Result<Font, Error> {
+        Font::open(Some(gpu.loader()), bytes)
+    }
+
+    /// A font that measures and wraps text and draws none: it needs no GPU. For tools,
+    /// servers and tests.
+    pub fn measuring(bytes: Vec<u8>) -> Result<Font, Error> {
+        Font::open(None, bytes)
+    }
+
+    /// A copy of the font that only measures and wraps, as [Font::measuring] makes, with the
+    /// same sizes and gaps: what a layout that measures text apart from drawing it keeps.
+    pub fn measurer(&self) -> Font {
+        let mut copy = match Font::open(None, self.bytes.clone()) {
+            Ok(font) => font,
+            Err(_) => panic("the font opened once and not twice"),
+        };
+        copy.sizes = self.sizes.clone();
+        copy.smooth = self.smooth;
+        copy.line_gap = self.line_gap;
+        copy.kerning = self.kerning;
+        copy.field_from = self.field_from;
+        for face in self.fallbacks.iter() {
+            match open_face(face.bytes.clone()) {
+                Ok(again) => copy.fallbacks.push(again),
+                Err(_) => panic("the font opened once and not twice"),
+            }
+        }
+        copy
+    }
+
+    fn open(loader: Option<Loader>, bytes: Vec<u8>) -> Result<Font, Error> {
+        let info = unchecked { ebegine_ttf_open(bytes.as_slice().ptr(), bytes.len() as i32) };
+        if unchecked { info.is_null() } {
+            return Err(Error::NotAFont);
+        }
+        let mut ascent = 0i32;
+        let mut descent = 0i32;
+        let mut gap = 0i32;
+        unchecked { ebegine_ttf_vmetrics(info, &mut ascent as *i32, &mut descent as *i32, &mut gap as *i32) };
+        let font = Font {
+            loader,
+            bytes,
+            info,
+            ascent,
+            sizes: Vec::new(),
+            fallbacks: Vec::new(),
+            field_from: 0.0,
+            glyphs: Cell::new(Map::new()),
+            kerns: Cell::new(Map::new()),
+            pages: Cell::new(Vec::new()),
+            scratch: Cell::new(Vec::new()),
+            smooth: true,
+            line_gap: 2.0,
+            kerning: false,
+        };
+        Ok(font)
+    }
+
+    /// The font in `bytes` takes the characters this font and its earlier fallbacks lack: a
+    /// face for another script, or for symbols. Its glyphs stand on the same baseline, at
+    /// the size of its own ascent to descent. Fails if the bytes are not a font.
+    pub fn add_fallback(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
+        let face = open_face(bytes)?;
+        self.fallbacks.push(face);
+        // characters measured as missing may be in it
+        self.glyphs.set(Map::new());
+        Ok(())
+    }
+
+    /// How many fonts this one falls back to.
+    pub fn fallback_count(&self) -> usize {
+        self.fallbacks.len()
+    }
+
+    /// Text seen at `from` pixels or more (after a camera's zoom) is drawn from distance
+    /// fields of its glyphs at [FIELD_SIZE] pixels, which stay sharp at any size, past
+    /// [LARGEST] too, and take one set of texels for every size: what a title that grows or
+    /// a name over a head in the world wants. Small text keeps its own glyphs, which are
+    /// sharper there. 0 (the default) draws all text from its own glyphs.
+    pub fn set_field(&mut self, from: f32) {
+        self.field_from = if from > 0.0 { from } else { 0.0 };
+    }
+
+    /// The sizes glyphs are drawn at, in pixels. Text of another size uses the smallest of
+    /// them that is at least as big, or the biggest, scaled. None (the default): every
+    /// size is drawn at its own whole number of pixels.
+    pub fn set_sizes(&mut self, sizes: [i32]) {
+        self.sizes.clear();
+        for size in sizes.iter() {
+            let size = (*size).max(SMALLEST).min(LARGEST);
+            let mut at = 0;
+            while at < self.sizes.len() && self.sizes[at] < size {
+                at += 1;
+            }
+            if at == self.sizes.len() || self.sizes[at] != size {
+                self.sizes.insert(at, size);
+            }
+        }
+    }
+
+    /// The size the glyphs of text of `size` pixels are drawn at: see [Font::set_sizes].
+    pub fn drawn_size(&self, size: f32) -> i32 {
+        if self.sizes.is_empty() {
+            return (size.ceil() as i32).max(SMALLEST).min(LARGEST);
+        }
+        for listed in self.sizes.iter() {
+            if *listed as f32 >= size {
+                return *listed;
+            }
+        }
+        self.sizes[self.sizes.len() - 1]
+    }
+
+    /// Whether the font, or one it falls back to, has a glyph for a character.
+    pub fn has(&self, character: char) -> bool {
+        if unchecked { ebegine_ttf_glyph_index(self.info, character as i32) > 0 } {
+            return true;
+        }
+        for face in self.fallbacks.iter() {
+            if unchecked { ebegine_ttf_glyph_index(face.info, character as i32) > 0 } {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// How much closer (negative) or further than their advances two characters stand at
+    /// `size` pixels, by the font's kerning, whether or not [Font::kerning] is on.
+    pub fn kern(&self, first: char, second: char, size: f32) -> f32 {
+        self.kern_units(first as u32, second as u32) as f32 * unchecked { ebegine_ttf_scale(self.info, size) }
+    }
+
+    fn kern_units(&self, first: u32, second: u32) -> i32 {
+        let key = ((first as u64) << 32) | second as u64;
+        let mut kerns = self.kerns.replace(Map::new());
+        let units = match kerns.get(&key) {
+            Some(units) => *units,
+            None => {
+                let units = unchecked { ebegine_ttf_kern(self.info, first as i32, second as i32) };
+                kerns.insert(key, units);
+                units
+            }
+        };
+        self.kerns.set(kerns);
+        units
+    }
+
+    /// The kerning before `glyph` after `previous` (0 for none), in font units: only
+    /// between two glyphs of the font's own face, and only with [Font::kerning] on.
+    fn kern_between(&self, previous: u32, previous_face: i32, character: u32, glyph: Glyph) -> i32 {
+        if !self.kerning || previous == 0 || previous_face != 0 || glyph.face != 0 {
+            return 0;
+        }
+        self.kern_units(previous, character)
+    }
+
+    /// The face that draws a character and the character it draws: the first face that has
+    /// it, else the question mark of the font's own face.
+    fn find(&self, codepoint: u32) -> Option<(i32, i32)> {
+        if unchecked { ebegine_ttf_glyph_index(self.info, codepoint as i32) } > 0 {
+            return Some((0, codepoint as i32));
+        }
+        for i in 0..self.fallbacks.len() {
+            if unchecked { ebegine_ttf_glyph_index(self.fallbacks[i].info, codepoint as i32) } > 0 {
+                return Some((i as i32 + 1, codepoint as i32));
+            }
+        }
+        if unchecked { ebegine_ttf_glyph_index(self.info, 63) } > 0 {
+            return Some((0, 63));
+        }
+        None
+    }
+
+    fn face_info(&self, face: i32) -> *u8 {
+        if face == 0 { self.info } else { self.fallbacks[(face - 1) as usize].info }
+    }
+
+    /// From the top of a line of `size` pixels down to where its letters stand.
+    pub fn ascent(&self, size: f32) -> f32 {
+        self.ascent as f32 * unchecked { ebegine_ttf_scale(self.info, size) }
+    }
+
+    /// From the top of one line of `size` pixels to the top of the next.
+    pub fn line_height(&self, size: f32) -> f32 {
+        size + self.line_gap
+    }
+
+    /// How many pages its atlas has: each is [PAGE_SIZE] texels square.
+    pub fn page_count(&self) -> usize {
+        let pages = self.pages.replace(Vec::new());
+        let count = pages.len();
+        self.pages.set(pages);
+        count
+    }
+
+    /// The glyph of a character at a size, measured, and with `drawn` also in the atlas;
+    /// with `field`, as a distance field.
+    fn glyph(&self, size: i32, codepoint: u32, drawn: bool, field: bool) -> Glyph {
+        let key = ((field as u64) << 62) | ((size as u64) << 32) | codepoint as u64;
+        let mut glyphs = self.glyphs.replace(Map::new());
+        let known = match glyphs.get(&key) {
+            Some(glyph) => Some(*glyph),
+            None => None,
+        };
+        let mut glyph = match known {
+            Some(glyph) => glyph,
+            None => {
+                let measured = self.measured(size, codepoint, field);
+                glyphs.insert(key, measured);
+                measured
+            }
+        };
+        if drawn && glyph.page == NOT_DRAWN {
+            if let Some(loader) = &self.loader {
+                glyph = self.place(loader, size, glyph);
+                glyphs.insert(key, glyph);
+            }
+        }
+        self.glyphs.set(glyphs);
+        glyph
+    }
+
+    /// A glyph's measures, from the first face that has it. A character no face has is the
+    /// question mark of the font's own.
+    fn measured(&self, size: i32, codepoint: u32, field: bool) -> Glyph {
+        let (face, shown) = match self.find(codepoint) {
+            Some(found) => found,
+            None => return Glyph { advance: 0, left: 0, top: 0, width: 0, height: 0, page: MISSING, x: 0, y: 0, face: 0, shown: 0, field },
+        };
+        let info = self.face_info(face);
+        let scale = unchecked { ebegine_ttf_scale(info, size as f32) };
+        let advance = (unchecked { ebegine_ttf_advance(info, shown) } as f32 * scale) as i32;
+        let mut x0 = 0i32;
+        let mut y0 = 0i32;
+        let mut x1 = 0i32;
+        let mut y1 = 0i32;
+        unchecked { ebegine_ttf_box(info, scale, shown, &mut x0 as *i32, &mut y0 as *i32, &mut x1 as *i32, &mut y1 as *i32) };
+        let (mut width, mut height) = (x1 - x0, y1 - y0);
+        if width <= 0 || height <= 0 {
+            return Glyph { advance, left: 0, top: 0, width: 0, height: 0, page: EMPTY, x: 0, y: 0, face, shown, field };
+        }
+        if field {
+            // stb_truetype's field is the glyph's box with the padding around it
+            x0 -= FIELD_PADDING;
+            y0 -= FIELD_PADDING;
+            width += 2 * FIELD_PADDING;
+            height += 2 * FIELD_PADDING;
+        }
+        // every face stands on the baseline of the font's own
+        let baseline = (self.ascent as f32 * unchecked { ebegine_ttf_scale(self.info, size as f32) }) as i32;
+        Glyph { advance, left: x0, top: y0 + baseline, width, height, page: NOT_DRAWN, x: 0, y: 0, face, shown, field }
+    }
+
+    /// Draws a glyph's pixels and puts them in the atlas.
+    fn place(&self, loader: &Loader, size: i32, glyph: Glyph) -> Glyph {
+        let (width, height) = (glyph.width as u32, glyph.height as u32);
+        if width + 2 * GAP > PAGE_SIZE || height + 2 * GAP > PAGE_SIZE {
+            return Glyph { page: EMPTY, ..glyph };
+        }
+        let info = self.face_info(glyph.face);
+        let scale = unchecked { ebegine_ttf_scale(info, size as f32) };
+        let mut coverage: Vec<u8> = Vec::new();
+        coverage.resize((width * height) as usize, 0);
+        if glyph.field {
+            let (mut w, mut h, mut xoff, mut yoff) = (0i32, 0i32, 0i32, 0i32);
+            let per_pixel = FIELD_EDGE as f32 / FIELD_PADDING as f32;
+            let made = unchecked {
+                ebegine_ttf_sdf(info, scale, glyph.shown, FIELD_PADDING, FIELD_EDGE, per_pixel, coverage.as_mut_slice().ptr(), coverage.len() as i32, &mut w as *i32, &mut h as *i32, &mut xoff as *i32, &mut yoff as *i32)
+            };
+            if made == 0 || w != glyph.width || h != glyph.height {
+                return Glyph { page: EMPTY, ..glyph };
+            }
+        } else {
+            unchecked { ebegine_ttf_render(info, scale, glyph.shown, coverage.as_mut_slice().ptr(), glyph.width, glyph.height) };
+        }
+
+        let mut pages = self.pages.replace(Vec::new());
+        let mut fits = false;
+        if pages.len() > 0 {
+            let last = pages.len() - 1;
+            if pages[last].x + width + GAP > PAGE_SIZE {
+                pages[last].y += pages[last].row + GAP;
+                pages[last].x = GAP;
+                pages[last].row = 0;
+            }
+            fits = pages[last].y + height + GAP <= PAGE_SIZE;
+        }
+        if !fits {
+            let texture = loader.texture(&TextureDesc { label: "glyphs", ..TextureDesc::new(PAGE_SIZE, PAGE_SIZE, Format::R8) });
+            pages.push(Page { texture, x: GAP, y: GAP, row: 0 });
+        }
+        let last = pages.len() - 1;
+        let (x, y) = (pages[last].x, pages[last].y);
+        loader.write_texture_part(&pages[last].texture, 0, 0, x, y, width, height, coverage.as_slice());
+        pages[last].x += width + GAP;
+        if pages[last].row < height {
+            pages[last].row = height;
+        }
+        self.pages.set(pages);
+        Glyph { page: last as i32, x, y, ..glyph }
+    }
+
+    /// The width and height of `text` at `size` pixels with `spacing` more pixels between
+    /// its glyphs. Line breaks in it start new lines.
+    pub fn measure(&self, text: str, size: f32, spacing: f32) -> Vec2 {
+        if text.is_empty() {
+            return Vec2::new(0.0, 0.0);
+        }
+        let drawn = self.drawn_size(size);
+        let scale = size / drawn as f32;
+        let mut width = 0.0f32;
+        let mut widest = 0.0f32;
+        let mut height = size;
+        let mut count = 0i32;
+        let mut most = 0i32;
+        let kern_scale = unchecked { ebegine_ttf_scale(self.info, drawn as f32) };
+        let mut previous = 0u32;
+        let mut previous_face = 0i32;
+        for character in text.chars() {
+            count += 1;
+            if character == '\n' {
+                if widest < width {
+                    widest = width;
+                }
+                count = 0;
+                width = 0.0;
+                height += size + self.line_gap;
+                previous = 0;
+            } else {
+                let glyph = self.glyph(drawn, character as u32, false, false);
+                width += self.kern_between(previous, previous_face, character as u32, glyph) as f32 * kern_scale;
+                width += if glyph.advance > 0 { glyph.advance as f32 } else { (glyph.width + glyph.left) as f32 };
+                previous = character as u32;
+                previous_face = glyph.face;
+            }
+            if most < count {
+                most = count;
+            }
+        }
+        if widest < width {
+            widest = width;
+        }
+        Vec2::new(widest * scale + (most - 1).max(0) as f32 * spacing, height)
+    }
+
+    /// The width of `text`: [Font::measure]'s `x`.
+    pub fn width(&self, text: str, size: f32, spacing: f32) -> f32 {
+        self.measure(text, size, spacing).x
+    }
+
+    /// `text` in lines no wider than `width`: see [wrap_text].
+    pub fn wrap(&self, text: str, size: f32, spacing: f32, width: f32) -> Vec<String> {
+        wrap_text(text, width, |line: str| -> f32 { self.measure(line, size, spacing).x })
+    }
+
+    /// The glyphs of `text` laid out `size` units tall with `spacing` more units between
+    /// them, as [Font::draw] lays them out: for each, the page of the atlas it is on
+    /// ([Font::page]), the part of the page, and where it goes from the text's top left
+    /// corner, `y` down. `zoom` is how many pixels a unit is seen at, which picks the size
+    /// of the glyphs drawn (and whether they are distance fields, [Font::set_field]). Puts
+    /// glyphs not yet in the atlas there. None for a font that only measures.
+    pub fn glyph_quads(&self, text: str, size: f32, spacing: f32, zoom: f32) -> Vec<GlyphQuad> {
+        let mut quads: Vec<GlyphQuad> = Vec::new();
+        self.quads(text, size, spacing, zoom, false, &mut quads);
+        quads
+    }
+
+    /// [Font::glyph_quads] into `out`, which is emptied first: a `Vec` kept from one frame
+    /// to the next lays text out without allocating.
+    pub fn glyph_quads_into(&self, text: str, size: f32, spacing: f32, zoom: f32, out: &mut Vec<GlyphQuad>) {
+        out.clear();
+        self.quads(text, size, spacing, zoom, false, out);
+    }
+
+    /// The glyphs of `text` as [Font::glyph_quads] lays them out, always as distance fields
+    /// at [FIELD_SIZE] pixels, whatever [Font::set_field] says: what outlines and soft
+    /// shadows are drawn from.
+    pub fn field_quads(&self, text: str, size: f32, spacing: f32) -> Vec<GlyphQuad> {
+        let mut quads: Vec<GlyphQuad> = Vec::new();
+        self.quads(text, size, spacing, 1.0, true, &mut quads);
+        quads
+    }
+
+    /// [Font::field_quads] into `out`, which is emptied first.
+    pub fn field_quads_into(&self, text: str, size: f32, spacing: f32, out: &mut Vec<GlyphQuad>) {
+        out.clear();
+        self.quads(text, size, spacing, 1.0, true, out);
+    }
+
+    /// The box of each glyph of `text` that has ink, from the text's top left corner, `y`
+    /// down, laid out as [Font::measure] measures it: where the letters are, without their
+    /// side bearings or the room above and below them. It needs no GPU, so a font that only
+    /// measures answers too.
+    pub fn glyph_boxes(&self, text: str, size: f32, spacing: f32) -> Vec<Rect> {
+        let mut boxes: Vec<Rect> = Vec::new();
+        if text.is_empty() {
+            return boxes;
+        }
+        let drawn = self.drawn_size(size);
+        let scale = size / drawn as f32;
+        let kern_scale = unchecked { ebegine_ttf_scale(self.info, size) };
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut previous = 0u32;
+        let mut previous_face = 0i32;
+        for character in text.chars() {
+            if character == '\n' {
+                y += size + self.line_gap;
+                x = 0.0;
+                previous = 0;
+                continue;
+            }
+            let glyph = self.glyph(drawn, character as u32, false, false);
+            x += self.kern_between(previous, previous_face, character as u32, glyph) as f32 * kern_scale;
+            previous = character as u32;
+            previous_face = glyph.face;
+            if glyph.width > 0 && glyph.height > 0 {
+                boxes.push(Rect::new(x + glyph.left as f32 * scale, y + glyph.top as f32 * scale, glyph.width as f32 * scale, glyph.height as f32 * scale));
+            }
+            x += if glyph.advance > 0 { glyph.advance as f32 * scale } else { glyph.width as f32 * scale };
+            x += spacing;
+        }
+        boxes
+    }
+
+    /// Appends the quads of `text` to `quads`.
+    fn quads(&self, text: str, size: f32, spacing: f32, zoom: f32, force_field: bool, quads: &mut Vec<GlyphQuad>) {
+        if text.is_empty() || self.loader.is_none() {
+            return;
+        }
+        // the pen moves as the text measures; the glyphs are those of the size they are seen
+        // at, so text under a camera that magnifies it stays sharp
+        let laid = self.drawn_size(size);
+        let step = size / laid as f32;
+        let field = force_field || (self.field_from > 0.0 && size * zoom >= self.field_from);
+        let drawn = if field { FIELD_SIZE } else { self.drawn_size(size * zoom) };
+        let scale = size / drawn as f32;
+        // a field has its own margin: the padding around the outline
+        let margin = if field { 0.0 } else { (GAP / 2) as f32 };
+        let kern_scale = unchecked { ebegine_ttf_scale(self.info, size) };
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut previous = 0u32;
+        let mut previous_face = 0i32;
+        for character in text.chars() {
+            if character == '\n' {
+                y += size + self.line_gap;
+                x = 0.0;
+                previous = 0;
+                continue;
+            }
+            let glyph = self.glyph(drawn, character as u32, true, field);
+            x += self.kern_between(previous, previous_face, character as u32, glyph) as f32 * kern_scale;
+            previous = character as u32;
+            previous_face = glyph.face;
+            if glyph.page >= 0 {
+                let (w, h) = (glyph.width as f32 + 2.0 * margin, glyph.height as f32 + 2.0 * margin);
+                let source = Rect::new(glyph.x as f32 - margin, glyph.y as f32 - margin, w, h);
+                let dest = Rect::new(x + (glyph.left as f32 - margin) * scale, y + (glyph.top as f32 - margin) * scale, w * scale, h * scale);
+                quads.push(GlyphQuad { page: glyph.page as usize, source, dest, field });
+            }
+            let pen = if drawn == laid && !field { glyph } else { self.glyph(laid, character as u32, false, false) };
+            x += if pen.advance > 0 { pen.advance as f32 * step } else { pen.width as f32 * step };
+            x += spacing;
+        }
+    }
+
+    /// A page of the atlas: a texture of one channel (`Format::R8`) of [PAGE_SIZE]
+    /// texels square, coverage or distance fields as [GlyphQuad::field] says.
+    pub fn page(&self, page: usize) -> TextureView {
+        let pages = self.pages.replace(Vec::new());
+        let view = pages[page].texture.view().clone();
+        self.pages.set(pages);
+        view
+    }
+
+    /// Draws `text` with its top left corner at `at`, `size` pixels tall, with `spacing`
+    /// more pixels between its glyphs, in the colour `tint`.
+    pub fn draw(&self, draw: &mut Draw2d, text: str, at: Vec2, size: f32, spacing: f32, tint: Color) {
+        let mut quads = self.scratch.replace(Vec::new());
+        self.glyph_quads_into(text, size, spacing, draw.zoom(), &mut quads);
+        if quads.is_empty() {
+            self.scratch.set(quads);
+            return;
+        }
+        let field = quads[0].field;
+        let (filter, repeat) = draw.filter();
+        draw.set_filter(if self.smooth || field { Filter::Linear } else { Filter::Nearest }, false);
+        let pages = self.pages.replace(Vec::new());
+        for quad in quads.iter() {
+            let dest = Rect::new(at.x + quad.dest.x, at.y + quad.dest.y, quad.dest.width, quad.dest.height);
+            if quad.field {
+                draw.field_rect(pages[quad.page].texture.view(), quad.source, dest, tint);
+            } else {
+                draw.mask_rect(pages[quad.page].texture.view(), quad.source, dest, tint);
+            }
+        }
+        self.pages.set(pages);
+        self.scratch.set(quads);
+        draw.set_filter(filter, repeat);
+    }
+
+    /// Draws `text` as [Font::draw] does, with the outline and shadow `decor` says, from
+    /// the distance fields of its glyphs ([Font::field_quads]): its shadow first, each glyph
+    /// once, then each glyph once with its fill and outline. Without either it is
+    /// [Font::draw].
+    pub fn draw_decorated(&self, draw: &mut Draw2d, text: str, at: Vec2, size: f32, spacing: f32, tint: Color, decor: TextDecor) {
+        if decor.is_none() {
+            self.draw(draw, text, at, size, spacing, tint);
+            return;
+        }
+        let mut quads = self.scratch.replace(Vec::new());
+        self.field_quads_into(text, size, spacing, &mut quads);
+        if quads.is_empty() {
+            self.scratch.set(quads);
+            return;
+        }
+        let (filter, repeat) = draw.filter();
+        draw.set_filter(Filter::Linear, false);
+        let pages = self.pages.replace(Vec::new());
+        // pixels of the field a unit of the text is
+        let per_unit = FIELD_SIZE as f32 / size;
+        let width = if decor.has_outline() { (decor.outline_width * per_unit).min(FIELD_REACH) } else { 0.0 };
+        if decor.has_shadow() {
+            let softness = (decor.shadow_softness * per_unit).min(FIELD_REACH);
+            for quad in quads.iter() {
+                let dest = Rect::new(at.x + decor.shadow_offset.x + quad.dest.x, at.y + decor.shadow_offset.y + quad.dest.y, quad.dest.width, quad.dest.height);
+                draw.field_rect_outlined(pages[quad.page].texture.view(), quad.source, dest, decor.shadow, decor.shadow, width, softness);
+            }
+        }
+        for quad in quads.iter() {
+            let dest = Rect::new(at.x + quad.dest.x, at.y + quad.dest.y, quad.dest.width, quad.dest.height);
+            draw.field_rect_outlined(pages[quad.page].texture.view(), quad.source, dest, tint, decor.outline, width, 0.0);
+        }
+        self.pages.set(pages);
+        self.scratch.set(quads);
+        draw.set_filter(filter, repeat);
+    }
+
+    /// Draws `text` with the middle of its top edge at `at`: each line is centred on it.
+    pub fn draw_centered(&self, draw: &mut Draw2d, text: str, at: Vec2, size: f32, spacing: f32, tint: Color) {
+        let mut y = at.y;
+        for line in text.split("\n") {
+            let width = self.measure(line, size, spacing).x;
+            self.draw(draw, line, Vec2::new(at.x - width * 0.5, y), size, spacing, tint);
+            y += size + self.line_gap;
+        }
+    }
+}
+
+/// `text` broken into lines no wider than `width` as `measure` measures them, at spaces
+/// where it can and inside a word too long for a line, keeping the line breaks it has.
+pub fn wrap_text(text: str, width: f32, measure: |str| -> f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split("\n") {
+        let mut line = String::new();
+        for word in paragraph.split(" ") {
+            let mut candidate = line.clone();
+            if !candidate.is_empty() {
+                candidate.push_str(" ");
+            }
+            candidate.push_str(word);
+            if measure(candidate.as_str()) <= width || line.is_empty() && measure(word) <= width {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(line);
+                line = String::new();
+            }
+            // a word too long for a line is broken where it reaches the edge
+            for c in word.chars() {
+                let mut longer = line.clone();
+                longer.push_char(c);
+                if measure(longer.as_str()) > width && !line.is_empty() {
+                    lines.push(line);
+                    line = String::new();
+                    line.push_char(c);
+                } else {
+                    line = longer;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}

@@ -6,8 +6,10 @@
 //! `--whole-archive`): every member is linked, exactly as the loose files were. Nothing
 //! looks a symbol up in them, so they have no symbol table.
 //!
-//! The format is Darwin's BSD variant on macOS, with the names and objects padded so
-//! each starts or ends on the required 8-byte boundary, and System V elsewhere.
+//! The format is Darwin's BSD variant for macOS and iOS, with the names and objects padded
+//! so each starts or ends on the required 8-byte boundary, and System V elsewhere. On Windows
+//! programs are linked from archives only with lld-link, which reads System V archives of
+//! COFF objects whole (`/WHOLEARCHIVE`) without a symbol table.
 
 use std::io::Write;
 use std::path::Path;
@@ -21,10 +23,11 @@ pub fn write(path: &Path, members: &[impl AsRef<[u8]>]) -> std::io::Result<()> {
     let mut pos: usize = 8;
     let zeros = [0u8; 8];
     let newlines = [b'\n'; 8];
+    let darwin = ebe_sema::target::current().is_apple();
     for (index, code) in members.iter().enumerate() {
         let code = code.as_ref();
         let name = format!("{index}.o");
-        if cfg!(target_os = "macos") {
+        if darwin {
             // `#1/<n>`: the name is the first `n` bytes of the member
             let name_end = pos + 60 + name.len() + 1;
             let n = name_end.next_multiple_of(8) - (pos + 60);
@@ -59,10 +62,16 @@ pub fn whole_archive_args(archives: &[impl AsRef<Path>]) -> Vec<String> {
     if archives.is_empty() {
         return args;
     }
-    if cfg!(target_os = "macos") {
+    let target = ebe_sema::target::current();
+    if target.is_apple() {
         for archive in archives {
             args.extend(["-Xlinker".to_string(), "-force_load".to_string(), "-Xlinker".to_string()]);
             args.push(archive.as_ref().to_string_lossy().into_owned());
+        }
+    } else if target.is_windows() {
+        // lld-link's (and Microsoft's) spelling, through clang
+        for archive in archives {
+            args.push(format!("-Wl,/WHOLEARCHIVE:{}", archive.as_ref().to_string_lossy()));
         }
     } else {
         args.push("-Wl,--whole-archive".to_string());
@@ -87,7 +96,7 @@ mod tests {
             let member = members.next().unwrap().unwrap();
             assert_eq!(member.name(), name);
             let data = member.data(bytes.as_slice()).unwrap();
-            if cfg!(target_os = "macos") {
+            if ebe_sema::target::current().is_apple() {
                 assert!(member.file_range().0.is_multiple_of(8));
                 assert_eq!(data.len(), expected.len().next_multiple_of(8));
                 assert!(data[expected.len()..].iter().all(|byte| *byte == b'\n'));

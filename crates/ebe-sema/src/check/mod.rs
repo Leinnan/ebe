@@ -54,6 +54,8 @@ pub struct FileCheck {
     /// The type of every expression whose type is known, by where the expression is
     /// written. An editor completes `value.` from the entry that ends at the dot.
     pub types: Vec<(Span, Ty)>,
+    /// The inferred types of bindings, keyed by their declaration spans.
+    pub local_types: Vec<(Span, Ty)>,
 }
 
 /// A loop being checked: what `break` and `continue` inside it may name and leave.
@@ -78,15 +80,19 @@ impl LoopFrame {
 const MAX_AUTO_DEREF: usize = 8;
 
 pub const BUILTIN_FNS: &[&str] = &[
-    "println", "print", "eprintln", "eprint", "format", "panic", "assert", "size_of", "align_of",
+    "println", "print", "eprintln", "eprint", "format", "panic", "assert", "size_of", "align_of", "debug_assertions", "development_build",
+    "needs_drop", "is_copy", "type_id", "type_name",
     "null", "slice_from_raw", "str_from_raw", "hash_of", "forget", "fmt_into", "format_into",
     "assert_eq", "assert_ne", "slice_from_raw_mut", "type_info", "drop_in_place", "atomic_load",
     "atomic_store", "atomic_swap", "atomic_cas", "atomic_add", "atomic_sub", "atomic_and",
-    "atomic_or", "atomic_xor", "caller_location", "unreachable", "todo", "debug_into",
+    "atomic_or", "atomic_xor", "caller_location", "frame_address", "unreachable", "todo", "debug_into",
     "int_add_overflows", "int_sub_overflows", "int_mul_overflows", "int_mul_high",
     "int_leading_zeros", "int_trailing_zeros", "int_count_ones", "int_rotate_left",
     "int_rotate_right", "int_swap_bytes", "include_str", "include_bytes", "app_name", "app_id",
-    "app_version", "app_icon_png",
+    "app_version", "app_icon_png", "app_organization", "simd_add", "simd_sub", "simd_mul", "simd_div", "simd_min",
+    "simd_max", "simd_and", "simd_or", "simd_xor", "simd_neg", "simd_abs", "simd_sqrt", "simd_floor",
+    "simd_ceil", "simd_trunc", "simd_round_even", "simd_mul_add", "simd_eq", "simd_ne", "simd_lt",
+    "simd_le", "simd_gt", "simd_ge", "simd_select", "simd_splat", "simd_cast", "simd_bits",
 ];
 
 /// A file named by `include_str` or `include_bytes`, as the one who checks a file finds it.
@@ -135,7 +141,7 @@ fn check_file_with(
         check_test_impls(file, env, &mut out.diagnostics);
     }
     let keys = scope.def_keys.get(&file);
-    for (position, def_ast) in def_asts(source).into_iter().enumerate() {
+    for (position, def_ast) in def_asts(source, &scope.features).into_iter().enumerate() {
         let Some(&index) = keys.and_then(|keys| keys.get(position)) else { continue };
         let id = DefId { file, index };
         let check_test_isolation = !test_file && !env.is_test_code(id);
@@ -151,13 +157,17 @@ fn check_file_with(
             }
             _ => continue,
         };
-        if collect_ide && let Some(body) = bodies.first() {
-            out.types.extend(
-                body.exprs
+        if collect_ide {
+            for body in &bodies {
+                out.types.extend(body.exprs
                     .iter()
                     .filter(|e| e.span != (0, 0) && !e.ty.has_error() && !e.ty.has_infer())
-                    .map(|e| (e.span, e.ty.clone())),
-            );
+                    .map(|e| (e.span, e.ty.clone())));
+                out.local_types.extend(body.locals
+                    .iter()
+                    .filter(|l| l.span != (0, 0) && !l.ty.has_error() && !l.ty.has_infer())
+                    .map(|l| (l.span, l.ty.clone())));
+            }
         }
         out.bodies.extend(bodies);
         out.diagnostics.extend(diags);
@@ -375,6 +385,9 @@ pub(super) enum Obligation {
     /// An atomic operation on a value of this type.
     Atomic(AtomicOp, Ty, Span),
     Int(IntOp, Ty, Span),
+    /// A SIMD operation on values of the first type, giving one of the second where it gives
+    /// another type.
+    Simd(SimdOp, Ty, Ty, Span),
     /// A type argument has to implement a trait; `origin` says who asks.
     Bound { bound: Bound, span: Span, origin: BoundOrigin },
     LitRange(i128, Ty, Span),

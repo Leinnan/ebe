@@ -1,0 +1,570 @@
+//! CSV, as spreadsheets and Rust's `csv` crate read and write it: records of fields separated
+//! by commas, one record to a line, with fields in `"quotes"` when they hold a comma, a quote
+//! (written twice) or a line break.
+//!
+//! A [Reader] goes through the records of a text, the first of which is the headers unless
+//! [Options] say there are none; [records] reads them all at once. A [Writer] puts records
+//! together, quoting only the fields that need it. For a type marked `#[reflect]`,
+//! [from_str] reads every record into a struct, a field for each column of the same name,
+//! and [to_string] writes a slice of structs with the field names as headers.
+//!
+//! Reading is as lenient as the `csv` crate: blank lines are skipped, a field may be quoted
+//! in part (`"a"b` is `ab`), a quote that is never closed runs to the end of the text, and a
+//! byte order mark at the start is dropped. Records must have as many fields as the first
+//! one unless the options are `flexible()`. Line breaks may be `\n`, `\r\n` or `\r`.
+
+/// Why a text could not be read, or values could not be written.
+pub struct Error {
+    /// What went wrong, in words.
+    pub message: String,
+    /// The line of the text where the record that failed starts, from 1; zero when the
+    /// failure is not about a place in the text.
+    pub line: usize,
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.message.as_str());
+        if self.line > 0 {
+            format_into(out, " at line {}", self.line);
+        }
+    }
+}
+
+fn fail_at<T>(message: String, line: usize) -> Result<T, Error> {
+    Err(Error { message, line })
+}
+
+/// Which fields lose the white space around them as they are read.
+pub enum Trim {
+    /// None: fields are what the text has.
+    None,
+    /// The fields of the headers only.
+    Headers,
+    /// Every field but those of the headers.
+    Fields,
+    /// Every field.
+    All,
+}
+
+/// How a text is read: by default fields are separated by `,`, quoted with `"`, the first
+/// record is the headers, every record has as many fields as the first, nothing is trimmed
+/// and no line is a comment.
+pub struct Options {
+    /// The byte between fields, ASCII.
+    pub delimiter: u8,
+    /// The byte fields are quoted with, ASCII.
+    pub quote: u8,
+    /// Whether the first record is the names of the columns.
+    pub has_headers: bool,
+    /// Whether records may have different numbers of fields.
+    pub flexible: bool,
+    /// Which fields lose the white space around them.
+    pub trim: Trim,
+    /// A byte that, first on a line, makes the line a comment that is skipped.
+    pub comment: Option<u8>,
+}
+
+impl Options {
+    /// The defaults: `,` and `"`, headers, records of one length, no trimming, no comments.
+    pub fn new() -> Options {
+        Options { delimiter: b',', quote: b'"', has_headers: true, flexible: false, trim: Trim::None, comment: None }
+    }
+
+    /// The same, with fields separated by `delimiter` (`b';'`, `b'\t'`).
+    pub fn delimiter(mut self, delimiter: u8) -> Options {
+        self.delimiter = delimiter;
+        self
+    }
+
+    /// The same, with fields quoted with `quote`.
+    pub fn quote(mut self, quote: u8) -> Options {
+        self.quote = quote;
+        self
+    }
+
+    /// The same, with the first record a record like the others.
+    pub fn no_headers(mut self) -> Options {
+        self.has_headers = false;
+        self
+    }
+
+    /// The same, letting records have different numbers of fields.
+    pub fn flexible(mut self) -> Options {
+        self.flexible = true;
+        self
+    }
+
+    /// The same, trimming the fields `trim` says.
+    pub fn trim(mut self, trim: Trim) -> Options {
+        self.trim = trim;
+        self
+    }
+
+    /// The same, skipping the lines that start with `comment` (`b'#'`).
+    pub fn comment(mut self, comment: u8) -> Options {
+        self.comment = Some(comment);
+        self
+    }
+}
+
+/// The fields of one record, and the line of the text it starts on.
+pub struct Record {
+    /// The fields, in order.
+    pub fields: Vec<String>,
+    /// The line where the record starts, from 1; zero for a record not read from a text.
+    pub line: usize,
+}
+
+impl Record {
+    /// A record of the given fields.
+    pub fn new(fields: Vec<String>) -> Record {
+        Record { fields, line: 0 }
+    }
+
+    /// How many fields the record has.
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Whether the record has no fields.
+    pub fn is_empty(&self) -> bool {
+        self.fields.len() == 0
+    }
+
+    /// The field at `index`, if the record has that many.
+    pub fn get(&self, index: usize) -> Option<str> {
+        if index < self.fields.len() { Some(self.fields[index].as_str()) } else { None }
+    }
+
+    /// Where the field `name` is, in a record of headers.
+    pub fn position(&self, name: str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.fields.len() {
+            if self.fields[i].as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+impl Clone for Record {
+    fn clone(&self) -> Record {
+        Record { fields: self.fields.clone(), line: self.line }
+    }
+}
+
+/// Reads the records of a text one after another. It is an [Iterator] of
+/// `Result<Record, Error>`.
+///
+/// ```
+/// use core::csv;
+///
+/// let mut reader = csv::Reader::new("name,town\nMira,Zacisze\n\"Leon, Jr.\",Brzeg\n");
+/// assert(reader.headers().unwrap().get(1) == Some("town"));
+/// let second = reader.next().unwrap().unwrap();
+/// assert(reader.next().unwrap().unwrap().get(0) == Some("Leon, Jr."));
+/// assert(second.get(0) == Some("Mira") && second.line == 2);
+/// assert(reader.next().is_none());
+/// ```
+pub struct Reader {
+    text: str,
+    bytes: [u8],
+    pos: usize,
+    line: usize,
+    options: Options,
+    headers: Option<Record>,
+    /// How many fields the first record had, once it is read.
+    width: Option<usize>,
+}
+
+impl Reader {
+    /// A reader of `text` with the default [Options].
+    pub fn new(text: str) -> Reader {
+        Reader::with_options(text, Options::new())
+    }
+
+    /// A reader of `text` that reads as `options` say.
+    pub fn with_options(text: str, options: Options) -> Reader {
+        let bytes = text.bytes();
+        // a byte order mark is not part of the first field
+        let start = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 };
+        Reader { text, bytes, pos: start, line: 1, options, headers: None, width: None }
+    }
+
+    /// The headers: the first record when the options say there are headers, an empty
+    /// record otherwise or when the text is empty.
+    pub fn headers(&mut self) -> Result<&Record, Error> {
+        if self.headers.is_none() {
+            let first = if self.options.has_headers {
+                match self.read_record(true) {
+                    Some(Ok(record)) => record,
+                    Some(Err(e)) => return Err(e),
+                    None => Record::new(Vec::new()),
+                }
+            } else {
+                Record::new(Vec::new())
+            };
+            self.headers = Some(first);
+        }
+        match &self.headers {
+            Some(h) => Ok(h),
+            None => fail_at(String::from("no headers"), 0),
+        }
+    }
+
+    /// The next record after the headers, or `None` at the end of the text.
+    pub fn next_record(&mut self) -> Option<Result<Record, Error>> {
+        if self.headers.is_none() {
+            match self.headers() {
+                Ok(_) => {}
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        self.read_record(false)
+    }
+
+    /// The line the reader has come to, from 1.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> u8 {
+        if self.pos < self.bytes.len() { self.bytes[self.pos] } else { 0 }
+    }
+
+    /// Step over the line break at the position.
+    fn line_break(&mut self) {
+        if self.peek() == b'\r' {
+            self.pos += 1;
+            if self.peek() == b'\n' {
+                self.pos += 1;
+            }
+        } else {
+            self.pos += 1;
+        }
+        self.line += 1;
+    }
+
+    fn read_record(&mut self, is_headers: bool) -> Option<Result<Record, Error>> {
+        // blank lines and comments come before a record
+        loop {
+            if self.at_end() {
+                return None;
+            }
+            let b = self.peek();
+            if b == b'\n' || b == b'\r' {
+                self.line_break();
+                continue;
+            }
+            let is_comment = match self.options.comment {
+                Some(c) => b == c,
+                None => false,
+            };
+            if !is_comment {
+                break;
+            }
+            while !self.at_end() && self.peek() != b'\n' && self.peek() != b'\r' {
+                self.pos += 1;
+            }
+        }
+        let start_line = self.line;
+        let trim = match self.options.trim {
+            Trim::None => false,
+            Trim::Headers => is_headers,
+            Trim::Fields => !is_headers,
+            Trim::All => true,
+        };
+        let mut fields: Vec<String> = Vec::new();
+        loop {
+            let field = self.read_field();
+            if trim {
+                fields.push(String::from(field.as_str().trim()));
+            } else {
+                fields.push(field);
+            }
+            if self.at_end() {
+                break;
+            }
+            let b = self.peek();
+            if b == self.options.delimiter {
+                self.pos += 1;
+                continue;
+            }
+            // the end of the line: the only other way a field ends
+            self.line_break();
+            break;
+        }
+        if !self.options.flexible {
+            match self.width {
+                Some(width) => {
+                    if fields.len() != width {
+                        let message = format("the record has {} fields, but the first one has {}", fields.len(), width);
+                        return Some(fail_at(message, start_line));
+                    }
+                }
+                None => self.width = Some(fields.len()),
+            }
+        }
+        Some(Ok(Record { fields, line: start_line }))
+    }
+
+    /// One field, up to the delimiter or the end of the line, which are left for the caller.
+    fn read_field(&mut self) -> String {
+        let mut out = String::new();
+        let delimiter = self.options.delimiter;
+        let quote = self.options.quote;
+        loop {
+            if self.at_end() {
+                return out;
+            }
+            let b = self.peek();
+            if b == delimiter || b == b'\n' || b == b'\r' {
+                return out;
+            }
+            if b == quote {
+                self.pos += 1;
+                self.read_quoted(&mut out);
+                continue;
+            }
+            let start = self.pos;
+            while !self.at_end() {
+                let next = self.peek();
+                if next == delimiter || next == quote || next == b'\n' || next == b'\r' {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(self.text.slice(start, self.pos));
+        }
+    }
+
+    /// The rest of a quoted part of a field, after its opening quote, up to and over the
+    /// closing one.
+    fn read_quoted(&mut self, out: &mut String) {
+        let quote = self.options.quote;
+        loop {
+            let start = self.pos;
+            while !self.at_end() && self.peek() != quote && self.peek() != b'\n' && self.peek() != b'\r' {
+                self.pos += 1;
+            }
+            out.push_str(self.text.slice(start, self.pos));
+            if self.at_end() {
+                return;
+            }
+            let b = self.peek();
+            if b == quote {
+                self.pos += 1;
+                if self.peek() == quote {
+                    out.push_byte(quote);
+                    self.pos += 1;
+                    continue;
+                }
+                return;
+            }
+            // a line break inside the quotes is part of the field
+            let begin = self.pos;
+            self.line_break();
+            out.push_str(self.text.slice(begin, self.pos));
+        }
+    }
+}
+
+impl Iterator for Reader {
+    type Item = Result<Record, Error>;
+
+    fn next(&mut self) -> Option<Result<Record, Error>> {
+        self.next_record()
+    }
+}
+
+/// Every record of `text` after its headers, read with the default [Options].
+///
+/// ```
+/// use core::csv;
+///
+/// let rows = csv::records("id,text\nhello,\"Witaj, \"\"wędrowcze\"\"\"\n").unwrap();
+/// assert(rows.len() == 1);
+/// assert(rows[0].get(1) == Some("Witaj, \"wędrowcze\""));
+/// ```
+pub fn records(text: str) -> Result<Vec<Record>, Error> {
+    records_with(text, Options::new())
+}
+
+/// Every record of `text` after its headers, read as `options` say.
+pub fn records_with(text: str, options: Options) -> Result<Vec<Record>, Error> {
+    let mut reader = Reader::with_options(text, options);
+    let mut out: Vec<Record> = Vec::new();
+    loop {
+        match reader.next_record() {
+            Some(Ok(record)) => out.push(record),
+            Some(Err(e)) => return Err(e),
+            None => return Ok(out),
+        }
+    }
+}
+
+/// Which fields a [Writer] puts in quotes.
+pub enum QuoteStyle {
+    /// Those that would not read back otherwise: fields with the delimiter, the quote or a
+    /// line break in them, and the empty field of a record of one field.
+    Necessary,
+    /// All of them.
+    Always,
+    /// Those that are not numbers, and those that need it.
+    NonNumeric,
+    /// None, even when the text will not read back as it was.
+    Never,
+}
+
+/// Puts records together as CSV text.
+///
+/// ```
+/// use core::csv;
+///
+/// let mut writer = csv::Writer::new();
+/// writer.write_record(["name", "says"].as_slice());
+/// writer.write_record(["Mira", "\"Bywaj\", he said"].as_slice());
+/// assert(writer.as_str() == "name,says\nMira,\"\"\"Bywaj\"\", he said\"\n");
+/// ```
+pub struct Writer {
+    out: String,
+    delimiter: u8,
+    quote: u8,
+    style: QuoteStyle,
+    crlf: bool,
+    /// How many fields the record being written has so far.
+    fields: usize,
+    /// Whether the record so far is one empty field.
+    blank: bool,
+}
+
+impl Writer {
+    /// A writer of `,`-separated fields, quoted with `"` where necessary, records ending
+    /// with `\n`.
+    pub fn new() -> Writer {
+        Writer { out: String::new(), delimiter: b',', quote: b'"', style: QuoteStyle::Necessary, crlf: false, fields: 0, blank: false }
+    }
+
+    /// The same, separating fields with `delimiter`.
+    pub fn delimiter(mut self, delimiter: u8) -> Writer {
+        self.delimiter = delimiter;
+        self
+    }
+
+    /// The same, quoting with `quote`.
+    pub fn quote(mut self, quote: u8) -> Writer {
+        self.quote = quote;
+        self
+    }
+
+    /// The same, quoting the fields `style` says.
+    pub fn quote_style(mut self, style: QuoteStyle) -> Writer {
+        self.style = style;
+        self
+    }
+
+    /// The same, ending records with `\r\n`.
+    pub fn crlf(mut self) -> Writer {
+        self.crlf = true;
+        self
+    }
+
+    /// Write a whole record.
+    pub fn write_record(&mut self, fields: [str]) {
+        for field in fields {
+            self.write_field(field);
+        }
+        self.end_record();
+    }
+
+    /// Write a whole record of owned text.
+    pub fn write_strings(&mut self, fields: [String]) {
+        for field in fields.iter() {
+            self.write_field(field.as_str());
+        }
+        self.end_record();
+    }
+
+    /// Write the next field of the record being written.
+    pub fn write_field(&mut self, field: str) {
+        if self.fields > 0 {
+            self.out.push_byte(self.delimiter);
+        }
+        self.fields += 1;
+        let quoted = match self.style {
+            QuoteStyle::Necessary => self.needs_quotes(field),
+            QuoteStyle::Always => true,
+            QuoteStyle::NonNumeric => !is_number(field) || self.needs_quotes(field),
+            QuoteStyle::Never => false,
+        };
+        // an empty field written bare, alone in its record, gets its quotes at the end
+        self.blank = self.fields == 1 && field.len() == 0 && !quoted;
+        if !quoted {
+            self.out.push_str(field);
+            return;
+        }
+        self.out.push_byte(self.quote);
+        let bytes = field.bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == self.quote {
+                self.out.push_str(field.slice(start, i + 1));
+                self.out.push_byte(self.quote);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        self.out.push_str(field.slice(start, bytes.len()));
+        self.out.push_byte(self.quote);
+    }
+
+    /// End the record being written. A record of one empty field, or of none, is written
+    /// `""`, since a blank line would be skipped by reading.
+    pub fn end_record(&mut self) {
+        if self.fields == 0 || (self.fields == 1 && self.blank) {
+            self.out.push_byte(self.quote);
+            self.out.push_byte(self.quote);
+        }
+        if self.crlf {
+            self.out.push_str("\r\n");
+        } else {
+            self.out.push_byte(b'\n');
+        }
+        self.fields = 0;
+    }
+
+    /// The text written.
+    pub fn finish(self) -> String {
+        let Writer { out, delimiter: _, quote: _, style: _, crlf: _, fields: _, blank: _ } = self;
+        out
+    }
+
+    fn needs_quotes(&self, field: str) -> bool {
+        for b in field.bytes() {
+            if b == self.delimiter || b == self.quote || b == b'\n' || b == b'\r' {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// What has been written so far.
+impl AsStr for Writer {
+    fn as_str(&self) -> str {
+        self.out.as_str()
+    }
+}
+
+/// Whether `text` is an integer or a float as Rust writes them.
+fn is_number(text: str) -> bool {
+    text.len() > 0 && (text.parse_int().is_ok() || text.parse_uint().is_ok() || text.parse_float().is_ok())
+}

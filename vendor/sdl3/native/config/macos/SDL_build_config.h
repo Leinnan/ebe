@@ -271,10 +271,7 @@
 /* #undef SDL_AUDIO_DRIVER_ALSA_DYNAMIC */
 /* #undef SDL_AUDIO_DRIVER_OPENSLES */
 /* #undef SDL_AUDIO_DRIVER_AAUDIO */
-#define SDL_AUDIO_DRIVER_COREAUDIO 1
-#define SDL_AUDIO_DRIVER_DISK 1
 /* #undef SDL_AUDIO_DRIVER_DSOUND */
-#define SDL_AUDIO_DRIVER_DUMMY 1
 /* #undef SDL_AUDIO_DRIVER_EMSCRIPTEN */
 /* #undef SDL_AUDIO_DRIVER_HAIKU */
 /* #undef SDL_AUDIO_DRIVER_JACK */
@@ -399,8 +396,6 @@
 
 /* Enable various video drivers */
 /* #undef SDL_VIDEO_DRIVER_ANDROID */
-#define SDL_VIDEO_DRIVER_COCOA 1
-#define SDL_VIDEO_DRIVER_DUMMY 1
 /* #undef SDL_VIDEO_DRIVER_EMSCRIPTEN */
 /* #undef SDL_VIDEO_DRIVER_HAIKU */
 /* #undef SDL_VIDEO_DRIVER_KMSDRM */
@@ -408,7 +403,6 @@
 /* #undef SDL_VIDEO_DRIVER_KMSDRM_DYNAMIC_GBM */
 /* #undef SDL_VIDEO_DRIVER_N3DS */
 /* #undef SDL_VIDEO_DRIVER_NGAGE */
-#define SDL_VIDEO_DRIVER_OFFSCREEN 1
 /* #undef SDL_VIDEO_DRIVER_PS2 */
 /* #undef SDL_VIDEO_DRIVER_PSP */
 /* #undef SDL_VIDEO_DRIVER_RISCOS */
@@ -456,11 +450,6 @@
 /* #undef SDL_VIDEO_RENDER_D3D */
 /* #undef SDL_VIDEO_RENDER_D3D11 */
 /* #undef SDL_VIDEO_RENDER_D3D12 */
-#define SDL_VIDEO_RENDER_GPU 1
-#define SDL_VIDEO_RENDER_METAL 1
-#define SDL_VIDEO_RENDER_VULKAN 1
-#define SDL_VIDEO_RENDER_OGL 1
-#define SDL_VIDEO_RENDER_OGL_ES2 1
 /* #undef SDL_VIDEO_RENDER_NGAGE */
 /* #undef SDL_VIDEO_RENDER_PS2 */
 /* #undef SDL_VIDEO_RENDER_PSP */
@@ -469,21 +458,15 @@
 /* #undef SDL_VIDEO_RENDER_PRIVATE */
 
 /* Enable OpenGL support */
-#define SDL_VIDEO_OPENGL 1
 /* #undef SDL_VIDEO_OPENGL_ES */
-#define SDL_VIDEO_OPENGL_ES2 1
-#define SDL_VIDEO_OPENGL_CGL 1
 /* #undef SDL_VIDEO_OPENGL_GLX */
 /* #undef SDL_VIDEO_OPENGL_WGL */
-#define SDL_VIDEO_OPENGL_EGL 1
 
 /* #undef SDL_VIDEO_STATIC_ANGLE */
 
 /* Enable Vulkan support */
-#define SDL_VIDEO_VULKAN 1
 
 /* Enable Metal support */
-#define SDL_VIDEO_METAL 1
 
 /* Enable GPU support */
 /* #undef SDL_GPU_D3D11 */
@@ -537,10 +520,8 @@
 /* #undef SDL_FSOPS_PRIVATE */
 
 /* Enable camera subsystem */
-#define SDL_CAMERA_DRIVER_DUMMY 1
 /* !!! FIXME: for later cmakedefine SDL_CAMERA_DRIVER_DISK 1 */
 /* #undef SDL_CAMERA_DRIVER_V4L2 */
-#define SDL_CAMERA_DRIVER_COREMEDIA 1
 /* #undef SDL_CAMERA_DRIVER_ANDROID */
 /* #undef SDL_CAMERA_DRIVER_EMSCRIPTEN */
 /* #undef SDL_CAMERA_DRIVER_MEDIAFOUNDATION */

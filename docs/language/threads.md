@@ -322,6 +322,19 @@ what it captured and cannot change it. A total is kept in an `Atomic`, a list of
 is what `par_map` returns. They are worth it when one call does real work; for a cheap
 closure a plain loop is faster.
 
+Each of the three starts its threads anew. A loop that runs often, every tick of a game,
+goes on a pool instead: `pool.for_each(items, |item| ..)` and
+`pool.chunks_mut(items, size, |piece, number| ..)` do what `par_for_each` and
+`par_chunks_mut` do on the pool's threads and the calling one, and return when every call
+has. Called from one of the pool's own jobs, they run the loop on that thread alone, since
+the others may all be waiting for it.
+
+```ebe
+let pool = Pool::new(thread::available_parallelism() - 1);
+// every tick
+pool.chunks_mut(forces.as_mut_slice(), 64, |piece, _| for force in piece.iter_mut() { *force = steer(force) });
+```
+
 ## Atomics
 
 An `Atomic<T>` from `core::sync` holds a number, a `bool` or a raw pointer that several

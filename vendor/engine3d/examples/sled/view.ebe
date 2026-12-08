@@ -1,0 +1,345 @@
+// Drawing the race with engine3d: the land and the road lit by the sun with cascaded shadows,
+// instanced trees with two levels of detail, the sleds, snow falling around each camera, spray
+// behind the sleds, and a chase camera and a HUD for each view.
+
+use core::math3d::{Mat4, Quat, Transform, Vec2, Vec3};
+use core::rand::Rng;
+use engine3d::{Camera, EmitShape, Emitter, Fog, GpuMesh, InstancedBatch, Interpolated, MeshBuilder, ParticleMaterial, ParticleSettings, PbrMaterial};
+use engine3d::{PostProcess, PostSettings, Quality, Renderer, Shadows, Snowfall, Viewport};
+use raylib;
+use raylib::Color;
+
+/// Sled colours, one a sled in turn.
+const PAINT: [u32; 4] = [0xd23c2c, 0x2c6cd2, 0xe0b020, 0x30a050];
+
+/// A camera behind a sled, catching up with it smoothly.
+#[copy]
+struct Chase {
+    eye: Vec3,
+    look: Vec3,
+}
+
+/// What one player sees: their sled, their camera, their snow and their post-processing.
+struct View {
+    sled: usize,
+    chase: Chase,
+    snow: Snowfall,
+    post: Option<PostProcess>,
+}
+
+/// Everything drawn.
+pub struct Scene {
+    renderer: Renderer,
+    land: GpuMesh,
+    road: GpuMesh,
+    tree_near: GpuMesh,
+    tree_far: GpuMesh,
+    trees: InstancedBatch,
+    sled_mesh: GpuMesh,
+    rider: GpuMesh,
+    snow_material: PbrMaterial,
+    road_material: PbrMaterial,
+    tree_material: PbrMaterial,
+    rider_material: PbrMaterial,
+    paints: Vec<PbrMaterial>,
+    flake: ParticleMaterial,
+    spray_material: ParticleMaterial,
+    sprays: Vec<Emitter>,
+    /// The sleds at the last two ticks, drawn in between.
+    pub poses: Vec<Interpolated<Transform>>,
+    views: Vec<View>,
+}
+
+impl Scene {
+    /// The meshes and materials for `sim`, drawn into `views` views (1 to 4) of the window,
+    /// the first following sled 0 and the rest the sleds after it.
+    pub fn new(sim: &Sim, views: usize, quality: Quality, post: bool) -> Scene {
+        let mut renderer = Renderer::new().unwrap();
+        renderer.shadows = Shadows::preset(quality);
+        renderer.fog = Fog::distance(Color::rgb(196, 210, 228), 60.0, 220.0);
+        renderer.sun.direction = Vec3::new(-0.45, -0.6, 0.35).normalize();
+        renderer.exposure = 1.1;
+
+        let mut l = MeshBuilder::new();
+        l.grid(Vec2::new(SIZE, SIZE), (POINTS - 1) as u32, (POINTS - 1) as u32, |x: f32, z: f32| -> f32 { sim.terrain.at(((x + SIZE * 0.5) / CELL).round() as i32, ((z + SIZE * 0.5) / CELL).round() as i32) });
+        let land = l.build();
+
+        let (positions, indices) = sim.road.buffers();
+        let mut r = MeshBuilder::new();
+        for k in 0..positions.len() / 3 {
+            let p = Vec3::new(positions[k * 3], positions[k * 3 + 1] + 0.03, positions[k * 3 + 2]);
+            r.vertex(p, Vec3::Y, Vec2::new((k % 2) as f32, (k / 2) as f32 * 0.25));
+        }
+        for t in 0..indices.len() / 3 {
+            r.triangle(indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]);
+        }
+        r.compute_normals();
+        let road = r.build();
+
+        let tree_near = tree_mesh(12);
+        let tree_far = tree_mesh(5);
+        let mut trees = InstancedBatch::new(tree_near.bounds);
+        let mut rng = Rng::new(7);
+        let mut tries = 0;
+        while trees.len() < 2600 && tries < 20000 {
+            tries += 1;
+            let x = rng.range_f32(-SIZE * 0.5 + 4.0, SIZE * 0.5 - 4.0);
+            let z = rng.range_f32(-SIZE * 0.5 + 4.0, SIZE * 0.5 - 4.0);
+            let (d, _) = sim.road.nearest(x, z);
+            if d < ROAD_HALF_WIDTH + 5.0 + rng.range_f32(0.0, 6.0) {
+                continue;
+            }
+            let scale = rng.range_f32(0.7, 1.5);
+            let at = Vec3::new(x, sim.terrain.height(x, z) - 0.2, z);
+            trees.push(Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::from_rotation_y(rng.range_f32(0.0, 6.28)), at));
+        }
+
+        let mut s = MeshBuilder::new();
+        s.cuboid(Vec3::new(0.0, 0.0, 0.1), Vec3::new(0.8, 0.12, 1.5));
+        s.cuboid(Vec3::new(0.0, 0.1, 0.75), Vec3::new(0.8, 0.25, 0.12));
+        for side in [-0.38, 0.38] {
+            s.cuboid(Vec3::new(side, -0.13, 0.0), Vec3::new(0.06, 0.06, 1.9));
+            s.cuboid(Vec3::new(side, -0.03, -0.98), Vec3::new(0.06, 0.24, 0.06));
+        }
+        let sled_mesh = s.build();
+        let mut p = MeshBuilder::new();
+        p.cuboid(Vec3::new(0.0, 0.42, 0.25), Vec3::new(0.5, 0.6, 0.35));
+        p.cuboid(Vec3::new(0.0, 0.12, -0.25), Vec3::new(0.46, 0.2, 0.7));
+        p.sphere(Vec3::new(0.0, 0.9, 0.2), 0.17, 8, 16);
+        let rider = p.build();
+
+        let mut paints = Vec::new();
+        for c in PAINT.iter() {
+            paints.push(PbrMaterial::new(Color::hex(*c)).with_metal(0.0, 0.35));
+        }
+        let mut sprays = Vec::new();
+        let mut poses = Vec::new();
+        for i in 0..sim.sleds.len() {
+            sprays.push(Emitter::new(spray_settings(), i as u64 + 11));
+            poses.push(Interpolated::new(sim.transform(i)));
+        }
+        let mut list = Vec::new();
+        for v in 0..views {
+            let t = sim.transform(v);
+            let back = t.rotation * Vec3::Z;
+            let chase = Chase { eye: t.translation + back * 7.0 + Vec3::Y * 3.0, look: t.translation };
+            let post = if post { Some(PostProcess::new(PostSettings::preset(quality)).unwrap()) } else { None };
+            list.push(View { sled: v, chase, snow: Snowfall::new(if views > 1 { 8000 } else { 20000 }, Vec3::new(40.0, 24.0, 40.0), v as u64 + 1), post });
+        }
+        let mut spray_material = ParticleMaterial::new();
+        spray_material.lit = true;
+        Scene {
+            renderer,
+            land,
+            road,
+            tree_near,
+            tree_far,
+            trees,
+            sled_mesh,
+            rider,
+            snow_material: PbrMaterial::new(Color::rgb(236, 241, 250)).with_metal(0.0, 0.9),
+            road_material: PbrMaterial::new(Color::rgb(170, 190, 218)).with_metal(0.0, 0.22),
+            tree_material: PbrMaterial::new(Color::white()),
+            rider_material: PbrMaterial::new(Color::rgb(60, 64, 80)),
+            paints,
+            flake: ParticleMaterial::new(),
+            spray_material,
+            sprays,
+            poses,
+            views: list,
+        }
+    }
+
+    /// Moves the cameras, the snow and the spray on by a frame of `dt` seconds, `alpha` of
+    /// the way from the last tick to the next.
+    pub fn update(&mut self, sim: &Sim, dt: f32, alpha: f32) {
+        for i in 0..self.sprays.len() {
+            let t = self.poses[i].get(alpha);
+            let speed = sim.speed(i);
+            let e = &mut self.sprays[i];
+            e.transform = Mat4::from_rotation_translation(t.rotation, t.translation + t.rotation * Vec3::new(0.0, -0.15, 0.9));
+            e.settings.rate = if sim.sleds[i].grounded && speed > 4.0 { speed * 14.0 } else { 0.0 };
+            e.update(dt);
+        }
+        let follow = 1.0 - (-dt * 4.0).exp();
+        for v in self.views.iter_mut() {
+            let t = self.poses[v.sled].get(alpha);
+            let forward = t.rotation * Vec3::NEG_Z;
+            let level = Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
+            let eye = t.translation - level * 7.5 + Vec3::Y * 3.2;
+            v.chase.eye = v.chase.eye.lerp(eye, follow);
+            v.chase.look = v.chase.look.lerp(t.translation + Vec3::Y * 0.8 + level * 3.0, follow * 2.0);
+            v.snow.update(dt, v.chase.eye);
+        }
+    }
+
+    /// Draws a frame: each view from its camera, with its own shadows, then the HUDs.
+    pub fn draw(&mut self, sim: &Sim, alpha: f32, time: f32) {
+        self.renderer.time = time;
+        let count = self.views.len();
+        let any_post = self.views[0].post.is_some();
+        if any_post {
+            for v in 0..count {
+                let area = Viewport::full().split(v, count).inset(if count > 1 { 1 } else { 0 });
+                let camera = self.camera(v);
+                self.renderer.prepare(camera, area.aspect());
+                self.shadows(sim, alpha);
+                let mut post = self.views[v].post.take().unwrap();
+                post.begin(&mut self.renderer, area);
+                let inner = post.viewport();
+                self.scene(sim, v, camera, inner, alpha);
+                post.end(&mut self.renderer);
+                self.views[v].post = Some(post);
+            }
+        }
+        raylib::begin_drawing();
+        raylib::clear_background(Color::rgb(16, 18, 24));
+        for v in 0..count {
+            let area = Viewport::full().split(v, count).inset(if count > 1 { 1 } else { 0 });
+            if let Some(post) = &self.views[v].post {
+                post.draw(area);
+            } else {
+                let camera = self.camera(v);
+                self.renderer.prepare(camera, area.aspect());
+                self.shadows(sim, alpha);
+                self.scene(sim, v, camera, area, alpha);
+            }
+            area.begin_2d();
+            hud(sim, self.views[v].sled, count);
+            Viewport::end_2d();
+        }
+        raylib::draw_fps(raylib::screen_width() - 90, 8);
+        raylib::end_drawing();
+    }
+
+    fn camera(&self, v: usize) -> Camera {
+        let c = self.views[v].chase;
+        Camera::perspective(1.05).looking_at(c.eye, c.look, Vec3::Y)
+    }
+
+    fn shadows(&mut self, sim: &Sim, alpha: f32) {
+        let r = &self.renderer;
+        for c in 0..r.shadow_cascades() {
+            self.renderer.begin_shadow(c);
+            let r = &self.renderer;
+            let frustum = r.shadow_frustum(c);
+            if self.land.is_visible(frustum, Mat4::IDENTITY) {
+                r.draw_shadow(&self.land, &self.snow_material, Mat4::IDENTITY);
+            }
+            r.draw_shadow_instanced(&self.tree_far, &self.tree_material, &mut self.trees, 0.0, 120.0);
+            for i in 0..sim.sleds.len() {
+                let m = self.poses[i].get(alpha).to_matrix();
+                r.draw_shadow(&self.sled_mesh, &self.paints[i % self.paints.len()], m);
+                r.draw_shadow(&self.rider, &self.rider_material, m);
+            }
+            self.renderer.end_shadow();
+        }
+    }
+
+    fn scene(&mut self, sim: &Sim, v: usize, camera: Camera, area: Viewport, alpha: f32) {
+        camera.begin(area);
+        let r = &self.renderer;
+        r.draw_sky(camera);
+        r.draw(&self.land, &self.snow_material, Mat4::IDENTITY);
+        r.draw(&self.road, &self.road_material, Mat4::IDENTITY);
+        r.draw_instanced(&self.tree_near, &self.tree_material, &mut self.trees, 0.0, 70.0);
+        r.draw_instanced(&self.tree_far, &self.tree_material, &mut self.trees, 70.0, 400.0);
+        for i in 0..sim.sleds.len() {
+            let m = self.poses[i].get(alpha).to_matrix();
+            r.draw(&self.sled_mesh, &self.paints[i % self.paints.len()], m);
+            r.draw(&self.rider, &self.rider_material, m);
+        }
+        for e in self.sprays.iter() {
+            r.draw_particles(e, &self.spray_material);
+        }
+        r.draw_snowfall(&self.views[v].snow, &self.flake);
+        Camera::end();
+    }
+
+    /// Frees the meshes, the shaders and the textures. Call before `close_window`.
+    pub fn unload(self) {
+        let Scene { renderer, land, road, tree_near, tree_far, sled_mesh, rider, views, .. } = self;
+        let mut views = views;
+        land.unload();
+        road.unload();
+        tree_near.unload();
+        tree_far.unload();
+        sled_mesh.unload();
+        rider.unload();
+        while let Some(View { post, .. }) = views.pop() {
+            if let Some(p) = post {
+                p.unload();
+            }
+        }
+        renderer.unload();
+    }
+}
+
+/// The player's speed, how far down they are and their time, in the top left of their view.
+fn hud(sim: &Sim, sled: usize, views: usize) {
+    let size = if views > 2 { 18 } else { 24 };
+    let s = &sim.sleds[sled];
+    let ticks = match s.finished {
+        Some(t) => t,
+        None => sim.tick,
+    };
+    let seconds = ticks as f32 / TICK_HZ;
+    raylib::draw_rectangle(8, 8, size * 13, size * 3 + 12, Color::rgba(10, 14, 24, 150));
+    raylib::draw_text(format("{} km/h", (sim.speed(sled) * 3.6) as i32).as_str(), 16, 14, size, Color::white());
+    raylib::draw_text(format("{} / {} m", sim.distance(sled).min(sim.finish()) as i32, sim.finish() as i32).as_str(), 16, 14 + size, size, Color::rgb(200, 210, 230));
+    let status = if s.finished.is_some() { "finished" } else { "" };
+    raylib::draw_text(format("{:.1} s {}", seconds, status).as_str(), 16, 14 + size * 2, size, Color::rgb(200, 210, 230));
+}
+
+/// A fir: a trunk and three cones of branches, with snow on their tips, in vertex colours,
+/// `segments` around.
+fn tree_mesh(segments: u32) -> GpuMesh {
+    let mut m = MeshBuilder::new();
+    cone(&mut m, Vec3::ZERO, 0.25, 1.4, segments, Color::rgb(90, 62, 44), Color::rgb(90, 62, 44));
+    let green = Color::rgb(38, 78, 54);
+    cone(&mut m, Vec3::new(0.0, 1.0, 0.0), 2.0, 2.8, segments, green, Color::rgb(220, 230, 240));
+    cone(&mut m, Vec3::new(0.0, 2.5, 0.0), 1.5, 2.4, segments, green, Color::rgb(225, 235, 245));
+    cone(&mut m, Vec3::new(0.0, 3.8, 0.0), 1.0, 2.0, segments, green, Color::rgb(235, 240, 250));
+    m.build()
+}
+
+/// A cone standing on `base`, coloured `bottom` at its rim and `top` at its tip.
+fn cone(m: &mut MeshBuilder, base: Vec3, radius: f32, height: f32, segments: u32, bottom: Color, top: Color) {
+    let tip = base + Vec3::new(0.0, height, 0.0);
+    let slope = radius / height;
+    for s in 0..segments {
+        let a0 = s as f32 / segments as f32 * 6.2832;
+        let a1 = (s + 1) as f32 / segments as f32 * 6.2832;
+        let (d0, d1) = (Vec3::new(a0.cos(), 0.0, a0.sin()), Vec3::new(a1.cos(), 0.0, a1.sin()));
+        let n0 = (d0 + Vec3::Y * slope).normalize();
+        let n1 = (d1 + Vec3::Y * slope).normalize();
+        let nt = (n0 + n1).normalize();
+        let i0 = m.vertex_colored(base + d0 * radius, n0, Vec2::new(0.0, 0.0), bottom);
+        let i1 = m.vertex_colored(base + d1 * radius, n1, Vec2::new(1.0, 0.0), bottom);
+        let it = m.vertex_colored(tip, nt, Vec2::new(0.5, 1.0), top);
+        m.triangle(i0, it, i1);
+        // the underside
+        let c = m.vertex_colored(base, Vec3::NEG_Y, Vec2::new(0.5, 0.5), bottom);
+        let j0 = m.vertex_colored(base + d0 * radius, Vec3::NEG_Y, Vec2::new(0.0, 0.0), bottom);
+        let j1 = m.vertex_colored(base + d1 * radius, Vec3::NEG_Y, Vec2::new(1.0, 0.0), bottom);
+        m.triangle(c, j0, j1);
+    }
+}
+
+/// Snow thrown up behind a sled's runners.
+fn spray_settings() -> ParticleSettings {
+    let mut s = ParticleSettings::new();
+    s.rate = 0.0;
+    s.max = 900;
+    s.shape = EmitShape::Box(Vec3::new(0.4, 0.05, 0.1));
+    s.direction = Vec3::new(0.0, 0.8, 1.0).normalize();
+    s.spread = 0.7;
+    s.speed = Vec2::new(1.0, 3.5);
+    s.lifetime = Vec2::new(0.4, 1.0);
+    s.gravity = Vec3::new(0.0, -7.0, 0.0);
+    s.drag = 1.5;
+    s.size = Vec2::new(0.25, 0.08);
+    s.color_start = Color::rgba(245, 248, 255, 230);
+    s.color_end = Color::rgba(245, 248, 255, 0);
+    s
+}

@@ -1,0 +1,169 @@
+// A game's passes over the whole picture, and the two made of them: god rays and the
+// backdrop behind a panel.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Format, Texture, TextureDesc};
+use ebegine::post::{Backdrop, BackdropSettings, FullscreenPass, GodRays, GodRaySettings, Input, Laid, light_on_screen};
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, SceneSettings, SceneTargets, ViewId, Viewport};
+
+const SCALE_WGSL: str = "
+#import fullscreen
+struct Scale { by: vec4f }
+@group(0) @binding(0) var<uniform> scale: Scale;
+@group(0) @binding(1) var light: texture_2d<f32>;
+@group(0) @binding(2) var light_sampler: sampler;
+@fragment fn fs_scale(in: FullscreenIn) -> @location(0) vec4f {
+    return vec4f(textureSampleLevel(light, light_sampler, in.uv, 0.0).rgb * scale.by.rgb, scale.by.a);
+}
+";
+
+// the first three numbers of the texel at `x`, `y` of a 64 by 64 target of half floats
+fn light_at(stage: &Stage, texture: &Texture, x: usize, y: usize) -> Vec3 {
+    let h = halves(stage, texture, x, y, 3);
+    Vec3::new(h[0], h[1], h[2])
+}
+
+// a half float of `v`, a normal number or 0
+fn half_of(v: f32) -> u16 {
+    if v == 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = ((bits >> 13) & 0x3ff) as u16;
+    sign | ((exponent as u16) << 10) | mantissa
+}
+
+// a picture of half floats, `left` on the left half and `right` on the right
+fn two_halves(stage: &Stage, left: Vec4, right: Vec4) -> Texture {
+    let mut words: Vec<u16> = Vec::new();
+    for _ in 0..64 {
+        for x in 0..64 {
+            let c = if x < 32 { left } else { right };
+            for v in [c.x, c.y, c.z, c.w] {
+                words.push(half_of(v));
+            }
+        }
+    }
+    let texture = stage.gpu.texture(&TextureDesc::target(64, 64, Format::Rgba16Float));
+    stage.gpu.write_texture(&texture, 0, 0, gpu::bytes_of(words.as_slice()));
+    texture
+}
+
+#[test]
+fn a_games_pass_draws_over_the_whole_picture_with_values_for_each_draw() {
+    let mut stage = stage(Format::Rgba16Float);
+    stage.library.add("test_scale", SCALE_WGSL);
+    let mut scale = FullscreenPass::new(&stage.gpu, &mut stage.library, "test_scale", "fs_scale", [Input::Picture].as_slice(), 16).unwrap();
+    let source = two_halves(&stage, Vec4::new(1.0, 2.0, 4.0, 1.0), Vec4::new(0.5, 0.5, 0.5, 1.0));
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    let encoder = stage.gpu.encoder("test");
+    let halved = graph.color(&stage.gpu, "halved", 64, 64, Format::Rgba16Float);
+    let summed = graph.color(&stage.gpu, "summed", 64, 64, Format::Rgba16Float);
+    // two draws in one frame, each with values of its own; the second laid over the
+    // first's target and a third added to another
+    scale.draw(&stage.gpu, &encoder, &mut graph, "halve", &halved, Laid::Replace, gpu::bytes_of([0.5f32, 0.5, 0.5, 1.0].as_slice()), [&source].as_slice()).unwrap();
+    scale.draw(&stage.gpu, &encoder, &mut graph, "add", &halved, Laid::Add, gpu::bytes_of([1.0f32, 0.0, 0.0, 0.0].as_slice()), [&source].as_slice()).unwrap();
+    scale.draw(&stage.gpu, &encoder, &mut graph, "double", &summed, Laid::Replace, gpu::bytes_of([2.0f32, 2.0, 2.0, 1.0].as_slice()), [&source].as_slice()).unwrap();
+    stage.gpu.submit(encoder);
+    assert_eq(graph.passes().len(), 3);
+    assert_eq(graph.passes()[1].as_str(), "add");
+    // half of (1, 2, 4), and the red of the source added again
+    assert(light_at(&stage, &halved, 8, 8).abs_diff_eq(Vec3::new(1.5, 1.0, 2.0), 0.01));
+    assert(light_at(&stage, &halved, 56, 8).abs_diff_eq(Vec3::new(0.75, 0.25, 0.25), 0.01));
+    assert(light_at(&stage, &summed, 8, 8).abs_diff_eq(Vec3::new(2.0, 4.0, 8.0), 0.01));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_light_is_found_on_the_screen_ahead_and_not_behind() {
+    let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let (u, v, s) = light_on_screen(&view, Vec3::new(0.0, 0.0, -1.0));
+    assert((u - 0.5).abs() < 0.001 && (v - 0.5).abs() < 0.001 && (s - 1.0).abs() < 0.001);
+    // up and to the right is up and to the right on the screen, and a little weaker
+    let (u, v, s) = light_on_screen(&view, Vec3::new(0.2, 0.2, -1.0));
+    assert(u > 0.5 && v < 0.5 && s < 1.0 && s > 0.8);
+    // behind the camera, none
+    let (_, _, s) = light_on_screen(&view, Vec3::new(0.0, 0.0, 1.0));
+    assert_eq(s, 0.0);
+    // far off to the side: past the screen, faded out
+    let (_, _, s) = light_on_screen(&view, Vec3::new(3.0, 0.0, -1.0));
+    assert_eq(s, 0.0);
+}
+
+#[test]
+fn god_rays_shine_into_what_stands_against_a_bright_sky() {
+    let mut stage = stage(Format::Rgba16Float);
+    let mut rays = GodRays::new(&stage.gpu, &mut stage.library).unwrap();
+    let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let plate = plate(&stage, 1.5);
+    let black = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 0.0, 1.0)));
+    let mut list = DrawList::new();
+    list.draw(&plate, &black, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let draw = |stage: &mut Stage, graph: &mut FrameGraph, rays: &mut GodRays, to_light: Vec3| -> (SceneTargets, bool) {
+        graph.begin();
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("frame");
+        // the bright sky is what the view is cleared to, as nothing is drawn there
+        let settings = SceneSettings { sky: false, clear: Vec4::new(3.0, 3.0, 3.0, 1.0), ..SceneSettings::new().with_format(Format::Rgba16Float) };
+        let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, &view, &Lighting::new(), &list, &settings);
+        let added = rays.apply(&stage.gpu, &encoder, graph, ViewId::MAIN, &scene, &view, to_light, &GodRaySettings::new().with_strength(1.0));
+        stage.gpu.submit(encoder);
+        (scene, added)
+    };
+    // the light behind the camera: none, and the plate stays black
+    let (scene, added) = draw(&mut stage, &mut graph, &mut rays, Vec3::new(0.0, 0.0, 1.0));
+    assert(!added);
+    assert(light_at(&stage, &scene.color, 32, 32).length() < 0.001);
+    // the light just above the plate: the sky past its edge smeared into it
+    let (scene, added) = draw(&mut stage, &mut graph, &mut rays, Vec3::new(0.0, 0.05, -1.0));
+    assert(added);
+    let n = graph.passes().len();
+    assert_eq((graph.passes()[n - 3].as_str(), graph.passes()[n - 2].as_str(), graph.passes()[n - 1].as_str()), ("god rays mask", "god rays", "god rays add"));
+    let inside = light_at(&stage, &scene.color, 32, 40);
+    assert(inside.x > 0.02);
+    // more near the light than far below it, and the sky brighter for it too
+    assert(light_at(&stage, &scene.color, 32, 22).x > light_at(&stage, &scene.color, 32, 44).x);
+    assert(light_at(&stage, &scene.color, 4, 4).x >= 2.999);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_backdrop_blurs_and_darkens_what_a_panel_covers() {
+    let mut stage = stage(Format::Rgba16Float);
+    let mut backdrop = Backdrop::new(&stage.gpu, &mut stage.library).unwrap();
+    let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+    let white = Vec4::new(1.0, 1.0, 1.0, 1.0);
+    let source = two_halves(&stage, red, white);
+    let source_id = source.view().id();
+    let mut graph = FrameGraph::new();
+    let run = |stage: &mut Stage, graph: &mut FrameGraph, backdrop: &mut Backdrop, settings: BackdropSettings| -> Texture {
+        graph.begin();
+        let encoder = stage.gpu.encoder("frame");
+        let out = backdrop.apply(&stage.gpu, &encoder, graph, ViewId::MAIN, &source, &settings);
+        stage.gpu.submit(encoder);
+        out
+    };
+    // tones alone: the left three quarters drained by 55% and darkened by 20%, the rest
+    // as it was
+    let toned = run(&mut stage, &mut graph, &mut backdrop, BackdropSettings::panel(0.0, 0.75).without_blur());
+    let grey = 0.2126;
+    let drained = Vec3::new(1.0 + (grey - 1.0) * 0.55, grey * 0.55, grey * 0.55) * 0.8;
+    assert(light_at(&stage, &toned, 20, 32).abs_diff_eq(drained, 0.01));
+    assert(light_at(&stage, &toned, 62, 32).abs_diff_eq(Vec3::ONE, 0.01));
+    // with the blur, the edge between red and white is soft within the panel
+    let blurred = run(&mut stage, &mut graph, &mut backdrop, BackdropSettings::panel(0.0, 0.75));
+    let near_edge = light_at(&stage, &blurred, 30, 32);
+    assert(near_edge.y > 0.05 && near_edge.y < 0.8 * 0.95);
+    // the rest dimmed besides
+    let dimmed = run(&mut stage, &mut graph, &mut backdrop, BackdropSettings::panel(0.0, 0.25).without_blur().dimming_the_rest(1.0));
+    assert(light_at(&stage, &dimmed, 62, 32).abs_diff_eq(Vec3::ONE * 0.75, 0.01));
+    // nothing asked: the light itself back
+    let none = run(&mut stage, &mut graph, &mut backdrop, BackdropSettings { strength: 0.0, ..BackdropSettings::panel(0.0, 1.0) });
+    assert_eq(none.view().id(), source_id);
+    assert(clean(&mut stage));
+}

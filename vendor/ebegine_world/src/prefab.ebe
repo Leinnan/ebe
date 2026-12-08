@@ -1,0 +1,259 @@
+//! Reusable prefabs and human-readable RON scenes (Godot `.tscn` parity) built on
+//! [world::World].
+//!
+//! - [Prefab::capture] / [Prefab::instantiate]: fast binary MessagePack snapshot of any
+//!   entity subtrees and all registered components via `world::save` / `world::load`.
+//! - [SceneFile::to_ron] / [SceneFile::spawn_ron]: clean, git-diffable RON scene format
+//!   capturing names, parent-child hierarchies, and standard `ebegine_world` components.
+
+use core::ron;
+use world::{Entity, Name, World};
+
+/// Binary MessagePack prefab snapshot of one or more entity subtrees.
+pub struct Prefab {
+    /// Serialized `world::save` bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl Prefab {
+    /// Captures `roots` and all of their descendants (preserving parent-child relationships
+    /// and every registered component) into a reusable [Prefab].
+    pub fn capture(world: &World, roots: [Entity]) -> Result<Prefab, String> {
+        let mut all: Vec<Entity> = Vec::new();
+        for r in roots.iter() {
+            if !world.is_alive(*r) {
+                continue;
+            }
+            all.push(*r);
+            for d in world.descendants(*r).iter() {
+                all.push(*d);
+            }
+        }
+        match world.save(all.as_slice(), true) {
+            Ok(bytes) => Ok(Prefab { bytes }),
+            Err(e) => Err(format("Prefab::capture: {}", e)),
+        }
+    }
+
+    /// Instantiates this prefab into `world`, returning the newly spawned entities with all
+    /// internal `Entity` references and parent links remapped.
+    pub fn instantiate(&self, world: &mut World) -> Result<Vec<Entity>, String> {
+        match world.load(self.bytes.as_slice()) {
+            Ok(entities) => Ok(entities),
+            Err(e) => Err(format("Prefab::instantiate: {}", e)),
+        }
+    }
+}
+
+/// One node in a human-readable RON [SceneFile].
+#[reflect]
+pub struct SceneNode {
+    /// Optional display name ([world::Name]).
+    #[default]
+    pub name: String,
+    /// Index of parent node in [SceneFile::nodes], or `-1` for a root node.
+    #[default(-1)]
+    pub parent: i32,
+    /// Local 3D transform relative to the parent.
+    #[default]
+    pub transform3d: Option<Transform3d>,
+    /// Local 2D transform relative to the parent.
+    #[default]
+    pub transform2d: Option<Transform2d>,
+    /// Whether this node is included in render extraction.
+    #[default]
+    pub visible: Option<Visible>,
+    /// Perspective or orthographic 3D camera settings.
+    #[default]
+    pub camera3d: Option<Camera3d>,
+    /// 2D camera settings.
+    #[default]
+    pub camera2d: Option<Camera2dComp>,
+    /// Mesh and material references for 3D rendering.
+    #[default]
+    pub mesh: Option<MeshRef>,
+    /// Sprite settings for 2D rendering.
+    #[default]
+    pub sprite: Option<SpriteComp>,
+    /// Point light for 3D rendering.
+    #[default]
+    pub point_light: Option<PointLightComp>,
+    /// Directional light for 3D rendering.
+    #[default]
+    pub directional_light: Option<DirectionalLightComp>,
+    /// Point light for 2D rendering.
+    #[default]
+    pub point_light2d: Option<PointLight2dComp>,
+    /// Spatial audio listener settings.
+    #[default]
+    pub audio_listener: Option<AudioListenerComp>,
+}
+
+/// Human-readable, git-diffable RON scene / prefab document.
+#[reflect]
+pub struct SceneFile {
+    /// Format version (`1`).
+    #[default(1)]
+    pub version: u32,
+    /// Ordered list of nodes (parents always appear before their children).
+    #[default]
+    pub nodes: Vec<SceneNode>,
+}
+
+impl SceneFile {
+    /// Captures `roots` and their descendants from `world` into a [SceneFile].
+    pub fn from_world(world: &World, roots: [Entity]) -> SceneFile {
+        let mut order: Vec<Entity> = Vec::new();
+        let mut index_of: Map<u64, i32> = Map::new();
+        for r in roots.iter() {
+            if !world.is_alive(*r) {
+                continue;
+            }
+            let r_idx = order.len() as i32;
+            order.push(*r);
+            index_of.insert(r.to_bits(), r_idx);
+            for d in world.descendants(*r).iter() {
+                let d_idx = order.len() as i32;
+                order.push(*d);
+                index_of.insert(d.to_bits(), d_idx);
+            }
+        }
+
+        let mut nodes: Vec<SceneNode> = Vec::with_capacity(order.len());
+        for e in order.iter() {
+            let parent_idx = match world.parent(*e) {
+                Some(p) => match index_of.get(&p.to_bits()) {
+                    Some(idx) => *idx,
+                    None => -1,
+                },
+                None => -1,
+            };
+            let name = world.with_component::<Name, String>(*e, |n: &Name| -> String {
+                n.as_str().to_string()
+            }).unwrap_or_else(String::new);
+            nodes.push(SceneNode {
+                name,
+                parent: parent_idx,
+                transform3d: world.component::<Transform3d>(*e),
+                transform2d: world.component::<Transform2d>(*e),
+                visible: world.component::<Visible>(*e),
+                camera3d: world.component::<Camera3d>(*e),
+                camera2d: world.component::<Camera2dComp>(*e),
+                mesh: world.component::<MeshRef>(*e),
+                sprite: world.component::<SpriteComp>(*e),
+                point_light: world.component::<PointLightComp>(*e),
+                directional_light: world.component::<DirectionalLightComp>(*e),
+                point_light2d: world.component::<PointLight2dComp>(*e),
+                audio_listener: world.component::<AudioListenerComp>(*e),
+            });
+        }
+        SceneFile { version: 1, nodes }
+    }
+
+    /// Serializes `roots` and their descendants from `world` to pretty RON text.
+    pub fn to_ron(world: &World, roots: [Entity]) -> Result<String, String> {
+        let scene = SceneFile::from_world(world, roots);
+        match ron::to_string_pretty(&scene) {
+            Ok(text) => Ok(text),
+            Err(e) => Err(format("SceneFile::to_ron: {}", e)),
+        }
+    }
+
+    /// Parses RON text and spawns all nodes (with parent-child hierarchy) into `world`.
+    pub fn spawn_ron(world: &mut World, text: str) -> Result<Vec<Entity>, String> {
+        let scene: SceneFile = match ron::from_str(text) {
+            Ok(s) => s,
+            Err(e) => return Err(format("SceneFile::spawn_ron: {}", e)),
+        };
+        scene.validate_parents()?;
+        Ok(scene.spawn_validated(world))
+    }
+
+    /// Spawns this [SceneFile] into `world`, returning spawned entities in node order.
+    /// Panics before spawning if a parent index is invalid or the links contain a cycle.
+    pub fn spawn(&self, world: &mut World) -> Vec<Entity> {
+        if let Err(message) = self.validate_parents() {
+            panic("{}", message);
+        }
+        self.spawn_validated(world)
+    }
+
+    fn validate_parents(&self) -> Result<(), String> {
+        let mut marks: Vec<u8> = Vec::new();
+        marks.resize(self.nodes.len(), 0);
+        let mut path: Vec<usize> = Vec::new();
+        for start in 0..self.nodes.len() {
+            let mut at = start;
+            while marks[at] != 2 {
+                if marks[at] == 1 {
+                    return Err(String::from("scene parent links contain a cycle"));
+                }
+                marks[at] = 1;
+                path.push(at);
+                let parent = self.nodes[at].parent;
+                if parent == -1 {
+                    break;
+                }
+                if parent < 0 || parent as usize >= self.nodes.len() {
+                    return Err(format("invalid scene parent index {} for node {}", parent, at));
+                }
+                at = parent as usize;
+            }
+            while let Some(at) = path.pop() {
+                marks[at] = 2;
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_validated(&self, world: &mut World) -> Vec<Entity> {
+        let mut spawned: Vec<Entity> = Vec::with_capacity(self.nodes.len());
+        for node in self.nodes.iter() {
+            let e = world.spawn();
+            if !node.name.is_empty() {
+                world.insert(e, Name::new(node.name.as_str()));
+            }
+            if let Some(c) = node.transform3d {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.transform2d {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.visible {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.camera3d {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.camera2d {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.mesh {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.sprite {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.point_light {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.directional_light {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.point_light2d {
+                world.insert(e, c);
+            }
+            if let Some(c) = node.audio_listener {
+                world.insert(e, c);
+            }
+            spawned.push(e);
+        }
+        for i in 0..self.nodes.len() {
+            let p = self.nodes[i].parent;
+            if p >= 0 {
+                world.set_parent(spawned[i], spawned[p as usize]);
+            }
+        }
+        spawned
+    }
+}

@@ -295,7 +295,7 @@ fn main() {
 fn unknown_and_misplaced_attributes_are_rejected() {
     let out = errors(
         r#"
-#[inline]
+#[inlined]
 fn check() {}
 
 #[copy]
@@ -319,7 +319,7 @@ extern "C" {
 fn main() {}
 "#,
     );
-    assert_contains(&out, ":2: Error: unknown attribute `inline`");
+    assert_contains(&out, ":2: Error: unknown attribute `inlined`");
     assert_contains(&out, ":5: Error: `#[copy]` is only allowed on structs and enums");
     assert_contains(&out, ":8: Error: unknown attribute `Copy`");
     assert_contains(&out, ":11: Error: `#[link]` is only allowed on `extern` blocks");

@@ -1,0 +1,87 @@
+// Drawing a meter: the bar of a [ebegine::kit::Meter], with the ghost a loss leaves.
+
+use ebegine::draw2d::Draw2d;
+use ebegine::kit::Meter;
+use gfx_core::{Color, Rect};
+
+/// How a meter looks.
+#[copy]
+pub struct MeterStyle {
+    /// The colour of the empty part of the bar.
+    pub track: Color,
+    /// The colour of the fill, shaded lighter at the top and darker at the bottom.
+    pub fill: Color,
+    /// The colour of the ghost a loss leaves.
+    pub ghost: Color,
+    /// A frame this thick around it, in `border_color`; 0 for none.
+    pub border: f32,
+    /// The colour of the frame and of the lines between segments.
+    pub border_color: Color,
+    /// Below this fraction the fill pulses brighter; 0 never.
+    pub low_below: f32,
+    /// Lines that split it into this many parts, as for hit points; 0 or 1 for none.
+    pub segments: i32,
+}
+
+impl MeterStyle {
+    /// A style with a fill of `fill` on a dark track, a pale ghost and a black frame one
+    /// unit thick, without segments or a pulse.
+    pub fn new(fill: Color) -> MeterStyle {
+        MeterStyle {
+            track: Color::rgba(20, 16, 18, 200),
+            fill,
+            ghost: Color::rgba(231, 195, 172, 140),
+            border: 1.0,
+            border_color: Color::rgba(0, 0, 0, 220),
+            low_below: 0.0,
+            segments: 0,
+        }
+    }
+
+    /// The same style, split into `segments` parts.
+    pub fn with_segments(self, segments: i32) -> MeterStyle {
+        let mut s = self;
+        s.segments = segments;
+        s
+    }
+
+    /// The same style, with the fill pulsing while the value is below `below`.
+    pub fn with_low(self, below: f32) -> MeterStyle {
+        let mut s = self;
+        s.low_below = below;
+        s
+    }
+}
+
+/// Draws `meter` over `rect` in `style` into a batch; `time` drives the pulse at a low
+/// value. The frame goes around `rect`, outside it. [Ui::meter] calls it with the UI's
+/// batch and time.
+pub fn draw_meter(draw: &mut Draw2d, rect: Rect, meter: &Meter, style: MeterStyle, time: f32) {
+    let zoom = draw.zoom();
+    draw.rect(rect, style.track);
+    // the parts of the bar meet on whole pixels, so no seam shows between them
+    let x = snap_to(rect.x, zoom);
+    let y = snap_to(rect.y, zoom);
+    let h = snap_to(rect.height, zoom).max(1.0);
+    let ghost_w = snap_to(rect.width * meter.ghost, zoom);
+    let fill_w = snap_to(rect.width * meter.shown, zoom);
+    if ghost_w > fill_w {
+        draw.rect(Rect::new(x + fill_w, y, ghost_w - fill_w, h), style.ghost);
+    }
+    if fill_w > 0.0 {
+        let mut fill = style.fill;
+        if meter.is_low(style.low_below) {
+            fill = fill.brightness(meter.pulse(style.low_below, time));
+        }
+        draw.rect_gradient_v(Rect::new(x, y, fill_w, h), fill.brightness(0.2), fill.brightness(-0.25));
+    }
+    if style.segments > 1 {
+        for i in 1..style.segments {
+            let sx = x + snap_to(rect.width * i as f32 / style.segments as f32, zoom);
+            draw.rect(Rect::new(sx, y, 1.0, h), style.border_color);
+        }
+    }
+    if style.border > 0.0 {
+        draw.rect_lines(rect.expand(style.border), style.border, style.border_color);
+    }
+}

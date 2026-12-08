@@ -1,0 +1,189 @@
+//! Game time in ticks: [FixedTicks] turns frame times into fixed simulation steps, and
+//! [TickSync] keeps a client's ticks the right distance ahead of the server's.
+
+/// The number of a fixed simulation step, counted from 0 when the game starts.
+pub type Tick = u32;
+
+/// A fixed-step clock: frame times go in with [FixedTicks::add_time], and
+/// [FixedTicks::next] gives the ticks due, one at a time.
+///
+/// ```
+/// # fn simulate(tick: Tick) {}
+/// # fn draw(alpha: f32) {}
+/// # let mut ticks = FixedTicks::new(60.0);
+/// # let sync = TickSync::new(2.0);
+/// # let frame_seconds = 1.0 / 30.0;
+/// ticks.add_time(frame_seconds * sync.time_scale());
+/// while let Some(tick) = ticks.next() {
+///     simulate(tick);
+/// }
+/// draw(ticks.alpha());
+/// ```
+pub struct FixedTicks {
+    step: f64,
+    accumulator: f64,
+    max_steps: u32,
+    tick: Tick,
+}
+
+impl FixedTicks {
+    /// A clock of `rate` ticks a second, starting at tick 0, that runs at most 8 ticks for
+    /// one frame and lets the rest of a long frame go.
+    pub fn new(rate: f64) -> FixedTicks {
+        FixedTicks { step: 1.0 / rate, accumulator: 0.0, max_steps: 8, tick: 0 }
+    }
+
+    /// The same, running at most `max_steps` ticks for one frame.
+    pub fn with_max_steps(rate: f64, max_steps: u32) -> FixedTicks {
+        FixedTicks { step: 1.0 / rate, accumulator: 0.0, max_steps: max_steps.max(1), tick: 0 }
+    }
+
+    /// The seconds one tick stands for.
+    pub fn step(&self) -> f64 {
+        self.step
+    }
+
+    /// The tick [FixedTicks::next] gives next.
+    pub fn tick(&self) -> Tick {
+        self.tick
+    }
+
+    /// Go on from `tick`: after a client learns the server's tick, or jumps as [TickSync]
+    /// says.
+    pub fn set_tick(&mut self, tick: Tick) {
+        self.tick = tick;
+    }
+
+    /// Add the seconds of a frame. Time beyond `max_steps` ticks is dropped, so a slow
+    /// frame slows the game down instead of making the next frames slower still.
+    pub fn add_time(&mut self, seconds: f64) {
+        self.accumulator += seconds.max(0.0);
+        let most = self.step * self.max_steps as f64;
+        if self.accumulator > most {
+            self.accumulator = most;
+        }
+    }
+
+    /// The next tick that is due, if one is.
+    pub fn next(&mut self) -> Option<Tick> {
+        if self.accumulator + 1e-9 < self.step {
+            return None;
+        }
+        self.accumulator = (self.accumulator - self.step).max(0.0);
+        let tick = self.tick;
+        self.tick += 1;
+        Some(tick)
+    }
+
+    /// How far time is between the last tick run and the next, from 0 to 1: draw
+    /// `previous.interpolate(&current, alpha)`.
+    pub fn alpha(&self) -> f32 {
+        (self.accumulator / self.step).min(1.0) as f32
+    }
+}
+
+/// Keeps a client's ticks ahead of the server's by enough that its inputs arrive before the
+/// server simulates the ticks they are for, and by little more.
+///
+/// The server reports, for each packet of inputs, how many ticks before it needed them
+/// they came (see [InputQueue::lead]); the client passes that to [TickSync::report] and
+/// runs its clock at [TickSync::time_scale], a little faster or slower than real time. When
+/// it is too far out to catch up that way, [TickSync::jump] says how many ticks to skip.
+pub struct TickSync {
+    target: f64,
+    lead: f64,
+    settled: bool,
+    hold: u32,
+    scale: f64,
+    pending_jump: i32,
+}
+
+/// Ticks of difference from the target lead beyond which a settled [TickSync] jumps.
+const JUMP_TICKS: f64 = 8.0;
+
+/// Ticks of difference from the target lead an unsettled [TickSync] accepts.
+const SETTLE_TICKS: f64 = 1.5;
+
+/// Reports passed over after a jump: they are about inputs sent before it.
+const HOLD_REPORTS: u32 = 10;
+
+impl TickSync {
+    /// A sync that aims for inputs to arrive `target` ticks early: 2 suits most
+    /// connections, more for ones that jitter.
+    pub fn new(target: f64) -> TickSync {
+        TickSync { target, lead: 0.0, settled: false, hold: 0, scale: 1.0, pending_jump: 0 }
+    }
+
+    /// The tick a client starts at, having just received a snapshot of the server's
+    /// `server_tick` over a round trip of `rtt` seconds: a whole round trip ahead (the
+    /// snapshot took half of it to come, the inputs take the other half to go), plus the
+    /// target.
+    pub fn start_tick(server_tick: Tick, rtt: f64, step: f64, target: f64) -> Tick {
+        let ahead = (rtt / step + target).ceil();
+        server_tick + ahead.max(0.0) as Tick
+    }
+
+    /// The lead the client aims for, in ticks.
+    pub fn target(&self) -> f64 {
+        self.target
+    }
+
+    /// Aim for another lead: more when inputs come late, less on a steady connection.
+    pub fn set_target(&mut self, target: f64) {
+        self.target = target;
+    }
+
+    /// The server's report that inputs arrived `lead` ticks before it needed them (less
+    /// than 0 when late).
+    ///
+    /// Until the lead is first within a tick and a half of the target, each report that is
+    /// further out asks for a jump straight to it; after that, only one more than 8 ticks
+    /// out does, and smaller differences are made up by [TickSync::time_scale]. The 10
+    /// reports after a jump are passed over, as they are about inputs sent before it.
+    pub fn report(&mut self, lead: f64) {
+        if self.hold > 0 {
+            self.hold -= 1;
+            return;
+        }
+        if self.settled {
+            self.lead += (lead - self.lead) * 0.1;
+        } else {
+            self.lead = lead;
+        }
+        let error = self.lead - self.target;
+        let most = if self.settled { JUMP_TICKS } else { SETTLE_TICKS };
+        if error.abs() > most {
+            self.pending_jump = -error.round() as i32;
+            self.lead = self.target;
+            self.scale = 1.0;
+            self.hold = HOLD_REPORTS;
+            return;
+        }
+        self.settled = true;
+        // within half a tick, real time; beyond, up to 5% faster or slower
+        self.scale = if error.abs() < 0.5 { 1.0 } else { 1.0 - (error * 0.01).clamp(-0.05, 0.05) };
+    }
+
+    /// Whether the lead has been near the target once, so that only large differences
+    /// make it jump.
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// The smoothed lead the server reports, in ticks.
+    pub fn lead(&self) -> f64 {
+        self.lead
+    }
+
+    /// How fast to run the client's clock: multiply frame times by it.
+    pub fn time_scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// Ticks to skip forward (or, below 0, back) now, once; 0 when none.
+    pub fn jump(&mut self) -> i32 {
+        let jump = self.pending_jump;
+        self.pending_jump = 0;
+        jump
+    }
+}

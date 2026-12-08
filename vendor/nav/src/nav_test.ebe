@@ -1,0 +1,74 @@
+use core::math3d::Vec2;
+
+#[test]
+fn nav_grid_astar_routes_around_wall_and_smooths() {
+    let mut grid = NavGrid::new(10, 10, 1.0);
+    // Vertical wall at x = 4, y = 0..7 (leaving a gap at y = 8, 9)
+    for y in 0..8 {
+        grid.set_blocked(4, y, true);
+    }
+
+    let cells = grid.find_cell_path((1, 2), (8, 2)).unwrap();
+    assert(cells.len() > 8);
+    for (cx, cy) in cells.iter() {
+        assert(grid.is_walkable(*cx, *cy));
+    }
+
+    let raw = grid.find_path(Vec2::new(1.5, 2.5), Vec2::new(8.5, 2.5)).unwrap();
+    let smooth = grid.smooth_path(raw.as_slice());
+    // Smoothed path should have far fewer waypoints than raw grid steps
+    assert(smooth.len() < raw.len());
+    assert((smooth[0] - Vec2::new(1.5, 2.5)).length() < 0.01);
+    assert((smooth[smooth.len() - 1] - Vec2::new(8.5, 2.5)).length() < 0.01);
+
+    // Unreachable cell returns None
+    grid.set_blocked(8, 8, true);
+    grid.set_blocked(9, 8, true);
+    grid.set_blocked(8, 9, true);
+    assert(grid.find_cell_path((1, 2), (9, 9)).is_none());
+}
+
+#[test]
+fn nav_mesh_links_portals_and_funnel_smooths_l_corridor() {
+    let mut mesh = NavMesh::new();
+    // L-shaped corridor of 3 squares:
+    // Poly 0: [0..2, 0..2]
+    // Poly 1: [2..4, 0..2]
+    // Poly 2: [2..4, 2..4]
+    let _ = mesh.add_polygon([Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), Vec2::new(0.0, 2.0)].as_slice());
+    let _ = mesh.add_polygon([Vec2::new(2.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 2.0), Vec2::new(2.0, 2.0)].as_slice());
+    let _ = mesh.add_polygon([Vec2::new(2.0, 2.0), Vec2::new(4.0, 2.0), Vec2::new(4.0, 4.0), Vec2::new(2.0, 4.0)].as_slice());
+    mesh.build_links(0.01);
+
+    let path = mesh.find_path(Vec2::new(0.5, 0.5), Vec2::new(3.5, 3.5)).unwrap();
+    // Exact shortest path around inner corner (2.0, 2.0) is 3 points: start -> (2,2) -> goal!
+    assert_eq(path.len(), 3);
+    assert((path[0] - Vec2::new(0.5, 0.5)).length() < 0.01);
+    assert((path[1] - Vec2::new(2.0, 2.0)).length() < 0.01);
+    assert((path[2] - Vec2::new(3.5, 3.5)).length() < 0.01);
+}
+
+#[test]
+fn rvo_agents_swap_places_head_on_without_overlapping() {
+    let mut agents = [
+        Agent::new(Vec2::new(-3.0, 0.0), 0.4, 2.0),
+        Agent::new(Vec2::new(3.0, 0.0), 0.4, 2.0),
+    ];
+    let goals = [Vec2::new(3.0, 0.0), Vec2::new(-3.0, 0.0)];
+    let settings = AvoidanceSettings::new();
+
+    for _ in 0..240 {
+        for i in 0..2 {
+            let to_goal = goals[i] - agents[i].position;
+            let d = to_goal.length();
+            agents[i].preferred = if d > 0.1 { to_goal * (agents[i].max_speed / d) } else { Vec2::ZERO };
+        }
+        step_avoidance(agents.as_mut_slice(), &settings, 1.0 / 30.0);
+        // Never overlap significantly
+        let sep = (agents[0].position - agents[1].position).length();
+        assert(sep >= 0.78);
+    }
+    // Both reached their opposite goals
+    assert((agents[0].position - goals[0]).length() < 0.5);
+    assert((agents[1].position - goals[1]).length() < 0.5);
+}

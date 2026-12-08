@@ -1,0 +1,635 @@
+use wgpu::sys;
+
+/// Records commands: passes and copies. Made by [Device::create_command_encoder];
+/// [CommandEncoder::finish] turns what it recorded into a [CommandBuffer] for the queue.
+pub struct CommandEncoder {
+    raw: *sys::WGPUCommandEncoderImpl,
+}
+
+impl Drop for CommandEncoder {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuCommandEncoderRelease(self.raw);
+        }
+    }
+}
+
+/// Recorded commands, ready for [Queue::submit].
+pub struct CommandBuffer {
+    raw: *sys::WGPUCommandBufferImpl,
+}
+
+impl Drop for CommandBuffer {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuCommandBufferRelease(self.raw);
+        }
+    }
+}
+
+impl CommandBuffer {
+    /// The command buffer of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUCommandBufferImpl {
+        self.raw
+    }
+}
+
+/// One colour target of a render pass.
+#[copy]
+pub struct RenderPassColorAttachment {
+    /// The view drawn to.
+    pub view: &TextureView,
+    /// For a view of a 3D texture: the slice drawn to.
+    pub depth_slice: Option<u32>,
+    /// For a multisampled view: the view its samples are resolved into at the end.
+    pub resolve_target: Option<&TextureView>,
+    /// Whether the pass starts from what the view holds or from `clear_value`.
+    pub load_op: LoadOp,
+    /// Whether what the pass drew is kept.
+    pub store_op: StoreOp,
+    /// What `LoadOp::Clear` clears to.
+    pub clear_value: Color,
+}
+
+impl RenderPassColorAttachment {
+    /// A target cleared to a colour and kept.
+    pub fn clear(view: &TextureView, color: Color) -> RenderPassColorAttachment {
+        RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, load_op: LoadOp::Clear, store_op: StoreOp::Store, clear_value: color }
+    }
+
+    /// A target drawn over what it holds, and kept.
+    pub fn load(view: &TextureView) -> RenderPassColorAttachment {
+        RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, load_op: LoadOp::Load, store_op: StoreOp::Store, clear_value: Color::transparent() }
+    }
+}
+
+/// The depth-stencil target of a render pass.
+#[copy]
+pub struct RenderPassDepthStencilAttachment {
+    /// The view tested against and written.
+    pub view: &TextureView,
+    /// Whether the depth starts from what the view holds or from `depth_clear_value`.
+    /// `Undefined` when the depth is read only.
+    pub depth_load_op: LoadOp,
+    /// Whether the depth the pass wrote is kept. `Undefined` when the depth is read only.
+    pub depth_store_op: StoreOp,
+    /// What `LoadOp::Clear` clears the depth to, from 0 to 1.
+    pub depth_clear_value: f32,
+    /// The pass tests the depth without writing it, so a shader may sample it too.
+    pub depth_read_only: bool,
+    /// As `depth_load_op`, for the stencil. `Undefined` for a format without stencil.
+    pub stencil_load_op: LoadOp,
+    /// As `depth_store_op`, for the stencil. `Undefined` for a format without stencil.
+    pub stencil_store_op: StoreOp,
+    /// What `LoadOp::Clear` clears the stencil to.
+    pub stencil_clear_value: u32,
+    /// The pass tests the stencil without writing it.
+    pub stencil_read_only: bool,
+}
+
+impl RenderPassDepthStencilAttachment {
+    /// A depth target without stencil, cleared to a depth and kept.
+    pub fn clear(view: &TextureView, depth: f32) -> RenderPassDepthStencilAttachment {
+        RenderPassDepthStencilAttachment {
+            view,
+            depth_load_op: LoadOp::Clear,
+            depth_store_op: StoreOp::Store,
+            depth_clear_value: depth,
+            depth_read_only: false,
+            stencil_load_op: LoadOp::Undefined,
+            stencil_store_op: StoreOp::Undefined,
+            stencil_clear_value: 0,
+            stencil_read_only: false,
+        }
+    }
+
+    /// A depth target without stencil that keeps what it holds.
+    pub fn load(view: &TextureView) -> RenderPassDepthStencilAttachment {
+        RenderPassDepthStencilAttachment { depth_load_op: LoadOp::Load, ..RenderPassDepthStencilAttachment::clear(view, 1.0) }
+    }
+}
+
+/// Where a pass writes the device's time at its start and at its end. Needs the
+/// `TimestampQuery` feature.
+#[copy]
+pub struct PassTimestampWrites {
+    /// A query set of `QueryType::Timestamp`.
+    pub query_set: &QuerySet,
+    /// The query that gets the time the pass begins, `None` for none.
+    pub beginning_of_pass_write_index: Option<u32>,
+    /// The query that gets the time the pass ends, `None` for none.
+    pub end_of_pass_write_index: Option<u32>,
+}
+
+impl PassTimestampWrites {
+    fn to_sys(&self) -> sys::WGPUPassTimestampWrites {
+        sys::WGPUPassTimestampWrites {
+            querySet: self.query_set.raw,
+            beginningOfPassWriteIndex: match self.beginning_of_pass_write_index {
+                Some(index) => index,
+                None => QUERY_SET_INDEX_UNDEFINED,
+            },
+            endOfPassWriteIndex: match self.end_of_pass_write_index {
+                Some(index) => index,
+                None => QUERY_SET_INDEX_UNDEFINED,
+            },
+            ..sys::WGPUPassTimestampWrites::init()
+        }
+    }
+}
+
+/// What [CommandEncoder::begin_render_pass] is to begin.
+pub struct RenderPassDescriptor {
+    /// A name for the pass in the library's messages and in a graphics debugger.
+    pub label: str,
+    /// The colour targets, `@location(0)` first.
+    pub color_attachments: [RenderPassColorAttachment],
+    /// The depth-stencil target, `None` for a pass without one.
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment>,
+    /// Where the pass's occlusion queries count.
+    pub occlusion_query_set: Option<&QuerySet>,
+    /// Where the pass's times are written.
+    pub timestamp_writes: Option<PassTimestampWrites>,
+}
+
+impl RenderPassDescriptor {
+    /// A pass that draws to these colour targets, without depth.
+    pub fn new(color_attachments: [RenderPassColorAttachment]) -> RenderPassDescriptor {
+        RenderPassDescriptor { label: "", color_attachments, depth_stencil_attachment: None, occlusion_query_set: None, timestamp_writes: None }
+    }
+}
+
+impl Device {
+    /// Makes an encoder to record commands with.
+    pub fn create_command_encoder(&self, label: str) -> CommandEncoder {
+        let raw = sys::WGPUCommandEncoderDescriptor { label: view(label), ..sys::WGPUCommandEncoderDescriptor::init() };
+        CommandEncoder { raw: unchecked { sys::wgpuDeviceCreateCommandEncoder(self.raw, &raw as *sys::WGPUCommandEncoderDescriptor) } }
+    }
+}
+
+impl CommandEncoder {
+    /// Begins a pass that draws to the descriptor's targets. One pass is recorded at a
+    /// time: end it ([RenderPass::end], or by dropping it) before the encoder is used again.
+    pub fn begin_render_pass(&self, descriptor: &RenderPassDescriptor) -> RenderPass {
+        let mut colors = Vec::with_capacity(descriptor.color_attachments.len());
+        for attachment in descriptor.color_attachments.iter() {
+            colors.push(sys::WGPURenderPassColorAttachment {
+                view: attachment.view.raw,
+                depthSlice: match attachment.depth_slice {
+                    Some(slice) => slice,
+                    None => DEPTH_SLICE_UNDEFINED,
+                },
+                resolveTarget: match attachment.resolve_target {
+                    Some(target) => target.raw,
+                    None => null::<sys::WGPUTextureViewImpl>(),
+                },
+                loadOp: attachment.load_op as i32,
+                storeOp: attachment.store_op as i32,
+                clearValue: attachment.clear_value.to_sys(),
+                ..sys::WGPURenderPassColorAttachment::init()
+            });
+        }
+        let depth_stencil = match descriptor.depth_stencil_attachment {
+            Some(attachment) => sys::WGPURenderPassDepthStencilAttachment {
+                view: attachment.view.raw,
+                depthLoadOp: attachment.depth_load_op as i32,
+                depthStoreOp: attachment.depth_store_op as i32,
+                depthClearValue: attachment.depth_clear_value,
+                depthReadOnly: flag(attachment.depth_read_only),
+                stencilLoadOp: attachment.stencil_load_op as i32,
+                stencilStoreOp: attachment.stencil_store_op as i32,
+                stencilClearValue: attachment.stencil_clear_value,
+                stencilReadOnly: flag(attachment.stencil_read_only),
+                ..sys::WGPURenderPassDepthStencilAttachment::init()
+            },
+            None => sys::WGPURenderPassDepthStencilAttachment::init(),
+        };
+        let timestamps = match descriptor.timestamp_writes {
+            Some(writes) => writes.to_sys(),
+            None => sys::WGPUPassTimestampWrites::init(),
+        };
+        let raw = sys::WGPURenderPassDescriptor {
+            label: view(descriptor.label),
+            colorAttachmentCount: colors.len(),
+            colorAttachments: colors.as_ptr(),
+            depthStencilAttachment: if descriptor.depth_stencil_attachment.is_some() {
+                &depth_stencil as *sys::WGPURenderPassDepthStencilAttachment
+            } else {
+                null::<sys::WGPURenderPassDepthStencilAttachment>()
+            },
+            occlusionQuerySet: match descriptor.occlusion_query_set {
+                Some(set) => set.raw,
+                None => null::<sys::WGPUQuerySetImpl>(),
+            },
+            timestampWrites: if descriptor.timestamp_writes.is_some() { &timestamps as *sys::WGPUPassTimestampWrites } else { null::<sys::WGPUPassTimestampWrites>() },
+            ..sys::WGPURenderPassDescriptor::init()
+        };
+        RenderPass { raw: unchecked { sys::wgpuCommandEncoderBeginRenderPass(self.raw, &raw as *sys::WGPURenderPassDescriptor) }, ended: false }
+    }
+
+    /// Begins a pass that runs compute shaders.
+    pub fn begin_compute_pass(&self, label: str, timestamp_writes: Option<PassTimestampWrites>) -> ComputePass {
+        let timestamps = match timestamp_writes {
+            Some(writes) => writes.to_sys(),
+            None => sys::WGPUPassTimestampWrites::init(),
+        };
+        let raw = sys::WGPUComputePassDescriptor {
+            label: view(label),
+            timestampWrites: if timestamp_writes.is_some() { &timestamps as *sys::WGPUPassTimestampWrites } else { null::<sys::WGPUPassTimestampWrites>() },
+            ..sys::WGPUComputePassDescriptor::init()
+        };
+        ComputePass { raw: unchecked { sys::wgpuCommandEncoderBeginComputePass(self.raw, &raw as *sys::WGPUComputePassDescriptor) }, ended: false }
+    }
+
+    /// Copies bytes from one buffer to another. Offsets and size are multiples of 4.
+    pub fn copy_buffer_to_buffer(&self, source: &Buffer, source_offset: u64, destination: &Buffer, destination_offset: u64, size: u64) {
+        unchecked {
+            sys::wgpuCommandEncoderCopyBufferToBuffer(self.raw, source.raw, source_offset, destination.raw, destination_offset, size);
+        }
+    }
+
+    /// Copies texels from a buffer into a part of a texture.
+    pub fn copy_buffer_to_texture(&self, source: &TexelCopyBufferInfo, destination: &TexelCopyTextureInfo, size: Extent3d) {
+        let from = source.to_sys();
+        let to = destination.to_sys();
+        let extent = size.to_sys();
+        unchecked {
+            sys::wgpuCommandEncoderCopyBufferToTexture(
+                self.raw,
+                &from as *sys::WGPUTexelCopyBufferInfo,
+                &to as *sys::WGPUTexelCopyTextureInfo,
+                &extent as *sys::WGPUExtent3D,
+            );
+        }
+    }
+
+    /// Copies a part of a texture into a buffer, to be mapped and read: a screenshot.
+    pub fn copy_texture_to_buffer(&self, source: &TexelCopyTextureInfo, destination: &TexelCopyBufferInfo, size: Extent3d) {
+        let from = source.to_sys();
+        let to = destination.to_sys();
+        let extent = size.to_sys();
+        unchecked {
+            sys::wgpuCommandEncoderCopyTextureToBuffer(
+                self.raw,
+                &from as *sys::WGPUTexelCopyTextureInfo,
+                &to as *sys::WGPUTexelCopyBufferInfo,
+                &extent as *sys::WGPUExtent3D,
+            );
+        }
+    }
+
+    /// Copies a part of a texture into a part of another of a matching format.
+    pub fn copy_texture_to_texture(&self, source: &TexelCopyTextureInfo, destination: &TexelCopyTextureInfo, size: Extent3d) {
+        let from = source.to_sys();
+        let to = destination.to_sys();
+        let extent = size.to_sys();
+        unchecked {
+            sys::wgpuCommandEncoderCopyTextureToTexture(
+                self.raw,
+                &from as *sys::WGPUTexelCopyTextureInfo,
+                &to as *sys::WGPUTexelCopyTextureInfo,
+                &extent as *sys::WGPUExtent3D,
+            );
+        }
+    }
+
+    /// Sets a part of a buffer to zeros; `wgpu::WHOLE_SIZE` is all from `offset`.
+    pub fn clear_buffer(&self, buffer: &Buffer, offset: u64, size: u64) {
+        unchecked {
+            sys::wgpuCommandEncoderClearBuffer(self.raw, buffer.raw, offset, size);
+        }
+    }
+
+    /// Writes the results of queries into a buffer of `BUFFER_USAGE_QUERY_RESOLVE`, 8 bytes
+    /// each.
+    pub fn resolve_query_set(&self, set: &QuerySet, first_query: u32, query_count: u32, destination: &Buffer, destination_offset: u64) {
+        unchecked {
+            sys::wgpuCommandEncoderResolveQuerySet(self.raw, set.raw, first_query, query_count, destination.raw, destination_offset);
+        }
+    }
+
+    /// Opens a named group of commands, for a graphics debugger.
+    pub fn push_debug_group(&self, label: str) {
+        unchecked {
+            sys::wgpuCommandEncoderPushDebugGroup(self.raw, view(label));
+        }
+    }
+
+    /// Closes the group opened last.
+    pub fn pop_debug_group(&self) {
+        unchecked {
+            sys::wgpuCommandEncoderPopDebugGroup(self.raw);
+        }
+    }
+
+    /// Marks this point of the commands with a name, for a graphics debugger.
+    pub fn insert_debug_marker(&self, label: str) {
+        unchecked {
+            sys::wgpuCommandEncoderInsertDebugMarker(self.raw, view(label));
+        }
+    }
+
+    /// Ends the recording: the commands, for [Queue::submit].
+    pub fn finish(self) -> CommandBuffer {
+        CommandBuffer { raw: unchecked { sys::wgpuCommandEncoderFinish(self.raw, null::<sys::WGPUCommandBufferDescriptor>()) } }
+    }
+
+    /// The command encoder of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUCommandEncoderImpl {
+        self.raw
+    }
+}
+
+/// A pass being recorded: draws into the targets it was begun with. Made by
+/// [CommandEncoder::begin_render_pass]; it ends when it is dropped, or at [RenderPass::end].
+pub struct RenderPass {
+    raw: *sys::WGPURenderPassEncoderImpl,
+    ended: bool,
+}
+
+impl Drop for RenderPass {
+    fn drop(&mut self) {
+        self.end();
+        unchecked {
+            sys::wgpuRenderPassEncoderRelease(self.raw);
+        }
+    }
+}
+
+impl RenderPass {
+    /// Draws that follow run this pipeline.
+    pub fn set_pipeline(&self, pipeline: &RenderPipeline) {
+        unchecked {
+            sys::wgpuRenderPassEncoderSetPipeline(self.raw, pipeline.raw);
+        }
+    }
+
+    /// Binds a group as `@group(index)`. `offsets` has a place in bytes for each of the
+    /// group's bindings made with a dynamic offset, in the order of their numbers.
+    pub fn set_bind_group(&self, index: u32, group: &BindGroup, offsets: [u32]) {
+        unchecked {
+            sys::wgpuRenderPassEncoderSetBindGroup(self.raw, index, group.raw, offsets.len(), offsets.ptr());
+        }
+    }
+
+    /// Reads the vertices of a slot from a part of a buffer; `wgpu::WHOLE_SIZE` is all
+    /// from `offset`.
+    pub fn set_vertex_buffer(&self, slot: u32, buffer: &Buffer, offset: u64, size: u64) {
+        unchecked {
+            sys::wgpuRenderPassEncoderSetVertexBuffer(self.raw, slot, buffer.raw, offset, size);
+        }
+    }
+
+    /// Reads the indices from a part of a buffer; `wgpu::WHOLE_SIZE` is all from `offset`.
+    pub fn set_index_buffer(&self, buffer: &Buffer, format: IndexFormat, offset: u64, size: u64) {
+        unchecked {
+            sys::wgpuRenderPassEncoderSetIndexBuffer(self.raw, buffer.raw, format as i32, offset, size);
+        }
+    }
+
+    /// Draws into this part of the targets, in texels, with depths between the two bounds.
+    pub fn set_viewport(&self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderSetViewport(self.raw, x, y, width, height, min_depth, max_depth);
+        }
+    }
+
+    /// Drops what falls outside this part of the targets, in texels.
+    pub fn set_scissor_rect(&self, x: u32, y: u32, width: u32, height: u32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderSetScissorRect(self.raw, x, y, width, height);
+        }
+    }
+
+    /// The colour the blend factors `Constant` and `OneMinusConstant` stand for.
+    pub fn set_blend_constant(&self, color: Color) {
+        let raw = color.to_sys();
+        unchecked {
+            sys::wgpuRenderPassEncoderSetBlendConstant(self.raw, &raw as *sys::WGPUColor);
+        }
+    }
+
+    /// The value the stencil tests compare with and `Replace` writes.
+    pub fn set_stencil_reference(&self, reference: u32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderSetStencilReference(self.raw, reference);
+        }
+    }
+
+    /// Draws vertices in the order of the vertex buffers.
+    pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderDraw(self.raw, vertex_count, instance_count, first_vertex, first_instance);
+        }
+    }
+
+    /// Draws vertices in the order of the index buffer. `base_vertex` is added to each
+    /// index.
+    pub fn draw_indexed(&self, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderDrawIndexed(self.raw, index_count, instance_count, first_index, base_vertex, first_instance);
+        }
+    }
+
+    /// Draws with the four numbers of [RenderPass::draw] read from a buffer of
+    /// `BUFFER_USAGE_INDIRECT`.
+    pub fn draw_indirect(&self, buffer: &Buffer, offset: u64) {
+        unchecked {
+            sys::wgpuRenderPassEncoderDrawIndirect(self.raw, buffer.raw, offset);
+        }
+    }
+
+    /// Draws with the five numbers of [RenderPass::draw_indexed] read from a buffer of
+    /// `BUFFER_USAGE_INDIRECT`.
+    pub fn draw_indexed_indirect(&self, buffer: &Buffer, offset: u64) {
+        unchecked {
+            sys::wgpuRenderPassEncoderDrawIndexedIndirect(self.raw, buffer.raw, offset);
+        }
+    }
+
+    /// `count` indexed draws whose arguments follow each other in `buffer` from `offset`,
+    /// five words each, as [RenderPass::draw_indexed_indirect] reads one. The desktop only;
+    /// where the backend has no such call (Metal) wgpu makes the draws one by one.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn multi_draw_indexed_indirect(&self, buffer: &Buffer, offset: u64, count: u32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderMultiDrawIndexedIndirect(self.raw, buffer.raw, offset, count);
+        }
+    }
+
+    /// As many indexed draws as the word at `count_offset` in `count_buffer` says, at most
+    /// `max_count`, their arguments as [RenderPass::multi_draw_indexed_indirect] reads
+    /// them: the GPU decides how many. The desktop only, with
+    /// [NativeFeature::MultiDrawIndirectCount] (Vulkan and Direct3D 12).
+    #[cfg(not(arch = "wasm32"))]
+    pub fn multi_draw_indexed_indirect_count(&self, buffer: &Buffer, offset: u64, count_buffer: &Buffer, count_offset: u64, max_count: u32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderMultiDrawIndexedIndirectCount(self.raw, buffer.raw, offset, count_buffer.raw, count_offset, max_count);
+        }
+    }
+
+    /// Counts, into a query of the pass's occlusion query set, the samples that the draws
+    /// up to [RenderPass::end_occlusion_query] get past the depth test.
+    pub fn begin_occlusion_query(&self, query: u32) {
+        unchecked {
+            sys::wgpuRenderPassEncoderBeginOcclusionQuery(self.raw, query);
+        }
+    }
+
+    /// Ends the count begun last.
+    pub fn end_occlusion_query(&self) {
+        unchecked {
+            sys::wgpuRenderPassEncoderEndOcclusionQuery(self.raw);
+        }
+    }
+
+    /// Opens a named group of commands, for a graphics debugger.
+    pub fn push_debug_group(&self, label: str) {
+        unchecked {
+            sys::wgpuRenderPassEncoderPushDebugGroup(self.raw, view(label));
+        }
+    }
+
+    /// Closes the group opened last.
+    pub fn pop_debug_group(&self) {
+        unchecked {
+            sys::wgpuRenderPassEncoderPopDebugGroup(self.raw);
+        }
+    }
+
+    /// Marks this point of the commands with a name, for a graphics debugger.
+    pub fn insert_debug_marker(&self, label: str) {
+        unchecked {
+            sys::wgpuRenderPassEncoderInsertDebugMarker(self.raw, view(label));
+        }
+    }
+
+    /// Ends the pass, so that its encoder can go on. Dropping the pass does the same.
+    pub fn end(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            unchecked {
+                sys::wgpuRenderPassEncoderEnd(self.raw);
+            }
+        }
+    }
+
+    /// The render pass of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPURenderPassEncoderImpl {
+        self.raw
+    }
+}
+
+/// A pass being recorded that runs compute shaders. Made by
+/// [CommandEncoder::begin_compute_pass]; it ends when it is dropped, or at
+/// [ComputePass::end].
+pub struct ComputePass {
+    raw: *sys::WGPUComputePassEncoderImpl,
+    ended: bool,
+}
+
+impl Drop for ComputePass {
+    fn drop(&mut self) {
+        self.end();
+        unchecked {
+            sys::wgpuComputePassEncoderRelease(self.raw);
+        }
+    }
+}
+
+impl ComputePass {
+    /// Dispatches that follow run this pipeline.
+    pub fn set_pipeline(&self, pipeline: &ComputePipeline) {
+        unchecked {
+            sys::wgpuComputePassEncoderSetPipeline(self.raw, pipeline.raw);
+        }
+    }
+
+    /// Binds a group as `@group(index)`, with a place for each dynamic offset.
+    pub fn set_bind_group(&self, index: u32, group: &BindGroup, offsets: [u32]) {
+        unchecked {
+            sys::wgpuComputePassEncoderSetBindGroup(self.raw, index, group.raw, offsets.len(), offsets.ptr());
+        }
+    }
+
+    /// Runs the shader for a grid of workgroups this large.
+    pub fn dispatch_workgroups(&self, x: u32, y: u32, z: u32) {
+        unchecked {
+            sys::wgpuComputePassEncoderDispatchWorkgroups(self.raw, x, y, z);
+        }
+    }
+
+    /// Runs the shader for a grid whose three sizes are read from a buffer of
+    /// `BUFFER_USAGE_INDIRECT`.
+    pub fn dispatch_workgroups_indirect(&self, buffer: &Buffer, offset: u64) {
+        unchecked {
+            sys::wgpuComputePassEncoderDispatchWorkgroupsIndirect(self.raw, buffer.raw, offset);
+        }
+    }
+
+    /// Ends the pass, so that its encoder can go on. Dropping the pass does the same.
+    pub fn end(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            unchecked {
+                sys::wgpuComputePassEncoderEnd(self.raw);
+            }
+        }
+    }
+
+    /// The compute pass of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUComputePassEncoderImpl {
+        self.raw
+    }
+}
+
+/// Room for the results of queries: counts of samples that passed, or times. Made by
+/// [Device::create_query_set].
+pub struct QuerySet {
+    raw: *sys::WGPUQuerySetImpl,
+}
+
+impl Drop for QuerySet {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuQuerySetRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for QuerySet {
+    fn clone(&self) -> QuerySet {
+        unchecked {
+            sys::wgpuQuerySetAddRef(self.raw);
+        }
+        QuerySet { raw: self.raw }
+    }
+}
+
+impl QuerySet {
+    /// How many queries the set has room for.
+    pub fn count(&self) -> u32 {
+        unchecked { sys::wgpuQuerySetGetCount(self.raw) }
+    }
+
+    /// Frees the set's memory now instead of when the last holder is dropped.
+    pub fn destroy(&self) {
+        unchecked {
+            sys::wgpuQuerySetDestroy(self.raw);
+        }
+    }
+
+    /// The query set of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUQuerySetImpl {
+        self.raw
+    }
+}
+
+impl Device {
+    /// Makes room for `count` queries of a kind. `Timestamp` needs the `TimestampQuery`
+    /// feature.
+    pub fn create_query_set(&self, label: str, ty: QueryType, count: u32) -> QuerySet {
+        let raw = sys::WGPUQuerySetDescriptor { label: view(label), type_: ty as i32, count, ..sys::WGPUQuerySetDescriptor::init() };
+        QuerySet { raw: unchecked { sys::wgpuDeviceCreateQuerySet(self.raw, &raw as *sys::WGPUQuerySetDescriptor) } }
+    }
+}

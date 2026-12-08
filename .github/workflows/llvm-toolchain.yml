@@ -1,0 +1,108 @@
+name: LLVM toolchain
+
+# Builds the LLVM that releases link into `ebe`, statically, for each platform, with `cargo
+# xtask llvm build` (crates/xtask/src/llvm.rs), and publishes the archives to the release
+# `toolchain-llvm-<series>`, where `cargo xtask dist --llvm-release` fetches them. Needed
+# once per LLVM version, not per nightly: run it by hand after changing llvm::VERSION.
+# See docs/distribution.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Targets to build, space-separated; all five when empty"
+        type: string
+        default: ""
+      publish:
+        description: "Upload the archives to the toolchain release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # the release the archives go to; crates/xtask/src/dist.rs and the dist workflows name it
+  TOOLCHAIN_TAG: toolchain-llvm-22.1
+
+jobs:
+  build:
+    name: LLVM (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - name: Skip targets not asked for
+        id: wanted
+        shell: bash
+        env:
+          TARGETS: ${{ inputs.targets }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ -z "$TARGETS" || " $TARGETS " == *" $TARGET "* ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v5
+        if: steps.wanted.outputs.build
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.wanted.outputs.build
+      - name: Install Ninja (Linux)
+        if: steps.wanted.outputs.build && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install Ninja (macOS)
+        if: steps.wanted.outputs.build && runner.os == 'macOS'
+        run: brew install ninja
+      # cl.exe, link.exe and the Windows SDK on PATH, for CMake's Ninja generator
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: steps.wanted.outputs.build && runner.os == 'Windows'
+      - name: Build LLVM
+        if: steps.wanted.outputs.build
+        shell: bash
+        run: cargo xtask llvm build --out "$RUNNER_TEMP/llvm" --work "$RUNNER_TEMP/llvm-work"
+      - uses: actions/upload-artifact@v4
+        if: steps.wanted.outputs.build
+        with:
+          name: llvm-${{ matrix.target }}
+          path: ${{ runner.temp }}/llvm/*.tar.gz
+          compression-level: 0
+
+  publish:
+    name: Publish
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: llvm
+          merge-multiple: true
+      - name: Upload to the toolchain release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: llvm
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          if ! gh release view "$TOOLCHAIN_TAG" --repo "$repo" > /dev/null 2>&1; then
+            # a prerelease that is never "latest": `releases/latest` stays the compiler's
+            gh release create "$TOOLCHAIN_TAG" --repo "$repo" --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "LLVM toolchain ${TOOLCHAIN_TAG#toolchain-llvm-}" \
+              --notes "Static LLVM libraries that Ebe releases link into \`ebe\`, built by the llvm-toolchain workflow. Not an Ebe release; see docs/distribution.md."
+          fi
+          # SHA256SUMS covers every archive of the release, those built before included
+          gh release download "$TOOLCHAIN_TAG" --repo "$repo" --pattern SHA256SUMS --output old-sums 2>/dev/null || touch old-sums
+          sha256sum llvm-*.tar.gz > new-sums
+          { grep -v -F -f <(cut -d ' ' -f 3 new-sums) old-sums || true; cat new-sums; } | sort -k 2 > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TOOLCHAIN_TAG" --repo "$repo" --clobber llvm-*.tar.gz SHA256SUMS

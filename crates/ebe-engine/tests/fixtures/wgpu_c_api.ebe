@@ -1,0 +1,105 @@
+use wgpu;
+use wgpu::sys;
+
+/// What the two requests answer.
+struct Found {
+    adapter: *sys::WGPUAdapterImpl,
+    device: *sys::WGPUDeviceImpl,
+    status: i32,
+    done: bool,
+}
+
+fn on_adapter(status: i32, adapter: *sys::WGPUAdapterImpl, _message: sys::WGPUStringView, found: *u8, _other: *u8) {
+    unchecked {
+        let found = found as *Found;
+        (*found).adapter = adapter;
+        (*found).status = status;
+        (*found).done = true;
+    }
+}
+
+fn on_device(status: i32, device: *sys::WGPUDeviceImpl, _message: sys::WGPUStringView, found: *u8, _other: *u8) {
+    unchecked {
+        let found = found as *Found;
+        (*found).device = device;
+        (*found).status = status;
+        (*found).done = true;
+    }
+}
+
+#[cfg(arch = "wasm32")]
+extern "C" {
+    fn emscripten_sleep(ms: u32);
+}
+
+/// Lets the browser answer; on the desktop the answer is there when the request returns.
+#[cfg(arch = "wasm32")]
+fn wait() {
+    unchecked {
+        emscripten_sleep(1);
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn wait() {}
+
+fn text(view: sys::WGPUStringView) -> String {
+    if view.data == null::<u8>() {
+        return String::new();
+    }
+    unchecked { String::from_utf8_lossy(slice_from_raw(view.data, view.length)) }
+}
+
+fn main() {
+    unchecked {
+        let instance = sys::wgpuCreateInstance(null::<sys::WGPUInstanceDescriptor>());
+        assert(instance != null::<sys::WGPUInstanceImpl>());
+        let mut found = Found { adapter: null::<sys::WGPUAdapterImpl>(), device: null::<sys::WGPUDeviceImpl>(), status: 0, done: false };
+
+        let asked = sys::WGPURequestAdapterCallbackInfo {
+            mode: wgpu::CallbackMode::AllowSpontaneous as i32,
+            callback: on_adapter,
+            userdata1: &mut found as *Found as *u8,
+            ..sys::WGPURequestAdapterCallbackInfo::init()
+        };
+        sys::wgpuInstanceRequestAdapter(instance, null::<sys::WGPURequestAdapterOptions>(), asked);
+        while !found.done {
+            wait();
+        }
+        println("adapter: status {}, found {}", found.status, found.adapter != null::<sys::WGPUAdapterImpl>());
+
+        let mut info = sys::WGPUAdapterInfo::init();
+        sys::wgpuAdapterGetInfo(found.adapter, &mut info as *sys::WGPUAdapterInfo);
+        println("backend {}, device `{}`", info.backendType, text(info.device));
+        sys::wgpuAdapterInfoFreeMembers(info);
+
+        found.done = false;
+        let asked = sys::WGPURequestDeviceCallbackInfo {
+            mode: wgpu::CallbackMode::AllowSpontaneous as i32,
+            callback: on_device,
+            userdata1: &mut found as *Found as *u8,
+            ..sys::WGPURequestDeviceCallbackInfo::init()
+        };
+        sys::wgpuAdapterRequestDevice(found.adapter, null::<sys::WGPUDeviceDescriptor>(), asked);
+        while !found.done {
+            wait();
+        }
+        println("device: status {}, found {}", found.status, found.device != null::<sys::WGPUDeviceImpl>());
+
+        let mut limits = sys::WGPULimits::init();
+        let status = sys::wgpuDeviceGetLimits(found.device, &mut limits as *sys::WGPULimits);
+        println("limits: status {}, {} bind groups, textures up to {}", status, limits.maxBindGroups, limits.maxTextureDimension2D);
+
+        let queue = sys::wgpuDeviceGetQueue(found.device);
+        let descriptor = sys::WGPUBufferDescriptor { size: 256, usage: wgpu::BUFFER_USAGE_VERTEX | wgpu::BUFFER_USAGE_COPY_DST, ..sys::WGPUBufferDescriptor::init() };
+        let buffer = sys::wgpuDeviceCreateBuffer(found.device, &descriptor as *sys::WGPUBufferDescriptor);
+        println("buffer of {} bytes", sys::wgpuBufferGetSize(buffer));
+
+        sys::wgpuBufferRelease(buffer);
+        sys::wgpuQueueRelease(queue);
+        sys::wgpuDeviceRelease(found.device);
+        sys::wgpuAdapterRelease(found.adapter);
+        sys::wgpuInstanceRelease(instance);
+    }
+    println("done");
+}

@@ -189,6 +189,25 @@ fn offline_and_locked_builds_say_what_is_missing() {
 }
 
 #[test]
+fn a_git_dev_dependency_is_fetched_and_pinned_too() {
+    let scratch = Scratch::new("dev");
+    let repo = scratch.repo("greet", "", "hi");
+    let root = scratch.base.join("app");
+    write(
+        &root.join("ebe.toml"),
+        &format!("[package]\nname = \"app\"\n\n[dev-dependencies]\ngreet = {{ git = \"{}\", tag = \"v1\" }}\n", repo.url()),
+    );
+    write(&root.join("src/main.ebe"), "fn main() {\n    println(\"app\");\n}\n");
+    let project = Project { root, home: scratch.home() };
+    let out = project.ebe(&["fetch"]);
+    assert!(out.status.success() && text(&out).contains("Fetched greet"), "{}", text(&out));
+    assert!(project.lock().contains(&git(&repo.work, &["rev-parse", "HEAD"])), "{}", project.lock());
+    // found where the lock file says, with nothing to complain about
+    let out = project.ebe(&["check"]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
 fn a_dependency_that_is_not_fetched_is_an_error_in_the_manifest() {
     let scratch = Scratch::new("unfetched");
     let repo = scratch.repo("greet", "", "hi");

@@ -1,0 +1,179 @@
+// Mip chains: each level half the one before, filtered 2 by 2 as the picture's kind asks.
+
+/// How [mip_chain] filters a picture's levels.
+#[copy]
+pub enum MipKind {
+    /// Each channel averaged as it is: linear data.
+    Linear,
+    /// sRGB colour averaged in linear light, weighted by alpha so transparent texels leave no
+    /// dark fringes; alpha averaged plainly.
+    Srgb,
+    /// A tangent-space normal map: the vectors decoded, averaged and made unit length again.
+    Normal,
+    /// An alpha-tested sRGB picture whose alpha test passes at the cut-off given: colour as
+    /// [MipKind::Srgb], and each level's alpha scaled so as many texels pass as in the first.
+    /// Plain averages thin hair and leaves out with distance until the test drops them.
+    Coverage(f32),
+}
+
+/// One level of a mip chain.
+pub struct Level {
+    /// Its texels across.
+    pub width: u32,
+    /// Its texels down.
+    pub height: u32,
+    /// Its RGBA texels, rows from the top.
+    pub rgba: Vec<u8>,
+}
+
+fn srgb_to_linear(value: u8) -> f32 {
+    let c = value as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb(value: f32) -> u8 {
+    let c = value.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0 + 0.5) as u8
+}
+
+fn unit(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+// a normal map's texel as a unit vector's bytes
+fn normal_bytes(x: f32, y: f32, z: f32) -> [u8; 4] {
+    let length = (x * x + y * y + z * z).sqrt();
+    let (x, y, z) = if length > 1.0e-6 { (x / length, y / length, z / length) } else { (0.0, 0.0, 1.0) };
+    [unit(x * 0.5 + 0.5), unit(y * 0.5 + 0.5), unit(z * 0.5 + 0.5), 255]
+}
+
+fn normal_of(byte: u8) -> f32 {
+    byte as f32 / 127.5 - 1.0
+}
+
+// the share of `alpha` that passes `cutoff` when scaled by `scale`
+fn coverage(alpha: [f32], scale: f32, cutoff: f32) -> f32 {
+    let mut passed = 0usize;
+    for a in alpha.iter() {
+        if (*a * scale).min(1.0) >= cutoff {
+            passed += 1;
+        }
+    }
+    passed as f32 / alpha.len().max(1) as f32
+}
+
+/// The levels of the picture `rgba`, `width` by `height`, from the picture itself down to 1
+/// by 1, each half the size of the one before (rounded down, at least 1), filtered as
+/// `kind` asks. The first level is the picture (its normals made unit length, for
+/// [MipKind::Normal]).
+pub fn mip_chain(width: u32, height: u32, rgba: [u8], kind: MipKind) -> Vec<Level> {
+    let (mut w, mut h) = (width.max(1) as usize, height.max(1) as usize);
+    let n = w * h;
+    // the current level as floats: linear (premultiplied, for sRGB kinds) colour and alpha
+    let mut color: Vec<f32> = Vec::with_capacity(n * 3);
+    let mut alpha: Vec<f32> = Vec::with_capacity(n);
+    let mut first: Vec<u8> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let (r, g, b, a) = (rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]);
+        let alpha_value = a as f32 / 255.0;
+        match kind {
+            MipKind::Linear => {
+                color.push(r as f32 / 255.0);
+                color.push(g as f32 / 255.0);
+                color.push(b as f32 / 255.0);
+                first.extend_from_slice([r, g, b, a].as_slice());
+            }
+            MipKind::Normal => {
+                let bytes = normal_bytes(normal_of(r), normal_of(g), normal_of(b));
+                color.push(normal_of(bytes[0]));
+                color.push(normal_of(bytes[1]));
+                color.push(normal_of(bytes[2]));
+                first.extend_from_slice(bytes.as_slice());
+            }
+            MipKind::Srgb | MipKind::Coverage(_) => {
+                color.push(srgb_to_linear(r) * alpha_value);
+                color.push(srgb_to_linear(g) * alpha_value);
+                color.push(srgb_to_linear(b) * alpha_value);
+                first.extend_from_slice([r, g, b, a].as_slice());
+            }
+        }
+        alpha.push(alpha_value);
+    }
+    let target = match kind {
+        MipKind::Coverage(cutoff) => coverage(alpha.as_slice(), 1.0, cutoff),
+        _ => 0.0,
+    };
+    let mut levels: Vec<Level> = Vec::new();
+    levels.push(Level { width: w as u32, height: h as u32, rgba: first });
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next_color: Vec<f32> = Vec::with_capacity(nw * nh * 3);
+        let mut next_alpha: Vec<f32> = Vec::with_capacity(nw * nh);
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum: [f32; 4] = [0.0; 4];
+                for d in 0..4 {
+                    let sx = (x * 2 + d % 2).min(w - 1);
+                    let sy = (y * 2 + d / 2).min(h - 1);
+                    let i = sy * w + sx;
+                    sum[0] += color[i * 3];
+                    sum[1] += color[i * 3 + 1];
+                    sum[2] += color[i * 3 + 2];
+                    sum[3] += alpha[i];
+                }
+                next_color.push(sum[0] / 4.0);
+                next_color.push(sum[1] / 4.0);
+                next_color.push(sum[2] / 4.0);
+                next_alpha.push(sum[3] / 4.0);
+            }
+        }
+        // the alpha scale that keeps the first level's coverage (coverage grows with it)
+        let mut scale: f32 = 1.0;
+        match kind {
+            MipKind::Coverage(cutoff) => {
+                if coverage(next_alpha.as_slice(), 1.0, cutoff) < target {
+                    let (mut lo, mut hi): (f32, f32) = (1.0, 16.0);
+                    for _ in 0..24 {
+                        let mid = 0.5 * (lo + hi);
+                        if coverage(next_alpha.as_slice(), mid, cutoff) < target {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    scale = hi;
+                }
+            }
+            _ => {}
+        }
+        let mut bytes: Vec<u8> = Vec::with_capacity(nw * nh * 4);
+        for i in 0..nw * nh {
+            let (r, g, b, a) = (next_color[i * 3], next_color[i * 3 + 1], next_color[i * 3 + 2], next_alpha[i]);
+            match kind {
+                MipKind::Linear => bytes.extend_from_slice([unit(r), unit(g), unit(b), unit(a)].as_slice()),
+                MipKind::Normal => {
+                    let texel = normal_bytes(r, g, b);
+                    bytes.extend_from_slice(texel.as_slice());
+                    // the next level averages the unit vectors of this one
+                    next_color[i * 3] = normal_of(texel[0]);
+                    next_color[i * 3 + 1] = normal_of(texel[1]);
+                    next_color[i * 3 + 2] = normal_of(texel[2]);
+                }
+                MipKind::Srgb | MipKind::Coverage(_) => {
+                    if a > 1.0e-5 {
+                        bytes.extend_from_slice([linear_to_srgb(r / a), linear_to_srgb(g / a), linear_to_srgb(b / a), unit(a * scale)].as_slice());
+                    } else {
+                        bytes.extend_from_slice([0u8, 0, 0, 0].as_slice());
+                    }
+                }
+            }
+        }
+        levels.push(Level { width: nw as u32, height: nh as u32, rgba: bytes });
+        color = next_color;
+        alpha = next_alpha;
+        w = nw;
+        h = nh;
+    }
+    levels
+}

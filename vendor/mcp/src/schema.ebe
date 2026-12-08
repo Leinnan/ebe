@@ -1,0 +1,160 @@
+// JSON Schemas made from `#[reflect]` types, for tools' arguments: what a value of the type
+// looks like as `core::json` writes and reads it.
+
+use core::reflect::{Attr, Field, Kind, TypeInfo, VariantKind};
+
+/// How deep a type's description is followed: a type that holds itself stops there.
+const MAX_DEPTH: usize = 24;
+
+/// The JSON Schema of a `#[reflect]` type: a struct is an object of its fields, with their
+/// `///` comments as descriptions and every field but an `Option` required.
+pub fn schema_of<T>() -> Json {
+    schema(type_info::<T>())
+}
+
+/// The JSON Schema of a type known by its description.
+pub fn schema(info: &TypeInfo) -> Json {
+    let mut out = describe(info, 0);
+    if !info.doc.is_empty() && out.get("description").is_none() {
+        out.set("description", Json::str(info.doc.trim()));
+    }
+    out
+}
+
+/// The schema of a tool that takes no arguments: an object with no properties.
+pub fn no_arguments() -> Json {
+    Json::object().with("type", Json::str("object")).with("properties", Json::object())
+}
+
+/// An object schema with `properties` (a JSON object of property schemas) and the names in
+/// `required`: for writing a tool's arguments by hand.
+pub fn object_schema(properties: Json, required: [str]) -> Json {
+    let mut names = Json::array();
+    for r in required {
+        names = names.push(Json::str(r));
+    }
+    let out = Json::object().with("type", Json::str("object")).with("properties", properties);
+    if required.is_empty() { out } else { out.with("required", names) }
+}
+
+/// A property's schema: `type` (`string`, `integer`, `number`, `boolean`, ...) and its
+/// description.
+pub fn property(kind: str, description: str) -> Json {
+    let out = Json::object().with("type", Json::str(kind));
+    if description.is_empty() { out } else { out.with("description", Json::str(description)) }
+}
+
+fn of_type(kind: str) -> Json {
+    Json::object().with("type", Json::str(kind))
+}
+
+fn renamed(name: str, attrs: [Attr]) -> str {
+    for attr in attrs {
+        if attr.name == "json" {
+            match attr.get("rename") {
+                Some(other) => return other,
+                None => {}
+            }
+        }
+    }
+    name
+}
+
+fn with_doc(schema: Json, doc: str) -> Json {
+    let text = doc.trim();
+    if text.is_empty() { schema } else { schema.with("description", Json::str(text)) }
+}
+
+fn is_option(info: &TypeInfo) -> bool {
+    match info.kind {
+        Kind::Option => true,
+        _ => false,
+    }
+}
+
+/// The object of a struct's or a record variant's fields.
+fn fields_object(fields: [Field], depth: usize) -> Json {
+    let mut properties = Json::object();
+    let mut required = Json::array();
+    for f in fields {
+        let name = renamed(f.name, f.attrs);
+        properties.set(name, with_doc(describe(f.ty, depth + 1), f.doc));
+        if !is_option(f.ty) {
+            required = required.push(Json::str(name));
+        }
+    }
+    let out = of_type("object").with("properties", properties);
+    if required.len() == 0 { out } else { out.with("required", required) }
+}
+
+/// The array of a tuple's fields, in order.
+fn fields_array(fields: [Field], depth: usize) -> Json {
+    let mut items = Json::array();
+    for f in fields {
+        items = items.push(describe(f.ty, depth + 1));
+    }
+    of_type("array").with("prefixItems", items).with("minItems", Json::num(fields.len() as f64)).with("maxItems", Json::num(fields.len() as f64))
+}
+
+fn describe(info: &TypeInfo, depth: usize) -> Json {
+    if depth > MAX_DEPTH {
+        return Json::object();
+    }
+    match info.kind {
+        Kind::Bool => of_type("boolean"),
+        Kind::Int => of_type("integer"),
+        Kind::Uint => of_type("integer").with("minimum", Json::num(0.0)),
+        Kind::Float => of_type("number"),
+        Kind::Char => of_type("string").with("minLength", Json::num(1.0)).with("maxLength", Json::num(1.0)),
+        Kind::Str => of_type("string"),
+        Kind::String => of_type("string"),
+        Kind::Unit => of_type("null"),
+        Kind::Struct => with_doc(fields_object(info.fields, depth), info.doc),
+        Kind::Tuple => fields_array(info.fields, depth),
+        Kind::Option => describe(info.args[0], depth + 1),
+        Kind::List => of_type("array").with("items", describe(info.args[0], depth + 1)),
+        Kind::Slice => of_type("array").with("items", describe(info.args[0], depth + 1)),
+        Kind::Array => of_type("array").with("items", describe(info.args[0], depth + 1)).with("minItems", Json::num(info.len as f64)).with("maxItems", Json::num(info.len as f64)),
+        Kind::Map => of_type("object").with("additionalProperties", describe(info.args[1], depth + 1)),
+        Kind::Ref => describe(info.args[0], depth + 1),
+        Kind::Enum => describe_enum(info, depth),
+        _ => Json::object(),
+    }
+}
+
+/// An enum as `core::json` writes it: a variant without fields is its name, and one with
+/// fields an object with its name as the only member.
+fn describe_enum(info: &TypeInfo, depth: usize) -> Json {
+    let mut all_unit = true;
+    for v in info.variants {
+        match v.kind {
+            VariantKind::Unit => {}
+            _ => all_unit = false,
+        }
+    }
+    if all_unit {
+        let mut names = Json::array();
+        for v in info.variants {
+            names = names.push(Json::str(renamed(v.name, v.attrs)));
+        }
+        return with_doc(of_type("string").with("enum", names), info.doc);
+    }
+    let mut choices = Json::array();
+    for v in info.variants {
+        let name = renamed(v.name, v.attrs);
+        let choice = match v.kind {
+            VariantKind::Unit => Json::object().with("const", Json::str(name)),
+            VariantKind::Tuple => {
+                let inner = if v.fields.len() == 1 { describe(v.fields[0].ty, depth + 1) } else { fields_array(v.fields, depth) };
+                let one = Json::array().push(Json::str(name));
+                of_type("object").with("properties", Json::object().with(name, inner)).with("required", one).with("additionalProperties", Json::Bool(false))
+            }
+            VariantKind::Record => {
+                let one = Json::array().push(Json::str(name));
+                of_type("object").with("properties", Json::object().with(name, fields_object(v.fields, depth))).with("required", one).with("additionalProperties", Json::Bool(false))
+            }
+        };
+        choices = choices.push(with_doc(choice, v.doc));
+    }
+    with_doc(Json::object().with("oneOf", choices), info.doc)
+}

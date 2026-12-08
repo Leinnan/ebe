@@ -1,0 +1,926 @@
+//! Scoped, deduplicated asset cache with bulk unloading, background async decoding, and
+//! desktop hot-reloading (MonoGame `ContentManager` parity).
+//!
+//! ```ebe no_run
+//! # use ebegine::app::{App, AppDesc};
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! let mut level = AssetCache::new(Source::resources());
+//! let hero = level.texture(app.gpu(), "assets/hero.png", &TextureOptions::sprite())?;
+//! // Second load of the same path & options returns the cached handle with zero I/O:
+//! let hero2 = level.texture(app.gpu(), "assets/hero.png", &TextureOptions::sprite())?;
+//! assert(hero == hero2);
+//! // Unloading a level frees every texture, image and buffer loaded in this scope at once:
+//! level.unload_all();
+//! ```
+
+use core::fs;
+use core::sync::{Receiver, Sender, channel};
+use core::thread::Pool;
+use core::time::SystemTime;
+use ebegine::gpu::{Gpu, Texture};
+use ebegine::kit::PackedAtlas;
+use ebegine::shader::Library;
+use gfx_core::Image;
+use gltf::Document;
+
+/// A lightweight generational handle to a cached [gpu::Texture].
+#[copy]
+pub struct TextureHandle {
+    index: u32,
+    gen: u32,
+}
+
+impl Eq for TextureHandle {
+    fn eq(&self, other: &TextureHandle) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+/// A lightweight generational handle to a cached [gfx_core::Image].
+#[copy]
+pub struct ImageHandle {
+    index: u32,
+    gen: u32,
+}
+
+impl Eq for ImageHandle {
+    fn eq(&self, other: &ImageHandle) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+/// A lightweight generational handle to cached raw bytes.
+#[copy]
+pub struct BytesHandle {
+    index: u32,
+    gen: u32,
+}
+
+impl Eq for BytesHandle {
+    fn eq(&self, other: &BytesHandle) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+/// A lightweight generational handle to cached UTF-8 text.
+#[copy]
+pub struct TextHandle {
+    index: u32,
+    gen: u32,
+}
+
+impl Eq for TextHandle {
+    fn eq(&self, other: &TextHandle) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+/// A lightweight generational handle to a cached [PackedAtlas].
+#[copy]
+pub struct AtlasHandle {
+    index: u32,
+    gen: u32,
+}
+
+impl Eq for AtlasHandle {
+    fn eq(&self, other: &AtlasHandle) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+/// A lightweight generational handle to a cached glTF [Document].
+#[copy]
+pub struct GltfHandle {
+    index: u32,
+    gen: u32,
+}
+
+impl Eq for GltfHandle {
+    fn eq(&self, other: &GltfHandle) -> bool {
+        self.index == other.index && self.gen == other.gen
+    }
+}
+
+/// Lifecycle state of an asset requested asynchronously.
+pub enum LoadState {
+    /// Decoding in the background; call [AssetCache::poll] each frame.
+    Pending,
+    /// Uploaded and ready to borrow.
+    Ready,
+    /// Decoding or reading failed.
+    Failed(String),
+    /// The handle was unloaded or is stale.
+    Unloaded,
+}
+
+/// An asset that changed on disk and was reloaded in-place by [AssetCache::watch_changes].
+pub enum Reloaded {
+    /// A texture was re-decoded and re-uploaded under the same [TextureHandle].
+    Texture(TextureHandle, String),
+    /// A byte buffer was re-read under the same [BytesHandle].
+    Bytes(BytesHandle, String),
+    /// A text file was re-read under the same [TextHandle].
+    Text(TextHandle, String),
+    /// A packed sprite atlas was re-parsed under the same [AtlasHandle].
+    Atlas(AtlasHandle, String),
+}
+
+enum DecodedPayload {
+    Rgba { width: u32, height: u32, pixels: Vec<u8> },
+    Ktx2(Vec<u8>),
+    Err(String),
+}
+
+struct AsyncTextureResult {
+    index: u32,
+    gen: u32,
+    name: String,
+    options: TextureOptions,
+    payload: DecodedPayload,
+}
+
+struct TextureSlot {
+    gen: u32,
+    key: String,
+    name: String,
+    options: TextureOptions,
+    path: Option<String>,
+    stamp: Option<SystemTime>,
+    texture: Option<Texture>,
+    pending: bool,
+    failed: Option<String>,
+}
+
+/// An image decoded off the main thread, for [AssetCache::poll] to file.
+struct AsyncImageResult {
+    index: u32,
+    gen: u32,
+    decoded: Result<Image, String>,
+}
+
+struct ImageSlot {
+    gen: u32,
+    name: String,
+    image: Option<Image>,
+    pending: bool,
+    failed: Option<String>,
+}
+
+struct BytesSlot {
+    gen: u32,
+    name: String,
+    path: Option<String>,
+    stamp: Option<SystemTime>,
+    data: Option<Vec<u8>>,
+}
+
+struct TextSlot {
+    gen: u32,
+    name: String,
+    path: Option<String>,
+    stamp: Option<SystemTime>,
+    data: Option<String>,
+}
+
+struct AtlasSlot {
+    gen: u32,
+    name: String,
+    path: Option<String>,
+    stamp: Option<SystemTime>,
+    atlas: Option<PackedAtlas>,
+}
+
+struct GltfSlot {
+    gen: u32,
+    name: String,
+    document: Option<Document>,
+}
+
+/// A scoped, deduplicating cache over a [Source]: caches loaded assets by key, supports
+/// bulk scoped unloading ([AssetCache::unload_all]), background async decoding
+/// ([AssetCache::load_texture_async], [AssetCache::load_image_async] and [AssetCache::poll]),
+/// and desktop hot-reloading
+/// ([AssetCache::watch_changes]).
+pub struct AssetCache {
+    source: Source,
+    textures: Vec<TextureSlot>,
+    texture_keys: Map<String, u32>,
+    images: Vec<ImageSlot>,
+    image_keys: Map<String, u32>,
+    bytes_slots: Vec<BytesSlot>,
+    bytes_keys: Map<String, u32>,
+    text_slots: Vec<TextSlot>,
+    text_keys: Map<String, u32>,
+    atlases: Vec<AtlasSlot>,
+    atlas_keys: Map<String, u32>,
+    gltfs: Vec<GltfSlot>,
+    gltf_keys: Map<String, u32>,
+    pool: Option<Pool>,
+    tx: Sender<AsyncTextureResult>,
+    rx: Receiver<AsyncTextureResult>,
+    image_tx: Sender<AsyncImageResult>,
+    image_rx: Receiver<AsyncImageResult>,
+    pending: usize,
+    total_async: usize,
+    /// Seconds between filesystem mtime checks in [AssetCache::watch_changes].
+    pub watch_interval: f32,
+    watch_wait: f32,
+}
+
+fn texture_cache_key(name: str, opts: &TextureOptions) -> String {
+    format("{}|{}|{}|{}|{}|{}", name, if opts.srgb { 1 } else { 0 }, if opts.mips { 1 } else { 0 }, if opts.premultiply { 1 } else { 0 }, opts.max_size, opts.bleed)
+}
+
+fn file_stamp(path: &Option<String>) -> Option<SystemTime> {
+    match path {
+        Some(p) => match fs::metadata(p.as_str()) {
+            Ok(m) => Some(m.modified()),
+            Err(_) => None,
+        },
+        None => None,
+    }
+}
+
+impl AssetCache {
+    /// A new cache reading files from `source`. Create separate caches for global assets and
+    /// per-level assets so [AssetCache::unload_all] frees a level in one call.
+    pub fn new(source: Source) -> AssetCache {
+        let (tx, rx) = channel::<AsyncTextureResult>();
+        let (image_tx, image_rx) = channel::<AsyncImageResult>();
+        AssetCache {
+            source,
+            textures: Vec::new(),
+            texture_keys: Map::new(),
+            images: Vec::new(),
+            image_keys: Map::new(),
+            bytes_slots: Vec::new(),
+            bytes_keys: Map::new(),
+            text_slots: Vec::new(),
+            text_keys: Map::new(),
+            atlases: Vec::new(),
+            atlas_keys: Map::new(),
+            gltfs: Vec::new(),
+            gltf_keys: Map::new(),
+            pool: None,
+            tx,
+            rx,
+            image_tx,
+            image_rx,
+            pending: 0,
+            total_async: 0,
+            watch_interval: 0.5,
+            watch_wait: 0.0,
+        }
+    }
+
+    /// A cache reading from [Source::resources].
+    pub fn resources() -> AssetCache {
+        AssetCache::new(Source::resources())
+    }
+
+    /// The underlying [Source].
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Mutable access to the underlying [Source] (e.g. to mount an extra `.pak`).
+    pub fn source_mut(&mut self) -> &mut Source {
+        &mut self.source
+    }
+
+    /// Loads `name` as a GPU [gpu::Texture] using `options`, or returns the cached handle if
+    /// already loaded in this cache.
+    pub fn texture(&mut self, gpu: &Gpu, name: str, options: &TextureOptions) -> Result<TextureHandle, Error> {
+        let key = texture_cache_key(name, options);
+        if let Some(idx) = self.texture_keys.get(&key) {
+            let i = *idx as usize;
+            if self.textures[i].texture.is_some() {
+                return Ok(TextureHandle { index: *idx, gen: self.textures[i].gen });
+            }
+        }
+        let tex = self.source.texture_with(gpu, name, options)?;
+        let path = self.source.path_of(name);
+        let stamp = file_stamp(&path);
+        let idx = self.alloc_texture_slot(key.clone(), String::from(name), *options, path, stamp, Some(tex), false);
+        self.texture_keys.insert(key, idx);
+        Ok(TextureHandle { index: idx, gen: self.textures[idx as usize].gen })
+    }
+
+    /// Queues `name` to be read and decoded off the main thread; call [AssetCache::poll]
+    /// each frame to upload ready textures to the GPU. Duplicate requests return the same
+    /// handle.
+    pub fn load_texture_async(&mut self, name: str, options: &TextureOptions) -> TextureHandle {
+        let key = texture_cache_key(name, options);
+        if let Some(idx) = self.texture_keys.get(&key) {
+            let i = *idx as usize;
+            if self.textures[i].texture.is_some() || self.textures[i].pending {
+                return TextureHandle { index: *idx, gen: self.textures[i].gen };
+            }
+        }
+        let path = self.source.path_of(name);
+        let stamp = file_stamp(&path);
+        let idx = self.alloc_texture_slot(key.clone(), String::from(name), *options, path, stamp, None, true);
+        let gen = self.textures[idx as usize].gen;
+        self.texture_keys.insert(key, idx);
+        self.pending += 1;
+        self.total_async += 1;
+
+        let raw_result = self.source.bytes(name);
+        let sender = self.tx.clone();
+        let name_owned = String::from(name);
+        let opts = *options;
+        self.dispatch_texture_decode(idx, gen, name_owned, opts, raw_result, sender);
+        TextureHandle { index: idx, gen }
+    }
+
+    #[cfg(not(arch = "wasm32"))]
+    fn dispatch_texture_decode(&mut self, idx: u32, gen: u32, name: String, opts: TextureOptions, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncTextureResult>) {
+        if self.pool.is_none() {
+            self.pool = Some(Pool::new(2));
+        }
+        if let Some(pool) = &self.pool {
+            pool.run_with((raw_result, name, sender), |work: (Result<Vec<u8>, Error>, String, Sender<AsyncTextureResult>)| {
+                let (raw_result, name, sender) = work;
+                let payload = decode_texture_payload(raw_result, opts);
+                let _ = sender.send(AsyncTextureResult { index: idx, gen, name, options: opts, payload });
+            });
+        }
+    }
+
+    #[cfg(arch = "wasm32")]
+    fn dispatch_texture_decode(&mut self, idx: u32, gen: u32, name: String, opts: TextureOptions, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncTextureResult>) {
+        let payload = decode_texture_payload(raw_result, opts);
+        let _ = sender.send(AsyncTextureResult { index: idx, gen, name, options: opts, payload });
+    }
+
+    /// Uploads up to `max_uploads` (0 for unlimited) asynchronously decoded textures onto
+    /// `gpu`, and files every image decoded in the background ([AssetCache::load_image_async]),
+    /// which `max_uploads` does not count. Returns how many loads completed this call.
+    pub fn poll(&mut self, gpu: &Gpu, max_uploads: usize) -> usize {
+        let images = self.poll_images();
+        let mut done = 0usize;
+        while max_uploads == 0 || done < max_uploads {
+            let item = match self.rx.try_recv() {
+                Some(item) => item,
+                None => break,
+            };
+            let AsyncTextureResult { index, gen, name, options, payload } = item;
+            let i = index as usize;
+            if i >= self.textures.len() || self.textures[i].gen != gen {
+                // slot was unloaded while decoding
+                continue;
+            }
+            if self.textures[i].pending {
+                self.textures[i].pending = false;
+                if self.pending > 0 {
+                    self.pending -= 1;
+                }
+            }
+            match payload {
+                DecodedPayload::Rgba { width, height, pixels } => {
+                    let img = Image::from_rgba(width as i32, height as i32, pixels);
+                    let tex = texture_from_image(gpu, name.as_str(), &img, options.srgb, options.mips);
+                    self.textures[i].texture = Some(tex);
+                    self.textures[i].failed = None;
+                }
+                DecodedPayload::Ktx2(bytes) => match texture_from_ktx2(gpu, name.as_str(), bytes.as_slice(), options.srgb) {
+                    Ok(tex) => {
+                        self.textures[i].texture = Some(tex);
+                        self.textures[i].failed = None;
+                    }
+                    Err(why) => {
+                        self.textures[i].failed = Some(why);
+                    }
+                },
+                DecodedPayload::Err(why) => {
+                    self.textures[i].failed = Some(why);
+                }
+            }
+            done += 1;
+        }
+        done + images
+    }
+
+    /// Files the images decoded in the background since the last call, without a GPU (which
+    /// [AssetCache::poll] also does). Returns how many it filed.
+    pub fn poll_images(&mut self) -> usize {
+        let mut done = 0usize;
+        loop {
+            let item = match self.image_rx.try_recv() {
+                Some(item) => item,
+                None => break,
+            };
+            let AsyncImageResult { index, gen, decoded } = item;
+            let i = index as usize;
+            // unloaded while decoding, or loaded synchronously in the meantime
+            if i >= self.images.len() || self.images[i].gen != gen || !self.images[i].pending {
+                continue;
+            }
+            self.images[i].pending = false;
+            if self.pending > 0 {
+                self.pending -= 1;
+            }
+            match decoded {
+                Ok(image) => {
+                    self.images[i].image = Some(image);
+                    self.images[i].failed = None;
+                }
+                Err(why) => {
+                    self.images[i].failed = Some(why);
+                }
+            }
+            done += 1;
+        }
+        done
+    }
+
+    /// How many async loads (textures and images) have not finished yet.
+    pub fn pending_count(&self) -> usize {
+        self.pending
+    }
+
+    /// Fraction (0.0..=1.0) of queued async loads that have finished (`1.0` when idle).
+    pub fn progress(&self) -> f32 {
+        if self.total_async == 0 || self.pending == 0 {
+            return 1.0;
+        }
+        let done = if self.total_async > self.pending { self.total_async - self.pending } else { 0 };
+        (done as f32 / self.total_async as f32).clamp(0.0, 1.0)
+    }
+
+    /// Current [LoadState] of an async or cached texture handle.
+    pub fn texture_state(&self, handle: TextureHandle) -> LoadState {
+        let i = handle.index as usize;
+        if i >= self.textures.len() || self.textures[i].gen != handle.gen {
+            return LoadState::Unloaded;
+        }
+        let slot = &self.textures[i];
+        if slot.pending {
+            LoadState::Pending
+        } else if slot.texture.is_some() {
+            LoadState::Ready
+        } else if let Some(msg) = &slot.failed {
+            LoadState::Failed(msg.clone())
+        } else {
+            LoadState::Unloaded
+        }
+    }
+
+    /// Borrows a cached [gpu::Texture] if still loaded and ready.
+    pub fn get_texture(&self, handle: TextureHandle) -> Option<&Texture> {
+        let i = handle.index as usize;
+        if i >= self.textures.len() || self.textures[i].gen != handle.gen {
+            return None;
+        }
+        match &self.textures[i].texture {
+            Some(t) => Some(t),
+            None => None,
+        }
+    }
+
+    /// Unloads one texture from the cache, invalidating its handle.
+    pub fn unload_texture(&mut self, handle: TextureHandle) {
+        let i = handle.index as usize;
+        if i >= self.textures.len() || self.textures[i].gen != handle.gen {
+            return;
+        }
+        let key = self.textures[i].key.clone();
+        let _ = self.texture_keys.remove(&key);
+        if self.textures[i].pending && self.pending > 0 {
+            self.pending -= 1;
+        }
+        self.textures[i].texture = None;
+        self.textures[i].pending = false;
+        self.textures[i].failed = None;
+        self.textures[i].gen += 1;
+    }
+
+    /// Unloads one image from the cache, invalidating its handle: its pixels are freed, and
+    /// one still decoding in the background is dropped when it is done.
+    pub fn unload_image(&mut self, handle: ImageHandle) {
+        let i = handle.index as usize;
+        if i >= self.images.len() || self.images[i].gen != handle.gen {
+            return;
+        }
+        let name = self.images[i].name.clone();
+        let _ = self.image_keys.remove(&name);
+        if self.images[i].pending && self.pending > 0 {
+            self.pending -= 1;
+        }
+        self.images[i].image = None;
+        self.images[i].pending = false;
+        self.images[i].failed = None;
+        self.images[i].gen += 1;
+    }
+
+    /// Loads `name` as an [gfx_core::Image] in memory, or returns the cached handle. An image
+    /// still decoding in the background ([AssetCache::load_image_async]) is decoded now
+    /// under the handle it has.
+    pub fn image(&mut self, name: str) -> Result<ImageHandle, Error> {
+        let key = String::from(name);
+        if let Some(idx) = self.image_keys.get(&key) {
+            let i = *idx as usize;
+            if self.images[i].image.is_some() {
+                return Ok(ImageHandle { index: *idx, gen: self.images[i].gen });
+            }
+            if self.images[i].pending {
+                let img = self.source.image(name)?;
+                self.images[i].pending = false;
+                if self.pending > 0 {
+                    self.pending -= 1;
+                }
+                self.images[i].image = Some(img);
+                return Ok(ImageHandle { index: *idx, gen: self.images[i].gen });
+            }
+        }
+        let img = self.source.image(name)?;
+        let idx = self.images.len() as u32;
+        self.images.push(ImageSlot { gen: 1, name: key.clone(), image: Some(img), pending: false, failed: None });
+        self.image_keys.insert(key, idx);
+        Ok(ImageHandle { index: idx, gen: 1 })
+    }
+
+    /// Queues `name` to be read now and decoded into an [gfx_core::Image] off the main
+    /// thread, on the workers that decode textures; [AssetCache::poll] (or
+    /// [AssetCache::poll_images]) files it, after which [AssetCache::get_image] has it.
+    /// A request for an image loaded or on its way returns the same handle. In a browser
+    /// it is decoded at once.
+    ///
+    /// ```ebe no_run
+    /// # let mut cache = AssetCache::resources();
+    /// let ice = cache.load_image_async("assets/ice.png");
+    /// // each frame
+    /// cache.poll_images();
+    /// if let Some(image) = cache.get_image(ice) {
+    ///     println("{} by {}", image.width, image.height);
+    /// }
+    /// ```
+    pub fn load_image_async(&mut self, name: str) -> ImageHandle {
+        let key = String::from(name);
+        if let Some(idx) = self.image_keys.get(&key) {
+            let i = *idx as usize;
+            if self.images[i].image.is_some() || self.images[i].pending {
+                return ImageHandle { index: *idx, gen: self.images[i].gen };
+            }
+        }
+        let idx = self.images.len() as u32;
+        self.images.push(ImageSlot { gen: 1, name: key.clone(), image: None, pending: true, failed: None });
+        self.image_keys.insert(key, idx);
+        self.pending += 1;
+        self.total_async += 1;
+        let raw_result = self.source.bytes(name);
+        let sender = self.image_tx.clone();
+        self.dispatch_image_decode(idx, 1, String::from(name), raw_result, sender);
+        ImageHandle { index: idx, gen: 1 }
+    }
+
+    #[cfg(not(arch = "wasm32"))]
+    fn dispatch_image_decode(&mut self, idx: u32, gen: u32, name: String, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncImageResult>) {
+        if self.pool.is_none() {
+            self.pool = Some(Pool::new(2));
+        }
+        if let Some(pool) = &self.pool {
+            pool.run_with((raw_result, name, sender), |work: (Result<Vec<u8>, Error>, String, Sender<AsyncImageResult>)| {
+                let (raw_result, name, sender) = work;
+                let decoded = decode_image_payload(raw_result, name.as_str());
+                let _ = sender.send(AsyncImageResult { index: idx, gen, decoded });
+            });
+        }
+    }
+
+    #[cfg(arch = "wasm32")]
+    fn dispatch_image_decode(&mut self, idx: u32, gen: u32, name: String, raw_result: Result<Vec<u8>, Error>, sender: Sender<AsyncImageResult>) {
+        let decoded = decode_image_payload(raw_result, name.as_str());
+        let _ = sender.send(AsyncImageResult { index: idx, gen, decoded });
+    }
+
+    /// Current [LoadState] of an image handle, loaded now or in the background.
+    pub fn image_state(&self, handle: ImageHandle) -> LoadState {
+        let i = handle.index as usize;
+        if i >= self.images.len() || self.images[i].gen != handle.gen {
+            return LoadState::Unloaded;
+        }
+        let slot = &self.images[i];
+        if slot.pending {
+            LoadState::Pending
+        } else if slot.image.is_some() {
+            LoadState::Ready
+        } else if let Some(msg) = &slot.failed {
+            LoadState::Failed(msg.clone())
+        } else {
+            LoadState::Unloaded
+        }
+    }
+
+    /// Borrows a cached [gfx_core::Image]: `None` while it is still decoding, after it
+    /// failed, or once it was unloaded.
+    pub fn get_image(&self, handle: ImageHandle) -> Option<&Image> {
+        let i = handle.index as usize;
+        if i >= self.images.len() || self.images[i].gen != handle.gen {
+            return None;
+        }
+        match &self.images[i].image {
+            Some(img) => Some(img),
+            None => None,
+        }
+    }
+
+    /// Loads `name` as raw bytes, or returns the cached handle.
+    pub fn bytes(&mut self, name: str) -> Result<BytesHandle, Error> {
+        let key = String::from(name);
+        if let Some(idx) = self.bytes_keys.get(&key) {
+            let i = *idx as usize;
+            if self.bytes_slots[i].data.is_some() {
+                return Ok(BytesHandle { index: *idx, gen: self.bytes_slots[i].gen });
+            }
+        }
+        let data = self.source.bytes(name)?;
+        let path = self.source.path_of(name);
+        let stamp = file_stamp(&path);
+        let idx = self.bytes_slots.len() as u32;
+        self.bytes_slots.push(BytesSlot { gen: 1, name: key.clone(), path, stamp, data: Some(data) });
+        self.bytes_keys.insert(key, idx);
+        Ok(BytesHandle { index: idx, gen: 1 })
+    }
+
+    /// Borrows cached raw bytes.
+    pub fn get_bytes(&self, handle: BytesHandle) -> Option<[u8]> {
+        let i = handle.index as usize;
+        if i >= self.bytes_slots.len() || self.bytes_slots[i].gen != handle.gen {
+            return None;
+        }
+        match &self.bytes_slots[i].data {
+            Some(b) => Some(b.as_slice()),
+            None => None,
+        }
+    }
+
+    /// Loads `name` as UTF-8 text, or returns the cached handle.
+    pub fn text(&mut self, name: str) -> Result<TextHandle, Error> {
+        let key = String::from(name);
+        if let Some(idx) = self.text_keys.get(&key) {
+            let i = *idx as usize;
+            if self.text_slots[i].data.is_some() {
+                return Ok(TextHandle { index: *idx, gen: self.text_slots[i].gen });
+            }
+        }
+        let data = self.source.text(name)?;
+        let path = self.source.path_of(name);
+        let stamp = file_stamp(&path);
+        let idx = self.text_slots.len() as u32;
+        self.text_slots.push(TextSlot { gen: 1, name: key.clone(), path, stamp, data: Some(data) });
+        self.text_keys.insert(key, idx);
+        Ok(TextHandle { index: idx, gen: 1 })
+    }
+
+    /// Borrows cached UTF-8 text.
+    pub fn get_text(&self, handle: TextHandle) -> Option<str> {
+        let i = handle.index as usize;
+        if i >= self.text_slots.len() || self.text_slots[i].gen != handle.gen {
+            return None;
+        }
+        match &self.text_slots[i].data {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        }
+    }
+
+    /// Loads `name` as a `.rpack.json` [PackedAtlas], or returns the cached handle.
+    pub fn packed_atlas(&mut self, name: str) -> Result<AtlasHandle, Error> {
+        let key = String::from(name);
+        if let Some(idx) = self.atlas_keys.get(&key) {
+            let i = *idx as usize;
+            if self.atlases[i].atlas.is_some() {
+                return Ok(AtlasHandle { index: *idx, gen: self.atlases[i].gen });
+            }
+        }
+        let text = self.source.text(name)?;
+        let atlas = match PackedAtlas::from_rpack(text.as_str()) {
+            Ok(a) => a,
+            Err(why) => return Err(Error::Decode(format("{}: {}", name, why))),
+        };
+        let path = self.source.path_of(name);
+        let stamp = file_stamp(&path);
+        let idx = self.atlases.len() as u32;
+        self.atlases.push(AtlasSlot { gen: 1, name: key.clone(), path, stamp, atlas: Some(atlas) });
+        self.atlas_keys.insert(key, idx);
+        Ok(AtlasHandle { index: idx, gen: 1 })
+    }
+
+    /// Borrows a cached [PackedAtlas].
+    pub fn get_packed_atlas(&self, handle: AtlasHandle) -> Option<&PackedAtlas> {
+        let i = handle.index as usize;
+        if i >= self.atlases.len() || self.atlases[i].gen != handle.gen {
+            return None;
+        }
+        match &self.atlases[i].atlas {
+            Some(a) => Some(a),
+            None => None,
+        }
+    }
+
+    /// Loads `name` as a binary glTF [Document] (`.glb`), or returns the cached handle.
+    pub fn gltf(&mut self, name: str) -> Result<GltfHandle, Error> {
+        let key = String::from(name);
+        if let Some(idx) = self.gltf_keys.get(&key) {
+            let i = *idx as usize;
+            if self.gltfs[i].document.is_some() {
+                return Ok(GltfHandle { index: *idx, gen: self.gltfs[i].gen });
+            }
+        }
+        let doc = self.source.gltf(name)?;
+        let idx = self.gltfs.len() as u32;
+        self.gltfs.push(GltfSlot { gen: 1, name: key.clone(), document: Some(doc) });
+        self.gltf_keys.insert(key, idx);
+        Ok(GltfHandle { index: idx, gen: 1 })
+    }
+
+    /// Borrows a cached glTF [Document].
+    pub fn get_gltf(&self, handle: GltfHandle) -> Option<&Document> {
+        let i = handle.index as usize;
+        if i >= self.gltfs.len() || self.gltfs[i].gen != handle.gen {
+            return None;
+        }
+        match &self.gltfs[i].document {
+            Some(d) => Some(d),
+            None => None,
+        }
+    }
+
+    /// Loads every `.wgsl` file in `dir` from this cache's [Source] into `library`.
+    pub fn shader_dir(&self, library: &mut Library, dir: str) -> Result<usize, Error> {
+        self.source.shaders(library, dir)
+    }
+
+    /// Frees every asset loaded into this cache (MonoGame `ContentManager.Unload()`),
+    /// invalidating all previously handed-out handles from this scope.
+    pub fn unload_all(&mut self) {
+        for slot in self.textures.iter_mut() {
+            slot.texture = None;
+            slot.pending = false;
+            slot.failed = None;
+            slot.gen += 1;
+        }
+        self.texture_keys.clear();
+        for slot in self.images.iter_mut() {
+            slot.image = None;
+            slot.pending = false;
+            slot.failed = None;
+            slot.gen += 1;
+        }
+        self.image_keys.clear();
+        for slot in self.bytes_slots.iter_mut() {
+            slot.data = None;
+            slot.gen += 1;
+        }
+        self.bytes_keys.clear();
+        for slot in self.text_slots.iter_mut() {
+            slot.data = None;
+            slot.gen += 1;
+        }
+        self.text_keys.clear();
+        for slot in self.atlases.iter_mut() {
+            slot.atlas = None;
+            slot.gen += 1;
+        }
+        self.atlas_keys.clear();
+        for slot in self.gltfs.iter_mut() {
+            slot.document = None;
+            slot.gen += 1;
+        }
+        self.gltf_keys.clear();
+        self.pending = 0;
+        self.total_async = 0;
+    }
+
+    /// How many textures are currently loaded in this cache.
+    pub fn texture_count(&self) -> usize {
+        let mut n = 0usize;
+        for slot in self.textures.iter() {
+            if slot.texture.is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Checks disk-backed cached assets every [AssetCache::watch_interval] seconds and
+    /// reloads any whose file modification timestamp changed, keeping their handles valid.
+    pub fn watch_changes(&mut self, gpu: &Gpu, dt: f32) -> Vec<Reloaded> {
+        let mut reloaded: Vec<Reloaded> = Vec::new();
+        self.watch_wait -= dt;
+        if self.watch_wait > 0.0 {
+            return reloaded;
+        }
+        self.watch_wait = self.watch_interval;
+
+        for i in 0..self.textures.len() {
+            if self.textures[i].texture.is_none() || self.textures[i].path.is_none() {
+                continue;
+            }
+            let now = file_stamp(&self.textures[i].path);
+            if stamp_changed(&self.textures[i].stamp, &now) {
+                let name = self.textures[i].name.clone();
+                let opts = self.textures[i].options;
+                if let Ok(tex) = self.source.texture_with(gpu, name.as_str(), &opts) {
+                    self.textures[i].texture = Some(tex);
+                    self.textures[i].stamp = now;
+                    reloaded.push(Reloaded::Texture(TextureHandle { index: i as u32, gen: self.textures[i].gen }, name));
+                }
+            }
+        }
+        for i in 0..self.bytes_slots.len() {
+            if self.bytes_slots[i].data.is_none() || self.bytes_slots[i].path.is_none() {
+                continue;
+            }
+            let now = file_stamp(&self.bytes_slots[i].path);
+            if stamp_changed(&self.bytes_slots[i].stamp, &now) {
+                let name = self.bytes_slots[i].name.clone();
+                if let Ok(data) = self.source.bytes(name.as_str()) {
+                    self.bytes_slots[i].data = Some(data);
+                    self.bytes_slots[i].stamp = now;
+                    reloaded.push(Reloaded::Bytes(BytesHandle { index: i as u32, gen: self.bytes_slots[i].gen }, name));
+                }
+            }
+        }
+        for i in 0..self.text_slots.len() {
+            if self.text_slots[i].data.is_none() || self.text_slots[i].path.is_none() {
+                continue;
+            }
+            let now = file_stamp(&self.text_slots[i].path);
+            if stamp_changed(&self.text_slots[i].stamp, &now) {
+                let name = self.text_slots[i].name.clone();
+                if let Ok(text) = self.source.text(name.as_str()) {
+                    self.text_slots[i].data = Some(text);
+                    self.text_slots[i].stamp = now;
+                    reloaded.push(Reloaded::Text(TextHandle { index: i as u32, gen: self.text_slots[i].gen }, name));
+                }
+            }
+        }
+        for i in 0..self.atlases.len() {
+            if self.atlases[i].atlas.is_none() || self.atlases[i].path.is_none() {
+                continue;
+            }
+            let now = file_stamp(&self.atlases[i].path);
+            if stamp_changed(&self.atlases[i].stamp, &now) {
+                let name = self.atlases[i].name.clone();
+                if let Ok(text) = self.source.text(name.as_str()) {
+                    if let Ok(atlas) = PackedAtlas::from_rpack(text.as_str()) {
+                        self.atlases[i].atlas = Some(atlas);
+                        self.atlases[i].stamp = now;
+                        reloaded.push(Reloaded::Atlas(AtlasHandle { index: i as u32, gen: self.atlases[i].gen }, name));
+                    }
+                }
+            }
+        }
+        reloaded
+    }
+
+    fn alloc_texture_slot(&mut self, key: String, name: String, options: TextureOptions, path: Option<String>, stamp: Option<SystemTime>, texture: Option<Texture>, pending: bool) -> u32 {
+        for i in 0..self.textures.len() {
+            if self.textures[i].texture.is_none() && !self.textures[i].pending {
+                let gen = self.textures[i].gen;
+                self.textures[i] = TextureSlot { gen, key, name, options, path, stamp, texture, pending, failed: None };
+                return i as u32;
+            }
+        }
+        let idx = self.textures.len() as u32;
+        self.textures.push(TextureSlot { gen: 1, key, name, options, path, stamp, texture, pending, failed: None });
+        idx
+    }
+}
+
+fn stamp_changed(old: &Option<SystemTime>, now: &Option<SystemTime>) -> bool {
+    match (old, now) {
+        (Some(a), Some(b)) => *a != *b,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn decode_image_payload(raw_result: Result<Vec<u8>, Error>, name: str) -> Result<Image, String> {
+    match raw_result {
+        Ok(bytes) => match decode_image(bytes.as_slice()) {
+            Ok(image) => Ok(image),
+            Err(why) => Err(format("{}: {}", name, why)),
+        },
+        Err(e) => Err(String::from(e.message())),
+    }
+}
+
+fn decode_texture_payload(raw_result: Result<Vec<u8>, Error>, opts: TextureOptions) -> DecodedPayload {
+    let bytes = match raw_result {
+        Ok(b) => b,
+        Err(e) => return DecodedPayload::Err(String::from(e.message())),
+    };
+    if is_ktx2(bytes.as_slice()) {
+        return DecodedPayload::Ktx2(bytes);
+    }
+    match Image::decode_noting_opacity(bytes.as_slice()) {
+        Ok((img, opaque)) => {
+            let Image { width, height, pixels } = prepare_image(img, opaque, &opts);
+            DecodedPayload::Rgba { width: width as u32, height: height as u32, pixels }
+        }
+        Err(why) => DecodedPayload::Err(why),
+    }
+}

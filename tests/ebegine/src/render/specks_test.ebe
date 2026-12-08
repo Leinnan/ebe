@@ -1,0 +1,113 @@
+// Pools of specks: how they are filled, how they move and die, and what they push into a
+// batch of quads.
+
+use core::math3d::Vec3;
+use ebegine::render::{Burst, Camera, QuadBatch, Speck, Specks, Viewport};
+use gfx_core::{Color, Rect};
+
+fn still(at: Vec3, life: f32) -> Speck {
+    Speck {
+        position: at,
+        velocity: Vec3::ZERO,
+        age: 0.0,
+        life,
+        size_start: 0.2,
+        size_end: 0.2,
+        color_start: Color::white(),
+        color_end: Color::white(),
+        gravity: 0.0,
+        drag: 0.0,
+        wobble: 0.0,
+        phase: 0.0,
+    }
+}
+
+#[test]
+fn a_burst_fills_a_pool_and_a_full_pool_replaces_its_oldest() {
+    let mut pool = Specks::new(8, 7);
+    assert(pool.is_empty());
+    pool.burst(Burst::new(5, 2.0, 1.0, 0.1, Color::rgb(255, 200, 0)), Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO);
+    assert_eq(pool.len(), 5);
+    for p in pool.items.iter() {
+        assert(about3(p.position, Vec3::new(1.0, 2.0, 3.0)));
+        let speed = p.velocity.length();
+        assert(speed >= 0.8 - 0.001 && speed <= 2.0 + 0.001);
+        assert(p.life >= 0.6 - 0.001 && p.life <= 1.0 + 0.001);
+        assert_eq(p.color_end.a, 0);
+    }
+    // a burst along a direction with no spread flies straight along it
+    let mut straight = Burst::new(3, 1.0, 1.0, 0.1, Color::white());
+    straight.spread = 0.0;
+    pool.burst(straight, Vec3::ZERO, Vec3::new(0.0, 0.0, 4.0));
+    assert_eq(pool.len(), 8);
+    for i in 5..8 {
+        assert(about3(pool.items[i].velocity.normalize(), Vec3::Z));
+    }
+    // the pool is full: the next ones take the places of the first
+    pool.emit(still(Vec3::new(9.0, 0.0, 0.0), 1.0));
+    pool.emit(still(Vec3::new(8.0, 0.0, 0.0), 1.0));
+    assert_eq(pool.len(), 8);
+    assert(about3(pool.items[0].position, Vec3::new(9.0, 0.0, 0.0)));
+    assert(about3(pool.items[1].position, Vec3::new(8.0, 0.0, 0.0)));
+    pool.clear();
+    assert_eq(pool.len(), 0);
+}
+
+#[test]
+fn specks_fall_slow_down_and_go_when_their_life_is_over() {
+    let mut pool = Specks::new(4, 1);
+    let mut falling = still(Vec3::ZERO, 1.0);
+    falling.gravity = 10.0;
+    pool.emit(falling);
+    let mut flying = still(Vec3::ZERO, 0.25);
+    flying.velocity = Vec3::new(4.0, 0.0, 0.0);
+    flying.drag = 2.0;
+    pool.emit(flying);
+    pool.update(0.1);
+    assert_eq(pool.len(), 2);
+    // pulled down by ten a second squared for a tenth of a second
+    assert(about(pool.items[0].velocity.y, -1.0));
+    assert(about(pool.items[0].position.y, -0.1));
+    // a fifth of its speed lost in a tenth of a second
+    assert(about(pool.items[1].velocity.x, 3.2));
+    assert(about(pool.items[1].position.x, 0.32));
+    pool.update(0.1);
+    pool.update(0.1);
+    // the second lived a quarter of a second
+    assert_eq(pool.len(), 1);
+    assert(pool.items[0].gravity == 10.0);
+    pool.update(1.0);
+    assert(pool.is_empty());
+}
+
+#[test]
+fn a_pool_pushes_its_specks_into_a_batch_but_those_too_far_or_too_small() {
+    let camera = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+    let view = camera.seen_in(Viewport::new(64, 64));
+    let mut pool = Specks::new(8, 3);
+    pool.emit(still(Vec3::ZERO, 1.0));
+    pool.emit(still(Vec3::new(1.0, 0.0, 0.0), 1.0));
+    let mut tiny = still(Vec3::ZERO, 1.0);
+    tiny.size_start = 0.0;
+    tiny.size_end = 0.0;
+    pool.emit(tiny);
+    let mut clear = still(Vec3::ZERO, 1.0);
+    clear.color_start = Color::rgba(255, 255, 255, 0);
+    clear.color_end = Color::rgba(255, 255, 255, 0);
+    pool.emit(clear);
+    let mut batch = QuadBatch::new("specks");
+    pool.draw(&view, &mut batch, Rect::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq(batch.len(), 2);
+    // each is an upright square of its size around where it is
+    let bounds = batch.bounds();
+    assert(about3(bounds.min, Vec3::new(-0.1, -0.1, 0.0)));
+    assert(about3(bounds.max, Vec3::new(1.1, 0.1, 0.0)));
+
+    // fading from eight units to twelve: at ten they are half there, past twelve gone
+    pool.fade_start = 8.0;
+    pool.fade_end = 12.0;
+    pool.emit(still(Vec3::new(0.0, 0.0, -3.0), 1.0));
+    batch.clear();
+    pool.draw(&view, &mut batch, Rect::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq(batch.len(), 2);
+}

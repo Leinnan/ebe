@@ -1,0 +1,272 @@
+// Antialiased 2D shapes drawn by a signed-distance shader: rounded and slanted panels, circles,
+// rings and arcs, each filled flat or with a gradient and with an optional stroke inside its
+// edge.
+
+use raylib;
+use raylib::{Color, Rectangle, Shader, Texture, Vector2, Vector4};
+
+/// How the inside of a shape is coloured.
+#[copy]
+pub enum Fill {
+    /// Not at all: only the stroke is drawn.
+    None,
+    /// One colour.
+    Solid(Color),
+    /// From the first colour to the second along a direction, in radians from the left-to-right
+    /// direction and turning clockwise on the screen (so `PI / 2.0` runs top to bottom).
+    Linear(Color, Color, f32),
+    /// From the first colour at the centre to the second at the edge.
+    Radial(Color, Color),
+}
+
+/// A shape's fill, its stroke and how soft its edge is.
+#[copy]
+pub struct Style {
+    /// The inside.
+    pub fill: Fill,
+    /// How wide the stroke inside the edge is, in pixels; 0 for none.
+    pub stroke: f32,
+    /// The stroke's colour.
+    pub stroke_color: Color,
+    /// How many pixels the edge fades over, 1 for a crisp antialiased edge and more for a glow
+    /// or a soft shadow.
+    pub softness: f32,
+}
+
+impl Style {
+    /// Filled with one colour, with no stroke.
+    pub fn solid(color: Color) -> Style {
+        Style::filled(Fill::Solid(color))
+    }
+
+    /// Filled with `fill`, with no stroke.
+    pub fn filled(fill: Fill) -> Style {
+        Style { fill, stroke: 0.0, stroke_color: Color::rgba(0, 0, 0, 0), softness: 1.0 }
+    }
+
+    /// Only a stroke `width` pixels wide.
+    pub fn outline(width: f32, color: Color) -> Style {
+        Style { fill: Fill::None, stroke: width, stroke_color: color, softness: 1.0 }
+    }
+
+    /// This style with a stroke `width` pixels wide inside the edge.
+    pub fn with_stroke(self, width: f32, color: Color) -> Style {
+        Style { stroke: width, stroke_color: color, ..self }
+    }
+
+    /// This style with an edge that fades over `pixels`.
+    pub fn soft(self, pixels: f32) -> Style {
+        Style { softness: pixels.max(1.0), ..self }
+    }
+}
+
+const KIND_BOX: i32 = 0;
+const KIND_CIRCLE: i32 = 1;
+const KIND_ARC: i32 = 2;
+
+/// Where the shader's uniforms are.
+#[copy]
+struct ShapeLocs {
+    size: i32,
+    kind: i32,
+    radii: i32,
+    slant: i32,
+    arc: i32,
+    stroke: i32,
+    softness: i32,
+    fill_kind: i32,
+    color_a: i32,
+    color_b: i32,
+    stroke_color: i32,
+    direction: i32,
+}
+
+/// The shader that draws [Fill]ed and stroked shapes. Make one after `init_window`, draw with
+/// it between `begin_drawing` and `end_drawing` (or into a render texture, or inside
+/// `begin_mode_2d`), and unload it before `close_window`.
+///
+/// Each shape is a quad of its own through the shader, so draw tens of them a frame, not
+/// thousands: HUD frames, meters, markers and a minimap's dots.
+pub struct Shapes {
+    shader: Shader,
+    locs: ShapeLocs,
+    white: Texture,
+}
+
+impl Shapes {
+    /// Compile the shader.
+    pub fn new() -> Result<Shapes, String> {
+        let fs = glsl(SHAPES_FS);
+        let shader = raylib::load_shader_from_memory(None, Some(fs.as_str()))?;
+        let loc = |name: str| -> i32 { raylib::shader_location(shader, name) };
+        let locs = ShapeLocs {
+            size: loc("size"),
+            kind: loc("kind"),
+            radii: loc("radii"),
+            slant: loc("slant"),
+            arc: loc("arc"),
+            stroke: loc("strokeWidth"),
+            softness: loc("softness"),
+            fill_kind: loc("fillKind"),
+            color_a: loc("colorA"),
+            color_b: loc("colorB"),
+            stroke_color: loc("strokeColor"),
+            direction: loc("direction"),
+        };
+        // raylib's 1x1 white texture, so the quad's texture coordinates run from 0 to 1
+        let id = unchecked { raylib::rlGetTextureIdDefault() };
+        let white = Texture { id, width: 1, height: 1, mipmaps: 1, format: raylib::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+        Ok(Shapes { shader, locs, white })
+    }
+
+    /// Free the shader.
+    pub fn unload(self) {
+        raylib::unload_shader(self.shader);
+    }
+
+    /// A rectangle with corners rounded by `radius` pixels.
+    pub fn rounded_rect(&self, rect: Rectangle, radius: f32, style: Style) {
+        self.rounded_corners(rect, Vector4::new(radius, radius, radius, radius), style);
+    }
+
+    /// A rectangle with each corner rounded by its own radius, in the order top left, top
+    /// right, bottom right, bottom left.
+    pub fn rounded_corners(&self, rect: Rectangle, radii: Vector4, style: Style) {
+        self.draw(rect, KIND_BOX, radii, 0.0, Vector2::new(0.0, 0.0), style);
+    }
+
+    /// A parallelogram filling `rect`, its top edge pushed `slant` of its height to the right
+    /// of its bottom one (negative to the left), corners rounded by `radius`: the leaning
+    /// panels of a racing game's HUD.
+    pub fn slanted(&self, rect: Rectangle, slant: f32, radius: f32, style: Style) {
+        self.draw(rect, KIND_BOX, Vector4::new(radius, radius, radius, radius), slant, Vector2::new(0.0, 0.0), style);
+    }
+
+    /// A circle.
+    pub fn circle(&self, center: Vector2, radius: f32, style: Style) {
+        self.draw(around(center, radius), KIND_CIRCLE, Vector4::new(radius, 0.0, 0.0, 0.0), 0.0, Vector2::new(0.0, 0.0), style);
+    }
+
+    /// A ring `thickness` wide whose middle is `radius` from `center`.
+    pub fn ring(&self, center: Vector2, radius: f32, thickness: f32, style: Style) {
+        self.arc(center, radius, thickness, 0.0, f32::TAU, style);
+    }
+
+    /// Part of a ring with rounded ends, from `start` to `end` radians measured clockwise
+    /// from straight up: a gauge or a cooldown.
+    pub fn arc(&self, center: Vector2, radius: f32, thickness: f32, start: f32, end: f32, style: Style) {
+        let (a, b) = if end < start { (end, start) } else { (start, end) };
+        let span = (b - a).min(f32::TAU);
+        let outer = radius + thickness * 0.5;
+        self.draw(around(center, outer), KIND_ARC, Vector4::new(radius, thickness * 0.5, 0.0, 0.0), 0.0, Vector2::new(a + span * 0.5, span * 0.5), style);
+    }
+
+    fn draw(&self, rect: Rectangle, kind: i32, radii: Vector4, slant: f32, arc: Vector2, style: Style) {
+        // room around the shape for its soft edge, and for the lean of a slanted one
+        let pad = style.softness.max(1.0) + 1.0;
+        let lean = (slant * rect.height).abs();
+        let quad = Rectangle::new(rect.x - pad - lean * 0.5, rect.y - pad, rect.width + 2.0 * pad + lean, rect.height + 2.0 * pad);
+        let s = self.shader;
+        let l = self.locs;
+        let (fill_kind, a, b, direction) = match style.fill {
+            Fill::None => (0, Color::rgba(0, 0, 0, 0), Color::rgba(0, 0, 0, 0), 0.0),
+            Fill::Solid(c) => (1, c, c, 0.0),
+            Fill::Linear(from, to, angle) => (2, from, to, angle),
+            Fill::Radial(from, to) => (3, from, to, 0.0),
+        };
+        raylib::begin_shader_mode(s);
+        raylib::set_shader_value_vec4(s, l.size, Vector4::new(quad.width, quad.height, rect.width, rect.height));
+        raylib::set_shader_value_i32(s, l.kind, kind);
+        raylib::set_shader_value_vec4(s, l.radii, radii);
+        raylib::set_shader_value_f32(s, l.slant, slant);
+        raylib::set_shader_value_vec2(s, l.arc, arc);
+        raylib::set_shader_value_f32(s, l.stroke, style.stroke.max(0.0));
+        raylib::set_shader_value_f32(s, l.softness, style.softness.max(1.0));
+        raylib::set_shader_value_i32(s, l.fill_kind, fill_kind);
+        raylib::set_shader_value_vec4(s, l.color_a, color_vec(a));
+        raylib::set_shader_value_vec4(s, l.color_b, color_vec(b));
+        raylib::set_shader_value_vec4(s, l.stroke_color, color_vec(style.stroke_color));
+        raylib::set_shader_value_vec2(s, l.direction, Vector2::new(direction.cos(), direction.sin()));
+        raylib::draw_texture_pro(self.white, Rectangle::new(0.0, 0.0, 1.0, 1.0), quad, Vector2::new(0.0, 0.0), 0.0, Color::rgb(255, 255, 255));
+        raylib::end_shader_mode();
+    }
+}
+
+/// The square around a circle.
+fn around(center: Vector2, radius: f32) -> Rectangle {
+    Rectangle::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0)
+}
+
+/// A colour as the shader takes it, each channel from 0 to 1.
+fn color_vec(c: Color) -> Vector4 {
+    Vector4::new(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a as f32 / 255.0)
+}
+
+const SHAPES_FS: str = "
+in vec2 fragTexCoord;
+in vec4 fragColor;
+out vec4 finalColor;
+
+uniform vec4 size;      // the quad's width and height, then the shape's
+uniform int kind;       // 0 box, 1 circle, 2 arc
+uniform vec4 radii;     // box: corner radii (tl, tr, br, bl); circle: r; arc: r, half thickness
+uniform float slant;
+uniform vec2 arc;       // the arc's middle angle and half its span
+uniform float strokeWidth;
+uniform float softness;
+uniform int fillKind;   // 0 none, 1 solid, 2 linear, 3 radial
+uniform vec4 colorA;
+uniform vec4 colorB;
+uniform vec4 strokeColor;
+uniform vec2 direction;
+
+float roundedBox(vec2 p, vec2 h, vec4 r) {
+    // y grows down the screen: pick the radius of the corner p is nearest
+    float radius = p.x < 0.0 ? (p.y < 0.0 ? r.x : r.w) : (p.y < 0.0 ? r.y : r.z);
+    radius = min(radius, min(h.x, h.y));
+    vec2 q = abs(p) - h + radius;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
+}
+
+float arcDistance(vec2 p, float middle, float halfSpan, float r, float halfThickness) {
+    // turn p so the arc's middle points up the y axis, then mirror it into one half
+    float c = cos(middle);
+    float s = sin(middle);
+    vec2 q = vec2(c * p.x + s * p.y, s * p.x - c * p.y);
+    q.x = abs(q.x);
+    if (halfSpan >= 3.14159) {
+        return abs(length(q) - r) - halfThickness;
+    }
+    vec2 sc = vec2(sin(halfSpan), cos(halfSpan));
+    float d = (sc.y * q.x > sc.x * q.y) ? length(q - sc * r) : abs(length(q) - r);
+    return d - halfThickness;
+}
+
+void main() {
+    vec2 p = (fragTexCoord - 0.5) * size.xy;
+    vec2 halfSize = size.zw * 0.5;
+    float d;
+    if (kind == 0) {
+        // shear the slanted panel back into a box; the distance is near enough for an edge
+        d = roundedBox(vec2(p.x + slant * p.y, p.y), halfSize, radii) / sqrt(1.0 + slant * slant);
+    } else if (kind == 1) {
+        d = length(p) - radii.x;
+    } else {
+        d = arcDistance(p, arc.x, arc.y, radii.x, radii.y);
+    }
+    vec4 fill = colorA;
+    if (fillKind == 2) {
+        float t = dot(p, direction) / max(dot(abs(direction), halfSize), 1.0) * 0.5 + 0.5;
+        fill = mix(colorA, colorB, clamp(t, 0.0, 1.0));
+    } else if (fillKind == 3) {
+        float t = kind == 0 ? length(p / max(halfSize, vec2(1.0))) : length(p) / max(kind == 2 ? radii.x + radii.y : radii.x, 1.0);
+        fill = mix(colorA, colorB, clamp(t, 0.0, 1.0));
+    } else if (fillKind == 0) {
+        fill = vec4(0.0);
+    }
+    float edge = clamp(0.5 - d / softness, 0.0, 1.0);
+    float inStroke = strokeWidth > 0.0 ? clamp(0.5 + (d + strokeWidth), 0.0, 1.0) : 0.0;
+    vec4 color = mix(fill, strokeColor, inStroke);
+    finalColor = vec4(color.rgb, color.a * edge) * fragColor;
+}
+";

@@ -69,19 +69,13 @@ impl<'a> Checker<'a> {
         ret: Ty,
         span: Span,
     ) -> ExprId {
-        let most = crate::scope::MAX_TUPLE;
-        if captures.len() > most {
-            self.error(span, format!("a closure can capture at most {most} variables"));
-        }
         if self.lifted.len() >= MAX_CLOSURES {
             self.error(span, format!("a function can contain at most {MAX_CLOSURES} closures"));
         }
         // the captured variables travel as a tuple behind a pointer
         let captured: Vec<Ty> = captures.iter().map(|l| self.locals[*l as usize].ty.clone()).collect();
-        let stored = match self.resolver.core_type(&format!("Tuple{}", captured.len())) {
-            Some(tuple) if !captured.is_empty() => Ty::Adt(tuple, captured),
-            _ => Ty::U8,
-        };
+        let resolver = &self.resolver;
+        let stored = crate::hir::captures_ty(&captured, &|name| resolver.core_type(name)).unwrap_or(Ty::U8);
         self.infer.unify(&env_ty, &Ty::ptr(stored));
         let index = self.lifted.len() as u32;
         self.lifted.push(Lifted { root, env, params, captures: captures.clone(), ret: ret.clone(), span });
@@ -176,6 +170,12 @@ pub(super) fn extract_closure_body(parent: &Body, closure: Lifted, ret_ty: Ty, i
                     targs,
                     variant,
                     fields: fields.into_iter().map(|f| self.expr(f)).collect(),
+                },
+                ExprKind::AdtUpdate { adt, targs, fields, base } => ExprKind::AdtUpdate {
+                    adt,
+                    targs,
+                    fields: fields.into_iter().map(|f| f.map(|f| self.expr(f))).collect(),
+                    base: self.expr(base),
                 },
                 ExprKind::Block { stmts, tail } => ExprKind::Block {
                     stmts: stmts

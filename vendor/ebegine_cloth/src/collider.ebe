@@ -1,0 +1,85 @@
+// What cloth is pushed out of: capsules, tapered from one end to the other.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::anim::Pose;
+
+/// A capsule cloth is kept out of: the segment from `a` to `b` in the world, `radius` round
+/// `a` going to `radius_b` round `b`.
+#[copy]
+pub struct ClothCapsule {
+    /// One end.
+    pub a: Vec3,
+    /// The other end.
+    pub b: Vec3,
+    /// How far round `a` it reaches.
+    pub radius: f32,
+    /// How far round `b` it reaches.
+    pub radius_b: f32,
+}
+
+impl ClothCapsule {
+    /// A capsule as thick at both ends.
+    pub fn new(a: Vec3, b: Vec3, radius: f32) -> ClothCapsule {
+        ClothCapsule { a, b, radius, radius_b: radius }
+    }
+
+    /// A capsule `radius` round `a` going to `radius_b` round `b`.
+    pub fn tapered(a: Vec3, b: Vec3, radius: f32, radius_b: f32) -> ClothCapsule {
+        ClothCapsule { a, b, radius, radius_b }
+    }
+
+    /// A capsule from the joint of bone `from` to that of bone `to` of `pose` (in the
+    /// model's space), put in the world by `model`: a limb's.
+    pub fn along(pose: &Pose, model: Mat4, from: usize, to: usize, radius: f32, radius_b: f32) -> ClothCapsule {
+        ClothCapsule { a: model.transform_point3(pose.position(from)), b: model.transform_point3(pose.position(to)), radius, radius_b }
+    }
+
+    /// The nearest point to `p` on the segment, and the radius there.
+    pub fn closest_with_radius(&self, p: Vec3) -> (Vec3, f32) {
+        let ab = self.b - self.a;
+        let len2 = ab.length_squared();
+        if len2 <= 1.1920929e-7 {
+            return (self.a, self.radius);
+        }
+        let t = ((p - self.a).dot(ab) / len2).clamp(0.0, 1.0);
+        (self.a + ab * t, self.radius + (self.radius_b - self.radius) * t)
+    }
+
+    /// Where `p` goes to be `margin` outside, and the way out, if it is inside.
+    pub fn push_out(&self, p: Vec3, margin: f32) -> Option<(Vec3, Vec3)> {
+        let (c, radius) = self.closest_with_radius(p);
+        let d = p - c;
+        let r = radius + margin;
+        let dist2 = d.length_squared();
+        if dist2 >= r * r {
+            return None;
+        }
+        let dist = dist2.sqrt();
+        let n = if dist > 1e-6 { d / dist } else { Vec3::Y };
+        Some((c + n * r, n))
+    }
+}
+
+/// The capsules a cloth is kept out of, with how far outside and how much of its sliding
+/// along them a touching point loses.
+pub struct ClothColliders {
+    /// The capsules, in the world.
+    pub capsules: Vec<ClothCapsule>,
+    /// How far outside the capsules points are kept.
+    pub margin: f32,
+    /// How much of its sliding a touching point loses each step: 0 slides freely, 1 sticks.
+    pub friction: f32,
+}
+
+impl ClothColliders {
+    /// None yet, kept 0.02 outside, losing 0.4 of their sliding.
+    pub fn new() -> ClothColliders {
+        ClothColliders { capsules: Vec::new(), margin: 0.02, friction: 0.4 }
+    }
+
+    /// With `capsule` too.
+    pub fn with(mut self, capsule: ClothCapsule) -> ClothColliders {
+        self.capsules.push(capsule);
+        self
+    }
+}

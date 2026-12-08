@@ -1,0 +1,529 @@
+//! Ragdolls with box3d_ragdoll. Greenmen walk about, each a skinned glTF model whose skeleton
+//! is read from the file and bound to a ragdoll profile by bone name; two humanoid dummies
+//! stand on the steps, powered ragdolls whose joints and root follow a standing pose.
+//!
+//! Click a greenman to knock it over: it becomes a ragdoll, keeping its walking speed, with
+//! the hit's impulse at the point hit. Shift-click hits only the limb under the mouse: that
+//! limb is simulated while the rest walks on, then it recovers. Click a dummy to push it (it
+//! staggers and stands); shift-click knocks it out. G gets everything up again: each ragdoll
+//! blends back into the animation where it lies. L shows the joints' limits, Space locks the
+//! mouse to turn the camera.
+//!
+//! The model is assets/greenman.glb (CC0, see assets/LICENSE.md). Run it from this directory
+//! so it finds the file. `ragdoll --screenshot shot.png` saves the 240th frame and quits.
+
+use core::sync::Arc;
+use box3d::{BodyDef, DebugDraw, QueryFilter, ShapeDef, Transform, Quat, Vec3, World, WorldDef};
+use box3d_ragdoll;
+use box3d_ragdoll::{Activation, AngleRange, BoneBinding, BoneMask, BoneProfile, JointLimits, RagdollBlueprint, RagdollEvent, RagdollId, RagdollProfile, RagdollSet, RagdollSettings, RagdollState, ShapeGeometry, SkeletonDef, humanoid_blueprint, place};
+use box3d_raylib;
+use box3d_raylib::{RaylibDraw, vec3, vector3};
+use gamekit::OrbitCamera;
+use raylib;
+use raylib::{Color, Model, ModelAnimation, Shader, Vector3};
+
+const MODEL: str = "assets/greenman.glb";
+const DT: f32 = 1.0 / 60.0;
+const WALK_SPEED: f32 = 1.1;
+/// How tall the steps are, from the one the dummies stand on down.
+const STEPS: [f32; 3] = [0.75, 0.5, 0.25];
+
+/// A greenman: its model (each has a pose of its own), its ragdoll and where it walks.
+struct Walker {
+    model: Model,
+    id: RagdollId,
+    position: Vec3,
+    yaw: f32,
+    turn: f32,
+    clip_time: f32,
+    /// The pose and root of the frame before, for the ragdoll to start with the limbs'
+    /// speeds.
+    previous: Vec<Transform>,
+    previous_root: Transform,
+    /// Whether only a limb is simulated, and for how long.
+    partial: bool,
+    partial_seconds: f32,
+}
+
+impl Walker {
+    fn root(&self) -> Transform {
+        Transform::new(self.position, Quat::from_axis_angle(Vec3::y_axis(), self.yaw))
+    }
+}
+
+/// A dummy of `box3d_ragdoll::humanoid`, standing powered where it is.
+struct Dummy {
+    id: RagdollId,
+    root: Transform,
+}
+
+/// A point given in the model's frame, in the frame of `bone` at the bind pose: the shapes
+/// of a profile are in their bones' frames.
+fn local(skeleton: &SkeletonDef, bone: str, p: Vec3) -> Vec3 {
+    skeleton.bind(skeleton.find(bone).unwrap()).inv_apply(p)
+}
+
+/// A ragdoll profile for greenman, a round little character: its lower and upper body, two
+/// hands and two feet (the bones `leg_L` and `leg_R`). The hips and the sockets have no
+/// bodies; the feet are jointed to the lower body past the hips. The model faces +z, its left
+/// toward +x. The right side is the left one mirrored.
+fn greenman_profile(skeleton: &SkeletonDef) -> RagdollProfile {
+    let up = Vec3::y_axis();
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    let out = Vec3::x_axis();
+    let back = Vec3::new(-1.0, 0.0, 0.0);
+    // the upper body swings forward (+z) and tilts toward +x; the left hand swings forward and
+    // tilts up; the left foot swings forward and tilts outward
+    RagdollProfile::new("greenman")
+        .with_bone(BoneProfile::new("body_low", 25.0).with_sphere(local(skeleton, "body_low", Vec3::new(0.0, 0.48, 0.0)), 0.38))
+        .with_bone(BoneProfile::new("body_up", 30.0)
+            .with_capsule(local(skeleton, "body_up", Vec3::new(0.0, 1.25, 0.0)), local(skeleton, "body_up", Vec3::new(0.0, 1.5, 0.0)), 0.5)
+            .with_joint(JointLimits::new(AngleRange::symmetric_degrees(25.0), AngleRange::degrees(-15.0, 30.0), AngleRange::symmetric_degrees(20.0)).with_axes(up, back)))
+        .with_bone(BoneProfile::new("hand_L", 4.0)
+            .with_capsule(local(skeleton, "hand_L", Vec3::new(0.72, 0.8, 0.0)), local(skeleton, "hand_L", Vec3::new(1.15, 0.8, 0.0)), 0.2)
+            .with_joint(JointLimits::new(AngleRange::symmetric_degrees(40.0), AngleRange::degrees(-40.0, 80.0), AngleRange::degrees(-60.0, 70.0)).with_axes(out, up)))
+        .with_bone(BoneProfile::new("leg_L", 6.0)
+            .with_capsule(local(skeleton, "leg_L", Vec3::new(0.42, 0.28, 0.0)), local(skeleton, "leg_L", Vec3::new(0.62, 0.28, 0.0)), 0.28)
+            .with_joint(JointLimits::new(AngleRange::symmetric_degrees(15.0), AngleRange::degrees(-30.0, 60.0), AngleRange::degrees(-10.0, 35.0)).with_axes(down, out)))
+        .mirror("_L", "_R")
+}
+
+fn main(args: Vec<String>) {
+    let screenshot = if args.len() > 2 && args[1].as_str() == "--screenshot" { Some(args[2].clone()) } else { None };
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::set_config_flags(raylib::FLAG_MSAA_4X_HINT | raylib::FLAG_VSYNC_HINT);
+    raylib::init_window(1100, 680, "Ragdoll");
+    raylib::set_target_fps(60);
+    let mut camera = OrbitCamera::looking_from(Vector3::new(0.0, 9.0, 15.0), Vector3::new(0.0, 0.5, -1.5));
+    camera.min_distance = 4.0;
+    camera.max_distance = 40.0;
+
+    let skinning = raylib::load_shader_from_memory(Some(glsl(SKINNING_VS).as_str()), Some(glsl(LIT_FS).as_str())).unwrap();
+    let clips = raylib::load_model_animations(MODEL).unwrap();
+    let idle = find_clip(clips.as_slice(), "1_idle");
+    let walk = find_clip(clips.as_slice(), "2_move");
+
+    // the world: the ground, and steps down from where the dummies stand
+    let world = World::new(&WorldDef::new()).unwrap();
+    let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+    ground.add_box(&ShapeDef::new(), Vec3::new(30.0, 0.5, 30.0));
+    for (i, h) in STEPS.iter().enumerate() {
+        let step = world.create_body(&BodyDef::fixed(Vec3::new(0.0, *h * 0.5, step_z(i))));
+        step.add_box(&ShapeDef::new(), Vec3::new(3.0, *h * 0.5, 0.5));
+    }
+
+    // greenman's skeleton from the file, bound to its profile by name
+    let first = raylib::load_model(MODEL).unwrap();
+    let skeleton = box3d_raylib::skeleton_of(&first).unwrap();
+    let blueprint = Arc::new(RagdollBlueprint::new(&greenman_profile(&skeleton), skeleton, BoneBinding::ByName).unwrap());
+    let dummy_blueprint = Arc::new(humanoid_blueprint());
+    let stand = dummy_blueprint.skeleton.bind_pose();
+
+    let mut set = RagdollSet::new(RagdollSettings::default());
+    let mut walkers = Vec::new();
+    for i in 0..4 {
+        let model = if i == 0 { first } else { raylib::load_model(MODEL).unwrap() };
+        use_shader(model, skinning);
+        let angle = i as f32 * 1.5708;
+        let position = Vec3::new(2.5 * angle.cos(), 0.0, 0.5 + 2.5 * angle.sin());
+        let id = set.add(blueprint.clone());
+        walkers.push(Walker { model, id, position, yaw: angle + 3.1416, turn: 0.35, clip_time: i as f32 * 0.4, previous: Vec::new(), previous_root: Transform::identity(), partial: false, partial_seconds: 0.0 });
+    }
+    // the dummies face the camera (+z) on the top step, with the steps down behind them
+    let mut dummies = Vec::new();
+    for i in 0..2 {
+        let id = set.add(dummy_blueprint.clone());
+        let root = Transform::new(Vec3::new(-1.2 + 2.4 * i as f32, STEPS[0], step_z(0)), Quat::from_axis_angle(Vec3::y_axis(), 3.1416));
+        set.activate(world, id, stand.as_slice(), &Activation::new(root).powered(1.0, true));
+        dummies.push(Dummy { id, root });
+    }
+
+    let mut show_limits = true;
+    let mut frame = 0;
+    while !raylib::window_should_close() {
+        camera.update(DT);
+        let cam = camera.camera();
+        if raylib::is_key_pressed(raylib::KEY_L) {
+            show_limits = !show_limits;
+        }
+
+        // each greenman's animation: walking, or standing up while it recovers
+        let mut animations = Vec::new();
+        for w in walkers.iter_mut() {
+            let r = set.get(w.id);
+            let walking = match r.state() {
+                RagdollState::Animated => true,
+                RagdollState::Active => w.partial,
+                RagdollState::Recovering => w.partial,
+                RagdollState::Frozen => false,
+            };
+            if walking {
+                // walk in circles, turning back toward the middle when too far out
+                let toward = (Vec3::new(0.0, 0.0, 0.5) - w.position).normalize();
+                let forward = Vec3::new(w.yaw.sin(), 0.0, w.yaw.cos());
+                let turn = if (w.position - Vec3::new(0.0, 0.0, 0.5)).length() > 3.0 && forward.dot(toward) < 0.7 { 1.2 } else { w.turn };
+                w.yaw += turn * DT;
+                w.position = w.position + Vec3::new(w.yaw.sin(), 0.0, w.yaw.cos()) * (WALK_SPEED * DT);
+            }
+            w.clip_time += DT;
+            let clip = if walking { walk } else { idle };
+            w.model.set_pose_from_animation(clip, w.clip_time * 60.0);
+            animations.push(box3d_raylib::model_pose(&w.model));
+        }
+
+        // clicks, and a few hits of our own at the start
+        let shift = raylib::is_key_down(raylib::KEY_LEFT_SHIFT) || raylib::is_key_down(raylib::KEY_RIGHT_SHIFT);
+        let mut shot: Option<(raylib::Ray, bool)> = None;
+        if raylib::is_mouse_button_pressed(raylib::MOUSE_BUTTON_LEFT) && !camera.is_locked() {
+            shot = Some((raylib::screen_to_world_ray(raylib::mouse_position(), cam), shift));
+        }
+        let scripted = [(30, 0, false), (75, 4, true), (150, 5, false), (205, 1, true)];
+        for s in scripted.iter() {
+            if frame == s.0 {
+                let target = if s.1 < 4 { walkers[s.1].position + Vec3::new(0.0, 1.3, 0.0) } else { dummies[s.1 - 4].root.p + Vec3::new(0.0, 1.3, 0.0) };
+                let target = if s.1 == 1 { walkers[1].root().apply(Vec3::new(0.9, 0.8, 0.0)) } else { target };
+                let from = vec3(cam.position);
+                shot = Some((raylib::Ray { position: vector3(from), direction: vector3((target - from).normalize()) }, s.2));
+            }
+        }
+        if let Some((ray, limb)) = shot {
+            hit(world, &mut set, walkers.as_mut_slice(), animations.as_slice(), dummies.as_slice(), vec3(ray.position), vec3(ray.direction), limb);
+        }
+
+        // G: everything that lies gets up where it lies
+        if raylib::is_key_pressed(raylib::KEY_G) {
+            for w in walkers.iter_mut() {
+                if let Some(root) = get_up(world, &mut set, w.id, w.partial) {
+                    w.position = root.p;
+                    w.yaw = 2.0 * root.q.y.atan2(root.q.w);
+                }
+            }
+            for d in dummies.iter_mut() {
+                if let Some(root) = get_up(world, &mut set, d.id, false) {
+                    d.root = root;
+                }
+            }
+        }
+
+        // hand the ragdolls their animations, step, and see what settled
+        for (i, w) in walkers.iter_mut().enumerate() {
+            let r = set.get_mut(w.id);
+            if r.is_active() {
+                let root = if w.partial { w.root() } else { r.root() };
+                r.animate(root, animations[i].as_slice(), DT);
+            }
+            if w.partial && r.state() == RagdollState::Active {
+                w.partial_seconds += DT;
+                if w.partial_seconds > 1.2 {
+                    r.recover(0.5);
+                }
+            }
+        }
+        for d in dummies.iter() {
+            set.get_mut(d.id).animate(d.root, stand.as_slice(), DT);
+        }
+        world.step(DT, 8);
+        set.step(DT);
+        for event in set.take_events() {
+            if let RagdollEvent::Settled(id, reason) = event {
+                if reason == box3d_ragdoll::SettleReason::Recovered {
+                    for w in walkers.iter_mut() {
+                        if w.id.index() == id.index() {
+                            w.partial = false;
+                        }
+                    }
+                    // a dummy that got up stands powered again
+                    for d in dummies.iter() {
+                        if d.id.index() == id.index() {
+                            set.activate(world, id, stand.as_slice(), &Activation::new(d.root).powered(1.0, true));
+                        }
+                    }
+                }
+            }
+        }
+
+        // pose the models: the animation, the ragdoll, or between the two
+        for (i, w) in walkers.iter_mut().enumerate() {
+            w.previous = animations[i].clone();
+            w.previous_root = w.root();
+            let r = set.get(w.id);
+            let pose = match r.state() {
+                RagdollState::Animated => animations[i].clone(),
+                RagdollState::Recovering => r.blended_model_pose(1.0, animations[i].as_slice()),
+                _ => r.model_pose(1.0),
+            };
+            box3d_raylib::set_model_pose(&mut w.model, pose.as_slice());
+        }
+
+        raylib::begin_drawing();
+        raylib::clear_background(Color::hex(0x20242c));
+        raylib::begin_mode_3d(cam);
+        raylib::draw_plane(Vector3::zero(), raylib::Vector2::new(60.0, 60.0), Color::hex(0x3a4250));
+        raylib::draw_grid(30, 1.0);
+        for (i, h) in STEPS.iter().enumerate() {
+            let at = Vector3::new(0.0, *h * 0.5, step_z(i));
+            raylib::draw_cube(at, 6.0, *h, 1.0, Color::hex(0x6a6f7a));
+            raylib::draw_cube_wires(at, 6.0, *h, 1.0, Color::hex(0x484c55));
+        }
+        for w in walkers.iter() {
+            let r = set.get(w.id);
+            let root = if r.state() == RagdollState::Animated || w.partial { w.root() } else { r.root() };
+            let angle = 2.0 * root.q.y.atan2(root.q.w) * 57.29578;
+            raylib::draw_model_ex(w.model, vector3(root.p), Vector3::new(0.0, 1.0, 0.0), angle, Vector3::new(1.0, 1.0, 1.0), Color::white());
+        }
+        let mut draw = RaylibDraw::new(cam);
+        for d in dummies.iter() {
+            let r = set.get(d.id);
+            let pose = match r.state() {
+                RagdollState::Recovering => world_of(d.root, r.blended_model_pose(1.0, stand.as_slice()).as_slice()),
+                RagdollState::Animated => world_of(d.root, stand.as_slice()),
+                _ => r.world_pose(1.0),
+            };
+            let color = if r.strength() > 0.0 { 0xd09040 } else { 0xa06050 };
+            draw_bodies(&mut draw, &*dummy_blueprint, pose.as_slice(), color);
+        }
+        if show_limits {
+            // over the models: draw what is batched, then the limits without depth
+            unchecked {
+                raylib::rlDrawRenderBatchActive();
+                raylib::rlDisableDepthTest();
+            }
+            for id in set.ids() {
+                let r = set.get(id);
+                if r.is_active() {
+                    box3d_ragdoll::draw_limits(r, &mut draw, 0.3);
+                }
+            }
+            unchecked {
+                raylib::rlDrawRenderBatchActive();
+                raylib::rlEnableDepthTest();
+            }
+        }
+        raylib::end_mode_3d();
+        draw.draw_labels();
+
+        raylib::draw_text("click: knock over   shift-click: hit a limb (greenmen) / knock out (dummies)", 20, 20, 20, Color::ray_white());
+        raylib::draw_text("G: get up   L: limits   Space: turn the camera", 20, 46, 20, Color::ray_white());
+        raylib::draw_text(format("{} of {} ragdolls simulated", set.active_count(), set.len()).as_str(), 20, 640, 20, Color::light_gray());
+        raylib::end_drawing();
+
+        frame += 1;
+        if frame == 240 {
+            if let Some(path) = &screenshot {
+                raylib::take_screenshot(path.as_str());
+                break;
+            }
+        }
+    }
+    set.deactivate_all();
+    world.destroy();
+    raylib::unload_model_animations(clips);
+    for w in walkers.iter() {
+        raylib::unload_model(w.model);
+    }
+    raylib::unload_shader(skinning);
+    raylib::close_window();
+}
+
+/// Where the middle of step `i` is along z: the steps go down away from the camera.
+fn step_z(i: usize) -> f32 {
+    -4.0 - i as f32
+}
+
+/// A shot from `from` along `toward` (a unit vector): a ragdoll it hits is pushed; a walking
+/// greenman it hits becomes a ragdoll, or only the limb hit does when `limb`; a powered dummy
+/// staggers, or is knocked out when `limb`.
+fn hit(world: World, set: &mut RagdollSet, walkers: [mut Walker], animations: [Vec<Transform>], dummies: [Dummy], from: Vec3, toward: Vec3, limb: bool) {
+    // the nearest of the ragdolls' bodies and the walkers, along the shot
+    let mut nearest = 1000.0;
+    let mut target: Option<(usize, Vec3)> = None;
+    let mut body: Option<(RagdollId, Vec3)> = None;
+    if let Some(h) = world.cast_ray_closest(from, toward * 100.0, QueryFilter::new()) {
+        if let Some((id, _)) = set.find_body(h.shape.body()) {
+            nearest = (h.point - from).length();
+            body = Some((id, h.point));
+        }
+    }
+    for (i, w) in walkers.iter().enumerate() {
+        if set.get(w.id).state() != RagdollState::Animated {
+            continue;
+        }
+        if let Some(d) = ray_sphere(from, toward, w.position + Vec3::new(0.0, 1.0, 0.0), 0.95) {
+            if d < nearest {
+                nearest = d;
+                target = Some((i, from + toward * d));
+                body = None;
+            }
+        }
+    }
+    if let Some((id, point)) = body {
+        let is_dummy = dummies.iter().any(|d| d.id.index() == id.index());
+        let r = set.get_mut(id);
+        if is_dummy && limb && r.strength() > 0.0 {
+            r.set_strength(0.0);
+            r.set_follow(false);
+            r.apply_impulse(point, toward * 160.0);
+        } else {
+            r.apply_impulse(point, toward * (if is_dummy { 110.0 } else { 90.0 }));
+        }
+        return;
+    }
+    let Some((i, point)) = target else { return };
+    let w = &mut walkers[i];
+    let root = w.root();
+    let pose = animations[i].as_slice();
+    let mut activation = Activation::new(root).with_impulse(toward * (if limb { 45.0 } else { 140.0 }), point);
+    if !w.previous.is_empty() {
+        activation = activation.with_previous(w.previous.as_slice(), w.previous_root, DT);
+    }
+    if limb {
+        // the body nearest the point, short of the lower body that carries the rest
+        let blueprint = set.get(w.id).blueprint();
+        let mut best = 1;
+        let mut best_distance = 1000.0;
+        for (b, body) in blueprint.bodies.iter().enumerate() {
+            let d = (place(root, 1.0, pose[body.bone]).p - point).length();
+            if b > 0 && d < best_distance {
+                best = b;
+                best_distance = d;
+            }
+        }
+        activation = activation.with_mask(BoneMask::subtree(blueprint.bodies[best].name.as_str()));
+        w.partial = true;
+        w.partial_seconds = 0.0;
+    } else {
+        w.partial = false;
+    }
+    set.activate(world, w.id, pose, &activation);
+}
+
+/// Get ragdoll `id` up: a frozen one is simulated again from where it lies, then it
+/// recovers. Returns where its model stands up, unless `in_place` (a limb that goes back to
+/// the walk) or it does not lie.
+fn get_up(world: World, set: &mut RagdollSet, id: RagdollId, in_place: bool) -> Option<Transform> {
+    let r = set.get(id);
+    if r.state() == RagdollState::Frozen {
+        let pose = r.model_pose(1.0);
+        let root = r.root();
+        set.activate(world, id, pose.as_slice(), &Activation::new(root).without_lift());
+    }
+    let r = set.get_mut(id);
+    if r.state() != RagdollState::Active || (!r.is_limp() && !in_place) {
+        return None;
+    }
+    if in_place {
+        r.recover(0.5);
+        return None;
+    }
+    let root = r.rest_root();
+    r.recover(0.8);
+    Some(root)
+}
+
+/// The distance along a ray from `from` along the unit vector `toward` to a sphere.
+fn ray_sphere(from: Vec3, toward: Vec3, center: Vec3, radius: f32) -> Option<f32> {
+    let m = from - center;
+    let b = m.dot(toward);
+    let c = m.dot(m) - radius * radius;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let d = -b - disc.sqrt();
+    if d > 0.0 { Some(d) } else { None }
+}
+
+/// A pose in a model's frame placed at `root`.
+fn world_of(root: Transform, pose: [Transform]) -> Vec<Transform> {
+    let mut out = Vec::new();
+    for t in pose {
+        out.push(place(root, 1.0, t));
+    }
+    out
+}
+
+/// The shapes of each body of `blueprint`, at `pose` (in the world).
+fn draw_bodies(draw: &mut RaylibDraw, blueprint: &RagdollBlueprint, pose: [Transform], color: u32) {
+    for body in blueprint.bodies.iter() {
+        let t = pose[body.bone];
+        for shape in body.shapes.iter() {
+            match shape.geometry {
+                ShapeGeometry::Capsule { a, b, radius } => draw.capsule(t.apply(a), t.apply(b), radius, color, 0.9),
+                ShapeGeometry::Sphere { center, radius } => draw.sphere(t.apply(center), radius, color, 0.9),
+                ShapeGeometry::Box { center, half_extents, rotation } => draw.cuboid(half_extents, Transform::new(t.apply(center), t.q * rotation), color),
+            }
+        }
+    }
+}
+
+fn find_clip(clips: [ModelAnimation], name: str) -> ModelAnimation {
+    for i in 0..clips.len() {
+        if clips[i].name().as_str() == name {
+            return clips[i];
+        }
+    }
+    panic("{} has no clip `{}`", MODEL, name);
+}
+
+fn use_shader(model: Model, shader: Shader) {
+    for i in 0..model.material_count {
+        model.material(i).set_shader(shader);
+    }
+}
+
+fn glsl(source: str) -> String {
+    let mut out = String::from(GLSL_VERSION);
+    out.push_str(source);
+    out
+}
+
+#[cfg(family = "unix", arch = "aarch64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "unix", arch = "x86_64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "windows")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(arch = "wasm32")]
+const GLSL_VERSION: str = "#version 300 es
+precision highp float;
+";
+
+// skinned on the GPU from the bone matrices that `set_model_pose` updates
+const SKINNING_VS: str = "
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec3 vertexNormal;
+in vec4 vertexBoneIndices;
+in vec4 vertexBoneWeights;
+uniform mat4 boneMatrices[32];
+uniform mat4 mvp;
+uniform mat4 matModel;
+out vec2 fragTexCoord;
+out vec3 fragNormal;
+
+void main() {
+    ivec4 i = ivec4(vertexBoneIndices);
+    mat4 skin = vertexBoneWeights.x * boneMatrices[i.x] + vertexBoneWeights.y * boneMatrices[i.y]
+        + vertexBoneWeights.z * boneMatrices[i.z] + vertexBoneWeights.w * boneMatrices[i.w];
+    fragTexCoord = vertexTexCoord;
+    fragNormal = mat3(matModel) * mat3(skin) * vertexNormal;
+    gl_Position = mvp * skin * vec4(vertexPosition, 1.0);
+}
+";
+
+const LIT_FS: str = "
+in vec2 fragTexCoord;
+in vec3 fragNormal;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+out vec4 finalColor;
+
+void main() {
+    vec4 base = texture(texture0, fragTexCoord) * colDiffuse;
+    float light = 0.45 + 0.55 * max(dot(normalize(fragNormal), normalize(vec3(0.4, 1.0, 0.7))), 0.0);
+    finalColor = vec4(base.rgb * light, base.a);
+}
+";

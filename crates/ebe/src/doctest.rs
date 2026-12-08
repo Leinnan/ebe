@@ -11,83 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// One example: where it is, its lines, and what its fence says.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Example {
-    /// The documented file, from the project's root: `src/geo/geo.ebe`.
-    pub rel: String,
-    /// The line of the opening fence, from 1.
-    pub line: usize,
-    /// Each line of code: its line in the file (from 1), the byte column the code starts at
-    /// there, and the code.
-    pub code: Vec<(usize, usize, String)>,
-    pub ignore: bool,
-    pub no_run: bool,
-    pub should_panic: bool,
-}
-
-/// The examples in the doc comments of a file's text.
-pub fn extract(rel: &str, text: &str) -> Vec<Example> {
-    let mut out = Vec::new();
-    let mut open: Option<Example> = None;
-    for (index, line) in text.lines().enumerate() {
-        let number = index + 1;
-        let indent = line.len() - line.trim_start().len();
-        let rest = &line[indent..];
-        let doc = ((rest.starts_with("///") && !rest.starts_with("////")) || rest.starts_with("//!")).then_some(3);
-        let Some(marker) = doc else {
-            // a block that the comment does not close is not an example
-            open = None;
-            continue;
-        };
-        let mut start = indent + marker;
-        if line[start..].starts_with(' ') {
-            start += 1;
-        }
-        let content = &line[start..];
-        let fence = content.trim_start().strip_prefix("```");
-        match (&mut open, fence) {
-            (None, Some(info)) => {
-                let words: Vec<&str> = info.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()).collect();
-                let known = ["ebe", "ignore", "no_run", "should_panic"];
-                if words.iter().all(|w| known.contains(w)) {
-                    open = Some(Example {
-                        rel: rel.to_string(),
-                        line: number,
-                        code: Vec::new(),
-                        ignore: words.contains(&"ignore"),
-                        no_run: words.contains(&"no_run"),
-                        should_panic: words.contains(&"should_panic"),
-                    });
-                } else {
-                    // another language: skip to its closing fence
-                    open = Some(Example { rel: String::new(), line: 0, code: Vec::new(), ignore: true, no_run: true, should_panic: false });
-                }
-            }
-            (Some(_), Some(_)) => {
-                let example = open.take().unwrap();
-                if !example.rel.is_empty() && !example.code.iter().all(|(_, _, c)| c.trim().is_empty()) {
-                    out.push(example);
-                }
-            }
-            (Some(example), None) => {
-                // `# ` hides a line from the documentation, not from the example
-                let trimmed = content.trim_start();
-                let lead = content.len() - trimmed.len();
-                let (code, shift) = if trimmed == "#" {
-                    (String::new(), 0)
-                } else if let Some(hidden) = trimmed.strip_prefix("# ") {
-                    (format!("{}{hidden}", &content[..lead]), 2)
-                } else {
-                    (content.to_string(), 0)
-                };
-                example.code.push((number, start + shift, code));
-            }
-            (None, None) => {}
-        }
-    }
-    out
-}
+pub use ebe_doc_model::examples::{Example, extract, test_function};
 
 /// The `_test.ebe`-free `.ebe` files under `dir`, from `root`.
 fn sources(root: &Path, dir: &Path, out: &mut Vec<String>) {
@@ -119,6 +43,72 @@ pub fn examples(root: &Path) -> Vec<Example> {
     out
 }
 
+/// The core library's examples, ready to build: a pristine copy of the library under
+/// `.ebe/core-doctest/pristine/core` to read them from and point errors at, and the copy the
+/// tests are built in, `.ebe/core-doctest/core`, with the examples' test files. Gives the
+/// examples, the directory the original files are under (as `core/...`), the directory the
+/// generated ones are under, and where each generated line came from.
+pub fn prepare_core(root: &Path) -> Result<(Vec<Example>, PathBuf, PathBuf, Mapping), String> {
+    let dir = root.join(".ebe").join("core-doctest");
+    let pristine = dir.join("pristine");
+    // the copy is the library of the compiler that runs now: another compiler may have
+    // written it, and its marker would keep it as it was
+    let _ = std::fs::remove_file(pristine.join("core").join(".ready"));
+    ebe_engine::materialise_core(&pristine.join("core"))?;
+    let mut files = Vec::new();
+    sources(&pristine, &pristine.join("core"), &mut files);
+    files.sort();
+    let mut examples = Vec::new();
+    for rel in files {
+        if let Ok(text) = std::fs::read_to_string(pristine.join(&rel)) {
+            examples.extend(extract(&rel, &text));
+        }
+    }
+    let copy = ebe_engine::core_doctest_sources(root);
+    let _ = std::fs::remove_dir_all(&copy);
+    copy_tree(&pristine.join("core"), &copy)?;
+    let _ = std::fs::remove_file(copy.join(".ready"));
+    // the core library's examples are written as its users write them (`use core::json;`), so
+    // each is tested from a package of its own beside the library's, where its items clash
+    // with no other example's: `core/doctest_json_line_12`
+    let mut mapping = Vec::new();
+    for example in examples.iter().filter(|e| !e.ignore) {
+        let package = Path::new(&example.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let package = package.strip_prefix("core").unwrap_or(&package).trim_matches('/').replace('/', "_");
+        let package = if package.is_empty() { "core".to_string() } else { package };
+        let function = test_function(example);
+        let stem = function.strip_prefix("doc_").unwrap_or(&function);
+        let folder = format!("core/doctest_{package}_{stem}");
+        std::fs::create_dir_all(dir.join(&folder)).map_err(|e| format!("cannot create {folder}: {e}"))?;
+        mapping.push(write_test(&dir, &folder, example, &[])?);
+    }
+    Ok((examples, pristine, dir, mapping))
+}
+
+/// Writes each example's test file next to the file it is written in, under `dir`.
+fn write_tests(dir: &Path, examples: &[Example], packages: &[String]) -> Result<Mapping, String> {
+    let mut mapping = Vec::new();
+    // an `ignore` example is not even built
+    for example in examples.iter().filter(|e| !e.ignore) {
+        let parent = Path::new(&example.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        mapping.push(write_test(dir, &parent, example, packages)?);
+    }
+    Ok(mapping)
+}
+
+/// Writes an example's test file in `folder` (from `dir`), and says where its lines came from.
+fn write_test(
+    dir: &Path,
+    folder: &str,
+    example: &Example,
+    packages: &[String],
+) -> Result<(String, Vec<Option<Origin>>), String> {
+    let (text, origins) = generate(example, packages);
+    let rel = format!("{folder}/__{}_test.ebe", test_function(example));
+    std::fs::write(dir.join(&rel), text).map_err(|e| format!("cannot write {rel}: {e}"))?;
+    Ok((rel, origins))
+}
+
 /// Where a line of a generated file came from.
 #[derive(Debug, Clone)]
 pub struct Origin {
@@ -132,15 +122,8 @@ pub struct Origin {
 /// (by line, from 1; `None` for what was added around the example).
 pub type Mapping = Vec<(String, Vec<Option<Origin>>)>;
 
-/// The name of an example's test: `doc_geo_line_12`.
-pub fn test_function(example: &Example) -> String {
-    let stem = Path::new(&example.rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let clean: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    format!("doc_{clean}_line_{}", example.line)
-}
-
 /// The test file of an example, and where each of its lines came from.
-fn generate(example: &Example) -> (String, Vec<Option<Origin>>) {
+fn generate(example: &Example, packages: &[String]) -> (String, Vec<Option<Origin>>) {
     let mut text = String::new();
     let mut origins: Vec<Option<Origin>> = Vec::new();
     let mut add = |line: String, origin: Option<Origin>, text: &mut String| {
@@ -150,16 +133,28 @@ fn generate(example: &Example) -> (String, Vec<Option<Origin>>) {
     };
     let origin = |l: usize, column: usize, indent: usize| Origin { rel: example.rel.clone(), line: l, shift: column as isize - indent as isize };
     let has_main = example.code.iter().any(|(_, _, c)| c.trim_start().starts_with("fn main("));
+    // the package and its dependencies need no `use` to be named, as in the package's users'
+    // code they would: `raylib::init_window(..)`
+    let lines: Vec<&str> = example.code.iter().map(|(_, _, c)| c.as_str()).collect();
+    for name in unimported(&lines, packages) {
+        add(format!("use {name};"), None, &mut text);
+    }
     // `use` lines go before the test
     for (l, column, code) in example.code.iter().filter(|(_, _, c)| c.trim_start().starts_with("use ")) {
         add(code.clone(), Some(origin(*l, *column, 0)), &mut text);
     }
-    let body: Vec<&(usize, usize, String)> = example.code.iter().filter(|(_, _, c)| !c.trim_start().starts_with("use ")).collect();
-    if has_main {
-        for (l, column, code) in &body {
-            add(code.clone(), Some(origin(*l, *column, 0)), &mut text);
-        }
+    let rest: Vec<(usize, usize, String)> =
+        example.code.iter().filter(|(_, _, c)| !c.trim_start().starts_with("use ")).cloned().collect();
+    // items go before the test too, since a function holds statements only; with a `main`
+    // everything is an item
+    let (items, mut body) = if has_main { (rest, Vec::new()) } else { split_items(rest) };
+    for (l, column, code) in &items {
+        add(code.clone(), Some(origin(*l, *column, 0)), &mut text);
     }
+    // a failure that `?` would return fails the test instead, whatever its type
+    unwrap_questions(&mut body);
+    // `value // => shown` checks what the value shows as
+    let body = expect_values(body, &example.rel);
     // `should_panic` is set on the test the build reports, as any panic will do
     let attr = "#[test]".to_string();
     let name = test_function(example);
@@ -175,7 +170,11 @@ fn generate(example: &Example) -> (String, Vec<Option<Origin>>) {
     add(format!("fn {name}() {{"), None, &mut text);
     if !example.no_run {
         if has_main {
-            add("    main();".to_string(), None, &mut text);
+            // a `main` that takes the program's arguments is given none
+            let takes_args = example.code.iter().any(|(_, _, c)| {
+                c.trim_start().strip_prefix("fn main(").is_some_and(|rest| !rest.trim_start().starts_with(')'))
+            });
+            add(if takes_args { "    main(Vec::new());" } else { "    main();" }.to_string(), None, &mut text);
         } else {
             for (l, column, code) in &body {
                 add(format!("    {code}"), Some(origin(*l, *column, 4)), &mut text);
@@ -184,6 +183,161 @@ fn generate(example: &Example) -> (String, Vec<Option<Origin>>) {
     }
     add("}".to_string(), None, &mut text);
     (text, origins)
+}
+
+/// The lines of an example that declare items (`struct`, `enum`, `impl`, `fn` and the rest,
+/// with their attributes and doc comments), and its statements.
+type Lines = Vec<(usize, usize, String)>;
+fn split_items(lines: Lines) -> (Lines, Lines) {
+    use ebe_syntax::SyntaxKind::{L_BRACE, R_BRACE};
+    const STARTS: [&str; 12] =
+        ["struct ", "enum ", "impl ", "impl<", "trait ", "fn ", "const ", "static ", "type ", "pub ", "extern ", "#["];
+    let mut items = Vec::new();
+    let mut statements = Vec::new();
+    // inside an item: how deep in braces, and whether a brace has opened yet
+    let mut item: Option<(i64, bool)> = None;
+    for line in lines {
+        let code = line.2.trim_start();
+        if item.is_none() && STARTS.iter().any(|s| code.starts_with(s)) {
+            item = Some((0, false));
+        }
+        let Some((depth, opened)) = &mut item else {
+            statements.push(line);
+            continue;
+        };
+        for token in ebe_syntax::lex(&line.2) {
+            match token.kind {
+                L_BRACE => {
+                    *depth += 1;
+                    *opened = true;
+                }
+                R_BRACE => *depth -= 1,
+                _ => {}
+            }
+        }
+        let attribute_or_doc = code.starts_with("#[") || code.starts_with("///") || code.is_empty();
+        // an item ends where its braces close, or at its `;` (`struct Unit;`, `const N: i32 = 1;`)
+        let ended = *depth <= 0 && (*opened || code.ends_with(';')) && !attribute_or_doc;
+        items.push(line);
+        if ended {
+            item = None;
+        }
+    }
+    (items, statements)
+}
+
+/// Of `packages`, those the example names as `name::…` without a `use name;` of its own.
+fn unimported(code: &[&str], packages: &[String]) -> Vec<String> {
+    use ebe_syntax::SyntaxKind::{COLON2, COMMENT, IDENT, WHITESPACE};
+    let text: String = code.iter().filter(|l| !l.trim_start().starts_with("use ")).map(|l| format!("{l}\n")).collect();
+    let mut tokens = Vec::new();
+    let mut at = 0usize;
+    for token in ebe_syntax::lex(&text) {
+        let end = at + token.len as usize;
+        if !matches!(token.kind, WHITESPACE | COMMENT) {
+            tokens.push((token.kind, &text[at..end]));
+        }
+        at = end;
+    }
+    let mut named: Vec<String> = Vec::new();
+    for (i, (kind, word)) in tokens.iter().enumerate() {
+        let first = i == 0 || tokens[i - 1].0 != COLON2;
+        if *kind == IDENT
+            && first
+            && tokens.get(i + 1).is_some_and(|t| t.0 == COLON2)
+            && packages.iter().any(|p| p == word)
+            && !named.iter().any(|n| n == word)
+        {
+            named.push(word.to_string());
+        }
+    }
+    named.retain(|name| !code.iter().any(|l| l.trim() == format!("use {name};")));
+    named
+}
+
+/// Turns each statement that ends in `// => text` into the statement and a check that its
+/// value (or, for `let name = …;`, the name's) shows as `text` with `{:?}`.
+fn expect_values(body: Lines, rel: &str) -> Lines {
+    use ebe_syntax::SyntaxKind::COMMENT;
+    let mut out = Vec::with_capacity(body.len());
+    for (line, column, code) in body {
+        let mut at = 0usize;
+        let mut arrow = None;
+        for token in ebe_syntax::lex(&code) {
+            let end = at + token.len as usize;
+            if token.kind == COMMENT && code[at..end].starts_with("// =>") {
+                arrow = Some(at);
+            }
+            at = end;
+        }
+        let Some(arrow) = arrow else {
+            out.push((line, column, code));
+            continue;
+        };
+        let expected = code[arrow + "// =>".len()..].trim().to_string();
+        let statement = code[..arrow].trim_end();
+        let indent = &statement[..statement.len() - statement.trim_start().len()];
+        let statement = statement.trim_start();
+        if statement.is_empty() {
+            out.push((line, column, code));
+            continue;
+        }
+        let value = statement.strip_suffix(';').unwrap_or(statement).trim_end();
+        let literal = expected.replace('\\', "\\\\").replace('"', "\\\"");
+        let place = format!("{rel}:{line}");
+        let check = |what: &str| format!("{indent}assert_eq(format(\"{{:?}}\", {what}), \"{literal}\", \"the value at {place}\");");
+        if let Some(binding) = value.strip_prefix("let ") {
+            // `let n = s.len(); // => 3` checks `n`
+            let name = binding.trim_start().strip_prefix("mut ").unwrap_or(binding.trim_start());
+            let name: String = name.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            out.push((line, column, format!("{indent}{value};")));
+            if name.is_empty() || name == "_" {
+                out.push((line, column, format!("{indent}panic(\"`// =>` at {place} follows a `let` that names no one value\");")));
+            } else {
+                out.push((line, column, check(&name)));
+            }
+        } else {
+            // the expression itself stays where it was written, so errors in it are found there
+            out.push((line, column, check(&format!("({value})"))));
+        }
+    }
+    out
+}
+
+/// Turns each `?` of the example's own statements (not those in its closures and functions,
+/// which return what they say) into `.unwrap()`: a test returns nothing, and an error has no
+/// one type to be returned as.
+fn unwrap_questions(body: &mut [(usize, usize, String)]) {
+    use ebe_syntax::SyntaxKind::{CLOSURE_EXPR, FN, QUESTION, SOURCE_FILE, TRY_EXPR};
+    if !body.iter().any(|(_, _, c)| c.contains('?')) {
+        return;
+    }
+    let mut source = String::from("fn __example() {\n");
+    let mut starts = Vec::with_capacity(body.len());
+    for (_, _, code) in body.iter() {
+        starts.push(source.len());
+        source.push_str(code);
+        source.push('\n');
+    }
+    source.push_str("}\n");
+    let parse = ebe_syntax::parse(&source);
+    let mut questions: Vec<usize> = Vec::new();
+    for node in parse.syntax().descendants().filter(|n| n.kind() == TRY_EXPR) {
+        let owners = node.ancestors().skip(1).take_while(|a| a.kind() != SOURCE_FILE).filter(|a| matches!(a.kind(), CLOSURE_EXPR | FN)).count();
+        if owners != 1 {
+            continue;
+        }
+        if let Some(q) = node.children_with_tokens().filter_map(|e| e.into_token()).find(|t| t.kind() == QUESTION) {
+            questions.push(usize::from(q.text_range().start()));
+        }
+    }
+    // from the last, so that the earlier places stay where they are
+    questions.sort_unstable_by(|a, b| b.cmp(a));
+    for offset in questions {
+        let line = starts.partition_point(|s| *s <= offset) - 1;
+        let column = offset - starts[line];
+        body[line].2.replace_range(column..column + 1, ".unwrap()");
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
@@ -200,6 +354,37 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Put the project's other folders (`assets`, `native`, `testdata`, ...) beside the copied
+/// `src`, so `include_bytes("../assets/...")` in the sources finds the same file. Linked
+/// where the system allows it, copied otherwise.
+fn link_folders(root: &Path, dir: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(root).map_err(|e| format!("cannot read {}: {e}", root.display()))?.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if !path.is_dir() || text == "src" || text == "target" || text.starts_with('.') {
+            continue;
+        }
+        let target = dir.join(&name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => continue,
+            // a copy from an earlier run, where linking failed: copy it afresh
+            Ok(_) => std::fs::remove_dir_all(&target).map_err(|e| format!("cannot remove {}: {e}", target.display()))?,
+            Err(_) => {}
+        }
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&path, &target).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&path, &target).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            copy_tree(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Make the doctest project for `examples` under `.ebe/doctest`: a copy of the project
 /// without its tests, with the examples as tests.
 pub fn prepare(root: &Path, examples: &[Example]) -> Result<(PathBuf, Mapping), String> {
@@ -210,7 +395,8 @@ pub fn prepare(root: &Path, examples: &[Example]) -> Result<(PathBuf, Mapping), 
     // the manifest, with its path dependencies made absolute
     let text = std::fs::read_to_string(root.join("ebe.toml")).map_err(|e| format!("cannot read ebe.toml: {e}"))?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("invalid ebe.toml: {e}"))?;
-    if let Some(deps) = doc.get_mut("dependencies").and_then(|d| d.as_table_like_mut()) {
+    for section in ["dependencies", "dev-dependencies"] {
+        let Some(deps) = doc.get_mut(section).and_then(|d| d.as_table_like_mut()) else { continue };
         for (_, dep) in deps.iter_mut() {
             if let Some(table) = dep.as_table_like_mut()
                 && let Some(path) = table.get("path").and_then(|p| p.as_str()).map(str::to_string)
@@ -227,15 +413,16 @@ pub fn prepare(root: &Path, examples: &[Example]) -> Result<(PathBuf, Mapping), 
         std::fs::copy(&lock, dir.join(ebe_engine::deps::LOCKFILE)).map_err(|e| e.to_string())?;
     }
     copy_tree(&root.join("src"), &dir.join("src"))?;
-    let mut mapping = Vec::new();
-    // an `ignore` example is not even built
-    for example in examples.iter().filter(|e| !e.ignore) {
-        let (text, origins) = generate(example);
-        let parent = Path::new(&example.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        let rel = format!("{parent}/__{}_test.ebe", test_function(example));
-        std::fs::write(dir.join(&rel), text).map_err(|e| format!("cannot write {rel}: {e}"))?;
-        mapping.push((rel, origins));
-    }
+    link_folders(root, &dir)?;
+    let packages = ebe_engine::read_manifest(root)
+        .map(|m| {
+            std::iter::once(m.package.name.clone())
+                .chain(m.dependencies.keys().cloned())
+                .chain(m.dev_dependencies.keys().filter(|k| **k != m.package.name).cloned())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mapping = write_tests(&dir, examples, &packages)?;
     Ok((dir, mapping))
 }
 
@@ -379,6 +566,87 @@ mod tests {
     }
 
     #[test]
+    fn examples_follow_the_markdown_of_their_comment() {
+        // an indented block is an example, as it is on the pages; a fence the comment does
+        // not close, or one in a `////` comment, is not
+        let text = "/// Adds.\n///\n///     let x = 1;\n///     assert_eq(x, 1);\n///\n/// ```\n/// never closed\npub fn add() {}\n\n//// ```\n//// let y = 2;\n//// ```\n";
+        let found = extract("src/math.ebe", text);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].line, 3);
+        let code: Vec<(usize, usize, &str)> = found[0].code.iter().map(|(l, c, s)| (*l, *c, s.as_str())).collect();
+        assert_eq!(code, [(3, 8, "let x = 1;"), (4, 8, "assert_eq(x, 1);")]);
+    }
+
+    #[test]
+    fn packages_need_no_use_and_questions_unwrap() {
+        let example = Example {
+            rel: "src/a.ebe".into(),
+            line: 1,
+            code: vec![
+                (2, 4, "let w = raylib::open(\"a?\")?;".into()),
+                (3, 4, "let f = |x: i32| -> Result<i32, str> { Ok(x?) };".into()),
+                (4, 4, "core::io::print(w.size()?.width);".into()),
+            ],
+            ignore: false,
+            no_run: false,
+            should_panic: false,
+            output: None,
+        };
+        let (text, _) = generate(&example, &["raylib".to_string(), "lua".to_string()]);
+        assert_eq!(
+            text,
+            "use raylib;\n#[test]\nfn doc_a_line_1() {\n    let w = raylib::open(\"a?\").unwrap();\n    let f = |x: i32| -> Result<i32, str> { Ok(x?) };\n    core::io::print(w.size().unwrap().width);\n}\n"
+        );
+        let imported = Example { code: vec![(2, 4, "use raylib;".into()), (3, 4, "raylib::open();".into())], ..example };
+        let (text, _) = generate(&imported, &["raylib".to_string()]);
+        assert!(text.starts_with("use raylib;\n#[test]"), "{text}");
+    }
+
+    #[test]
+    fn items_go_before_the_test() {
+        let example = Example {
+            rel: "src/a.ebe".into(),
+            line: 1,
+            code: vec![
+                (2, 4, "#[reflect]".into()),
+                (3, 4, "struct Line { id: String }".into()),
+                (4, 4, "impl Line {".into()),
+                (5, 4, "    fn new() -> Line { Line { id: String::new() } }".into()),
+                (6, 4, "}".into()),
+                (7, 4, "let line = Line::new();".into()),
+                (8, 4, "const N: i32 = 2;".into()),
+                (9, 4, "assert(N == 2);".into()),
+            ],
+            ignore: false,
+            no_run: false,
+            should_panic: false,
+            output: None,
+        };
+        let (text, origins) = generate(&example, &[]);
+        assert_eq!(
+            text,
+            "#[reflect]\nstruct Line { id: String }\nimpl Line {\n    fn new() -> Line { Line { id: String::new() } }\n}\nconst N: i32 = 2;\n#[test]\nfn doc_a_line_1() {\n    let line = Line::new();\n    assert(N == 2);\n}\n"
+        );
+        assert_eq!(origins[5].as_ref().map(|o| o.line), Some(8));
+    }
+
+    #[test]
+    fn arrows_check_values_and_output_is_read() {
+        let text = "/// ```\n/// let p = Path::new(\"a/b.ebe\");\n/// p.file_name()  // => Some(\"b.ebe\")\n/// let n = p.len(); // => 7\n/// println(\"hi\");\n/// // Output:\n/// // hi\n/// ```\nfn f() {}\n";
+        let found = extract("src/a.ebe", text);
+        assert_eq!(found[0].output.as_deref(), Some("hi\n"));
+        let (generated, origins) = generate(&found[0], &[]);
+        assert!(
+            generated.contains("    assert_eq(format(\"{:?}\", (p.file_name())), \"Some(\\\"b.ebe\\\")\", \"the value at src/a.ebe:3\");\n"),
+            "{generated}"
+        );
+        assert!(generated.contains("    let n = p.len();\n    assert_eq(format(\"{:?}\", n), \"7\", \"the value at src/a.ebe:4\");\n"), "{generated}");
+        // both lines that come of `let n` are from line 4
+        let from: Vec<usize> = origins.iter().flatten().map(|o| o.line).collect();
+        assert_eq!(from, [2, 3, 4, 4, 5, 6, 7]);
+    }
+
+    #[test]
     fn a_test_wraps_statements_and_calls_main() {
         let example = Example {
             rel: "src/a.ebe".into(),
@@ -387,12 +655,16 @@ mod tests {
             ignore: false,
             no_run: false,
             should_panic: false,
+            output: None,
         };
-        let (text, origins) = generate(&example);
+        let (text, origins) = generate(&example, &[]);
         assert_eq!(text, "use core::Cell;\n#[test]\nfn doc_a_line_1() {\n    let c = Cell::new(1);\n}\n");
         assert_eq!(origins[3].as_ref().map(|o| (o.line, o.shift)), Some((3, 0)));
-        let with_main = Example { code: vec![(2, 4, "fn main() {}".into())], no_run: true, ..example };
-        let (text, _) = generate(&with_main);
+        let with_main = Example { code: vec![(2, 4, "fn main() {}".into())], no_run: true, ..example.clone() };
+        let (text, _) = generate(&with_main, &[]);
         assert_eq!(text, "fn main() {}\n#[test]\nfn doc_a_line_1() {\n}\n");
+        let with_args = Example { code: vec![(2, 4, "fn main(args: Vec<String>) {}".into())], ..example };
+        let (text, _) = generate(&with_args, &[]);
+        assert_eq!(text, "fn main(args: Vec<String>) {}\n#[test]\nfn doc_a_line_1() {\n    main(Vec::new());\n}\n");
     }
 }

@@ -1,5 +1,6 @@
 //! Semantic analysis for Ebe: item trees, package scopes, name resolution and type checking.
 
+pub mod cfg;
 pub mod check;
 pub mod consteval;
 pub mod dependencies;
@@ -9,7 +10,7 @@ pub mod ide;
 mod infer;
 pub mod item_tree;
 pub mod scope;
-pub mod target;
+pub use ebe_target as target;
 pub mod traits;
 pub mod ty;
 

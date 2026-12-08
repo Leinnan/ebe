@@ -11,7 +11,10 @@
 //! only by its description. A [Builder] puts a struct, a tuple, an array or an enum variant
 //! together from its parts. What cannot be done is an [Error].
 //!
-//! [core::json] and the `#[reflect]` struct form of [core::cli] are built on this package.
+//! [core::json], [core::ron], [core::toml], [core::csv], [core::msgpack] and the `#[reflect]`
+//! struct form of [core::cli] are built on this package.
+
+use core::{alloc_zeroed_bytes, char_from, dealloc_bytes};
 
 /// What sort of type a `TypeInfo` describes.
 #[copy]
@@ -153,15 +156,20 @@ struct Ops {
     map_get: *u8,
     /// `fn(map: *u8, key: *u8, value: *u8)`: move `*key` and `*value` into the map.
     map_insert: *u8,
+    /// `fn(to: *u8)`: write the type's `Default::default()` to the uninitialised `*to`. Null
+    /// when the type does not implement `Default`.
+    default: *u8,
 }
 
 /// The description of a type.
 pub struct TypeInfo {
     /// The type as `{}` and error messages name it: `Vec<Player>`.
     pub name: str,
-    /// The same with every struct and enum named by its package: `Vec<game::Player>`.
+    /// The same with every struct and enum named by its package: `Vec<game::Player>`. Types of
+    /// the root package and of `core` itself stand without one. `type_name::<T>()` gives it.
     pub path: str,
-    /// A number made from `path`. It is the same in every build, so it can go into a file.
+    /// A number made from the type's packages and names: different for every type and the
+    /// same in every build, so it can go into a file. `type_id::<T>()` gives it.
     pub id: u64,
     /// What sort of type this is, which says which of the other fields mean something.
     pub kind: Kind,
@@ -207,6 +215,11 @@ impl TypeInfo {
     /// The field of a struct or a tuple with this name, and its position.
     pub fn field(&self, name: str) -> Option<usize> {
         index_of_field(self.fields, name)
+    }
+
+    /// Whether the type implements `Default`, so that [Value::default_of] can make one.
+    pub fn has_default(&self) -> bool {
+        !self.ops.default.is_null()
     }
 
     /// The variant of an enum with this name, and its position.
@@ -272,6 +285,86 @@ impl Attr {
     /// Whether `key` is among the arguments, with a value or as a bare name.
     pub fn has(&self, key: str) -> bool {
         self.get(key).is_some()
+    }
+}
+
+/// `name`, a field's `snake_case` or a variant's `PascalCase` name, in the `case` a
+/// `rename_all = "case"` attribute names, as `serde` renames: `snake_case`, `camelCase`,
+/// `PascalCase`, `kebab-case`, `SCREAMING_SNAKE_CASE`, `SCREAMING-KEBAB-CASE`, and
+/// `lowercase` or `UPPERCASE`, which change the letters only. Any other case leaves the name
+/// as it is.
+///
+/// ```
+/// use core::reflect;
+///
+/// assert(reflect::recase("field_of_view", "camelCase").as_str() == "fieldOfView");
+/// assert(reflect::recase("SafeArea", "kebab-case").as_str() == "safe-area");
+/// assert(reflect::recase("field_of_view", "UPPERCASE").as_str() == "FIELD_OF_VIEW");
+/// ```
+pub fn recase(name: str, case: str) -> String {
+    if case == "lowercase" || case == "UPPERCASE" {
+        let mut out = String::new();
+        for c in name.chars() {
+            out.push_char(letter_case(c, case == "UPPERCASE"));
+        }
+        return out;
+    }
+    let separator = if case == "snake_case" || case == "SCREAMING_SNAKE_CASE" {
+        b'_'
+    } else if case == "kebab-case" || case == "SCREAMING-KEBAB-CASE" {
+        b'-'
+    } else if case == "camelCase" || case == "PascalCase" {
+        0
+    } else {
+        return String::from(name);
+    };
+    let screaming = case == "SCREAMING_SNAKE_CASE" || case == "SCREAMING-KEBAB-CASE";
+    // the words of the name, lower case
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    for c in name.chars() {
+        if c == '_' || c == '-' {
+            if word.len() > 0 {
+                words.push(word);
+                word = String::new();
+            }
+            continue;
+        }
+        let upper = c >= 'A' && c <= 'Z';
+        if upper && word.len() > 0 {
+            words.push(word);
+            word = String::new();
+        }
+        word.push_char(letter_case(c, false));
+    }
+    if word.len() > 0 {
+        words.push(word);
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < words.len() {
+        if separator != 0 && i > 0 {
+            out.push_byte(separator);
+        }
+        let mut first = true;
+        for c in words[i].as_str().chars() {
+            let capital = if separator == 0 { first && (i > 0 || case == "PascalCase") } else { screaming };
+            out.push_char(letter_case(c, capital));
+            first = false;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// An ASCII letter in upper or lower case; any other character as it is.
+fn letter_case(c: char, upper: bool) -> char {
+    if upper && c >= 'a' && c <= 'z' {
+        char_from(c as u32 - 32)
+    } else if !upper && c >= 'A' && c <= 'Z' {
+        char_from(c as u32 + 32)
+    } else {
+        c
     }
 }
 
@@ -369,28 +462,31 @@ unchecked fn op_map_insert<K, V>(map: *u8, key: *u8, value: *u8) {
     map.insert((key as *K).read(), (value as *V).read());
 }
 
+unchecked fn op_default<T: Default>(to: *u8) {
+    (to as *T).write(T::default());
+}
+
 // --- raw memory --------------------------------------------------------------------------------
 
 extern "C" {
-    fn malloc(size: usize) -> *u8;
-    fn free(ptr: *u8);
     fn memcpy(dst: *u8, src: *u8, n: usize) -> *u8;
-    fn memset(dst: *u8, byte: i32, n: usize) -> *u8;
 }
 
 /// Room for one value of the described type, all zero. Never null, so that a type without
 /// any bytes still has an address.
 unchecked fn room_for(info: &TypeInfo) -> *u8 {
-    let mut bytes = info.size;
-    if bytes == 0 {
-        bytes = 1;
-    }
-    let ptr = malloc(bytes);
-    if ptr.is_null() {
-        panic("out of memory");
-    }
-    memset(ptr, 0, bytes);
-    ptr
+    alloc_zeroed_bytes(room_size(info), info.align)
+}
+
+/// How many bytes `room_for` gives a value of the described type: a type without any bytes
+/// still has one, so that it has an address.
+fn room_size(info: &TypeInfo) -> usize {
+    if info.size == 0 { 1 } else { info.size }
+}
+
+/// Give back the room `room_for` made for a value, without destroying the value.
+unchecked fn free_room(ptr: *u8, info: &TypeInfo) {
+    dealloc_bytes(ptr, room_size(info), info.align);
 }
 
 /// Destroy the value at `ptr`, leaving its bytes behind.
@@ -809,7 +905,7 @@ pub fn of_mut<T>(value: &mut T) -> Mut {
 /// Move the value out of its box into `to`, which holds nothing.
 unchecked fn move_into(value: Value, to: *u8) {
     memcpy(to, value.ptr, value.info.size);
-    free(value.ptr);
+    free_room(value.ptr, value.info);
     forget(value);
 }
 
@@ -994,7 +1090,7 @@ impl Mut {
         unchecked {
             let push = self.info.ops.list_push as fn(*u8, *u8);
             push(self.ptr, value.ptr);
-            free(value.ptr);
+            free_room(value.ptr, value.info);
             forget(value);
         }
         Ok(())
@@ -1015,8 +1111,8 @@ impl Mut {
         unchecked {
             let insert = self.info.ops.map_insert as fn(*u8, *u8, *u8);
             insert(self.ptr, key.ptr, value.ptr);
-            free(key.ptr);
-            free(value.ptr);
+            free_room(key.ptr, key.info);
+            free_room(value.ptr, value.info);
             forget(key);
             forget(value);
         }
@@ -1051,7 +1147,7 @@ impl Value {
         }
         unchecked {
             let value = (self.ptr as *T).read();
-            free(self.ptr);
+            free_room(self.ptr, self.info);
             forget(self);
             Ok(value)
         }
@@ -1116,6 +1212,20 @@ impl Value {
         }
     }
 
+    /// The value of the described type that its `Default` gives. [Error::Unsupported] when
+    /// the type does not implement `Default`.
+    pub fn default_of(info: &TypeInfo) -> Result<Value, Error> {
+        if !info.has_default() {
+            return Err(Error::Unsupported { ty: info.name, operation: "make the default of" });
+        }
+        unchecked {
+            let room = room_for(info);
+            let make = info.ops.default as fn(*u8);
+            make(room);
+            Ok(Value { ptr: room, info })
+        }
+    }
+
     /// The unit value `()`.
     pub fn unit(info: &TypeInfo) -> Result<Value, Error> {
         match info.kind {
@@ -1175,7 +1285,7 @@ impl Drop for Value {
     fn drop(&mut self) {
         unchecked {
             drop_in_place(self.ptr, self.info);
-            free(self.ptr);
+            free_room(self.ptr, self.info);
         }
     }
 }
@@ -1340,7 +1450,7 @@ impl Drop for Builder {
                 }
                 i += 1;
             }
-            free(self.ptr);
+            free_room(self.ptr, self.info);
         }
     }
 }

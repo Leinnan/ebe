@@ -1,0 +1,105 @@
+// Where every entity with a component was on past ticks, for lag compensation.
+
+use netcode::{History, Tick};
+use world::{Entity, Query, Read, World};
+
+/// The values of component `T` of every entity that has one, on the last ticks: the server
+/// records it each tick after moving things, and judges a client's hit against where the
+/// target was on the tick the client saw (`netcode::rewind_tick`).
+///
+/// ```
+/// # use netcode::{rewind_tick, Tick};
+/// # use world::World;
+/// # #[copy] struct Pose { x: f32 }
+/// # struct SwingInput { view_tick: u16 }
+/// # let mut world = World::new();
+/// # let wolf = world.spawn();
+/// # world.insert(wolf, Pose { x: 0.0 });
+/// # let mut poses: ViewHistory<Pose> = ViewHistory::new(60);
+/// # for t in 30u32..40 {
+/// #     world.edit_component::<Pose, ()>(wolf, |value| { value.x = t as f32; }).unwrap();
+/// #     poses.record(&mut world, t);
+/// # }
+/// # world.edit_component::<Pose, ()>(wolf, |value| { value.x = 40.0; }).unwrap();
+/// # let tick: Tick = 40;
+/// # let input = SwingInput { view_tick: 36 };
+/// # let candidates = [wolf].to_vec();
+/// // each tick, after movement
+/// poses.record(&mut world, tick);
+/// // a swing from a client that showed tick `input.view_tick`
+/// let then = rewind_tick(tick, input.view_tick, 15);
+/// for victim in candidates.iter() {
+///     let pose = poses.at(*victim, then).unwrap_or(world.component::<Pose>(*victim).unwrap());
+///     // .. judge the swing against `pose` ..
+/// #   assert(pose.x == 36.0);
+/// }
+/// ```
+pub struct ViewHistory<T> {
+    capacity: u32,
+    entities: Map<u64, History<T>>,
+}
+
+impl<T: Clone> ViewHistory<T> {
+    /// A history of the last `capacity` ticks (60 is a second at 60 ticks).
+    pub fn new(capacity: u32) -> ViewHistory<T> {
+        ViewHistory { capacity, entities: Map::new() }
+    }
+
+    /// Keep the value of `T` of every entity that has one as it is after tick `tick`, and
+    /// forget entities that no longer have one.
+    pub fn record(&mut self, world: &mut World, tick: Tick) {
+        let capacity = self.capacity;
+        let mut seen: Vec<u64> = Vec::new();
+        let visited = &mut seen;
+        let history = &mut self.entities;
+        Query::<Read<T>>::new().for_each(world, |_world, entity, value| {
+            let bits = entity.to_bits();
+            visited.push(bits);
+            let copy: T = value.clone();
+            match history.get_mut(&bits) {
+                Some(h) => h.record(tick, copy),
+                None => {
+                    let mut h: History<T> = History::new(capacity);
+                    h.record(tick, copy);
+                    history.insert(bits, h);
+                }
+            }
+        });
+        if seen.len() != self.entities.len() {
+            let mut keep: Map<u64, bool> = Map::new();
+            for b in seen.iter() {
+                keep.insert(*b, true);
+            }
+            self.entities.retain(|bits, _h| keep.contains_key(bits));
+        }
+    }
+
+    /// Keep `value` as one entity's value after tick `tick`.
+    pub fn record_entity(&mut self, entity: Entity, tick: Tick, value: T) {
+        let capacity = self.capacity;
+        let bits = entity.to_bits();
+        if !self.entities.contains_key(&bits) {
+            self.entities.insert(bits, History::new(capacity));
+        }
+        self.entities.get_mut(&bits).unwrap().record(tick, value);
+    }
+
+    /// The entity's value after tick `tick` (or the newest before it); `None` when it had
+    /// none recorded then.
+    pub fn at(&self, entity: Entity, tick: Tick) -> Option<T> {
+        match self.entities.get(&entity.to_bits()) {
+            Some(h) => h.at(tick),
+            None => None,
+        }
+    }
+
+    /// How many entities it keeps a history of.
+    pub fn len(&self) -> usize {
+        self.entities.len()
+    }
+
+    /// Forget everything.
+    pub fn clear(&mut self) {
+        self.entities.clear();
+    }
+}

@@ -1,0 +1,232 @@
+//! Textures made ready for the GPU by tools that bake assets: block-compressed levels, their
+//! mip chains, and the KTX2 files that hold them.
+//!
+//! - [encode_bc7] (Basis Universal's bc7f encoder, at a [Quality]), [encode_bc5] for normal
+//!   maps (red and green), [encode_bc4] for one channel; [decode_bc7], [decode_bc5] and
+//!   [decode_bc4] turn blocks back into texels, to check them or read them on the CPU.
+//! - [encode_astc] (Arm's astcenc, blocks of 4 by 4) for the GPUs of phones, which do not
+//!   read BC formats; [decode_astc].
+//! - [mip_chain]: every level down to 1 by 1, filtered as its [MipKind] asks: plain, in
+//!   linear light for sRGB colour, as unit vectors for normal maps, or keeping how much of an
+//!   alpha-tested picture passes its cut-off.
+//! - [ktx2_of]: a KTX2 file of levels already encoded, each supercompressed with Zstandard or
+//!   not.
+//! - [encode_ktx2]: all of it at once, as an [Options] says: [Options::color],
+//!   [Options::data], [Options::normal].
+//! - [png_of]: a PNG file of RGBA texels, without SDL.
+//!
+//! Images are RGBA, four bytes a texel, rows from the top. Levels whose sides are not
+//! multiples of 4 are encoded in whole blocks, the texels past the edge copied from the last
+//! row and column.
+//!
+//! ```ebe no_run
+//! use core::fs;
+//!
+//! let rgba: Vec<u8> = Vec::new(); // a decoded picture, 4 bytes a texel
+//! let file = encode_ktx2(512, 512, rgba.as_slice(), &Options::color()).unwrap();
+//! fs::write("albedo.ktx2", file.as_slice()).unwrap();
+//! ```
+
+/// What a texture's texels are stored as, as the GPU reads them.
+#[copy]
+pub enum Format {
+    /// BC7 of sRGB colour and linear alpha: base colours.
+    Bc7Srgb,
+    /// BC7 of linear values: masks, roughness and metalness, packed data.
+    Bc7,
+    /// BC5: two channels (red and green) of 8 bytes each, as tangent-space normals keep.
+    Bc5,
+    /// BC4: one channel (red).
+    Bc4,
+    /// ASTC in blocks of 4 by 4, sRGB colour and linear alpha: base colours on phones.
+    Astc4x4Srgb,
+    /// ASTC in blocks of 4 by 4, linear values.
+    Astc4x4,
+    /// Four bytes a texel, sRGB colour and linear alpha.
+    Rgba8Srgb,
+    /// Four bytes a texel, linear.
+    Rgba8,
+}
+
+impl Format {
+    /// Its number among Vulkan's formats, as KTX2 files name it.
+    pub fn vk_format(self) -> u32 {
+        match self {
+            Format::Bc7Srgb => 146,
+            Format::Bc7 => 145,
+            Format::Bc5 => 141,
+            Format::Bc4 => 139,
+            Format::Astc4x4Srgb => 158,
+            Format::Astc4x4 => 157,
+            Format::Rgba8Srgb => 43,
+            Format::Rgba8 => 37,
+        }
+    }
+
+    /// Whether it is stored in blocks of 4 by 4.
+    pub fn is_blocks(self) -> bool {
+        match self {
+            Format::Rgba8Srgb | Format::Rgba8 => false,
+            _ => true,
+        }
+    }
+
+    /// The bytes of one block, or of one texel for formats not in blocks.
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Format::Bc4 => 8,
+            Format::Rgba8Srgb | Format::Rgba8 => 4,
+            _ => 16,
+        }
+    }
+
+    /// Whether its colours are sRGB.
+    pub fn is_srgb(self) -> bool {
+        match self {
+            Format::Bc7Srgb | Format::Astc4x4Srgb | Format::Rgba8Srgb => true,
+            _ => false,
+        }
+    }
+
+    /// How many bytes a level of `width` by `height` takes.
+    pub fn level_bytes(self, width: u32, height: u32) -> usize {
+        if self.is_blocks() {
+            block_count(width, height) * self.block_bytes()
+        } else {
+            (width.max(1) as usize) * (height.max(1) as usize) * 4
+        }
+    }
+}
+
+/// How hard [encode_bc7] and [encode_astc] look for each block's best encoding: each step
+/// is slower and a little closer.
+#[copy]
+pub enum Quality {
+    /// BC7: mode 6 only, very fast, weak on alpha and on blocks of two colours. ASTC:
+    /// astcenc's `fastest`.
+    Fastest,
+    /// BC7: two subsets and dual planes too. ASTC: `fast`.
+    Fast,
+    /// BC7: every mode bc7f has. ASTC: `medium`.
+    Default,
+    /// BC7: and partly analytical endpoint searches. ASTC: `thorough`.
+    Slow,
+    /// BC7: and the full searches, for the best bc7f gives. ASTC: `exhaustive`.
+    Slowest,
+}
+
+impl Quality {
+    /// The bc7f flags (`cPackBC7Flag*`) it stands for.
+    pub fn flags(self) -> u32 {
+        match self {
+            Quality::Fastest => 128,
+            Quality::Fast => 1 | 2 | 16 | 32 | 128,
+            Quality::Default => 255,
+            Quality::Slow => 255 | 256 | 512,
+            Quality::Slowest => (1023 | 1024 | 2048) & !128u32,
+        }
+    }
+
+    /// The astcenc quality (0 to 100, its `ASTCENC_PRE_*` presets) it stands for.
+    pub fn astc(self) -> f32 {
+        match self {
+            Quality::Fastest => 0.0,
+            Quality::Fast => 10.0,
+            Quality::Default => 60.0,
+            Quality::Slow => 98.0,
+            Quality::Slowest => 100.0,
+        }
+    }
+}
+
+/// How [encode_ktx2] makes a texture.
+#[copy]
+pub struct Options {
+    /// What the texels are stored as.
+    pub format: Format,
+    /// How its mips are made; `None` for the first level alone.
+    pub mips: Option<MipKind>,
+    /// How hard BC7 and ASTC blocks are searched.
+    pub quality: Quality,
+    /// The Zstandard level each level is supercompressed at; `None` to store them as they
+    /// are.
+    pub zstd: Option<i32>,
+}
+
+impl Options {
+    /// Base colour: BC7 sRGB with mips made in linear light, supercompressed at level 19.
+    pub fn color() -> Options {
+        Options { format: Format::Bc7Srgb, mips: Some(MipKind::Srgb), quality: Quality::Slow, zstd: Some(19) }
+    }
+
+    /// Data that is not colour (masks, roughness, height): BC7 linear with plain mips.
+    pub fn data() -> Options {
+        Options { format: Format::Bc7, mips: Some(MipKind::Linear), quality: Quality::Slow, zstd: Some(19) }
+    }
+
+    /// Base colour for a phone's GPU: ASTC 4 by 4 sRGB with mips made in linear light,
+    /// supercompressed at level 19.
+    pub fn color_astc() -> Options {
+        Options { format: Format::Astc4x4Srgb, mips: Some(MipKind::Srgb), quality: Quality::Slow, zstd: Some(19) }
+    }
+
+    /// Data that is not colour, for a phone's GPU: ASTC 4 by 4 linear with plain mips.
+    pub fn data_astc() -> Options {
+        Options { format: Format::Astc4x4, mips: Some(MipKind::Linear), quality: Quality::Slow, zstd: Some(19) }
+    }
+
+    /// A tangent-space normal map: BC5 of its red and green, with renormalized mips.
+    pub fn normal() -> Options {
+        Options { format: Format::Bc5, mips: Some(MipKind::Normal), quality: Quality::Slow, zstd: Some(19) }
+    }
+
+    /// These options with other mips.
+    pub fn with_mips(self, mips: Option<MipKind>) -> Options {
+        Options { mips, ..self }
+    }
+
+    /// These options at another quality.
+    pub fn with_quality(self, quality: Quality) -> Options {
+        Options { quality, ..self }
+    }
+
+    /// These options with another supercompression.
+    pub fn with_zstd(self, zstd: Option<i32>) -> Options {
+        Options { zstd, ..self }
+    }
+}
+
+/// One level encoded as `format`: blocks for the block formats, the texels themselves for
+/// RGBA8.
+pub fn encode_level(format: Format, width: u32, height: u32, rgba: [u8], quality: Quality) -> Vec<u8> {
+    match format {
+        Format::Bc7Srgb | Format::Bc7 => encode_bc7(width, height, rgba, quality),
+        Format::Bc5 => encode_bc5(width, height, rgba),
+        Format::Bc4 => encode_bc4(width, height, rgba, 0),
+        Format::Astc4x4Srgb => encode_astc(width, height, rgba, true, quality),
+        Format::Astc4x4 => encode_astc(width, height, rgba, false, quality),
+        Format::Rgba8Srgb | Format::Rgba8 => {
+            let mut out: Vec<u8> = Vec::with_capacity(rgba.len());
+            out.extend_from_slice(rgba);
+            out
+        }
+    }
+}
+
+/// A KTX2 file of the picture `rgba`, `width` by `height`, made as `options` says: its mips,
+/// each level encoded, and supercompressed.
+pub fn encode_ktx2(width: u32, height: u32, rgba: [u8], options: &Options) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return Err(format("{} bytes are not an RGBA picture of {} by {}", rgba.len(), width, height));
+    }
+    let mut levels: Vec<Vec<u8>> = Vec::new();
+    match options.mips {
+        Some(kind) => {
+            for level in mip_chain(width, height, rgba, kind).iter() {
+                levels.push(encode_level(options.format, level.width, level.height, level.rgba.as_slice(), options.quality));
+            }
+        }
+        None => levels.push(encode_level(options.format, width, height, rgba, options.quality)),
+    }
+    ktx2_of(options.format, width, height, levels.as_slice(), options.zstd)
+}

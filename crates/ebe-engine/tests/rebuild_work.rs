@@ -90,3 +90,82 @@ fn each_kind_of_edit_costs_what_it_should() {
     assert_eq!(out, last);
     assert_eq!((c.parse, c.checked, c.plans, c.links, c.disk_hits), (0, 0, 0, 0, 0), "restart: {c:?}");
 }
+
+/// A project with one dependency, and its manifest with `profiles` added.
+fn with_dependency(profiles: &str) -> (Workspace, String) {
+    let manifest = |profiles: &str| format!("[package]\nname = \"app\"\n\n[dependencies]\ngeo = {{ path = \"deps/geo\" }}\n{profiles}");
+    let ws = Workspace::with_manifest(
+        &manifest(profiles),
+        &[
+            ("src/main.ebe", "use geo;\n\nfn main() {\n    println(\"{}\", geo::sum(10) + helper());\n}\n"),
+            ("src/helper.ebe", "fn helper() -> i64 { 1 }\n"),
+            ("deps/geo/ebe.toml", "[package]\nname = \"geo\"\n"),
+            (
+                "deps/geo/src/geo.ebe",
+                "pub fn sum(n: i64) -> i64 {\n    let mut total = 0;\n    let mut i = 0;\n    while i < n {\n        total = total + i;\n        i = i + 1;\n    }\n    total\n}\n",
+            ),
+        ],
+    );
+    (ws, manifest(""))
+}
+
+#[test]
+fn building_a_package_otherwise_recompiles_only_its_objects() {
+    let (ws, plain) = with_dependency("");
+    let engine = ws.engine();
+    let (_, first) = rebuild(&ws, &engine, || {});
+    assert_eq!(first, "46\n");
+
+    let (c, out) = rebuild(&ws, &engine, || ws.write("ebe.toml", &format!("{plain}\n[profile.dev.package.geo]\nopt = \"speed\"\n")));
+    assert_eq!(out, first);
+    assert_eq!((c.parse, c.objects, c.instances, c.links), (0, 1, 0, 1), "geo built for speed: {c:?}");
+
+    // a profile's own settings are every package's, but `"*"` covers all but the project's
+    // own code; geo's object as it first was comes from the cache
+    let (c, out) = rebuild(&ws, &engine, || {
+        ws.write("ebe.toml", &format!("{plain}\n[profile.dev]\nopt = \"size\"\n[profile.dev.package.\"*\"]\nopt = \"none\"\n"))
+    });
+    assert_eq!(out, first);
+    assert_eq!((c.objects, c.links), (2, 1), "the project's own code built for size: {c:?}");
+    // `main`'s unit, and a shard with code the compiler made for the project's
+    assert!((1..=2).contains(&c.instances), "the project's own code built for size: {c:?}");
+
+    // back as it was: every object is in the cache
+    let (c, out) = rebuild(&ws, &engine, || ws.write("ebe.toml", &plain));
+    assert_eq!(out, first);
+    assert_eq!((c.objects, c.instances), (0, 0), "back to the defaults: {c:?}");
+}
+
+#[test]
+fn a_profile_of_the_projects_own_builds_apart() {
+    let (ws, _) = with_dependency("\n[profile.fast]\ninherits = \"dev\"\nopt = \"speed\"\n");
+    let engine = ws.engine();
+    let dev = engine.build();
+    let options = ebe_engine::BuildOptions {
+        custom_profile: Some(ebe_engine::ProfileName::new("fast").unwrap()),
+        ..Default::default()
+    };
+    let fast = engine.build_with(options);
+    let (dev, fast) = (dev.output.unwrap(), fast.output.unwrap());
+    assert_ne!(dev, fast);
+    assert!(fast.components().any(|c| c.as_os_str() == "fast"), "{}", fast.display());
+    for program in [&dev, &fast] {
+        let run = std::process::Command::new(program).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "46\n");
+    }
+    assert_ne!(std::fs::read(&dev).unwrap(), std::fs::read(&fast).unwrap());
+    // switching back to dev rebuilds nothing
+    engine.reset_counters();
+    engine.build();
+    let c = engine.counters();
+    assert_eq!((c.objects, c.instances), (0, 0), "dev again: {c:?}");
+}
+
+#[test]
+fn a_mistake_in_a_profile_is_reported_on_the_manifest() {
+    let (ws, _) = with_dependency("\n[profile.dev.package.goe]\nopt = \"speed\"\n[profile.odd]\nopt = \"none\"\n");
+    let result = ws.engine().build();
+    let shown = common::render(&ws.root, &result);
+    assert!(shown.contains("`goe` is not a dependency"), "{shown}");
+    assert!(shown.contains("`[profile.odd]` must say what it inherits from"), "{shown}");
+}

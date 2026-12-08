@@ -1,0 +1,206 @@
+// The particle modifiers games' effects use: pulls, whirls, kill spheres, size envelopes,
+// colour gradients brighter than 1, quads along the way particles go, and trails.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu::Format;
+use ebegine::render::{DrawList, EmitShape, Emitter, Facing, Gradient, Growth, ParticleSettings, Particles, Trail};
+
+fn resting() -> ParticleSettings {
+    ParticleSettings { rate: 0.0, speed: Vec2::ZERO, lifetime: Vec2::new(10.0, 10.0), ..ParticleSettings::new() }
+}
+
+#[test]
+fn a_gradient_blends_between_its_keys_and_holds_at_its_ends() {
+    let g = Gradient::new().key(0.0, Vec4::new(6.0, 4.0, 2.0, 0.0)).key(0.5, Vec4::new(2.0, 2.0, 2.0, 1.0)).key(1.0, Vec4::ZERO);
+    assert_eq(g.len(), 3);
+    assert(g.at(-1.0).abs_diff_eq(Vec4::new(6.0, 4.0, 2.0, 0.0), 0.0001));
+    assert(g.at(0.25).abs_diff_eq(Vec4::new(4.0, 3.0, 2.0, 0.5), 0.0001));
+    assert(g.at(0.75).abs_diff_eq(Vec4::new(1.0, 1.0, 1.0, 0.5), 0.0001));
+    assert(g.at(2.0).abs_diff_eq(Vec4::ZERO, 0.0001));
+    // without keys, a particle takes its start and end colours
+    let s = resting();
+    assert(s.colors.is_empty());
+    assert_eq(s.color_at(0.0).w, 1.0);
+    assert_eq(s.color_at(1.0).w, 0.0);
+}
+
+#[test]
+fn an_envelope_grows_a_particle_then_shrinks_it_towards_its_end() {
+    let grow = Growth::Envelope(0.2, 0.5, 0.25);
+    assert_eq(grow.factor(0.0), 0.0);
+    assert(grow.factor(0.1) > 0.4 && grow.factor(0.1) < 0.6);
+    assert_eq(grow.factor(0.3), 1.0);
+    assert_eq(grow.factor(0.5), 1.0);
+    assert(grow.factor(1.0) - 0.25 < 0.0001);
+    // no rise: born full size
+    assert_eq(Growth::Envelope(0.0, 1.0, 1.0).factor(0.0), 1.0);
+    let s = ParticleSettings { growth: grow, size: Vec2::new(0.1, 0.2), ..resting() };
+    assert(s.size_at(0.15, 0.3) - 0.15 < 0.0001);
+    // linear: from size.x to size.y whatever the particle's own
+    let linear = ParticleSettings { size: Vec2::new(1.0, 3.0), ..resting() };
+    assert_eq(linear.size_at(9.0, 0.5), 2.0);
+}
+
+#[test]
+fn a_pull_and_a_kill_sphere_take_particles_into_the_middle_and_end_them_there() {
+    let s = ParticleSettings { shape: EmitShape::Ring(1.0), max: 32, pull: 6.0, kill_within: 0.12, ..resting() };
+    let mut e = Emitter::new(s, 3);
+    e.burst(20);
+    assert_eq(e.len(), 20);
+    for i in 0..e.len() {
+        assert(e.position(i).length() - 1.0 < 0.0001);
+    }
+    for _ in 0..200 {
+        e.update(1.0 / 60.0);
+    }
+    assert_eq(e.len(), 0);
+}
+
+#[test]
+fn a_swirl_and_a_whirl_send_particles_around_the_emitters_axis() {
+    let s = ParticleSettings { shape: EmitShape::Ring(1.0), max: 8, swirl: Vec2::new(1.0, 1.0), whirl: 0.5, ..resting() };
+    let mut e = Emitter::new(s, 5);
+    e.burst(8);
+    for i in 0..e.len() {
+        let p = e.position(i);
+        let v = e.velocity(i);
+        // across the radius, in the ring's plane, at the speed given
+        assert(v.dot(p).abs() < 0.0001);
+        assert(v.y.abs() < 0.0001);
+        assert(v.length() - 1.0 < 0.0001);
+    }
+    e.update(0.1);
+    for i in 0..e.len() {
+        // still going around the same way: counterclockwise seen from above
+        let p = e.position(i);
+        assert(Vec3::Y.cross(p).dot(e.velocity(i)) > 0.0);
+    }
+}
+
+#[test]
+fn particles_that_do_not_move_stay_where_they_started() {
+    let s = ParticleSettings { speed: Vec2::new(5.0, 5.0), gravity: Vec3::new(0.0, -9.8, 0.0), moves: false, ..resting() };
+    let mut e = Emitter::new(s, 1);
+    e.transform = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0));
+    e.burst(1);
+    e.update(0.5);
+    assert(e.position(0).abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 0.0001));
+}
+
+#[test]
+fn scatter_lift_and_jitter_add_to_where_particles_go() {
+    let s = ParticleSettings { max: 200, direction: Vec3::X, spread: 0.0, speed: Vec2::new(2.0, 2.0), scatter: Vec2::new(1.0, 1.0), lift: Vec2::new(3.0, 3.0), ..resting() };
+    let mut e = Emitter::new(s, 9);
+    e.burst(200);
+    let mut sum = Vec3::ZERO;
+    for i in 0..e.len() {
+        let v = e.velocity(i);
+        // two along X and three up, and one more of any way
+        assert((v - Vec3::new(2.0, 3.0, 0.0)).length() - 1.0 < 0.0001);
+        sum = sum + v;
+    }
+    let mean = sum * (1.0 / 200.0);
+    assert(mean.abs_diff_eq(Vec3::new(2.0, 3.0, 0.0), 0.2));
+    let boxed = ParticleSettings { max: 50, speed: Vec2::ZERO, jitter: Vec3::new(0.5, 0.0, 0.25), ..resting() };
+    let mut j = Emitter::new(boxed, 2);
+    j.burst(50);
+    for i in 0..j.len() {
+        let v = j.velocity(i);
+        assert(v.x.abs() <= 0.5 && v.y == 0.0 && v.z.abs() <= 0.25);
+    }
+}
+
+#[test]
+fn wander_pushes_each_particle_in_a_rhythm_of_its_own() {
+    let s = ParticleSettings { max: 2, wander: 1.8, wander_rate: Vec2::new(4.1, 3.3), ..resting() };
+    let mut e = Emitter::new(s, 4);
+    e.burst(2);
+    for _ in 0..30 {
+        e.update(1.0 / 60.0);
+    }
+    assert(e.velocity(0).length() > 0.0);
+    assert(!e.velocity(0).abs_diff_eq(e.velocity(1), 0.0001));
+    assert_eq(e.velocity(0).y, 0.0);
+}
+
+#[test]
+fn a_burst_drawn_out_starts_its_particles_over_the_time_given() {
+    let mut e = Emitter::new(ParticleSettings { max: 100, ..resting() }, 6);
+    e.burst_over(40, 0.45);
+    e.update(0.15);
+    assert(e.len() >= 13 && e.len() <= 14);
+    e.update(0.15);
+    assert(e.len() >= 26 && e.len() <= 27);
+    e.update(0.3);
+    assert_eq(e.len(), 40);
+    e.update(0.3);
+    assert_eq(e.len(), 40);
+}
+
+#[test]
+fn a_game_places_particles_of_its_own() {
+    let mut e = Emitter::new(ParticleSettings { max: 2, ..resting() }, 8);
+    e.emit(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 1.0, 0.0));
+    e.emit(Vec3::ZERO, Vec3::ZERO);
+    e.emit(Vec3::ZERO, Vec3::ZERO);
+    assert_eq(e.len(), 2);
+    e.update(1.0);
+    assert(e.position(0).abs_diff_eq(Vec3::new(1.0, 3.0, 3.0), 0.0001));
+    assert(e.age(0) - 0.1 < 0.0001);
+}
+
+#[test]
+fn a_trail_keeps_points_for_its_life_and_follows_its_head() {
+    let mut trail = Trail::new(0.2, 0.07);
+    let mut x = 0.0;
+    for _ in 0..60 {
+        x += 0.1;
+        trail.update(1.0 / 60.0, Vec3::new(x, 0.0, 0.0));
+    }
+    let points = trail.points();
+    // a point each sixtieth of a second for a fifth of one
+    assert(points.len() >= 11 && points.len() <= 13);
+    assert(points[points.len() - 1].abs_diff_eq(Vec3::new(x, 0.0, 0.0), 0.0001));
+    for i in 1..points.len() {
+        assert(points[i].x > points[i - 1].x);
+    }
+    trail.emitting = false;
+    for _ in 0..20 {
+        trail.update(1.0 / 60.0, Vec3::ZERO);
+    }
+    assert_eq(trail.points().len(), 0);
+}
+
+#[test]
+fn particles_along_their_way_and_trails_glow_brighter_than_white() {
+    let mut stage = stage(Format::Rgba16Float);
+    let view = front();
+    let mut glows = Particles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "glows", None, true).unwrap();
+    // a spark going right, long and thin, four times as bright as white in the middle
+    let s = ParticleSettings { max: 1, size: Vec2::new(0.4, 0.4), facing: Facing::Velocity, stretch: 1.0, width: 0.25, colors: Gradient::solid(Vec4::new(4.0, 2.0, 1.0, 1.0)), ..resting() };
+    let mut spark = Emitter::new(s, 1);
+    spark.emit(Vec3::new(0.0, 0.5, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    glows.add(&view, &spark);
+    assert_eq(glows.len(), 1);
+    // a trail along the bottom, red
+    let mut trail = Trail::new(1.0, 0.2);
+    trail.colors = Gradient::solid(Vec4::new(2.0, 0.0, 0.0, 1.0));
+    for i in 0..30 {
+        trail.update(1.0 / 60.0, Vec3::new(-0.8 + i as f32 * 0.05, -0.5, 0.0));
+    }
+    glows.add_trail(&view, &trail);
+    assert(glows.len() > 10);
+    let mut list = DrawList::new();
+    glows.draw(&stage.gpu, &mut list);
+    let _ = show(&mut stage, &view, &list);
+    let color = stage.color.clone();
+    let half = |x: usize, y: usize, c: usize| -> f32 { halves(&stage, &color, x, y, 3)[c] };
+    // the spark at (0, 0.5): texel (32, 16), 0.8 long and 0.1 wide, its soft dot past
+    // white in the middle and still there a third of the way to its end
+    assert(half(32, 16, 0) > 2.0 && half(32, 16, 1) > 1.0);
+    assert(half(32 + 10, 16, 0) > 0.5);
+    assert(half(32, 16 + 4, 0) < 0.01);
+    // the trail at y = -0.5: texel row 48, red alone
+    assert(half(20, 48, 0) > 1.2 && half(20, 48, 1) < 0.01);
+    assert(half(20, 40, 0) < 0.01);
+}

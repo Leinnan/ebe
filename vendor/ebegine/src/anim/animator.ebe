@@ -1,0 +1,287 @@
+// The animator: clips played with crossfades, and layers over them.
+
+/// A clip playing and how far into it.
+#[copy]
+struct Playing {
+    clip: usize,
+    time: f32,
+    looping: bool,
+}
+
+/// A layer over the base clips: a clip of its own, its mask, and how much of it shows.
+struct Layer {
+    mask: Option<BoneMask>,
+    additive: bool,
+    playing: Option<Playing>,
+    weight: f32,
+    target: f32,
+    /// How much `weight` moves toward `target` a second.
+    rate: f32,
+    /// How much the layer shows at most, set by [Animator::set_layer_weight].
+    strength: f32,
+}
+
+/// Plays the clips of a skeleton: one at a time on the base, with a crossfade from one to the
+/// next, and any number of layers over it, each playing a clip of its own through a
+/// [BoneMask] with a weight that fades in and out, blended over what is under it or added to
+/// it. Each frame [Animator::update] moves time on and [Animator::sample] writes the pose,
+/// to change further before it is drawn.
+///
+/// ```ebe no_run
+/// # let document = gltf::Document::from_glb(core::fs::read("knight.glb")?.as_slice())?;
+/// # let skeleton = Skeleton::from_gltf(&document, 0);
+/// # let clips = Clip::all_from_gltf(&document, &skeleton);
+/// # let spine = skeleton.find("spine").unwrap();
+/// let mut animator = Animator::new(clips);
+/// animator.play(animator.find("walk").unwrap(), true);
+/// let arms = animator.add_layer(Some(BoneMask::subtree(&skeleton, spine)), false);
+/// // a swing of the sword over the walk, faded in and out over a tenth of a second
+/// animator.play_layer(arms, animator.find("swing").unwrap(), false, 0.1);
+/// ```
+pub struct Animator {
+    clips: Vec<Clip>,
+    /// How fast time goes for every clip: 1 as they were made, 0 holds the frame.
+    pub speed: f32,
+    current: Playing,
+    previous: Option<Playing>,
+    fade: f32,
+    fade_time: f32,
+    layers: Vec<Layer>,
+}
+
+impl Animator {
+    /// An animator of `clips`, the first one playing and looping.
+    pub fn new(clips: Vec<Clip>) -> Animator {
+        Animator { clips, speed: 1.0, current: Playing { clip: 0, time: 0.0, looping: true }, previous: None, fade: 0.0, fade_time: 0.0, layers: Vec::new() }
+    }
+
+    /// The index of the clip named `name`.
+    pub fn find(&self, name: str) -> Option<usize> {
+        for i in 0..self.clips.len() {
+            if self.clips[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// How many clips there are.
+    pub fn clip_count(&self) -> usize {
+        self.clips.len()
+    }
+
+    /// Clip `clip`.
+    pub fn clip_at(&self, clip: usize) -> &Clip {
+        &self.clips[clip]
+    }
+
+    /// How long clip `clip` lasts, in seconds.
+    pub fn duration(&self, clip: usize) -> f32 {
+        self.clips[clip].duration()
+    }
+
+    /// Starts clip `clip` from its start at once on the base, ending any crossfade.
+    pub fn play(&mut self, clip: usize, looping: bool) {
+        self.current = Playing { clip, time: 0.0, looping };
+        self.previous = None;
+    }
+
+    /// Fades the base from what is playing to clip `clip`, from its start, over `seconds`.
+    /// Asking for the clip that is playing changes nothing but whether it loops.
+    pub fn crossfade(&mut self, clip: usize, seconds: f32, looping: bool) {
+        if clip == self.current.clip {
+            self.current.looping = looping;
+            return;
+        }
+        if seconds <= 0.0 {
+            self.play(clip, looping);
+            return;
+        }
+        self.previous = Some(self.current);
+        self.current = Playing { clip, time: 0.0, looping };
+        self.fade = 0.0;
+        self.fade_time = seconds;
+    }
+
+    /// Moves time on by `dt` seconds, for the base and every layer.
+    pub fn update(&mut self, dt: f32) {
+        let step = dt * self.speed;
+        self.current = self.advance(self.current, step);
+        if let Some(p) = self.previous {
+            self.fade += dt;
+            self.previous = if self.fade >= self.fade_time { None } else { Some(self.advance(p, step)) };
+        }
+        for i in 0..self.layers.len() {
+            if let Some(p) = self.layers[i].playing {
+                let moved = self.advance(p, step);
+                let layer = &mut self.layers[i];
+                layer.playing = Some(moved);
+                // a clip that does not loop fades out as it ends
+                if !moved.looping && layer.target > 0.0 && layer.rate > 0.0 {
+                    let left = self.clips[moved.clip].duration() - moved.time;
+                    if left <= layer.strength / layer.rate {
+                        layer.target = 0.0;
+                    }
+                }
+            }
+            let layer = &mut self.layers[i];
+            if layer.rate <= 0.0 {
+                layer.weight = layer.target;
+            } else if layer.weight < layer.target {
+                layer.weight = (layer.weight + layer.rate * dt).min(layer.target);
+            } else {
+                layer.weight = (layer.weight - layer.rate * dt).max(layer.target);
+            }
+            if layer.weight <= 0.0 && layer.target <= 0.0 {
+                layer.playing = None;
+            }
+        }
+    }
+
+    fn advance(&self, track: Playing, step: f32) -> Playing {
+        if self.clips.is_empty() {
+            return track;
+        }
+        let length = self.duration(track.clip);
+        let mut time = track.time + step;
+        if track.looping && length > 0.0 {
+            time = time - (time / length).floor() * length;
+        } else {
+            time = time.clamp(0.0, length);
+        }
+        Playing { time, ..track }
+    }
+
+    /// The clip playing on the base, or being faded to.
+    pub fn clip(&self) -> usize {
+        self.current.clip
+    }
+
+    /// How far into its clip the base is, in seconds.
+    pub fn time(&self) -> f32 {
+        self.current.time
+    }
+
+    /// Jumps the base's clip to `seconds` in.
+    pub fn set_time(&mut self, seconds: f32) {
+        self.current = self.advance(Playing { time: 0.0, ..self.current }, seconds);
+    }
+
+    /// Whether a base clip that does not loop has reached its end.
+    pub fn is_finished(&self) -> bool {
+        !self.current.looping && !self.clips.is_empty() && self.current.time >= self.duration(self.current.clip)
+    }
+
+    /// How far the base's crossfade has got, from 0 to 1; 1 with none going on.
+    pub fn blend(&self) -> f32 {
+        match self.previous {
+            Some(_) => (self.fade / self.fade_time).clamp(0.0, 1.0),
+            None => 1.0,
+        }
+    }
+
+    /// Adds a layer over the base and the layers before it, playing nothing yet: through
+    /// `mask` (every bone with none), blended over what is under it, or added to it as the
+    /// change from its clip's first frame when `additive`. Its number comes back.
+    pub fn add_layer(&mut self, mask: Option<BoneMask>, additive: bool) -> usize {
+        self.layers.push(Layer { mask, additive, playing: None, weight: 0.0, target: 0.0, rate: 0.0, strength: 1.0 });
+        self.layers.len() - 1
+    }
+
+    /// Plays clip `clip` on layer `layer` from its start, the layer fading in over
+    /// `fade_seconds`. A clip that does not loop fades out over the same time as it ends.
+    pub fn play_layer(&mut self, layer: usize, clip: usize, looping: bool, fade_seconds: f32) {
+        let l = &mut self.layers[layer];
+        l.playing = Some(Playing { clip, time: 0.0, looping });
+        l.target = l.strength;
+        l.rate = if fade_seconds > 0.0 { l.strength / fade_seconds } else { 0.0 };
+        if l.rate <= 0.0 {
+            l.weight = l.strength;
+        }
+    }
+
+    /// Fades layer `layer` out over `fade_seconds`; it stops when it is gone.
+    pub fn stop_layer(&mut self, layer: usize, fade_seconds: f32) {
+        let l = &mut self.layers[layer];
+        l.target = 0.0;
+        l.rate = if fade_seconds > 0.0 { l.weight.max(0.001) / fade_seconds } else { 0.0 };
+        if l.rate <= 0.0 {
+            l.weight = 0.0;
+            l.playing = None;
+        }
+    }
+
+    /// Sets how much layer `layer` shows when it is fully in, from 0 to 1 (1 at first): an
+    /// aim layer by how far the aim is from straight ahead.
+    pub fn set_layer_weight(&mut self, layer: usize, weight: f32) {
+        let l = &mut self.layers[layer];
+        let w = weight.clamp(0.0, 1.0);
+        let fading_in = l.target > 0.0;
+        l.strength = w;
+        if fading_in {
+            l.target = w;
+            if l.rate <= 0.0 || l.weight > w {
+                l.weight = w;
+            }
+        }
+    }
+
+    /// How much layer `layer` shows now, from 0 to 1.
+    pub fn layer_weight(&self, layer: usize) -> f32 {
+        self.layers[layer].weight
+    }
+
+    /// The clip playing on layer `layer` and how far into it, if any.
+    pub fn layer_clip(&self, layer: usize) -> Option<(usize, f32)> {
+        match self.layers[layer].playing {
+            Some(p) => Some((p.clip, p.time)),
+            None => None,
+        }
+    }
+
+    /// Whether layer `layer` plays nothing, or a clip that does not loop and has ended.
+    pub fn layer_finished(&self, layer: usize) -> bool {
+        match self.layers[layer].playing {
+            Some(p) => !p.looping && p.time >= self.duration(p.clip),
+            None => true,
+        }
+    }
+
+    /// Writes the pose into `pose`: the base clip, or the two of a crossfade mixed, eased in
+    /// and out; then each layer in turn.
+    pub fn sample(&self, pose: &mut Pose) {
+        if self.clips.is_empty() {
+            return;
+        }
+        match self.previous {
+            Some(p) => {
+                let t = self.blend();
+                pose.sample(&self.clips[p.clip], p.time, p.looping);
+                pose.blend_clip(&self.clips[self.current.clip], self.current.time, self.current.looping, t * t * (3.0 - 2.0 * t));
+            }
+            None => pose.sample(&self.clips[self.current.clip], self.current.time, self.current.looping),
+        }
+        for layer in &self.layers {
+            let playing = match layer.playing {
+                Some(p) => p,
+                None => continue,
+            };
+            if layer.weight <= 0.0 {
+                continue;
+            }
+            let clip = &self.clips[playing.clip];
+            if layer.additive {
+                let mask = match &layer.mask {
+                    Some(m) => Some(m),
+                    None => None,
+                };
+                pose.add_clip(clip, playing.time, playing.looping, layer.weight, mask);
+            } else {
+                match &layer.mask {
+                    Some(m) => pose.blend_clip_masked(clip, playing.time, playing.looping, layer.weight, m),
+                    None => pose.blend_clip(clip, playing.time, playing.looping, layer.weight),
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,259 @@
+// Phase 1 GPU parity tests: stencil buffers, per-channel color write masks, blend constants,
+// front-face winding, wireframe fill mode, split samplers, indices_from, viewport_depth.
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Address, Bind, Blend, BlendFactor, BlendOp, BlendTerm, BufferKind, ColorAttachment, ColorMask, ColorTarget, Cull, DepthAttachment, DepthState, FillMode, Format, FrontFace, Gpu, IndexFormat, LayoutEntry, PassDesc, PipelineDesc, SamplerDesc, StencilState, TextureDesc, VertexAttr, VertexFormat, VertexLayout};
+use ebegine::render::FrameGraph;
+
+const QUAD_SHADER: str = "
+struct Params { color: vec4f, rect: vec4f }
+@group(0) @binding(0) var<uniform> params: Params;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    var corners = array<vec2f, 6>(
+        vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
+        vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0)
+    );
+    let c = corners[i];
+    let x = mix(params.rect.x, params.rect.z, c.x);
+    let y = mix(params.rect.y, params.rect.w, c.y);
+    return vec4f(x, y, 0.5, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f { return params.color; }
+";
+
+const UV_SAMPLE_SHADER: str = "
+@group(0) @binding(0) var img: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct Out { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    var out: Out;
+    out.at = vec4f(x, y, 0.0, 1.0);
+    // U spans 0..2 (repeats when Repeat), V spans 0..2 (clamps to bottom when Clamp)
+    out.uv = vec2f((x * 0.5 + 0.5) * 2.0, (0.5 - y * 0.5) * 2.0);
+    return out;
+}
+@fragment fn fs(in: Out) -> @location(0) vec4f { return textureSample(img, smp, in.uv); }
+";
+
+const INDEXED_SHADER: str = "
+@vertex fn vs(@location(0) pos: vec2f) -> @builtin(position) vec4f {
+    return vec4f(pos, 0.5, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+";
+
+#[test]
+fn stencil_mask_restricts_subsequent_draws() {
+    let gpu = Gpu::headless().unwrap();
+    let color = gpu.texture(&TextureDesc::target(16, 16, Format::Rgba8));
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    let ds = graph.depth_stencil(&gpu, "ds", 16, 16, 1);
+
+    let shader = gpu.shader("quad", QUAD_SHADER).unwrap();
+    let layout = gpu.bind_layout("quad", [LayoutEntry::dynamic_uniform(0, gpu::BOTH)].as_slice());
+    let uniforms = gpu.buffer("quads", BufferKind::Uniform, 512);
+    // draw 0: left half mask (-1..0 in X, -1..1 in Y)
+    gpu.write_buffer(&uniforms, 0, gpu::bytes_of([1.0f32, 1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0].as_slice()));
+    // draw 1: full screen green (-1..1, -1..1)
+    gpu.write_buffer(&uniforms, 256, gpu::bytes_of([0.0f32, 1.0, 0.0, 1.0, -1.0, -1.0, 1.0, 1.0].as_slice()));
+    let group = gpu.bind_group("quad", &layout, [Bind::uniform_range(0, &uniforms, 0, 32)].as_slice());
+
+    let write_mask = gpu
+        .pipeline(&PipelineDesc {
+            cull: Cull::None,
+            depth: Some(DepthState::stencil_only(Format::Depth24Stencil8, StencilState::write_mask(0xFF))),
+            ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8).with_mask(ColorMask::NONE)].as_slice())
+        })
+        .unwrap();
+    let draw_masked = gpu
+        .pipeline(&PipelineDesc {
+            cull: Cull::None,
+            depth: Some(DepthState::stencil_only(Format::Depth24Stencil8, StencilState::test_equal(0xFF))),
+            ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())
+        })
+        .unwrap();
+
+    let encoder = gpu.encoder("stencil");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth(
+            [ColorAttachment::clear(color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(),
+            DepthAttachment::clear_stencil(ds.view(), 1.0, 0),
+        ));
+        pass.set_stencil_reference(1);
+        pass.pipeline(&write_mask);
+        pass.bind_at(0, &group, [0u32].as_slice());
+        pass.draw(6, 1);
+
+        pass.pipeline(&draw_masked);
+        pass.bind_at(0, &group, [256u32].as_slice());
+        pass.draw(6, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&color, 0, 0).unwrap();
+    // pixel (2, 8) is on the left half -> masked in -> green
+    let left = (8 * 16 + 2) * 4;
+    assert_eq(pixels[left], 0);
+    assert_eq(pixels[left + 1], 255);
+    assert_eq(pixels[left + 2], 0);
+    // pixel (13, 8) is on the right half -> masked out -> black
+    let right = (8 * 16 + 13) * 4;
+    assert_eq(pixels[right], 0);
+    assert_eq(pixels[right + 1], 0);
+    assert_eq(pixels[right + 2], 0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn color_mask_writes_only_selected_channels() {
+    let gpu = Gpu::headless().unwrap();
+    let color = gpu.texture(&TextureDesc::target(4, 4, Format::Rgba8));
+    let shader = gpu.shader("quad", QUAD_SHADER).unwrap();
+    let layout = gpu.bind_layout("quad", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+    let uniforms = gpu.buffer_with("u", BufferKind::Uniform, gpu::bytes_of([1.0f32, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0].as_slice()));
+    let group = gpu.bind_group("quad", &layout, [Bind::uniform(0, &uniforms)].as_slice());
+
+    let red_only = gpu
+        .pipeline(&PipelineDesc {
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8).with_mask(ColorMask::RED)].as_slice())
+        })
+        .unwrap();
+
+    let encoder = gpu.encoder("mask");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(color.view(), Vec4::new(0.0, 0.5, 0.25, 1.0))].as_slice()));
+        pass.pipeline(&red_only);
+        pass.bind(0, &group);
+        pass.draw(6, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&color, 0, 0).unwrap();
+    assert_eq(pixels[0], 255);
+    assert(pixels[1] >= 126 && pixels[1] <= 129);
+    assert(pixels[2] >= 62 && pixels[2] <= 65);
+    assert_eq(pixels[3], 255);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn blend_constant_scales_source_color() {
+    let gpu = Gpu::headless().unwrap();
+    let color = gpu.texture(&TextureDesc::target(4, 4, Format::Rgba8));
+    let shader = gpu.shader("quad", QUAD_SHADER).unwrap();
+    let layout = gpu.bind_layout("quad", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+    let uniforms = gpu.buffer_with("u", BufferKind::Uniform, gpu::bytes_of([1.0f32, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0].as_slice()));
+    let group = gpu.bind_group("quad", &layout, [Bind::uniform(0, &uniforms)].as_slice());
+
+    let term = BlendTerm::new(BlendOp::Add, BlendFactor::Constant, BlendFactor::Zero);
+    let pipeline = gpu
+        .pipeline(&PipelineDesc {
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::blended(Format::Rgba8, Blend::Custom(term, term))].as_slice())
+        })
+        .unwrap();
+
+    let encoder = gpu.encoder("blend_const");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.pipeline(&pipeline);
+        pass.set_blend_constant(Vec4::new(0.5, 0.25, 1.0, 1.0));
+        pass.bind(0, &group);
+        pass.draw(6, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&color, 0, 0).unwrap();
+    assert(pixels[0] >= 126 && pixels[0] <= 129);
+    assert(pixels[1] >= 62 && pixels[1] <= 65);
+    assert_eq(pixels[2], 255);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn split_sampler_address_modes_repeat_u_and_clamp_v() {
+    let gpu = Gpu::headless().unwrap();
+    // 2x2 texture: top-left=red, top-right=green, bottom-left=blue, bottom-right=yellow
+    let texels: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let src = gpu.texture_from_rgba("src", 2, 2, texels.as_slice(), false, false);
+    let target = gpu.texture(&TextureDesc::target(16, 16, Format::Rgba8));
+    let sampler = gpu.sampler(&SamplerDesc::nearest().with_address_uv(Address::Repeat, Address::Clamp).with_lod_clamp(0.0, 4.0));
+    let shader = gpu.shader("uv", UV_SAMPLE_SHADER).unwrap();
+    let layout = gpu.bind_layout("uv", [LayoutEntry::texture(0, 1)].as_slice());
+    let group = gpu.bind_group("uv", &layout, [Bind::texture(0, src.view(), 1, &sampler)].as_slice());
+    let pipeline = gpu.pipeline(&PipelineDesc { cull: Cull::None, ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice()) }).unwrap();
+
+    let encoder = gpu.encoder("uv");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.pipeline(&pipeline);
+        pass.bind(0, &group);
+        pass.draw(3, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&target, 0, 0).unwrap();
+    // Bottom-right quadrant (x=10 -> u~1.25 wraps to 0.25 -> left col; y=14 -> v~1.75 clamps to bottom row -> blue)
+    let p = (14 * 16 + 10) * 4;
+    assert_eq(pixels[p], 0);
+    assert_eq(pixels[p + 1], 0);
+    assert_eq(pixels[p + 2], 255);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn indices_from_and_front_face_and_wireframe_work() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(8, 8, Format::Rgba8));
+    let shader = gpu.shader("idx", INDEXED_SHADER).unwrap();
+    let verts = gpu.buffer_with("v", BufferKind::Vertex, gpu::bytes_of([-1.0f32, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0].as_slice()));
+    // First 3 indices are degenerate; next 6 (starting at byte offset 12) cover the quad with CW winding
+    let indices = gpu.buffer_with("i", BufferKind::Index, gpu::bytes_of([0u32, 0, 0, 0, 3, 2, 0, 2, 1].as_slice()));
+    let attrs = [VertexAttr::new(0, VertexFormat::F32x2, 0)];
+    let fill = if gpu.caps().wireframe { FillMode::Wireframe } else { FillMode::Solid };
+    let pipeline = gpu
+        .pipeline(&PipelineDesc {
+            cull: Cull::Back,
+            front_face: FrontFace::Cw,
+            fill_mode: fill,
+            ..PipelineDesc::new(&shader, [].as_slice(), [VertexLayout::new(8, attrs.as_slice())].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())
+        })
+        .unwrap();
+
+    let encoder = gpu.encoder("idx");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.viewport_depth(0.0, 0.0, 8.0, 8.0, 0.1, 0.9);
+        pass.pipeline(&pipeline);
+        pass.vertices(0, &verts);
+        pass.indices_from(&indices, IndexFormat::U32, 12);
+        pass.draw_indexed(6, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&target, 0, 0).unwrap();
+    // At least one pixel must have been painted green (both solid and wireframe draw the edges)
+    let mut painted = 0;
+    let mut i = 0;
+    while i < pixels.len() {
+        if pixels[i + 1] == 255 {
+            painted += 1;
+        }
+        i += 4;
+    }
+    assert(painted > 0);
+    assert_eq(gpu.error_count(), 0);
+}

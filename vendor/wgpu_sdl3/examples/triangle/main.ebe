@@ -1,0 +1,167 @@
+//! A triangle that turns, drawn with WebGPU in an SDL window: the least a program needs to
+//! put wgpu on the screen. The same source runs in a browser
+//! (`ebe build --example triangle --target wasm32-emscripten`), on the page's canvas.
+//!
+//!   wgpu-triangle               open the window (Escape quits)
+//!   wgpu-triangle --frames 60   draw 60 frames and quit
+//!   wgpu-triangle --still       do not turn: every frame is the same
+
+use sdl3;
+use sdl3::{Event, Window};
+use wgpu;
+use wgpu_sdl3;
+use wgpu_sdl3::WindowSurface;
+
+const SHADER: str = "
+struct Turn {
+    // the cosine and the sine of the angle, then the window's width over its height
+    by: vec2f,
+    aspect: f32,
+}
+@group(0) @binding(0) var<uniform> turn: Turn;
+
+struct Out {
+    @builtin(position) at: vec4f,
+    @location(0) color: vec3f,
+}
+
+@vertex fn vs(@location(0) at: vec2f, @location(1) color: vec3f) -> Out {
+    let turned = vec2f(at.x * turn.by.x - at.y * turn.by.y, at.x * turn.by.y + at.y * turn.by.x);
+    var out: Out;
+    out.at = vec4f(turned.x / turn.aspect, turned.y, 0.0, 1.0);
+    out.color = color;
+    return out;
+}
+
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+    return vec4f(in.color, 1.0);
+}
+";
+
+/// Three corners around the middle, each a place and a colour: red, green, blue.
+const CORNERS: [f32; 15] = [0.0, 0.8, 1.0, 0.0, 0.0, -0.6928, -0.4, 0.0, 1.0, 0.0, 0.6928, -0.4, 0.0, 0.0, 1.0];
+
+fn run(window: Window, frames: Option<u64>, still: bool) -> Result<(), wgpu::Error> {
+    let instance = wgpu::Instance::new();
+    let surface = wgpu_sdl3::create_surface(&instance, window)?;
+    let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { compatible_surface: Some(&surface), ..wgpu::RequestAdapterOptions::new() })?;
+    let device = adapter.request_device(&wgpu::DeviceDescriptor::new())?;
+    let queue = device.queue();
+    // linear colours in, sRGB on the screen
+    let mut screen = WindowSurface::new(surface, &adapter, &device, window, true);
+
+    let shader = device.create_shader_module("triangle", SHADER)?;
+    let vertices = device.create_buffer_init("corners", wgpu::BUFFER_USAGE_VERTEX, wgpu::bytes_of(CORNERS.as_slice()));
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor::new(16, wgpu::BUFFER_USAGE_UNIFORM | wgpu::BUFFER_USAGE_COPY_DST));
+    let layout = device.create_bind_group_layout("turn", [wgpu::BindGroupLayoutEntry::uniform(0, wgpu::SHADER_STAGE_VERTEX)].as_slice());
+    let group = device.create_bind_group("turn", &layout, [wgpu::BindGroupEntry::buffer(0, &uniforms)].as_slice());
+    let pipeline_layout = device.create_pipeline_layout("triangle", [&layout].as_slice());
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: "triangle",
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs",
+            constants: [].as_slice(),
+            buffers: [wgpu::VertexBufferLayout::new(
+                20,
+                [wgpu::VertexAttribute::new(0, wgpu::VertexFormat::Float32x2, 0), wgpu::VertexAttribute::new(1, wgpu::VertexFormat::Float32x3, 8)].as_slice(),
+            )]
+                .as_slice(),
+        },
+        primitive: wgpu::PrimitiveState::new(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::new(),
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: "fs", constants: [].as_slice(), targets: [wgpu::ColorTargetState::new(screen.format())].as_slice() }),
+    })?;
+
+    let started = sdl3::ticks();
+    let mut drawn = 0u64;
+    let mut waited = 0;
+    let mut running = true;
+    while running {
+        loop {
+            match sdl3::poll_event() {
+                Some(Event::Quit) => running = false,
+                Some(Event::KeyDown { key, .. }) => {
+                    if key == sdl3::KEY_ESCAPE {
+                        running = false;
+                    }
+                }
+                Some(Event::Window { kind, .. }) => {
+                    if kind == sdl3::EVENT_WINDOW_PIXEL_SIZE_CHANGED {
+                        screen.resize();
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        match screen.acquire() {
+            Some(frame) => {
+                let (width, height) = screen.size();
+                let angle = if still { 0.0 } else { (sdl3::ticks() - started) as f32 / 1000.0 };
+                let turn = [angle.cos(), angle.sin(), width as f32 / height as f32, 0.0];
+                queue.write_buffer(&uniforms, 0, wgpu::bytes_of(turn.as_slice()));
+
+                let encoder = device.create_command_encoder("frame");
+                {
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor::new([wgpu::RenderPassColorAttachment::clear(&frame.view, wgpu::Color::new(0.02, 0.03, 0.06, 1.0))].as_slice()));
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &group, [].as_slice());
+                    pass.set_vertex_buffer(0, &vertices, 0, wgpu::WHOLE_SIZE);
+                    pass.draw(3, 1, 0, 0);
+                }
+                queue.submit(encoder.finish());
+                screen.present(frame);
+                drawn += 1;
+                if drawn == 3 {
+                    println("drawing {}x{}, {} errors", width, height, device.error_count());
+                }
+            }
+            // nothing to draw to: the window is hidden, covered or minimised
+            None => {
+                sdl3::delay(10);
+                waited += 1;
+            }
+        }
+        match frames {
+            Some(most) => {
+                if drawn >= most {
+                    running = false;
+                } else if drawn == 0 && waited == 300 {
+                    // a count of frames is for a script, which must not wait for someone to
+                    // uncover the window
+                    println("the window is not on the screen: nothing was drawn");
+                    running = false;
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut frames: Option<u64> = None;
+    let mut still = false;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i].as_str() == "--frames" && i + 1 < args.len() {
+            frames = args[i + 1].as_str().parse_uint().ok();
+            i += 1;
+        } else if args[i].as_str() == "--still" {
+            still = true;
+        }
+        i += 1;
+    }
+    sdl3::init(sdl3::INIT_VIDEO).unwrap();
+    let window = Window::new("wgpu triangle", 800, 600, sdl3::WINDOW_RESIZABLE | sdl3::WINDOW_HIGH_PIXEL_DENSITY | wgpu_sdl3::window_flags()).unwrap();
+    match run(window, frames, still) {
+        Ok(_) => {}
+        Err(error) => eprintln("wgpu-triangle: {}", error.message()),
+    }
+    window.destroy();
+    sdl3::quit();
+    println("done");
+}

@@ -277,3 +277,132 @@ fn dependency_files_map_to_their_real_location() {
     // formatting everything never touches a dependency
     assert!(engine.source_files().iter().all(|p| p.starts_with(ws.path("src"))));
 }
+
+#[test]
+fn a_projects_own_sources_may_name_it_as_its_users_do() {
+    // `use app::shapes;` inside app, as the sources of a package such as imgui say
+    // `use imgui::sys;`, so they check and their doc examples build in the package itself
+    let ws = Workspace::with_manifest(
+        "[package]\nname = \"app\"\n",
+        &[
+            (
+                "src/main.ebe",
+                "use app;\nuse app::seven;\nuse app::shapes::corner;\n\nfn main() { println(\"{} {} {} {}\", corner(2).x, app::seven(), seven(), app::shapes::corner(3).y); }\n\npub fn seven() -> i32 { 7 }\n",
+            ),
+            ("src/geom/geom.ebe", "#[copy]\npub struct Point { pub x: i32, pub y: i32 }\n"),
+            ("src/shapes/shapes.ebe", "use app::geom::Point;\n\npub fn corner(size: i32) -> Point { Point { x: size, y: size } }\n"),
+        ],
+    );
+    assert_eq!(run_workspace(&ws).stdout, "2 7 7 3\n");
+
+    // the name follows the manifest
+    ws.write("ebe.toml", "[package]\nname = \"other\"\n");
+    let text = failure(&ws);
+    assert!(text.contains("src/shapes/shapes.ebe:1: Error: unknown package `app`"), "{text}");
+}
+
+#[test]
+fn a_dependency_of_the_projects_own_name_keeps_it() {
+    // a project named `geo` that depends on another `geo`: `geo::` is the dependency's
+    let ws = workspace();
+    ws.write("ebe.toml", "[package]\nname = \"geo\"\n\n[dependencies]\ngeo = { path = \"deps/geo\" }\n");
+    assert_eq!(run_workspace(&ws).stdout, "7 Point { x: 0, y: 0 } 4\n");
+}
+
+/// What `ebe check` reports, examples and tests included.
+fn checked(ws: &Workspace) -> String {
+    let diagnostics = ws.engine().diagnostics(ebe_engine::View::Disk);
+    render(&ws.root, &ebe_engine::BuildResult { diagnostics, ..Default::default() })
+}
+
+const SHOP: &str = "[package]\nname = \"shop\"\n";
+
+const PRICES: &str = "#[copy]\npub struct Price { pub cents: i32 }\n\npub fn price(cents: i32) -> Price { Price { cents } }\n\nfn discount() -> i32 { 10 }\n";
+
+fn shop() -> Workspace {
+    Workspace::with_manifest(
+        SHOP,
+        &[
+            ("src/main.ebe", "use shop::prices;\n\nfn main() { println(\"{}\", prices::price(250).cents); }\n"),
+            ("src/prices/prices.ebe", PRICES),
+            // an example of one file, and one of a directory with a package of its own
+            ("examples/receipt.ebe", "use shop::prices;\n\nfn main() { println(\"{}\", prices::price(99).cents); }\n"),
+            (
+                "examples/till/main.ebe",
+                "use drawer;\nuse shop::prices::{Price, price};\n\nfn main() {\n    let p: Price = price(drawer::float());\n    println(\"{}\", p.cents);\n}\n",
+            ),
+            ("examples/till/drawer/drawer.ebe", "pub fn float() -> i32 { 5000 }\n"),
+        ],
+    )
+}
+
+#[test]
+fn an_example_uses_the_package_as_its_users_do() {
+    let ws = shop();
+    assert_eq!(checked(&ws), "");
+    assert_eq!(run_workspace(&ws).stdout, "250\n");
+
+    // only by its name, and only what it makes public
+    ws.write(
+        "examples/receipt.ebe",
+        "use prices;\nuse shop::prices as p;\nuse till;\n\nfn main() { println(\"{}\", p::discount()); }\n",
+    );
+    let text = checked(&ws);
+    assert!(text.contains("examples/receipt.ebe:1: Error: package `prices` is not a dependency of this project; add it to `[dependencies]` in ebe.toml, or, for the package's own code, name it as its users do: `use shop::prices`"), "{text}");
+    assert!(text.contains("examples/receipt.ebe:3: Error: unknown package `till`"), "{text}");
+    assert!(text.contains("examples/receipt.ebe:5: Error: `discount` is private to package `prices`"), "{text}");
+    // the program is built without its examples, so what is wrong in them does not stop it
+    assert_eq!(run_workspace(&ws).stdout, "250\n");
+}
+
+#[test]
+fn nothing_imports_an_example() {
+    let ws = shop();
+    ws.write("src/main.ebe", "use shop::examples::till;\n\nfn main() {}\n");
+    let text = failure(&ws);
+    assert!(text.contains("src/main.ebe:1: Error: `shop::examples::till` is the example `till`, and an example cannot be imported"), "{text}");
+    ws.write("src/main.ebe", "fn main() {}\n");
+    ws.write("examples/receipt.ebe", "use examples::till;\n\nfn main() {}\n");
+    assert!(checked(&ws).contains("examples/receipt.ebe:1: Error: `examples::till` is the example `till`"), "{}", checked(&ws));
+
+    // one name, two examples
+    ws.write("examples/receipt.ebe", "fn main() {}\n");
+    ws.write("examples/till.ebe", "fn main() {}\n");
+    assert!(checked(&ws).contains("ebe.toml:1: Error: the example `till` is both `examples/till.ebe` and the directory `examples/till`; keep one"), "{}", checked(&ws));
+}
+
+/// A package of helpers for the shop's examples, which depends on the shop: a dev-dependency
+/// that depends on the project back, as imgui_sdl3 is for imgui.
+const LEDGER_MANIFEST: &str = "[package]\nname = \"ledger\"\n\n[dependencies]\nshop = { path = \"../..\" }\n";
+
+const LEDGER: &str = "use shop::prices::{Price, price};\n\npub fn total(prices: Vec<Price>) -> Price {\n    let mut cents = 0;\n    for p in prices.iter() {\n        cents = cents + p.cents;\n    }\n    price(cents)\n}\n";
+
+#[test]
+fn a_dev_dependency_may_depend_on_the_project_back() {
+    let ws = shop();
+    ws.write("ebe.toml", &format!("{SHOP}\n[dev-dependencies]\nledger = {{ path = \"deps/ledger\" }}\n"));
+    ws.write("deps/ledger/ebe.toml", LEDGER_MANIFEST);
+    ws.write("deps/ledger/src/ledger.ebe", LEDGER);
+    // the shop's `Price` and the one the ledger knows are one type: the shop is built once
+    ws.write(
+        "examples/receipt.ebe",
+        "use ledger;\nuse shop::prices::{Price, price};\n\nfn main() {\n    let mut all = Vec::new();\n    all.push(price(1));\n    all.push(price(2));\n    let t: Price = ledger::total(all);\n    println(\"{}\", t.cents);\n}\n",
+    );
+    assert_eq!(checked(&ws), "");
+    // a test file may use it too, from a package it does not use
+    ws.write("src/sums/sums.ebe", "pub fn two() -> i32 { 2 }\n");
+    ws.write(
+        "src/sums/sums_test.ebe",
+        "use ledger;\nuse shop::prices::price;\n\n#[test]\nfn totals() {\n    let mut all = Vec::new();\n    all.push(price(two()));\n    all.push(price(1));\n    assert_eq(ledger::total(all).cents, 3);\n}\n",
+    );
+    assert_eq!(checked(&ws), "");
+
+    // the program's own code may not
+    ws.write("src/sums/sums.ebe", "use ledger;\n\npub fn two() -> i32 { 2 }\n");
+    let text = failure(&ws);
+    assert!(text.contains("src/sums/sums.ebe:1: Error: package `ledger` is a dev-dependency of this project, which only its examples, tests (`_test.ebe` files) and doc examples may use"), "{text}");
+
+    // and it is no part of the program: it builds without it
+    ws.write("src/sums/sums.ebe", "pub fn two() -> i32 { 2 }\n");
+    assert_eq!(run_workspace(&ws).stdout, "250\n");
+}

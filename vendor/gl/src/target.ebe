@@ -1,0 +1,229 @@
+//! Render targets: framebuffers with colour textures and a depth texture or buffer.
+
+/// What a [Target] keeps its depth in.
+#[copy]
+#[reflect]
+pub enum Depth {
+    /// No depth.
+    None,
+    /// A renderbuffer, which cannot be read.
+    Buffer,
+    /// A texture, for shadows and passes that read the scene's depth.
+    Texture,
+}
+
+/// A framebuffer and what it draws into. A plain handle: [Target::unload] frees it and its
+/// textures.
+#[copy]
+pub struct Target {
+    /// GL's name of the framebuffer; 0 is the window's.
+    pub id: u32,
+    /// Pixels across.
+    pub width: i32,
+    /// Pixels down.
+    pub height: i32,
+    /// The colour textures, up to four; unused ones are none.
+    pub color: [Texture; 4],
+    /// How many colour textures.
+    pub color_count: u32,
+    /// The depth texture, when it has one.
+    pub depth: Texture,
+    /// The depth renderbuffer, when it has one; 0 otherwise.
+    pub depth_buffer: u32,
+    /// Samples a pixel, when multisampled (its colour is then in renderbuffers, resolved with
+    /// [Target::blit_to]); 0 otherwise.
+    pub samples: i32,
+    color_buffers: [u32; 4],
+}
+
+impl Target {
+    /// The window's own framebuffer, at `width` by `height`.
+    pub fn screen(width: i32, height: i32) -> Target {
+        Target { id: 0, width, height, color: [Texture::none(); 4], color_count: 1, depth: Texture::none(), depth_buffer: 0, samples: 0, color_buffers: [0; 4] }
+    }
+
+    /// A target of `width` by `height` with a colour texture in each of `formats` and depth as
+    /// `depth` says (24 bits). `None` when the GPU cannot draw into those formats.
+    pub fn new(width: i32, height: i32, formats: [Format], depth: Depth) -> Option<Target> {
+        let mut id = 0u32;
+        unchecked {
+            glGenFramebuffers(1, &mut id as *u32);
+            glBindFramebuffer(FRAMEBUFFER, id);
+        }
+        let mut t = Target::screen(width, height);
+        t.id = id;
+        t.color_count = formats.len().min(4) as u32;
+        for i in 0..t.color_count as usize {
+            let tex = Texture::new_2d(width, height, formats[i], None, false);
+            unchecked { glFramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0 + i as u32, TEXTURE_2D, tex.id, 0) };
+            t.color[i] = tex;
+        }
+        t.attach_depth(depth);
+        t.finish()
+    }
+
+    /// A multisampled target of `samples` samples a pixel: colour renderbuffers in `formats`
+    /// and a depth renderbuffer, resolved into a plain target with [Target::blit_to].
+    pub fn new_multisampled(width: i32, height: i32, formats: [Format], samples: i32) -> Option<Target> {
+        let mut id = 0u32;
+        unchecked {
+            glGenFramebuffers(1, &mut id as *u32);
+            glBindFramebuffer(FRAMEBUFFER, id);
+        }
+        let mut t = Target::screen(width, height);
+        t.id = id;
+        t.samples = samples;
+        t.color_count = formats.len().min(4) as u32;
+        for i in 0..t.color_count as usize {
+            let mut rb = 0u32;
+            unchecked {
+                glGenRenderbuffers(1, &mut rb as *u32);
+                glBindRenderbuffer(RENDERBUFFER, rb);
+                glRenderbufferStorageMultisample(RENDERBUFFER, samples, formats[i].internal(), width, height);
+                glFramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0 + i as u32, RENDERBUFFER, rb);
+            }
+            t.color_buffers[i] = rb;
+        }
+        let mut rb = 0u32;
+        unchecked {
+            glGenRenderbuffers(1, &mut rb as *u32);
+            glBindRenderbuffer(RENDERBUFFER, rb);
+            glRenderbufferStorageMultisample(RENDERBUFFER, samples, DEPTH_COMPONENT24, width, height);
+            glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, rb);
+        }
+        t.depth_buffer = rb;
+        t.finish()
+    }
+
+    /// A target with only a depth texture of `format`, as shadow maps are.
+    pub fn depth_only(width: i32, height: i32, format: Format) -> Option<Target> {
+        let mut id = 0u32;
+        unchecked {
+            glGenFramebuffers(1, &mut id as *u32);
+            glBindFramebuffer(FRAMEBUFFER, id);
+        }
+        let mut t = Target::screen(width, height);
+        t.id = id;
+        t.color_count = 0;
+        let d = Texture::new_2d(width, height, format, None, false);
+        d.set_filter(Filter::Nearest);
+        unchecked { glFramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, d.id, 0) };
+        t.depth = d;
+        t.finish()
+    }
+
+    fn attach_depth(&mut self, depth: Depth) {
+        match depth {
+            Depth::None => {}
+            Depth::Buffer => {
+                let mut rb = 0u32;
+                unchecked {
+                    glGenRenderbuffers(1, &mut rb as *u32);
+                    glBindRenderbuffer(RENDERBUFFER, rb);
+                    glRenderbufferStorage(RENDERBUFFER, DEPTH_COMPONENT24, self.width, self.height);
+                    glFramebufferRenderbuffer(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, rb);
+                }
+                self.depth_buffer = rb;
+            }
+            Depth::Texture => {
+                let d = Texture::new_2d(self.width, self.height, Format::Depth24, None, false);
+                d.set_filter(Filter::Nearest);
+                unchecked { glFramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, d.id, 0) };
+                self.depth = d;
+            }
+        }
+    }
+
+    fn finish(self) -> Option<Target> {
+        let n = self.color_count as usize;
+        unchecked {
+            if n == 0 {
+                let none: [u32; 1] = [NONE];
+                glDrawBuffers(1, none.as_slice().ptr());
+                glReadBuffer(NONE);
+            } else {
+                let bufs: [u32; 4] = [COLOR_ATTACHMENT0, COLOR_ATTACHMENT0 + 1, COLOR_ATTACHMENT0 + 2, COLOR_ATTACHMENT0 + 3];
+                glDrawBuffers(n as i32, bufs.as_slice().ptr());
+            }
+        }
+        let complete = unchecked { glCheckFramebufferStatus(FRAMEBUFFER) } == FRAMEBUFFER_COMPLETE;
+        unchecked {
+            glBindFramebuffer(FRAMEBUFFER, 0);
+            glBindRenderbuffer(RENDERBUFFER, 0);
+        }
+        if complete {
+            Some(self)
+        } else {
+            self.unload();
+            None
+        }
+    }
+
+    /// Draws into it from now on, over all of it.
+    pub fn bind(self) {
+        unchecked {
+            glBindFramebuffer(FRAMEBUFFER, self.id);
+            glViewport(0, 0, self.width, self.height);
+        }
+    }
+
+    /// Clears its colours to `color` (linear, 0 to 1) and its depth to the far plane.
+    pub fn clear(self, r: f32, g: f32, b: f32, a: f32) {
+        unchecked {
+            glClearColor(r, g, b, a);
+            glDepthMask(TRUE);
+            glClear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
+        }
+    }
+
+    /// Copies its colour (attachment 0) and depth into `to`, resolving samples; scaled
+    /// linearly when the sizes differ (colour only then).
+    pub fn blit_to(self, to: Target, depth: bool) {
+        unchecked {
+            glBindFramebuffer(READ_FRAMEBUFFER, self.id);
+            glBindFramebuffer(DRAW_FRAMEBUFFER, to.id);
+            let same = self.width == to.width && self.height == to.height;
+            let mask = if depth && same { COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT } else { COLOR_BUFFER_BIT };
+            glBlitFramebuffer(0, 0, self.width, self.height, 0, 0, to.width, to.height, mask, if same { NEAREST } else { LINEAR });
+            glBindFramebuffer(FRAMEBUFFER, 0);
+        }
+    }
+
+    /// Frees the framebuffer and everything it owns.
+    pub fn unload(self) {
+        if self.id == 0 {
+            return;
+        }
+        for i in 0..4 {
+            self.color[i].unload();
+            let rb = self.color_buffers[i];
+            if rb != 0 {
+                unchecked { glDeleteRenderbuffers(1, &rb as *u32) };
+            }
+        }
+        self.depth.unload();
+        let rb = self.depth_buffer;
+        if rb != 0 {
+            unchecked { glDeleteRenderbuffers(1, &rb as *u32) };
+        }
+        let id = self.id;
+        unchecked { glDeleteFramebuffers(1, &id as *u32) };
+    }
+}
+
+/// Binds the framebuffer `id` (0 for the window's).
+pub fn bind_framebuffer(id: u32) {
+    unchecked { glBindFramebuffer(FRAMEBUFFER, id) };
+}
+
+/// Reads the pixels of the rectangle at `x`, `y` (from the bottom left) of the bound
+/// framebuffer as RGBA bytes, bottom row first.
+pub fn read_pixels(x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.resize((width * height * 4).max(0) as usize, 0);
+    unchecked {
+        glPixelStorei(PACK_ALIGNMENT, 1);
+        glReadPixels(x, y, width, height, RGBA, UNSIGNED_BYTE, out.as_ptr());
+    }
+    out
+}

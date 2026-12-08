@@ -1,0 +1,333 @@
+// The 2D batch without a window: it draws into a texture of 64 by 64, whose texels are
+// read back.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::draw2d::{Camera2d, Draw2d};
+use ebegine::gpu;
+use ebegine::gpu::{Blend, ColorAttachment, Filter, Format, Gpu, PassDesc, Texture, TextureDesc};
+use ebegine::shader::Library;
+use gfx_core::{Color, Rect};
+
+/// A target and a batch that has begun a frame for it.
+fn stage(gpu: &Gpu, format: Format) -> (Texture, Draw2d) {
+    let target = gpu.texture(&TextureDesc::target(64, 64, format));
+    let mut draw = Draw2d::new(gpu, format).unwrap();
+    draw.begin(gpu, 64, 64, 0.0);
+    (target, draw)
+}
+
+/// Clears the target to black, draws what the batch holds and gives the texels.
+fn show(gpu: &Gpu, draw: &mut Draw2d, target: &Texture) -> Vec<u8> {
+    let encoder = gpu.encoder("2d");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        draw.flush(gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    gpu.read_texture(target, 0, 0).unwrap()
+}
+
+/// The red, green and blue of the texel at `x`, `y`.
+fn at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 64 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+fn close(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    let near = |a: u8, b: u8| -> bool {
+        let (a, b) = (a as i32, b as i32);
+        a - b <= 2 && b - a <= 2
+    };
+    near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2)
+}
+
+#[test]
+fn a_rectangle_fills_its_pixels_and_no_others() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    assert_eq(draw.size(), Vec2::new(64.0, 64.0));
+    draw.rect(Rect::new(8.0, 8.0, 16.0, 16.0), Color::rgb(255, 0, 0));
+    assert_eq((draw.batch_count(), draw.vertex_count()), (1, 4));
+    let texels = show(&gpu, &mut draw, &target);
+    assert_eq(at(texels.as_slice(), 8, 8), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 23, 23), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 7, 8), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 24, 23), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_colour_looks_the_same_on_either_kind_of_target() {
+    let gpu = Gpu::headless().unwrap();
+    for format in [Format::Rgba8, Format::Rgba8Srgb] {
+        let (target, mut draw) = stage(&gpu, format);
+        draw.rect(Rect::new(0.0, 0.0, 64.0, 64.0), Color::rgb(200, 80, 40));
+        let texels = show(&gpu, &mut draw, &target);
+        assert(close(at(texels.as_slice(), 30, 30), (200, 80, 40)));
+    }
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn plain_and_round_shapes_are_one_draw_call_and_a_texture_is_another() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut draw) = stage(&gpu, Format::Rgba8);
+    let image = gpu.texture_from_rgba("image", 1, 1, [255u8, 255, 255, 255].as_slice(), false, false);
+    draw.rect(Rect::new(0.0, 0.0, 8.0, 8.0), Color::white());
+    draw.circle(Vec2::new(20.0, 20.0), 6.0, Color::white());
+    draw.rounded_rect(Rect::new(30.0, 30.0, 20.0, 10.0), 4.0, Color::white());
+    draw.line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0), 2.0, Color::white());
+    assert_eq(draw.batch_count(), 1);
+    draw.texture(image.view(), Vec2::new(0.0, 0.0), Color::white());
+    draw.texture(image.view(), Vec2::new(4.0, 0.0), Color::white());
+    assert_eq(draw.batch_count(), 2);
+    draw.rect(Rect::new(0.0, 0.0, 8.0, 8.0), Color::white());
+    assert_eq(draw.batch_count(), 3);
+    // another way of reading the same texture, another blend mode: each a call of its own
+    draw.set_filter(Filter::Nearest, false);
+    draw.texture(image.view(), Vec2::new(0.0, 0.0), Color::white());
+    draw.set_blend(Blend::Additive);
+    draw.texture(image.view(), Vec2::new(0.0, 0.0), Color::white());
+    assert_eq(draw.batch_count(), 5);
+}
+
+#[test]
+fn round_shapes_cover_what_is_inside_their_edge() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    draw.circle(Vec2::new(16.0, 16.0), 12.0, Color::white());
+    draw.ring(Vec2::new(48.0, 16.0), 12.0, 4.0, Color::white());
+    draw.rounded_rect(Rect::new(4.0, 36.0, 24.0, 24.0), 10.0, Color::white());
+    draw.rounded_rect_lines(Rect::new(36.0, 36.0, 24.0, 24.0), 10.0, 3.0, Color::white());
+    let texels = show(&gpu, &mut draw, &target);
+    // the circle: its middle, and the corner of the square about it
+    assert_eq(at(texels.as_slice(), 16, 16), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 5, 5), (0, 0, 0));
+    // the ring: its band, and its hole
+    assert_eq(at(texels.as_slice(), 48, 6), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 48, 16), (0, 0, 0));
+    // the box: its middle and the middle of an edge, not its cut corner
+    assert_eq(at(texels.as_slice(), 16, 48), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 16, 37), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 4, 36), (0, 0, 0));
+    // its outline: an edge, not the middle
+    assert_eq(at(texels.as_slice(), 48, 37), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 48, 48), (0, 0, 0));
+    // the edge of a round shape is soft
+    let mut soft = 0;
+    for x in 0..32 {
+        let (r, _, _) = at(texels.as_slice(), x, 16);
+        if r > 0 && r < 255 {
+            soft += 1;
+        }
+    }
+    assert(soft >= 1 && soft <= 4);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_texture_is_drawn_stretched_mirrored_and_tinted() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    // red beside green
+    let image = gpu.texture_from_rgba("pair", 2, 1, [255u8, 0, 0, 255, 0, 255, 0, 255].as_slice(), false, false);
+    draw.set_filter(Filter::Nearest, false);
+    assert(draw.filter().0 == Filter::Nearest && !draw.filter().1);
+    draw.texture_rect(image.view(), Rect::new(0.0, 0.0, 2.0, 1.0), Rect::new(0.0, 0.0, 32.0, 16.0), Color::white());
+    draw.texture_rect(image.view(), Rect::new(0.0, 0.0, -2.0, 1.0), Rect::new(0.0, 16.0, 32.0, 16.0), Color::white());
+    draw.texture_rect(image.view(), Rect::new(0.0, 0.0, 1.0, 1.0), Rect::new(32.0, 0.0, 16.0, 16.0), Color::rgb(128, 128, 128));
+    // turned a quarter about its middle, which is put at 48, 48: red comes to the top
+    draw.texture_pro(image.view(), Rect::new(0.0, 0.0, 2.0, 1.0), Rect::new(48.0, 48.0, 32.0, 16.0), Vec2::new(16.0, 8.0), f32::PI * 0.5, Color::white());
+    let texels = show(&gpu, &mut draw, &target);
+    assert_eq(at(texels.as_slice(), 4, 4), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 28, 4), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 4, 20), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 28, 20), (255, 0, 0));
+    assert(close(at(texels.as_slice(), 40, 8), (128, 0, 0)));
+    assert_eq(at(texels.as_slice(), 48, 36), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 48, 60), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 36, 48), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_frame_of_nine_patches_keeps_its_corners() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    // corners red, edges green, the middle blue
+    let mut texels: Vec<u8> = Vec::new();
+    for i in 0..9 {
+        let (x, y) = (i % 3, i / 3);
+        let color = if x == 1 && y == 1 { [0u8, 0, 255, 255] } else if x == 1 || y == 1 { [0u8, 255, 0, 255] } else { [255u8, 0, 0, 255] };
+        texels.extend_from_slice(color.as_slice());
+    }
+    let image = gpu.texture_from_rgba("frame", 3, 3, texels.as_slice(), false, false);
+    draw.set_filter(Filter::Nearest, false);
+    draw.nine_patch(image.view(), Rect::new(0.0, 0.0, 3.0, 3.0), 1.0, Rect::new(2.0, 2.0, 60.0, 40.0), Color::white());
+    let texels = show(&gpu, &mut draw, &target);
+    assert_eq(at(texels.as_slice(), 2, 2), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 61, 41), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 30, 2), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 2, 20), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 4, 4), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 58, 38), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 1, 1), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_mask_says_how_much_of_the_tint_a_pixel_gets() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    let mask = gpu.texture(&TextureDesc::new(2, 1, Format::R8));
+    gpu.write_texture(&mask, 0, 0, [255u8, 64].as_slice());
+    draw.set_filter(Filter::Nearest, false);
+    draw.mask_rect(mask.view(), Rect::new(0.0, 0.0, 2.0, 1.0), Rect::new(0.0, 0.0, 64.0, 64.0), Color::rgb(0, 200, 100));
+    let texels = show(&gpu, &mut draw, &target);
+    assert_eq(at(texels.as_slice(), 10, 10), (0, 200, 100));
+    assert(close(at(texels.as_slice(), 50, 10), (0, 50, 25)));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn the_blend_mode_says_how_colours_mix() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    let whole = Rect::new(0.0, 0.0, 64.0, 64.0);
+    draw.rect(whole, Color::rgb(100, 0, 0));
+    draw.set_blend(Blend::Additive);
+    draw.rect(Rect::new(0.0, 0.0, 32.0, 64.0), Color::rgb(0, 100, 50));
+    draw.set_blend(Blend::Alpha);
+    draw.rect(Rect::new(32.0, 0.0, 32.0, 32.0), Color::rgba(0, 0, 200, 128));
+    draw.set_blend(Blend::Multiply);
+    draw.rect(Rect::new(32.0, 32.0, 32.0, 32.0), Color::rgb(128, 255, 255));
+    let texels = show(&gpu, &mut draw, &target);
+    assert(close(at(texels.as_slice(), 10, 10), (100, 100, 50)));
+    assert(close(at(texels.as_slice(), 50, 10), (50, 0, 100)));
+    assert(close(at(texels.as_slice(), 50, 50), (50, 0, 0)));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_scissor_keeps_drawing_inside_it_and_those_before_it() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    let whole = Rect::new(0.0, 0.0, 64.0, 64.0);
+    draw.push_scissor(Rect::new(0.0, 0.0, 32.0, 64.0));
+    draw.rect(whole, Color::rgb(255, 0, 0));
+    draw.push_scissor(Rect::new(16.0, 16.0, 40.0, 8.0));
+    draw.rect(whole, Color::rgb(0, 255, 0));
+    draw.pop_scissor();
+    draw.pop_scissor();
+    draw.rect(Rect::new(60.0, 60.0, 4.0, 4.0), Color::rgb(0, 0, 255));
+    let texels = show(&gpu, &mut draw, &target);
+    assert_eq(at(texels.as_slice(), 4, 4), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 40, 4), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 20, 20), (0, 255, 0));
+    // the second one is cut by the first
+    assert_eq(at(texels.as_slice(), 40, 20), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 62, 62), (0, 0, 255));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_camera_moves_turns_and_magnifies_what_is_drawn() {
+    let camera = Camera2d { zoom: 2.0, ..Camera2d::new(Vec2::new(10.0, 10.0), Vec2::new(32.0, 32.0)) };
+    assert_eq(camera.to_screen(Vec2::new(10.0, 10.0)), Vec2::new(32.0, 32.0));
+    assert_eq(camera.to_screen(Vec2::new(14.0, 10.0)), Vec2::new(40.0, 32.0));
+    assert_eq(camera.to_world(Vec2::new(40.0, 32.0)), Vec2::new(14.0, 10.0));
+    let turned = Camera2d { rotation: f32::PI * 0.5, ..camera };
+    let there = turned.to_screen(Vec2::new(14.0, 10.0));
+    assert((there.x - 32.0).abs() < 0.001 && (there.y - 40.0).abs() < 0.001);
+    let back = turned.to_world(there);
+    assert((back.x - 14.0).abs() < 0.001 && (back.y - 10.0).abs() < 0.001);
+
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    assert_eq(draw.zoom(), 1.0);
+    draw.set_camera(Some(camera));
+    assert_eq(draw.zoom(), 2.0);
+    // 4 by 4 units at the camera's target: 8 by 8 pixels from the middle
+    draw.rect(Rect::new(10.0, 10.0, 4.0, 4.0), Color::white());
+    draw.set_camera(None);
+    draw.rect(Rect::new(0.0, 0.0, 2.0, 2.0), Color::white());
+    let texels = show(&gpu, &mut draw, &target);
+    assert_eq(at(texels.as_slice(), 33, 33), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 39, 39), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 41, 39), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 31, 33), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 1, 1), (255, 255, 255));
+    assert_eq(gpu.error_count(), 0);
+}
+
+/// An effect that gives everything the colour of its uniform, and the texel of its texture
+/// on the right half of the target.
+const PAINT: str = "
+struct Paint { color: vec4f }
+@group(2) @binding(0) var<uniform> paint: Paint;
+@group(2) @binding(1) var extra: texture_2d<f32>;
+@group(2) @binding(2) var extra_sampler: sampler;
+
+fn effect(in: Effect2d) -> vec4f {
+    let texel = textureSample(extra, extra_sampler, in.uv);
+    return select(paint.color, texel, in.pixel.x > in.size.x * 0.5);
+}
+";
+
+#[test]
+fn an_effect_colours_what_is_drawn_while_it_is_set() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut draw) = stage(&gpu, Format::Rgba8);
+    let mut library = Library::new();
+    library.add("paint", PAINT);
+    let paint = draw.effect(&gpu, &mut library, "paint", 16, 1).unwrap();
+    draw.set_effect_params(&gpu, paint, gpu::bytes_of([0.0f32, 1.0, 0.0, 1.0].as_slice()));
+    let blue = gpu.texture_from_rgba("blue", 1, 1, [0u8, 0, 255, 255].as_slice(), false, false);
+    draw.set_effect_texture(paint, 0, blue.view(), Filter::Nearest, false);
+
+    draw.rect(Rect::new(0.0, 0.0, 64.0, 16.0), Color::rgb(255, 0, 0));
+    draw.set_effect(Some(paint));
+    draw.rect(Rect::new(0.0, 16.0, 64.0, 16.0), Color::rgb(255, 0, 0));
+    draw.set_effect(None);
+    draw.rect(Rect::new(0.0, 32.0, 64.0, 16.0), Color::rgb(255, 0, 0));
+    assert_eq(draw.batch_count(), 3);
+    let texels = show(&gpu, &mut draw, &target);
+    assert_eq(at(texels.as_slice(), 8, 8), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 8, 24), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 56, 24), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 8, 40), (255, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+
+    // a module that is not an effect is refused with the compiler's words
+    library.add("broken", "fn effect(in: Effect2d) -> vec4f { return nothing; }");
+    match draw.effect(&gpu, &mut library, "broken", 0, 0) {
+        Ok(_) => assert(false),
+        Err(error) => assert(error.message().contains("nothing")),
+    }
+}
+
+#[test]
+fn a_flush_draws_what_was_added_since_the_last_one() {
+    let gpu = Gpu::headless().unwrap();
+    let (first, mut draw) = stage(&gpu, Format::Rgba8);
+    let second = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    draw.rect(Rect::new(0.0, 0.0, 32.0, 64.0), Color::rgb(255, 0, 0));
+    let one = show(&gpu, &mut draw, &first);
+    draw.rect(Rect::new(32.0, 0.0, 32.0, 64.0), Color::rgb(0, 255, 0));
+    let two = show(&gpu, &mut draw, &second);
+    assert_eq((at(one.as_slice(), 8, 8), at(one.as_slice(), 40, 8)), ((255, 0, 0), (0, 0, 0)));
+    assert_eq((at(two.as_slice(), 8, 8), at(two.as_slice(), 40, 8)), ((0, 0, 0), (0, 255, 0)));
+    // nothing new: nothing drawn
+    let three = show(&gpu, &mut draw, &second);
+    assert_eq(at(three.as_slice(), 40, 8), (0, 0, 0));
+    // a new frame starts empty, and many shapes grow the buffers
+    draw.begin(&gpu, 64, 64, 0.0);
+    assert_eq((draw.batch_count(), draw.vertex_count()), (0, 0));
+    for i in 0..5000 {
+        draw.rect(Rect::new((i % 64) as f32, (i / 64 % 64) as f32, 1.0, 1.0), Color::white());
+    }
+    let many = show(&gpu, &mut draw, &first);
+    assert_eq(at(many.as_slice(), 63, 63), (255, 255, 255));
+    assert_eq(gpu.error_count(), 0);
+}

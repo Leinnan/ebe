@@ -2,12 +2,14 @@
 """Print the `sources` of vendor/sdl3/ebe.toml from what SDL's own build compiles.
 
     python3 sources.py macos/compile_commands.json linux/compile_commands.json \
-        emscripten/compile_commands.json SDL/VisualC/SDL/SDL.vcxproj
+        emscripten/compile_commands.json SDL/VisualC/SDL/SDL.vcxproj \
+        ios/compile_commands.json android/compile_commands.json
 
 The compile_commands.json files come from CMake (see ../README.md); Windows' list is the
 `ClCompile` items of the Visual Studio project, which builds SDL with the stock
-`SDL_build_config_windows.h`. Files every platform compiles go in `[native]`, files the
-three desktops share in `[native.desktop]`, and the rest in each platform's section.
+`SDL_build_config_windows.h`. Files every system compiles go in `[native]`, files the
+three desktops share in `[native.desktop]`, files macOS and iOS share in `[native.apple]`,
+and the rest in each system's section.
 """
 import json
 import re
@@ -42,15 +44,22 @@ def from_vcxproj(path):
 
 
 def main():
-    macos, linux, web, windows = (from_cmake(sys.argv[1]), from_cmake(sys.argv[2]),
-                                  from_cmake(sys.argv[3]), from_vcxproj(sys.argv[4]))
-    common = macos & linux & web & windows
+    macos, linux, web, ios, android = (from_cmake(sys.argv[n]) for n in (1, 2, 3, 5, 6))
+    windows = from_vcxproj(sys.argv[4])
+    common = macos & linux & web & windows & ios & android
     desktop = (macos & linux & windows) - common
-    sections = [("native", common), ("native.desktop", desktop)]
-    for name, files in [("native.macos", macos), ("native.linux", linux),
-                        ("native.windows", windows), ("native.emscripten", web)]:
-        rest = files - common - (desktop if name != "native.emscripten" else set())
-        sections.append((name, rest))
+    apple = (macos & ios) - common - desktop
+    sections = [
+        ("native", common),
+        ("native.desktop", desktop),
+        ("native.apple", apple),
+        ("native.macos", macos - common - desktop - apple),
+        ("native.linux", linux - common - desktop),
+        ("native.windows", windows - common - desktop),
+        ("native.emscripten", web - common),
+        ("native.ios", ios - common - apple),
+        ("native.android", android - common),
+    ]
     for name, files in sections:
         print(f"[{name}] {len(files)}")
         for file in sorted(files):

@@ -136,11 +136,20 @@ fn listen(f: ||) {
 The closure lives until it is read back out and its room released: `boxed.read();
 dealloc(boxed);`. Do that only once C can no longer call it.
 
-C differs between systems. An item marked `#[cfg(os = "macos")]`, `#[cfg(os = "linux")]` or
-`#[cfg(os = "windows")]` exists only when the program is built for that system;
-`#[cfg(family = "unix")]` covers macOS and Linux together, and `#[cfg(family = "windows")]`
-Windows. `arch = "aarch64"` or `arch = "x86_64"` narrows an item to a processor, so two
-declarations of the same name can stand side by side. A program built for the browser
+C differs between systems. An item marked `#[cfg(os = "macos")]`, `#[cfg(os = "linux")]`,
+`#[cfg(os = "windows")]`, `#[cfg(os = "ios")]` or `#[cfg(os = "android")]` exists only when
+the program is built for that system; `#[cfg(family = "unix")]` (or `#[cfg(unix)]`) covers
+all of them but Windows, and `#[cfg(family = "windows")]` (or `#[cfg(windows)]`) Windows.
+Two more words name what systems share underneath: `#[cfg(apple)]` is macOS and iOS (one
+kernel, one C library, Foundation), and `#[cfg(linux_like)]` is Linux, Android and the
+browser (the Linux kernel's interfaces); `os = "macos"` and `os = "linux"` are false on a
+phone (see [*Building for iPhone and Android*](../mobile.md)). `arch = "aarch64"` or
+`arch = "x86_64"` narrows an item to a processor, so two declarations of the same name can
+stand side by side. Questions side by side must all hold; `not(..)`, `any(..)` and `all(..)`
+combine them otherwise, as in `#[cfg(any(os = "linux", os = "windows"))]`, and
+`feature = ".."` asks about a feature of the package's `ebe.toml` (see
+[*Features*](../packages-and-native.md#features-features)). `#[cfg]` goes on items, the items
+of an `impl` or a trait, `use` declarations, struct fields and enum variants. A program built for the browser
 (`ebe build --target wasm32-emscripten`) is `os = "linux"`, `family = "unix"`, since
 Emscripten's C library is musl's, and `arch = "wasm32"`, which is how code tells it apart:
 

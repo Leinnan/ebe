@@ -1,0 +1,157 @@
+// Instancing: many copies of one mesh, each with its own transform, drawn in one call.
+
+use core::math3d::{Aabb3, Frustum, Mat4, Vec3};
+use raylib;
+use raylib::{Material, Matrix};
+
+/// Many copies of one mesh, each placed by its own transform, drawn in one call each frame by
+/// [Renderer::draw_instanced]: trees, rocks, fence posts. Copies out of view are left out each
+/// frame, and a distance range picks a level of detail: draw the batch once with a detailed
+/// mesh near the camera and again with a coarse one further off.
+///
+/// ```no_run
+/// # use core::math3d::{Mat4, Vec3};
+/// # fn plant(renderer: &Renderer, tree: GpuMesh, tree_far: GpuMesh, bark: PbrMaterial, spots: [Vec3]) {
+/// let mut trees = InstancedBatch::new(tree.bounds);
+/// for p in spots.iter() {
+///     trees.push(Mat4::from_translation(*p));
+/// }
+/// // each frame, between Camera::begin and Camera::end
+/// renderer.draw_instanced(&tree, &bark, &mut trees, 0.0, 60.0);
+/// renderer.draw_instanced(&tree_far, &bark, &mut trees, 60.0, 400.0);
+/// # }
+/// ```
+pub struct InstancedBatch {
+    local: Aabb3,
+    transforms: Vec<Mat4>,
+    boxes: Vec<Aabb3>,
+    bounds: Option<Aabb3>,
+    stale: bool,
+    visible: Vec<Matrix>,
+}
+
+impl InstancedBatch {
+    /// An empty batch of copies of something whose box in its own space is `bounds`, as a
+    /// [GpuMesh]'s; with levels of detail, the box of them all.
+    pub fn new(bounds: Aabb3) -> InstancedBatch {
+        InstancedBatch { local: bounds, transforms: Vec::new(), boxes: Vec::new(), bounds: None, stale: false, visible: Vec::new() }
+    }
+
+    /// Adds a copy placed by `transform`, and gives its index.
+    pub fn push(&mut self, transform: Mat4) -> usize {
+        let b = self.local.transformed(transform);
+        self.transforms.push(transform);
+        self.boxes.push(b);
+        if !self.stale {
+            self.bounds = Some(match self.bounds {
+                Some(all) => all.union(b),
+                None => b,
+            });
+        }
+        self.transforms.len() - 1
+    }
+
+    /// Moves copy `index`.
+    pub fn set(&mut self, index: usize, transform: Mat4) {
+        self.transforms[index] = transform;
+        self.boxes[index] = self.local.transformed(transform);
+        self.stale = true;
+    }
+
+    /// Takes copy `index` out and gives its transform; the last copy takes its index.
+    pub fn swap_remove(&mut self, index: usize) -> Mat4 {
+        self.boxes.swap_remove(index);
+        self.stale = true;
+        self.transforms.swap_remove(index)
+    }
+
+    /// Takes every copy out.
+    pub fn clear(&mut self) {
+        self.transforms.clear();
+        self.boxes.clear();
+        self.bounds = None;
+        self.stale = false;
+    }
+
+    /// How many copies there are.
+    pub fn len(&self) -> usize {
+        self.transforms.len()
+    }
+
+    /// Whether there are no copies.
+    pub fn is_empty(&self) -> bool {
+        self.transforms.is_empty()
+    }
+
+    /// The transform of copy `index`.
+    pub fn transform(&self, index: usize) -> Mat4 {
+        self.transforms[index]
+    }
+
+    /// The box around every copy, in the world; `None` with none.
+    pub fn bounds(&mut self) -> Option<Aabb3> {
+        self.refresh_bounds();
+        self.bounds
+    }
+
+    /// How many copies the last draw of the batch drew.
+    pub fn drawn(&self) -> usize {
+        self.visible.len()
+    }
+
+    /// The transforms of the copies that may be in `frustum` and whose middle is from `near`
+    /// up to `far` from `eye`, kept for the draw; how many there are.
+    fn gather(&mut self, frustum: Frustum, eye: Vec3, near: f32, far: f32) -> usize {
+        self.visible.clear();
+        self.refresh_bounds();
+        let Some(all) = self.bounds else { return 0 };
+        if !frustum.intersects_aabb(all) {
+            return 0;
+        }
+        let (near2, far2) = (near.max(0.0) * near.max(0.0), far * far);
+        for i in 0..self.boxes.len() {
+            let b = self.boxes[i];
+            let d2 = (b.center() - eye).length_squared();
+            if d2 < near2 || d2 >= far2 || !frustum.intersects_aabb(b) {
+                continue;
+            }
+            self.visible.push(Matrix::from_math3d(self.transforms[i]));
+        }
+        self.visible.len()
+    }
+
+    fn refresh_bounds(&mut self) {
+        if !self.stale {
+            return;
+        }
+        self.stale = false;
+        self.bounds = None;
+        for b in self.boxes.iter() {
+            self.bounds = Some(match self.bounds {
+                Some(all) => all.union(*b),
+                None => *b,
+            });
+        }
+    }
+}
+
+/// Draws each part of `mesh` once for every one of `transforms` with `material`, whose shader
+/// reads them from `in mat4 instanceTransform`.
+fn draw_instances(mesh: &GpuMesh, material: Material, transforms: [Matrix]) {
+    let location = material.shader.loc(raylib::SHADER_LOC_VERTEX_INSTANCETRANSFORM);
+    for part in mesh.parts.iter() {
+        raylib::draw_mesh_instanced(*part, material, transforms);
+        // raylib leaves the mesh's vertex array reading from the instance buffer it has just
+        // freed, which WebGL refuses at the mesh's next draw
+        if location >= 0 {
+            unchecked {
+                if raylib::rlEnableVertexArray(part.vao_id) {
+                    for i in 0..4 {
+                        raylib::rlDisableVertexAttribute((location + i) as u32);
+                    }
+                    raylib::rlDisableVertexArray();
+                }
+            }
+        }
+    }
+}

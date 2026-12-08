@@ -1,0 +1,167 @@
+// Exposure that follows the light: what is measured of a picture, what exposure that
+// asks for, how fast it is followed, and a meter that finds it for a scene on the GPU.
+
+use core::math3d::Vec4;
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::post;
+use ebegine::post::{AutoExposure, Meter};
+use ebegine::render::{FrameGraph, ViewId};
+use ebegine::shader::Library;
+
+fn nearly(a: f32, b: f32, by: f32) -> bool {
+    (a - b).abs() <= by
+}
+
+#[test]
+fn a_picture_is_as_bright_as_its_middle_part_without_its_darkest_and_brightest() {
+    let even = AutoExposure { darkest: 0.0, brightest: 1.0, center: 0.0, ..AutoExposure::new() };
+    // every texel alike: that
+    let mut stops: Vec<f32> = Vec::new();
+    stops.resize(64 * 36, -2.0);
+    assert(nearly(post::measured_stops(stops.as_slice(), 64, &even), -2.0, 0.001));
+    // half of it four stops brighter: with nothing left out, between the two
+    for i in 0..64 * 18 {
+        stops[i] = 2.0;
+    }
+    assert(nearly(post::measured_stops(stops.as_slice(), 64, &even), 0.0, 0.001));
+    // without the darker half, the brighter one alone; without the brighter, the darker
+    assert(nearly(post::measured_stops(stops.as_slice(), 64, &AutoExposure { darkest: 0.5, ..even }), 2.0, 0.001));
+    assert(nearly(post::measured_stops(stops.as_slice(), 64, &AutoExposure { brightest: 0.5, ..even }), -2.0, 0.001));
+    // a lamp in view, a hundredth of the picture and ten stops over the rest, counts for
+    // nothing once the brightest twentieth is left out
+    stops.clear();
+    stops.resize(64 * 36, -1.0);
+    for i in 0..23 {
+        stops[i] = 9.0;
+    }
+    assert(nearly(post::measured_stops(stops.as_slice(), 64, &AutoExposure { brightest: 0.95, ..even }), -1.0, 0.001));
+    assert(post::measured_stops(stops.as_slice(), 64, &even) > -0.95);
+    // where the middle counts for more, a bright middle weighs more than a bright edge
+    let middle_heavy = AutoExposure { center: 1.0, ..even };
+    let (mut inside, mut outside): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+    inside.resize(64 * 36, 0.0);
+    outside.resize(64 * 36, 0.0);
+    for y in 0..36 {
+        for x in 0..64 {
+            let in_middle = x >= 16 && x < 48 && y >= 9 && y < 27;
+            inside[y * 64 + x] = if in_middle { 4.0 } else { 0.0 };
+            outside[y * 64 + x] = if in_middle { 0.0 } else { 4.0 };
+        }
+    }
+    let (a, b) = (post::measured_stops(inside.as_slice(), 64, &middle_heavy), post::measured_stops(outside.as_slice(), 64, &middle_heavy));
+    println("a bright middle {}, a bright edge {}", a, b);
+    assert(a > 1.0 + 0.2 && b < 3.0 - 0.2 && nearly(a + b, 4.0, 0.001));
+    // no picture: nothing
+    let none: Vec<f32> = Vec::new();
+    assert_eq(post::measured_stops(none.as_slice(), 64, &even), 0.0);
+}
+
+#[test]
+fn the_exposure_brings_what_is_measured_to_grey_within_its_bounds() {
+    let settings = AutoExposure::new();
+    // a scene of middle grey is left as it is; one a stop brighter is taken a stop down
+    let grey = (0.18f32).ln() / (2.0f32).ln();
+    assert(nearly(post::wanted_stops(grey, &settings), 0.0, 0.001));
+    assert(nearly(post::wanted_stops(grey + 1.0, &settings), -1.0, 0.001));
+    assert(nearly(post::wanted_stops(grey - 2.0, &settings.with_compensation(0.5)), 2.5, 0.001));
+    // no further than the bounds
+    assert_eq(post::wanted_stops(grey + 9.0, &settings), -3.0);
+    assert_eq(post::wanted_stops(grey - 9.0, &settings), 3.0);
+    assert_eq(post::wanted_stops(grey - 9.0, &settings.within(-1.0, 1.5)), 1.5);
+    // a night left dark: less is added to a dark scene, the same to a bright one
+    let night = AutoExposure { night: 1.0, most: 20.0, ..settings };
+    let plain = AutoExposure { most: 20.0, ..settings };
+    assert(post::wanted_stops(-10.0, &night) < post::wanted_stops(-10.0, &plain) - 1.0);
+    assert(nearly(post::wanted_stops(1.0, &night), post::wanted_stops(1.0, &plain), 0.001));
+}
+
+#[test]
+fn the_exposure_follows_faster_towards_the_light_than_towards_the_dark() {
+    let settings = AutoExposure::new();
+    // three stops a second down, one up
+    assert(nearly(post::followed_stops(0.0, -2.0, 0.5, &settings), -1.5, 0.001));
+    assert(nearly(post::followed_stops(0.0, 2.0, 0.5, &settings), 0.5, 0.001));
+    // and never past what is wanted
+    assert_eq(post::followed_stops(0.0, -2.0, 5.0, &settings), -2.0);
+    assert_eq(post::followed_stops(0.0, 2.0, 5.0, &settings), 2.0);
+    assert_eq(post::followed_stops(1.0, 1.0, 1.0, &settings), 1.0);
+    assert_eq(post::followed_stops(1.0, 2.0, -1.0, &settings), 1.0);
+}
+
+#[test]
+fn stops_are_sixteen_bits_over_two_bytes() {
+    // nothing: sixteen stops under; all: sixteen over; the middle: a light of 1
+    let stops = post::metered_stops([0u8, 0, 0, 255, 255, 255, 0, 255, 128, 0, 0, 255].as_slice());
+    assert_eq(stops.len(), 3);
+    assert(nearly(stops[0], -16.0, 0.001) && nearly(stops[1], 16.0, 0.001) && nearly(stops[2], 0.0, 0.01));
+}
+
+// frames of `meter` over a scene filled with `light`, a quarter of a second each, until
+// it has measured; the exposure of the last
+fn metered(gpu: &Gpu, meter: &mut Meter, graph: &mut FrameGraph, light: Vec4, settings: &AutoExposure, frames: usize) -> f32 {
+    let scene = gpu.texture(&TextureDesc::target(320, 180, Format::Rgba16Float));
+    let mut exposure = 1.0f32;
+    for _ in 0..frames {
+        graph.begin();
+        let encoder = gpu.encoder("frame");
+        {
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(scene.view(), light)].as_slice()));
+            pass.end();
+        }
+        exposure = meter.measure(gpu, &encoder, graph, ViewId::MAIN, &scene, settings, 0.25);
+        gpu.submit(encoder);
+    }
+    exposure
+}
+
+#[test]
+fn a_meter_finds_the_exposure_of_a_scene_and_follows_when_its_light_changes() {
+    let gpu = Gpu::headless().unwrap();
+    let mut library = Library::new();
+    let mut meter = match Meter::new(&gpu, &mut library) {
+        Ok(meter) => meter,
+        Err(error) => panic("no meter: {}", error.message()),
+    };
+    let mut graph = FrameGraph::new();
+    let settings = AutoExposure::new();
+    assert(!meter.has_measured(ViewId::MAIN));
+    // a scene of even light 0.72: two stops over middle grey, so a quarter of it
+    let mut exposure = 1.0f32;
+    let mut frames = 0;
+    while !meter.has_measured(ViewId::MAIN) && frames < 5000 {
+        exposure = metered(&gpu, &mut meter, &mut graph, Vec4::new(0.72, 0.72, 0.72, 1.0), &settings, 1);
+        frames += 1;
+    }
+    println("measured after {} frames: exposure {}, {} stops", frames, exposure, meter.stops(ViewId::MAIN));
+    assert(meter.has_measured(ViewId::MAIN) && graph.has("meter"));
+    assert(nearly(exposure, 0.25, 0.01) && nearly(meter.stops(ViewId::MAIN), -2.0, 0.03));
+
+    // the light goes down to 0.045, two stops under grey: the exposure climbs a stop a
+    // second, a quarter of a stop a frame, and stops at four times
+    let mut before = meter.stops(ViewId::MAIN);
+    let (mut climbed, mut frames) = (0, 0);
+    // however long the picture takes to come back
+    while before < 1.97 && frames < 5000 {
+        let _ = metered(&gpu, &mut meter, &mut graph, Vec4::new(0.045, 0.045, 0.045, 1.0), &settings, 1);
+        let now = meter.stops(ViewId::MAIN);
+        assert(now >= before - 0.0001 && now - before <= 0.2501);
+        if now > before {
+            climbed += 1;
+        }
+        before = now;
+        frames += 1;
+    }
+    println("in the dark: {} stops after {} frames, {} of them climbing", before, frames, climbed);
+    assert(climbed >= 16 && nearly(before, 2.0, 0.03));
+
+    // a colour's light is weighed as an eye weighs it: green for most of it
+    let (mut green, mut frames) = (0.0f32, 0);
+    while !nearly(green, 1.0, 0.03) && frames < 5000 {
+        green = metered(&gpu, &mut meter, &mut graph, Vec4::new(0.0, 0.18 / 0.7152, 0.0, 1.0), &settings, 1);
+        frames += 1;
+    }
+    assert(nearly(green, 1.0, 0.03));
+    // and it stays there
+    assert(nearly(metered(&gpu, &mut meter, &mut graph, Vec4::new(0.0, 0.18 / 0.7152, 0.0, 1.0), &settings, 40), 1.0, 0.03));
+    assert_eq(gpu.error_count(), 0);
+}

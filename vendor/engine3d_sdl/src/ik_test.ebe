@@ -1,0 +1,65 @@
+// Tests of the inverse kinematics solvers.
+
+use core::math3d::{Quat, Vec3};
+
+fn near(a: Vec3, b: Vec3, tolerance: f32) -> bool {
+    a.distance(b) <= tolerance
+}
+
+/// Where the limb's joints are after the turns `two_bone_ik` gives.
+fn bend(root: Vec3, mid: Vec3, end: Vec3, turns: (Quat, Quat)) -> (Vec3, Vec3) {
+    let mid2 = root + turns.0 * (mid - root);
+    let end1 = root + turns.0 * (end - root);
+    (mid2, mid2 + turns.1 * (end1 - mid2))
+}
+
+#[test]
+fn two_bone_ik_reaches_a_target_in_reach_and_keeps_lengths() {
+    let (root, mid, end) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    let targets = [Vec3::new(0.5, -1.2, 0.3), Vec3::new(-1.0, 0.5, 0.2), Vec3::new(0.0, -0.4, 0.0), Vec3::new(1.2, -1.2, -0.6)];
+    for target in targets.iter() {
+        let turns = two_bone_ik(root, mid, end, *target, Vec3::new(0.0, -1.0, 1.0));
+        let (m, e) = bend(root, mid, end, turns);
+        assert(near(e, *target, 1e-3));
+        assert((m - root).length() - 1.0 < 1e-4 && (m - root).length() - 1.0 > -1e-4);
+        assert((e - m).length() - 1.0 < 1e-4 && (e - m).length() - 1.0 > -1e-4);
+    }
+}
+
+#[test]
+fn two_bone_ik_bends_toward_the_pole() {
+    let (root, mid, end) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    let target = Vec3::new(0.0, -1.2, 0.0);
+    let forward = bend(root, mid, end, two_bone_ik(root, mid, end, target, Vec3::new(0.0, -1.0, 5.0)));
+    let back = bend(root, mid, end, two_bone_ik(root, mid, end, target, Vec3::new(0.0, -1.0, -5.0)));
+    assert(forward.0.z > 0.5 && back.0.z < -0.5);
+}
+
+#[test]
+fn two_bone_ik_stretches_toward_a_target_out_of_reach() {
+    let (root, mid, end) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0));
+    let target = Vec3::new(0.0, 0.0, 5.0);
+    let (m, e) = bend(root, mid, end, two_bone_ik(root, mid, end, target, Vec3::Y));
+    assert(near(e, Vec3::new(0.0, 0.0, 2.0), 2e-2));
+    assert(near(m, Vec3::new(0.0, 0.0, 1.0), 2e-2));
+}
+
+#[test]
+fn fabrik_reaches_targets_and_keeps_the_root() {
+    let mut joints = [Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 3.0, 0.0)];
+    let target = Vec3::new(1.5, 1.5, 0.5);
+    assert(fabrik(joints.as_mut_slice(), target, 1e-3, 32));
+    assert(near(joints[3], target, 1e-3));
+    assert_eq(joints[0], Vec3::ZERO);
+    for i in 0..3 {
+        let l = joints[i].distance(joints[i + 1]);
+        assert(l > 0.999 && l < 1.001);
+    }
+}
+
+#[test]
+fn fabrik_stretches_toward_a_target_out_of_reach() {
+    let mut joints = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)];
+    assert(!fabrik(joints.as_mut_slice(), Vec3::new(0.0, 10.0, 0.0), 1e-3, 8));
+    assert(near(joints[1], Vec3::Y, 1e-5) && near(joints[2], Vec3::new(0.0, 2.0, 0.0), 1e-5));
+}

@@ -1,0 +1,241 @@
+/// Where an object is, how it is turned and how big it is, as Bevy's `Transform`: a point is
+/// scaled, then rotated, then moved by the translation. Objects look down -Z, with +Y up.
+#[copy]
+#[reflect]
+pub struct Transform {
+    /// The position.
+    pub translation: Vec3,
+    /// The orientation.
+    pub rotation: Quat,
+    /// The size along each local axis.
+    pub scale: Vec3,
+}
+
+impl Transform {
+    /// At the origin, not turned, of size 1.
+    pub const IDENTITY: Transform = Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE };
+
+    /// At `(x, y, z)`.
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> Transform {
+        Transform::from_translation(Vec3::new(x, y, z))
+    }
+
+    /// At `translation`.
+    pub fn from_translation(translation: Vec3) -> Transform {
+        Transform { translation, rotation: Quat::IDENTITY, scale: Vec3::ONE }
+    }
+
+    /// Turned by `rotation`, at the origin.
+    pub fn from_rotation(rotation: Quat) -> Transform {
+        Transform { translation: Vec3::ZERO, rotation, scale: Vec3::ONE }
+    }
+
+    /// Scaled by `scale`, at the origin.
+    pub fn from_scale(scale: Vec3) -> Transform {
+        Transform { translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale }
+    }
+
+    /// The transform a matrix of a scale, a rotation and a translation is made of.
+    pub fn from_matrix(m: Mat4) -> Transform {
+        let (scale, rotation, translation) = m.to_scale_rotation_translation();
+        Transform { translation, rotation, scale }
+    }
+
+    /// The transform with `translation` instead.
+    pub fn with_translation(self, translation: Vec3) -> Transform {
+        Transform { translation, ..self }
+    }
+
+    /// The transform with `rotation` instead.
+    pub fn with_rotation(self, rotation: Quat) -> Transform {
+        Transform { rotation, ..self }
+    }
+
+    /// The transform with `scale` instead.
+    pub fn with_scale(self, scale: Vec3) -> Transform {
+        Transform { scale, ..self }
+    }
+
+    /// The transform turned so its forward, -Z, points at `target`, with its up as near
+    /// `up` as it can be.
+    pub fn looking_at(self, target: Vec3, up: Vec3) -> Transform {
+        let mut t = self;
+        t.look_at(target, up);
+        t
+    }
+
+    /// The transform turned so its forward, -Z, points along `direction`.
+    pub fn looking_to(self, direction: Vec3, up: Vec3) -> Transform {
+        let mut t = self;
+        t.look_to(direction, up);
+        t
+    }
+
+    /// Turns the transform so its forward points at `target`.
+    pub fn look_at(&mut self, target: Vec3, up: Vec3) {
+        self.look_to(target - self.translation, up);
+    }
+
+    /// Turns the transform so its forward points along `direction`. A zero direction
+    /// keeps -Z; an `up` along the direction is replaced by any square to it.
+    pub fn look_to(&mut self, direction: Vec3, up: Vec3) {
+        let back = -direction.normalize_or(Vec3::NEG_Z);
+        let up = up.normalize_or(Vec3::Y);
+        let right = match up.cross(back).try_normalize() {
+            Some(r) => r,
+            None => up.any_orthonormal_vector(),
+        };
+        let up = back.cross(right);
+        self.rotation = Quat::from_mat3(Mat3::from_cols(right, up, back));
+    }
+
+    /// The matrix of the transform.
+    pub fn to_matrix(self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+
+    /// The transform as an [Affine3A].
+    pub fn to_affine(self) -> Affine3A {
+        Affine3A::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+
+    /// The direction of the local X axis in the world.
+    pub fn local_x(self) -> Vec3 {
+        self.rotation * Vec3::X
+    }
+
+    /// The direction of the local Y axis in the world.
+    pub fn local_y(self) -> Vec3 {
+        self.rotation * Vec3::Y
+    }
+
+    /// The direction of the local Z axis in the world.
+    pub fn local_z(self) -> Vec3 {
+        self.rotation * Vec3::Z
+    }
+
+    /// Where the transform faces: its local -Z.
+    pub fn forward(self) -> Vec3 {
+        -self.local_z()
+    }
+
+    /// Behind the transform: its local +Z.
+    pub fn back(self) -> Vec3 {
+        self.local_z()
+    }
+
+    /// To the transform's right: its local +X.
+    pub fn right(self) -> Vec3 {
+        self.local_x()
+    }
+
+    /// To the transform's left: its local -X.
+    pub fn left(self) -> Vec3 {
+        -self.local_x()
+    }
+
+    /// The transform's up: its local +Y.
+    pub fn up(self) -> Vec3 {
+        self.local_y()
+    }
+
+    /// The transform's down: its local -Y.
+    pub fn down(self) -> Vec3 {
+        -self.local_y()
+    }
+
+    /// Turns the transform by `rotation` about the world's axes.
+    pub fn rotate(&mut self, rotation: Quat) {
+        self.rotation = rotation * self.rotation;
+    }
+
+    /// Turns the transform by `angle` radians about the world axis `axis`, of length 1.
+    pub fn rotate_axis(&mut self, axis: Vec3, angle: f32) {
+        self.rotate(Quat::from_axis_angle(axis, angle));
+    }
+
+    /// Turns the transform about the world's X axis.
+    pub fn rotate_x(&mut self, angle: f32) {
+        self.rotate(Quat::from_rotation_x(angle));
+    }
+
+    /// Turns the transform about the world's Y axis: yaw.
+    pub fn rotate_y(&mut self, angle: f32) {
+        self.rotate(Quat::from_rotation_y(angle));
+    }
+
+    /// Turns the transform about the world's Z axis.
+    pub fn rotate_z(&mut self, angle: f32) {
+        self.rotate(Quat::from_rotation_z(angle));
+    }
+
+    /// Turns the transform by `rotation` about its own axes.
+    pub fn rotate_local(&mut self, rotation: Quat) {
+        self.rotation = self.rotation * rotation;
+    }
+
+    /// Turns the transform about its own X axis: pitch.
+    pub fn rotate_local_x(&mut self, angle: f32) {
+        self.rotate_local(Quat::from_rotation_x(angle));
+    }
+
+    /// Turns the transform about its own Y axis.
+    pub fn rotate_local_y(&mut self, angle: f32) {
+        self.rotate_local(Quat::from_rotation_y(angle));
+    }
+
+    /// Turns the transform about its own Z axis: roll.
+    pub fn rotate_local_z(&mut self, angle: f32) {
+        self.rotate_local(Quat::from_rotation_z(angle));
+    }
+
+    /// Moves the transform around `point` by `rotation`, without turning it.
+    pub fn translate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translation = point + rotation * (self.translation - point);
+    }
+
+    /// Moves the transform around `point` by `rotation`, and turns it as much.
+    pub fn rotate_around(&mut self, point: Vec3, rotation: Quat) {
+        self.translate_around(point, rotation);
+        self.rotate(rotation);
+    }
+
+    /// The point `p`, in this transform's space, in the world: scaled, rotated and moved.
+    pub fn transform_point(self, p: Vec3) -> Vec3 {
+        self.rotation * (p * self.scale) + self.translation
+    }
+
+    /// The transform of a child placed by `child` in this transform's space.
+    pub fn mul_transform(self, child: Transform) -> Transform {
+        Transform {
+            translation: self.transform_point(child.translation),
+            rotation: self.rotation * child.rotation,
+            scale: self.scale * child.scale,
+        }
+    }
+
+    /// Whether every number in the transform is finite.
+    pub fn is_finite(self) -> bool {
+        self.translation.is_finite() && self.rotation.is_finite() && self.scale.is_finite()
+    }
+}
+
+impl Mul<Transform> for Transform {
+    type Output = Transform;
+    fn mul(self, rhs: Transform) -> Transform {
+        self.mul_transform(rhs)
+    }
+}
+
+impl Mul<Vec3> for Transform {
+    type Output = Vec3;
+    fn mul(self, rhs: Vec3) -> Vec3 {
+        self.transform_point(rhs)
+    }
+}
+
+impl Default for Transform {
+    fn default() -> Transform {
+        Transform::IDENTITY
+    }
+}

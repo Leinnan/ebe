@@ -1,0 +1,459 @@
+//! What a camera's shutter does: what moves while it is open is drawn smeared along the
+//! way it moved ([MotionBlur]).
+//!
+//! A frame is the scene at one moment. A film camera's frame is the scene over the time
+//! its shutter is open, half of the frame's time for the usual shutter of 180 degrees, so
+//! that what moves leaves a trail as long as the way it went in that time, and a picture
+//! of 24 frames a second still looks smooth. The prepass says how far what each texel
+//! shows moved since the frame before ([SceneTargets::motion]); the camera's own turning
+//! moves even the sky.
+//!
+//! [MotionBlur::blur] draws it in three passes (McGuire, Hennessy, Bukowski and Osman,
+//! 2012): the picture cut into tiles and the fastest motion of each found (`motion
+//! tiles`), the fastest of each tile and those around it (`motion tiles around`), and
+//! each texel gathering the light of places along that motion for as much as their own
+//! motions reach it, and what is in front of it over what is behind (`motion blur`): a
+//! thing moving fast smears over what is still behind it, and over what is still in
+//! front of it does not.
+//!
+//! It goes by what a prepass leaves, so it is of the High tier.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let settings = PostSettings::film();
+//! # let time = frame.time as f32;
+//! # let mut taa = Taa::new(app.gpu(), &mut library)?;
+//! let mut smear = MotionBlur::new(app.gpu(), &mut library)?;
+//!
+//! // each frame, after the frames were joined
+//! let joined = taa.resolve(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene, &TaaSettings::new());
+//! let smeared = smear.blur(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &joined, &scene, &view, &MotionBlurSettings::new());
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &smeared, frame.view(), &settings, time);
+//! ```
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Texture, VertexLayout};
+use ebegine::render::{Error, FrameGraph, SceneTargets, View, ViewId};
+use ebegine::shader::Library;
+
+/// A shutter, as [MotionBlur::blur] draws through it.
+#[copy]
+pub struct MotionBlurSettings {
+    /// How much of a frame's time the shutter is open, 0 to 1: a half is the shutter of
+    /// 180 degrees that films are shot with. More is a longer trail.
+    pub shutter: f32,
+    /// The longest a trail is to each side of where a thing is, as a part of the
+    /// picture's height.
+    pub most: f32,
+    /// How many places each texel gathers from: more is smoother, and costs more.
+    pub samples: u32,
+}
+
+impl MotionBlurSettings {
+    /// A shutter open half the frame, no trail longer than a fortieth of the picture's
+    /// height to each side, and twelve places a texel.
+    pub fn new() -> MotionBlurSettings {
+        MotionBlurSettings { shutter: 0.5, most: 0.025, samples: 12 }
+    }
+
+    /// The shutter open `shutter` of the frame.
+    pub fn with_shutter(self, shutter: f32) -> MotionBlurSettings {
+        MotionBlurSettings { shutter, ..self }
+    }
+
+    /// No trail longer than `most` of the picture's height to each side.
+    pub fn with_most(self, most: f32) -> MotionBlurSettings {
+        MotionBlurSettings { most, ..self }
+    }
+
+    /// `samples` places a texel.
+    pub fn with_samples(self, samples: u32) -> MotionBlurSettings {
+        MotionBlurSettings { samples, ..self }
+    }
+}
+
+/// How far a trail reaches to each side, in pixels of a picture `width` by `height`, of
+/// something that moved `moved` since the frame before (in parts of the picture, as
+/// [SceneTargets::motion] has it), through the shutter of `settings`: half the way it
+/// went while the shutter was open, no longer than [MotionBlurSettings::most].
+pub fn trail_of(moved: Vec2, width: u32, height: u32, settings: &MotionBlurSettings) -> Vec2 {
+    let v = Vec2::new(moved.x * width as f32, moved.y * height as f32) * (settings.shutter.clamp(0.0, 1.0) * 0.5);
+    let most = settings.most.max(0.0) * height as f32;
+    let length = v.length();
+    if length > most && length > 0.0 { v * (most / length) } else { v }
+}
+
+// how many numbers the shader's Smear is
+const SMEAR_NUMBERS: usize = 36;
+
+// the bind groups of a view's three passes and the textures they were made of
+struct SmearGroups {
+    ids: [u64; 5],
+    tiles: BindGroup,
+    around: BindGroup,
+    blur: BindGroup,
+}
+
+// what is kept for one of a game's views
+struct SmearView {
+    index: u32,
+    values: Buffer,
+    groups: Vec<SmearGroups>,
+    frame: u32,
+}
+
+/// Smears what moves in a view along the way it moved, as a camera's shutter does
+/// ([MotionBlurSettings]). The pictures it works in are kept in the [FrameGraph] it is
+/// given (`motion tiles`, `motion tiles around` and `motion blur`, and `motion blur 1`
+/// and so on for the other views).
+///
+/// It needs what a prepass leaves, so on a device of the Baseline tier, and for a view of
+/// several samples a texel, [MotionBlur::blur] gives the light back as it is.
+pub struct MotionBlur {
+    tiles_layout: BindLayout,
+    around_layout: BindLayout,
+    blur_layout: BindLayout,
+    tiles: Pipeline,
+    around: Pipeline,
+    blur: Pipeline,
+    views: Vec<SmearView>,
+}
+
+fn smear_pipeline(gpu: &Gpu, shader: &gpu::Shader, layout: &BindLayout, label: str, entry: str, format: Format) -> Result<Pipeline, Error> {
+    let no_buffers: Vec<VertexLayout> = Vec::new();
+    let made = gpu.pipeline(&PipelineDesc {
+        label,
+        vertex_entry: "vs_smear",
+        fragment_entry: entry,
+        cull: Cull::None,
+        ..PipelineDesc::new(shader, [layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(format)].as_slice())
+    });
+    match made {
+        Ok(pipeline) => Ok(pipeline),
+        Err(error) => Err(Error::Gpu(error)),
+    }
+}
+
+fn smear_name(name: str, id: ViewId) -> String {
+    if id.index() == 0 { String::from(name) } else { format("{} {}", name, id.index()) }
+}
+
+impl MotionBlur {
+    /// What smears, whose shader is put together in `library`, which gets the module
+    /// `post_motion_blur`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<MotionBlur, Error> {
+        let tiles_layout = gpu.bind_layout("motion tiles", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Float), LayoutEntry::loaded(3, gpu::FRAGMENT, Sample::Depth)].as_slice());
+        let around_layout = gpu.bind_layout("motion tiles around", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::loaded(4, gpu::FRAGMENT, Sample::Float)].as_slice());
+        let blur_layout = gpu.bind_layout(
+            "motion blur",
+            [
+                LayoutEntry::uniform(0, gpu::FRAGMENT),
+                LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(3, gpu::FRAGMENT, Sample::Depth),
+                LayoutEntry::loaded(4, gpu::FRAGMENT, Sample::Float),
+            ]
+                .as_slice(),
+        );
+        if !library.has("post_motion_blur") {
+            library.add("post_motion_blur", SMEAR_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "post_motion_blur", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let tiles = smear_pipeline(gpu, &shader, &tiles_layout, "motion tiles", "fs_smear_tiles", Format::Rg16Float)?;
+        let around = smear_pipeline(gpu, &shader, &around_layout, "motion tiles around", "fs_smear_around", Format::Rg16Float)?;
+        let blur = smear_pipeline(gpu, &shader, &blur_layout, "motion blur", "fs_smear", Format::Rgba16Float)?;
+        Ok(MotionBlur { tiles_layout, around_layout, blur_layout, tiles, around, blur, views: Vec::new() })
+    }
+
+    /// Whether [MotionBlur::blur] would smear `scene` through the shutter of `settings`,
+    /// and not give its light back: it was drawn after a prepass and the shutter is open.
+    pub fn blurs(scene: &SceneTargets, settings: &MotionBlurSettings) -> bool {
+        scene.motion.is_some() && settings.shutter > 0.0 && settings.most > 0.0 && settings.samples > 0
+    }
+
+    /// Smears `light`, the light of the view `id` this frame, along the way what each
+    /// texel shows moved, in three passes on `encoder` (`motion tiles`, `motion tiles
+    /// around`, `motion blur`), and gives the result: light as half floats of the size of
+    /// `light`, for the post-processing to take in its place. `scene` is what
+    /// [Renderer::render_view] drew the view into and `view` what it saw; `light` is
+    /// `scene.color` or what was made of it since, of that size or bigger. Once a frame for
+    /// each view.
+    ///
+    /// Where there is nothing to go by ([MotionBlur::blurs]), `light` comes back.
+    pub fn blur(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, scene: &SceneTargets, view: &View, settings: &MotionBlurSettings) -> Texture {
+        let motion = match &scene.motion {
+            Some(motion) => motion.clone(),
+            None => return light.clone(),
+        };
+        if !MotionBlur::blurs(scene, settings) {
+            return light.clone();
+        }
+        let (width, height) = (light.width(), light.height());
+        // a tile is as wide as the longest trail, so that the tiles around one hold
+        // everything that can reach into it
+        let most = settings.most * height as f32;
+        let tile = (most.ceil() as u32).clamp(4, 48);
+        let (across, down) = ((width + tile - 1) / tile, (height + tile - 1) / tile);
+        let tiles = graph.color(gpu, smear_name("motion tiles", id).as_str(), across, down, Format::Rg16Float);
+        let around = graph.color(gpu, smear_name("motion tiles around", id).as_str(), across, down, Format::Rg16Float);
+        let smeared = graph.color(gpu, smear_name("motion blur", id).as_str(), width, height, Format::Rgba16Float);
+
+        let mut at = self.views.len();
+        for index in 0..self.views.len() {
+            if self.views[index].index == id.index() {
+                at = index;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            self.views.push(SmearView { index: id.index(), values: gpu.buffer("motion blur", BufferKind::Uniform, SMEAR_NUMBERS as u64 * 4), groups: Vec::new(), frame: 0 });
+        }
+        let kept = &mut self.views[at];
+        kept.frame = (kept.frame + 1) % 64;
+
+        let mut numbers: Vec<f32> = Vec::with_capacity(SMEAR_NUMBERS);
+        numbers.extend_from_slice(scene.clip_before_from_clip.to_cols_array().as_slice());
+        numbers.extend_from_slice([width as f32, height as f32, 1.0 / width as f32, 1.0 / height as f32].as_slice());
+        let far_depth = if scene.reversed { 0.0f32 } else { 1.0f32 };
+        // the noise of each frame moved on by a part, for frames joined after
+        numbers.extend_from_slice([settings.shutter.clamp(0.0, 1.0), most.min(tile as f32), far_depth, kept.frame as f32 * 0.618034].as_slice());
+        // depth to 1 at the near plane and 0 at the far one
+        let (times, plus) = if scene.reversed { (1.0f32, 0.0f32) } else { (-1.0f32, 1.0f32) };
+        numbers.extend_from_slice([view.near, view.far, times, plus].as_slice());
+        let perspective = if view.clip_from_view.w_axis.w == 0.0 { 1.0f32 } else { 0.0f32 };
+        numbers.extend_from_slice([tile as f32, perspective, settings.samples.min(64) as f32, 0.0].as_slice());
+        numbers.extend_from_slice([motion.width() as f32, motion.height() as f32, 0.0, 0.0].as_slice());
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of(numbers.as_slice()));
+
+        let ids = [light.view().id(), motion.view().id(), scene.depth.view().id(), tiles.view().id(), around.view().id()];
+        let mut found = kept.groups.len();
+        for index in 0..kept.groups.len() {
+            let one = &kept.groups[index];
+            if one.ids[0] == ids[0] && one.ids[1] == ids[1] && one.ids[2] == ids[2] && one.ids[3] == ids[3] && one.ids[4] == ids[4] {
+                found = index;
+                break;
+            }
+        }
+        if found == kept.groups.len() {
+            // two a view: light that frames were joined into is one of two taking turns
+            if kept.groups.len() >= 2 {
+                let _ = kept.groups.remove(0);
+            }
+            let first = gpu.bind_group("motion tiles", &self.tiles_layout, [Bind::uniform(0, &kept.values), Bind::view(2, motion.view()), Bind::view(3, scene.depth.view())].as_slice());
+            let second = gpu.bind_group("motion tiles around", &self.around_layout, [Bind::uniform(0, &kept.values), Bind::view(4, tiles.view())].as_slice());
+            let last = gpu.bind_group(
+                "motion blur",
+                &self.blur_layout,
+                [Bind::uniform(0, &kept.values), Bind::view(1, light.view()), Bind::view(2, motion.view()), Bind::view(3, scene.depth.view()), Bind::view(4, around.view())].as_slice(),
+            );
+            kept.groups.push(SmearGroups { ids, tiles: first, around: second, blur: last });
+            found = kept.groups.len() - 1;
+        }
+        let groups = &kept.groups[found];
+        let nothing = Vec4::new(0.0, 0.0, 0.0, 0.0);
+        {
+            let mut pass = graph.pass(encoder, smear_name("motion tiles", id).as_str(), &PassDesc::new([ColorAttachment::clear(tiles.view(), nothing)].as_slice()));
+            pass.pipeline(&self.tiles);
+            pass.bind(0, &groups.tiles);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        {
+            let mut pass = graph.pass(encoder, smear_name("motion tiles around", id).as_str(), &PassDesc::new([ColorAttachment::clear(around.view(), nothing)].as_slice()));
+            pass.pipeline(&self.around);
+            pass.bind(0, &groups.around);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        let mut pass = graph.pass(encoder, smear_name("motion blur", id).as_str(), &PassDesc::new([ColorAttachment::clear(smeared.view(), nothing)].as_slice()));
+        pass.pipeline(&self.blur);
+        pass.bind(0, &groups.blur);
+        pass.draw(3, 1);
+        pass.end();
+        smeared
+    }
+}
+
+/// The module `post_motion_blur`: what moves smeared along the way it moved.
+pub const SMEAR_WGSL: str = "
+// What smearing goes by.
+struct Smear {
+    // from this frame's clip space to the one before's, neither with its jitter
+    clip_before_from_clip: mat4x4f,
+    // the picture's width and height in texels, and one over each
+    size: vec4f,
+    // how much of the frame the shutter is open (x), the longest trail to each side in
+    // pixels (y), what depth holds at the far plane (z), and how far this frame's noise is
+    // moved (w)
+    how: vec4f,
+    // the near plane and the far one, and what brings depth to 1 at the near plane and 0
+    // at the far one: times z, plus w
+    planes: vec4f,
+    // how wide a tile is in pixels (x), 1 for a view with perspective (y), and how many
+    // places a texel gathers from (z)
+    tiles: vec4f,
+    // the width and height of the scene's depth and motion, in texels: the light may be
+    // bigger, where the scene was drawn smaller and made bigger after
+    scene: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> smear: Smear;
+@group(0) @binding(1) var smear_light: texture_2d<f32>;
+@group(0) @binding(2) var smear_moved: texture_2d<f32>;
+@group(0) @binding(3) var smear_depth: texture_depth_2d;
+@group(0) @binding(4) var smear_tiles: texture_2d<f32>;
+
+// one triangle over the whole target
+@vertex fn vs_smear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+}
+
+// The texel of the scene's depth and motion under the texel `at` of the light.
+fn smear_scene_texel(at: vec2i) -> vec2i {
+    let uv = (vec2f(at) + vec2f(0.5)) * smear.size.zw;
+    return min(vec2i(uv * smear.scene.xy), vec2i(smear.scene.xy) - vec2i(1));
+}
+
+// How far the trail of what the texel `at` of the light shows reaches to each side, in
+// pixels: half the way it went while the shutter was open, no longer than the longest.
+// What is not solid is the sky, which only the camera moves.
+fn smear_trail(at: vec2i) -> vec2f {
+    let there = smear_scene_texel(at);
+    let d = textureLoad(smear_depth, there, 0);
+    var moved = textureLoad(smear_moved, there, 0).xy;
+    if (d == smear.how.z) {
+        let uv = (vec2f(at) + vec2f(0.5)) * smear.size.zw;
+        let was = smear.clip_before_from_clip * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, smear.how.z, 1.0);
+        moved = vec2f(0.0);
+        if (was.w > 0.0) {
+            moved = uv - (was.xy / was.w * vec2f(0.5, -0.5) + vec2f(0.5));
+        }
+    }
+    var v = moved * smear.size.xy * (smear.how.x * 0.5);
+    let l = length(v);
+    if (l > smear.how.y) {
+        v = v * (smear.how.y / l);
+    }
+    return v;
+}
+
+// How far in front of the camera what the texel `at` shows is.
+fn smear_distance(at: vec2i) -> f32 {
+    let d = textureLoad(smear_depth, smear_scene_texel(at), 0) * smear.planes.z + smear.planes.w;
+    let near = smear.planes.x;
+    let far = smear.planes.y;
+    if (smear.tiles.y > 0.5) {
+        return near * far / (near + d * (far - near));
+    }
+    return far - d * (far - near);
+}
+
+// The longest trail of the texels of a tile.
+@fragment fn fs_smear_tiles(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let tile = i32(smear.tiles.x);
+    let base = vec2i(clip.xy) * tile;
+    let last = vec2i(smear.size.xy) - vec2i(1);
+    var longest = vec2f(0.0);
+    var length_of = 0.0;
+    for (var y = 0; y < tile; y++) {
+        for (var x = 0; x < tile; x++) {
+            let at = base + vec2i(x, y);
+            if (at.x > last.x || at.y > last.y) {
+                continue;
+            }
+            let v = smear_trail(at);
+            let l = dot(v, v);
+            if (l > length_of) {
+                longest = v;
+                length_of = l;
+            }
+        }
+    }
+    return vec4f(longest, 0.0, 0.0);
+}
+
+// The longest trail of a tile and the eight around it: what can reach into it.
+@fragment fn fs_smear_around(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let at = vec2i(clip.xy);
+    let last = vec2i(textureDimensions(smear_tiles)) - vec2i(1);
+    var longest = vec2f(0.0);
+    var length_of = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let v = textureLoad(smear_tiles, clamp(at + vec2i(x, y), vec2i(0), last), 0).xy;
+            let l = dot(v, v);
+            if (l > length_of) {
+                longest = v;
+                length_of = l;
+            }
+        }
+    }
+    return vec4f(longest, 0.0, 0.0);
+}
+
+// how much of a place `away` pixels off a trail `reach` long to each side covers
+fn smear_cone(away: f32, reach: f32) -> f32 {
+    return clamp(1.0 - away / reach, 0.0, 1.0);
+}
+
+fn smear_cylinder(away: f32, reach: f32) -> f32 {
+    return 1.0 - smoothstep(0.95 * reach, 1.05 * reach, away);
+}
+
+// Each texel: the light of places along the longest trail around it, each for as much as
+// its own trail reaches here if it is in front, and as much as this texel's trail
+// reaches there if it is behind: what moves smears over what is behind it, and what is
+// still in front of it stays sharp.
+@fragment fn fs_smear(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let at = vec2i(clip.xy);
+    let here = textureLoad(smear_light, at, 0);
+    let tile = i32(smear.tiles.x);
+    let along = textureLoad(smear_tiles, at / tile, 0).xy;
+    if (length(along) <= 0.5) {
+        return here;
+    }
+    let last = vec2i(smear.size.xy) - vec2i(1);
+    let own = max(length(smear_trail(at)), 0.5);
+    let away_here = smear_distance(at);
+    var weight = 1.0 / own;
+    var sum = max(here.rgb, vec3f(0.0)) * weight;
+    // a little further along at each texel and each frame, so that the places between
+    // the ones gathered from are taken by the texels around and the frames after
+    let noise = fract(52.9829189 * fract(dot(clip.xy, vec2f(0.06711056, 0.00583715))) + smear.how.w) - 0.5;
+    let count = i32(smear.tiles.z);
+    for (var i = 0; i < count; i++) {
+        let t = mix(-1.0, 1.0, (f32(i) + noise + 1.0) / (f32(count) + 1.0));
+        let q = clamp(vec2i(floor(clip.xy + along * t)), vec2i(0), last);
+        let reach = max(length(smear_trail(q)), 0.5);
+        let away_there = smear_distance(q);
+        let away = length(along * t);
+        // how much nearer the place there is than here, and the other way, softly
+        let soft = 0.02 * min(away_here, away_there) + 0.01;
+        let in_front = clamp(1.0 - (away_there - away_here) / soft, 0.0, 1.0);
+        let behind = clamp(1.0 - (away_here - away_there) / soft, 0.0, 1.0);
+        let w = in_front * smear_cone(away, reach) + behind * smear_cone(away, own) + smear_cylinder(away, reach) * smear_cylinder(away, own) * 2.0;
+        weight += w;
+        sum += max(textureLoad(smear_light, q, 0).rgb, vec3f(0.0)) * w;
+    }
+    return vec4f(sum / weight, here.a);
+}
+";

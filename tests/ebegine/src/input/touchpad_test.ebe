@@ -1,0 +1,178 @@
+// An on-screen pad, with fingers fed by hand a frame at a time.
+
+use core::math3d::Vec2;
+use ebegine::input::{ActionMap, Binding, Devices, Input, PlayerInput, KEY_A, KEY_D, KEY_NULL, KEY_S, KEY_SPACE, KEY_W, TouchPad, TouchPhase};
+use gfx_core::Rect;
+
+#[test]
+fn a_stick_follows_the_finger_that_came_down_on_it_and_holds_keys() {
+    let mut input = Input::new();
+    let mut pad = TouchPad::new();
+    let stick = pad.add_stick(Vec2::new(100.0, 500.0), 80.0, [KEY_W, KEY_S, KEY_A, KEY_D]);
+    input.begin_frame(800, 600, 1.0);
+    pad.update(&mut input);
+    assert(!pad.seen() && !pad.stick(stick).held());
+
+    // down in the middle: held, not pushed
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(3, TouchPhase::Began, 100.0 / 800.0, 500.0 / 600.0);
+    pad.update(&mut input);
+    assert(pad.seen() && pad.stick(stick).held() && pad.owns(3));
+    assert_eq((pad.stick(stick).value().x, pad.stick(stick).value().y), (0.0, 0.0));
+    assert(!input.key_down(KEY_D));
+
+    // half way to the right
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(3, TouchPhase::Moved, 140.0 / 800.0, 500.0 / 600.0);
+    pad.update(&mut input);
+    assert((pad.stick(stick).value().x - 0.5).abs() < 0.001);
+    assert(input.key_down(KEY_D) && input.key_pressed(KEY_D) && !input.key_down(KEY_A) && !input.key_down(KEY_W));
+    assert_eq((pad.stick(stick).knob().x, pad.stick(stick).knob().y), (140.0, 500.0));
+
+    // far up and to the left, off the ring: as far as it goes, and still this finger's
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(3, TouchPhase::Moved, 0.0, 400.0 / 600.0);
+    pad.update(&mut input);
+    let value = pad.stick(stick).value();
+    assert((value.length() - 1.0).abs() < 0.001 && value.x < 0.0 && value.y < 0.0);
+    assert(input.key_down(KEY_A) && input.key_down(KEY_W) && !input.key_down(KEY_D) && input.key_released(KEY_D));
+
+    // lifted: the frame it ends in already lets go
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(3, TouchPhase::Ended, 0.0, 400.0 / 600.0);
+    pad.update(&mut input);
+    assert(!pad.stick(stick).held() && !pad.owns(3));
+    assert(!input.key_down(KEY_A) && !input.key_down(KEY_W) && input.key_released(KEY_A));
+}
+
+#[test]
+fn a_finger_that_came_down_elsewhere_does_not_take_a_stick() {
+    let mut input = Input::new();
+    let mut pad = TouchPad::new();
+    let stick = pad.add_stick(Vec2::new(100.0, 500.0), 80.0, [KEY_NULL; 4]);
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 0.9, 0.1);
+    pad.update(&mut input);
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(1, TouchPhase::Moved, 100.0 / 800.0, 500.0 / 600.0);
+    pad.update(&mut input);
+    assert(!pad.stick(stick).held() && !pad.owns(1));
+}
+
+#[test]
+fn a_floating_stick_is_put_where_the_finger_lands_in_its_area() {
+    let mut input = Input::new();
+    let mut pad = TouchPad::new();
+    let stick = pad.add_floating_stick(Rect::new(0.0, 0.0, 400.0, 600.0), 50.0, [KEY_NULL; 4]);
+    assert_eq((pad.stick(stick).center.x, pad.stick(stick).center.y), (200.0, 300.0));
+    input.begin_frame(800, 600, 1.0);
+    // one finger outside the area, one inside
+    input.feed_touch(1, TouchPhase::Began, 600.0 / 800.0, 0.5);
+    input.feed_touch(2, TouchPhase::Began, 120.0 / 800.0, 450.0 / 600.0);
+    pad.update(&mut input);
+    assert(pad.owns(2) && !pad.owns(1));
+    let center = pad.stick(stick).center;
+    assert((center.x - 120.0).abs() < 0.001 && (center.y - 450.0).abs() < 0.001);
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(2, TouchPhase::Moved, 120.0 / 800.0, 425.0 / 600.0);
+    pad.update(&mut input);
+    assert((pad.stick(stick).value().y + 0.5).abs() < 0.001 && pad.stick(stick).value().x == 0.0);
+}
+
+#[test]
+fn a_button_is_down_while_a_finger_is_on_it() {
+    let mut input = Input::new();
+    let mut pad = TouchPad::new();
+    let stick = pad.add_floating_stick(Rect::new(0.0, 0.0, 400.0, 600.0), 50.0, [KEY_NULL; 4]);
+    let jump = pad.add_button(Vec2::new(700.0, 500.0), 60.0, KEY_SPACE);
+    let also = pad.add_button(Vec2::new(700.0, 300.0), 60.0, KEY_SPACE);
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 100.0 / 800.0, 0.5);
+    input.feed_touch(2, TouchPhase::Began, 710.0 / 800.0, 510.0 / 600.0);
+    pad.update(&mut input);
+    assert(pad.stick(stick).held() && pad.button(jump).down() && !pad.button(also).down());
+    assert(input.key_down(KEY_SPACE) && input.key_pressed(KEY_SPACE) && pad.owns(2));
+    assert_eq(pad.button(jump).key(), KEY_SPACE);
+
+    // the stick's finger slides over the button and does not press it; the other slides
+    // to the second button of the same key, which stays down
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(1, TouchPhase::Moved, 700.0 / 800.0, 500.0 / 600.0);
+    input.feed_touch(2, TouchPhase::Moved, 700.0 / 800.0, 300.0 / 600.0);
+    pad.update(&mut input);
+    assert(!pad.button(jump).down() && pad.button(also).down());
+    assert(input.key_down(KEY_SPACE) && !input.key_pressed(KEY_SPACE) && !input.key_released(KEY_SPACE));
+
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(2, TouchPhase::Ended, 700.0 / 800.0, 300.0 / 600.0);
+    pad.update(&mut input);
+    assert(!input.key_down(KEY_SPACE) && input.key_released(KEY_SPACE) && !pad.owns(2));
+}
+
+#[test]
+fn a_pad_let_go_of_holds_nothing() {
+    let mut input = Input::new();
+    let mut pad = TouchPad::new();
+    let stick = pad.add_stick(Vec2::new(100.0, 500.0), 80.0, [KEY_W, KEY_S, KEY_A, KEY_D]);
+    pad.add_button(Vec2::new(700.0, 500.0), 60.0, KEY_SPACE);
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 100.0 / 800.0, 500.0 / 600.0);
+    input.feed_touch(2, TouchPhase::Began, 700.0 / 800.0, 500.0 / 600.0);
+    pad.update(&mut input);
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(1, TouchPhase::Moved, 100.0 / 800.0, 560.0 / 600.0);
+    pad.update(&mut input);
+    assert(input.key_down(KEY_S) && input.key_down(KEY_SPACE));
+    // a menu opens: the pad is not updated, the fingers stay where they are
+    input.begin_frame(800, 600, 1.0);
+    pad.release(&mut input);
+    assert(!input.key_down(KEY_S) && !input.key_down(KEY_SPACE) && !pad.stick(stick).held());
+    assert(input.key_released(KEY_S) && input.key_released(KEY_SPACE));
+
+    // places follow the frame
+    pad.place_stick(stick, Vec2::new(50.0, 50.0), 40.0);
+    pad.place_button(0, Vec2::new(60.0, 70.0), 30.0);
+    assert_eq((pad.stick(stick).center.x, pad.stick(stick).radius), (50.0, 40.0));
+    assert_eq((pad.buttons()[0].center.y, pad.buttons()[0].radius), (70.0, 30.0));
+    assert_eq(pad.sticks().len(), 1);
+}
+
+#[test]
+fn twin_stick_aim_and_button_edges_feed_the_action_map() {
+    let mut pad = TouchPad::new();
+    let button = pad.add_labeled_button(Vec2::ZERO, 0.0, KEY_NULL, "Use");
+    pad.layout_twin_stick(Rect::new(20.0, 20.0, 760.0, 560.0), 1.0);
+    let at = pad.button(button).center;
+    let aim = pad.stick(1).center;
+    let mut map = ActionMap::new();
+    let aim_x = map.axis("aim", [Binding::TouchStickX(1)].as_slice());
+    let fire = map.button("fire", [Binding::TouchStickOuter(1)].as_slice());
+    let use_button = map.button("use", [Binding::TouchButton(button)].as_slice());
+    let absent = map.button("missing", [Binding::TouchButton(99)].as_slice());
+    let saved = ActionMap::from_ron(map.to_ron().as_str()).unwrap();
+    let mut player = PlayerInput::new(Devices::all());
+    let mut input = Input::new();
+
+    input.begin_frame(800, 600, 1.0);
+    input.feed_touch(1, TouchPhase::Began, aim.x / 800.0, aim.y / 600.0);
+    input.feed_touch(2, TouchPhase::Began, at.x / 800.0, at.y / 600.0);
+    pad.update(&mut input);
+    player.update_with_touch(&saved, &input, [].as_slice(), &pad);
+    assert(pad.button(button).pressed() && player.pressed(use_button));
+    assert(!player.down(absent));
+    assert_eq(pad.button(button).label.as_str(), "Use");
+
+    input.begin_frame(800, 600, 1.0);
+    let pushed = aim.x + pad.stick(1).radius * 0.8;
+    input.feed_touch(1, TouchPhase::Moved, pushed / 800.0, aim.y / 600.0);
+    pad.update(&mut input);
+    player.update_with_touch(&saved, &input, [].as_slice(), &pad);
+    assert(player.value(aim_x) > 0.7 && player.value(aim_x) < 0.8);
+    assert(player.pressed(fire) && !pad.button(button).pressed());
+
+    pad.release(&mut input);
+    player.update_with_touch(&saved, &input, [].as_slice(), &pad);
+    assert(player.released(fire) && player.released(use_button));
+    assert(pad.button(button).released());
+    assert(pad.stick(1).last_direction().x > 0.99);
+}

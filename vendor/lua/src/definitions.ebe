@@ -1,0 +1,144 @@
+// Descriptions of what a program registers, and the LuaLS definitions made of them.
+
+/// What a registered function or field is, for [Lua::definitions]: a sentence about it, its
+/// parameters with their LuaLS types and what it returns.
+///
+/// ```ebe
+/// let doc = Doc::new("The nearest location of a type to a point.")
+///     .param("type", "integer").param("point", "Vec2").optional("exclude", "integer[]")
+///     .returns("Location?");
+/// ```
+pub struct Doc {
+    /// A sentence about the function or field.
+    pub summary: String,
+    /// Each parameter's name, LuaLS type and whether it may be left out.
+    pub params: Vec<(String, String, bool)>,
+    /// The LuaLS type of each result; for a field, the field's type.
+    pub returns: Vec<String>,
+}
+
+impl Doc {
+    /// A description with no parameters and no results yet.
+    pub fn new(summary: str) -> Doc {
+        Doc { summary: String::from(summary), params: Vec::new(), returns: Vec::new() }
+    }
+
+    /// With a parameter `name` of LuaLS type `ty` (`"integer"`, `"Location"`,
+    /// `"string[]"`).
+    pub fn param(self, name: str, ty: str) -> Doc {
+        let mut doc = self;
+        doc.params.push((String::from(name), String::from(ty), false));
+        doc
+    }
+
+    /// With a parameter that may be left out.
+    pub fn optional(self, name: str, ty: str) -> Doc {
+        let mut doc = self;
+        doc.params.push((String::from(name), String::from(ty), true));
+        doc
+    }
+
+    /// With a result of LuaLS type `ty`; for a field, the field's type.
+    pub fn returns(self, ty: str) -> Doc {
+        let mut doc = self;
+        doc.returns.push(String::from(ty));
+        doc
+    }
+}
+
+impl Lua {
+    /// The LuaLS definitions (a `---@meta` file) of everything registered: a class for each
+    /// kind of handle with its fields and methods, and the functions of [Lua::register]
+    /// with the global tables they are in. An editor with the Lua language server checks
+    /// scripts against it.
+    pub fn definitions(self) -> String {
+        let mut out = String::from("---@meta\n-- What the program registers with Lua, written by `Lua::definitions`; do not edit.\n");
+        unchecked {
+            let inner = self.inner;
+            for kind in (*inner).kinds.iter() {
+                out.push_str("\n");
+                summary_lines(&mut out, kind.doc.as_str());
+                out.push_str(format("---@class {}\n", kind.name).as_str());
+                for field in kind.field_docs.iter() {
+                    let ty = if field.1.returns.len() > 0 { field.1.returns[0].as_str() } else { "any" };
+                    let writable = if kind.setters.get(&field.0).is_some() { " (writable)" } else { "" };
+                    let mut line = format("---@field {} {}{}", field.0, ty, writable);
+                    if field.1.summary.len() > 0 {
+                        line.push_str(" ");
+                        line.push_str(first_line(field.1.summary.as_str()));
+                    }
+                    line.push_str("\n");
+                    out.push_str(line.as_str());
+                }
+                out.push_str(format("local {} = {{}}\n", kind.name).as_str());
+                for method in kind.method_docs.iter() {
+                    out.push_str("\n");
+                    function_lines(&mut out, format("{}:{}", kind.name, method.0).as_str(), &method.1);
+                }
+            }
+            let mut declared: Vec<String> = Vec::new();
+            for entry in (*inner).registered.iter() {
+                let path = entry.0.as_str();
+                // each table on the way, once
+                let mut at = 0;
+                loop {
+                    match path.slice(at, path.len()).find(".") {
+                        Some(dot) => {
+                            let table = path.slice(0, at + dot);
+                            let mut seen = false;
+                            for name in declared.iter() {
+                                if name.as_str() == table {
+                                    seen = true;
+                                }
+                            }
+                            if !seen {
+                                out.push_str(format("\n---@class {}\n{} = {{}}\n", table, table).as_str());
+                                declared.push(String::from(table));
+                            }
+                            at = at + dot + 1;
+                        }
+                        None => break,
+                    }
+                }
+                out.push_str("\n");
+                function_lines(&mut out, path, &entry.1);
+            }
+        }
+        out
+    }
+}
+
+fn first_line(text: str) -> str {
+    match text.find("\n") {
+        Some(at) => text.slice(0, at),
+        None => text,
+    }
+}
+
+fn summary_lines(out: &mut String, text: str) {
+    if text.len() == 0 {
+        return;
+    }
+    for line in text.lines() {
+        out.push_str("---");
+        out.push_str(line);
+        out.push_str("\n");
+    }
+}
+
+fn function_lines(out: &mut String, name: str, doc: &Doc) {
+    summary_lines(out, doc.summary.as_str());
+    let mut names = String::new();
+    for param in doc.params.iter() {
+        let mark = if param.2 { "?" } else { "" };
+        out.push_str(format("---@param {}{} {}\n", param.0, mark, param.1).as_str());
+        if names.len() > 0 {
+            names.push_str(", ");
+        }
+        names.push_str(param.0.as_str());
+    }
+    for ty in doc.returns.iter() {
+        out.push_str(format("---@return {}\n", ty).as_str());
+    }
+    out.push_str(format("function {}({}) end\n", name, names).as_str());
+}

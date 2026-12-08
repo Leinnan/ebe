@@ -1,0 +1,156 @@
+//! Ready-to-schedule systems bridging [world::World] to [ebegine::render],
+//! [ebegine::sprite], and [ebegine::audio].
+
+use core::math3d::Vec2;
+use ebegine::audio::{Listener, Mixer};
+use ebegine::gpu;
+use ebegine::render::{Camera, DrawList, Instance, Lighting, Material, Mesh, PointLight, Sun};
+use ebegine::sprite::{PointLight2d, Scene2d, Sprite, TextureId, View2d};
+use world::{Opt, Query, Read, World, propagate};
+
+/// Propagates [Transform3d] hierarchies into [GlobalTransform3d].
+pub fn propagate_transforms_3d(world: &mut World) {
+    propagate::<Transform3d, GlobalTransform3d>(
+        world,
+        |local: &Transform3d| GlobalTransform3d { matrix: local.matrix() },
+        |parent: &GlobalTransform3d, local: &Transform3d| GlobalTransform3d { matrix: parent.matrix * local.matrix() },
+    );
+}
+
+/// Propagates [Transform2d] hierarchies into [GlobalTransform2d].
+pub fn propagate_transforms_2d(world: &mut World) {
+    propagate::<Transform2d, GlobalTransform2d>(
+        world,
+        |local: &Transform2d| GlobalTransform2d {
+            position: local.position,
+            rotation: local.rotation,
+            scale: local.scale,
+            z: local.z,
+        },
+        |parent: &GlobalTransform2d, local: &Transform2d| {
+            let (s, c) = (parent.rotation.sin(), parent.rotation.cos());
+            let sx = local.position.x * parent.scale.x;
+            let sy = local.position.y * parent.scale.y;
+            let rx = c * sx - s * sy;
+            let ry = s * sx + c * sy;
+            GlobalTransform2d {
+                position: parent.position + Vec2::new(rx, ry),
+                rotation: parent.rotation + local.rotation,
+                scale: Vec2::new(parent.scale.x * local.scale.x, parent.scale.y * local.scale.y),
+                z: parent.z + local.z,
+            }
+        },
+    );
+}
+
+/// Returns the first active [Camera3d] entity as an [ebegine::render::Camera].
+pub fn active_camera_3d(world: &mut World) -> Option<Camera> {
+    Query::<(Read<Camera3d>, Read<GlobalTransform3d>)>::new().find_map::<Camera>(world, |_world, _entity, row| -> Option<Camera> {
+        let (cam, gt) = row;
+        if cam.active {
+            let pos = gt.position();
+            let target = pos + gt.forward();
+            let up = gt.up();
+            return Some(Camera::perspective(cam.fov_y).with_range(cam.near, cam.far).looking_at(pos, target, up));
+        }
+        None
+    })
+}
+
+/// Returns the first active [Camera2dComp] entity as an [ebegine::sprite::View2d].
+pub fn active_view_2d(world: &mut World) -> Option<View2d> {
+    Query::<(Read<Camera2dComp>, Read<GlobalTransform2d>)>::new().find_map::<View2d>(world, |_world, _entity, row| -> Option<View2d> {
+        let (cam, gt) = row;
+        if cam.active {
+            return Some(View2d { center: gt.position, height: cam.height, rotation: gt.rotation, y_down: cam.y_down });
+        }
+        None
+    })
+}
+
+/// Extracts all visible 3D [MeshRef], [PointLightComp], and [DirectionalLightComp] entities
+/// into `list` and `lighting`.
+pub fn extract_3d(world: &mut World, meshes: [Mesh], materials: [Material], list: &mut DrawList, lighting: &mut Lighting) {
+    Query::<(Read<MeshRef>, Read<GlobalTransform3d>, Opt<Read<Visible>>)>::new().for_each(world, |_w, e, row| {
+        let (mref, gt, vis) = row;
+        if vis.is_some_and(|vis| !vis.visible) {
+            return;
+        }
+        let mi = mref.mesh as usize;
+        let mati = mref.material as usize;
+        if mi >= meshes.len() || mati >= materials.len() {
+            return;
+        }
+        let inst = Instance::new(gt.matrix).with_tint(gpu::linear(mref.tint)).with_key(e.to_bits());
+        list.draw_instances(&meshes[mi], &materials[mati], [inst].as_slice());
+    });
+    Query::<(Read<PointLightComp>, Read<GlobalTransform3d>, Opt<Read<Visible>>)>::new().for_each(world, |_w, _e, row| {
+        let (pl, gt, vis) = row;
+        if vis.is_some_and(|vis| !vis.visible) {
+            return;
+        }
+        let mut light = PointLight::new(gt.position(), pl.color, pl.intensity, pl.range);
+        if pl.shadows {
+            light = light.with_shadows();
+        }
+        lighting.points.push(light);
+    });
+    let sun = Query::<(Read<DirectionalLightComp>, Read<GlobalTransform3d>, Opt<Read<Visible>>)>::new().find_map::<Sun>(world, |_w, _e, row| -> Option<Sun> {
+        let (dl, gt, vis) = row;
+        if vis.is_some_and(|vis| !vis.visible) {
+            return None;
+        }
+        Some(Sun { direction: gt.forward(), color: dl.color, intensity: dl.intensity, shadows: dl.shadows })
+    });
+    if sun.is_some() {
+        lighting.sun = sun;
+    }
+}
+
+/// Extracts all visible 2D [SpriteComp] and [PointLight2dComp] entities into `scene` and
+/// `lights`.
+pub fn extract_2d(world: &mut World, textures: [TextureId], scene: &mut Scene2d, lights: &mut Vec<PointLight2d>) {
+    Query::<(Read<SpriteComp>, Read<GlobalTransform2d>, Opt<Read<Visible>>)>::new().for_each(world, |_w, _e, row| {
+        let (sc, gt, vis) = row;
+        if vis.is_some_and(|vis| !vis.visible) {
+            return;
+        }
+        let tex = if (sc.texture as usize) < textures.len() { textures[sc.texture as usize] } else { TextureId::white() };
+        let spr = Sprite::new(tex, gt.position, sc.size)
+            .at_z(gt.z)
+            .anchored(sc.anchor)
+            .turned(gt.rotation)
+            .scaled(gt.scale)
+            .showing(sc.uv)
+            .flipped(sc.flip_x, sc.flip_y)
+            .tinted(sc.tint)
+            .tagged(sc.tag);
+        scene.add(spr);
+    });
+    Query::<(Read<PointLight2dComp>, Read<GlobalTransform2d>, Opt<Read<Visible>>)>::new().for_each(world, |_w, _e, row| {
+        let (pl, gt, vis) = row;
+        if vis.is_some_and(|vis| !vis.visible) {
+            return;
+        }
+        let light = PointLight2d::point(gt.position, pl.radius, pl.color, pl.intensity)
+            .with_falloff(pl.falloff)
+            .with_shadows(pl.cast_shadows);
+        lights.push(light);
+    });
+}
+
+/// Synchronizes [ebegine::audio::Mixer::listener] with the first active [AudioListenerComp].
+pub fn sync_audio_listener(world: &mut World, mixer: &mut Mixer) {
+    let listener = Query::<(Read<AudioListenerComp>, Read<GlobalTransform3d>)>::new().find_map::<Listener>(world, |_world, _entity, row| -> Option<Listener> {
+        let (audio, transform) = row;
+        if audio.active {
+            let pos = transform.position();
+            Some(Listener::looking_at(pos, pos + transform.forward(), transform.up()))
+        } else {
+            None
+        }
+    });
+    if let Some(listener) = listener {
+        mixer.listener = listener;
+    }
+}

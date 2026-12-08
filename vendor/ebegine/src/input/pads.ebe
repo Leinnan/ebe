@@ -1,0 +1,659 @@
+// Gamepads through SDL, their buttons and axes numbered as raylib numbers them.
+
+use core::math3d::{Vec2, Vec3};
+use sdl3;
+use sdl3::Gamepad;
+
+/// How many buttons a [PadSnapshot] holds: one past the highest `PAD_BUTTON_..`.
+pub const PAD_BUTTONS: usize = 18;
+/// How many axes a [PadSnapshot] holds: one past the highest `PAD_AXIS_..`.
+pub const PAD_AXES: usize = 6;
+
+/// No button: the place of buttons that have no number.
+pub const PAD_BUTTON_UNKNOWN: i32 = 0;
+/// Up on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_UP: i32 = 1;
+/// Right on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_RIGHT: i32 = 2;
+/// Down on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_DOWN: i32 = 3;
+/// Left on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_LEFT: i32 = 4;
+/// The top face button: Y on an Xbox pad, triangle on a PlayStation one.
+pub const PAD_BUTTON_RIGHT_FACE_UP: i32 = 5;
+/// The right face button: B, or circle.
+pub const PAD_BUTTON_RIGHT_FACE_RIGHT: i32 = 6;
+/// The bottom face button: A, or cross.
+pub const PAD_BUTTON_RIGHT_FACE_DOWN: i32 = 7;
+/// The left face button: X, or square.
+pub const PAD_BUTTON_RIGHT_FACE_LEFT: i32 = 8;
+/// The left shoulder button.
+pub const PAD_BUTTON_LEFT_TRIGGER_1: i32 = 9;
+/// The left trigger as a button: down while it is pulled past [TRIGGER_BUTTON_THRESHOLD]
+/// of [PAD_AXIS_LEFT_TRIGGER].
+pub const PAD_BUTTON_LEFT_TRIGGER_2: i32 = 10;
+/// The right shoulder button.
+pub const PAD_BUTTON_RIGHT_TRIGGER_1: i32 = 11;
+/// The right trigger as a button: down while it is pulled past [TRIGGER_BUTTON_THRESHOLD]
+/// of [PAD_AXIS_RIGHT_TRIGGER].
+pub const PAD_BUTTON_RIGHT_TRIGGER_2: i32 = 12;
+/// The left button of the middle: back, select or share.
+pub const PAD_BUTTON_MIDDLE_LEFT: i32 = 13;
+/// The guide button, in the middle.
+pub const PAD_BUTTON_MIDDLE: i32 = 14;
+/// The right button of the middle: start, menu or options.
+pub const PAD_BUTTON_MIDDLE_RIGHT: i32 = 15;
+/// The left stick, pressed in.
+pub const PAD_BUTTON_LEFT_THUMB: i32 = 16;
+/// The right stick, pressed in.
+pub const PAD_BUTTON_RIGHT_THUMB: i32 = 17;
+
+/// The left stick's sideways axis: -1 at the left, 1 at the right.
+pub const PAD_AXIS_LEFT_X: i32 = 0;
+/// The left stick's up-and-down axis: -1 up, 1 down.
+pub const PAD_AXIS_LEFT_Y: i32 = 1;
+/// The right stick's sideways axis: -1 at the left, 1 at the right.
+pub const PAD_AXIS_RIGHT_X: i32 = 2;
+/// The right stick's up-and-down axis: -1 up, 1 down.
+pub const PAD_AXIS_RIGHT_Y: i32 = 3;
+/// The left trigger: -1 at rest, 1 pulled all the way.
+pub const PAD_AXIS_LEFT_TRIGGER: i32 = 4;
+/// The right trigger: -1 at rest, 1 pulled all the way.
+pub const PAD_AXIS_RIGHT_TRIGGER: i32 = 5;
+
+/// How far along its axis (-1 at rest to 1) a trigger is pulled before its button
+/// ([PAD_BUTTON_LEFT_TRIGGER_2], [PAD_BUTTON_RIGHT_TRIGGER_2]) is down.
+pub const TRIGGER_BUTTON_THRESHOLD: f32 = 0.1;
+
+/// SDL's button (`sdl3::GAMEPAD_BUTTON_..`) behind button `button` (`PAD_BUTTON_..`), or -1
+/// for one that has none: [PAD_BUTTON_UNKNOWN], and the triggers, which are read from their
+/// axes.
+pub fn sdl_button_for(button: i32) -> i32 {
+    match button {
+        PAD_BUTTON_LEFT_FACE_UP => sdl3::GAMEPAD_BUTTON_DPAD_UP,
+        PAD_BUTTON_LEFT_FACE_RIGHT => sdl3::GAMEPAD_BUTTON_DPAD_RIGHT,
+        PAD_BUTTON_LEFT_FACE_DOWN => sdl3::GAMEPAD_BUTTON_DPAD_DOWN,
+        PAD_BUTTON_LEFT_FACE_LEFT => sdl3::GAMEPAD_BUTTON_DPAD_LEFT,
+        PAD_BUTTON_RIGHT_FACE_UP => sdl3::GAMEPAD_BUTTON_NORTH,
+        PAD_BUTTON_RIGHT_FACE_RIGHT => sdl3::GAMEPAD_BUTTON_EAST,
+        PAD_BUTTON_RIGHT_FACE_DOWN => sdl3::GAMEPAD_BUTTON_SOUTH,
+        PAD_BUTTON_RIGHT_FACE_LEFT => sdl3::GAMEPAD_BUTTON_WEST,
+        PAD_BUTTON_LEFT_TRIGGER_1 => sdl3::GAMEPAD_BUTTON_LEFT_SHOULDER,
+        PAD_BUTTON_RIGHT_TRIGGER_1 => sdl3::GAMEPAD_BUTTON_RIGHT_SHOULDER,
+        PAD_BUTTON_MIDDLE_LEFT => sdl3::GAMEPAD_BUTTON_BACK,
+        PAD_BUTTON_MIDDLE => sdl3::GAMEPAD_BUTTON_GUIDE,
+        PAD_BUTTON_MIDDLE_RIGHT => sdl3::GAMEPAD_BUTTON_START,
+        PAD_BUTTON_LEFT_THUMB => sdl3::GAMEPAD_BUTTON_LEFT_STICK,
+        PAD_BUTTON_RIGHT_THUMB => sdl3::GAMEPAD_BUTTON_RIGHT_STICK,
+        _ => -1,
+    }
+}
+
+/// A stick's value as SDL gives it (-32768 to 32767), from -1 to 1.
+pub fn stick_value(raw: i16) -> f32 {
+    (raw as f32 / 32767.0).clamp(-1.0, 1.0)
+}
+
+/// A trigger's value as SDL gives it (0 to 32767), from -1 at rest to 1 pulled all the way.
+pub fn trigger_value(raw: i16) -> f32 {
+    ((raw as f32).max(0.0) / 32767.0 * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
+/// A motor's strength from 0 to 1 as SDL takes it (0 to 65535).
+pub fn motor_level(strength: f32) -> u16 {
+    (strength.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+}
+
+/// What kind of gamepad a pad is, as SDL tells it (`SDL_GetGamepadType`): what its buttons
+/// are called and which pictures of them to show.
+#[copy]
+#[reflect]
+pub enum PadKind {
+    /// SDL does not know.
+    Unknown,
+    /// A pad SDL maps as an Xbox pad without saying which.
+    Standard,
+    /// An Xbox 360 controller.
+    Xbox360,
+    /// An Xbox One or Xbox Series controller.
+    XboxOne,
+    /// A PlayStation 3 controller (DualShock 3).
+    PS3,
+    /// A PlayStation 4 controller (DualShock 4).
+    PS4,
+    /// A PlayStation 5 controller (DualSense).
+    PS5,
+    /// A Nintendo Switch Pro Controller.
+    SwitchPro,
+    /// A left Joy-Con on its own.
+    JoyConLeft,
+    /// A right Joy-Con on its own.
+    JoyConRight,
+    /// A left and a right Joy-Con used together as one pad.
+    JoyConPair,
+    /// A GameCube controller.
+    GameCube,
+    /// A Steam Controller, or a pad through Steam Input.
+    Steam,
+    /// The Steam Deck's own controls (Valve's vendor id, product 0x1205).
+    SteamDeck,
+}
+
+impl Eq for PadKind {
+    fn eq(&self, other: &PadKind) -> bool {
+        pad_kind_number(*self) == pad_kind_number(*other)
+    }
+}
+
+fn pad_kind_number(kind: PadKind) -> i32 {
+    match kind {
+        PadKind::Unknown => 0,
+        PadKind::Standard => 1,
+        PadKind::Xbox360 => 2,
+        PadKind::XboxOne => 3,
+        PadKind::PS3 => 4,
+        PadKind::PS4 => 5,
+        PadKind::PS5 => 6,
+        PadKind::SwitchPro => 7,
+        PadKind::JoyConLeft => 8,
+        PadKind::JoyConRight => 9,
+        PadKind::JoyConPair => 10,
+        PadKind::GameCube => 11,
+        PadKind::Steam => 12,
+        PadKind::SteamDeck => 13,
+    }
+}
+
+/// The pictures of buttons a game shows for a kind of pad: one set of icons each.
+#[copy]
+#[reflect]
+pub enum Glyphs {
+    /// A, B, X and Y with LB and RB: Xbox pads, and pads of no known kind.
+    Xbox,
+    /// Cross, circle, square and triangle with L1 and R1.
+    PlayStation,
+    /// A on the right and B at the bottom, with L, R, ZL and ZR.
+    Nintendo,
+    /// The Steam Deck's A, B, X and Y with L1 and R1, View and Menu.
+    SteamDeck,
+}
+
+impl Eq for Glyphs {
+    fn eq(&self, other: &Glyphs) -> bool {
+        glyphs_number(*self) == glyphs_number(*other)
+    }
+}
+
+fn glyphs_number(glyphs: Glyphs) -> i32 {
+    match glyphs {
+        Glyphs::Xbox => 0,
+        Glyphs::PlayStation => 1,
+        Glyphs::Nintendo => 2,
+        Glyphs::SteamDeck => 3,
+    }
+}
+
+/// Whether a pad with these USB ids is the virtual pad Steam Input shows a game in place
+/// of the pads it maps (28DE:11FF). Steam hides the real pads from SDL then, so a game
+/// sees each once.
+pub fn is_steam_virtual(vendor: Option<u16>, product: Option<u16>) -> bool {
+    vendor == Some(0x28de) && product == Some(0x11ff)
+}
+
+/// Whether the program runs on a Steam Deck: Steam says so (`SteamDeck=1` in the
+/// environment), or the machine is Valve's Jupiter (the LCD Deck) or Galileo (the OLED
+/// one), by its board's name on Linux.
+pub fn on_steam_deck() -> bool {
+    match core::env::var("SteamDeck") {
+        Some(value) => {
+            if value.as_str() == "1" {
+                return true;
+            }
+        }
+        None => {}
+    }
+    for path in ["/sys/devices/virtual/dmi/id/board_name", "/sys/devices/virtual/dmi/id/product_name"].iter() {
+        match core::fs::read_to_string(*path) {
+            Ok(name) => {
+                let name = name.as_str().trim();
+                if name == "Jupiter" || name == "Galileo" {
+                    return true;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+/// The kind of pad of SDL's type `sdl_type` (`sdl3::GAMEPAD_TYPE_..`) with these USB ids.
+pub fn pad_kind(sdl_type: i32, vendor: Option<u16>, product: Option<u16>) -> PadKind {
+    pad_kind_on(sdl_type, vendor, product, false)
+}
+
+/// As [pad_kind], and on a Steam Deck (`deck`, see [on_steam_deck]) Steam Input's virtual
+/// pad is the Deck's own controls.
+pub fn pad_kind_on(sdl_type: i32, vendor: Option<u16>, product: Option<u16>, deck: bool) -> PadKind {
+    if vendor == Some(0x28de) && product == Some(0x1205) {
+        return PadKind::SteamDeck;
+    }
+    if deck && is_steam_virtual(vendor, product) {
+        return PadKind::SteamDeck;
+    }
+    if sdl_type == sdl3::GAMEPAD_TYPE_STANDARD {
+        PadKind::Standard
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_XBOX360 {
+        PadKind::Xbox360
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_XBOXONE {
+        PadKind::XboxOne
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_PS3 {
+        PadKind::PS3
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_PS4 {
+        PadKind::PS4
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_PS5 {
+        PadKind::PS5
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_NINTENDO_SWITCH_PRO {
+        PadKind::SwitchPro
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT {
+        PadKind::JoyConLeft
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT {
+        PadKind::JoyConRight
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR {
+        PadKind::JoyConPair
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_GAMECUBE {
+        PadKind::GameCube
+    } else if sdl_type == sdl3::GAMEPAD_TYPE_STEAM {
+        PadKind::Steam
+    } else {
+        PadKind::Unknown
+    }
+}
+
+impl PadKind {
+    /// The set of button pictures to show for the pad.
+    pub fn glyphs(self) -> Glyphs {
+        match self {
+            PadKind::PS3 => Glyphs::PlayStation,
+            PadKind::PS4 => Glyphs::PlayStation,
+            PadKind::PS5 => Glyphs::PlayStation,
+            PadKind::SwitchPro => Glyphs::Nintendo,
+            PadKind::JoyConLeft => Glyphs::Nintendo,
+            PadKind::JoyConRight => Glyphs::Nintendo,
+            PadKind::JoyConPair => Glyphs::Nintendo,
+            PadKind::GameCube => Glyphs::Nintendo,
+            PadKind::SteamDeck => Glyphs::SteamDeck,
+            _ => Glyphs::Xbox,
+        }
+    }
+
+    /// What button `button` (`PAD_BUTTON_..`) is called on this kind of pad, as printed on
+    /// it: "A", "Cross", "LB", "L1", "ZR", "Options"; "" for [PAD_BUTTON_UNKNOWN]. The face
+    /// buttons are named by where they are (SDL numbers them so), so the bottom one is "A"
+    /// on an Xbox pad and "B" on a Nintendo one.
+    pub fn button_name(self, button: i32) -> str {
+        let glyphs = self.glyphs();
+        if button == PAD_BUTTON_LEFT_FACE_UP {
+            return "Up";
+        } else if button == PAD_BUTTON_LEFT_FACE_RIGHT {
+            return "Right";
+        } else if button == PAD_BUTTON_LEFT_FACE_DOWN {
+            return "Down";
+        } else if button == PAD_BUTTON_LEFT_FACE_LEFT {
+            return "Left";
+        }
+        // up, right, down and left face, shoulders and triggers, middle, thumbs
+        let names: [str; 13] = match glyphs {
+            Glyphs::Xbox => ["Y", "B", "A", "X", "LB", "LT", "RB", "RT", "View", "Xbox", "Menu", "LS", "RS"],
+            Glyphs::PlayStation => ["Triangle", "Circle", "Cross", "Square", "L1", "L2", "R1", "R2", "Share", "PS", "Options", "L3", "R3"],
+            Glyphs::Nintendo => ["X", "A", "B", "Y", "L", "ZL", "R", "ZR", "-", "Home", "+", "LS", "RS"],
+            Glyphs::SteamDeck => ["Y", "B", "A", "X", "L1", "L2", "R1", "R2", "View", "Steam", "Menu", "L3", "R3"],
+        };
+        let at = if button == PAD_BUTTON_RIGHT_FACE_UP {
+            0
+        } else if button == PAD_BUTTON_RIGHT_FACE_RIGHT {
+            1
+        } else if button == PAD_BUTTON_RIGHT_FACE_DOWN {
+            2
+        } else if button == PAD_BUTTON_RIGHT_FACE_LEFT {
+            3
+        } else if button == PAD_BUTTON_LEFT_TRIGGER_1 {
+            4
+        } else if button == PAD_BUTTON_LEFT_TRIGGER_2 {
+            5
+        } else if button == PAD_BUTTON_RIGHT_TRIGGER_1 {
+            6
+        } else if button == PAD_BUTTON_RIGHT_TRIGGER_2 {
+            7
+        } else if button == PAD_BUTTON_MIDDLE_LEFT {
+            8
+        } else if button == PAD_BUTTON_MIDDLE {
+            9
+        } else if button == PAD_BUTTON_MIDDLE_RIGHT {
+            10
+        } else if button == PAD_BUTTON_LEFT_THUMB {
+            11
+        } else if button == PAD_BUTTON_RIGHT_THUMB {
+            12
+        } else {
+            return "";
+        };
+        // the older PlayStation pads print other words in the middle
+        if self == PadKind::PS3 && at == 8 {
+            return "Select";
+        }
+        if self == PadKind::PS3 && at == 10 {
+            return "Start";
+        }
+        if self == PadKind::PS5 && at == 8 {
+            return "Create";
+        }
+        names[at]
+    }
+}
+
+/// Battery / power status reported by a gamepad (`SDL_GetGamepadPowerInfo`).
+#[copy]
+pub enum PowerState {
+    /// Power state could not be determined.
+    Unknown,
+    /// Running on battery with remaining charge percentage (0..100, or -1 if unknown).
+    OnBattery(i32),
+    /// Wired / no battery.
+    NoBattery,
+    /// Plugged in and charging (percentage 0..100, or -1 if unknown).
+    Charging(i32),
+    /// Plugged in and fully charged.
+    Charged,
+}
+
+/// One gamepad as it was when [Pads::poll] read it.
+pub struct PadSnapshot {
+    /// SDL's number for the pad, which [Pads::rumble] takes: the same for as long as the
+    /// pad is connected, and never given to another.
+    pub id: i32,
+    /// What the pad calls itself.
+    pub name: String,
+    /// The maker's USB vendor id, when SDL knows it.
+    pub vendor: Option<u16>,
+    /// The USB product id, when SDL knows it.
+    pub product: Option<u16>,
+    /// What kind of pad it is: what its buttons are called ([PadKind::button_name]) and
+    /// which pictures of them to show ([PadKind::glyphs]).
+    pub kind: PadKind,
+    /// Whether each button is held, by `PAD_BUTTON_..`.
+    pub down: [bool; PAD_BUTTONS],
+    /// Whether each button went down since the poll before, by `PAD_BUTTON_..`.
+    pub pressed: [bool; PAD_BUTTONS],
+    /// Where each axis is, by `PAD_AXIS_..`.
+    pub axes: [f32; PAD_AXES],
+    /// How fast the pad turns, in radians a second, if it has a gyroscope: `x` pitching
+    /// (its far edge going up is positive), `y` turning (left is positive) and `z` rolling,
+    /// held flat with its sticks up, as SDL gives it. For aiming with the pad's motion.
+    pub gyro: Option<Vec3>,
+    /// What the pad feels, gravity with its own pushes, in metres a second squared, if it
+    /// has an accelerometer, on the same axes.
+    pub accel: Option<Vec3>,
+    /// The fingers on the pad's touchpads (a DualShock's or DualSense's, a Steam Deck's
+    /// two trackpads) now.
+    pub touches: Vec<PadTouch>,
+}
+
+/// A finger on a gamepad's touchpad.
+#[copy]
+pub struct PadTouch {
+    /// Which touchpad: on a Steam Deck 0 is the left one and 1 the right one.
+    pub touchpad: i32,
+    /// Which finger on it.
+    pub finger: i32,
+    /// Where, from (0, 0) at the touchpad's top left to (1, 1) at its bottom right.
+    pub at: Vec2,
+    /// How hard it presses, 0 to 1 (1 for pads that cannot tell).
+    pub pressure: f32,
+}
+
+impl PadSnapshot {
+    /// A pad of kind [PadKind::Unknown] at rest, numbered `id`: for tests and replays.
+    pub fn at_rest(id: i32, name: str) -> PadSnapshot {
+        PadSnapshot { id, name: String::from(name), vendor: None, product: None, kind: PadKind::Unknown, down: [false; PAD_BUTTONS], pressed: [false; PAD_BUTTONS], axes: [0.0; PAD_AXES], gyro: None, accel: None, touches: Vec::new() }
+    }
+
+    /// The first finger on touchpad `touchpad`, if one is on it.
+    pub fn touch(&self, touchpad: i32) -> Option<PadTouch> {
+        for t in self.touches.iter() {
+            if t.touchpad == touchpad {
+                return Some(*t);
+            }
+        }
+        None
+    }
+}
+
+struct OpenPad {
+    id: u32,
+    pad: Gamepad,
+    down: [bool; PAD_BUTTONS],
+    gyro: bool,
+    accel: bool,
+}
+
+// turns on the pad's sensor `kind` (`sdl3::SENSOR_..`) if it has it: whether it is on
+fn sensor_on(pad: &Gamepad, kind: i32) -> bool {
+    unchecked {
+        sdl3::sys::SDL_GamepadHasSensor(pad.raw(), kind) && sdl3::sys::SDL_SetGamepadSensorEnabled(pad.raw(), kind, true)
+    }
+}
+
+// what the pad's sensor `kind` reads now
+fn sensor(pad: &Gamepad, kind: i32) -> Option<Vec3> {
+    let mut v: Vec<f32> = Vec::new();
+    v.push(0.0);
+    v.push(0.0);
+    v.push(0.0);
+    let ok = unchecked { sdl3::sys::SDL_GetGamepadSensorData(pad.raw(), kind, v.as_ptr(), 3) };
+    if ok { Some(Vec3::new(v[0], v[1], v[2])) } else { None }
+}
+
+// the fingers on the pad's touchpads now
+fn touches_of(pad: &Gamepad) -> Vec<PadTouch> {
+    let mut out: Vec<PadTouch> = Vec::new();
+    let touchpads = unchecked { sdl3::sys::SDL_GetNumGamepadTouchpads(pad.raw()) };
+    for touchpad in 0..touchpads.max(0) {
+        let fingers = unchecked { sdl3::sys::SDL_GetNumGamepadTouchpadFingers(pad.raw(), touchpad) };
+        for finger in 0..fingers.max(0) {
+            let mut down = false;
+            let (mut x, mut y, mut pressure) = (0.0f32, 0.0f32, 0.0f32);
+            let ok = unchecked { sdl3::sys::SDL_GetGamepadTouchpadFinger(pad.raw(), touchpad, finger, &mut down as *bool, &mut x as *f32, &mut y as *f32, &mut pressure as *f32) };
+            if ok && down {
+                out.push(PadTouch { touchpad, finger, at: Vec2::new(x, y), pressure });
+            }
+        }
+    }
+    out
+}
+
+/// The gamepads connected to the machine, opened as they arrive. A game makes one and polls
+/// it once a frame.
+///
+/// SDL's gamepad support starts on the first poll. When it cannot start, that is reported
+/// once on the standard error and there are no pads.
+pub struct Pads {
+    /// 0 not started, 1 running, 2 failed (never tried again).
+    state: u8,
+    open: Vec<OpenPad>,
+    deck: bool,
+}
+
+impl Pads {
+    /// No pads yet: the first [Pads::poll] finds them.
+    pub fn new() -> Pads {
+        Pads { state: 0, open: Vec::new(), deck: false }
+    }
+
+    fn start(&mut self) -> bool {
+        if self.state == 0 {
+            sdl3::set_hint(sdl3::HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+            self.deck = on_steam_deck();
+            match sdl3::init_subsystem(sdl3::INIT_GAMEPAD) {
+                Ok(_) => self.state = 1,
+                Err(e) => {
+                    eprintln("pads: SDL gamepads did not start ({}); no pads", e);
+                    self.state = 2;
+                }
+            }
+        }
+        self.state == 1
+    }
+
+    /// Opens pads that arrived and closes those that left.
+    fn refresh(&mut self) {
+        unchecked {
+            sdl3::sys::SDL_UpdateGamepads();
+        }
+        let ids = sdl3::gamepads();
+        let mut i = 0;
+        while i < self.open.len() {
+            if ids.contains(&self.open[i].id) {
+                i += 1;
+            } else {
+                let gone = self.open.remove(i);
+                gone.pad.close();
+            }
+        }
+        for id in ids.iter() {
+            if self.open.iter().any(|p| p.id == *id) {
+                continue;
+            }
+            match Gamepad::open(*id) {
+                Ok(pad) => {
+                    let (gyro, accel) = (sensor_on(&pad, sdl3::SENSOR_GYRO), sensor_on(&pad, sdl3::SENSOR_ACCEL));
+                    self.open.push(OpenPad { id: *id, pad, down: [false; PAD_BUTTONS], gyro, accel });
+                }
+                Err(e) => eprintln("pads: cannot open gamepad {}: {}", id, e),
+            }
+        }
+    }
+
+    /// The pads as they are now, in the order they were connected: a player's pad is its
+    /// place in this list ([Devices::gamepad]). Call it once a frame, for `pressed` is told
+    /// against the poll before.
+    pub fn poll(&mut self) -> Vec<PadSnapshot> {
+        let mut out = Vec::new();
+        if !self.start() {
+            return out;
+        }
+        self.refresh();
+        for p in self.open.iter_mut() {
+            let mut axes: [f32; PAD_AXES] = [0.0; PAD_AXES];
+            axes[PAD_AXIS_LEFT_X as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_LEFTX));
+            axes[PAD_AXIS_LEFT_Y as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_LEFTY));
+            axes[PAD_AXIS_RIGHT_X as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_RIGHTX));
+            axes[PAD_AXIS_RIGHT_Y as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_RIGHTY));
+            axes[PAD_AXIS_LEFT_TRIGGER as usize] = trigger_value(p.pad.axis(sdl3::GAMEPAD_AXIS_LEFT_TRIGGER));
+            axes[PAD_AXIS_RIGHT_TRIGGER as usize] = trigger_value(p.pad.axis(sdl3::GAMEPAD_AXIS_RIGHT_TRIGGER));
+            let mut down = [false; PAD_BUTTONS];
+            for b in 1..PAD_BUTTONS {
+                let sdl = sdl_button_for(b as i32);
+                if sdl >= 0 {
+                    down[b] = p.pad.button(sdl);
+                }
+            }
+            down[PAD_BUTTON_LEFT_TRIGGER_2 as usize] = axes[PAD_AXIS_LEFT_TRIGGER as usize] > TRIGGER_BUTTON_THRESHOLD;
+            down[PAD_BUTTON_RIGHT_TRIGGER_2 as usize] = axes[PAD_AXIS_RIGHT_TRIGGER as usize] > TRIGGER_BUTTON_THRESHOLD;
+            let mut pressed = [false; PAD_BUTTONS];
+            for b in 0..PAD_BUTTONS {
+                pressed[b] = down[b] && !p.down[b];
+            }
+            p.down = down;
+            let (vendor, product) = unchecked { (sdl3::sys::SDL_GetGamepadVendor(p.pad.raw()), sdl3::sys::SDL_GetGamepadProduct(p.pad.raw())) };
+            let sdl_type = unchecked { sdl3::sys::SDL_GetGamepadType(p.pad.raw()) };
+            let vendor = if vendor != 0 { Some(vendor) } else { None };
+            let product = if product != 0 { Some(product) } else { None };
+            let gyro = if p.gyro { sensor(&p.pad, sdl3::SENSOR_GYRO) } else { None };
+            let accel = if p.accel { sensor(&p.pad, sdl3::SENSOR_ACCEL) } else { None };
+            let snapshot = PadSnapshot { id: p.id as i32, name: p.pad.name(), vendor, product, kind: pad_kind_on(sdl_type, vendor, product, self.deck), down, pressed, axes, gyro, accel, touches: touches_of(&p.pad) };
+            out.push(snapshot);
+        }
+        out
+    }
+
+    /// Shakes the pad whose [PadSnapshot::id] is `id`: the heavy motor at `strong` and the
+    /// light one at `weak` (0 to 1) for `millis` milliseconds; 0 stops it. Whether the pad
+    /// took it.
+    pub fn rumble(&mut self, id: i32, strong: f32, weak: f32, millis: u32) -> bool {
+        if id < 0 || !self.start() {
+            return false;
+        }
+        for p in self.open.iter() {
+            if p.id as i32 == id {
+                return p.pad.rumble(motor_level(strong), motor_level(weak), millis);
+            }
+        }
+        false
+    }
+
+    /// Shakes the impulse triggers (Xbox One / Series controllers) of pad `id` at `left` and
+    /// `right` strength (0 to 1) for `millis` milliseconds.
+    pub fn rumble_triggers(&mut self, id: i32, left: f32, right: f32, millis: u32) -> bool {
+        if id < 0 || !self.start() {
+            return false;
+        }
+        for p in self.open.iter() {
+            if p.id as i32 == id {
+                return unchecked { sdl3::sys::SDL_RumbleGamepadTriggers(p.pad.raw(), motor_level(left), motor_level(right), millis) };
+            }
+        }
+        false
+    }
+
+    /// Sets the LED / lightbar colour (DualShock 4 / DualSense / Switch) of pad `id`.
+    pub fn set_led(&mut self, id: i32, r: u8, g: u8, b: u8) -> bool {
+        if id < 0 || !self.start() {
+            return false;
+        }
+        for p in self.open.iter() {
+            if p.id as i32 == id {
+                return unchecked { sdl3::sys::SDL_SetGamepadLED(p.pad.raw(), r, g, b) };
+            }
+        }
+        false
+    }
+
+    /// Reads the battery / power state of pad `id`.
+    pub fn power(&mut self, id: i32) -> PowerState {
+        if id < 0 || !self.start() {
+            return PowerState::Unknown;
+        }
+        for p in self.open.iter() {
+            if p.id as i32 == id {
+                return power_of(&p.pad);
+            }
+        }
+        PowerState::Unknown
+    }
+
+    /// Stops every motor and closes the pads. SDL keeps running, and the next
+    /// [Pads::poll] opens them again.
+    pub fn close(&mut self) {
+        for p in self.open.iter() {
+            let _ = p.pad.rumble(0, 0, 0);
+            p.pad.close();
+        }
+        self.open.clear();
+    }
+}
+
+fn power_of(pad: &Gamepad) -> PowerState {
+    let mut percent = -1i32;
+    let state = unchecked { sdl3::sys::SDL_GetGamepadPowerInfo(pad.raw(), &mut percent as *i32) };
+    if state == sdl3::POWERSTATE_ON_BATTERY {
+        PowerState::OnBattery(percent)
+    } else if state == sdl3::POWERSTATE_NO_BATTERY {
+        PowerState::NoBattery
+    } else if state == sdl3::POWERSTATE_CHARGING {
+        PowerState::Charging(percent)
+    } else if state == sdl3::POWERSTATE_CHARGED {
+        PowerState::Charged
+    } else {
+        PowerState::Unknown
+    }
+}

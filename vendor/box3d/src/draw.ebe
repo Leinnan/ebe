@@ -1,5 +1,7 @@
 //! Debug drawing: [World::draw] hands what is in the world to a [DebugDraw] as lines,
-//! spheres, capsules, boxes and text, in colors that say what state each part is in.
+//! triangles, spheres, capsules, boxes and text, in colors that say what state each part is
+//! in. Meshes and height fields are drawn as their triangles, only those inside
+//! [DrawOptions::bounds].
 //! `box3d_raylib` draws them with raylib.
 
 use box3d::sys;
@@ -31,16 +33,29 @@ pub trait DebugDraw {
     /// Text at a point.
     fn text(&mut self, _p: Vec3, _text: str, _color: u32) {}
 
-    /// A shape, its body at `transform`. Spheres and capsules are drawn with [DebugDraw::sphere]
-    /// and [DebugDraw::capsule], hulls as their edges and other shapes as their bounding boxes;
-    /// implement this to draw them otherwise.
-    fn shape(&mut self, shape: Shape, transform: Transform, color: u32) {
-        draw_shape(self, shape, transform, color);
+    /// A triangle, counterclockwise seen from its front. Mesh, height-field and compound
+    /// shapes are drawn as these; unless implemented, it draws the triangle's three edges with
+    /// [DebugDraw::segment].
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: u32) {
+        self.segment(a, b, color);
+        self.segment(b, c, color);
+        self.segment(c, a, color);
+    }
+
+    /// A shape, its body at `transform`, where it is inside `bounds` (in the world).
+    /// Spheres and capsules are drawn with [DebugDraw::sphere] and [DebugDraw::capsule], hulls
+    /// as their edges, and meshes, height fields and the meshes of compounds as the triangles
+    /// that touch `bounds`, with [DebugDraw::triangle]; implement this to draw them otherwise.
+    fn shape(&mut self, shape: Shape, transform: Transform, color: u32, bounds: AABB) {
+        draw_shape(self, shape, transform, color, bounds);
     }
 }
 
-/// [DebugDraw::shape]'s way of drawing a shape.
-pub fn draw_shape<D: DebugDraw + ?Sized>(draw: &mut D, shape: Shape, transform: Transform, color: u32) {
+/// [DebugDraw::shape]'s way of drawing a shape, its body at `transform`. Of a mesh, a height
+/// field or a compound's mesh only the triangles that touch `bounds` (in the world) are
+/// drawn, so a large terrain costs what is near the camera; [DrawOptions::around] gives
+/// such bounds.
+pub fn draw_shape<D: DebugDraw + ?Sized>(draw: &mut D, shape: Shape, transform: Transform, color: u32, bounds: AABB) {
     let kind = shape.shape_type();
     if kind == SPHERE_SHAPE {
         let s = shape.sphere();
@@ -49,26 +64,144 @@ pub fn draw_shape<D: DebugDraw + ?Sized>(draw: &mut D, shape: Shape, transform: 
         let c = shape.capsule();
         draw.capsule(transform.apply(c.center1), transform.apply(c.center2), c.radius, color, 1.0);
     } else if kind == HULL_SHAPE {
-        unchecked {
-            let hull = sys::b3Shape_GetHull(shape.id);
-            let points = sys::b3GetHullPoints(hull);
-            let edges = sys::b3GetHullEdges(hull);
-            let count = (*hull).edgeCount;
-            let mut i = 0;
-            while i < count {
-                let edge = edges.add(i as usize).read();
-                // each edge is two half-edges: draw it once
-                if (edge.twin as i32) > i {
-                    let twin = edges.add(edge.twin as usize).read();
-                    let a = Vec3::from_c(points.add(edge.origin as usize).read());
-                    let b = Vec3::from_c(points.add(twin.origin as usize).read());
-                    draw.segment(transform.apply(a), transform.apply(b), color);
-                }
-                i += 1;
-            }
-        }
+        draw_hull(draw, unchecked { sys::b3Shape_GetHull(shape.id) }, transform, color);
+    } else if kind == MESH_SHAPE {
+        let mesh = unchecked { sys::b3Shape_GetMesh(shape.id) };
+        draw_mesh(draw, mesh, transform, color, bounds);
+    } else if kind == HEIGHT_SHAPE {
+        draw_height_field(draw, unchecked { sys::b3Shape_GetHeightField(shape.id) }, transform, color, bounds);
+    } else if kind == COMPOUND_SHAPE {
+        draw_compound(draw, unchecked { sys::b3Shape_GetCompound(shape.id) }, transform, color, bounds);
     } else {
         draw.bounds(shape.aabb(), color);
+    }
+}
+
+/// A hull's edges, each once.
+fn draw_hull<D: DebugDraw + ?Sized>(draw: &mut D, hull: *sys::b3HullData, transform: Transform, color: u32) {
+    unchecked {
+        let points = sys::b3GetHullPoints(hull);
+        let edges = sys::b3GetHullEdges(hull);
+        let count = (*hull).edgeCount;
+        let mut i = 0;
+        while i < count {
+            let edge = edges.add(i as usize).read();
+            // each edge is two half-edges: draw it once
+            if (edge.twin as i32) > i {
+                let twin = edges.add(edge.twin as usize).read();
+                let a = Vec3::from_c(points.add(edge.origin as usize).read());
+                let b = Vec3::from_c(points.add(twin.origin as usize).read());
+                draw.segment(transform.apply(a), transform.apply(b), color);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// `bounds` in the frame that `transform` places: the box around the transformed box.
+fn local_bounds(transform: Transform, bounds: AABB) -> AABB {
+    let center = transform.inv_apply(bounds.center());
+    let e = bounds.extents();
+    let q = transform.q;
+    let extents = q.inv_rotate(Vec3::new(e.x, 0.0, 0.0)).abs() + q.inv_rotate(Vec3::new(0.0, e.y, 0.0)).abs() + q.inv_rotate(Vec3::new(0.0, 0.0, e.z)).abs();
+    AABB::around(center, extents)
+}
+
+/// Where the area to draw overlaps a shape's own box, if it does. The shape's box is grown
+/// a little first: a flat height field's box has no height, and its triangles' heights,
+/// unpacked from 16 bits, may stand a hair outside it.
+fn intersect(area: AABB, own: AABB) -> Option<AABB> {
+    let margin = Vec3::splat(0.1);
+    let lower = area.lower.max(own.lower - margin);
+    let upper = area.upper.min(own.upper + margin);
+    if lower.x > upper.x || lower.y > upper.y || lower.z > upper.z {
+        return None;
+    }
+    Some(AABB::new(lower, upper))
+}
+
+/// The box around `aabb` scaled by `scale`, whose parts may be negative.
+fn scaled_bounds(aabb: AABB, scale: Vec3) -> AABB {
+    let a = Vec3::new(aabb.lower.x * scale.x, aabb.lower.y * scale.y, aabb.lower.z * scale.z);
+    let b = Vec3::new(aabb.upper.x * scale.x, aabb.upper.y * scale.y, aabb.upper.z * scale.z);
+    AABB::new(a.min(b), a.max(b))
+}
+
+/// The corners of the triangles a query finds, three after three.
+fn collect_triangle(a: sys::b3Vec3, b: sys::b3Vec3, c: sys::b3Vec3, _index: i32, context: *u8) -> bool {
+    unchecked {
+        let corners = context as *Vec<Vec3>;
+        (*corners).push(Vec3::from_c(a));
+        (*corners).push(Vec3::from_c(b));
+        (*corners).push(Vec3::from_c(c));
+    }
+    true
+}
+
+/// Hand the triangles in `corners` (in the frame `transform` places) to `draw`.
+fn draw_triangles<D: DebugDraw + ?Sized>(draw: &mut D, corners: &Vec<Vec3>, transform: Transform, color: u32) {
+    let mut i = 0;
+    while i + 2 < corners.len() {
+        draw.triangle(transform.apply(corners[i]), transform.apply(corners[i + 1]), transform.apply(corners[i + 2]), color);
+        i += 3;
+    }
+}
+
+/// The triangles of a scaled mesh, placed by `transform`, that touch `bounds` (in the world).
+fn draw_mesh<D: DebugDraw + ?Sized>(draw: &mut D, mesh: sys::b3Mesh, transform: Transform, color: u32, bounds: AABB) {
+    let own = scaled_bounds(AABB::from_c(unchecked { (*mesh.data).bounds }), Vec3::from_c(mesh.scale));
+    let Some(area) = intersect(local_bounds(transform, bounds), own) else {
+        return;
+    };
+    let mut corners: Vec<Vec3> = Vec::new();
+    unchecked {
+        sys::b3QueryMesh(&mesh as *sys::b3Mesh, area.to_c(), collect_triangle, &mut corners as *Vec<Vec3> as *u8);
+    }
+    draw_triangles(draw, &corners, transform, color);
+}
+
+/// The triangles of a height field, placed by `transform`, that touch `bounds` (in the
+/// world). Holes have none.
+fn draw_height_field<D: DebugDraw + ?Sized>(draw: &mut D, field: *sys::b3HeightFieldData, transform: Transform, color: u32, bounds: AABB) {
+    let own = AABB::from_c(unchecked { (*field).aabb });
+    let Some(area) = intersect(local_bounds(transform, bounds), own) else {
+        return;
+    };
+    let mut corners: Vec<Vec3> = Vec::new();
+    unchecked {
+        sys::b3QueryHeightField(field, area.to_c(), collect_triangle, &mut corners as *Vec<Vec3> as *u8);
+    }
+    draw_triangles(draw, &corners, transform, color);
+}
+
+/// The children of a compound placed by `transform`: spheres, capsules, hulls, and the
+/// triangles of its meshes that touch `bounds` (in the world).
+fn draw_compound<D: DebugDraw + ?Sized>(draw: &mut D, compound: *sys::b3CompoundData, transform: Transform, color: u32, bounds: AABB) {
+    let c = unchecked { *compound };
+    let mut i = 0;
+    while i < c.sphereCount {
+        let s = Sphere::from_c(unchecked { sys::b3GetCompoundSphere(compound, i) }.sphere);
+        draw.sphere(transform.apply(s.center), s.radius, color, 1.0);
+        i += 1;
+    }
+    i = 0;
+    while i < c.capsuleCount {
+        let k = Capsule::from_c(unchecked { sys::b3GetCompoundCapsule(compound, i) }.capsule);
+        draw.capsule(transform.apply(k.center1), transform.apply(k.center2), k.radius, color, 1.0);
+        i += 1;
+    }
+    i = 0;
+    while i < c.hullCount {
+        let h = unchecked { sys::b3GetCompoundHull(compound, i) };
+        draw_hull(draw, h.hull, transform * Transform::from_c(h.transform), color);
+        i += 1;
+    }
+    i = 0;
+    while i < c.meshCount {
+        let m = unchecked { sys::b3GetCompoundMesh(compound, i) };
+        let mesh = sys::b3Mesh { data: m.meshData, scale: m.scale };
+        draw_mesh(draw, mesh, transform * Transform::from_c(m.transform), color, bounds);
+        i += 1;
     }
 }
 
@@ -125,16 +258,29 @@ impl DrawOptions {
             mask_bits: 0xFFFFFFFFFFFFFFFF,
         }
     }
+
+    /// Shapes and joints within `half_extent` of `center` in each axis: around the camera,
+    /// so a large mesh or terrain draws only its triangles nearby.
+    pub fn around(center: Vec3, half_extent: f32) -> DrawOptions {
+        let mut options = DrawOptions::new();
+        options.bounds = AABB::around(center, Vec3::splat(half_extent));
+        options
+    }
 }
 
 /// The drawing target behind Box3D's context pointer: a pointer to this is what the
 /// callbacks are handed.
 struct Target {
     draw: &mut dyn DebugDraw,
+    bounds: AABB,
 }
 
 unchecked fn target(context: *u8) -> &mut dyn DebugDraw {
     (*(context as *Target)).draw
+}
+
+unchecked fn target_bounds(context: *u8) -> AABB {
+    (*(context as *Target)).bounds
 }
 
 fn hex(color: i32) -> u32 {
@@ -144,7 +290,7 @@ fn hex(color: i32) -> u32 {
 fn draw_shape_fcn(user_shape: *u8, transform: sys::b3Transform, color: i32, context: *u8) {
     unchecked {
         let id = (user_shape as *sys::b3ShapeId).read();
-        target(context).shape(Shape { id }, Transform::from_c(transform), hex(color));
+        target(context).shape(Shape { id }, Transform::from_c(transform), hex(color), target_bounds(context));
     }
 }
 
@@ -216,7 +362,7 @@ fn destroy_debug_shape(user_shape: *u8, _context: *u8) {
 impl World {
     /// Draw the world with `draw`, as `options` says.
     pub fn draw(self, draw: &mut dyn DebugDraw, options: &DrawOptions) {
-        let mut target = Target { draw };
+        let mut target = Target { draw, bounds: options.bounds };
         let c = sys::b3DebugDraw {
             DrawShapeFcn: draw_shape_fcn,
             DrawSegmentFcn: draw_segment_fcn,

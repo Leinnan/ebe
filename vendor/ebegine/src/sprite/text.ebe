@@ -1,0 +1,220 @@
+//! Text in a 2D world: names over heads and damage numbers, drawn as sprites of glyphs.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{Filter, Gpu};
+use ebegine::text::{FIELD_REACH, FIELD_SIZE, Font};
+use gfx_core;
+use gfx_core::Color;
+
+/// The material of glyphs: coverage, or a distance field where the sprite's `custom.x` is 1,
+/// times the sprite's colour; a field with an outline `custom.y` pixels of the field wide in
+/// the colour of the tag's sRGB bytes (red lowest), its outer edge fading over `custom.z`.
+pub const GLYPH2D_WGSL: str = "
+fn decode2d(c: f32) -> f32 {
+    return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+
+fn fragment2d(in: Sprite2d) -> vec4f {
+    let v = in.texel.r;
+    // a distance field: the distance in pixels of the field, positive inside; the outline
+    // reaches custom.y out from the edge in the colour of the tag's sRGB bytes, the outer
+    // edge fades over custom.z. `fwidth` comes before any branch: browsers reject a
+    // derivative in non-uniform control flow.
+    let d = (v - 0.50196) * 15.9375;
+    let fw = max(fwidth(d), 0.0001);
+    if (in.custom.x < 0.5) {
+        return vec4f(in.color.rgb, in.color.a * v);
+    }
+    let inner = clamp(d / fw + 0.5, 0.0, 1.0);
+    let outer = clamp((d + in.custom.y) / max(in.custom.z, fw) + 0.5, 0.0, 1.0);
+    let bytes = unpack4x8unorm(in.tag);
+    let line = vec4f(decode2d(bytes.x), decode2d(bytes.y), decode2d(bytes.z), bytes.w);
+    let fill = select(in.color, line, in.custom.w > 0.5);
+    if (in.custom.y <= 0.0) {
+        return vec4f(fill.rgb, fill.a * outer);
+    }
+    return vec4f(mix(line.rgb, fill.rgb, inner), mix(line.a, fill.a, inner) * outer);
+}
+";
+
+/// How text stands in the world ([Scene2d::add_text]): where, at what depth, how many units
+/// tall, in what colour, about which point of its box, turned how, and with what shadow.
+#[copy]
+pub struct Text2d {
+    /// Where the anchor is in the world.
+    pub position: Vec2,
+    /// The depth, as a sprite's.
+    pub z: f32,
+    /// How tall a line is, in units of the world.
+    pub size: f32,
+    /// More units between glyphs.
+    pub spacing: f32,
+    /// The colour, in linear light.
+    pub color: Vec4,
+    /// The point of the text's box at `position`: (0, 0) its top left corner, (0.5, 0.5)
+    /// its middle.
+    pub anchor: Vec2,
+    /// The turn about the anchor, in radians, as a sprite's.
+    pub rotation: f32,
+    /// The shadow's colour in linear light; none while its alpha is 0.
+    pub shadow: Vec4,
+    /// How far the shadow is from the text, in units along the text's lines and down them.
+    pub shadow_offset: Vec2,
+    /// Over how many units the shadow's edge fades: 0 for a hard shadow.
+    pub shadow_softness: f32,
+    /// The outline's colour (sRGB bytes); none while its alpha or its width is 0.
+    pub outline: Color,
+    /// How far the outline reaches out from the glyphs, in units: at most an eighth of the
+    /// size.
+    pub outline_width: f32,
+}
+
+impl Text2d {
+    /// White text `size` units tall, its middle at `position`, at depth 0, without a
+    /// shadow.
+    pub fn new(position: Vec2, size: f32) -> Text2d {
+        Text2d { position, z: 0.0, size, spacing: 0.0, color: Vec4::new(1.0, 1.0, 1.0, 1.0), anchor: Vec2::new(0.5, 0.5), rotation: 0.0, shadow: Vec4::new(0.0, 0.0, 0.0, 0.0), shadow_offset: Vec2::new(0.0, 0.0), shadow_softness: 0.0, outline: Color::rgba(0, 0, 0, 0), outline_width: 0.0 }
+    }
+
+    /// The same text at depth `z`.
+    pub fn at_z(self, z: f32) -> Text2d {
+        Text2d { z, ..self }
+    }
+
+    /// The same text in a colour (sRGB bytes).
+    pub fn colored(self, color: Color) -> Text2d {
+        Text2d { color: linear(color), ..self }
+    }
+
+    /// The same text in a colour in linear light.
+    pub fn colored_linear(self, color: Vec4) -> Text2d {
+        Text2d { color, ..self }
+    }
+
+    /// The same text about another point of its box.
+    pub fn anchored(self, anchor: Vec2) -> Text2d {
+        Text2d { anchor, ..self }
+    }
+
+    /// The same text turned.
+    pub fn turned(self, rotation: f32) -> Text2d {
+        Text2d { rotation, ..self }
+    }
+
+    /// The same text with more units between its glyphs.
+    pub fn spaced(self, spacing: f32) -> Text2d {
+        Text2d { spacing, ..self }
+    }
+
+    /// The same text with a shadow of a colour (sRGB bytes) `offset` units along its lines
+    /// and down them.
+    pub fn with_shadow(self, offset: Vec2, color: Color) -> Text2d {
+        Text2d { shadow: linear(color), shadow_offset: offset, ..self }
+    }
+
+    /// The same text with a shadow whose edge fades over `softness` units, drawn from the
+    /// distance fields of its glyphs.
+    pub fn with_soft_shadow(self, offset: Vec2, softness: f32, color: Color) -> Text2d {
+        Text2d { shadow: linear(color), shadow_offset: offset, shadow_softness: softness, ..self }
+    }
+
+    /// The same text with an outline `width` units wide in `color` (sRGB bytes), drawn from
+    /// the distance fields of its glyphs in the same quads as the text.
+    pub fn with_outline(self, width: f32, color: Color) -> Text2d {
+        Text2d { outline: color, outline_width: width, ..self }
+    }
+}
+
+impl Scene2d {
+    /// Adds `text` in `font` to the frame as sprites of its glyphs, standing as `style`
+    /// says. The glyphs are of the size the text is seen at (or distance fields, as the
+    /// font's [Font::set_field] says), so text stays sharp however the view scales it.
+    /// Several lines start at the left of the text's box.
+    pub fn add_text(&mut self, gpu: &Gpu, font: &Font, text: str, style: Text2d) {
+        let zoom = 1.0 / self.view.world_per_pixel(self.height);
+        let outlined = style.outline.a > 0 && style.outline_width > 0.0;
+        let soft = style.shadow.w > 0.0 && style.shadow_softness > 0.0;
+        let quads = if outlined || soft { font.field_quads(text, style.size, style.spacing) } else { font.glyph_quads(text, style.size, style.spacing, zoom) };
+        if quads.is_empty() {
+            return;
+        }
+        let material = self.glyph_material();
+        let box_size = font.measure(text, style.size, style.spacing);
+        let origin = Vec2::new(style.anchor.x * box_size.x, style.anchor.y * box_size.y);
+        let (sin, cos) = (style.rotation.sin(), style.rotation.cos());
+        let up = if self.view.y_down { 1.0 } else { -1.0 };
+        let field = quads[0].field;
+        let filter = if font.smooth || field { Filter::Linear } else { Filter::Nearest };
+        let shadows = if style.shadow.w > 0.0 { 2 } else { 1 };
+        let mut pass = 0;
+        while pass < shadows {
+            let shadow = shadows == 2 && pass == 0;
+            let shift = if shadow { style.shadow_offset } else { Vec2::new(0.0, 0.0) };
+            let color = if shadow { style.shadow } else { style.color };
+            // pixels of a field a unit of the text is
+            let per_unit = FIELD_SIZE as f32 / style.size;
+            let width = if outlined { (style.outline_width * per_unit).min(FIELD_REACH) } else { 0.0 };
+            let softness = if shadow { (style.shadow_softness * per_unit).min(FIELD_REACH) } else { 0.0 };
+            // the outline's colour: the shadow's in the shadow, which fills it too
+            let tag = if shadow { pack_linear(style.shadow) } else if outlined { pack(style.outline) } else { pack(Color::rgba(0, 0, 0, 0)) };
+            for quad in quads.iter() {
+                let texture = self.glyph_page(font, quad.page, filter);
+                // the glyph's corner from the anchor, in the text's units with y down, then in
+                // the world's
+                let x = quad.dest.x + shift.x - origin.x;
+                let y = (quad.dest.y + shift.y - origin.y) * up;
+                let corner = Vec2::new(style.position.x + cos * x - sin * y, style.position.y + sin * x + cos * y);
+                let sprite = Sprite {
+                    material,
+                    z: style.z,
+                    anchor: Vec2::new(0.0, 0.0),
+                    rotation: style.rotation,
+                    uv: self.uv_of(texture, quad.source),
+                    color,
+                    tag,
+                    custom: Vec4::new(if quad.field { 1.0 } else { 0.0 }, width, softness, if shadow { 1.0 } else { 0.0 }),
+                    ..Sprite::new(texture, corner, Vec2::new(quad.dest.width, quad.dest.height))
+                };
+                self.add(sprite);
+            }
+            pass += 1;
+        }
+    }
+
+    /// The material glyphs are drawn in, made with the scene.
+    fn glyph_material(&self) -> MaterialId {
+        match self.glyphs {
+            Some(material) => material,
+            None => panic("a scene has its glyphs' material from the start"),
+        }
+    }
+
+    /// The scene's texture of a page of a font's atlas read with a filter.
+    fn glyph_page(&mut self, font: &Font, page: usize, filter: Filter) -> TextureId {
+        let view = font.page(page);
+        let key = view.id() * 2 + match filter {
+            Filter::Nearest => 0,
+            Filter::Linear => 1,
+        };
+        for known in self.glyph_pages.iter() {
+            if known.0 == key {
+                return known.1;
+            }
+        }
+        let id = self.texture(&view, filter, false);
+        self.glyph_pages.push((key, id));
+        id
+    }
+}
+
+/// A colour's sRGB bytes as the glyphs' material reads its outline from a tag: red in the
+/// lowest byte.
+fn pack(color: Color) -> u32 {
+    (color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16) | ((color.a as u32) << 24)
+}
+
+/// A colour in linear light packed as [pack] packs sRGB bytes.
+fn pack_linear(color: Vec4) -> u32 {
+    let byte = |c: f32| -> u32 { (gfx_core::encode_srgb(c.max(0.0).min(1.0)) * 255.0 + 0.5) as u32 };
+    byte(color.x) | (byte(color.y) << 8) | (byte(color.z) << 16) | (((color.w.max(0.0).min(1.0) * 255.0 + 0.5) as u32) << 24)
+}

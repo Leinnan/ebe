@@ -1,0 +1,723 @@
+// Observers: closures run the moment an event is triggered, for the whole world or for one
+// entity, after Bevy's observers; hooks run when a component of a type is added, inserted,
+// replaced or removed, or its entity despawned; lifecycle events that observers hear; and
+// `Disabled`, the marker that hides an entity from queries, as Bevy pools entities.
+
+/// An event as an observer is given it: the event (which the `On` reads as), and the
+/// entity it was triggered on, if any.
+pub struct On<E> {
+    event: E,
+    target: Option<Entity>,
+    origin: Option<Entity>,
+    propagate: core::Cell<bool>,
+}
+
+impl<E> On<E> {
+    /// The event.
+    pub fn event(&self) -> &E {
+        &self.event
+    }
+
+    /// The entity it was triggered on with [World::trigger_on], if any. While an event
+    /// propagates ([World::trigger_propagating]) this is the entity it has reached.
+    pub fn target(&self) -> Option<Entity> {
+        self.target
+    }
+
+    /// The entity it was triggered on. Panics when it was triggered for the whole world.
+    pub fn entity(&self) -> Entity {
+        match self.target {
+            Some(e) => e,
+            None => panic("`{}` was triggered on no entity", type_name::<E>()),
+        }
+    }
+
+    /// The entity the event was first triggered on, before it propagated.
+    pub fn origin(&self) -> Option<Entity> {
+        self.origin
+    }
+
+    /// Stop a propagating event from going on to the next entity after this one's
+    /// observers have run.
+    pub fn stop_propagation(&self) {
+        self.propagate.set(false);
+    }
+}
+
+impl<E> Deref for On<E> {
+    type Target = E;
+    fn deref(&self) -> &E {
+        &self.event
+    }
+}
+
+/// What an observer is: a closure given the world and the event.
+pub type Observer<E> = |&mut World, &On<E>| -> ();
+
+/// What a hook is: a closure given the world and the entity whose component it is.
+pub type Hook = |&mut World, Entity| -> ();
+
+/// An observer, to take away with [World::unobserve].
+#[copy]
+pub struct ObserverId {
+    kind: u64,
+    index: usize,
+}
+
+/// The event observers of [World::observe_add] hear: an entity got its first `C`.
+pub struct OnAdd<C> {}
+/// The event observers of [World::observe_insert] hear: an entity was given a `C`.
+pub struct OnInsert<C> {}
+/// The event observers of [World::observe_replace] hear: an entity's `C` is about to be
+/// replaced or removed.
+pub struct OnReplace<C> {}
+/// The event observers of [World::observe_remove] hear: an entity is about to lose its `C`.
+pub struct OnRemove<C> {}
+
+/// The event triggered on an entity as it is despawned, while it still has its components.
+pub struct Despawned {}
+
+struct Watch<E> {
+    index: usize,
+    target: Option<Entity>,
+    alive: bool,
+    run: Observer<E>,
+    conditions: Vec<Condition>,
+}
+
+/// The observers of one event type: those for the whole world, and those of each entity.
+struct Observers<E> {
+    global: Vec<Watch<E>>,
+    targeted: Map<u64, Vec<Watch<E>>>,
+    /// Observers added while observers run, joined to the lists after.
+    pending: Vec<Watch<E>>,
+    dead: usize,
+}
+
+impl<E> Observers<E> {
+    fn find(&mut self, index: usize) -> Option<&mut Watch<E>> {
+        for w in self.global.iter_mut() {
+            if w.index == index {
+                return Some(w);
+            }
+        }
+        for list in self.targeted.values_mut() {
+            for w in list.iter_mut() {
+                if w.index == index {
+                    return Some(w);
+                }
+            }
+        }
+        for w in self.pending.iter_mut() {
+            if w.index == index {
+                return Some(w);
+            }
+        }
+        None
+    }
+}
+
+/// [Observers] whatever their event type, as the world keeps them.
+trait ObserverSet {
+    fn set(&mut self) -> *u8;
+    /// Stop the observers of `entity`.
+    fn forget(&mut self, entity: Entity);
+    /// Stop the observer `index`.
+    fn kill(&mut self, index: usize) -> bool;
+    /// Run the observer `index` only when `condition` says yes.
+    fn add_condition(&mut self, index: usize, condition: Condition) -> bool;
+    /// Drop the stopped observers and join the pending ones.
+    fn sweep(&mut self);
+    /// How many observers are alive.
+    fn live(&self) -> usize;
+}
+
+impl<E> ObserverSet for Observers<E> {
+    fn set(&mut self) -> *u8 {
+        self as *Observers<E> as *u8
+    }
+
+    fn forget(&mut self, entity: Entity) {
+        if let Some(list) = self.targeted.get_mut(&entity.to_bits()) {
+            for w in list.iter_mut() {
+                if w.alive {
+                    w.alive = false;
+                    self.dead += 1;
+                }
+            }
+        }
+        for w in self.pending.iter_mut() {
+            if w.target == Some(entity) {
+                w.alive = false;
+            }
+        }
+    }
+
+    fn kill(&mut self, index: usize) -> bool {
+        let pending = self.pending.iter().any(|w: &Watch<E>| -> bool { w.index == index });
+        match self.find(index) {
+            Some(w) if w.alive => {
+                w.alive = false;
+                if !pending {
+                    self.dead += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn live(&self) -> usize {
+        let mut n = 0;
+        for w in self.global.iter() {
+            if w.alive {
+                n += 1;
+            }
+        }
+        for list in self.targeted.values() {
+            for w in list.iter() {
+                if w.alive {
+                    n += 1;
+                }
+            }
+        }
+        for w in self.pending.iter() {
+            if w.alive {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn add_condition(&mut self, index: usize, condition: Condition) -> bool {
+        match self.find(index) {
+            Some(w) if w.alive => {
+                w.conditions.push(condition);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn sweep(&mut self) {
+        if !self.pending.is_empty() {
+            let pending = core::replace(&mut self.pending, Vec::new());
+            for w in pending.into_iter() {
+                if !w.alive {
+                    continue;
+                }
+                match w.target {
+                    None => self.global.push(w),
+                    Some(e) => {
+                        let key = e.to_bits();
+                        if !self.targeted.contains_key(&key) {
+                            self.targeted.insert(key, Vec::new());
+                        }
+                        self.targeted.get_mut(&key).unwrap().push(w);
+                    }
+                }
+            }
+        }
+        if self.dead > 0 {
+            self.global.retain(|w: &Watch<E>| w.alive);
+            let mut empty: Vec<u64> = Vec::new();
+            for (key, list) in self.targeted.iter_mut() {
+                list.retain(|w: &Watch<E>| w.alive);
+                if list.is_empty() {
+                    empty.push(*key);
+                }
+            }
+            for key in &empty {
+                self.targeted.remove(key);
+            }
+            self.dead = 0;
+        }
+    }
+}
+
+/// The hooks of one component type.
+struct Hooks {
+    add: Vec<Hook>,
+    insert: Vec<Hook>,
+    replace: Vec<Hook>,
+    remove: Vec<Hook>,
+    despawn: Vec<Hook>,
+}
+
+const HOOK_ADD: u32 = 0;
+const HOOK_INSERT: u32 = 1;
+const HOOK_REMOVE: u32 = 2;
+const HOOK_REPLACE: u32 = 3;
+const HOOK_DESPAWN: u32 = 4;
+
+/// The marker of an entity left out of queries, as Bevy's `Disabled` is: a pool keeps
+/// entities this way instead of despawning and spawning them. A query sees disabled
+/// entities only when it names `Disabled` itself, or with `with_disabled()`; `get`, `has`
+/// and the rest see them as usual.
+#[reflect]
+pub struct Disabled {}
+
+/// What the world keeps for observers and hooks.
+struct Watchers {
+    sets: Map<u64, Box<dyn ObserverSet>>,
+    hooks: Map<u64, Box<Hooks>>,
+    hook_depth: usize,
+    pending_hooks: Vec<(u64, u32, Hook)>,
+    /// The (type, phase) pairs whose lifecycle events reach observers.
+    bridged: Vec<(u64, u32)>,
+    next: usize,
+    depth: u32,
+    /// How many observers watch the entity in each slot.
+    watched: Vec<u32>,
+    despawn_observed: bool,
+}
+
+impl Watchers {
+    fn new() -> Watchers {
+        Watchers {
+            sets: Map::new(),
+            hooks: Map::new(),
+            hook_depth: 0,
+            pending_hooks: Vec::new(),
+            bridged: Vec::new(),
+            next: 0,
+            depth: 0,
+            watched: Vec::new(),
+            despawn_observed: false,
+        }
+    }
+}
+
+impl World {
+    // Observers.
+
+    fn observers<E>(&mut self) -> &mut Observers<E> {
+        let id = type_id::<E>();
+        if !self.watchers.sets.contains_key(&id) {
+            let set: Box<dyn ObserverSet> = Box::new(Observers::<E> { global: Vec::new(), targeted: Map::new(), pending: Vec::new(), dead: 0 });
+            self.watchers.sets.insert(id, set);
+        }
+        let set = self.watchers.sets.get_mut(&id).unwrap().set();
+        unchecked { &mut *(set as *Observers<E>) }
+    }
+
+    fn add_observer<E>(&mut self, target: Option<Entity>, run: Observer<E>) -> ObserverId {
+        let index = self.watchers.next;
+        self.watchers.next += 1;
+        if let Some(e) = target {
+            let i = e.index() as usize;
+            while self.watchers.watched.len() <= i {
+                self.watchers.watched.push(0);
+            }
+            self.watchers.watched[i] += 1;
+        }
+        if type_id::<E>() == type_id::<Despawned>() {
+            self.watchers.despawn_observed = true;
+        }
+        let running = self.watchers.depth > 0;
+        let set = self.observers::<E>();
+        let watch = Watch { index, target, alive: true, run, conditions: Vec::new() };
+        if running {
+            set.pending.push(watch);
+        } else {
+            match target {
+                None => set.global.push(watch),
+                Some(e) => {
+                    let key = e.to_bits();
+                    if !set.targeted.contains_key(&key) {
+                        set.targeted.insert(key, Vec::new());
+                    }
+                    set.targeted.get_mut(&key).unwrap().push(watch);
+                }
+            }
+        }
+        ObserverId { kind: type_id::<E>(), index }
+    }
+
+    /// Run `observer` each time an `E` is triggered, on any entity or none:
+    ///
+    /// ```
+    /// # use world::{On, World};
+    /// # struct Hit { damage: i32 }
+    /// # struct Health { hp: i32 }
+    /// # let mut world = World::new();
+    /// # let enemy = world.spawn();
+    /// # world.insert(enemy, Health { hp: 10 });
+    /// world.observe(|w: &mut World, hit: &On<Hit>| {
+    ///     w.edit_component::<Health, ()>(hit.entity(), |health| { health.hp -= hit.damage; });
+    /// });
+    /// world.trigger_on(enemy, Hit { damage: 3 });
+    /// world.component::<Health>(enemy).unwrap().hp // => 7
+    /// ```
+    pub fn observe<E>(&mut self, observer: Observer<E>) -> ObserverId {
+        self.add_observer::<E>(None, observer)
+    }
+
+    /// Run `observer` each time an `E` is triggered on `entity`; it goes when the entity is
+    /// despawned.
+    pub fn observe_entity<E>(&mut self, entity: Entity, observer: Observer<E>) -> ObserverId {
+        self.add_observer::<E>(Some(entity), observer)
+    }
+
+    /// Run the observer `id` only when `condition` says yes, asked each time its event is
+    /// triggered; with several, when all do. `false` when the observer is gone.
+    pub fn observer_run_if(&mut self, id: ObserverId, condition: Condition) -> bool {
+        match self.watchers.sets.get_mut(&id.kind) {
+            Some(set) => set.add_condition(id.index, condition),
+            None => false,
+        }
+    }
+
+    /// Stop an observer; `false` when it was stopped already.
+    pub fn unobserve(&mut self, id: ObserverId) -> bool {
+        let depth = self.watchers.depth;
+        match self.watchers.sets.get_mut(&id.kind) {
+            Some(set) => {
+                let killed = set.kill(id.index);
+                if depth == 0 {
+                    set.sweep();
+                }
+                killed
+            }
+            None => false,
+        }
+    }
+
+    /// How many observers of `E` there are.
+    pub fn observer_count<E>(&self) -> usize {
+        match self.watchers.sets.get(&type_id::<E>()) {
+            Some(set) => set.live(),
+            None => 0,
+        }
+    }
+
+    /// Run the observers of `E` now, the ones for the whole world, in the order they were
+    /// added. Observers may trigger events in turn; those run before this call returns.
+    pub fn trigger<E>(&mut self, event: E) {
+        let on = On { event, target: None, origin: None, propagate: core::Cell::new(true) };
+        self.run_observers(&on);
+    }
+
+    /// Run the observers of `E` on `entity` now, and then the ones for the whole world.
+    pub fn trigger_on<E>(&mut self, entity: Entity, event: E) {
+        let on = On { event, target: Some(entity), origin: Some(entity), propagate: core::Cell::new(true) };
+        self.run_observers(&on);
+    }
+
+    /// Trigger `event` on `entity`, then on the entity its `R` names, and so on up the
+    /// chain (a child's parent, for [ChildOf]), until an observer calls
+    /// [On::stop_propagation] or the chain ends: Bevy's propagating entity events. At each
+    /// step the entity's own observers run, then the world's, with [On::target] the entity
+    /// reached and [On::origin] the first.
+    pub fn trigger_propagating<E, R: Relationship>(&mut self, entity: Entity, event: E) {
+        let mut on = On { event, target: Some(entity), origin: Some(entity), propagate: core::Cell::new(true) };
+        let mut steps = 0usize;
+        loop {
+            self.run_observers(&on);
+            if !on.propagate.get() {
+                break;
+            }
+            let at = on.target.unwrap();
+            match self.target::<R>(at) {
+                Some(next) if next != at && steps <= self.len() => on.target = Some(next),
+                _ => break,
+            }
+            steps += 1;
+        }
+    }
+
+    /// Trigger `event` at the next [World::apply_deferred]: from inside a query.
+    pub fn defer_trigger<E>(&mut self, event: E) {
+        let mut event = Some(event);
+        self.defer_change(|w: &mut World| {
+            if let Some(event) = event.take() {
+                w.trigger(event);
+            }
+        });
+    }
+
+    /// Trigger `event` on `entity` at the next [World::apply_deferred], if it is still
+    /// alive then.
+    pub fn defer_trigger_on<E>(&mut self, entity: Entity, event: E) {
+        let mut event = Some(event);
+        self.defer_change(|w: &mut World| {
+            if let Some(event) = event.take() {
+                if w.is_alive(entity) {
+                    w.trigger_on(entity, event);
+                }
+            }
+        });
+    }
+
+    /// Whether the conditions of an observer let it run.
+    fn observer_allowed<E>(&mut self, watch: *Watch<E>) -> bool {
+        let conditions = unchecked { &(&*watch).conditions } as *Vec<Condition>;
+        let mut i = 0usize;
+        while i < unchecked { (&*conditions).len() } {
+            let condition = unchecked { &(&*conditions)[i] } as *Condition;
+            if !unchecked { (*condition)(self) } {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn run_list<E>(&mut self, list: *Vec<Watch<E>>, on: &On<E>) {
+        let mut i = 0;
+        loop {
+            let watches = unchecked { &mut *list };
+            if i >= watches.len() {
+                break;
+            }
+            let w = &watches[i] as *Watch<E>;
+            i += 1;
+            if !unchecked { (&*w).alive } {
+                continue;
+            }
+            if !unchecked { (&*w).conditions.is_empty() } && !self.observer_allowed(w) {
+                continue;
+            }
+            let run = unchecked { &(&*w).run } as *Observer<E>;
+            unchecked {
+                (*run)(self, on);
+            }
+        }
+    }
+
+    fn run_observers<E>(&mut self, on: &On<E>) {
+        let set = match self.watchers.sets.get_mut(&type_id::<E>()) {
+            Some(set) => set.set() as *Observers<E>,
+            None => return,
+        };
+        self.watchers.depth += 1;
+        let checked = self.checked;
+        self.checked = None;
+        defer {
+            self.checked = checked;
+        }
+        // the entity's own first, then the world's
+        if let Some(target) = on.target {
+            let observers = unchecked { &mut *set };
+            if let Some(list) = observers.targeted.get_mut(&target.to_bits()) {
+                self.run_list(list as *Vec<Watch<E>>, on);
+            }
+        }
+        let observers = unchecked { &mut *set };
+        self.run_list(&mut observers.global as *Vec<Watch<E>>, on);
+        self.watchers.depth -= 1;
+        if self.watchers.depth == 0 {
+            for s in self.watchers.sets.values_mut() {
+                s.sweep();
+            }
+        }
+    }
+
+    /// Stop the observers of `entity`, which is being despawned.
+    fn forget_observers(&mut self, entity: Entity) {
+        let i = entity.index() as usize;
+        if i >= self.watchers.watched.len() || self.watchers.watched[i] == 0 {
+            return;
+        }
+        self.watchers.watched[i] = 0;
+        let depth = self.watchers.depth;
+        for s in self.watchers.sets.values_mut() {
+            s.forget(entity);
+            if depth == 0 {
+                s.sweep();
+            }
+        }
+    }
+
+    /// Trigger [Despawned] on `entity`, when anything observes it.
+    fn trigger_despawned(&mut self, entity: Entity) {
+        if self.watchers.despawn_observed {
+            self.trigger_on(entity, Despawned {});
+        }
+    }
+
+    // Lifecycle observers.
+
+    /// Have the hook of `C`'s phase `phase` trigger `E` on the entity, once.
+    fn bridge<C, E>(&mut self, phase: u32, make: || -> E) {
+        let key = (type_id::<C>(), phase);
+        if self.watchers.bridged.contains(&key) {
+            return;
+        }
+        self.watchers.bridged.push(key);
+        self.add_hook::<C>(phase, |w: &mut World, e: Entity| {
+            w.trigger_on(e, make());
+        });
+    }
+
+    /// Run `observer` when an entity gets its first `C`, after it has it: an observer of
+    /// [OnAdd]. Once this is called for `C`, [World::observe_entity] with `OnAdd<C>` hears
+    /// it as well.
+    pub fn observe_add<C>(&mut self, observer: Observer<OnAdd<C>>) -> ObserverId {
+        self.bridge::<C, OnAdd<C>>(HOOK_ADD, || OnAdd::<C> {});
+        self.observe(observer)
+    }
+
+    /// Run `observer` each time an entity is given a `C`: an observer of [OnInsert].
+    pub fn observe_insert<C>(&mut self, observer: Observer<OnInsert<C>>) -> ObserverId {
+        self.bridge::<C, OnInsert<C>>(HOOK_INSERT, || OnInsert::<C> {});
+        self.observe(observer)
+    }
+
+    /// Run `observer` before an entity's `C` is replaced or removed, while it still has the
+    /// old one: an observer of [OnReplace].
+    pub fn observe_replace<C>(&mut self, observer: Observer<OnReplace<C>>) -> ObserverId {
+        self.bridge::<C, OnReplace<C>>(HOOK_REPLACE, || OnReplace::<C> {});
+        self.observe(observer)
+    }
+
+    /// Run `observer` before an entity loses its `C`, by [World::remove] or by being
+    /// despawned: an observer of [OnRemove].
+    pub fn observe_remove<C>(&mut self, observer: Observer<OnRemove<C>>) -> ObserverId {
+        self.bridge::<C, OnRemove<C>>(HOOK_REMOVE, || OnRemove::<C> {});
+        self.observe(observer)
+    }
+
+    // Hooks.
+
+    fn hooks_of(&mut self, id: u64) -> &mut Hooks {
+        if !self.watchers.hooks.contains_key(&id) {
+            self.watchers.hooks.insert(id, Box::new(Hooks { add: Vec::new(), insert: Vec::new(), replace: Vec::new(), remove: Vec::new(), despawn: Vec::new() }));
+        }
+        let hooks = self.watchers.hooks.get_mut(&id).unwrap();
+        unchecked { &mut *(&mut **hooks as *Hooks) }
+    }
+
+    /// Run `hook` when an entity that had no `C` gets one, after it has it: Bevy's
+    /// `on_add`. Hooks may inspect the component and act on unrelated entities.
+    pub fn on_add<C>(&mut self, hook: Hook) {
+        self.add_hook::<C>(HOOK_ADD, hook);
+    }
+
+    /// Run `hook` each time an entity is given a `C`, new or in place of the one it had,
+    /// after it has it: Bevy's `on_insert`.
+    pub fn on_insert<C>(&mut self, hook: Hook) {
+        self.add_hook::<C>(HOOK_INSERT, hook);
+    }
+
+    /// Run `hook` before an entity's `C` is replaced by a new one or taken away, while it
+    /// still has the old one: Bevy's `on_replace`.
+    pub fn on_replace<C>(&mut self, hook: Hook) {
+        self.add_hook::<C>(HOOK_REPLACE, hook);
+    }
+
+    /// Run `hook` when an entity loses its `C`, by [World::remove] or by being despawned,
+    /// while it still has it: Bevy's `on_remove`.
+    pub fn on_remove<C>(&mut self, hook: Hook) {
+        self.add_hook::<C>(HOOK_REMOVE, hook);
+    }
+
+    /// Run `hook` when an entity with a `C` is despawned, before the replace and remove
+    /// hooks: Bevy's `on_despawn`.
+    pub fn on_despawn<C>(&mut self, hook: Hook) {
+        self.add_hook::<C>(HOOK_DESPAWN, hook);
+    }
+
+    fn add_hook<C>(&mut self, which: u32, hook: Hook) {
+        let column = self.column::<C>();
+        let flags = self.columns[column as usize].flags();
+        self.columns[column as usize].set_flags(flags | HOOKED);
+        self.register_hook(type_id::<C>(), which, hook);
+    }
+
+    fn register_hook(&mut self, kind: u64, which: u32, hook: Hook) {
+        if self.watchers.hook_depth != 0 {
+            self.watchers.pending_hooks.push((kind, which, hook));
+            return;
+        }
+        self.install_hook(kind, which, hook);
+    }
+
+    fn install_hook(&mut self, kind: u64, which: u32, hook: Hook) {
+        let hooks = self.hooks_of(kind);
+        match which {
+            HOOK_ADD => hooks.add.push(hook),
+            HOOK_INSERT => hooks.insert.push(hook),
+            HOOK_REPLACE => hooks.replace.push(hook),
+            HOOK_DESPAWN => hooks.despawn.push(hook),
+            _ => hooks.remove.push(hook),
+        }
+    }
+
+    fn run_hooks(&mut self, kind: u64, which: u32, entity: Entity) {
+        let hooks = match self.watchers.hooks.get_mut(&kind) {
+            Some(h) => &mut **h as *Hooks,
+            None => return,
+        };
+        let hooks = unchecked { &*hooks };
+        let list = match which {
+            HOOK_ADD => &hooks.add,
+            HOOK_INSERT => &hooks.insert,
+            HOOK_REPLACE => &hooks.replace,
+            HOOK_DESPAWN => &hooks.despawn,
+            _ => &hooks.remove,
+        };
+        if list.is_empty() {
+            return;
+        }
+        self.watchers.hook_depth += 1;
+        // hooks answer to no system's declared access
+        let checked = self.checked;
+        self.checked = None;
+        for hook in &list.as_slice() {
+            hook(self, entity);
+        }
+        self.checked = checked;
+        self.watchers.hook_depth -= 1;
+        if self.watchers.hook_depth == 0 && !self.watchers.pending_hooks.is_empty() {
+            let pending = core::replace(&mut self.watchers.pending_hooks, Vec::new());
+            for (id, phase, hook) in pending.into_iter() {
+                self.install_hook(id, phase, hook);
+            }
+        }
+    }
+
+    /// The despawn, replace and remove hooks of every component `entity` has, before it is
+    /// despawned.
+    fn run_despawn_hooks(&mut self, entity: Entity) {
+        if self.watchers.hooks.is_empty() {
+            return;
+        }
+        let mut kinds: Vec<u64> = Vec::new();
+        for column in &self.entities.components[entity.index() as usize] {
+            let table = &self.columns[*column as usize];
+            if (table.flags() & HOOKED) != 0 {
+                kinds.push(table.type_id());
+            }
+        }
+        for kind in kinds.iter() {
+            if self.column_of(*kind).is_some_and(|column| self.columns[*column as usize].contains(entity.index())) {
+                self.run_hooks(*kind, HOOK_DESPAWN, entity);
+            }
+        }
+        for kind in kinds.iter() {
+            if self.column_of(*kind).is_some_and(|column| self.columns[*column as usize].contains(entity.index())) {
+                self.notify_remove(*kind, entity);
+            }
+        }
+    }
+
+    // Disabled entities.
+
+    /// Leave `entity` out of queries until [World::enable]: give it a [Disabled].
+    pub fn disable(&mut self, entity: Entity) {
+        if !self.has::<Disabled>(entity) {
+            self.insert(entity, Disabled {});
+        }
+    }
+
+    /// Let queries see `entity` again.
+    pub fn enable(&mut self, entity: Entity) {
+        self.remove::<Disabled>(entity);
+    }
+
+    /// Whether `entity` is left out of queries.
+    pub fn is_disabled(&self, entity: Entity) -> bool {
+        self.has::<Disabled>(entity)
+    }
+}

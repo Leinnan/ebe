@@ -1,0 +1,214 @@
+// The layout against taffy 0.14 (what Bevy lays its UI out with): `cases.json` holds trees
+// of CSS-like styles and the rectangles taffy gave each node, written by a small Rust
+// program that runs taffy on the same trees.
+
+use core::json;
+use ebegine::layout::{Display, Layout, NodeId, Size, Space, Style, Val};
+
+#[reflect]
+struct CaseNode {
+    style: String,
+    children: Vec<CaseNode>,
+    size: Option<Vec<f32>>,
+    text: Option<Vec<f32>>,
+}
+
+#[reflect]
+struct Case {
+    name: String,
+    viewport: Vec<f32>,
+    round: bool,
+    root: CaseNode,
+    expect: Vec<Vec<f32>>,
+}
+
+// Words of the given widths, wrapped greedily with no spaces, 20 high a line.
+fn text_size(words: &Vec<f32>, width: Option<f32>, height: Option<f32>, avail: Space) -> Size {
+    let wrap = match width {
+        Some(w) => w,
+        None => match avail {
+            Space::Definite(w) => w,
+            Space::MinContent => 0.0,
+            Space::MaxContent => f32::INFINITY,
+        },
+    };
+    let mut lines = 0;
+    let mut line: f32 = 0.0;
+    let mut widest: f32 = 0.0;
+    for k in 0..words.len() {
+        let w = words[k];
+        if lines == 0 {
+            lines = 1;
+            line = w;
+        } else if line + w <= wrap {
+            line += w;
+        } else {
+            widest = widest.max(line);
+            lines += 1;
+            line = w;
+        }
+    }
+    widest = widest.max(line);
+    Size::new(width.unwrap_or(widest), height.unwrap_or(lines as f32 * 20.0))
+}
+
+fn build(layout: &mut Layout, node: &CaseNode, ids: &mut Vec<NodeId>) -> NodeId {
+    let style = match Style::css(node.style.as_str()) {
+        Ok(s) => s,
+        Err(e) => panic("bad style `{}`: {}", node.style, e),
+    };
+    let id = match &node.size {
+        Some(s) => {
+            let w = s[0];
+            let h = s[1];
+            let fixed = |kw: Option<f32>, kh: Option<f32>, _aw: Space, _ah: Space| -> Size { Size::new(kw.unwrap_or(w), kh.unwrap_or(h)) };
+            layout.add_leaf(style, fixed)
+        }
+        None => match &node.text {
+            Some(words) => {
+                let words = words.clone();
+                let text = |kw: Option<f32>, kh: Option<f32>, aw: Space, _ah: Space| -> Size { text_size(&words, kw, kh, aw) };
+                layout.add_leaf(style, text)
+            }
+            None => layout.add(style),
+        },
+    };
+    ids.push(id);
+    for child in node.children.iter() {
+        let c = build(layout, child, ids);
+        layout.add_child(id, c);
+    }
+    id
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.02
+}
+
+#[test]
+fn the_layout_matches_taffy() {
+    let cases: Vec<Case> = json::from_str(include_str("cases.json")).unwrap();
+    let mut failures = 0;
+    assert(cases.len() == 79, "{} cases", cases.len());
+    for case in cases.iter() {
+        let mut layout = Layout::new();
+        layout.set_rounding(case.round);
+        let mut ids: Vec<NodeId> = Vec::new();
+        let root = build(&mut layout, &case.root, &mut ids);
+        layout.compute(root, case.viewport[0], case.viewport[1]);
+        let mut wrong = String::new();
+        for k in 0..ids.len() {
+            let r = layout.local_rect(ids[k]);
+            let e = &case.expect[k];
+            if !(near(r.x, e[0]) && near(r.y, e[1]) && near(r.width, e[2]) && near(r.height, e[3])) {
+                wrong.push_str(format("\n    node {}: got [{}, {}, {}, {}], taffy [{}, {}, {}, {}]", k, r.x, r.y, r.width, r.height, e[0], e[1], e[2], e[3]).as_str());
+            }
+        }
+        if wrong.len() > 0 {
+            failures += 1;
+            println("{}:{}", case.name, wrong);
+        }
+    }
+    assert(failures == 0, "{} of {} cases differ from taffy", failures, cases.len());
+}
+
+#[test]
+fn styles_read_from_css() {
+    let s = Style::css("width: 50%; height: 20vh; margin: 4px auto").unwrap();
+    assert(s.width == Val::Percent(50.0), "width");
+    assert(s.height == Val::Vh(20.0), "height");
+    assert(s.margin.top == Val::Px(4.0) && s.margin.left == Val::Auto, "margin");
+    assert(Style::css("width: wide").is_err(), "a bad value is refused");
+}
+
+fn panel_tree() -> (Layout, NodeId, NodeId, Vec<NodeId>) {
+    let mut layout = Layout::new();
+    let root = layout.add(Style::css("width: 100%; height: 100%; justify-content: center; align-items: center").unwrap());
+    let panel = layout.add(Style::css("width: 320px; flex-direction: column; padding: 12px; row-gap: 8px").unwrap());
+    layout.add_child(root, panel);
+    let mut buttons: Vec<NodeId> = Vec::new();
+    for _ in 0..3 {
+        let b = layout.add(Style::css("height: 40px").unwrap());
+        layout.add_child(panel, b);
+        buttons.push(b);
+    }
+    layout.compute(root, 1280.0, 720.0);
+    (layout, root, panel, buttons)
+}
+
+#[test]
+fn a_centred_panel_lands_on_the_screen() {
+    let (layout, root, panel, buttons) = panel_tree();
+    let r = layout.rect(panel);
+    assert(r.x == 480.0 && r.y == 280.0 && r.width == 320.0 && r.height == 160.0, "panel at {} {} {} {}", r.x, r.y, r.width, r.height);
+    let b = layout.rect(buttons[1]);
+    assert(b.x == 492.0 && b.y == 340.0 && b.width == 296.0, "second button");
+    let c = layout.content_rect(panel);
+    assert(c.x == 492.0 && c.width == 296.0, "content box");
+    assert(layout.pick(root, 500.0, 350.0) == Some(buttons[1]), "the button is picked");
+    assert(layout.pick(root, 485.0, 350.0) == Some(panel), "the padding is the panel's");
+    assert(layout.pick(root, 10.0, 10.0) == Some(root), "the root is under the rest");
+}
+
+#[test]
+fn hidden_nodes_take_no_room_and_are_not_picked() {
+    let (mut layout, root, panel, buttons) = panel_tree();
+    layout.style_mut(buttons[0]).display = Display::None;
+    layout.compute(root, 1280.0, 720.0);
+    assert(layout.is_hidden(buttons[0]), "hidden");
+    assert(layout.rect(buttons[1]).y == layout.rect(panel).y + 12.0, "the next button moves up");
+    let order = layout.paint_order(root);
+    assert(order.len() == 4, "a hidden node is not painted");
+}
+
+#[test]
+fn scrolling_moves_children_and_clips_them() {
+    let mut layout = Layout::new();
+    let root = layout.add(Style::css("width: 200px; height: 100px; flex-direction: column; overflow-y: scroll").unwrap());
+    let mut rows: Vec<NodeId> = Vec::new();
+    for _ in 0..5 {
+        let row = layout.add(Style::css("height: 50px; flex-shrink: 0").unwrap());
+        layout.add_child(root, row);
+        rows.push(row);
+    }
+    layout.compute(root, 800.0, 600.0);
+    assert(layout.max_scroll(root).1 == 150.0, "scrolls by what overflows");
+    layout.set_scroll(root, 0.0, 400.0);
+    assert(layout.scroll(root).1 == 150.0, "kept in range");
+    assert(layout.rect(rows[3]).y == 0.0, "the fourth row is at the top");
+    match layout.visible_rect(rows[0]) {
+        Some(_) => assert(false, "the first row is clipped away"),
+        None => {}
+    }
+    assert(layout.clip(rows[4]).unwrap().height == 100.0, "clipped to the padding box");
+}
+
+#[test]
+fn z_order_lifts_nodes() {
+    let mut layout = Layout::new();
+    let root = layout.add(Style::css("width: 100px; height: 100px").unwrap());
+    let a = layout.add(Style::css("position: absolute; width: 100px; height: 100px; z-index: 2").unwrap());
+    let b = layout.add(Style::css("position: absolute; width: 100px; height: 100px").unwrap());
+    let inner = layout.add(Style::css("width: 10px; height: 10px; global-z-index: 5").unwrap());
+    layout.add_child(root, a);
+    layout.add_child(root, b);
+    layout.add_child(b, inner);
+    layout.compute(root, 800.0, 600.0);
+    let order = layout.paint_order(root);
+    assert(order[order.len() - 1] == inner, "a global z-index is painted last");
+    assert(layout.pick(root, 50.0, 50.0) == Some(a), "z-index 2 is above its sibling");
+    assert(layout.pick(root, 5.0, 5.0) == Some(inner), "the lifted node is above everything");
+}
+
+#[test]
+fn removed_ids_are_not_reused() {
+    let mut layout = Layout::new();
+    let root = layout.add(Style::new());
+    let child = layout.add(Style::new());
+    layout.add_child(root, child);
+    layout.remove(child);
+    assert(!layout.contains(child), "removed");
+    let again = layout.add(Style::new());
+    assert(again != child && layout.contains(again), "a new generation");
+    assert(layout.children(root).len() == 0, "taken from its parent");
+}

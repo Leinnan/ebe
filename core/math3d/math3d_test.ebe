@@ -1,0 +1,319 @@
+// Tests of `core::math3d`: identities that must hold, values worked out by hand, and the
+// types on the vector unit against the plain ones.
+
+const EPS: f32 = 1e-5;
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4
+}
+
+fn v3_near(a: Vec3, b: Vec3) -> bool {
+    a.abs_diff_eq(b, 1e-4)
+}
+
+/// Whether two quaternions are the same rotation: `q` and `-q` are.
+fn same_rotation(a: Quat, b: Quat) -> bool {
+    a.abs_diff_eq(b, 1e-4) || a.abs_diff_eq(-b, 1e-4)
+}
+
+/// Rotations of every kind, for the round trips below.
+fn some_rotations() -> Vec<Quat> {
+    let mut out = Vec::new();
+    out.push(Quat::IDENTITY);
+    out.push(Quat::from_rotation_y(0.7));
+    out.push(Quat::from_rotation_x(-1.2));
+    out.push(Quat::from_axis_angle(Vec3::new(1.0, 2.0, -0.5).normalize(), 2.5));
+    out.push(Quat::from_euler(EulerRot::YXZ, 0.3, -0.4, 1.1));
+    out.push(Quat::from_rotation_z(3.0) * Quat::from_rotation_x(0.2));
+    out
+}
+
+#[test]
+fn vectors_do_what_glam_does() {
+    let a = Vec3::new(1.0, 2.0, 3.0);
+    let b = Vec3::new(-2.0, 0.5, 4.0);
+    assert_eq(a + b, Vec3::new(-1.0, 2.5, 7.0));
+    assert_eq(a * 2.0, 2.0 * a);
+    assert_eq(a.dot(b), 11.0);
+    assert_eq(Vec3::X.cross(Vec3::Y), Vec3::Z);
+    assert_eq(a.cross(b).dot(a), 0.0);
+    assert(near(Vec3::new(3.0, 4.0, 0.0).length(), 5.0));
+    assert(Vec3::new(0.0, 3.0, 4.0).normalize().is_normalized());
+    assert_eq(Vec3::ZERO.normalize_or_zero(), Vec3::ZERO);
+    assert(Vec3::ZERO.try_normalize().is_none());
+    assert_eq(a.lerp(b, 0.5), a.midpoint(b));
+    assert_eq(a.xz(), Vec2::new(1.0, 3.0));
+    assert_eq(a.with_y(0.0), Vec3::new(1.0, 0.0, 3.0));
+    assert_eq(a.extend(9.0).truncate(), a);
+    assert_eq(Vec3::new(1.0, -1.0, 0.0).reflect(Vec3::Y), Vec3::new(1.0, 1.0, 0.0));
+    assert(v3_near(Vec3::new(2.0, 2.0, 0.0).project_onto(Vec3::X), Vec3::new(2.0, 0.0, 0.0)));
+    assert(near(Vec3::X.angle_between(Vec3::Y), f32::PI / 2.0));
+    assert(near(Vec3::new(10.0, 0.0, 0.0).clamp_length_max(2.0).length(), 2.0));
+    assert_eq(Vec3::ZERO.move_towards(Vec3::new(10.0, 0.0, 0.0), 3.0), Vec3::new(3.0, 0.0, 0.0));
+    assert_eq(Vec3::new(-1.5, 2.5, 0.4).round(), Vec3::new(-2.0, 3.0, 0.0));
+    let mut sum = Vec3::ZERO;
+    sum += a;
+    sum -= b;
+    assert_eq(sum, a - b);
+    for v in [Vec3::X, Vec3::new(0.3, -0.8, 0.52).normalize(), Vec3::NEG_Z] {
+        let o = v.any_orthonormal_vector();
+        assert(near(o.dot(v), 0.0) && o.is_normalized());
+        let (p, q) = v.any_orthonormal_pair();
+        assert(near(p.dot(q), 0.0) && near(p.dot(v), 0.0) && q.is_normalized());
+    }
+
+    let p = Vec2::new(3.0, 4.0);
+    assert_eq(p.perp(), Vec2::new(-4.0, 3.0));
+    assert(near(p.length(), 5.0));
+    assert(near(Vec2::X.angle_to(Vec2::Y), f32::PI / 2.0));
+    assert(Vec2::from_angle(f32::PI / 2.0).rotate(Vec2::X).abs_diff_eq(Vec2::Y, EPS));
+    assert_eq(IVec2::new(-3, 7).div_euclid(IVec2::splat(2)), IVec2::new(-2, 3));
+    assert_eq(IVec2::new(-3, 7).as_vec2(), Vec2::new(-3.0, 7.0));
+    assert_eq(UVec2::new(4, 5).element_product(), 20);
+    assert_eq(a.as_dvec3().as_vec3(), a);
+    assert(DVec3::new(1e9, 0.0, 0.0).distance(DVec3::new(1e9 + 0.5, 0.0, 0.0)) == 0.5);
+}
+
+#[test]
+fn vec4_and_vec3a_agree_with_vec3() {
+    let a = Vec3::new(1.5, -2.0, 0.25);
+    let b = Vec3::new(4.0, 1.0, -3.0);
+    let (wa, wb) = (a.to_vec3a(), b.to_vec3a());
+    assert_eq((wa + wb).to_vec3(), a + b);
+    assert_eq((wa * wb).to_vec3(), a * b);
+    assert_eq((wa / wb).to_vec3(), a / b);
+    assert_eq(wa / wb, (a / b).to_vec3a());
+    assert_eq(wa.dot(wb), a.dot(b));
+    assert_eq(wa.cross(wb).to_vec3(), a.cross(b));
+    assert(near(wa.length(), a.length()));
+    assert(wa.normalize().to_vec3().abs_diff_eq(a.normalize(), EPS));
+    assert_eq(wa.min(wb).to_vec3(), a.min(b));
+    assert_eq((-wa).to_vec3(), -a);
+    let (x, y) = (a.extend(2.0), b.extend(-1.0));
+    assert_eq(x.dot(y), a.dot(b) - 2.0);
+    assert_eq((x + y).xyz(), a + b);
+    assert_eq(x.lerp(y, 0.25).xyz(), a.lerp(b, 0.25));
+    assert_eq(Vec4::new(1.5, -1.5, 2.5, -0.2).round(), Vec4::new(2.0, -2.0, 3.0, 0.0));
+    assert_eq(Vec4::from_f32x4(x.to_f32x4()), x);
+    assert_eq((size_of::<Vec3>(), size_of::<Vec3A>(), align_of::<Vec4>(), align_of::<Mat4>()), (12, 16, 16, 16));
+}
+
+#[test]
+fn quaternions_rotate_and_round_trip() {
+    let q = Quat::from_rotation_y(f32::PI / 2.0);
+    assert(v3_near(q * Vec3::X, Vec3::NEG_Z));
+    assert(v3_near(Quat::from_rotation_x(f32::PI / 2.0) * Vec3::Y, Vec3::Z));
+    assert(v3_near(Quat::from_rotation_z(f32::PI / 2.0) * Vec3::X, Vec3::Y));
+    let rotations = some_rotations();
+    for r in rotations.iter() {
+        let r = *r;
+        assert(r.is_normalized());
+        let v = Vec3::new(0.3, -1.7, 2.2);
+        assert(v3_near(r.inverse() * (r * v), v));
+        assert(v3_near(Mat3::from_quat(r) * v, r * v));
+        assert(same_rotation(Quat::from_mat3(Mat3::from_quat(r)), r));
+        let (axis, angle) = r.to_axis_angle();
+        assert(same_rotation(Quat::from_axis_angle(axis, angle), r));
+        assert(same_rotation(r.slerp(Quat::IDENTITY, 0.0), r));
+        assert(same_rotation(r.slerp(Quat::IDENTITY, 1.0), Quat::IDENTITY));
+    }
+    let half = Quat::IDENTITY.slerp(Quat::from_rotation_y(1.0), 0.5);
+    assert(same_rotation(half, Quat::from_rotation_y(0.5)));
+    assert(near(Quat::from_rotation_y(0.5).angle_between(Quat::from_rotation_y(-0.25)), 0.75));
+    let arc = Quat::from_rotation_arc(Vec3::X, Vec3::Z);
+    assert(v3_near(arc * Vec3::X, Vec3::Z));
+    let flip = Quat::from_rotation_arc(Vec3::Y, Vec3::NEG_Y);
+    assert(v3_near(flip * Vec3::Y, Vec3::NEG_Y));
+    assert(Quat::from_scaled_axis(Vec3::new(0.0, 0.5, 0.0)).abs_diff_eq(Quat::from_rotation_y(0.5), EPS));
+}
+
+#[test]
+fn euler_angles_round_trip_in_every_order() {
+    let orders = [EulerRot::XYZ, EulerRot::XZY, EulerRot::YXZ, EulerRot::YZX, EulerRot::ZXY, EulerRot::ZYX];
+    for order in orders {
+        let q = Quat::from_euler(order, 0.4, -0.7, 1.3);
+        let (a, b, c) = q.to_euler(order);
+        assert(near(a, 0.4) && near(b, -0.7) && near(c, 1.3));
+    }
+    let yxz = Quat::from_euler(EulerRot::YXZ, 0.3, 0.2, 0.1);
+    let by_hand = Quat::from_rotation_y(0.3) * Quat::from_rotation_x(0.2) * Quat::from_rotation_z(0.1);
+    assert(yxz.abs_diff_eq(by_hand, EPS));
+}
+
+#[test]
+fn matrices_invert_and_compose() {
+    let m = Mat4::from_scale_rotation_translation(Vec3::new(2.0, 0.5, 1.5), Quat::from_euler(EulerRot::YXZ, 0.3, -0.2, 0.9), Vec3::new(4.0, -1.0, 7.0));
+    assert((m * m.inverse()).abs_diff_eq(Mat4::IDENTITY, 1e-4));
+    assert((m.inverse() * m).abs_diff_eq(Mat4::IDENTITY, 1e-4));
+    assert(near(m.determinant(), 1.5));
+    let (s, r, t) = m.to_scale_rotation_translation();
+    assert(v3_near(s, Vec3::new(2.0, 0.5, 1.5)) && v3_near(t, Vec3::new(4.0, -1.0, 7.0)));
+    assert(same_rotation(r, Quat::from_euler(EulerRot::YXZ, 0.3, -0.2, 0.9)));
+    let p = Vec3::new(1.0, 2.0, 3.0);
+    let expected = Quat::from_euler(EulerRot::YXZ, 0.3, -0.2, 0.9) * (p * Vec3::new(2.0, 0.5, 1.5)) + Vec3::new(4.0, -1.0, 7.0);
+    assert(v3_near(m.transform_point3(p), expected));
+    assert(v3_near(m.inverse().transform_point3(m.transform_point3(p)), p));
+    assert_eq(Mat4::from_translation(p).transform_vector3(Vec3::X), Vec3::X);
+    assert_eq(m.transpose().transpose(), m);
+    assert_eq(Mat4::from_cols_array(m.to_cols_array()), m);
+
+    let n = Mat3::from_rotation_y(0.8) * Mat3::from_diagonal(Vec3::new(1.0, 2.0, 3.0));
+    assert((n * n.inverse()).abs_diff_eq(Mat3::IDENTITY, 1e-5));
+    assert(near(n.determinant(), 6.0));
+    assert(Mat3::from_rotation_y(0.8).abs_diff_eq(Mat3::from_quat(Quat::from_rotation_y(0.8)), EPS));
+    assert(Mat3::from_rotation_x(0.8).abs_diff_eq(Mat3::from_quat(Quat::from_rotation_x(0.8)), EPS));
+    assert(Mat3::from_rotation_z(0.8).abs_diff_eq(Mat3::from_quat(Quat::from_rotation_z(0.8)), EPS));
+
+    let a = Affine3A::from_scale_rotation_translation(Vec3::new(2.0, 1.0, 1.0), Quat::from_rotation_z(0.5), Vec3::new(0.0, 3.0, 0.0));
+    assert(v3_near(a.transform_point3(p), a.to_mat4().transform_point3(p)));
+    assert(v3_near(a.inverse().transform_point3(a.transform_point3(p)), p));
+    assert((a * a.inverse()).abs_diff_eq(Affine3A::IDENTITY, 1e-4));
+}
+
+#[test]
+fn views_and_projections_put_points_where_expected() {
+    let eye = Vec3::new(0.0, 2.0, 10.0);
+    let view = Mat4::look_at_rh(eye, Vec3::new(0.0, 2.0, 0.0), Vec3::Y);
+    // the point looked at is straight ahead, down -Z of the view
+    assert(v3_near(view.transform_point3(Vec3::new(0.0, 2.0, 0.0)), Vec3::new(0.0, 0.0, -10.0)));
+    assert(v3_near(view.transform_point3(Vec3::new(1.0, 2.0, 10.0)), Vec3::new(1.0, 0.0, 0.0)));
+    let rot = Quat::look_at_rh(eye, Vec3::new(0.0, 2.0, 0.0), Vec3::Y);
+    assert(Mat3::from_quat(rot).abs_diff_eq(Mat3::from_mat4(view), 1e-4));
+    let proj = Mat4::perspective_rh_gl(f32::PI / 2.0, 1.0, 1.0, 100.0);
+    assert(near(proj.project_point3(Vec3::new(0.0, 0.0, -1.0)).z, -1.0));
+    assert(near(proj.project_point3(Vec3::new(0.0, 0.0, -100.0)).z, 1.0));
+    assert(near(proj.project_point3(Vec3::new(5.0, 0.0, -5.0)).x, 1.0));
+    let proj01 = Mat4::perspective_rh(f32::PI / 2.0, 1.0, 1.0, 100.0);
+    assert(near(proj01.project_point3(Vec3::new(0.0, 0.0, -1.0)).z, 0.0));
+    assert(near(proj01.project_point3(Vec3::new(0.0, 0.0, -100.0)).z, 1.0));
+    let ortho = Mat4::orthographic_rh_gl(-2.0, 2.0, -1.0, 1.0, 0.1, 10.0);
+    assert(v3_near(ortho.project_point3(Vec3::new(2.0, 1.0, -10.0)), Vec3::new(1.0, 1.0, 1.0)));
+
+    let frustum = Frustum::from_view_proj_gl(proj * view);
+    assert(frustum.contains_point(Vec3::new(0.0, 2.0, 0.0)));
+    assert(!frustum.contains_point(Vec3::new(0.0, 2.0, 20.0)));
+    assert(frustum.intersects_aabb(Aabb3::from_center_half_size(Vec3::new(0.0, 2.0, -50.0), Vec3::ONE)));
+    assert(!frustum.intersects_sphere(Vec3::new(500.0, 2.0, 0.0), 1.0));
+}
+
+#[test]
+fn transforms_follow_bevy() {
+    let mut t = Transform::from_xyz(1.0, 2.0, 3.0);
+    assert(v3_near(t.forward(), Vec3::NEG_Z));
+    t.rotate_y(f32::PI / 2.0);
+    assert(v3_near(t.forward(), Vec3::NEG_X));
+    assert(v3_near(t.right(), Vec3::NEG_Z));
+    let aimed = Transform::from_xyz(0.0, 0.0, 0.0).looking_at(Vec3::new(5.0, 0.0, 0.0), Vec3::Y);
+    assert(v3_near(aimed.forward(), Vec3::X) && v3_near(aimed.up(), Vec3::Y));
+    let parent = Transform { translation: Vec3::new(0.0, 1.0, 0.0), rotation: Quat::from_rotation_y(0.4), scale: Vec3::splat(2.0) };
+    let child = Transform::from_xyz(1.0, 0.0, 0.0).with_rotation(Quat::from_rotation_x(0.3));
+    let p = Vec3::new(0.5, -0.5, 2.0);
+    let world = parent * child;
+    assert(v3_near(world * p, parent * (child * p)));
+    assert(v3_near(world.to_matrix().transform_point3(p), world * p));
+    let back = Transform::from_matrix(world.to_matrix());
+    assert(v3_near(back.translation, world.translation) && same_rotation(back.rotation, world.rotation));
+    let mut orbit = Transform::from_xyz(2.0, 0.0, 0.0);
+    orbit.rotate_around(Vec3::ZERO, Quat::from_rotation_y(f32::PI));
+    assert(v3_near(orbit.translation, Vec3::new(-2.0, 0.0, 0.0)));
+    assert_eq(Transform::default(), Transform::IDENTITY);
+}
+
+#[test]
+fn rays_boxes_and_planes() {
+    let ray = Ray3::new(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y);
+    let ground = Plane::from_point_normal(Vec3::ZERO, Vec3::Y);
+    assert_eq(ray.intersect_plane(ground), Some(5.0));
+    assert(Ray3::new(Vec3::ZERO, Vec3::Y).intersect_plane(Plane::from_point_normal(Vec3::new(0.0, -1.0, 0.0), Vec3::Y)).is_none());
+    let b = Aabb3::new(Vec3::new(1.0, 1.0, 1.0), Vec3::new(-1.0, 0.0, -1.0));
+    assert_eq(ray.intersect_aabb(b), Some(4.0));
+    assert_eq(Ray3::new(Vec3::ZERO, Vec3::X).intersect_aabb(b), Some(0.0));
+    assert_eq(Ray3::new(Vec3::new(-5.0, 0.5, 0.0), Vec3::X).intersect_aabb(b), Some(4.0));
+    assert(Ray3::new(Vec3::new(-5.0, 2.0, 0.0), Vec3::X).intersect_aabb(b).is_none());
+    assert(Ray3::new(Vec3::new(5.0, 5.0, 0.0), Vec3::Y).intersect_aabb(b).is_none());
+    let hit = ray.intersect_sphere(Vec3::ZERO, 2.0).unwrap();
+    assert(near(hit, 3.0));
+    assert(b.contains_point(Vec3::new(0.5, 0.5, 0.5)) && !b.contains_point(Vec3::new(0.0, 2.0, 0.0)));
+    assert(b.intersects(Aabb3::from_center_half_size(Vec3::new(1.5, 0.5, 0.0), Vec3::splat(0.6))));
+    let spun = b.transformed(Mat4::from_rotation_y(f32::PI / 4.0));
+    assert(near(spun.max.x, 2.0f32.sqrt()));
+    let points = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(-2.0, 3.0, 1.0), Vec3::new(0.0, -1.0, 4.0)];
+    let around = Aabb3::from_points(points.as_slice()).unwrap();
+    assert_eq((around.min, around.max), (Vec3::new(-2.0, -1.0, 0.0), Vec3::new(1.0, 3.0, 4.0)));
+    assert(near(Plane::from_points(Vec3::ZERO, Vec3::X, Vec3::NEG_Z).signed_distance(Vec3::new(0.0, 3.0, 0.0)), 3.0));
+}
+
+fn v2_near(a: Vec2, b: Vec2) -> bool {
+    a.abs_diff_eq(b, 1e-4)
+}
+
+#[test]
+fn a_rot2_turns_counterclockwise_and_composes() {
+    let quarter = Rot2::degrees(90.0);
+    assert(v2_near(quarter * Vec2::X, Vec2::Y));
+    assert(v2_near(Rot2::FRAC_PI_2 * Vec2::Y, Vec2::NEG_X));
+    let three_quarters = quarter * quarter * quarter;
+    assert(v2_near(three_quarters * Vec2::X, Vec2::NEG_Y));
+    assert(near(three_quarters.as_degrees(), -90.0));
+    assert(near(Rot2::turn_fraction(0.25).as_radians(), 1.5707964));
+    assert(near(quarter.inverse().as_degrees(), -90.0));
+    assert(near(Rot2::IDENTITY.angle_to(Rot2::degrees(-30.0)).to_degrees(), -30.0));
+    assert(near(Rot2::degrees(170.0).angle_to(Rot2::degrees(-170.0)).to_degrees(), 20.0));
+    // halfway along the shorter arc
+    assert(near(Rot2::degrees(170.0).slerp(Rot2::degrees(-170.0), 0.5).as_degrees().abs(), 180.0));
+    assert(near(Rot2::IDENTITY.nlerp(quarter, 0.5).as_degrees(), 45.0));
+    assert(near(Rot2::from_direction(Vec2::new(0.0, -3.0)).as_degrees(), -90.0));
+    let drifted = Rot2::from_sin_cos(0.0, 1.01);
+    assert(!drifted.is_normalized() && drifted.normalize().is_normalized());
+    assert(Rot2::degrees(37.0).to_mat2().abs_diff_eq(Mat2::from_angle(37.0f32.to_radians()), 1e-6));
+}
+
+#[test]
+fn a_mat2_inverts_transposes_and_multiplies() {
+    let m = Mat2::from_cols(Vec2::new(2.0, 1.0), Vec2::new(-1.0, 3.0));
+    assert(near(m.determinant(), 7.0));
+    assert((m * m.inverse()).abs_diff_eq(Mat2::IDENTITY, 1e-6));
+    assert(v2_near(m * Vec2::new(1.0, 1.0), Vec2::new(1.0, 4.0)));
+    assert(v2_near(m.row(0), Vec2::new(2.0, -1.0)));
+    assert(m.transpose().transpose().abs_diff_eq(m, 0.0));
+    assert_eq(Mat2::from_cols_array(m.to_cols_array()).to_cols_array(), [2.0f32, 1.0, -1.0, 3.0]);
+    let scaled = Mat2::from_scale_angle(Vec2::new(2.0, 3.0), 1.5707964);
+    assert(v2_near(scaled * Vec2::X, Vec2::new(0.0, 2.0)));
+    assert(v2_near(scaled * Vec2::Y, Vec2::new(-3.0, 0.0)));
+    assert(v2_near((Mat2::from_diagonal(Vec2::new(2.0, 4.0)) * 0.5) * Vec2::ONE, Vec2::new(1.0, 2.0)));
+}
+
+#[test]
+fn an_affine2_places_points_and_undoes_itself() {
+    let sprite = Affine2::from_scale_angle_translation(Vec2::new(2.0, 2.0), 1.5707964, Vec2::new(10.0, 5.0));
+    assert(v2_near(sprite.transform_point2(Vec2::X), Vec2::new(10.0, 7.0)));
+    assert(v2_near(sprite.transform_vector2(Vec2::X), Vec2::new(0.0, 2.0)));
+    assert((sprite * sprite.inverse()).abs_diff_eq(Affine2::IDENTITY, 1e-5));
+    let parent = Affine2::from_translation(Vec2::new(100.0, 0.0));
+    let world = parent * sprite;
+    assert(v2_near(world.transform_point2(Vec2::ZERO), Vec2::new(110.0, 5.0)));
+    assert(v2_near(Affine2::from_angle_translation(0.0, Vec2::ONE).transform_point2(Vec2::ONE), Vec2::new(2.0, 2.0)));
+    assert_eq(Affine2::from_scale(Vec2::new(3.0, 4.0)).to_cols_array(), [3.0f32, 0.0, 0.0, 4.0, 0.0, 0.0]);
+}
+
+#[test]
+fn an_aabb2_meets_points_circles_and_other_boxes() {
+    let a = Aabb2::new(Vec2::new(4.0, 4.0), Vec2::ZERO);
+    assert(v2_near(a.min, Vec2::ZERO) && v2_near(a.center(), Vec2::new(2.0, 2.0)));
+    assert(near(a.area(), 16.0));
+    assert(a.contains_point(Vec2::new(4.0, 0.0)) && !a.contains_point(Vec2::new(4.1, 0.0)));
+    let b = Aabb2::from_center_half_size(Vec2::new(5.0, 2.0), Vec2::new(2.0, 1.0));
+    assert(a.intersects(b));
+    let both = a.intersection(b).unwrap();
+    assert(v2_near(both.min, Vec2::new(3.0, 1.0)) && v2_near(both.max, Vec2::new(4.0, 3.0)));
+    assert(a.intersection(Aabb2::new(Vec2::new(5.0, 5.0), Vec2::new(6.0, 6.0))).is_none());
+    assert(a.union(b).contains(a) && a.union(b).contains(b));
+    assert(a.intersects_circle(Vec2::new(5.0, 2.0), 1.0) && !a.intersects_circle(Vec2::new(5.0, 5.0), 1.0));
+    assert(v2_near(a.closest_point(Vec2::new(-3.0, 2.0)), Vec2::new(0.0, 2.0)));
+    let points = [Vec2::new(1.0, -1.0), Vec2::new(-2.0, 3.0)];
+    let around = Aabb2::from_points(points.as_slice()).unwrap();
+    assert(v2_near(around.size(), Vec2::new(3.0, 4.0)));
+    let turned = Aabb2::from_center_half_size(Vec2::ZERO, Vec2::new(2.0, 1.0)).transformed(Affine2::from_angle(1.5707964));
+    assert(v2_near(turned.half_size(), Vec2::new(1.0, 2.0)));
+    assert(v2_near(a.expand(1.0).size(), Vec2::new(6.0, 6.0)));
+}

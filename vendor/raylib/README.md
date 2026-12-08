@@ -53,6 +53,62 @@ fn main() {
   raymath's conventions, and a test checks them against raymath. `Color` has `hex`,
   `from_hsv`, `lerp`, `with_alpha` and the named colours (`Color::ray_white()`).
 
+## Skeletal animation
+
+`load_model_animations(path)` reads a glTF, IQM or M3D file's clips into a `Vec<ModelAnimation>`
+(each with `name()` and `frame_count()`), freed with `unload_model_animations`.
+`update_model_animation(model, clip, frame)` poses and skins a model as raylib does, and
+`update_model_animation_blend(model, a, frame_a, b, frame_b, blend)` mixes two clips.
+
+The skeleton is read through the model: `bone_count()`, `bone_name(i)`, `bone_parent(i)`,
+`find_bone(name)` and `bind_pose(i)`. The current pose can be written from Ebe for procedural
+animation and inverse kinematics: `local_pose()` gives each bone relative to its parent,
+`set_local_pose(pose)` puts the pose back and recomputes the bone matrices in Ebe, and
+`set_pose_from_animation(clip, frame)` starts from a clip. raylib's default shader skins on the
+CPU, which `model.skin_on_cpu()` does after a pose written in Ebe; a shader with
+`vertexBoneIndices`, `vertexBoneWeights` and `uniform mat4 boneMatrices[N]` skins on the GPU,
+and `draw_model` hands it the matrices. `examples/skinned` shows both.
+
+## Meshes, instancing and render targets
+
+* **Changing meshes.** `mesh.vertex_data()`, `normal_data()`, `color_data()`, `index_data()`
+  and the rest view a mesh's own buffers for writing; `update_mesh_buffer_f32(mesh,
+  MESH_BUFFER_POSITIONS, data, first)`, `update_mesh_buffer` (bytes) and
+  `update_mesh_indices` send them to the GPU into the room the mesh was uploaded with.
+  `gen_mesh_tangents(&mut mesh)` computes tangents for normal maps. Indices are 16 bits as in
+  raylib, so an indexed mesh reaches vertex 65,535 at most.
+* **Instancing.** `draw_mesh_instanced(mesh, material, transforms)` draws a copy for each
+  matrix in one draw call; the shader reads them as `in mat4 instanceTransform`.
+  `load_mesh_attribute(mesh, location, components, data, dynamic)` adds a vertex buffer of the
+  program's own and `load_mesh_instance_attribute` one with a value for each copy (as a colour),
+  fed to `layout(location = 13)` and up. `examples/instancing` draws 4,096 cubes this way.
+* **Textures and targets.** `load_texture_cubemap(image, layout)` for skies and reflections;
+  `load_render_texture_depth(w, h)`, a depth-only render texture whose `depth` a shader samples,
+  as for a shadow map (with `current_view_matrix() * current_projection_matrix()` for the light's
+  matrix); `load_render_texture_mrt(w, h, formats)` with `begin_texture_mode_mrt`, which fills up
+  to four colour textures from one draw.
+
+## Gamepads and audio
+
+* **Gamepads.** `gamepad_axis_count(pad)`, `set_gamepad_mappings(text)` (SDL's
+  `gamecontrollerdb.txt` format) and `set_gamepad_vibration(pad, left, right, seconds)`. Rumble
+  works in the browser only: raylib's desktop backend, GLFW, has none.
+* **Voices and panning.** `load_sound_alias(sound)` is another voice of a sound sharing its
+  samples, for an effect that plays several times at once; free it with `unload_sound_alias`.
+  `set_sound_pan`, `set_music_pan` and `set_audio_stream_pan` take -1.0 (left) to 1.0 (right).
+* **From memory.** `load_wave_from_memory(".wav", bytes)` (then `load_sound_from_wave`) and
+  `load_music_stream_from_memory(".ogg", bytes)` read files out of an archive; the music keeps a
+  copy of the bytes, freed by `unload_music_stream`.
+* **Files from an archive.** `set_file_source(read)` sends every file raylib loads (images,
+  textures, models and the buffers and textures of glTF files, fonts, waves and sounds,
+  shaders) through `read(path) -> Option<Vec<u8>>` first, falling back to the disk when it
+  gives `None`; with `core::zip::Archive` in a `static`, a game's assets load from one file.
+  `clear_file_source` goes back to the disk. Music streams read their own files.
+* **Streams.** `load_audio_stream(rate, bits, channels)` plays samples the program makes:
+  feed it with `update_audio_stream_f32` or `update_audio_stream_i16` while
+  `is_audio_stream_processed(stream)`, and control it with `play_audio_stream`,
+  `stop_audio_stream`, `set_audio_stream_volume` and `set_audio_stream_pitch`.
+
 ## In the browser
 
 `ebe run --target wasm32-emscripten` builds a raylib program for the browser and serves it

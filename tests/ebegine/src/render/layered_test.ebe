@@ -1,0 +1,279 @@
+// Surfaces with layers (the kind `layered`): without any it looks as `pbr` does; a clear
+// coat mirrors over a rough surface and takes a little from it; the index of refraction
+// and `specular` set how much a dielectric mirrors; sheen lights the edges of cloth; and
+// highlights stretch the way anisotropy says. A glTF material with layers is drawn with
+// them, its occlusion packed with its roughness and metalness, as it would be without.
+
+use core::fs;
+use core::math3d::{Mat4, Vec3};
+use core::testing::Test;
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Format};
+use ebegine::render::{DrawList, HdrImage, Layered, Lighting, Material, MaterialDesc, Mesh, MeshBuilder, Model, Pbr, PointLight};
+use gfx_core::{Color, Image};
+
+// a material of the kind `layered`, seen from both sides
+fn layer_material(stage: &mut Stage, values: Layered) -> Material {
+    let kind = match stage.renderer.add_layered(&stage.gpu, &mut stage.library) {
+        Ok(kind) => kind,
+        Err(error) => panic("no layered kind: {}", error.message()),
+    };
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_params(gpu::bytes_of(values.params().as_slice())).with_cull(Cull::None))
+}
+
+fn layer_pbr(stage: &Stage, values: Pbr) -> Material {
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(values.params().as_slice())).with_cull(Cull::None))
+}
+
+// a ball of radius 0.9 at the origin, with tangents round it
+fn layer_ball(stage: &Stage) -> Mesh {
+    let mut builder = MeshBuilder::new();
+    builder.sphere(Vec3::ZERO, 0.9, 32, 48);
+    builder.compute_tangents();
+    builder.build(&stage.gpu, "ball")
+}
+
+// a plate of 2 by 2 facing +Z, its tangent along +X
+fn layer_plate(stage: &Stage) -> Mesh {
+    let mut builder = plate_builder(2.0, Color::white());
+    builder.compute_tangents();
+    builder.build(&stage.gpu, "plate")
+}
+
+fn layer_lit(stage: &mut Stage, mesh: &Mesh, material: &Material, lighting: &Lighting) -> Vec<u8> {
+    let mut list = DrawList::new();
+    list.draw(mesh, material, Mat4::IDENTITY);
+    show_lit(stage, &front(), &list, lighting, false)
+}
+
+// a sun from `direction`, without shadows
+fn layer_sun(direction: Vec3, intensity: f32) -> Lighting {
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(direction, intensity, false));
+    lighting
+}
+
+#[test]
+fn a_layered_surface_without_layers_looks_as_pbr_does() {
+    let mut stage = stage(Format::Rgba8);
+    let ball = layer_ball(&stage);
+    let brass = Pbr::new(Color::rgb(200, 150, 60)).with_metal(0.6, 0.45);
+    let mut lighting = layer_sun(Vec3::new(-0.3, -0.4, -1.0), 1.2);
+    lighting.ambient = Vec3::new(0.15, 0.15, 0.15);
+    let plain = layer_pbr(&stage, brass);
+    let layered = layer_material(&mut stage, Layered::of(brass));
+    let a = layer_lit(&mut stage, &ball, &plain, &lighting);
+    let b = layer_lit(&mut stage, &ball, &layered, &lighting);
+    let mut most = 0;
+    for i in 0..a.len() {
+        most = most.max((a[i] as i32 - b[i] as i32).abs());
+    }
+    println("at most {} apart", most);
+    assert(most <= 2);
+    assert(at(a.as_slice(), 32, 32).0 > 60);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_clear_coat_mirrors_over_a_rough_surface_and_takes_a_little_from_it() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = layer_plate(&stage);
+    let red = Pbr::new(Color::rgb(200, 0, 0)).with_metal(0.0, 1.0);
+    let bare = layer_material(&mut stage, Layered::of(red));
+    let coated = layer_material(&mut stage, Layered::of(red).with_clearcoat(1.0, 0.05));
+    // the sun from behind the eye: the coat mirrors it everywhere on the plate
+    let straight = layer_sun(Vec3::new(0.0, 0.0, -1.0), 0.6);
+    let (a, b) = (layer_lit(&mut stage, &plate, &bare, &straight), layer_lit(&mut stage, &plate, &coated, &straight));
+    println("straight on: bare {:?}, coated {:?}", at(a.as_slice(), 32, 32), at(b.as_slice(), 32, 32));
+    assert(at(a.as_slice(), 32, 32).1 < 10 && at(b.as_slice(), 32, 32).1 > 200);
+    // from a slant it mirrors the sun away from the eye, and what is under it is a little
+    // darker, by what the coat mirrors
+    let slant = layer_sun(Vec3::new(-0.8660254, 0.0, -0.5), 1.0);
+    let (a, b) = (layer_lit(&mut stage, &plate, &bare, &slant), layer_lit(&mut stage, &plate, &coated, &slant));
+    let (under, over) = (at(a.as_slice(), 32, 32), at(b.as_slice(), 32, 32));
+    println("at a slant: bare {:?}, coated {:?}", under, over);
+    assert(over.0 < under.0 && over.0 as f32 >= under.0 as f32 * 0.9 && over.1 < 10);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn the_index_of_refraction_and_specular_set_how_much_a_dielectric_mirrors() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = layer_plate(&stage);
+    // black: all it gives back is what it mirrors
+    let black = Pbr::new(Color::rgb(0, 0, 0)).with_metal(0.0, 0.5);
+    let straight = layer_sun(Vec3::new(0.0, 0.0, -1.0), 1.0);
+    let mut seen: Vec<(u8, u8, u8)> = Vec::new();
+    for values in [Layered::of(black), Layered::of(black).with_ior(2.4), Layered::of(black).with_specular(0.0, Color::white()), Layered::of(black).with_ior(2.4).with_specular(1.0, Color::rgb(255, 0, 0))] {
+        let material = layer_material(&mut stage, values);
+        let texels = layer_lit(&mut stage, &plate, &material, &straight);
+        seen.push(at(texels.as_slice(), 32, 32));
+    }
+    println("glass {:?}, diamond {:?}, none {:?}, red {:?}", seen[0], seen[1], seen[2], seen[3]);
+    // a diamond mirrors about four times what glass does, (1.4 / 3.4)² against 0.04
+    let ratio = seen[1].0 as f32 / seen[0].0.max(1) as f32;
+    assert(seen[0].0 > 20 && ratio > 3.5 && ratio < 5.0);
+    assert(seen[2].0 <= 1);
+    assert(seen[3].0 > 150 && seen[3].1 <= 1 && seen[3].2 <= 1);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn sheen_lights_the_edges_of_cloth() {
+    let mut stage = stage(Format::Rgba8);
+    let ball = layer_ball(&stage);
+    let black = Pbr::new(Color::rgb(0, 0, 0)).with_metal(0.0, 1.0);
+    let velvet = layer_material(&mut stage, Layered::of(black).with_sheen(Color::white(), 0.5));
+    let straight = layer_sun(Vec3::new(0.0, 0.0, -1.0), 1.0);
+    let texels = layer_lit(&mut stage, &ball, &velvet, &straight);
+    // the middle faces the light and the eye and sends back nearly nothing; near the edge,
+    // where the cloth's threads stand across the light, it glows
+    let (middle, edge) = (at(texels.as_slice(), 32, 32), at(texels.as_slice(), 32 + 27, 32));
+    println("sheen in the middle {:?}, near the edge {:?}", middle, edge);
+    assert(middle.0 < 15 && edge.0 > 40 && edge.0 > middle.0 * 3);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+// the light at `k` texels from the middle along X and along Y
+fn layer_spread(texels: [u8], k: usize) -> (u8, u8) {
+    (at(texels, 32 + k, 32).0, at(texels, 32, 32 + k).0)
+}
+
+#[test]
+fn highlights_stretch_the_way_anisotropy_says() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = layer_plate(&stage);
+    let steel = Pbr::new(Color::white()).with_metal(1.0, 0.35);
+    let mut lighting = Lighting::dark();
+    lighting.points.push(PointLight::new(Vec3::new(0.0, 0.0, 1.2), Color::white(), 0.3, 10.0));
+    let mut found: Vec<(u8, u8)> = Vec::new();
+    for values in [Layered::of(steel), Layered::of(steel).with_anisotropy(0.8, 0.0), Layered::of(steel).with_anisotropy(-0.8, 0.0), Layered::of(steel).with_anisotropy(0.8, 1.5707963)] {
+        let material = layer_material(&mut stage, values);
+        let texels = layer_lit(&mut stage, &plate, &material, &lighting);
+        found.push(layer_spread(texels.as_slice(), 14));
+    }
+    println("along X and Y: round {:?}, along the tangent {:?}, across it {:?}, turned {:?}", found[0], found[1], found[2], found[3]);
+    // round: the same both ways; stretched along the tangent (X): more of it along X;
+    // across, or turned a quarter: more along Y
+    assert((found[0].0 as i32 - found[0].1 as i32).abs() <= 2);
+    assert(found[1].0 as i32 > found[1].1 as i32 + 10);
+    assert(found[2].1 as i32 > found[2].0 as i32 + 10);
+    assert(found[3].1 as i32 > found[3].0 as i32 + 10);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_layered_surface_reads_baked_light_where_there_is_room_for_it() {
+    let mut stage = stage(Format::Rgba8);
+    let kind = stage.renderer.add_layered(&stage.gpu, &mut stage.library).unwrap();
+    let high = stage.gpu.tier().at_least(gpu::Tier::High);
+    // six textures and the scene's ten leave none for baked light on the High tier
+    assert(stage.renderer.takes_lightmap(stage.renderer.pbr()));
+    assert_eq(stage.renderer.takes_lightmap(kind), !high);
+    // a material given baked light anyway is drawn without it, as it would be without
+    let picture = HdrImage { width: 1, height: 1, pixels: [0.5f32, 0.0, 0.0].to_vec() };
+    let light = picture.lightmap(&stage.gpu, "red", 1.0);
+    let sampler = stage.gpu.sampler(&gpu::SamplerDesc::nearest());
+    let chalk = Layered::of(Pbr::new(Color::white()).with_metal(0.0, 1.0));
+    let baked = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_params(gpu::bytes_of(chalk.params().as_slice())).with_cull(Cull::None).with_lightmap(light.view(), &sampler));
+    stage.renderer.want(&baked);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    let plate = layer_plate(&stage);
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.0, 0.0, 0.3);
+    let texels = layer_lit(&mut stage, &plate, &baked, &lighting);
+    let seen = at(texels.as_slice(), 32, 32);
+    println("baked red, around blue: {:?}", seen);
+    if high {
+        assert(seen.0 <= 2 && seen.2 > 40);
+    } else {
+        assert(seen.0 > 40 && seen.2 <= 2);
+    }
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+// A plate of 2 by 2 facing +Z in a .gltf: its occlusion and its roughness and metalness
+// are images of different sizes, and an index of refraction gives it layers.
+fn layer_gltf(occluded: bool) -> String {
+    let occlusion = if occluded { "\"occlusionTexture\": {\"index\": 0}, " } else { "" };
+    format("{{
+  \"asset\": {{\"version\": \"2.0\"}},
+  \"buffers\": [{{\"uri\": \"plate.bin\", \"byteLength\": 140}}],
+  \"bufferViews\": [
+    {{\"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 48}},
+    {{\"buffer\": 0, \"byteOffset\": 48, \"byteLength\": 48}},
+    {{\"buffer\": 0, \"byteOffset\": 96, \"byteLength\": 32}},
+    {{\"buffer\": 0, \"byteOffset\": 128, \"byteLength\": 12}}
+  ],
+  \"accessors\": [
+    {{\"bufferView\": 0, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", \"min\": [-1, -1, 0], \"max\": [1, 1, 0]}},
+    {{\"bufferView\": 1, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\"}},
+    {{\"bufferView\": 2, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC2\"}},
+    {{\"bufferView\": 3, \"componentType\": 5123, \"count\": 6, \"type\": \"SCALAR\"}}
+  ],
+  \"meshes\": [{{\"primitives\": [{{\"attributes\": {{\"POSITION\": 0, \"NORMAL\": 1, \"TEXCOORD_0\": 2}}, \"indices\": 3, \"material\": 0}}]}}],
+  \"nodes\": [{{\"mesh\": 0}}],
+  \"images\": [{{\"uri\": \"occlusion.png\"}}, {{\"uri\": \"metal_rough.png\"}}],
+  \"textures\": [{{\"source\": 0}}, {{\"source\": 1}}],
+  \"materials\": [{{
+    \"pbrMetallicRoughness\": {{\"baseColorFactor\": [0.8, 0.6, 0.4, 1], \"metallicRoughnessTexture\": {{\"index\": 1}}}},
+    {}\"doubleSided\": true,
+    \"extensions\": {{\"KHR_materials_ior\": {{\"ior\": 1.5}}}}
+  }}]
+}}", occlusion)
+}
+
+// writes the plate's .gltf files into `dir`, the .gltf itself as `name`
+fn layer_write(dir: str, name: str, occluded: bool) -> String {
+    let mut bytes: Vec<u8> = Vec::new();
+    let floats = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    for v in floats {
+        bytes.extend_from_slice(v.to_bits().to_le_bytes().as_slice());
+    }
+    for i in [0u8, 1, 2, 0, 2, 3] {
+        bytes.push(i);
+        bytes.push(0);
+    }
+    fs::write(format("{}/plate.bin", dir).as_str(), bytes.as_slice()).unwrap();
+    Image::filled(2, 2, Color::rgb(90, 0, 0)).save_png(format("{}/occlusion.png", dir).as_str()).unwrap();
+    Image::filled(4, 4, Color::rgb(255, 200, 128)).save_png(format("{}/metal_rough.png", dir).as_str()).unwrap();
+    let path = format("{}/{}", dir, name);
+    fs::write(path.as_str(), layer_gltf(occluded).as_str().bytes()).unwrap();
+    path
+}
+
+fn layer_model_lit(stage: &mut Stage, model: &Model) -> Vec<u8> {
+    let mut lighting = layer_sun(Vec3::new(-0.3, -0.4, -1.0), 1.0);
+    lighting.ambient = Vec3::new(0.4, 0.4, 0.4);
+    let mut list = DrawList::new();
+    model.draw(&mut list, Mat4::IDENTITY);
+    show_lit(stage, &front(), &list, &lighting, false)
+}
+
+#[test]
+fn a_gltf_material_with_layers_looks_as_it_would_without_them(t: &mut Test) {
+    let dir = format("{}", t.temp_dir());
+    let occluded = layer_write(dir.as_str(), "plate.gltf", true);
+    let open = layer_write(dir.as_str(), "open.gltf", false);
+    let mut stage = stage(Format::Rgba8);
+    // before there is a kind `layered` it is drawn as `pbr`; after, with layers, its
+    // occlusion packed beside its roughness and metalness
+    let plain = Model::open(&stage.gpu, &stage.renderer, "plain", occluded.as_str()).unwrap();
+    let kind = stage.renderer.add_layered(&stage.gpu, &mut stage.library).unwrap();
+    let layered = Model::open(&stage.gpu, &stage.renderer, "layered", occluded.as_str()).unwrap();
+    let unoccluded = Model::open(&stage.gpu, &stage.renderer, "open", open.as_str()).unwrap();
+    assert(plain.materials[1].kind() == stage.renderer.pbr());
+    assert(layered.materials[1].kind() == kind);
+    let a = layer_model_lit(&mut stage, &plain);
+    let b = layer_model_lit(&mut stage, &layered);
+    let c = layer_model_lit(&mut stage, &unoccluded);
+    let mut most = 0;
+    for i in 0..a.len() {
+        most = most.max((a[i] as i32 - b[i] as i32).abs());
+    }
+    println("as pbr {:?}, layered {:?}, at most {} apart; without occlusion {:?}", at(a.as_slice(), 32, 32), at(b.as_slice(), 32, 32), most, at(c.as_slice(), 32, 32));
+    assert(most <= 2);
+    assert(at(b.as_slice(), 32, 32).0 > 20);
+    assert(at(c.as_slice(), 32, 32).0 as i32 > at(b.as_slice(), 32, 32).0 as i32 + 10);
+    assert_eq(stage.gpu.error_count(), 0);
+}

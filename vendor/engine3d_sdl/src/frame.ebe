@@ -1,0 +1,128 @@
+//! What the renderer knows of the frame being drawn: the window's size, the framebuffer drawn
+//! into, the camera's matrices, and how to share the GL context with another renderer.
+
+use core::Cell;
+use core::math3d::Mat4;
+use gl;
+
+#[copy]
+struct Frame {
+    screen_width: i32,
+    screen_height: i32,
+    target: u32,
+    target_width: i32,
+    target_height: i32,
+    view: Mat4,
+    projection: Mat4,
+    flush: Option<fn()>,
+    camera_begin: Option<fn(Mat4, Mat4)>,
+    camera_end: Option<fn()>,
+}
+
+#[thread_local]
+static FRAME: Cell<Frame> = Cell::new(Frame { screen_width: 1, screen_height: 1, target: 0, target_width: 1, target_height: 1, view: Mat4::IDENTITY, projection: Mat4::IDENTITY, flush: None, camera_begin: None, camera_end: None });
+
+/// Tells the renderer the size of the window's framebuffer, in pixels: call once a frame, before
+/// drawing, and when the window changes size. [Viewport::full] is this size, and the renderer
+/// puts the GL state back over it after drawing.
+pub fn set_screen(width: i32, height: i32) {
+    let mut f = FRAME.get();
+    let into_screen = f.target == 0;
+    f.screen_width = width.max(1);
+    f.screen_height = height.max(1);
+    if into_screen {
+        f.target_width = f.screen_width;
+        f.target_height = f.screen_height;
+    }
+    FRAME.set(f);
+}
+
+/// The window's framebuffer size, as last given to [set_screen].
+pub fn screen_size() -> (i32, i32) {
+    let f = FRAME.get();
+    (f.screen_width, f.screen_height)
+}
+
+/// Shares the GL context with another renderer that batches its drawing (raylib's 2D while a
+/// game moves off it): `flush` draws what that renderer has batched, and is called before the
+/// renderer draws anything itself, so the two keep their order. After drawing, the renderer
+/// leaves the state as [gl::reset_2d_state] does.
+pub fn set_flush(flush: Option<fn()>) {
+    let mut f = FRAME.get();
+    f.flush = flush;
+    FRAME.set(f);
+}
+
+/// Has [Camera::begin] call `begin` with the camera's view and projection matrices, and
+/// [Camera::end] call `end` before it puts the state back: for another renderer drawing in
+/// 3D inside the camera (raylib's immediate mode while a game moves off it), which sets its
+/// own matrices from them and draws what it batched at the end.
+pub fn set_camera_hooks(begin: Option<fn(Mat4, Mat4)>, end: Option<fn()>) {
+    let mut f = FRAME.get();
+    f.camera_begin = begin;
+    f.camera_end = end;
+    FRAME.set(f);
+}
+
+/// Calls the begin hook given to [set_camera_hooks], if any.
+pub fn camera_begin_hook(view: Mat4, projection: Mat4) {
+    if let Some(f) = FRAME.get().camera_begin {
+        f(view, projection);
+    }
+}
+
+/// Calls the end hook given to [set_camera_hooks], if any.
+pub fn camera_end_hook() {
+    if let Some(f) = FRAME.get().camera_end {
+        f();
+    }
+}
+
+/// Calls the flush given to [set_flush], if any.
+pub fn flush_other() {
+    if let Some(f) = FRAME.get().flush {
+        f();
+    }
+}
+
+/// Puts the GL state back as a 2D batch expects it, over the window.
+pub fn restore_2d() {
+    let f = FRAME.get();
+    gl::reset_2d_state(f.screen_width, f.screen_height);
+}
+
+/// Draws into framebuffer `id` of `width` by `height` from now on (0 for the window, at the
+/// size [set_screen] gave), as a render texture is drawn into.
+pub fn set_target(id: u32, width: i32, height: i32) {
+    let mut f = FRAME.get();
+    f.target = id;
+    if id == 0 {
+        f.target_width = f.screen_width;
+        f.target_height = f.screen_height;
+    } else {
+        f.target_width = width.max(1);
+        f.target_height = height.max(1);
+    }
+    FRAME.set(f);
+    gl::bind_framebuffer(id);
+}
+
+/// The framebuffer drawn into and its size.
+pub fn target() -> (u32, i32, i32) {
+    let f = FRAME.get();
+    (f.target, f.target_width, f.target_height)
+}
+
+/// The view and projection matrices of the camera drawing now.
+pub fn camera_matrices() -> (Mat4, Mat4) {
+    let f = FRAME.get();
+    (f.view, f.projection)
+}
+
+/// Sets the view and projection matrices meshes are drawn with, as [Camera::begin] does.
+pub fn set_camera_matrices(view: Mat4, projection: Mat4) {
+    let mut f = FRAME.get();
+    f.view = view;
+    f.projection = projection;
+    FRAME.set(f);
+}

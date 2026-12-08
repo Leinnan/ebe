@@ -1,0 +1,179 @@
+//! Buffers: the vertices, indices and uniform values of draws, and what compute shaders
+//! read and write.
+
+use wgpu;
+
+/// What a buffer is for.
+#[copy]
+pub enum BufferKind {
+    /// Vertices, or the values of instances.
+    Vertex,
+    /// The indices of indexed draws.
+    Index,
+    /// The values of a `var<uniform>` of a shader.
+    Uniform,
+    /// A `var<storage>` of a shader. Only where [Caps::storage_buffers] says so.
+    Storage,
+    /// The numbers of draws that read them from a buffer ([RenderPass::draw_indirect]).
+    /// Only where [Caps::indirect] says so.
+    Indirect,
+}
+
+/// What [Gpu::buffer_of] makes: a buffer for more than one thing, such as the numbers of
+/// draws that a compute shader writes (`storage` and `indirect`), or values a shader reads
+/// that are also the instances of draws (`storage` and `vertex`).
+#[copy]
+pub struct BufferDesc {
+    /// A name for error messages and GPU debuggers.
+    pub label: str,
+    /// The size in bytes, rounded up to a multiple of 4.
+    pub size: u64,
+    /// Vertices or the values of instances.
+    pub vertex: bool,
+    /// Indices.
+    pub index: bool,
+    /// A `var<uniform>`.
+    pub uniform: bool,
+    /// A `var<storage>`. Only where [Caps::storage_buffers] says so.
+    pub storage: bool,
+    /// The numbers of indirect draws. Only where [Caps::indirect] says so.
+    pub indirect: bool,
+    /// It can be copied from ([Encoder::copy_buffer]) and read back ([Gpu::read_buffer]).
+    pub readable: bool,
+}
+
+impl BufferDesc {
+    /// A buffer of `size` bytes for nothing yet: set what it is for.
+    pub fn new(label: str, size: u64) -> BufferDesc {
+        BufferDesc { label, size, vertex: false, index: false, uniform: false, storage: false, indirect: false, readable: false }
+    }
+
+    /// A storage buffer that can be read back: what a compute shader leaves its answer in.
+    pub fn storage(label: str, size: u64) -> BufferDesc {
+        BufferDesc { storage: true, readable: true, ..BufferDesc::new(label, size) }
+    }
+}
+
+/// Bytes on the GPU.
+pub struct Buffer {
+    raw: wgpu::Buffer,
+    kind: BufferKind,
+    size: u64,
+}
+
+impl Buffer {
+    /// What it is for.
+    pub fn kind(&self) -> BufferKind {
+        self.kind
+    }
+
+    /// Its size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The wgpu buffer itself. Not portable.
+    pub fn raw(&self) -> &wgpu::Buffer {
+        &self.raw
+    }
+}
+
+fn usage_of(kind: BufferKind) -> u64 {
+    let own = match kind {
+        // meshes are copied from, into the pool of meshes the GPU draws indirectly
+        BufferKind::Vertex => wgpu::BUFFER_USAGE_VERTEX | wgpu::BUFFER_USAGE_COPY_SRC,
+        BufferKind::Index => wgpu::BUFFER_USAGE_INDEX | wgpu::BUFFER_USAGE_COPY_SRC,
+        // a material's values are copied into the table of every material, where bindless
+        BufferKind::Uniform => wgpu::BUFFER_USAGE_UNIFORM | wgpu::BUFFER_USAGE_COPY_SRC,
+        BufferKind::Storage => wgpu::BUFFER_USAGE_STORAGE,
+        BufferKind::Indirect => wgpu::BUFFER_USAGE_INDIRECT,
+    };
+    own | wgpu::BUFFER_USAGE_COPY_DST
+}
+
+impl Gpu {
+    /// Makes a buffer for all that `desc` says, zeroed. Its [Buffer::kind] is the first of
+    /// storage, vertex, index, uniform and indirect that it is for.
+    pub fn buffer_of(&self, desc: &BufferDesc) -> Buffer {
+        let size = (desc.size + 3) / 4 * 4;
+        let mut usage = wgpu::BUFFER_USAGE_COPY_DST;
+        let mut kind = BufferKind::Indirect;
+        if desc.indirect {
+            usage = usage | wgpu::BUFFER_USAGE_INDIRECT;
+        }
+        if desc.uniform {
+            usage = usage | wgpu::BUFFER_USAGE_UNIFORM;
+            kind = BufferKind::Uniform;
+        }
+        if desc.index {
+            usage = usage | wgpu::BUFFER_USAGE_INDEX;
+            kind = BufferKind::Index;
+        }
+        if desc.vertex {
+            usage = usage | wgpu::BUFFER_USAGE_VERTEX;
+            kind = BufferKind::Vertex;
+        }
+        if desc.storage {
+            usage = usage | wgpu::BUFFER_USAGE_STORAGE;
+            kind = BufferKind::Storage;
+        }
+        if desc.readable {
+            usage = usage | wgpu::BUFFER_USAGE_COPY_SRC;
+        }
+        let raw = self.device.create_buffer(&wgpu::BufferDescriptor { label: desc.label, ..wgpu::BufferDescriptor::new(size, usage) });
+        Buffer { raw, kind, size }
+    }
+
+    /// `size` bytes of a [BufferDesc::readable] buffer from `offset`, once the GPU has done
+    /// what was submitted. This waits for the GPU, so it is for tools and tests, not for
+    /// every frame. The offset and the size are multiples of 4.
+    pub fn read_buffer(&self, buffer: &Buffer, offset: u64, size: u64) -> Result<Vec<u8>, Error> {
+        let copy = self.device.create_buffer(&wgpu::BufferDescriptor::new(size, wgpu::BUFFER_USAGE_MAP_READ | wgpu::BUFFER_USAGE_COPY_DST));
+        let encoder = self.device.create_command_encoder("read back");
+        encoder.copy_buffer_to_buffer(&buffer.raw, offset, &copy, 0, size);
+        self.queue.submit(encoder.finish());
+        match copy.map(&self.device, wgpu::MAP_MODE_READ, 0, size) {
+            Ok(_) => {}
+            Err(error) => return Err(Error::Read(String::from(error.message()))),
+        }
+        let mapped = copy.mapped_range(0, size);
+        let mut bytes: Vec<u8> = Vec::with_capacity(size as usize);
+        bytes.extend_from_slice(mapped);
+        copy.unmap();
+        Ok(bytes)
+    }
+
+    /// Makes a buffer of `size` bytes (rounded up to a multiple of 4), zeroed, to fill with
+    /// [Gpu::write_buffer].
+    pub fn buffer(&self, label: str, kind: BufferKind, size: u64) -> Buffer {
+        let size = (size + 3) / 4 * 4;
+        let raw = self.device.create_buffer(&wgpu::BufferDescriptor { label, ..wgpu::BufferDescriptor::new(size, usage_of(kind)) });
+        Buffer { raw, kind, size }
+    }
+
+    /// Makes a buffer that holds `bytes`: `gpu.buffer_with("corners", BufferKind::Vertex,
+    /// gpu::bytes_of(corners.as_slice()))`.
+    pub fn buffer_with(&self, label: str, kind: BufferKind, bytes: [u8]) -> Buffer {
+        let raw = self.device.create_buffer_init(label, usage_of(kind), bytes);
+        let size = raw.size();
+        Buffer { raw, kind, size }
+    }
+
+    /// Puts `bytes` into a buffer from `offset` on, before the passes submitted next run.
+    /// The offset and the length are multiples of 4.
+    pub fn write_buffer(&self, buffer: &Buffer, offset: u64, bytes: [u8]) {
+        self.queue.write_buffer(&buffer.raw, offset, bytes);
+    }
+}
+
+/// The bytes of plain values (numbers, and structs and arrays of them), as buffers take
+/// them. A struct for a uniform must be laid out as WGSL lays its own out: build it of
+/// `f32`s and of vectors of four, and it is.
+pub fn bytes_of<T>(items: [T]) -> [u8] {
+    wgpu::bytes_of(items)
+}
+
+/// The bytes of one plain value.
+pub fn bytes_of_one<T>(item: &T) -> [u8] {
+    wgpu::bytes_of_one(item)
+}

@@ -141,6 +141,37 @@ fn an_unchanged_project_after_a_restart_is_answered_without_planning() {
     assert_eq!(run.stdout, b"memo changed\n");
 }
 
+#[test]
+fn an_unchanged_project_is_answered_without_planning_again() {
+    let ws = Workspace::new(&[("src/main.ebe", "fn main() { let unused = 1; println(\"warm\"); }\n")]);
+    let engine = ws.engine();
+    let first = engine.build();
+    assert!(first.output.is_some(), "{}", render(&ws.root, &first));
+
+    // the engine has the project in memory, and still does not plan the link again
+    engine.reset_counters();
+    let result = engine.build();
+    assert_eq!(result.output, first.output);
+    assert_eq!(result.diagnostics, first.diagnostics);
+    let c = engine.counters();
+    assert_eq!((c.checked, c.plans, c.links, c.instances), (0, 0, 0, 0), "{c:?}");
+
+    // a changed source is built as usual
+    ws.write("src/main.ebe", "fn main() { println(\"warm changed\"); }\n");
+    engine.reset_counters();
+    let result = engine.build();
+    let output = result.output.unwrap();
+    assert_eq!(std::process::Command::new(&output).output().unwrap().stdout, b"warm changed\n");
+    assert_eq!((engine.counters().plans, engine.counters().links), (1, 1));
+
+    // and so is a program that was removed
+    std::fs::remove_file(&output).unwrap();
+    engine.reset_counters();
+    let result = engine.build();
+    assert_eq!(std::process::Command::new(result.output.unwrap()).output().unwrap().stdout, b"warm changed\n");
+    assert_eq!(engine.counters().links, 1);
+}
+
 /// A cache file that cannot be read is put aside, and the project builds from nothing.
 #[test]
 fn a_damaged_cache_is_replaced() {
@@ -479,11 +510,11 @@ pub fn first(value: &Inner) -> i32 { value.slots[0] }
     };
 
     let options = [
-        BuildOptions { backend: Backend::Cranelift, profile: BuildProfile::Dev, hot: false, standalone: false },
+        BuildOptions { backend: Backend::Cranelift, profile: BuildProfile::Dev, ..BuildOptions::default() },
         #[cfg(feature = "llvm")]
-        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Dev, hot: false, standalone: false },
+        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Dev, ..BuildOptions::default() },
         #[cfg(feature = "llvm")]
-        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Release, hot: false, standalone: false },
+        BuildOptions { backend: Backend::Llvm, profile: BuildProfile::Release, ..BuildOptions::default() },
     ];
     let ws = Workspace::with_manifest(MANIFEST, SOURCES);
     edit(&ws, 2);

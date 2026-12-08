@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ebe_doc_model::{DocImpl, DocItem, DocMember, DocPackage, DocPiece, DocSource, Docs};
 use serde_json::{Map, Value, json};
 
-use crate::links::{Address, From, Linker, Style, Target, package_name, places, qualified};
+use crate::links::{Address, From, Linker, Style, Target, example_command, example_places, example_target, package_name, places, qualified};
 use crate::{Page, markdown, markdown_html, summary_html, summary_text};
 
 /// The version of the format. It goes up whenever a reader of the old one would misread the
@@ -54,9 +54,18 @@ pub fn render_json(docs: &Docs, options: &JsonOptions) -> (Vec<Page>, Vec<String
             put(&mut out, "dir", library.dir.as_ref().map(|d| json!(d)));
             put(&mut out, "readme_html", library.readme.as_ref().map(|r| json!(markdown_html(r, None, true))));
             out.insert("deps".into(), json!(library.deps));
+            if !library.examples.is_empty() {
+                let examples = library.examples.iter().map(|example| example_json(docs, &linker, library, example));
+                out.insert("examples".into(), Value::Array(examples.collect()));
+            }
             Value::Object(out)
         })
         .collect();
+    for library in &docs.libraries {
+        for place in example_places(library) {
+            symbols.push(json!([place.name, place.qualified, place.kind, place.address.id(), 0]));
+        }
+    }
     let manifest = json!({
         "schema": SCHEMA,
         "generator": options.generator,
@@ -70,6 +79,28 @@ pub fn render_json(docs: &Docs, options: &JsonOptions) -> (Vec<Page>, Vec<String
     pages.insert(0, Page { path: "manifest.json".to_string(), contents: manifest });
     pages.push(Page { path: "symbols.json".to_string(), contents: compact(&Value::Array(symbols)) });
     (pages, linker.take_warnings())
+}
+
+/// An example of a library: its id (`ebe:raylib/example.flappy` without `ebe:`), what it
+/// shows as Markdown and HTML, the command that runs it, its files and what it prints.
+fn example_json(docs: &Docs, linker: &Linker, library: &ebe_doc_model::DocLibrary, example: &ebe_doc_model::DocExample) -> Value {
+    let mut out = Map::new();
+    out.insert("id".into(), json!(example_target(&library.name, example).id()));
+    out.insert("name".into(), json!(example.name));
+    if let Some(text) = &example.doc {
+        let from = From { package: &library.name, file: "" };
+        out.insert("doc".into(), json!(text));
+        out.insert("doc_html".into(), json!(markdown(text, Some((linker, from)))));
+        out.insert("summary".into(), json!(summary_text(text)));
+    }
+    out.insert("command".into(), json!(example_command(library, &example.name)));
+    let from = From { package: &library.name, file: "" };
+    let files = example.files.iter().map(|f| {
+        json!({ "path": f.path, "source": f.source, "html": crate::example_code_html(docs, linker, &library.name, from, &f.source) })
+    });
+    out.insert("files".into(), Value::Array(files.collect()));
+    put(&mut out, "output", example.output.as_ref().map(|o| json!(o)));
+    Value::Object(out)
 }
 
 /// The file of a package: `pkg/core/http.json`. The root package of a project is
@@ -198,6 +229,9 @@ impl Writer<'_> {
         }
         if !item.platforms.is_empty() {
             out.insert("platforms".into(), json!(item.platforms));
+        }
+        if let Some(note) = &item.deprecated {
+            out.insert("deprecated".into(), json!(note));
         }
         flag(&mut out, "extern", item.is_extern);
         flag(&mut out, "provided", item.provided);

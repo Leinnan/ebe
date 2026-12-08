@@ -1,0 +1,227 @@
+//! Shafts of light from the sun or the moon through gaps in what stands against the sky
+//! ([GodRays]), found in the picture itself.
+//!
+//! The bright sky seen past the edges of trees, roofs and clouds is kept at half the
+//! picture's size (`god rays mask`), smeared towards where the light is on the screen
+//! (`god rays`), and added to the light (`god rays add`). They are passes of pictures, of
+//! every tier, for a view of one sample a texel.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # use ebegine::render::Sun;
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let settings = PostSettings::film();
+//! # let time = frame.time as f32;
+//! # let sun = Sun::new(Vec3::new(-0.4, -1.0, -0.3));
+//! let mut rays = GodRays::new(app.gpu(), &mut library)?;
+//! // each frame, after the view is drawn and before the post-processing
+//! let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! rays.apply(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene, &view, -sun.direction, &GodRaySettings::new());
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &scene.color, frame.view(), &settings, time);
+//! ```
+
+use core::math3d::{Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Format, Gpu, Encoder};
+use ebegine::render::{Error, FrameGraph, SceneTargets, View, ViewId};
+use ebegine::shader::Library;
+
+/// How strong and how long [GodRays] are.
+#[copy]
+pub struct GodRaySettings {
+    /// How much of the smeared sky is added: 0 for none.
+    pub strength: f32,
+    /// Their colour, in linear light.
+    pub tint: Vec3,
+    /// The sky darker than this (its luminance) throws none.
+    pub threshold: f32,
+    /// The most light a part of the sky throws, so that the sun's disc does not outshine
+    /// the rest.
+    pub limit: f32,
+    /// How far from the light, as a part of the picture's height, the sky still throws
+    /// shafts.
+    pub radius: f32,
+    /// How many places each pixel looks at on its way to the light: 16 to 96.
+    pub samples: u32,
+    /// What each place further from the pixel counts for, times the one before.
+    pub decay: f32,
+    /// How much of the way to the light a pixel looks along: 0 to 1.
+    pub reach: f32,
+}
+
+impl GodRaySettings {
+    /// Shafts of six tenths of the sky past 0.12 within a third of the picture of the light,
+    /// 48 places along 85% of the way, each counting 0.965 of the one before.
+    pub fn new() -> GodRaySettings {
+        GodRaySettings { strength: 0.6, tint: Vec3::ONE, threshold: 0.12, limit: 1.5, radius: 0.35, samples: 48, decay: 0.965, reach: 0.85 }
+    }
+
+    /// Shafts `strength` strong.
+    pub fn with_strength(self, strength: f32) -> GodRaySettings {
+        GodRaySettings { strength, ..self }
+    }
+}
+
+/// Where the light is on the screen of `view`, from the way `to_light` to it, and how
+/// strong its shafts are there, from 0 to 1: none behind the camera, fading as it leaves
+/// the screen until it is six tenths of the screen past its edge, and weaker the farther
+/// it is from straight ahead (the square of the cosine).
+pub fn light_on_screen(view: &View, to_light: Vec3) -> (f32, f32, f32) {
+    let way = to_light.normalize_or(Vec3::Y);
+    let clip = view.clip_from_world * Vec4::new(way.x, way.y, way.z, 0.0);
+    let forward = view.up.cross(view.right).normalize_or(Vec3::Z);
+    let facing = way.dot(forward).max(0.0);
+    if clip.w <= 0.0001 || facing <= 0.0 {
+        return (0.5, 0.5, 0.0);
+    }
+    let (u, v) = (clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+    let outside = (-u).max(u - 1.0).max(-v).max(v - 1.0).max(0.0);
+    let t = (outside / 0.6).clamp(0.0, 1.0);
+    let fade = 1.0 - t * t * (3.0 - 2.0 * t);
+    (u, v, facing * facing * fade)
+}
+
+/// Shafts of light added to a view's light. See the package's introduction.
+pub struct GodRays {
+    mask: FullscreenPass,
+    smear: FullscreenPass,
+    add: FullscreenPass,
+}
+
+impl GodRays {
+    /// What draws them, whose shaders are put together in `library`, which gets the
+    /// modules `fullscreen` and `post_god_rays`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<GodRays, Error> {
+        if !library.has("post_god_rays") {
+            library.add("post_god_rays", GOD_RAYS_WGSL);
+        }
+        let mask = FullscreenPass::new(gpu, library, "post_god_rays", "fs_god_rays_mask", [Input::Picture, Input::Depth].as_slice(), 64)?;
+        let smear = FullscreenPass::new(gpu, library, "post_god_rays", "fs_god_rays_smear", [Input::Picture].as_slice(), 64)?;
+        let add = FullscreenPass::new(gpu, library, "post_god_rays", "fs_god_rays_add", [Input::Picture].as_slice(), 64)?;
+        Ok(GodRays { mask, smear, add })
+    }
+
+    /// Adds the shafts of the light in the way `to_light` (from the scene towards the sun:
+    /// minus `Sun::direction`) to `scene`'s light, the view `id` as `view` saw it, in three
+    /// passes on `encoder`. Whether any were added: none when the light is behind the
+    /// camera or far off the screen, when they have no strength, or when the view's depth
+    /// has more than one sample a texel.
+    pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, scene: &SceneTargets, view: &View, to_light: Vec3, settings: &GodRaySettings) -> bool {
+        let (u, v, seen) = light_on_screen(view, to_light);
+        let strength = settings.strength * seen;
+        if strength <= 0.0001 || scene.depth.samples() > 1 {
+            return false;
+        }
+        let (width, height) = (scene.color.width(), scene.color.height());
+        let (half_width, half_height) = (((width + 1) / 2).max(1), ((height + 1) / 2).max(1));
+        let masked = graph.color(gpu, rays_name("god rays mask", id).as_str(), half_width, half_height, Format::Rgba16Float);
+        let smeared = graph.color(gpu, rays_name("god rays", id).as_str(), half_width, half_height, Format::Rgba16Float);
+        let sky = if scene.reversed { 0.0 } else { 1.0 };
+        let numbers = [
+            u,
+            v,
+            strength,
+            width as f32 / height.max(1) as f32,
+            settings.tint.x,
+            settings.tint.y,
+            settings.tint.z,
+            settings.threshold,
+            settings.samples.clamp(4, 128) as f32,
+            settings.decay,
+            settings.reach.clamp(0.0, 1.0),
+            settings.radius.max(0.0001),
+            settings.limit,
+            sky,
+            width as f32,
+            height as f32,
+        ];
+        let bytes = gpu::bytes_of(numbers.as_slice());
+        let ok = self.mask.draw(gpu, encoder, graph, rays_name("god rays mask", id).as_str(), &masked, Laid::Replace, bytes, [&scene.color, &scene.depth].as_slice()).is_ok()
+            && self.smear.draw(gpu, encoder, graph, rays_name("god rays", id).as_str(), &smeared, Laid::Replace, bytes, [&masked].as_slice()).is_ok()
+            && self.add.draw(gpu, encoder, graph, rays_name("god rays add", id).as_str(), &scene.color, Laid::Add, bytes, [&smeared].as_slice()).is_ok();
+        ok
+    }
+}
+
+fn rays_name(name: str, id: ViewId) -> String {
+    if id.index() == 0 { String::from(name) } else { format("{} {}", name, id.index()) }
+}
+
+/// The module `post_god_rays`: the three passes of [GodRays].
+pub const GOD_RAYS_WGSL: str = "
+#import fullscreen
+
+struct GodRays {
+    // where the light is on the screen, how strong its shafts are, the picture's width
+    // over its height
+    light: vec4f,
+    // their colour, and the sky's luminance below which it throws none
+    tint: vec4f,
+    // places looked at, what each counts for times the one before, how much of the way
+    // to the light, how far from it the sky throws shafts
+    march: vec4f,
+    // the most light a part of the sky throws, the depth of the sky, the picture's size
+    more: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> rays: GodRays;
+@group(0) @binding(1) var picture: texture_2d<f32>;
+@group(0) @binding(2) var picture_sampler: sampler;
+@group(0) @binding(3) var depth: texture_depth_2d;
+
+// the sky's light past the threshold, near the light on the screen
+@fragment fn fs_god_rays_mask(in: FullscreenIn) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(depth));
+    var bright = vec3f(0.0);
+    // the four texels of the picture this one of half its size covers
+    for (var i = 0; i < 4; i++) {
+        let at = clamp(vec2i(in.uv * size + vec2f(f32(i & 1), f32(i >> 1)) - 0.5), vec2i(0), vec2i(size) - 1);
+        let d = textureLoad(depth, at, 0);
+        if (abs(d - rays.more.y) < 0.000001) {
+            let c = textureLoad(picture, at, 0).rgb;
+            let l = fullscreen_luminance(c);
+            let kept = c * (max(l - rays.tint.w, 0.0) / max(l, 0.0001));
+            bright += min(kept, vec3f(rays.more.x));
+        }
+    }
+    let apart = (in.uv - rays.light.xy) * vec2f(rays.light.w, 1.0);
+    let near = 1.0 - smoothstep(0.0, rays.march.w, length(apart));
+    return vec4f(bright * 0.25 * near, 1.0);
+}
+
+// the bright sky smeared towards the light
+@fragment fn fs_god_rays_smear(in: FullscreenIn) -> @location(0) vec4f {
+    let count = i32(rays.march.x);
+    let step = (rays.light.xy - in.uv) * (rays.march.z / f32(count));
+    var at = in.uv;
+    var weight = 1.0;
+    var sum = vec3f(0.0);
+    var total = 0.0;
+    for (var i = 0; i < count; i++) {
+        sum += textureSampleLevel(picture, picture_sampler, at, 0.0).rgb * weight;
+        total += weight;
+        weight *= rays.march.y;
+        at += step;
+    }
+    return vec4f(sum / max(total, 0.0001), 1.0);
+}
+
+// the shafts added to the light, weaker far from it
+@fragment fn fs_god_rays_add(in: FullscreenIn) -> @location(0) vec4f {
+    let shafts = textureSampleLevel(picture, picture_sampler, in.uv, 0.0).rgb;
+    let apart = length((in.uv - rays.light.xy) * vec2f(rays.light.w, 1.0));
+    let reach = 1.0 - smoothstep(0.1, 1.1, apart);
+    return vec4f(shafts * rays.tint.rgb * (rays.light.z * reach), 0.0);
+}
+";

@@ -30,6 +30,7 @@
 
 use core::Cell;
 use core::diff_lines;
+use core::{leak_checkpoint, leaks_since, report_leaks_since, threads_running};
 use core::env;
 use core::fs;
 use core::path::PathBuf;
@@ -74,6 +75,11 @@ static CLEANUPS: Cell<Vec<Vec<|| -> ()>>> = Cell::new(Vec::new());
 #[thread_local]
 static TEMP_DIRS: Cell<i32> = Cell::new(0);
 
+// Where to look for leaked memory from when the test passes: the checkpoint taken when it
+// began, or 0 when the runner did not ask (`--leaks off`, `#[test(allow_leaks)]`).
+#[thread_local]
+static LEAKS_FROM: Cell<usize> = Cell::new(0);
+
 impl Test {
     /// `package::test`, with `/name` for each subtest it is in.
     pub fn name(&self) -> str {
@@ -116,6 +122,7 @@ impl Test {
     /// not have. Its cleanups run.
     pub fn skip<M: Message>(&mut self, reason: M) -> ! {
         event(format("{{\"event\":\"skip\",\"reason\":{}}}", json_text(reason.text())));
+        LEAKS_FROM.set(0);
         end(0)
     }
 
@@ -140,11 +147,11 @@ impl Test {
         run_cleanups();
         let status = if sub.failed { "failed" } else { "ok" };
         event(format(
-                "{{\"event\":\"end\",\"name\":{},\"status\":\"{}\",\"exec_time\":{}}}",
-                json_text(sub.name.as_str()),
-                status,
-                sub.started.elapsed().as_secs_f64()
-            ));
+            "{{\"event\":\"end\",\"name\":{},\"status\":\"{}\",\"exec_time\":{}}}",
+            json_text(sub.name.as_str()),
+            status,
+            sub.started.elapsed().as_secs_f64()
+        ));
         if sub.failed {
             self.failed = true;
         }
@@ -250,7 +257,25 @@ fn end(code: i32) -> ! {
     if TEMP_DIRS.get() > 0 {
         let _ = fs::remove_dir_all(scratch().as_path());
     }
+    if code == 0 {
+        look_for_leaks();
+    }
     process::exit(code)
+}
+
+/// Tell the runner about the memory a passing test allocated that nothing refers to any
+/// more, and show where it was allocated. Not while threads it started still run: what
+/// is on their stacks is not looked at.
+fn look_for_leaks() {
+    let from = LEAKS_FROM.get();
+    if from == 0 || threads_running() > 0 {
+        return;
+    }
+    let (blocks, bytes) = leaks_since(from);
+    if blocks > 0 {
+        report_leaks_since(from);
+        event(format("{{\"event\":\"leaks\",\"blocks\":{},\"bytes\":{}}}", blocks, bytes));
+    }
 }
 
 /// Tell the runner something about the test: a JSON object on a line of the file it
@@ -295,12 +320,30 @@ fn begin(name: str, argc: i32, argv: **u8) -> Test {
         None => Vec::new(),
     };
     push_cleanups();
-    Test { name: String::from(name), failed: false, filter, started: Instant::now() }
+    let t = Test { name: String::from(name), failed: false, filter, started: Instant::now() };
+    if let Some(wanted) = env::var("EBE_TEST_LEAKS") {
+        if wanted.as_str() == "1" {
+            LEAKS_FROM.set(leak_checkpoint());
+        }
+    }
+    t
 }
 
 /// End a test that returned, with the exit code that says whether it passed.
 fn finish(t: Test) -> i32 {
+    if LEAKS_FROM.get() != 0 {
+        scrub_stack();
+    }
     end(if t.failed { 1 } else { 0 })
+}
+
+/// Zero the stack below the caller, where the test ran. The search for leaks takes any
+/// word on the stack that holds a block's address for a pointer to it, and the frames the
+/// test left behind still hold its pointers.
+fn scrub_stack() {
+    let mut area: [usize; 8192] = [0; 8192];
+    // read, so that the zeroes are written
+    area[8191] = area[0];
 }
 
 /// End a test that returned a `Result`: an `Err` fails it.

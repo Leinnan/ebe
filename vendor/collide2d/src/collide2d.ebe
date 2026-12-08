@@ -1,0 +1,1228 @@
+//! Collision for 2D games that move their own bodies: circles, capsules and boxes in a
+//! [Space], which finds what each sensor touches every step and answers ray casts, shape
+//! casts and overlap queries, as avian2d does for kinematic and static bodies and sensors.
+//! There is no solver: nothing is pushed apart, which a game's own steering does.
+//!
+//! - **Bodies.** [Space::add] puts a [Shape] at a position, with [Layers] (what it is and
+//!   what it meets) and a number of the game's own (an entity's bits). Move it with
+//!   [Space::set_position]; [Space::set_enabled] takes it out for a while, as a pool does.
+//! - **Contacts.** Each [Space::step] finds, for every sensor (and every body made
+//!   [BodyDesc::collecting]), the bodies it overlaps: [Space::colliding] lists them, as
+//!   avian's `CollidingEntities` does, and [Space::events] says which pairs started and
+//!   stopped touching.
+//! - **Queries.** [Space::cast_ray], [Space::cast_shape], [Space::intersections] and
+//!   [Space::point] with a [Filter] of layers and bodies to leave out.
+//!
+//! A uniform grid finds the bodies near each other; give [Space::new] a cell about the size
+//! of the common bodies.
+//!
+//! ```
+//! use collide2d::{BodyDesc, Filter, Layers, Shape, Space};
+//! use core::math3d::Vec2;
+//!
+//! const DEFAULT: u32 = 1;
+//! const HITTABLE: u32 = 2;
+//! const ATTACK: u32 = 4;
+//!
+//! let mut space = Space::new(32.0);
+//! let enemy = space.add(BodyDesc::new(Shape::circle(8.0)).at(Vec2::new(40.0, 0.0)).layers(Layers::new(HITTABLE, ATTACK)));
+//! let bullet = space.add(BodyDesc::new(Shape::circle(3.0)).at(Vec2::new(33.0, 0.0)).layers(Layers::new(ATTACK, HITTABLE)).sensor());
+//! space.step();
+//! assert(space.colliding(bullet).contains(&enemy));
+//! let wall = space.cast_ray(Vec2::ZERO, Vec2::new(1.0, 0.0), 100.0, &Filter::mask(DEFAULT)); // => None
+//! ```
+
+use core::math3d::Vec2;
+
+/// A body's shape, about its position.
+#[copy]
+pub enum Shape {
+    /// A circle of this radius.
+    Circle(f32),
+    /// The points within the radius of the segment between two points: a capsule.
+    Capsule(Vec2, Vec2, f32),
+    /// A box of these half extents, kept upright whatever the body's rotation.
+    Rect(Vec2),
+}
+
+impl Shape {
+    /// A circle of `radius`.
+    pub fn circle(radius: f32) -> Shape {
+        Shape::Circle(radius)
+    }
+
+    /// An upright capsule: a segment `length` long along y, rounded by `radius`, as
+    /// avian's `Collider::capsule(radius, length)`.
+    pub fn capsule(radius: f32, length: f32) -> Shape {
+        Shape::Capsule(Vec2::new(0.0, -length / 2.0), Vec2::new(0.0, length / 2.0), radius)
+    }
+
+    /// A capsule round the segment from `a` to `b`, as avian's `Collider::capsule_endpoints`.
+    pub fn capsule_endpoints(radius: f32, a: Vec2, b: Vec2) -> Shape {
+        Shape::Capsule(a, b, radius)
+    }
+
+    /// An upright box `width` by `height`.
+    pub fn rect(width: f32, height: f32) -> Shape {
+        Shape::Rect(Vec2::new(width / 2.0, height / 2.0))
+    }
+}
+
+/// What a body is and what it meets, as avian's `CollisionLayers`: two bodies meet when
+/// each one's `filters` has a bit of the other's `memberships`.
+#[copy]
+pub struct Layers {
+    /// The layers it is a member of, a bit each.
+    pub memberships: u32,
+    /// The layers it meets.
+    pub filters: u32,
+}
+
+impl Layers {
+    /// Members of `memberships`, meeting `filters`.
+    pub fn new(memberships: u32, filters: u32) -> Layers {
+        Layers { memberships, filters }
+    }
+
+    /// Member of every layer, meeting every layer: the default.
+    pub fn all() -> Layers {
+        Layers { memberships: 4294967295, filters: 4294967295 }
+    }
+
+    /// Whether bodies of these layers and of `other` meet.
+    pub fn meet(self, other: Layers) -> bool {
+        (self.memberships & other.filters) != 0 && (other.memberships & self.filters) != 0
+    }
+}
+
+/// A body of a [Space]. It stays valid until the body is removed.
+#[copy]
+pub struct BodyId {
+    index: u32,
+    generation: u32,
+}
+
+impl BodyId {
+    /// The slot of the body, for tables of the game's own.
+    pub fn index(self) -> u32 {
+        self.index
+    }
+}
+
+impl Eq for BodyId {
+    fn eq(&self, other: &BodyId) -> bool {
+        self.index == other.index && self.generation == other.generation
+    }
+}
+
+/// A body to add: its shape and where it is, made with [BodyDesc::new] and the methods
+/// after it.
+#[copy]
+pub struct BodyDesc {
+    /// Its shape, about its position.
+    pub shape: Shape,
+    /// Where it is.
+    pub position: Vec2,
+    /// How far it is turned anticlockwise, in radians; boxes stay upright.
+    pub rotation: f32,
+    /// What it is and what it meets.
+    pub layers: Layers,
+    /// A sensor lists what it touches (it collects) and is left out of casts that leave
+    /// sensors out.
+    pub sensor: bool,
+    /// Whether it lists what it touches, as avian's `CollidingEntities`.
+    pub collecting: bool,
+    /// A number of the game's own, such as an entity's bits.
+    pub user: u64,
+}
+
+impl BodyDesc {
+    /// A body of `shape` at the origin, of every layer.
+    pub fn new(shape: Shape) -> BodyDesc {
+        BodyDesc { shape, position: Vec2::ZERO, rotation: 0.0, layers: Layers::all(), sensor: false, collecting: false, user: 0 }
+    }
+
+    /// At `position`.
+    pub fn at(self, position: Vec2) -> BodyDesc {
+        BodyDesc { position, ..self }
+    }
+
+    /// Turned `rotation` radians anticlockwise (boxes stay upright).
+    pub fn turned(self, rotation: f32) -> BodyDesc {
+        BodyDesc { rotation, ..self }
+    }
+
+    /// Of `layers`.
+    pub fn layers(self, layers: Layers) -> BodyDesc {
+        BodyDesc { layers, ..self }
+    }
+
+    /// A sensor, which lists what it touches.
+    pub fn sensor(self) -> BodyDesc {
+        BodyDesc { sensor: true, collecting: true, ..self }
+    }
+
+    /// Listing what it touches, sensor or not.
+    pub fn collecting(self) -> BodyDesc {
+        BodyDesc { collecting: true, ..self }
+    }
+
+    /// With a number of the game's own.
+    pub fn user(self, user: u64) -> BodyDesc {
+        BodyDesc { user, ..self }
+    }
+}
+
+/// Two bodies that started or stopped touching in a step, as avian's `CollisionStart` and
+/// `CollisionEnd`; `a` is the one that collects.
+#[copy]
+pub struct Contact {
+    /// The body that collects (the first in order when both do).
+    pub a: BodyId,
+    /// The body it touched.
+    pub b: BodyId,
+    /// Whether they started touching; `false` when they stopped.
+    pub started: bool,
+}
+
+/// What a query may find: bodies of a layer in `mask`, sensors or not, and not the bodies
+/// left out.
+pub struct Filter {
+    /// The layers a body must be a member of, one at least.
+    pub mask: u32,
+    /// Whether sensors may be found.
+    pub sensors: bool,
+    /// Bodies never found.
+    pub excluded: Vec<BodyId>,
+}
+
+impl Filter {
+    /// Every body.
+    pub fn new() -> Filter {
+        Filter { mask: 4294967295, sensors: true, excluded: Vec::new() }
+    }
+
+    /// The bodies that are members of a layer in `mask`, as avian's
+    /// `SpatialQueryFilter::from_mask`.
+    pub fn mask(mask: u32) -> Filter {
+        Filter { mask, sensors: true, excluded: Vec::new() }
+    }
+
+    /// Not `body`.
+    pub fn excluding(self, body: BodyId) -> Filter {
+        let mut f = self;
+        f.excluded.push(body);
+        f
+    }
+
+    /// No sensors.
+    pub fn without_sensors(self) -> Filter {
+        let mut f = self;
+        f.sensors = false;
+        f
+    }
+}
+
+/// Where a ray met a body.
+#[copy]
+pub struct RayHit {
+    /// The body met.
+    pub body: BodyId,
+    /// How far along the ray, in units of its direction's length 1.
+    pub distance: f32,
+    /// Where the ray met it.
+    pub point: Vec2,
+    /// The body's surface's normal there; against the ray when it starts inside.
+    pub normal: Vec2,
+}
+
+/// Where a moving shape met a body.
+#[copy]
+pub struct ShapeHit {
+    /// The body met.
+    pub body: BodyId,
+    /// How far the shape moved, in units of its direction's length 1.
+    pub distance: f32,
+    /// The normal of the body's surface where they met, towards the moving shape.
+    pub normal: Vec2,
+}
+
+// a shape where it is: a rounded segment (a circle when a == b) or an upright box
+#[copy]
+struct Placed {
+    boxy: bool,
+    a: Vec2,
+    b: Vec2,
+    radius: f32,
+    half: Vec2,
+}
+
+fn rotate(v: Vec2, angle: f32) -> Vec2 {
+    if angle == 0.0 {
+        return v;
+    }
+    let (s, c) = (angle.sin(), angle.cos());
+    Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+fn place(shape: Shape, position: Vec2, rotation: f32) -> Placed {
+    match shape {
+        Shape::Circle(r) => Placed { boxy: false, a: position, b: position, radius: r, half: Vec2::ZERO },
+        Shape::Capsule(a, b, r) => Placed { boxy: false, a: position + rotate(a, rotation), b: position + rotate(b, rotation), radius: r, half: Vec2::ZERO },
+        Shape::Rect(half) => Placed { boxy: true, a: position, b: position, radius: 0.0, half },
+    }
+}
+
+fn bounds(p: Placed) -> (Vec2, Vec2) {
+    if p.boxy {
+        return (p.a - p.half, p.a + p.half);
+    }
+    let r = Vec2::splat(p.radius);
+    (p.a.min(p.b) - r, p.a.max(p.b) + r)
+}
+
+// the signed distance from a point to an upright box
+fn box_distance(point: Vec2, center: Vec2, half: Vec2) -> f32 {
+    let d = (point - center).abs() - half;
+    let outside = d.max(Vec2::ZERO).length();
+    let inside = d.x.max(d.y).min(0.0);
+    outside + inside
+}
+
+// the closest points of two segments
+fn closest_segments(p1: Vec2, q1: Vec2, p2: Vec2, q2: Vec2) -> (Vec2, Vec2) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let eps = 0.000001;
+    let mut s = 0.0;
+    let mut t = 0.0;
+    if a <= eps && e <= eps {
+        return (p1, p2);
+    }
+    if a <= eps {
+        t = (f / e).clamp(0.0, 1.0);
+    } else {
+        let c = d1.dot(r);
+        if e <= eps {
+            s = (-c / a).clamp(0.0, 1.0);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            if denom != 0.0 {
+                s = ((b * f - c * e) / denom).clamp(0.0, 1.0);
+            }
+            t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+        }
+    }
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+// the distance between a segment and an upright box: smallest along the segment, which
+// a ternary search finds since the distance to a convex shape is convex
+fn segment_box_distance(a: Vec2, b: Vec2, center: Vec2, half: Vec2) -> f32 {
+    if a.distance_squared(b) < 0.000001 {
+        return box_distance(a, center, half);
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let mut i = 0;
+    while i < 40 {
+        let m1 = lo + (hi - lo) / 3.0;
+        let m2 = hi - (hi - lo) / 3.0;
+        if box_distance(a.lerp(b, m1), center, half) < box_distance(a.lerp(b, m2), center, half) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+        i += 1;
+    }
+    box_distance(a.lerp(b, (lo + hi) / 2.0), center, half)
+}
+
+// how far apart two placed shapes are; less than 0 when they overlap
+fn distance(p: Placed, q: Placed) -> f32 {
+    if p.boxy && q.boxy {
+        let d = (p.a - q.a).abs() - (p.half + q.half);
+        return d.max(Vec2::ZERO).length() + d.x.max(d.y).min(0.0);
+    }
+    if p.boxy {
+        return segment_box_distance(q.a, q.b, p.a, p.half) - q.radius;
+    }
+    if q.boxy {
+        return segment_box_distance(p.a, p.b, q.a, q.half) - p.radius;
+    }
+    let (x, y) = closest_segments(p.a, p.b, q.a, q.b);
+    x.distance(y) - p.radius - q.radius
+}
+
+// where a ray from `o` along unit `d` first meets a placed shape, and the normal there
+fn ray_placed(o: Vec2, d: Vec2, max: f32, p: Placed) -> Option<(f32, Vec2)> {
+    let probe = Placed { boxy: false, a: o, b: o, radius: 0.0, half: Vec2::ZERO };
+    if distance(probe, p) <= 0.0 {
+        return Some((0.0, -d));
+    }
+    if p.boxy {
+        let lo = p.a - p.half;
+        let hi = p.a + p.half;
+        let mut t_in = 0.0;
+        let mut t_out = max;
+        let mut normal = Vec2::ZERO;
+        let axes = [(o.x, d.x, lo.x, hi.x, Vec2::new(1.0, 0.0)), (o.y, d.y, lo.y, hi.y, Vec2::new(0.0, 1.0))];
+        for axis in axes.iter() {
+            let (start, dir, low, high, unit) = *axis;
+            if dir.abs() < 0.0000001 {
+                if start < low || start > high {
+                    return None;
+                }
+                continue;
+            }
+            let mut t1 = (low - start) / dir;
+            let mut t2 = (high - start) / dir;
+            let mut n = -unit;
+            if t1 > t2 {
+                let swap = t1;
+                t1 = t2;
+                t2 = swap;
+                n = unit;
+            }
+            if t1 > t_in {
+                t_in = t1;
+                normal = n;
+            }
+            if t2 < t_out {
+                t_out = t2;
+            }
+            if t_in > t_out {
+                return None;
+            }
+        }
+        return Some((t_in, normal));
+    }
+    let mut best: Option<(f32, Vec2)> = None;
+    // the round ends
+    for center in [p.a, p.b].iter() {
+        let m = o - *center;
+        let b = m.dot(d);
+        let c = m.dot(m) - p.radius * p.radius;
+        let disc = b * b - c;
+        if disc >= 0.0 {
+            let t = -b - disc.sqrt();
+            best = closer(best, t, (o + d * t - *center).normalize_or_zero(), max);
+        }
+    }
+    // the straight sides
+    let along = p.b - p.a;
+    let length = along.length();
+    if length > 0.000001 {
+        let u = along / length;
+        let n = u.perp();
+        let nd = n.dot(d);
+        if nd.abs() > 0.0000001 {
+            for side in [1.0, -1.0].iter() {
+                let t = (*side * p.radius - n.dot(o - p.a)) / nd;
+                let hit = o + d * t;
+                let s = u.dot(hit - p.a);
+                if s >= 0.0 && s <= length {
+                    best = closer(best, t, n * *side, max);
+                }
+            }
+        }
+    }
+    best
+}
+
+// the nearer of a hit so far and one at `t`, within 0 to `max`
+fn closer(best: Option<(f32, Vec2)>, t: f32, n: Vec2, max: f32) -> Option<(f32, Vec2)> {
+    if t < 0.0 || t > max {
+        return best;
+    }
+    match best {
+        Some(b) => {
+            if t < b.0 { Some((t, n)) } else { best }
+        }
+        None => Some((t, n)),
+    }
+}
+
+struct Body {
+    generation: u32,
+    alive: bool,
+    enabled: bool,
+    is_static: bool,
+    desc: BodyDesc,
+    placed: Placed,
+    touching: Vec<BodyId>,
+    before: Vec<BodyId>,
+}
+
+// a body in more cells than this goes in a list every query looks at
+const BIG: i64 = 64;
+
+/// The inclusive cell rectangle of a body, or of all the small bodies in a grid.
+#[copy]
+struct CellRect {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+impl CellRect {
+    fn area(&self) -> i64 {
+        (self.x1 - self.x0 + 1) * (self.y1 - self.y0 + 1)
+    }
+
+    fn push_entries(&self, entries: &mut Vec<(i64, u32)>, body: u32) {
+        for y in self.y0..self.y1 + 1 {
+            for x in self.x0..self.x1 + 1 {
+                entries.push((cell_key(x, y), body));
+            }
+        }
+    }
+}
+
+#[copy]
+struct GridCoverage {
+    rect: CellRect,
+    places: i64,
+}
+
+impl GridCoverage {
+    fn empty() -> GridCoverage {
+        GridCoverage { rect: CellRect { x0: i64::MAX, y0: i64::MAX, x1: i64::MIN, y1: i64::MIN }, places: 0 }
+    }
+
+    fn include(&mut self, cells: CellRect, places: i64) {
+        self.rect.x0 = self.rect.x0.min(cells.x0);
+        self.rect.y0 = self.rect.y0.min(cells.y0);
+        self.rect.x1 = self.rect.x1.max(cells.x1);
+        self.rect.y1 = self.rect.y1.max(cells.y1);
+        self.places += places;
+    }
+}
+
+/// Static coverage and sparse entries survive rebuilds caused by moving bodies.
+struct StaticGrid {
+    dirty: bool,
+    coverage: GridCoverage,
+    entries: Vec<(i64, u32)>,
+    big: Vec<u32>,
+}
+
+/// Bodies, the grid that finds the ones near each other, and what touched what in the last
+/// step.
+pub struct Space {
+    bodies: Vec<Body>,
+    free: Vec<u32>,
+    cell: f32,
+    // (cell, body) for every cell each enabled body's bounds cover, in the order of cells
+    entries: Vec<(i64, u32)>,
+    static_grid: StaticGrid,
+    moving_entries: Vec<(i64, u32)>,
+    moving_big: Vec<u32>,
+    // or, when the bodies' cells fit a small enough rectangle, the bodies of each cell of it
+    // one after another: those of cell c from starts[c] to starts[c + 1]
+    dense: bool,
+    gx: i64,
+    gy: i64,
+    gw: i64,
+    gh: i64,
+    starts: Vec<u32>,
+    items: Vec<u32>,
+    big: Vec<u32>,
+    dirty: bool,
+    stamps: Vec<u32>,
+    stamp: u32,
+    events: Vec<Contact>,
+}
+
+fn cell_key(x: i64, y: i64) -> i64 {
+    (x << 32) | (y & 4294967295)
+}
+
+/// Merge already ordered runs, retaining body-slot order within a sparse cell.
+fn merge_grid_runs<T>(out: &mut Vec<T>, statics: [T], moving: &mut Vec<T>) {
+    if statics.is_empty() {
+        core::swap(out, moving);
+        return;
+    }
+    let mut left = 0;
+    let mut right = 0;
+    while left < statics.len() && right < moving.len() {
+        if statics[left] < moving[right] {
+            out.push(statics[left].clone());
+            left += 1;
+        } else {
+            out.push(moving[right].clone());
+            right += 1;
+        }
+    }
+    out.extend_from_slice(statics[left..]);
+    out.extend_from_slice(moving.as_slice()[right..]);
+}
+
+impl Space {
+    /// An empty space, its grid's cells `cell_size` units across.
+    pub fn new(cell_size: f32) -> Space {
+        Space {
+            bodies: Vec::new(), free: Vec::new(), cell: cell_size.max(0.001), entries: Vec::new(),
+            static_grid: StaticGrid { dirty: false, coverage: GridCoverage::empty(), entries: Vec::new(), big: Vec::new() },
+            moving_entries: Vec::new(), moving_big: Vec::new(),
+            dense: false, gx: 0, gy: 0, gw: 0, gh: 0, starts: Vec::new(), items: Vec::new(),
+            big: Vec::new(), dirty: false, stamps: Vec::new(), stamp: 0, events: Vec::new(),
+        }
+    }
+
+    // bodies
+
+    /// Add a body.
+    pub fn add(&mut self, desc: BodyDesc) -> BodyId {
+        let placed = place(desc.shape, desc.position, desc.rotation);
+        self.dirty = true;
+        match self.free.pop() {
+            Some(index) => {
+                let body = &mut self.bodies[index as usize];
+                body.alive = true;
+                body.enabled = true;
+                body.is_static = false;
+                body.desc = desc;
+                body.placed = placed;
+                body.touching.clear();
+                body.before.clear();
+                BodyId { index, generation: body.generation }
+            }
+            None => {
+                let index = self.bodies.len() as u32;
+                self.bodies.push(Body { generation: 0, alive: true, enabled: true, is_static: false, desc, placed, touching: Vec::new(), before: Vec::new() });
+                self.stamps.push(0);
+                BodyId { index, generation: 0 }
+            }
+        }
+    }
+
+    /// Take a body away; `false` when it was gone already.
+    pub fn remove(&mut self, id: BodyId) -> bool {
+        if !self.contains(id) {
+            return false;
+        }
+        let body = &mut self.bodies[id.index as usize];
+        self.static_grid.dirty |= body.is_static;
+        body.alive = false;
+        body.generation += 1;
+        body.touching.clear();
+        body.before.clear();
+        self.free.push(id.index);
+        self.dirty = true;
+        true
+    }
+
+    /// Whether the body is there.
+    pub fn contains(&self, id: BodyId) -> bool {
+        (id.index as usize) < self.bodies.len() && self.bodies[id.index as usize].alive && self.bodies[id.index as usize].generation == id.generation
+    }
+
+    /// How many bodies there are.
+    pub fn len(&self) -> usize {
+        self.bodies.len() - self.free.len()
+    }
+
+    fn body(&self, id: BodyId) -> &Body {
+        if !self.contains(id) {
+            panic("the body {} is not in the space", id.index);
+        }
+        &self.bodies[id.index as usize]
+    }
+
+    fn body_mut(&mut self, id: BodyId) -> &mut Body {
+        if !self.contains(id) {
+            panic("the body {} is not in the space", id.index);
+        }
+        &mut self.bodies[id.index as usize]
+    }
+
+    /// What the body was made of, where it is now.
+    pub fn desc(&self, id: BodyId) -> BodyDesc {
+        self.body(id).desc
+    }
+
+    /// Where the body is.
+    pub fn position(&self, id: BodyId) -> Vec2 {
+        self.body(id).desc.position
+    }
+
+    /// The game's number of the body.
+    pub fn user(&self, id: BodyId) -> u64 {
+        self.body(id).desc.user
+    }
+
+    /// Cache this body's cell entries across sparse-grid rebuilds. Use for bodies that
+    /// rarely move. Moving, reshaping or disabling one invalidates the cache.
+    pub fn set_static(&mut self, id: BodyId, is_static: bool) {
+        let body = self.body_mut(id);
+        if body.is_static != is_static {
+            body.is_static = is_static;
+            self.static_grid.dirty = true;
+            self.dirty = true;
+        }
+    }
+
+    /// Move the body.
+    pub fn set_position(&mut self, id: BodyId, position: Vec2) {
+        let body = self.body_mut(id);
+        body.desc.position = position;
+        body.placed = place(body.desc.shape, position, body.desc.rotation);
+        self.static_grid.dirty |= body.is_static;
+        self.dirty = true;
+    }
+
+    /// Move and turn the body.
+    pub fn set_transform(&mut self, id: BodyId, position: Vec2, rotation: f32) {
+        let body = self.body_mut(id);
+        if body.desc.position == position && body.desc.rotation == rotation {
+            return;
+        }
+        body.desc.position = position;
+        body.desc.rotation = rotation;
+        body.placed = place(body.desc.shape, position, rotation);
+        self.static_grid.dirty |= body.is_static;
+        self.dirty = true;
+    }
+
+    /// Give the body another shape.
+    pub fn set_shape(&mut self, id: BodyId, shape: Shape) {
+        let body = self.body_mut(id);
+        body.desc.shape = shape;
+        body.placed = place(shape, body.desc.position, body.desc.rotation);
+        self.static_grid.dirty |= body.is_static;
+        self.dirty = true;
+    }
+
+    /// Put the body in other layers.
+    pub fn set_layers(&mut self, id: BodyId, layers: Layers) {
+        self.body_mut(id).desc.layers = layers;
+    }
+
+    /// Take the body out of contacts and queries, or put it back, as a pool disables an
+    /// entity; taken out, it touches nothing.
+    pub fn set_enabled(&mut self, id: BodyId, enabled: bool) {
+        let body = self.body_mut(id);
+        if body.enabled != enabled {
+            body.enabled = enabled;
+            if !enabled {
+                body.touching.clear();
+            }
+            self.static_grid.dirty |= body.is_static;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the body takes part.
+    pub fn is_enabled(&self, id: BodyId) -> bool {
+        self.body(id).enabled
+    }
+
+    // the grid
+
+    fn cells_of(&self, lo: Vec2, hi: Vec2) -> (i64, i64, i64, i64) {
+        ((lo.x / self.cell).floor() as i64, (lo.y / self.cell).floor() as i64, (hi.x / self.cell).floor() as i64, (hi.y / self.cell).floor() as i64)
+    }
+
+    fn body_cells(&self, body: &Body) -> CellRect {
+        let (lo, hi) = bounds(body.placed);
+        let (x0, y0, x1, y1) = self.cells_of(lo, hi);
+        CellRect { x0, y0, x1, y1 }
+    }
+
+    fn rebuild_statics(&mut self) {
+        self.static_grid.dirty = false;
+        self.static_grid.coverage = GridCoverage::empty();
+        self.static_grid.entries.clear();
+        self.static_grid.big.clear();
+        for i in 0..self.bodies.len() {
+            let body = &self.bodies[i];
+            if body.alive && body.enabled && body.is_static {
+                let cells = self.body_cells(body);
+                let places = cells.area();
+                if places > BIG {
+                    self.static_grid.big.push(i as u32);
+                } else {
+                    self.static_grid.coverage.include(cells, places);
+                    cells.push_entries(&mut self.static_grid.entries, i as u32);
+                }
+            }
+        }
+        self.static_grid.entries.as_mut_slice().sort_by_key(|e: &(i64, u32)| e.0);
+    }
+
+    fn rebuild(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.entries.clear();
+        self.big.clear();
+        if self.static_grid.dirty {
+            self.rebuild_statics();
+        }
+        let mut coverage = self.static_grid.coverage;
+        for body in self.bodies.iter() {
+            if body.alive && body.enabled && !body.is_static {
+                let cells = self.body_cells(body);
+                let places = cells.area();
+                if places <= BIG {
+                    coverage.include(cells, places);
+                }
+            }
+        }
+        let area = if coverage.places > 0 { coverage.rect.area() } else { 0 };
+        self.dense = coverage.places > 0 && area <= coverage.places * 4 + 4096;
+        if self.dense {
+            self.rebuild_dense(coverage.rect, area as usize);
+        } else {
+            self.rebuild_sparse();
+        }
+    }
+
+    fn rebuild_sparse(&mut self) {
+        self.moving_entries.clear();
+        self.moving_big.clear();
+        for i in 0..self.bodies.len() {
+            let body = &self.bodies[i];
+            if body.alive && body.enabled && !body.is_static {
+                let cells = self.body_cells(body);
+                if cells.area() > BIG {
+                    self.moving_big.push(i as u32);
+                } else {
+                    cells.push_entries(&mut self.moving_entries, i as u32);
+                }
+            }
+        }
+        self.moving_entries.as_mut_slice().sort_by_key(|e: &(i64, u32)| e.0);
+        merge_grid_runs(&mut self.entries, self.static_grid.entries.as_slice(), &mut self.moving_entries);
+        merge_grid_runs(&mut self.big, self.static_grid.big.as_slice(), &mut self.moving_big);
+    }
+
+    fn rebuild_dense(&mut self, rect: CellRect, area: usize) {
+        self.gx = rect.x0;
+        self.gy = rect.y0;
+        self.gw = rect.x1 - rect.x0 + 1;
+        self.gh = rect.y1 - rect.y0 + 1;
+        self.starts.clear();
+        self.starts.resize(area + 1, 0);
+        // count, then place: a counting sort by cell
+        for pass in 0..2 {
+            if pass == 1 {
+                let mut total: u32 = 0;
+                for start in self.starts.iter_mut() {
+                    let count = *start;
+                    *start = total;
+                    total += count;
+                }
+                self.items.clear();
+                self.items.resize(total as usize, 0);
+            }
+            for i in 0..self.bodies.len() {
+                let body = &self.bodies[i];
+                if body.alive && body.enabled {
+                    let cells = self.body_cells(body);
+                    if cells.area() > BIG {
+                        if pass == 0 {
+                            self.big.push(i as u32);
+                        }
+                    } else {
+                        for y in cells.y0..cells.y1 + 1 {
+                            for x in cells.x0..cells.x1 + 1 {
+                                let c = ((y - self.gy) * self.gw + (x - self.gx)) as usize;
+                                if pass == 0 {
+                                    self.starts[c] += 1;
+                                } else {
+                                    // starts[c] counts up as the cell fills: shifted back below
+                                    let at = self.starts[c] as usize;
+                                    self.items[at] = i as u32;
+                                    self.starts[c] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // each start was moved to its cell's end, which is the next cell's start
+        let mut c = self.starts.len() - 1;
+        while c > 0 {
+            self.starts[c] = self.starts[c - 1];
+            c -= 1;
+        }
+        self.starts[0] = 0;
+    }
+
+    // where the bodies of a cell are, from and to: in `items` or in `entries`
+    fn cell_range(&self, x: i64, y: i64) -> (usize, usize) {
+        if self.dense {
+            if x < self.gx || y < self.gy || x >= self.gx + self.gw || y >= self.gy + self.gh {
+                return (0, 0);
+            }
+            let c = ((y - self.gy) * self.gw + (x - self.gx)) as usize;
+            return (self.starts[c] as usize, self.starts[c + 1] as usize);
+        }
+        let key = cell_key(x, y);
+        (self.first_of(key), self.first_of(key + 1))
+    }
+
+    fn item(&self, at: usize) -> u32 {
+        if self.dense { self.items[at] } else { self.entries[at].1 }
+    }
+
+    // the first entry of `key`
+    fn first_of(&self, key: i64) -> usize {
+        let mut lo = 0;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.entries[mid].0 < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp += 1;
+        if self.stamp == 0 {
+            for s in self.stamps.iter_mut() {
+                *s = 0;
+            }
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+
+    // the enabled bodies whose cells meet the bounds, each once
+    fn near(&mut self, lo: Vec2, hi: Vec2, out: &mut Vec<u32>) {
+        self.rebuild();
+        out.clear();
+        let stamp = self.next_stamp();
+        let (x0, y0, x1, y1) = self.cells_of(lo, hi);
+        // a huge area: every body
+        if (x1 - x0 + 1) * (y1 - y0 + 1) >(self.entries.len() + self.items.len()) as i64 + 64 {
+            let mut i = 0;
+            while i < self.bodies.len() {
+                if self.bodies[i].alive && self.bodies[i].enabled {
+                    out.push(i as u32);
+                }
+                i += 1;
+            }
+            return;
+        }
+        let mut x = x0;
+        while x <= x1 {
+            let mut y = y0;
+            while y <= y1 {
+                let (from, to) = self.cell_range(x, y);
+                let mut at = from;
+                while at < to {
+                    let b = self.item(at);
+                    if self.stamps[b as usize] != stamp {
+                        self.stamps[b as usize] = stamp;
+                        out.push(b);
+                    }
+                    at += 1;
+                }
+                y += 1;
+            }
+            x += 1;
+        }
+        for b in self.big.iter() {
+            if self.stamps[*b as usize] != stamp {
+                self.stamps[*b as usize] = stamp;
+                out.push(*b);
+            }
+        }
+    }
+
+    fn id_of(&self, index: u32) -> BodyId {
+        BodyId { index, generation: self.bodies[index as usize].generation }
+    }
+
+    // contacts
+
+    /// Find what every collecting body touches now, and the contacts that started and
+    /// stopped since the last step.
+    pub fn step(&mut self) {
+        self.rebuild();
+        self.events.clear();
+        let mut i = 0;
+        while i < self.bodies.len() {
+            let body = &mut self.bodies[i];
+            if body.alive && body.desc.collecting {
+                let mut previous = core::replace(&mut body.before, Vec::new());
+                previous.clear();
+                body.before = core::replace(&mut body.touching, previous);
+            }
+            i += 1;
+        }
+        let mut near: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < self.bodies.len() {
+            let ok = self.bodies[i].alive && self.bodies[i].enabled && self.bodies[i].desc.collecting;
+            if !ok {
+                i += 1;
+                continue;
+            }
+            let (lo, hi) = bounds(self.bodies[i].placed);
+            self.near(lo, hi, &mut near);
+            for j in near.iter() {
+                let j = *j as usize;
+                if j == i {
+                    continue;
+                }
+                let other_collects = self.bodies[j].desc.collecting;
+                // a pair of collecting bodies is looked at once, from the later one's side
+                if other_collects && j < i {
+                    continue;
+                }
+                if !self.bodies[i].desc.layers.meet(self.bodies[j].desc.layers) {
+                    continue;
+                }
+                if distance(self.bodies[i].placed, self.bodies[j].placed) <= 0.0 {
+                    let a = self.id_of(i as u32);
+                    let b = self.id_of(j as u32);
+                    self.bodies[i].touching.push(b);
+                    if other_collects {
+                        self.bodies[j].touching.push(a);
+                    }
+                }
+            }
+            i += 1;
+        }
+        // what started and stopped
+        let mut i = 0;
+        while i < self.bodies.len() {
+            if self.bodies[i].alive && self.bodies[i].desc.collecting {
+                let a = self.id_of(i as u32);
+                let body = &self.bodies[i];
+                let mut started: Vec<Contact> = Vec::new();
+                for b in body.touching.iter() {
+                    if !body.before.contains(b) && self.reports(i, *b) {
+                        started.push(Contact { a, b: *b, started: true });
+                    }
+                }
+                for b in body.before.iter() {
+                    if !body.touching.contains(b) && self.reports(i, *b) {
+                        started.push(Contact { a, b: *b, started: false });
+                    }
+                }
+                self.events.append(&mut started);
+            }
+            i += 1;
+        }
+    }
+
+    // a contact between two collecting bodies is told once, by the one first in order
+    fn reports(&self, i: usize, other: BodyId) -> bool {
+        let j = other.index as usize;
+        if j >= self.bodies.len() || !self.bodies[j].alive || self.bodies[j].generation != other.generation {
+            return true;
+        }
+        !self.bodies[j].desc.collecting || i < j
+    }
+
+    /// The bodies a collecting body touched at the last step.
+    pub fn colliding(&self, id: BodyId) -> [BodyId] {
+        self.body(id).touching.as_slice()
+    }
+
+    /// The contacts that started and stopped at the last step.
+    pub fn events(&self) -> [Contact] {
+        self.events.as_slice()
+    }
+
+    /// Whether two bodies overlap now, whatever their layers.
+    pub fn overlaps(&self, a: BodyId, b: BodyId) -> bool {
+        distance(self.body(a).placed, self.body(b).placed) <= 0.0
+    }
+
+    /// How far apart two bodies are; less than 0 by how deep they overlap.
+    pub fn distance(&self, a: BodyId, b: BodyId) -> f32 {
+        distance(self.body(a).placed, self.body(b).placed)
+    }
+
+    // queries
+
+    fn passes(&self, index: u32, filter: &Filter) -> bool {
+        let body = &self.bodies[index as usize];
+        if (body.desc.layers.memberships & filter.mask) == 0 {
+            return false;
+        }
+        if body.desc.sensor && !filter.sensors {
+            return false;
+        }
+        let id = self.id_of(index);
+        !filter.excluded.contains(&id)
+    }
+
+    /// The first body a ray from `origin` along `direction` meets within `max` units.
+    pub fn cast_ray(&mut self, origin: Vec2, direction: Vec2, max: f32, filter: &Filter) -> Option<RayHit> {
+        self.cast_ray_where(origin, direction, max, filter, |_b: BodyId| true)
+    }
+
+    /// The first body `keep` says yes to that a ray meets, as avian's
+    /// `cast_ray_predicate`.
+    pub fn cast_ray_where(&mut self, origin: Vec2, direction: Vec2, max: f32, filter: &Filter, keep: |BodyId| -> bool) -> Option<RayHit> {
+        self.cast_ray_where_user(origin, direction, max, filter, |body: BodyId, _user: u64| keep(body))
+    }
+
+    /// The first hit accepted by a predicate that also receives the body's user value.
+    pub fn cast_ray_where_user(&mut self, origin: Vec2, direction: Vec2, max: f32, filter: &Filter, keep: |BodyId, u64| -> bool) -> Option<RayHit> {
+        let d = match direction.try_normalize() {
+            Some(d) => d,
+            None => return None,
+        };
+        self.rebuild();
+        let stamp = self.next_stamp();
+        let mut best: Option<RayHit> = None;
+        let big = self.big.clone();
+        for b in big.iter() {
+            best = self.ray_test(*b, stamp, filter, origin, d, max, best, &keep);
+        }
+        // walk the cells along the ray
+        let cell = self.cell;
+        let mut cx = (origin.x / cell).floor() as i64;
+        let mut cy = (origin.y / cell).floor() as i64;
+        let step_x: i64 = if d.x > 0.0 { 1 } else { -1 };
+        let step_y: i64 = if d.y > 0.0 { 1 } else { -1 };
+        let far = f32::MAX;
+        let mut t_x = if d.x.abs() < 0.0000001 { far } else { (((cx + if step_x > 0 { 1 } else { 0 }) as f32) * cell - origin.x) / d.x };
+        let mut t_y = if d.y.abs() < 0.0000001 { far } else { (((cy + if step_y > 0 { 1 } else { 0 }) as f32) * cell - origin.y) / d.y };
+        let dt_x = if d.x.abs() < 0.0000001 { far } else { cell / d.x.abs() };
+        let dt_y = if d.y.abs() < 0.0000001 { far } else { cell / d.y.abs() };
+        let mut steps = 0;
+        loop {
+            let (from, to) = self.cell_range(cx, cy);
+            let mut at = from;
+            while at < to {
+                let b = self.item(at);
+                best = self.ray_test(b, stamp, filter, origin, d, max, best, &keep);
+                at += 1;
+            }
+            let next = t_x.min(t_y);
+            let done = match best {
+                Some(b) => b.distance <= next,
+                None => false,
+            };
+            if done || next > max || steps > 100000 {
+                break;
+            }
+            if t_x < t_y {
+                cx += step_x;
+                t_x += dt_x;
+            } else {
+                cy += step_y;
+                t_y += dt_y;
+            }
+            steps += 1;
+        }
+        best
+    }
+
+    // a body tested against a ray once, kept when nearer than the best so far
+    fn ray_test(&mut self, index: u32, stamp: u32, filter: &Filter, origin: Vec2, d: Vec2, max: f32, best: Option<RayHit>, keep: &|BodyId, u64| -> bool) -> Option<RayHit> {
+        if self.stamps[index as usize] == stamp {
+            return best;
+        }
+        self.stamps[index as usize] = stamp;
+        if !self.passes(index, filter) {
+            return best;
+        }
+        let limit = match best {
+            Some(b) => b.distance,
+            None => max,
+        };
+        match ray_placed(origin, d, limit, self.bodies[index as usize].placed) {
+            Some((t, n)) => {
+                let id = self.id_of(index);
+                if keep(id, self.bodies[index as usize].desc.user) { Some(RayHit { body: id, distance: t, point: origin + d * t, normal: n }) } else { best }
+            }
+            None => best,
+        }
+    }
+
+    /// The first body `shape`, turned `rotation`, meets when moved from `origin` along
+    /// `direction` for up to `max` units; a body it overlaps at the start is met at 0.
+    pub fn cast_shape(&mut self, shape: Shape, origin: Vec2, rotation: f32, direction: Vec2, max: f32, filter: &Filter) -> Option<ShapeHit> {
+        let d = match direction.try_normalize() {
+            Some(d) => d,
+            None => return None,
+        };
+        let (lo0, hi0) = bounds(place(shape, origin, rotation));
+        let (lo1, hi1) = bounds(place(shape, origin + d * max, rotation));
+        let mut near: Vec<u32> = Vec::new();
+        self.near(lo0.min(lo1), hi0.max(hi1), &mut near);
+        let mut best: Option<ShapeHit> = None;
+        for index in near.iter() {
+            if !self.passes(*index, filter) {
+                continue;
+            }
+            let target = self.bodies[*index as usize].placed;
+            let limit = match best {
+                Some(b) => b.distance,
+                None => max,
+            };
+            // conservative advancement: the distance is how far it may move without meeting
+            let mut t = 0.0;
+            let mut hit = false;
+            let mut i = 0;
+            while i < 64 && t <= limit {
+                let gap = distance(place(shape, origin + d * t, rotation), target);
+                if gap <= 0.001 {
+                    hit = true;
+                    break;
+                }
+                t += gap;
+                i += 1;
+            }
+            if hit && t <= limit {
+                let at = origin + d * t;
+                let e = 0.01;
+                let gx = distance(place(shape, at + Vec2::new(e, 0.0), rotation), target) - distance(place(shape, at - Vec2::new(e, 0.0), rotation), target);
+                let gy = distance(place(shape, at + Vec2::new(0.0, e), rotation), target) - distance(place(shape, at - Vec2::new(0.0, e), rotation), target);
+                let normal = Vec2::new(gx, gy).normalize_or(-d);
+                best = Some(ShapeHit { body: self.id_of(*index), distance: t, normal });
+            }
+        }
+        best
+    }
+
+    /// The bodies `shape`, at `position` turned `rotation`, overlaps.
+    pub fn intersections(&mut self, shape: Shape, position: Vec2, rotation: f32, filter: &Filter) -> Vec<BodyId> {
+        let probe = place(shape, position, rotation);
+        let (lo, hi) = bounds(probe);
+        let mut near: Vec<u32> = Vec::new();
+        self.near(lo, hi, &mut near);
+        let mut out: Vec<BodyId> = Vec::new();
+        for index in near.iter() {
+            if self.passes(*index, filter) && distance(probe, self.bodies[*index as usize].placed) <= 0.0 {
+                out.push(self.id_of(*index));
+            }
+        }
+        out
+    }
+
+    /// The bodies `point` is in.
+    pub fn point(&mut self, point: Vec2, filter: &Filter) -> Vec<BodyId> {
+        self.intersections(Shape::Circle(0.0), point, 0.0, filter)
+    }
+}

@@ -1,0 +1,524 @@
+//! Clouds, stars and the moon's glow laid over the sky ([CloudSettings],
+//! [Renderer::set_clouds]): a layer of clouds between two heights marched through along
+//! each ray and lit by the sun or the moon, scattering many times over; stars that turn
+//! about the pole and twinkle; the moon's glow; and the faint light of a night sky. One
+//! [SKY_LAYER_WGSL] layer, of every tier.
+//!
+//! The clouds' coverage is a field of noise that repeats every [CLOUD_TILE] metres, the
+//! same on the CPU ([CloudSettings::cover_at]) as on the GPU, for shadows of clouds on the
+//! ground and for a game's own questions.
+//!
+//! ```ebe no_run
+//! # use core::math3d::{Vec2, Vec3};
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::shader::Library;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let sun = Sun::new(Vec3::new(-0.4, -1.0, -0.3));
+//! # let dt = 1.0 / 60.0;
+//! let mut clouds = CloudSettings::new().with_weather(0.4, 0.45);
+//! // each frame
+//! clouds.drift(dt, Vec2::new(7.0, 2.5));
+//! clouds.key_direction = -sun.direction;
+//! clouds.key_light = sun.color.linear() * sun.intensity;
+//! renderer.set_clouds(app.gpu(), &mut library, &clouds)?;
+//! ```
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::Gpu;
+use ebegine::shader::Library;
+
+/// The size of the largest cloud features, in metres.
+pub const CLOUD_CELL: f32 = 1600.0;
+/// How many cells the first octave of the clouds' noise repeats after.
+pub const CLOUD_PERIOD: u32 = 8;
+/// How far apart the clouds' coverage repeats, in metres: [CLOUD_CELL] times
+/// [CLOUD_PERIOD].
+pub const CLOUD_TILE: f32 = 12800.0;
+const CLOUD_OCTAVES: u32 = 5;
+
+/// The clouds, stars and moon over the sky, as [Renderer::set_clouds] draws them. Lengths
+/// are in metres; directions are of length 1, in the world, up +Y.
+#[copy]
+pub struct CloudSettings {
+    /// The way to the light that lights the clouds: the sun by day, the moon by night.
+    pub key_direction: Vec3,
+    /// That light at the clouds' height, in linear light times its brightness.
+    pub key_light: Vec3,
+    /// The light of the sky on the clouds, in linear light.
+    pub ambient: Vec3,
+    /// How much the sky's light counts for, for light scattered many times in thick
+    /// clouds.
+    pub scattering: f32,
+    /// How far off clouds fade into the sky, in metres.
+    pub fade: f32,
+    /// How much of the sky the clouds cover, from 0 (none) to 1.
+    pub coverage: f32,
+    /// How much light a metre of cloud of full density stops.
+    pub extinction: f32,
+    /// The height of the clouds' bases above the ground.
+    pub bottom: f32,
+    /// The height of their tops.
+    pub top: f32,
+    /// How far the wind has carried them, along X and Z ([CloudSettings::drift]).
+    pub wind: Vec2,
+    /// How many places each ray looks at in the clouds: 16 is enough, 20 is better.
+    pub steps: u32,
+    /// How many places each of those looks at towards the light: 1 or 2.
+    pub light_taps: u32,
+    /// How bright the stars are: 0 by day.
+    pub stars: f32,
+    /// How far the sky has turned about the pole, in radians (the sidereal angle).
+    pub sidereal: f32,
+    /// How far north the place is, in radians: the pole stands that high above the
+    /// horizon to the north, which is -Z.
+    pub latitude: f32,
+    /// Seconds, for the stars' twinkling.
+    pub time: f32,
+    /// The way to the moon.
+    pub moon_direction: Vec3,
+    /// How bright the moon's glow is: 0 for none.
+    pub moon_glow: f32,
+    /// The light of the night sky itself, in linear light.
+    pub night_floor: Vec3,
+    /// How high the ground under the camera is above the height the clouds are measured
+    /// from, added to the camera's own height.
+    pub altitude: f32,
+    /// A number that changes each frame, for the clouds' steps to start at other places.
+    pub frame: u32,
+}
+
+impl CloudSettings {
+    /// Fair-weather clouds (coverage 0.3) from 1500 to 2900 metres lit from straight
+    /// above by white light, no stars, no moon: the light and the night are the game's to
+    /// set.
+    pub fn new() -> CloudSettings {
+        CloudSettings {
+            key_direction: Vec3::Y,
+            key_light: Vec3::splat(3.0),
+            ambient: Vec3::new(0.3, 0.4, 0.55),
+            scattering: 1.6,
+            fade: 30000.0,
+            coverage: 0.3,
+            extinction: 0.004 + 0.02 * 0.55,
+            bottom: 1500.0,
+            top: 2900.0,
+            wind: Vec2::ZERO,
+            steps: 20,
+            light_taps: 2,
+            stars: 0.0,
+            sidereal: 0.0,
+            latitude: 53.4 * 0.017453292,
+            time: 0.0,
+            moon_direction: Vec3::new(0.0, -1.0, 0.0),
+            moon_glow: 0.0,
+            night_floor: Vec3::ZERO,
+            altitude: 0.0,
+            frame: 0,
+        }
+    }
+
+    /// The clouds of a weather: `coverage` of the sky, of `density` from 0 to 1 (clear 0.3
+    /// and 0.55, hazy 0.4 and 0.45, overcast 0.88 and 0.9).
+    pub fn with_weather(self, coverage: f32, density: f32) -> CloudSettings {
+        CloudSettings { coverage, extinction: 0.004 + 0.02 * density, ..self }
+    }
+
+    /// Fewer steps, for small devices: 16 places a ray and one towards the light.
+    pub fn cheap(self) -> CloudSettings {
+        CloudSettings { steps: 16, light_taps: 1, ..self }
+    }
+
+    /// Carries the clouds on by `dt` seconds of wind of `velocity` metres a second, along
+    /// X and Z, the distance kept within one [CLOUD_TILE]; and counts the frame.
+    pub fn drift(&mut self, dt: f32, velocity: Vec2) {
+        self.wind = self.wind + velocity * dt;
+        self.wind = Vec2::new(self.wind.x.rem_euclid(CLOUD_TILE), self.wind.y.rem_euclid(CLOUD_TILE));
+        self.frame = self.frame.wrapping_add(1);
+        self.time += dt;
+    }
+
+    /// How much cloud there is over the point `x`, `z` of the ground, from 0 to 1, as the
+    /// GPU finds it at the clouds' bases: for shadows of clouds and a game's questions.
+    pub fn cover_at(&self, x: f32, z: f32) -> f32 {
+        cloud_density(cloud_base(Vec2::new(x - self.wind.x, z - self.wind.y)), self.coverage)
+    }
+
+    /// The values the layer's shader reads.
+    pub fn values(&self) -> [f32; 40] {
+        let k = self.key_direction.normalize_or(Vec3::Y);
+        let m = self.moon_direction.normalize_or(Vec3::new(0.0, -1.0, 0.0));
+        [
+            k.x,
+            k.y,
+            k.z,
+            0.0,
+            self.key_light.x,
+            self.key_light.y,
+            self.key_light.z,
+            0.0,
+            self.ambient.x,
+            self.ambient.y,
+            self.ambient.z,
+            self.scattering,
+            0.0,
+            0.0,
+            0.0,
+            self.fade.max(1.0),
+            self.coverage.clamp(0.0, 1.0),
+            self.extinction.max(0.0),
+            self.bottom,
+            self.top.max(self.bottom + 1.0),
+            self.wind.x,
+            self.wind.y,
+            self.steps.min(64) as f32,
+            self.light_taps.min(4) as f32,
+            self.stars.max(0.0),
+            self.sidereal,
+            self.time,
+            self.latitude,
+            m.x,
+            m.y,
+            m.z,
+            self.moon_glow.max(0.0),
+            self.night_floor.x,
+            self.night_floor.y,
+            self.night_floor.z,
+            self.altitude,
+            (self.frame % 64) as f32,
+            0.0,
+            0.0,
+            0.0,
+        ]
+    }
+}
+
+fn cloud_hash(x: u32, y: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x8da6b343) ^ y.wrapping_mul(0xd8163841);
+    h = h ^ (h >> 15);
+    h = h.wrapping_mul(0x2c1b3c6d);
+    h = h ^ (h >> 12);
+    h = h.wrapping_mul(0x297a2d39);
+    h = h ^ (h >> 15);
+    (h & 0x00ffffff) as f32 / 16777215.0
+}
+
+fn cloud_smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn cloud_noise(p: Vec2, period: u32) -> f32 {
+    let cell = Vec2::new(p.x.floor(), p.y.floor());
+    let f = p - cell;
+    let wrap = |v: f32| -> u32 { (v as i64).rem_euclid(period as i64) as u32 };
+    let (x0, y0) = (wrap(cell.x), wrap(cell.y));
+    let (x1, y1) = ((x0 + 1) % period, (y0 + 1) % period);
+    let (u, v) = (cloud_smooth(f.x), cloud_smooth(f.y));
+    let (a, b, c, d) = (cloud_hash(x0, y0), cloud_hash(x1, y0), cloud_hash(x0, y1), cloud_hash(x1, y1));
+    let top = a + (b - a) * u;
+    let bottom = c + (d - c) * u;
+    top + (bottom - top) * v
+}
+
+// the field of clouds, 0 to 1, at a point of the ground in metres
+fn cloud_base(xz: Vec2) -> f32 {
+    let mut p = xz * (1.0 / CLOUD_CELL);
+    let mut period = CLOUD_PERIOD;
+    let mut amplitude = 0.5;
+    let mut sum = 0.0;
+    let mut norm = 0.0;
+    for _ in 0..CLOUD_OCTAVES {
+        sum += cloud_noise(p, period) * amplitude;
+        norm += amplitude;
+        p = p * 2.0;
+        period *= 2;
+        amplitude *= 0.5;
+    }
+    sum / norm
+}
+
+fn cloud_density(base: f32, coverage: f32) -> f32 {
+    let threshold = 0.86 - 0.62 * coverage.clamp(0.0, 1.0);
+    ((base - threshold) / 0.18).clamp(0.0, 1.0)
+}
+
+impl Renderer {
+    /// Lays the clouds, stars and moon of `settings` over the sky ([CloudSettings]): the
+    /// first time, the layer `sky_clouds` ([CLOUDS_WGSL]) is put together in `library`
+    /// and set ([Renderer::set_sky_layer]); each time, its values are set. Once a frame,
+    /// before the views are drawn.
+    pub fn set_clouds(&mut self, gpu: &Gpu, library: &mut Library, settings: &CloudSettings) -> Result<(), Error> {
+        let set = match self.sky_layer() {
+            Some(module) => module == "sky_clouds",
+            None => false,
+        };
+        if !set {
+            if !library.has("sky_clouds") {
+                library.add("sky_clouds", CLOUDS_WGSL);
+            }
+            self.set_sky_layer(gpu, library, "sky_clouds")?;
+        }
+        let values = settings.values();
+        self.set_sky_layer_values(gpu, gpu::bytes_of(values.as_slice()));
+        Ok(())
+    }
+}
+
+/// The module `sky_clouds`: the layer [Renderer::set_clouds] lays over the sky.
+pub const CLOUDS_WGSL: str = "
+const CLOUD_CELL: f32 = 1600.0;
+const CLOUD_PERIOD: u32 = 8u;
+const CLOUD_OCTAVES: u32 = 5u;
+const CLOUD_GROUND: f32 = 6360000.0;
+const CLOUD_PI: f32 = 3.141592653589793;
+
+struct Clouds {
+    // the way to the light that lights them
+    key_dir: vec4f,
+    // that light
+    key_color: vec4f,
+    // the sky's light on them, and how much it counts for
+    ambient: vec4f,
+    // w: how far off they fade
+    horizon: vec4f,
+    // coverage, light stopped a metre, the height of the bases and of the tops
+    cloud: vec4f,
+    // how far the wind carried them, places a ray, places towards the light
+    march: vec4f,
+    // the stars' brightness, how far the sky turned, seconds, the latitude
+    night: vec4f,
+    // the way to the moon, and its glow
+    moon: vec4f,
+    // the night sky's light, and the ground's height under the camera
+    night_floor: vec4f,
+    // the frame, for where the steps start
+    frame: vec4f,
+}
+
+@group(2) @binding(0) var<uniform> clouds: Clouds;
+
+fn cloud_hash(x: u32, y: u32) -> f32 {
+    var h = (x * 0x8da6b343u) ^ (y * 0xd8163841u);
+    h ^= h >> 15u;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12u;
+    h *= 0x297a2d39u;
+    h ^= h >> 15u;
+    return f32(h & 0x00ffffffu) / 16777215.0;
+}
+
+fn cloud_smooth(t: f32) -> f32 {
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn cloud_wrap(v: f32, period: u32) -> u32 {
+    let p = i32(period);
+    return u32(((i32(v) % p) + p) % p);
+}
+
+fn cloud_noise(p: vec2f, period: u32) -> f32 {
+    let cell = floor(p);
+    let f = p - cell;
+    let x0 = cloud_wrap(cell.x, period);
+    let y0 = cloud_wrap(cell.y, period);
+    let x1 = (x0 + 1u) % period;
+    let y1 = (y0 + 1u) % period;
+    let u = cloud_smooth(f.x);
+    let v = cloud_smooth(f.y);
+    let top = mix(cloud_hash(x0, y0), cloud_hash(x1, y0), u);
+    let bottom = mix(cloud_hash(x0, y1), cloud_hash(x1, y1), u);
+    return mix(top, bottom, v);
+}
+
+fn cloud_base(xz: vec2f) -> f32 {
+    var p = xz / CLOUD_CELL;
+    var period = CLOUD_PERIOD;
+    var amplitude = 0.5;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0u; i < CLOUD_OCTAVES; i += 1u) {
+        sum += cloud_noise(p, period) * amplitude;
+        norm += amplitude;
+        p *= 2.0;
+        period *= 2u;
+        amplitude *= 0.5;
+    }
+    return sum / norm;
+}
+
+fn cloud_cover(base: f32, coverage: f32) -> f32 {
+    let threshold = 0.86 - 0.62 * clamp(coverage, 0.0, 1.0);
+    return clamp((base - threshold) / 0.18, 0.0, 1.0);
+}
+
+fn cloud_hash3(p: vec3f) -> f32 {
+    let q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+    let r = q + dot(q, q.yxz + 33.33);
+    return fract((r.x + r.y) * r.z);
+}
+
+fn cloud_noise3(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = mix(cloud_hash3(i), cloud_hash3(i + vec3f(1.0, 0.0, 0.0)), u.x);
+    let b = mix(cloud_hash3(i + vec3f(0.0, 1.0, 0.0)), cloud_hash3(i + vec3f(1.0, 1.0, 0.0)), u.x);
+    let c = mix(cloud_hash3(i + vec3f(0.0, 0.0, 1.0)), cloud_hash3(i + vec3f(1.0, 0.0, 1.0)), u.x);
+    let d = mix(cloud_hash3(i + vec3f(0.0, 1.0, 1.0)), cloud_hash3(i + vec3f(1.0, 1.0, 1.0)), u.x);
+    return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
+}
+
+fn cloud_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = 1.0 + g2 - 2.0 * g * cos_theta;
+    return (1.0 - g2) / (4.0 * CLOUD_PI * denom * sqrt(denom));
+}
+
+// how far along a ray from `origin_height` up the way whose up part is `dir_y` the sphere
+// `altitude` above the ground is
+fn cloud_reach(origin_height: f32, dir_y: f32, altitude: f32) -> f32 {
+    let r0 = CLOUD_GROUND + origin_height;
+    let r1 = CLOUD_GROUND + altitude;
+    let b = r0 * dir_y;
+    let c = r0 * r0 - r1 * r1;
+    let disc = b * b - c;
+    if (disc < 0.0) {
+        return -1.0;
+    }
+    return -b + sqrt(disc);
+}
+
+fn cloud_density_at(p: vec3f, altitude01: f32) -> f32 {
+    let coverage = clouds.cloud.x;
+    let wind = clouds.march.xy;
+    let base = cloud_base(p.xz - wind);
+    // flat bases and domed tops: fewer clouds higher up
+    var d = cloud_cover(base, coverage - 0.32 * altitude01 * (1.0 - coverage * 0.6));
+    if (d <= 0.0) {
+        return 0.0;
+    }
+    let profile = cloud_smooth(clamp(altitude01 * 5.0, 0.0, 1.0)) * cloud_smooth(clamp((1.0 - altitude01) * 2.5, 0.0, 1.0));
+    let detail = cloud_noise3(vec3f(p.x - wind.x * 1.3, p.y, p.z - wind.y * 1.3) / 420.0);
+    return clamp(d * profile - detail * 0.35 * (1.0 - d), 0.0, 1.0);
+}
+
+// the light the clouds give the way `dir` (rgb) and how much of what is behind they let
+// through (a)
+fn cloud_march(dir: vec3f, pixel: vec2f) -> vec4f {
+    var radiance = vec3f(0.0);
+    var through = 1.0;
+    let coverage = clouds.cloud.x;
+    let steps = u32(clouds.march.z);
+    if (coverage <= 0.0 || steps == 0u || dir.y <= 0.002) {
+        return vec4f(radiance, through);
+    }
+    let bottom = clouds.cloud.z;
+    let top = clouds.cloud.w;
+    let camera_height = max(view.position.y, 0.0) + clouds.night_floor.w;
+    let t0 = cloud_reach(camera_height, dir.y, bottom);
+    let t1 = cloud_reach(camera_height, dir.y, top);
+    if (t0 <= 0.0 || t1 <= t0) {
+        return vec4f(radiance, through);
+    }
+    let length = min(t1 - t0, 6000.0);
+    let step = length / f32(steps);
+    let q = pixel + 5.588238 * clouds.frame.x;
+    let jitter = fract(52.9829189 * fract(dot(q, vec2f(0.06711056, 0.00583715))));
+    let extinction = clouds.cloud.y;
+    let key = clouds.key_dir.xyz;
+    let cos_theta = dot(dir, key);
+    let taps = u32(clouds.march.w);
+    let origin = vec3f(view.position.x, 0.0, view.position.z);
+    for (var i = 0u; i < steps; i += 1u) {
+        let t = t0 + (f32(i) + jitter) * step;
+        let p = origin + dir * t;
+        let height = clamp((p.y + camera_height - bottom) / (top - bottom), 0.0, 1.0);
+        let d = cloud_density_at(vec3f(p.x, p.y + camera_height, p.z), height);
+        if (d <= 0.001) {
+            continue;
+        }
+        var light_depth = 0.0;
+        for (var j = 0u; j < taps; j += 1u) {
+            let distance = select(300.0, 120.0 + 380.0 * f32(j), taps > 1u);
+            let a = p + key * distance;
+            let ah = clamp((a.y + camera_height - bottom) / (top - bottom), 0.0, 1.0);
+            light_depth += cloud_density_at(vec3f(a.x, a.y + camera_height, a.z), ah) * distance / f32(taps);
+        }
+        let sigma = d * extinction;
+        let powder = 1.0 - exp(-2.0 * light_depth * extinction - 0.2);
+        // light scattered many times, as three octaves (Wrenninge 2013)
+        var direct = vec3f(0.0);
+        var oa = 1.0;
+        var ob = 1.0;
+        var oc = 1.0;
+        for (var o = 0u; o < 3u; o += 1u) {
+            let phase = mix(cloud_phase(cos_theta, -0.25 * oc), cloud_phase(cos_theta, 0.7 * oc), 0.7);
+            direct += clouds.key_color.rgb * oa * phase * exp(-light_depth * extinction * ob);
+            oa *= 0.55;
+            ob *= 0.2;
+            oc *= 0.5;
+        }
+        direct *= mix(1.0, powder, 0.4);
+        let ambient = clouds.ambient.rgb * (0.35 + 0.65 * height);
+        let in_scatter = direct + ambient * clouds.ambient.w;
+        let segment = exp(-sigma * step);
+        radiance += through * in_scatter * (1.0 - segment);
+        through *= segment;
+        if (through < 0.01) {
+            break;
+        }
+    }
+    let fade = exp(-t0 / clouds.horizon.w);
+    let opacity = (1.0 - through) * fade;
+    return vec4f(radiance * fade, 1.0 - opacity);
+}
+
+fn cloud_turn(v: vec3f, axis: vec3f, angle: f32) -> vec3f {
+    let c = cos(angle);
+    let s = sin(angle);
+    return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
+}
+
+fn cloud_stars(dir: vec3f) -> vec3f {
+    let intensity = clouds.night.x;
+    if (intensity <= 0.0 || dir.y < -0.02) {
+        return vec3f(0.0);
+    }
+    let latitude = clouds.night.w;
+    // the pole stands `latitude` above the horizon to the north, -Z
+    let pole = vec3f(0.0, sin(latitude), -cos(latitude));
+    let d = cloud_turn(dir, pole, clouds.night.y);
+    let p = d * 260.0;
+    let cell = floor(p);
+    let f = p - cell;
+    let h = vec3f(
+        fract(sin(dot(cell, vec3f(127.1, 311.7, 74.7))) * 43758.5453),
+        fract(sin(dot(cell, vec3f(269.5, 183.3, 246.1))) * 43758.5453),
+        fract(sin(dot(cell, vec3f(113.5, 271.9, 124.6))) * 43758.5453),
+    );
+    if (h.x < 0.86) {
+        return vec3f(0.0);
+    }
+    let center = 0.25 + 0.5 * h.yzx;
+    let dist = length(f - center);
+    let brightness = pow((h.x - 0.86) / 0.14, 3.0);
+    let twinkle = 0.75 + 0.25 * sin(clouds.night.z * (2.0 + 4.0 * h.y) + h.z * 40.0);
+    let shape = smoothstep(0.16, 0.0, dist);
+    let tint = mix(vec3f(1.0, 0.85, 0.7), vec3f(0.75, 0.85, 1.0), h.z);
+    let air = exp(-0.12 / max(dir.y, 0.03));
+    return tint * brightness * twinkle * shape * air * intensity;
+}
+
+fn sky_layer(d: vec3f, in: SkyLayerIn) -> vec4f {
+    let found = cloud_march(d, in.clip.xy);
+    // behind the clouds: the stars, the moon's glow and the night sky's own light
+    var behind = cloud_stars(d);
+    let moon_cos = max(dot(d, clouds.moon.xyz), 0.0);
+    behind += vec3f(0.8, 0.86, 1.0) * clouds.moon.w * (pow(moon_cos, 900.0) * 0.6 + pow(moon_cos, 60.0) * 0.04);
+    let above = smoothstep(-0.05, 0.25, d.y);
+    behind += clouds.night_floor.rgb * (0.4 + 0.6 * above);
+    return vec4f(found.rgb + behind * found.a, 1.0 - found.a);
+}
+";

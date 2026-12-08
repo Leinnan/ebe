@@ -1,0 +1,101 @@
+//! GPU timing: how long the GPU spent on a span of commands, read a few frames later so the
+//! CPU never waits for it.
+
+/// How many spans a [GpuTimer] keeps in flight: results are read this many uses late.
+const TIMER_RING: usize = 4;
+
+/// Times the GPU work between [GpuTimer::begin] and [GpuTimer::end], once a frame, with
+/// `GL_TIME_ELAPSED` queries. Desktop GL 3.3 has them; WebGL 2 only with
+/// `EXT_disjoint_timer_query_webgl2`, and without it the timer does nothing and
+/// [GpuTimer::ms] stays `None`. Only one timer may be open at a time.
+///
+/// Reading the results is not free: on macOS's GL each frame's check stalls the CPU for
+/// milliseconds. Make timers only while profiling, and [GpuTimer::off] otherwise.
+pub struct GpuTimer {
+    ids: [u32; TIMER_RING],
+    used: [bool; TIMER_RING],
+    next: usize,
+    open: bool,
+    supported: bool,
+    last: Option<f32>,
+}
+
+/// Whether this context can time GPU work.
+pub fn timer_queries_supported() -> bool {
+    !is_gles() || has_extension("GL_EXT_disjoint_timer_query_webgl2") || has_extension("EXT_disjoint_timer_query_webgl2")
+}
+
+impl GpuTimer {
+    /// A timer; call once a GL context is current.
+    pub fn new() -> GpuTimer {
+        let supported = timer_queries_supported();
+        let mut ids = [0u32; TIMER_RING];
+        if supported {
+            unchecked { glGenQueries(TIMER_RING as i32, ids.as_slice().ptr()) };
+        }
+        GpuTimer { ids, used: [false; TIMER_RING], next: 0, open: false, supported, last: None }
+    }
+
+    /// A timer that does nothing, its [GpuTimer::ms] always `None`.
+    pub fn off() -> GpuTimer {
+        GpuTimer { ids: [0u32; TIMER_RING], used: [false; TIMER_RING], next: 0, open: false, supported: false, last: None }
+    }
+
+    /// Starts timing; reads any finished span first.
+    pub fn begin(&mut self) {
+        if !self.supported || self.open {
+            return;
+        }
+        self.poll();
+        let slot = self.next;
+        if self.used[slot] {
+            // its result never came back in time: drop it, reuse the query
+            self.used[slot] = false;
+        }
+        unchecked { glBeginQuery(TIME_ELAPSED, self.ids[slot]) };
+        self.open = true;
+    }
+
+    /// Stops timing what [GpuTimer::begin] started.
+    pub fn end(&mut self) {
+        if !self.open {
+            return;
+        }
+        unchecked { glEndQuery(TIME_ELAPSED) };
+        self.used[self.next] = true;
+        self.next = (self.next + 1) % TIMER_RING;
+        self.open = false;
+    }
+
+    /// The latest span's GPU time in milliseconds (a few frames old), once one is back.
+    pub fn ms(&mut self) -> Option<f32> {
+        self.poll();
+        self.last
+    }
+
+    // reads the finished spans, oldest first, without waiting
+    fn poll(&mut self) {
+        for k in 0..TIMER_RING {
+            let slot = (self.next + k) % TIMER_RING;
+            if !self.used[slot] {
+                continue;
+            }
+            let mut available = 0u32;
+            unchecked { glGetQueryObjectuiv(self.ids[slot], QUERY_RESULT_AVAILABLE, &mut available as *u32) };
+            if available == 0 {
+                break;
+            }
+            let mut ns = 0u32;
+            unchecked { glGetQueryObjectuiv(self.ids[slot], QUERY_RESULT, &mut ns as *u32) };
+            self.used[slot] = false;
+            self.last = Some(ns as f32 / 1.0e6);
+        }
+    }
+
+    /// Frees the queries.
+    pub fn unload(self) {
+        if self.supported {
+            unchecked { glDeleteQueries(TIMER_RING as i32, self.ids.as_slice().ptr()) };
+        }
+    }
+}

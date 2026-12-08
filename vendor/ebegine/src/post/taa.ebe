@@ -1,0 +1,312 @@
+//! Frames joined over time: [Taa].
+//!
+//! A frame has one colour a texel, taken at its middle, so an edge that crosses texels
+//! shows as stairs and whatever is finer than a texel flickers as it moves. Drawing each
+//! frame moved by another part of a pixel ([SceneSettings::jitter]) takes the colour at
+//! another place in the texel each time; the frames mixed together are what many samples a
+//! texel would have given, at the cost of one pass.
+//!
+//! Mixing needs to know where each texel's colour was a frame ago, which is what a view
+//! drawn after a prepass says ([SceneTargets::motion]), and when what is remembered is no
+//! longer true: where it differs from this frame's colours around the texel by more than
+//! they differ from each other, it is pulled back to them.
+//!
+//! The frames can also be joined into a picture bigger than each was drawn
+//! ([TaaSettings::upscaled_to]): a scene drawn at two thirds of the size in each direction
+//! costs less than half as much to light, and as each frame is moved by another part of a
+//! texel, its texels fall in other places of the bigger picture each time and fill it in.
+//! [scaled_size] is the size to draw at for a scale, and [DynamicScale] finds a scale that
+//! keeps the frame within the time it has.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let settings = PostSettings::film();
+//! # let time = frame.time as f32;
+//! let mut taa = Taa::new(app.gpu(), &mut library)?;
+//!
+//! // each frame
+//! let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new().jittered());
+//! let joined = taa.resolve(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene, &TaaSettings::new());
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &joined, frame.view(), &PostSettings { sharpen: 0.5, ..PostSettings::film() }, time);
+//! ```
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Sampler, SamplerDesc, Texture, TextureDesc, VertexLayout};
+use ebegine::render::{Error, FrameGraph, SceneTargets, ViewId};
+use ebegine::shader::Library;
+
+/// How [Taa::resolve] joins a frame to the ones before.
+#[copy]
+pub struct TaaSettings {
+    /// How much of the picture is this frame's where nothing moves, 0 to 1: less is
+    /// smoother, and slower to follow light that changes. What moves fast takes up to a
+    /// quarter.
+    pub blend: f32,
+    /// How far what is remembered may be from the colours around a texel, in their
+    /// spreads, before it is pulled back to them: less leaves fewer trails behind what
+    /// moves, and more flicker in what is finer than a texel.
+    pub tolerance: f32,
+    /// Forget the frames before: after a cut to another camera.
+    pub forget: bool,
+    /// The width of the picture the frames are joined into, in texels: 0 for the width
+    /// of the scene, more for a scene drawn smaller ([TaaSettings::upscaled_to]).
+    pub width: u32,
+    /// The height of that picture, in texels: 0 for the height of the scene.
+    pub height: u32,
+}
+
+impl TaaSettings {
+    /// A tenth of each frame, and what is remembered kept within one and a quarter
+    /// spreads.
+    pub fn new() -> TaaSettings {
+        TaaSettings { blend: 0.1, tolerance: 1.25, forget: false, width: 0, height: 0 }
+    }
+
+    /// The frames joined into a picture `width` by `height`, which a scene drawn smaller
+    /// is made as big as: each frame's texels go where they were taken, which is another
+    /// place each frame.
+    pub fn upscaled_to(self, width: u32, height: u32) -> TaaSettings {
+        TaaSettings { width, height, ..self }
+    }
+}
+
+/// The size to draw a scene at for a picture `width` by `height` at `scale` of it in each
+/// direction: never less than a texel, and even, so that the halves of the steps after
+/// fall on texels.
+pub fn scaled_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let scale = scale.clamp(0.05, 1.0);
+    let (w, h) = (((width as f32 * scale).round() as u32).max(1), ((height as f32 * scale).round() as u32).max(1));
+    if scale >= 1.0 { (width, height) } else { (((w + 1) / 2 * 2).min(width), ((h + 1) / 2 * 2).min(height)) }
+}
+
+/// Finds the scale a scene is drawn at for its frames to take the time they have: a
+/// frame that took longer than [DynamicScale::target] milliseconds on the GPU makes the
+/// scene smaller, one that took less makes it bigger again. The scale moves in steps of
+/// [DynamicScale::step], and only once the frames have kept off the target for a while,
+/// so that the targets the scene is drawn into are not made again every frame.
+#[copy]
+pub struct DynamicScale {
+    /// The time a frame has on the GPU, in milliseconds.
+    pub target: f32,
+    /// The least the scene is drawn at, as a share of its full size.
+    pub least: f32,
+    /// The most the scene is drawn at, as a share of its full size.
+    pub most: f32,
+    /// How much the scale changes at once.
+    pub step: f32,
+    /// The scale now.
+    pub scale: f32,
+    // the frames' time, followed smoothly, and for how many frames it has kept over or
+    // under the target: more than nothing over, less under
+    followed: f32,
+    kept: i32,
+}
+
+impl DynamicScale {
+    /// A frame of `target` milliseconds, the scene drawn at from half the size to the full
+    /// size in steps of a twentieth, at the full size to begin with.
+    pub fn new(target: f32) -> DynamicScale {
+        DynamicScale { target, least: 0.5, most: 1.0, step: 0.05, scale: 1.0, followed: 0.0, kept: 0 }
+    }
+
+    /// The scale kept between `least` and `most`.
+    pub fn within(self, least: f32, most: f32) -> DynamicScale {
+        DynamicScale { least, most, scale: self.scale.clamp(least.min(most), most), ..self }
+    }
+
+    /// The scale for the next frame, after one that took `milliseconds` on the GPU.
+    pub fn update(&mut self, milliseconds: f32) -> f32 {
+        if milliseconds > 0.0 {
+            self.followed = if self.followed <= 0.0 { milliseconds } else { self.followed + (milliseconds - self.followed) * 0.2 };
+            // over by a tenth: smaller soon; under by a fifth: bigger, after longer
+            if self.followed > self.target * 1.1 {
+                self.kept = self.kept.max(0) + 1;
+            } else if self.followed < self.target * 0.8 {
+                self.kept = self.kept.min(0) - 1;
+            } else {
+                self.kept = 0;
+            }
+            if self.kept >= 8 {
+                self.scale -= self.step;
+                self.kept = 0;
+                // what a frame takes goes with the texels drawn: as much less as they are
+                self.followed *= 1.0 - 2.0 * self.step / self.scale.max(0.05);
+            } else if self.kept <= -30 {
+                self.scale += self.step;
+                self.kept = 0;
+                self.followed *= 1.0 + 2.0 * self.step / self.scale.max(0.05);
+            }
+        }
+        self.scale = self.scale.clamp(self.least.min(self.most), self.most);
+        self.scale
+    }
+}
+
+// how many numbers the shader's Taa is
+const TAA_NUMBERS: usize = 36;
+
+// a bind group and the textures it was made of
+struct TaaGroup {
+    ids: [u64; 4],
+    group: BindGroup,
+}
+
+// what is kept for one of a game's views: its values, which each frame writes once, and
+// the groups of its two turns
+struct TaaView {
+    index: u32,
+    values: Buffer,
+    groups: Vec<TaaGroup>,
+}
+
+/// Joins the frames of a view over time, which smooths every edge in it and what flickers
+/// within its surfaces. What it remembers of each view is kept in the [FrameGraph] it is
+/// given (`taa`, and `taa 1` and so on for the other views).
+///
+/// It needs what a prepass leaves, so it joins nothing on a device of the Baseline tier,
+/// nor for a view of several samples a texel: there [Taa::resolve] gives the scene back.
+pub struct Taa {
+    layout: BindLayout,
+    pipeline: Pipeline,
+    // the one that joins a scene drawn smaller into a bigger picture
+    upscale: Pipeline,
+    linear: Sampler,
+    views: Vec<TaaView>,
+}
+
+fn taa_pipeline(gpu: &Gpu, shader: &gpu::Shader, layout: &BindLayout, label: str, entry: str) -> Result<Pipeline, Error> {
+    let no_buffers: Vec<VertexLayout> = Vec::new();
+    let made = gpu.pipeline(&PipelineDesc {
+        label,
+        vertex_entry: "vs_taa",
+        fragment_entry: entry,
+        cull: Cull::None,
+        ..PipelineDesc::new(shader, [layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba16Float)].as_slice())
+    });
+    match made {
+        Ok(pipeline) => Ok(pipeline),
+        Err(error) => Err(Error::Gpu(error)),
+    }
+}
+
+impl Taa {
+    /// What joins frames, whose shader is put together in `library`, which gets the module
+    /// `post_taa`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Taa, Error> {
+        let layout = gpu.bind_layout(
+            "taa",
+            [
+                LayoutEntry::uniform(0, gpu::FRAGMENT),
+                LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::texture(2, 3),
+                LayoutEntry::loaded(4, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(5, gpu::FRAGMENT, Sample::Depth),
+            ]
+                .as_slice(),
+        );
+        if !library.has("post_taa") {
+            library.add("post_taa", TAA_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "post_taa", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let pipeline = taa_pipeline(gpu, &shader, &layout, "taa", "fs_taa")?;
+        let upscale = taa_pipeline(gpu, &shader, &layout, "taa upscale", "fs_taa_up")?;
+        Ok(Taa { layout, pipeline, upscale, linear: gpu.sampler(&SamplerDesc::linear()), views: Vec::new() })
+    }
+
+    /// Joins this frame of the view `id`, as [Renderer::render_view] drew it into `scene`,
+    /// to what is remembered of its frames before, in a pass named `taa` on `encoder`, and
+    /// gives the result: light as half floats of the scene's size, or of the size
+    /// [TaaSettings::upscaled_to] asks for, for the post-processing to take in place of
+    /// [SceneTargets::color]. Once a frame for each view.
+    ///
+    /// The first frame of a view is given as it is, as is one after a frame in which the
+    /// view was not joined, or after its size changed. A scene drawn without a prepass
+    /// has nothing to join it by, and `scene.color` comes back, of its own size.
+    pub fn resolve(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, scene: &SceneTargets, settings: &TaaSettings) -> Texture {
+        let motion = match &scene.motion {
+            Some(motion) => motion.clone(),
+            None => return scene.color.clone(),
+        };
+        let (drawn_width, drawn_height) = (scene.color.width(), scene.color.height());
+        let (width, height) = if settings.width > 0 && settings.height > 0 { (settings.width, settings.height) } else { (drawn_width, drawn_height) };
+        let upscaled = width != drawn_width || height != drawn_height;
+        let name = if id.index() == 0 { String::from("taa") } else { format("taa {}", id.index()) };
+        let history = graph.history(gpu, name.as_str(), &TextureDesc::target(width, height, Format::Rgba16Float));
+        let fresh = history.fresh || settings.forget;
+
+        let mut numbers: Vec<f32> = Vec::with_capacity(TAA_NUMBERS);
+        numbers.extend_from_slice(scene.clip_before_from_clip.to_cols_array().as_slice());
+        numbers.extend_from_slice([width as f32, height as f32, 1.0 / width as f32, 1.0 / height as f32].as_slice());
+        let (far, nearer) = if scene.reversed { (0.0f32, 1.0f32) } else { (1.0f32, -1.0f32) };
+        numbers.extend_from_slice([settings.blend.clamp(0.0, 1.0), if fresh { 1.0 } else { 0.0 }, far, nearer].as_slice());
+        numbers.extend_from_slice([settings.tolerance.max(0.0), 0.0, 0.0, 0.0].as_slice());
+        numbers.extend_from_slice([drawn_width as f32, drawn_height as f32, 1.0 / drawn_width as f32, 1.0 / drawn_height as f32].as_slice());
+        numbers.extend_from_slice([scene.jitter.x, scene.jitter.y, 0.0, 0.0].as_slice());
+
+        let mut at = self.views.len();
+        for index in 0..self.views.len() {
+            if self.views[index].index == id.index() {
+                at = index;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            self.views.push(TaaView { index: id.index(), values: gpu.buffer("taa", BufferKind::Uniform, TAA_NUMBERS as u64 * 4), groups: Vec::new() });
+        }
+        let kept = &mut self.views[at];
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of(numbers.as_slice()));
+        let ids = [scene.color.view().id(), history.before.view().id(), motion.view().id(), scene.depth.view().id()];
+        let mut found = kept.groups.len();
+        for index in 0..kept.groups.len() {
+            let one = &kept.groups[index];
+            if one.ids[0] == ids[0] && one.ids[1] == ids[1] && one.ids[2] == ids[2] && one.ids[3] == ids[3] {
+                found = index;
+                break;
+            }
+        }
+        if found == kept.groups.len() {
+            // two groups a view, since what is remembered is one of two textures taking
+            // turns; more than that are of targets that are gone
+            if kept.groups.len() >= 2 {
+                let _ = kept.groups.remove(0);
+            }
+            let group = gpu.bind_group(
+                "taa",
+                &self.layout,
+                [
+                    Bind::uniform(0, &kept.values),
+                    Bind::view(1, scene.color.view()),
+                    Bind::texture(2, history.before.view(), 3, &self.linear),
+                    Bind::view(4, motion.view()),
+                    Bind::view(5, scene.depth.view()),
+                ]
+                    .as_slice(),
+            );
+            kept.groups.push(TaaGroup { ids, group });
+            found = kept.groups.len() - 1;
+        }
+        let mut pass = graph.pass(encoder, name.as_str(), &PassDesc::new([ColorAttachment::clear(history.now.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.pipeline(if upscaled { &self.upscale } else { &self.pipeline });
+        pass.bind(0, &kept.groups[found].group);
+        pass.draw(3, 1);
+        pass.end();
+        history.now.clone()
+    }
+}

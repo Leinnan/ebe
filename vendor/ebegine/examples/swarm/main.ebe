@@ -1,0 +1,715 @@
+//! A bullet heaven's swarm on `ebegine::sprite`, timed. Thousands of actors steer
+//! towards a player through a grid at 64 steps a second,
+//! keeping apart from their neighbours; projectiles fly out in a spiral and flash what they
+//! hit; some of them carry lights drawn as additive quads; hits throw up damage numbers with
+//! shadows. The actor material adds a bob and tilt in the vertex stage.
+//!
+//!   ebegine-swarm                        a window; Escape quits; W, A, S and D, or a
+//!                                        finger pushed across a touch screen, walk the
+//!                                        player, who walks a round by itself until then
+//!   ebegine-swarm --frames 600           draw 600 frames, print the times and quit
+//!   ebegine-swarm --actors 5000 --projectiles 2000 --lights 300
+//!   ebegine-swarm --scale 0.67           the world at two thirds of the window's size
+//!   ebegine-swarm --samples 1            no multisampling (the default in a browser)
+//!   ebegine-swarm --no-vsync             frames as fast as they come
+//!   ebegine-swarm --headless             no window; each frame waits for the GPU
+//!   ebegine-swarm --size 1920x1080       the window's (or the headless target's) size
+//!
+//! In a browser the page's address says the same: `swarm.html?frames=600&actors=5000&
+//! projectiles=2000&lights=300&scale=67&samples=1` (the scale in hundredths).
+//!
+//! With --frames the swarm first takes 600 steps to close in on the player, then one step a
+//! frame, so runs are alike; the times printed are of the CPU's parts of a frame, of the
+//! whole frame, and of the GPU's passes where it can time them.
+
+use core::math3d::{Vec2, Vec4};
+use core::time::Instant;
+use ebegine::app::web;
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu;
+use ebegine::gpu::{Blend, ColorAttachment, Filter, PassDesc};
+use ebegine::draw2d::Draw2d;
+use ebegine::input;
+use ebegine::input::{Input, TouchPad};
+use ebegine::shader::Library;
+use ebegine::sprite::{KindDesc, Mesh2d, Scene2d, Shape2d, Sprite, Text2d, View2d, WorldTarget};
+use ebegine::text::Font;
+use ebegine::ui;
+use gfx_core::{Color, Rect};
+
+static FONT: [u8] = include_bytes("assets/DroidSans.ttf");
+
+/// The actors' material: a walk of hops and tilts, or breathing while still, in the vertex
+/// stage, and a flash towards white on a hit, read from the sprite's tag.
+/// Bits 0 to 7 hold the flash, bit 8 marks walking, and bits 9 to 16 hold a seed.
+const ACTOR_WGSL: str = "
+struct Anim { walk_tilt: f32, step_secs: f32, idle: f32, idle_secs: f32 }
+@group(2) @binding(0) var<uniform> anim: Anim;
+
+fn vertex2d(v: SpriteVertex) -> SpriteVertex {
+    var out = v;
+    let flash = f32(v.tag & 0xffu) / 255.0;
+    let seed = f32((v.tag >> 9u) & 0xffu) / 255.0;
+    let size = max(v.size.x, 0.0001);
+    // squash on a hit, anchored at the feet
+    out.local.x *= 1.0 + 0.15 * flash;
+    out.local.y *= 1.0 - 0.15 * flash;
+    if ((v.tag >> 8u) & 1u) == 1u {
+        let step = 6.2831853 * (frame2d.time / anim.step_secs + seed);
+        out.local.y += size * 0.035 * abs(sin(step));
+        let tilt = anim.walk_tilt * sin(step);
+        let c = cos(tilt);
+        let s = sin(tilt);
+        out.local = vec2f(out.local.x * c - out.local.y * s, out.local.x * s + out.local.y * c);
+    } else {
+        let breath = sin(6.2831853 * (frame2d.time / anim.idle_secs + seed));
+        out.local.y *= 1.0 + anim.idle * breath;
+    }
+    out.extra0 = vec4f(flash, 0.0, 0.0, 0.0);
+    return out;
+}
+
+fn fragment2d(in: Sprite2d) -> vec4f {
+    let base = in.texel * in.color;
+    let flash = in.extra0.x;
+    return vec4f(mix(base.rgb, vec3f(1.0, 0.35, 0.2), 0.85 * flash), base.a);
+}
+";
+
+/// Steps of the simulation a second, as the game's FixedUpdate.
+const STEP: f32 = 1.0 / 64.0;
+/// The side of a cell of the grid the actors are found by, in units.
+const CELL: f32 = 32.0;
+/// The grid's cells each way, about the player.
+const CELLS: i32 = 128;
+
+struct Options {
+    frames: Option<u64>,
+    actors: usize,
+    projectiles: usize,
+    lights: usize,
+    scale: f32,
+    samples: u32,
+    vsync: bool,
+    headless: bool,
+    width: i32,
+    height: i32,
+    timer: bool,
+}
+
+/// Damage numbers rising from hits.
+#[copy]
+struct Number {
+    at: Vec2,
+    age: f32,
+    value: u32,
+}
+
+/// What moves: the player, the actors, the projectiles and the numbers.
+struct World {
+    player: Vec2,
+    /// Where the player is pushed, once someone has steered it: until then it walks a
+    /// round by itself.
+    steer: Option<Vec2>,
+    time: f32,
+    positions: Vec<Vec2>,
+    velocities: Vec<Vec2>,
+    flashes: Vec<f32>,
+    seeds: Vec<u32>,
+    shots: Vec<Vec2>,
+    shot_velocities: Vec<Vec2>,
+    shot_ages: Vec<f32>,
+    numbers: Vec<Number>,
+    next_number: usize,
+    /// The grid: the first actor of each cell in `cell_items`, and the actors by cell.
+    cell_start: Vec<u32>,
+    cell_items: Vec<u32>,
+    cell_of: Vec<i32>,
+    spiral: f32,
+    rng: u64,
+    hits: u64,
+}
+
+fn random(rng: &mut u64) -> f32 {
+    // SplitMix64
+    *rng = *rng + 0x9e3779b97f4a7c15;
+    let mut z = *rng;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    z = z ^ (z >> 31);
+    (z >> 40) as f32 / 16777216.0
+}
+
+impl World {
+    fn new(options: &Options) -> World {
+        let mut world = World {
+            player: Vec2::new(0.0, 0.0),
+            steer: None,
+            time: 0.0,
+            positions: Vec::new(),
+            velocities: Vec::new(),
+            flashes: Vec::new(),
+            seeds: Vec::new(),
+            shots: Vec::new(),
+            shot_velocities: Vec::new(),
+            shot_ages: Vec::new(),
+            numbers: Vec::new(),
+            next_number: 0,
+            cell_start: Vec::new(),
+            cell_items: Vec::new(),
+            cell_of: Vec::new(),
+            spiral: 0.0,
+            rng: 7,
+            hits: 0,
+        };
+        for _ in 0..options.actors {
+            let angle = random(&mut world.rng) * 6.2831853;
+            let reach = 250.0 + random(&mut world.rng) * 1500.0;
+            world.positions.push(Vec2::new(angle.cos() * reach, angle.sin() * reach));
+            world.velocities.push(Vec2::new(0.0, 0.0));
+            world.flashes.push(0.0);
+            world.seeds.push((random(&mut world.rng) * 255.0) as u32);
+            world.cell_of.push(-1);
+        }
+        for i in 0..options.projectiles {
+            world.shots.push(Vec2::new(0.0, 0.0));
+            world.shot_velocities.push(Vec2::new(0.0, 0.0));
+            // spread over their lives, so they do not all leave at once
+            world.shot_ages.push(-(i as f32) * 1.5 / options.projectiles as f32);
+        }
+        for _ in 0..50 {
+            world.numbers.push(Number { at: Vec2::new(0.0, 0.0), age: 9.0, value: 0 });
+        }
+        let cells = (CELLS * CELLS) as usize;
+        world.cell_start.resize(cells + 1, 0);
+        world.cell_items.resize(options.actors, 0);
+        world
+    }
+
+    fn cell(&self, at: Vec2) -> i32 {
+        let x = ((at.x - self.player.x) / CELL).floor() as i32 + CELLS / 2;
+        let y = ((at.y - self.player.y) / CELL).floor() as i32 + CELLS / 2;
+        if x < 0 || y < 0 || x >= CELLS || y >= CELLS { -1 } else { y * CELLS + x }
+    }
+
+    /// Sorts the actors into the grid's cells: counts, sums, places.
+    fn build_grid(&mut self) {
+        let cells = (CELLS * CELLS) as usize;
+        let mut c = 0;
+        while c <= cells {
+            self.cell_start[c] = 0;
+            c += 1;
+        }
+        let mut i = 0;
+        while i < self.positions.len() {
+            let cell = self.cell(self.positions[i]);
+            self.cell_of[i] = cell;
+            if cell >= 0 {
+                self.cell_start[cell as usize + 1] += 1;
+            }
+            i += 1;
+        }
+        let mut c = 0;
+        while c < cells {
+            self.cell_start[c + 1] += self.cell_start[c];
+            c += 1;
+        }
+        let mut fill = self.cell_start.clone();
+        let mut i = 0;
+        while i < self.positions.len() {
+            let cell = self.cell_of[i];
+            if cell >= 0 {
+                let at = fill[cell as usize];
+                self.cell_items[at as usize] = i as u32;
+                fill[cell as usize] = at + 1;
+            }
+            i += 1;
+        }
+    }
+
+    fn step(&mut self) {
+        self.time += STEP;
+        self.player = match self.steer {
+            Some(push) => {
+                let to = self.player + push * (260.0 * STEP);
+                Vec2::new(to.x.max(-1800.0).min(1800.0), to.y.max(-1800.0).min(1800.0))
+            }
+            None => Vec2::new((self.time * 0.3).cos() * 220.0, (self.time * 0.3).sin() * 160.0),
+        };
+        self.build_grid();
+        // the actors: towards the player, apart from their neighbours
+        let mut i = 0;
+        while i < self.positions.len() {
+            let p = self.positions[i];
+            let to = self.player - p;
+            let distance = to.length();
+            let mut want = if distance > 1.0 { to * (60.0 / distance) } else { Vec2::new(0.0, 0.0) };
+            let cell = self.cell_of[i];
+            if cell >= 0 {
+                let (cx, cy) = (cell % CELLS, cell / CELLS);
+                let mut push = Vec2::new(0.0, 0.0);
+                let mut looked = 0;
+                let mut dy = -1;
+                while dy <= 1 && looked < 16 {
+                    let mut dx = -1;
+                    while dx <= 1 && looked < 16 {
+                        let (x, y) = (cx + dx, cy + dy);
+                        if x >= 0 && y >= 0 && x < CELLS && y < CELLS {
+                            let other_cell = (y * CELLS + x) as usize;
+                            let mut k = self.cell_start[other_cell];
+                            while k < self.cell_start[other_cell + 1] && looked < 16 {
+                                let j = self.cell_items[k as usize] as usize;
+                                if j != i {
+                                    let away = p - self.positions[j];
+                                    let d2 = away.x * away.x + away.y * away.y;
+                                    if d2 < 400.0 && d2 > 0.0001 {
+                                        push = push + away * ((400.0 - d2) / (400.0 * d2.sqrt()));
+                                    }
+                                    looked += 1;
+                                }
+                                k += 1;
+                            }
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                want = want + push * 80.0;
+            }
+            let v = self.velocities[i] + (want - self.velocities[i]) * 0.2;
+            self.velocities[i] = v;
+            self.positions[i] = p + v * STEP;
+            if self.flashes[i] > 0.0 {
+                self.flashes[i] = (self.flashes[i] - STEP * 4.0).max(0.0);
+            }
+            i += 1;
+        }
+        // the projectiles: out in a spiral; a hit flashes the actor and throws up a number
+        let mut s = 0;
+        while s < self.shots.len() {
+            let age = self.shot_ages[s] + STEP;
+            self.shot_ages[s] = age;
+            if age >= 1.5 || age < STEP {
+                if age >= 0.0 {
+                    self.spiral += 0.37;
+                    let (sin, cos) = (self.spiral.sin(), self.spiral.cos());
+                    self.shots[s] = self.player;
+                    self.shot_velocities[s] = Vec2::new(cos * 420.0, sin * 420.0);
+                    self.shot_ages[s] = 0.0;
+                }
+                s += 1;
+                continue;
+            }
+            let at = self.shots[s] + self.shot_velocities[s] * STEP;
+            self.shots[s] = at;
+            let cell = self.cell(at);
+            if cell >= 0 {
+                let mut k = self.cell_start[cell as usize];
+                while k < self.cell_start[cell as usize + 1] {
+                    let j = self.cell_items[k as usize] as usize;
+                    let d = at - self.positions[j];
+                    if d.x * d.x + d.y * d.y < 144.0 {
+                        self.flashes[j] = 1.0;
+                        self.hits += 1;
+                        self.shot_ages[s] = 1.5;
+                        let n = self.next_number;
+                        self.numbers[n] = Number { at: self.positions[j] + Vec2::new(0.0, 30.0), age: 0.0, value: 3 + (self.hits % 17) as u32 };
+                        self.next_number = (n + 1) % self.numbers.len();
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            s += 1;
+        }
+        let mut n = 0;
+        while n < self.numbers.len() {
+            self.numbers[n].age += STEP;
+            self.numbers[n].at.y += STEP * 40.0;
+            n += 1;
+        }
+    }
+}
+
+/// An atlas of four creatures of 32 by 32 texels side by side: blobs with eyes.
+fn creatures() -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::with_capacity(128 * 32 * 4);
+    let colors = [(150, 60, 170), (60, 140, 90), (170, 90, 50), (70, 90, 170)];
+    let mut y = 0;
+    while y < 32 {
+        let mut x = 0;
+        while x < 128 {
+            let frame = x / 32;
+            let (fx, fy) = ((x % 32) as f32 + 0.5 - 16.0, y as f32 + 0.5 - 18.0);
+            let body = (fx * fx) / 169.0 + (fy * fy) / 196.0;
+            let (r, g, b) = colors[frame as usize];
+            let eye = ((fx - 5.0) * (fx - 5.0) + (fy + 5.0) * (fy + 5.0) < 6.0) || ((fx + 5.0) * (fx + 5.0) + (fy + 5.0) * (fy + 5.0) < 6.0);
+            if body <= 1.0 {
+                let shade = 1.0 - 0.4 * body;
+                if eye {
+                    texels.extend_from_slice([255u8, 240, 120, 255].as_slice());
+                } else {
+                    texels.extend_from_slice([(r as f32 * shade) as u8, (g as f32 * shade) as u8, (b as f32 * shade) as u8, 255].as_slice());
+                }
+            } else {
+                texels.extend_from_slice([0u8, 0, 0, 0].as_slice());
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    texels
+}
+
+/// A round glow of 64 by 64 texels, brightest in the middle.
+fn glow() -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    let mut y = 0;
+    while y < 64 {
+        let mut x = 0;
+        while x < 64 {
+            let (dx, dy) = ((x as f32 + 0.5 - 32.0) / 32.0, (y as f32 + 0.5 - 32.0) / 32.0);
+            let r = (dx * dx + dy * dy).sqrt();
+            let fall = if r < 1.0 { (1.0 - r) * (1.0 - r) } else { 0.0 };
+            texels.extend_from_slice([255u8, 255, 255, (fall * 255.0) as u8].as_slice());
+            x += 1;
+        }
+        y += 1;
+    }
+    texels
+}
+
+/// A checkerboard of grass: 2 by 2 texels, repeated over the ground.
+fn ground() -> Vec<u8> {
+    [52u8, 74, 46, 255, 46, 66, 41, 255, 46, 66, 41, 255, 52, 74, 46, 255].to_vec()
+}
+
+/// Running sums of times in milliseconds, reported and cleared every so often.
+struct Times {
+    frames: u32,
+    frame: f64,
+    update: f64,
+    build: f64,
+    draw: f64,
+    gpu: f64,
+    worst: f64,
+}
+
+impl Times {
+    fn new() -> Times {
+        Times { frames: 0, frame: 0.0, update: 0.0, build: 0.0, draw: 0.0, gpu: 0.0, worst: 0.0 }
+    }
+
+    fn report(&self, options: &Options, label: str) {
+        let n = if self.frames > 0 { self.frames as f64 } else { 1.0 };
+        let frame = self.frame / n;
+        println("swarm {}: {}x{}, {} actors, {} projectiles, {} lights, scale {}, {} samples: frame {} ms ({} fps, worst {} ms), update {} ms, build {} ms, draw {} ms, gpu {} ms", label, options.width, options.height, options.actors, options.projectiles, options.lights, options.scale, options.samples, round2(frame), round2(1000.0 / frame.max(0.001)), round2(self.worst), round2(self.update / n), round2(self.build / n), round2(self.draw / n), round2(self.gpu / n));
+    }
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn ms(since: &Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+/// 1 while `key` is down, else 0.
+fn held(keys: &Input, key: i32) -> f32 {
+    if keys.key_down(key) { 1.0 } else { 0.0 }
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(options.width, options.height) } else { AppDesc::new("ebegine swarm", options.width, options.height) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    app.set_vsync(options.vsync);
+    let mut keys = Input::new();
+    // a stick that appears under a finger anywhere on a touch screen, and holds the keys
+    let mut pad = TouchPad::new();
+    let walk = pad.add_floating_stick(Rect::new(0.0, 0.0, 1.0, 1.0), 1.0, [input::KEY_W, input::KEY_S, input::KEY_A, input::KEY_D]);
+    let mut pad_draw = Draw2d::new(app.gpu(), app.format()).map_err(|e| String::from(e.message()))?;
+    let font = Font::new(app.gpu(), FONT.to_vec()).map_err(|e| String::from(e.message()))?;
+
+    let mut target = WorldTarget::new(app.format(), options.samples, options.scale);
+    let mut scene = Scene2d::new(app.gpu(), target.format(), target.samples()).map_err(|e| String::from(e.message()))?;
+    scene.set_y_sort(true);
+    let mut screen = Scene2d::new(app.gpu(), app.format(), 1).map_err(|e| String::from(e.message()))?;
+    let picture = screen.texture(&screen_white(&app), Filter::Linear, false);
+
+    let creature_texture = app.gpu().texture_from_rgba("creatures", 128, 32, creatures().as_slice(), true, false);
+    let creature = scene.texture(creature_texture.view(), Filter::Linear, false);
+    let glow_texture = app.gpu().texture_from_rgba("glow", 64, 64, glow().as_slice(), false, false);
+    let glow_id = scene.texture(glow_texture.view(), Filter::Linear, false);
+    let grass_texture = app.gpu().texture_from_rgba("grass", 2, 2, ground().as_slice(), true, false);
+    let grass = scene.texture(grass_texture.view(), Filter::Nearest, true);
+
+    let mut library = Library::new();
+    library.add("actor", ACTOR_WGSL);
+    let actor_kind = scene.kind(app.gpu(), &mut library, &KindDesc { vertex: true, fragment: true, params_size: 16, ..KindDesc::new("actor") }).map_err(|e| String::from(e.message()))?;
+    let actor = scene.material(app.gpu(), actor_kind);
+    scene.set_params(app.gpu(), actor, gpu::bytes_of([0.12f32, 0.45, 0.03, 1.6].as_slice()));
+    let additive = scene.plain(app.gpu(), Blend::Additive).map_err(|e| String::from(e.message()))?;
+
+    // the ground: one quad of 4000 units, its texture repeated every 64
+    let mut floor = Shape2d::new();
+    floor.rect(Rect::new(-2000.0, -2000.0, 4000.0, 4000.0), Vec4::new(1.0, 1.0, 1.0, 1.0));
+    let floor = Mesh2d::new(app.gpu(), &floor);
+    let floor_uv = Rect::new(0.0, 0.0, 4000.0 / 64.0, 4000.0 / 64.0);
+
+    let mut world = World::new(options);
+    let bench = options.frames.is_some();
+    if bench {
+        for _ in 0..600 {
+            world.step();
+        }
+    }
+    let mut timer = app.gpu().timer(if options.timer { 2 } else { 0 });
+    let mut behind = 0.0f32;
+    let mut times = Times::new();
+    let mut all = Times::new();
+    let mut drawn = 0u64;
+    let mut offscreen = 0u64;
+    let mut last = Instant::now();
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        let frame_ms = ms(&last);
+        if !frame.on_screen() && !options.headless {
+            offscreen += 1;
+        }
+        last = Instant::now();
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if !bench {
+            let (wide, tall) = (frame.width() as f32, frame.height() as f32);
+            pad.place_floating_stick(walk, Rect::new(0.0, 0.0, wide, tall), wide.min(tall) * 0.12);
+            pad.update(&mut keys);
+            let mut push = pad.stick(walk).value();
+            if push.x == 0.0 && push.y == 0.0 {
+                push = Vec2::new(held(&keys, input::KEY_D) - held(&keys, input::KEY_A), held(&keys, input::KEY_S) - held(&keys, input::KEY_W));
+            }
+            if push.x != 0.0 || push.y != 0.0 {
+                // the world's y goes up, the screen's down
+                world.steer = Some(Vec2::new(push.x, -push.y));
+            } else if world.steer.is_some() {
+                world.steer = Some(Vec2::new(0.0, 0.0));
+            }
+        }
+
+        // the simulation, at 64 steps a second, at most four a frame
+        let started = Instant::now();
+        if bench {
+            world.step();
+        } else {
+            behind += frame.dt.min(0.1);
+            let mut steps = 0;
+            while behind >= STEP && steps < 4 {
+                world.step();
+                behind -= STEP;
+                steps += 1;
+            }
+        }
+        let update_ms = ms(&started);
+
+        // the frame's sprites
+        let started = Instant::now();
+        if target.prepare(app.gpu(), frame.width(), frame.height()) {
+            screen.set_texture(picture, target.view());
+        }
+        let (w, h) = target.size();
+        let view = View2d::fixed_height(world.player, 660.0);
+        scene.begin(app.gpu(), w, h, view, world.time);
+        scene.add_mesh(&floor, Sprite::placing(grass, Vec2::new(0.0, 0.0)).at_z(-2.0).showing(floor_uv));
+        let (low, high) = view.visible(frame.width(), frame.height());
+        let mut i = 0;
+        while i < world.positions.len() {
+            let p = world.positions[i];
+            if p.x > low.x - 40.0 && p.x < high.x + 40.0 && p.y > low.y - 40.0 && p.y < high.y + 40.0 {
+                let v = world.velocities[i];
+                let moving = if v.x * v.x + v.y * v.y > 25.0 { 1u32 << 8 } else { 0 };
+                let tag = ((world.flashes[i] * 255.0) as u32) | moving | (world.seeds[i] << 9);
+                let frame_uv = Rect::new((i % 4) as f32 * 0.25, 0.0, 0.25, 1.0);
+                scene.add(Sprite::new(creature, p, Vec2::new(32.0, 32.0)).at_z(1.0).anchored(Vec2::new(0.5, 1.0)).showing(frame_uv).flipped(v.x < 0.0, false).in_material(actor).tagged(tag));
+            }
+            i += 1;
+        }
+        let mut s = 0;
+        while s < world.shots.len() {
+            if world.shot_ages[s] >= 0.0 {
+                let at = world.shots[s];
+                scene.add(Sprite::new(glow_id, at, Vec2::new(14.0, 14.0)).at_z(2.0).in_material(additive).tinted_linear(Vec4::new(1.0, 0.7, 0.3, 1.0)));
+                if s < options.lights {
+                    scene.add(Sprite::new(glow_id, at, Vec2::new(140.0, 140.0)).at_z(3.0).in_material(additive).tinted_linear(Vec4::new(0.25, 0.15, 0.05, 1.0)));
+                }
+            }
+            s += 1;
+        }
+        for number in world.numbers.iter() {
+            if number.age < 0.8 {
+                let fade = 1.0 - number.age / 0.8;
+                let text = format("{}", number.value);
+                scene.add_text(app.gpu(), &font, text.as_str(), Text2d::new(number.at, 18.0).at_z(4.0).colored_linear(Vec4::new(1.0, 0.85, 0.3, fade)).with_shadow(Vec2::new(1.5, 1.5), Color::rgba(0, 0, 0, (fade * 200.0) as u8)));
+            }
+        }
+        let build_ms = ms(&started);
+
+        let started = Instant::now();
+        timer.begin(app.gpu());
+        {
+            let mut pass = frame.encoder().render_pass(&PassDesc { timing: timer.time("world"), ..PassDesc::new([target.attachment(Vec4::new(0.02, 0.03, 0.02, 1.0))].as_slice()) });
+            scene.draw(app.gpu(), &pass);
+            pass.end();
+        }
+        // what is read stays clear of a phone's notch and bars
+        let safe = app.safe_area();
+        screen.begin(app.gpu(), frame.width(), frame.height(), View2d::pixels(frame.width(), frame.height()), world.time);
+        screen.add(target.cover(picture));
+        if pad.stick(walk).held() {
+            pad_draw.begin(app.gpu(), frame.width(), frame.height(), world.time);
+            ui::draw_touch_pad(&mut pad_draw, &pad, Color::rgba(255, 255, 255, 70));
+        }
+        screen.add_text(app.gpu(), &font, format("{} sprites, {} calls", scene.sprite_count(), scene.call_count()).as_str(), Text2d::new(Vec2::new(safe.0 as f32 + 12.0, safe.1 as f32 + 12.0), 18.0 * app.display_scale().max(1.0).min(3.0)).anchored(Vec2::new(0.0, 0.0)).with_shadow(Vec2::new(1.0, 1.0), Color::black()));
+        {
+            let mut pass = frame.encoder().render_pass(&PassDesc { timing: timer.time("screen"), ..PassDesc::new([ColorAttachment::keep(frame.view())].as_slice()) });
+            screen.draw(app.gpu(), &pass);
+            if pad.stick(walk).held() {
+                pad_draw.flush(app.gpu(), &pass);
+            }
+            pass.end();
+        }
+        timer.resolve(frame.encoder());
+        let draw_ms = ms(&started);
+        app.finish(frame);
+        if options.headless {
+            app.gpu().wait_idle();
+        }
+        let gpu_ms = timer.total_ms() as f64;
+
+        drawn += 1;
+        // the first frames make pipelines and fill atlases: not counted
+        if drawn > 10 {
+            for sums in [&mut times, &mut all] {
+                sums.frames += 1;
+                sums.frame += frame_ms;
+                sums.update += update_ms;
+                sums.build += build_ms;
+                sums.draw += draw_ms;
+                sums.gpu += gpu_ms;
+                if frame_ms > sums.worst {
+                    sums.worst = frame_ms;
+                }
+            }
+        }
+        if drawn == 2 || drawn == 200 {
+            println("swarm: {} frames shown, {} errors", drawn, app.gpu().error_count());
+        }
+        if times.frames == 120 {
+            times.report(options, "last 120");
+            times = Times::new();
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    all.report(options, "all");
+                    println("hits {}, {} frames the window got no picture for, {} errors", world.hits, offscreen, app.gpu().error_count());
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// A white texel's view to stand for the world's picture until it is made.
+fn screen_white(app: &App) -> gpu::TextureView {
+    app.gpu().texture_from_rgba("placeholder", 1, 1, [255u8, 255, 255, 255].as_slice(), false, false).view().clone()
+}
+
+/// A number in the page's address, or `fallback`.
+fn page_number(name: str, fallback: i32) -> i32 {
+    let mut script = String::from("(function () { var v = new URLSearchParams(location.search).get('");
+    script.push_str(name);
+    script.push_str("'); return v === null ? -1 : Number(v) | 0; })()");
+    let found = web::script_int(script.as_str());
+    if found < 0 { fallback } else { found }
+}
+
+/// The options the page's address gives.
+fn from_page(options: &mut Options) {
+    let frames = page_number("frames", 0);
+    options.frames = if frames > 0 { Some(frames as u64) } else { None };
+    options.actors = page_number("actors", options.actors as i32) as usize;
+    options.projectiles = page_number("projectiles", options.projectiles as i32) as usize;
+    options.lights = page_number("lights", options.lights as i32) as usize;
+    options.scale = page_number("scale", (options.scale * 100.0) as i32) as f32 / 100.0;
+    options.samples = page_number("samples", options.samples as i32) as u32;
+    options.timer = page_number("timer", 1) != 0;
+}
+
+/// Several samples a pixel on the desktop; one in a browser, as the game has it.
+#[cfg(arch = "wasm32")]
+fn default_samples() -> u32 {
+    1
+}
+
+/// Several samples a pixel on the desktop; one in a browser, as the game has it.
+#[cfg(not(arch = "wasm32"))]
+fn default_samples() -> u32 {
+    4
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, actors: 5000, projectiles: 2000, lights: 300, scale: 1.0, samples: default_samples(), vsync: true, headless: false, width: 1280, height: 720, timer: true };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let value = if i + 1 < args.len() { args[i + 1].as_str() } else { "" };
+        if arg == "--frames" {
+            options.frames = value.parse_uint().ok();
+            i += 1;
+        } else if arg == "--actors" {
+            options.actors = value.parse_uint().unwrap_or(5000) as usize;
+            i += 1;
+        } else if arg == "--projectiles" {
+            options.projectiles = value.parse_uint().unwrap_or(2000) as usize;
+            i += 1;
+        } else if arg == "--lights" {
+            options.lights = value.parse_uint().unwrap_or(300) as usize;
+            i += 1;
+        } else if arg == "--scale" {
+            options.scale = value.parse_float().unwrap_or(1.0) as f32;
+            i += 1;
+        } else if arg == "--samples" {
+            options.samples = value.parse_uint().unwrap_or(4) as u32;
+            i += 1;
+        } else if arg == "--size" {
+            let parts: Vec<str> = value.split("x").collect();
+            if parts.len() == 2 {
+                options.width = parts[0].parse_uint().unwrap_or(1280) as i32;
+                options.height = parts[1].parse_uint().unwrap_or(720) as i32;
+            }
+            i += 1;
+        } else if arg == "--no-timer" {
+            options.timer = false;
+        } else if arg == "--no-vsync" {
+            options.vsync = false;
+        } else if arg == "--headless" {
+            options.headless = true;
+        }
+        i += 1;
+    }
+    if web::in_browser() {
+        from_page(&mut options);
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-swarm: {}", why),
+    }
+    println("done");
+}

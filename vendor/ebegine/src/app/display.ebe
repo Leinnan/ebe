@@ -1,0 +1,211 @@
+//! Monitors, fullscreen display modes and OS/custom mouse cursors.
+
+use sdl3;
+use sdl3::sys;
+
+/// One video mode reported by a display (resolution, refresh rate and pixel density).
+#[copy]
+pub struct DisplayMode {
+    /// Mode width in display units.
+    pub width: i32,
+    /// Mode height in display units.
+    pub height: i32,
+    /// Refresh rate in hertz (0.0 when unknown).
+    pub refresh_rate: f32,
+    /// Pixels per display unit (e.g. 2.0 on Retina displays).
+    pub pixel_density: f32,
+    /// SDL pixel format identifier, kept for matching exclusive fullscreen modes.
+    format: i32,
+}
+
+impl DisplayMode {
+    /// A display mode description for matching an exclusive fullscreen resolution.
+    pub fn new(width: i32, height: i32, refresh_rate: f32) -> DisplayMode {
+        DisplayMode { width, height, refresh_rate, pixel_density: 1.0, format: 0 }
+    }
+}
+
+/// Information about one connected monitor/display.
+pub struct DisplayInfo {
+    /// SDL display identifier (pass to [AppDesc::display]).
+    pub id: u32,
+    /// Human-readable monitor name.
+    pub name: String,
+    /// Position and size on the virtual desktop `(x, y, width, height)`.
+    pub bounds: (i32, i32, i32, i32),
+    /// Usable desktop area excluding OS docks/taskbars `(x, y, width, height)`.
+    pub usable_bounds: (i32, i32, i32, i32),
+    /// Content scale factor (DPI scale).
+    pub scale: f32,
+    /// Current desktop video mode.
+    pub current_mode: DisplayMode,
+    /// Supported exclusive fullscreen display modes.
+    pub modes: Vec<DisplayMode>,
+}
+
+/// Fullscreen mode for [App::set_fullscreen_mode].
+#[copy]
+pub enum FullscreenMode {
+    /// Normal desktop window.
+    Windowed,
+    /// Borderless desktop-resolution fullscreen (fast alt-tab, default for `set_fullscreen(true)`).
+    Borderless,
+    /// Exclusive hardware fullscreen at a chosen [DisplayMode].
+    Exclusive(DisplayMode),
+}
+
+/// Lists all connected displays and their supported fullscreen modes (MonoGame
+/// `GraphicsAdapter.SupportedDisplayModes` parity).
+pub fn displays() -> Vec<DisplayInfo> {
+    let mut out: Vec<DisplayInfo> = Vec::new();
+    let ids = sdl3::displays();
+    for id in ids.iter() {
+        let name = sdl3::display_name(*id);
+        let bounds = match sdl3::display_bounds(*id) {
+            Some(r) => (r.x, r.y, r.w, r.h),
+            None => (0, 0, 0, 0),
+        };
+        let mut usable_rect = sys::SDL_Rect { x: 0, y: 0, w: 0, h: 0 };
+        let usable_bounds = if unchecked { sys::SDL_GetDisplayUsableBounds(*id, &mut usable_rect as *sys::SDL_Rect) } {
+            (usable_rect.x, usable_rect.y, usable_rect.w, usable_rect.h)
+        } else {
+            bounds
+        };
+        let scale = sdl3::display_content_scale(*id);
+        let current_mode = read_desktop_mode(*id);
+        let modes = read_fullscreen_modes(*id);
+        out.push(DisplayInfo { id: *id, name, bounds, usable_bounds, scale, current_mode, modes });
+    }
+    out
+}
+
+fn read_desktop_mode(display: u32) -> DisplayMode {
+    let p = unchecked { sys::SDL_GetDesktopDisplayMode(display) };
+    if unchecked { p.is_null() } {
+        return DisplayMode::new(0, 0, 0.0);
+    }
+    unchecked {
+        DisplayMode { width: (*p).w, height: (*p).h, refresh_rate: (*p).refresh_rate, pixel_density: (*p).pixel_density, format: (*p).format }
+    }
+}
+
+fn read_fullscreen_modes(display: u32) -> Vec<DisplayMode> {
+    let mut out: Vec<DisplayMode> = Vec::new();
+    let mut count = 0i32;
+    unchecked {
+        let ptrs = sys::SDL_GetFullscreenDisplayModes(display, &mut count as *i32);
+        if ptrs.is_null() {
+            return out;
+        }
+        let mut i = 0;
+        while i < count {
+            let m = ptrs.add(i as usize).read();
+            if !m.is_null() {
+                out.push(DisplayMode { width: (*m).w, height: (*m).h, refresh_rate: (*m).refresh_rate, pixel_density: (*m).pixel_density, format: (*m).format });
+            }
+            i += 1;
+        }
+        sys::SDL_free(ptrs as *u8);
+    }
+    out
+}
+
+/// Standard OS mouse cursor shapes (MonoGame `MouseCursor` parity).
+#[copy]
+pub enum SystemCursor {
+    /// Standard pointer.
+    Arrow,
+    /// Text selection.
+    IBeam,
+    /// Busy cursor for operations that block interaction.
+    Wait,
+    /// Precise positioning.
+    Crosshair,
+    /// Busy cursor for operations that allow interaction.
+    Progress,
+    /// Resize along the northwest to southeast diagonal.
+    SizeNWSE,
+    /// Resize along the northeast to southwest diagonal.
+    SizeNESW,
+    /// Horizontal resize.
+    SizeWE,
+    /// Vertical resize.
+    SizeNS,
+    /// Move in any direction.
+    Move,
+    /// Action unavailable at the current pointer position.
+    NotAllowed,
+    /// Pointer for clickable elements.
+    Hand,
+}
+
+impl SystemCursor {
+    fn sdl_id(self) -> i32 {
+        match self {
+            SystemCursor::Arrow => sdl3::SYSTEM_CURSOR_DEFAULT,
+            SystemCursor::IBeam => sdl3::SYSTEM_CURSOR_TEXT,
+            SystemCursor::Wait => sdl3::SYSTEM_CURSOR_WAIT,
+            SystemCursor::Crosshair => sdl3::SYSTEM_CURSOR_CROSSHAIR,
+            SystemCursor::Progress => sdl3::SYSTEM_CURSOR_PROGRESS,
+            SystemCursor::SizeNWSE => sdl3::SYSTEM_CURSOR_NWSE_RESIZE,
+            SystemCursor::SizeNESW => sdl3::SYSTEM_CURSOR_NESW_RESIZE,
+            SystemCursor::SizeWE => sdl3::SYSTEM_CURSOR_EW_RESIZE,
+            SystemCursor::SizeNS => sdl3::SYSTEM_CURSOR_NS_RESIZE,
+            SystemCursor::Move => sdl3::SYSTEM_CURSOR_MOVE,
+            SystemCursor::NotAllowed => sdl3::SYSTEM_CURSOR_NOT_ALLOWED,
+            SystemCursor::Hand => sdl3::SYSTEM_CURSOR_POINTER,
+        }
+    }
+}
+
+/// An OS or custom RGBA mouse cursor. Freed automatically on drop.
+pub struct Cursor {
+    raw: *sys::SDL_Cursor,
+}
+
+impl Cursor {
+    /// Creates a standard OS cursor.
+    pub fn system(kind: SystemCursor) -> Result<Cursor, String> {
+        let raw = unchecked { sys::SDL_CreateSystemCursor(kind.sdl_id()) };
+        if unchecked { raw.is_null() } { Err(sdl3::error()) } else { Ok(Cursor { raw }) }
+    }
+
+    /// Creates a custom colour cursor from RGBA pixels (`width * height * 4` bytes) with
+    /// hotspot `(hot_x, hot_y)`.
+    pub fn from_rgba(width: i32, height: i32, rgba: [u8], hot_x: i32, hot_y: i32) -> Result<Cursor, String> {
+        if width <= 0 || height <= 0 || rgba.len() < (width * height * 4) as usize {
+            return Err(String::from("cursor RGBA buffer is smaller than width * height * 4"));
+        }
+        let surface = sdl3::Surface::new(width, height, sdl3::PIXELFORMAT_RGBA32)?;
+        surface.lock();
+        let pitch = surface.pitch() as usize;
+        let row = (width * 4) as usize;
+        unchecked {
+            let dst = surface.pixels();
+            for y in 0..height as usize {
+                for i in 0..row {
+                    dst.add(y * pitch + i).write(rgba[y * row + i]);
+                }
+            }
+        }
+        surface.unlock();
+        let raw = unchecked { sys::SDL_CreateColorCursor(surface.raw(), hot_x, hot_y) };
+        surface.destroy();
+        if unchecked { raw.is_null() } { Err(sdl3::error()) } else { Ok(Cursor { raw }) }
+    }
+
+    /// The raw SDL cursor pointer.
+    pub fn raw(&self) -> *sys::SDL_Cursor {
+        self.raw
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        if unchecked { !self.raw.is_null() } {
+            unchecked {
+                sys::SDL_DestroyCursor(self.raw);
+            }
+        }
+    }
+}

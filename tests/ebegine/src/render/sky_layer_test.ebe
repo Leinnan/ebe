@@ -1,0 +1,163 @@
+// What a game lays over the sky, and the clouds, stars and moon laid there.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::Format;
+use ebegine::render::{Camera, CLOUD_TILE, CloudSettings, DrawList, FrameGraph, Gradient, Lighting, Particles, SceneSettings, SceneTargets, Sky, Trail, View, ViewId, Viewport};
+use gfx_core::Color;
+
+// a layer that hides half of the sky above the horizon behind red
+const HALF_RED_WGSL: str = "
+#import sky_layer
+struct HalfRed { amount: vec4f }
+@group(2) @binding(0) var<uniform> half_red: HalfRed;
+fn sky_layer(d: vec3f, in: SkyLayerIn) -> vec4f {
+    if (d.y < 0.0) {
+        return vec4f(0.0);
+    }
+    let a = half_red.amount.x;
+    return vec4f(a, 0.0, 0.0, a);
+}
+";
+
+fn sky_view(eye: Vec3, target: Vec3) -> View {
+    Camera::perspective(1.2).looking_at(eye, target, Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+fn sky_frame(stage: &mut Stage, graph: &mut FrameGraph, view: &View, lighting: &Lighting, list: &DrawList) -> SceneTargets {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings::new().with_format(Format::Rgba16Float);
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, view, lighting, list, &settings);
+    stage.gpu.submit(encoder);
+    scene
+}
+
+fn sky_light(stage: &Stage, scene: &SceneTargets, x: usize, y: usize) -> Vec3 {
+    let h = halves(stage, &scene.color, x, y, 3);
+    Vec3::new(h[0], h[1], h[2])
+}
+
+#[test]
+fn a_layer_over_the_sky_covers_it_and_not_what_is_solid_or_see_through() {
+    let mut stage = stage(Format::Rgba16Float);
+    let lighting = Lighting { sky: Sky::plain(Color::rgb(0, 0, 255), 0.0), ..Lighting::new() };
+    let view = sky_view(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+    // a green plate low in the view, and a white glow high in it, in front of the sky
+    let plate = plate(&stage, 1.0);
+    let green = green(&stage);
+    let mut glow = Particles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "glow", None, true).unwrap();
+    let mut list = DrawList::new();
+    list.draw(&plate, &green, Mat4::from_translation(Vec3::new(0.0, -0.6, -2.0)));
+    let mut graph = FrameGraph::new();
+    let before = sky_frame(&mut stage, &mut graph, &view, &lighting, &list);
+    let sky_before = sky_light(&stage, &before, 32, 4);
+    assert(sky_before.z > 0.9 && sky_before.x < 0.01);
+
+    stage.library.add("test_half_red", HALF_RED_WGSL);
+    stage.renderer.set_sky_layer(&stage.gpu, &mut stage.library, "test_half_red").unwrap();
+    assert_eq(stage.renderer.sky_layer(), Some("test_half_red"));
+    stage.renderer.set_sky_layer_values(&stage.gpu, gpu::bytes_of([0.5f32, 0.0, 0.0, 0.0].as_slice()));
+    let mut trail = Trail::new(1.0, 0.1);
+    trail.colors = Gradient::solid(Vec4::new(0.0, 1.0, 0.0, 1.0));
+    trail.update(0.0, Vec3::new(-0.3, 0.5, -2.0));
+    trail.update(0.1, Vec3::new(0.3, 0.5, -2.0));
+    glow.add_trail(&view, &trail);
+    glow.draw(&stage.gpu, &mut list);
+    let after = sky_frame(&mut stage, &mut graph, &view, &lighting, &list);
+    // the sky above: half of it red, half of the blue left
+    assert(sky_light(&stage, &after, 32, 4).abs_diff_eq(Vec3::new(0.5, 0.0, sky_before.z * 0.5), 0.01));
+    // below the horizon the layer gives nothing; the plate is as it was
+    assert(sky_light(&stage, &after, 32, 60).abs_diff_eq(sky_light(&stage, &before, 32, 60), 0.01));
+    assert(sky_light(&stage, &after, 32, 48).abs_diff_eq(sky_light(&stage, &before, 32, 48), 0.01));
+    // the glow is added over the layer, not hidden by it
+    let glowing = sky_light(&stage, &after, 32, 20);
+    assert(glowing.y > 0.3 && glowing.x > 0.45);
+    stage.renderer.clear_sky_layer();
+    assert(stage.renderer.sky_layer().is_none());
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn clouds_cover_the_sky_as_much_as_the_weather_says_and_drift_with_the_wind() {
+    let clear = CloudSettings::new().with_weather(0.0, 0.5);
+    let overcast = CloudSettings::new().with_weather(1.0, 0.9);
+    let mut covered = 0;
+    let mut under_clear = 0;
+    for i in 0..400 {
+        let (x, z) = ((i % 20) as f32 * 640.0, (i / 20) as f32 * 640.0);
+        if overcast.cover_at(x, z) > 0.0 {
+            covered += 1;
+        }
+        if clear.cover_at(x, z) > 0.0 {
+            under_clear += 1;
+        }
+        // the field repeats every tile
+        assert((overcast.cover_at(x, z) - overcast.cover_at(x + CLOUD_TILE, z - CLOUD_TILE)).abs() < 0.0001);
+    }
+    assert_eq(under_clear, 0);
+    assert(covered > 300);
+    // the wind carries the field: what was at x is at x + the distance carried
+    let mut fair = CloudSettings::new().with_weather(0.5, 0.5);
+    let at = fair.cover_at(1000.0, 2000.0);
+    fair.drift(10.0, Vec2::new(7.0, 2.5));
+    assert((fair.cover_at(1070.0, 2025.0) - at).abs() < 0.0001);
+    assert_eq(fair.frame, 1);
+    // carried far, it stays within a tile
+    fair.drift(10000.0, Vec2::new(7.0, 2.5));
+    assert(fair.wind.x >= 0.0 && fair.wind.x < CLOUD_TILE);
+}
+
+#[test]
+fn clouds_stars_and_the_moon_are_drawn_over_the_sky() {
+    let mut stage = stage(Format::Rgba16Float);
+    let up = sky_view(Vec3::ZERO, Vec3::new(0.0, 1.0, -0.2));
+    let none = DrawList::new();
+    let mut graph = FrameGraph::new();
+    let day = Lighting { sky: Sky::plain(Color::rgb(60, 110, 200), 0.0), ..Lighting::new() };
+    let plain = sky_frame(&mut stage, &mut graph, &up, &day, &none);
+    let mut texels_before: Vec<Vec3> = Vec::new();
+    for i in 0..64 {
+        texels_before.push(sky_light(&stage, &plain, (i % 8) * 8 + 4, (i / 8) * 8 + 4));
+    }
+    // overcast, lit by a bright sun: the sky looking up is grey-white cloud
+    let overcast = CloudSettings { key_direction: Vec3::new(0.3, 0.8, 0.2), key_light: Vec3::splat(20.0), ..CloudSettings::new().with_weather(1.0, 0.9) };
+    stage.renderer.set_clouds(&stage.gpu, &mut stage.library, &overcast).unwrap();
+    let cloudy = sky_frame(&mut stage, &mut graph, &up, &day, &none);
+    let mut changed = 0;
+    for i in 0..64 {
+        let c = sky_light(&stage, &cloudy, (i % 8) * 8 + 4, (i / 8) * 8 + 4);
+        let b = texels_before[i];
+        // grey: the blue of the sky is hidden and red comes in
+        if c.x > b.x + 0.05 && (c.z - c.x).abs() < (b.z - b.x).abs() {
+            changed += 1;
+        }
+    }
+    assert(changed > 48);
+
+    // a clear night: stars here and there, the rest dark, and the moon's glow round it
+    let night = Lighting { sky: Sky::none(), ..Lighting::new() };
+    let moon = Vec3::new(0.0, 0.8, -0.6).normalize();
+    let starry = CloudSettings { stars: 50.0, moon_direction: moon, moon_glow: 40.0, ..CloudSettings::new().with_weather(0.0, 0.5) };
+    stage.renderer.set_clouds(&stage.gpu, &mut stage.library, &starry).unwrap();
+    let away = sky_view(Vec3::ZERO, Vec3::new(0.0, 0.8, 0.6));
+    let stars = sky_frame(&mut stage, &mut graph, &away, &night, &none);
+    let (mut bright, mut dark) = (0, 0);
+    for y in 0..64 {
+        for x in 0..64 {
+            let c = sky_light(&stage, &stars, x, y);
+            if c.x > 0.5 {
+                bright += 1;
+            } else if c.x < 0.01 {
+                dark += 1;
+            }
+        }
+    }
+    assert(bright > 3 && dark > 64 * 64 * 3 / 4);
+    let towards = sky_frame(&mut stage, &mut graph, &sky_view(Vec3::ZERO, moon), &night, &none);
+    let middle = sky_light(&stage, &towards, 32, 32);
+    let edge = sky_light(&stage, &towards, 2, 32);
+    assert(middle.z > 10.0 && middle.z > edge.z * 4.0);
+    assert(clean(&mut stage));
+}

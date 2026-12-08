@@ -1,0 +1,115 @@
+// Phase 1A–1B tests: TypedCache<T> generational handles, hot-reload, AssetCache atlas/progress,
+// pack_atlas -> PackedAtlas round-trip, and shader_check / [[atlas]] baker rules.
+
+use core::fs;
+use ebegine::assets::{AssetCache, BakeManifest, Handle, Source, TypedCache, bake_manifest, pack_atlas};
+use ebegine::kit::PackedAtlas;
+use gfx_core::{Color, Image};
+use sdl3;
+
+fn temp_dir(name: str) -> String {
+    let dir = format("/tmp/ebegine_p1_assets_{}", name);
+    let _ = fs::remove_dir_all(dir.as_str());
+    fs::create_dir_all(dir.as_str()).unwrap();
+    dir
+}
+
+struct Config {
+    speed: i32,
+}
+
+#[test]
+fn typed_cache_dedup_unload_and_hot_reload() {
+    let dir = temp_dir("typed");
+    let path = format("{}/tune.txt", dir);
+    fs::write(path.as_str(), "42".bytes()).unwrap();
+
+    let mut cache = TypedCache::<Config>::new(Source::dir(dir.as_str()));
+    cache.watch_interval = 0.0;
+    let load_cfg = |src: &Source, name: str| -> Result<Config, String> {
+        let txt = match src.text(name) {
+            Ok(t) => t,
+            Err(e) => return Err(String::from(e.message())),
+        };
+        let v = if txt.as_str() == "99" { 99 } else { 42 };
+        Ok(Config { speed: v })
+    };
+
+    let h1: Handle<Config> = cache.load("tune.txt", &load_cfg).unwrap();
+    let h2 = cache.load("tune.txt", &load_cfg).unwrap();
+    assert(h1 == h2);
+    assert_eq(cache.len(), 1);
+    assert_eq(cache.get(&h1).unwrap().speed, 42);
+
+    // Hot-reload on disk change keeps handle valid
+    sdl3::delay(1100);
+    fs::write(path.as_str(), "99".bytes()).unwrap();
+    let reloaded = cache.watch_changes(0.1, &load_cfg);
+    assert_eq(reloaded.len(), 1);
+    assert(reloaded[0].0 == h1);
+    assert_eq(cache.get(&h1).unwrap().speed, 99);
+
+    // Unload invalidates handle
+    cache.unload_all();
+    assert(cache.is_empty());
+    assert(!cache.is_loaded(&h1));
+    assert(cache.get(&h1).is_none());
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}
+
+#[test]
+fn pack_atlas_and_manifest_atlas_shader_check() {
+    let dir = temp_dir("atlas_bake");
+    fs::create_dir_all(format("{}/sprites", dir).as_str()).unwrap();
+    fs::create_dir_all(format("{}/shaders", dir).as_str()).unwrap();
+
+    let a = Image::filled(16, 12, Color::rgba(255, 0, 0, 255));
+    let b = Image::filled(8, 20, Color::rgba(0, 255, 0, 128));
+    a.save_png(format("{}/sprites/hero.png", dir).as_str()).unwrap();
+    b.save_png(format("{}/sprites/slime.png", dir).as_str()).unwrap();
+    fs::write(format("{}/shaders/ok.wgsl", dir).as_str(), "#ifdef FOO\nconst X = 1.0;\n#endif\n".bytes()).unwrap();
+
+    // Direct pack_atlas round-trip
+    let (packed, json_text) = pack_atlas("sheet.png", [(String::from("hero"), a), (String::from("slime"), b)].as_slice(), 256, 2, true, true).unwrap();
+    assert(packed.width >= 16 && packed.height >= 20);
+    let parsed = PackedAtlas::from_rpack(json_text.as_str()).unwrap();
+    assert(parsed.filename() == "sheet.png");
+    assert(parsed.source("hero").is_some());
+    assert(parsed.source("slime").is_some());
+
+    // BakeManifest with [[atlas]] and shader_check rule
+    let toml = "
+out_dir = \"built\"
+pak = \"built/game.pak\"
+[[rules]]
+glob = \"shaders/*.wgsl\"
+kind = \"shader_check\"
+[[atlas]]
+name = \"atlases/chars\"
+glob = \"sprites/*.png\"
+strip_prefix = \"sprites\"
+max_size = 256
+padding = 2
+";
+    let manifest = BakeManifest::from_toml(toml).unwrap();
+    let r1 = bake_manifest(dir.as_str(), &manifest).unwrap();
+    assert_eq(r1.baked, 2); // 1 shader + 1 atlas
+    assert_eq(r1.skipped, 0);
+    assert_eq(r1.packed, 3); // shader + atlas.png + atlas.rpack.json
+
+    let r2 = bake_manifest(dir.as_str(), &manifest).unwrap();
+    assert_eq(r2.baked, 0);
+    assert_eq(r2.skipped, 2);
+
+    // Load packed atlas through AssetCache
+    let mut cache = AssetCache::new(Source::dir(format("{}/built", dir).as_str()));
+    let ah = cache.packed_atlas("atlases/chars.rpack.json").unwrap();
+    let ah2 = cache.packed_atlas("atlases/chars.rpack.json").unwrap();
+    assert(ah == ah2);
+    let loaded = cache.get_packed_atlas(ah).unwrap();
+    assert(loaded.source("hero").is_some());
+    assert(cache.progress() == 1.0);
+
+    let _ = fs::remove_dir_all(dir.as_str());
+}

@@ -1,0 +1,41 @@
+// Phase 5 shader uniform packing tests: WGSL std140 layout alignment, named setters, and
+// generated WGSL struct compilation.
+
+use core::math3d::{Mat4, Vec2, Vec3};
+use ebegine::gpu::Gpu;
+use ebegine::shader::{Library, UniformLayout};
+use gfx_core::Color;
+
+#[test]
+fn uniform_layout_computes_std140_offsets_and_compiles_wgsl() {
+    let layout = UniformLayout::new().f32("speed").vec2("offset").vec3("dir").vec4("tint").mat4("mvp");
+    // speed: 0 (size 4), offset: align 8 -> 8 (size 8), dir: align 16 -> 16 (size 12),
+    // tint: align 16 -> 32 (size 16), mvp: align 16 -> 48 (size 64) -> total 112
+    assert_eq(layout.offset_of("speed").unwrap(), 0);
+    assert_eq(layout.offset_of("offset").unwrap(), 8);
+    assert_eq(layout.offset_of("dir").unwrap(), 16);
+    assert_eq(layout.offset_of("tint").unwrap(), 32);
+    assert_eq(layout.offset_of("mvp").unwrap(), 48);
+    assert_eq(layout.size(), 112);
+
+    let mut params = layout.params();
+    assert(params.set_f32("speed", 2.5));
+    assert(params.set_vec2("offset", Vec2::new(1.0, -2.0)));
+    assert(params.set_vec3("dir", Vec3::new(0.0, 1.0, 0.0)));
+    assert(params.set_color("tint", Color::white()));
+    assert(params.set_mat4("mvp", Mat4::IDENTITY));
+    assert(!params.set_f32("tint", 1.0)); // wrong type rejected
+    assert(!params.set_f32("missing", 1.0)); // unknown field rejected
+    assert_eq(params.len(), 112);
+
+    // Generated WGSL struct compiles cleanly on the GPU
+    let gpu = Gpu::headless().unwrap();
+    let wgsl = format(
+        "{}\n@group(0) @binding(0) var<uniform> u: Params;\n@vertex fn vs() -> @builtin(position) vec4f {{ return u.mvp * vec4f(u.dir, 1.0); }}\n@fragment fn fs() -> @location(0) vec4f {{ return u.tint * u.speed + vec4f(u.offset, 0.0, 1.0); }}\n",
+        layout.wgsl_struct("Params"),
+    );
+    let mut lib = Library::new();
+    lib.add("u_test", wgsl.as_str());
+    let _shader = lib.build(&gpu, "u_test", [].as_slice()).unwrap();
+    assert_eq(gpu.error_count(), 0);
+}

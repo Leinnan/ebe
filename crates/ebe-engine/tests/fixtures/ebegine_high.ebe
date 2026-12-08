@@ -1,0 +1,326 @@
+// What the engine's GPU layer does beyond its portable profile, on a device with no window:
+// a compute shader over a storage buffer and over a storage texture, a block of texels, one
+// level of a texture alone, draws whose numbers come from a buffer, depth that is tested and
+// read at once, a compressed texture. It says the same on a desktop and on a page; a line
+// that starts with `caps:` is what this GPU has, and differs.
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BufferDesc, BufferKind, ColorAttachment, ColorTarget, ComputePipelineDesc, DepthAttachment, DepthState, Format, Gpu, LayoutEntry, PassDesc, PipelineDesc, Sample, SamplerDesc, Texture, TextureDesc, TextureKind, Tier, Use, VertexAttr, VertexFormat, VertexLayout, ViewDesc};
+
+const DOUBLE: str = "
+@group(0) @binding(0) var<storage, read_write> numbers: array<u32>;
+@compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    if id.x < arrayLength(&numbers) {
+        numbers[id.x] = numbers[id.x] * 2u + id.x;
+    }
+}
+";
+
+const PAINT: str = "
+@group(0) @binding(0) var image: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8) fn cs(@builtin(global_invocation_id) id: vec3u) {
+    textureStore(image, vec2i(id.xy), vec4f(f32(id.x) / 7.0, f32(id.y) / 7.0, 0.0, 1.0));
+}
+";
+
+const FILL: str = "
+struct Fill { color: vec4f, depth: vec4f }
+@group(0) @binding(0) var<uniform> fill: Fill;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    return vec4f(x, y, fill.depth.x, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4f { return fill.color; }
+";
+
+const SHOW: str = "
+@group(0) @binding(0) var image: texture_2d<f32>;
+@group(0) @binding(1) var image_sampler: sampler;
+struct Out { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    var out: Out;
+    out.at = vec4f(x, y, 0.0, 1.0);
+    out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+@fragment fn fs(in: Out) -> @location(0) vec4f { return textureSample(image, image_sampler, in.uv); }
+";
+
+const SHOW_BLOCK: str = "
+@group(0) @binding(0) var block: texture_3d<f32>;
+@group(0) @binding(1) var block_sampler: sampler;
+struct Out { @builtin(position) at: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    var out: Out;
+    out.at = vec4f(x, y, 0.0, 1.0);
+    out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+@fragment fn fs(in: Out) -> @location(0) vec4f { return textureSample(block, block_sampler, vec3f(0.5, 0.5, in.uv.x)); }
+";
+
+const CORNERS: str = "
+@vertex fn vs(@location(0) corner: vec2f) -> @builtin(position) vec4f { return vec4f(corner, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }
+";
+
+const DEPTH_SEEN: str = "
+struct Fill { color: vec4f, depth: vec4f }
+@group(0) @binding(0) var<uniform> fill: Fill;
+@group(0) @binding(1) var depth_before: texture_depth_2d;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let x = f32(i32(i & 1u) * 4 - 1);
+    let y = f32(i32(i >> 1u) * 4 - 1);
+    return vec4f(x, y, fill.depth.x, 1.0);
+}
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let before = textureLoad(depth_before, vec2i(at.xy), 0);
+    return vec4f(before, fill.color.yzw);
+}
+";
+
+fn word(bytes: [u8], at: usize) -> u32 {
+    (bytes[at] as u32) | ((bytes[at + 1] as u32) << 8) | ((bytes[at + 2] as u32) << 16) | ((bytes[at + 3] as u32) << 24)
+}
+
+fn black() -> Vec4 {
+    Vec4::new(0.0, 0.0, 0.0, 1.0)
+}
+
+/// A number of a colour, to the nearest ten: GPUs round a half each their own way.
+fn tens(value: u8) -> u32 {
+    (value as u32 + 5) / 10 * 10
+}
+
+/// Draws `image` through a view of it over a target of `width` by `height`, and gives the
+/// target's texels.
+fn shown(gpu: &Gpu, image: &Texture, mip: u32, width: u32, height: u32) -> Vec<u8> {
+    let sampler = gpu.sampler(&SamplerDesc::nearest());
+    let shader = gpu.shader("show", SHOW).unwrap();
+    let layout = gpu.bind_layout("show", [LayoutEntry::texture(0, 1)].as_slice());
+    let pipeline = gpu.pipeline(&PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())).unwrap();
+    let target = gpu.texture(&TextureDesc::target(width, height, Format::Rgba8));
+    let level = image.view_of(&ViewDesc::level(TextureKind::D2, mip));
+    let group = gpu.bind_group("show", &layout, [Bind::texture(0, &level, 1, &sampler)].as_slice());
+    let encoder = gpu.encoder("show");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), black())].as_slice()));
+        pass.pipeline(&pipeline);
+        pass.bind(0, &group);
+        pass.draw(3, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    gpu.read_texture(&target, 0, 0).unwrap()
+}
+
+fn doubled(gpu: &Gpu) {
+    let shader = gpu.shader("double", DOUBLE).unwrap();
+    let layout = gpu.bind_layout("double", [LayoutEntry::storage(0, gpu::COMPUTE, false)].as_slice());
+    let pipeline = gpu.compute_pipeline(&ComputePipelineDesc::new(&shader, [&layout].as_slice())).unwrap();
+    let numbers = gpu.buffer_of(&BufferDesc::storage("numbers", 100 * 4));
+    let mut start: Vec<u32> = Vec::new();
+    for i in 0..100 {
+        start.push(i as u32 + 5);
+    }
+    gpu.write_buffer(&numbers, 0, gpu::bytes_of(start.as_slice()));
+    let group = gpu.bind_group("double", &layout, [Bind::storage(0, &numbers)].as_slice());
+    let copy = gpu.buffer_of(&BufferDesc::storage("copy", 400));
+    let encoder = gpu.encoder("double");
+    {
+        let mut pass = encoder.compute_pass("double", None);
+        pass.pipeline(&pipeline);
+        pass.bind(0, &group);
+        pass.dispatch(2, 1, 1);
+        pass.end();
+    }
+    encoder.copy_buffer(&numbers, 0, &copy, 0, 400);
+    gpu.submit(encoder);
+    let answer = gpu.read_buffer(&numbers, 0, 400).unwrap();
+    let copied = gpu.read_buffer(&copy, 396, 4).unwrap();
+    println("doubled: {} {} {}, the last copied {}", word(answer.as_slice(), 0), word(answer.as_slice(), 4), word(answer.as_slice(), 396), word(copied.as_slice(), 0));
+}
+
+fn painted(gpu: &Gpu) {
+    // made as in the middle of a frame, without waiting
+    let shader = gpu.shader_now("paint", PAINT);
+    let layout = gpu.bind_layout("paint", [LayoutEntry::written(0, Format::Rgba8)].as_slice());
+    let pipeline = gpu.compute_pipeline_now(&ComputePipelineDesc::new(&shader, [&layout].as_slice())).unwrap();
+    let image = gpu.texture(&TextureDesc::storage(8, 8, Format::Rgba8));
+    let level = image.view_of(&ViewDesc::level(TextureKind::D2, 0));
+    let group = gpu.bind_group("paint", &layout, [Bind::view(0, &level)].as_slice());
+    let encoder = gpu.encoder("paint");
+    {
+        let mut pass = encoder.compute_pass("paint", None);
+        pass.pipeline(&pipeline);
+        pass.bind(0, &group);
+        pass.dispatch(1, 1, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let texels = gpu.read_texture(&image, 0, 0).unwrap();
+    println("painted: top right ({}, {}), bottom left ({}, {}), between ({}, {})", texels[28], texels[29], texels[224], texels[225], tens(texels[84]), tens(texels[85]));
+}
+
+fn block(gpu: &Gpu) {
+    let block = gpu.texture(&TextureDesc { target: true, readable: true, ..TextureDesc::volume(2, 2, 2, Format::Rgba8) });
+    let mut red: Vec<u8> = Vec::new();
+    for _ in 0..4 {
+        red.extend_from_slice([255u8, 0, 0, 255].as_slice());
+    }
+    gpu.write_texture(&block, 0, 0, red.as_slice());
+    let level = block.view_of(&ViewDesc::level(TextureKind::D3, 0));
+    let encoder = gpu.encoder("slice");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::slice(&level, 1, Vec4::new(0.0, 1.0, 0.0, 1.0))].as_slice()));
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let sampler = gpu.sampler(&SamplerDesc::nearest());
+    let shader = gpu.shader("show block", SHOW_BLOCK).unwrap();
+    let layout = gpu.bind_layout("show block", [LayoutEntry::texture_of(0, 1, TextureKind::D3)].as_slice());
+    let group = gpu.bind_group("show block", &layout, [Bind::texture(0, block.view(), 1, &sampler)].as_slice());
+    let target = gpu.texture(&TextureDesc::target(2, 1, Format::Rgba8));
+    let pipeline = gpu.pipeline(&PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())).unwrap();
+    let encoder = gpu.encoder("show block");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), black())].as_slice()));
+        pass.pipeline(&pipeline);
+        pass.bind(0, &group);
+        pass.draw(3, 1);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let seen = gpu.read_texture(&target, 0, 0).unwrap();
+    println("block: near ({}, {}), far ({}, {})", seen[0], seen[1], seen[4], seen[5]);
+}
+
+fn level(gpu: &Gpu) {
+    let image = gpu.texture(&TextureDesc { mips: 3, ..TextureDesc::new(4, 4, Format::Rgba8) });
+    gpu.write_texture(&image, 0, 1, [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255].as_slice());
+    let seen = shown(gpu, &image, 1, 4, 4);
+    println("level: first ({}, {}, {}), last ({}, {}, {})", seen[0], seen[1], seen[2], seen[60], seen[61], seen[62]);
+}
+
+fn indirect(gpu: &Gpu) {
+    // a triangle off the target, then one over all of it
+    let corners = gpu.buffer_with("corners", BufferKind::Vertex, gpu::bytes_of([5.0f32, 5.0, 6.0, 5.0, 5.0, 6.0, -1.0, -1.0, 3.0, -1.0, -1.0, 3.0].as_slice()));
+    let indices = gpu.buffer_with("indices", BufferKind::Index, gpu::bytes_of([0u32, 1, 2].as_slice()));
+    let shader = gpu.shader("corners", CORNERS).unwrap();
+    let attrs = [VertexAttr::new(0, VertexFormat::F32x2, 0)];
+    let buffers = [VertexLayout::new(8, attrs.as_slice())];
+    let pipeline = gpu.pipeline(&PipelineDesc { cull: gpu::Cull::None, ..PipelineDesc::new(&shader, [].as_slice(), buffers.as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice()) }).unwrap();
+    let numbers = gpu.buffer_with("numbers", BufferKind::Indirect, gpu::bytes_of([3u32, 1, 3, 0, 3, 0, 3, 0, 3, 1, 0, 3, 0, 3, 1, 0, 0, 0].as_slice()));
+    let target = gpu.texture(&TextureDesc::target(2, 2, Format::Rgba8));
+    let mut seen: Vec<u8> = Vec::new();
+    for draw in 0..5 {
+        let encoder = gpu.encoder("draw");
+        {
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), black())].as_slice()));
+            pass.pipeline(&pipeline);
+            pass.vertices(0, &corners);
+            pass.indices(&indices, gpu::IndexFormat::U32);
+            if draw == 0 {
+                pass.draw_indirect(&numbers, 0);
+            } else if draw == 1 {
+                pass.draw_indirect(&numbers, 16);
+            } else if draw == 2 {
+                pass.draw_indexed_indirect(&numbers, 32);
+            } else if draw == 3 {
+                pass.draw_indexed_indirect(&numbers, 52);
+            } else {
+                pass.draw_indexed_at(0, 3, 3, 1);
+            }
+            pass.end();
+        }
+        gpu.submit(encoder);
+        seen.push(gpu.read_texture(&target, 0, 0).unwrap()[0]);
+    }
+    println("draws: {} {} {} {} {}", seen[0], seen[1], seen[2], seen[3], seen[4]);
+}
+
+fn depth_read(gpu: &Gpu) {
+    let depth = gpu.texture(&TextureDesc { target: true, ..TextureDesc::new(2, 2, Format::Depth32) });
+    let target = gpu.texture(&TextureDesc::target(2, 2, Format::Rgba8));
+    let fill_shader = gpu.shader("fill", FILL).unwrap();
+    let fill_layout = gpu.bind_layout("fill", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+    let half = gpu.buffer_with("half", BufferKind::Uniform, gpu::bytes_of([0.0f32, 0.0, 0.0, 1.0, 0.5, 0.0, 0.0, 0.0].as_slice()));
+    let fill_group = gpu.bind_group("fill", &fill_layout, [Bind::uniform(0, &half)].as_slice());
+    let fill_pipeline = gpu
+        .pipeline(&PipelineDesc { depth: Some(DepthState::new(Format::Depth32)), ..PipelineDesc::new(&fill_shader, [&fill_layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice()) })
+        .unwrap();
+    let shader = gpu.shader("depth seen", DEPTH_SEEN).unwrap();
+    let layout = gpu.bind_layout("depth seen", [LayoutEntry::uniform(0, gpu::BOTH), LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Depth)].as_slice());
+    let nearer = gpu.buffer_with("nearer", BufferKind::Uniform, gpu::bytes_of([0.0f32, 1.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0].as_slice()));
+    let farther = gpu.buffer_with("farther", BufferKind::Uniform, gpu::bytes_of([0.0f32, 0.0, 1.0, 1.0, 0.75, 0.0, 0.0, 0.0].as_slice()));
+    let near_group = gpu.bind_group("nearer", &layout, [Bind::uniform(0, &nearer), Bind::view(1, depth.view())].as_slice());
+    let far_group = gpu.bind_group("farther", &layout, [Bind::uniform(0, &farther), Bind::view(1, depth.view())].as_slice());
+    let pipeline = gpu
+        .pipeline(&PipelineDesc { depth: Some(DepthState::read_only(Format::Depth32)), ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice()) })
+        .unwrap();
+    let encoder = gpu.encoder("depth seen");
+    {
+        let mut first = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(target.view(), black())].as_slice(), DepthAttachment::clear_to(depth.view(), 1.0)));
+        first.pipeline(&fill_pipeline);
+        first.bind(0, &fill_group);
+        first.draw(3, 1);
+        first.end();
+        let mut second = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::keep(target.view())].as_slice(), DepthAttachment::read(depth.view())));
+        second.pipeline(&pipeline);
+        second.bind(0, &near_group);
+        second.draw(3, 1);
+        second.bind(0, &far_group);
+        second.draw(3, 1);
+        second.end();
+    }
+    gpu.submit(encoder);
+    let seen = gpu.read_texture(&target, 0, 0).unwrap();
+    println("depth: read {}, green {}, blue {}", tens(seen[0]), seen[1], seen[2]);
+}
+
+fn compressed(gpu: &Gpu) {
+    let red = [0u8, 0xF8, 0, 0xF8, 0, 0, 0, 0];
+    let blue = [0x1Fu8, 0, 0x1F, 0, 0, 0, 0, 0];
+    let image = gpu.texture(&TextureDesc { mips: 3, ..TextureDesc::new(8, 4, Format::Bc1) });
+    let mut blocks: Vec<u8> = Vec::new();
+    blocks.extend_from_slice(red.as_slice());
+    blocks.extend_from_slice(blue.as_slice());
+    gpu.write_texture(&image, 0, 0, blocks.as_slice());
+    gpu.write_texture(&image, 0, 1, blue.as_slice());
+    gpu.write_texture(&image, 0, 2, red.as_slice());
+    let mut said = String::new();
+    for mip in 0..3 {
+        let texels = shown(gpu, &image, mip, 8, 4);
+        said.push_str(format(" ({}, {}) ({}, {})", texels[0], texels[2], texels[28], texels[30]).as_str());
+    }
+    println("compressed:{}", said);
+}
+
+fn main() {
+    let gpu = Gpu::headless().unwrap();
+    let caps = gpu.caps();
+    println("caps: {} on {}, bc {}, etc2 {}, astc {}, timestamps {}, float32 filterable {}, rg11b10 {}", gpu.adapter_name(), gpu.backend(), caps.bc, caps.etc2, caps.astc, caps.timestamps, caps.float32_filterable, caps.rg11b10_renderable);
+    println("tier {}", gpu.tier().name());
+    if gpu.tier().at_least(Tier::High) {
+        println("storage: rgba8 {}, rgba16float {}, r32float {}, rg16float {}", gpu.supports(Format::Rgba8, Use::Storage), gpu.supports(Format::Rgba16Float, Use::Storage), gpu.supports(Format::R32Float, Use::Storage), gpu.supports(Format::Rg16Float, Use::Storage));
+        doubled(&gpu);
+        painted(&gpu);
+        block(&gpu);
+        level(&gpu);
+        indirect(&gpu);
+        depth_read(&gpu);
+        if caps.bc {
+            compressed(&gpu);
+        } else {
+            println("caps: no BC here");
+        }
+    }
+    println("{} errors", gpu.error_count());
+    println("done");
+}

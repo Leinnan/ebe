@@ -501,9 +501,10 @@ fn item_nested(p: &mut Parser) {
         STATIC_KW => static_(p, cp),
         USE_KW => use_(p, cp),
         EXTERN_KW => extern_block(p, cp),
+        IDENT if p.at_word("type") && p.nth(1) == IDENT => type_alias(p, cp),
         _ => {
             p.error(
-                "expected an item (`fn`, `struct`, `enum`, `trait`, `impl`, `const`, `static`, `use` or `extern`)",
+                "expected an item (`fn`, `struct`, `enum`, `trait`, `impl`, `type`, `const`, `static`, `use` or `extern`)",
             );
             if has_prefix {
                 p.start_at(cp, ERROR);
@@ -640,6 +641,19 @@ fn assoc_type(p: &mut Parser, cp: Checkpoint) {
     p.finish();
 }
 
+/// `type Name<T> = Type;`: another name for a type.
+fn type_alias(p: &mut Parser, cp: Checkpoint) {
+    p.start_at(cp, TYPE_ALIAS);
+    p.bump(); // type
+    p.name();
+    generic_params(p);
+    if p.expect(EQ) {
+        type_(p);
+    }
+    p.expect(SEMI);
+    p.finish();
+}
+
 /// The members between the braces of a trait or an impl.
 fn members(p: &mut Parser, what: &str) {
     while !p.at(R_BRACE) && !p.at(EOF) {
@@ -656,6 +670,8 @@ fn members(p: &mut Parser, what: &str) {
             fn_(p, cp, true);
         } else if p.at_word("type") && p.nth(1) == IDENT {
             assoc_type(p, cp);
+        } else if p.at(CONST_KW) {
+            const_(p, cp);
         } else {
             if p.at_any(&[STRUCT_KW, ENUM_KW, IMPL_KW, TRAIT_KW, USE_KW, EXTERN_KW]) {
                 break;
@@ -889,7 +905,7 @@ fn impl_(p: &mut Parser, cp: Checkpoint) {
     }
     where_clause(p);
     if p.eat(L_BRACE) {
-        members(p, "expected a method (`fn`)");
+        members(p, "expected a method (`fn`) or a constant (`const`)");
         p.expect(R_BRACE);
     } else {
         p.error("expected `{`");
@@ -919,7 +935,8 @@ fn const_(p: &mut Parser, cp: Checkpoint) {
     if p.expect(COLON) {
         type_(p);
     }
-    if p.expect(EQ) {
+    // a constant a trait only names, `const SIDES: i32;`, is for the checker to turn down
+    if !p.at(SEMI) && p.expect(EQ) {
         expr(p);
     }
     p.expect(SEMI);
@@ -1552,7 +1569,7 @@ fn arg_list(p: &mut Parser) {
 
 fn looks_like_struct_literal(p: &Parser) -> bool {
     debug_assert!(p.at(L_BRACE));
-    p.nth(1) == R_BRACE || (p.nth(1) == IDENT && matches!(p.nth(2), COLON | COMMA | R_BRACE))
+    matches!(p.nth(1), R_BRACE | DOT2) || (p.nth(1) == IDENT && matches!(p.nth(2), COLON | COMMA | R_BRACE))
 }
 
 fn atom(p: &mut Parser, r: Restrictions) -> Option<SyntaxKind> {
@@ -1854,6 +1871,18 @@ fn struct_expr_fields(p: &mut Parser) {
     p.start(STRUCT_EXPR_FIELD_LIST);
     p.bump(); // {
     while !p.at(R_BRACE) && !p.at(EOF) {
+        if p.at(DOT2) {
+            // `..base` takes the fields not named from another value; nothing may follow it
+            p.start(STRUCT_EXPR_BASE);
+            p.bump();
+            expr(p);
+            p.finish();
+            if p.at(COMMA) {
+                p.error("`..base` must come last, without a comma after it");
+                p.bump();
+            }
+            break;
+        }
         if !p.at(IDENT) {
             p.error_recover("expected a field name", STMT_RECOVERY);
             break;

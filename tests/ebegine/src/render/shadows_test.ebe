@@ -1,0 +1,194 @@
+// Shadows as the High tier draws them when asked: edges that widen with the distance to
+// what casts them, the sun's slices mixed where they meet, and the small shadows found by
+// looking through what the view itself saw.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{DrawList, FrameGraph, Lighting, MeshBuilder, PointLight, Shadows, SpotLight, ViewId};
+use gfx_core::Color;
+
+// how many texels of row 32 from `first` up to `last` are neither in the light nor out of
+// it: more than a sixth of `full` and less than five sixths
+fn edge_width(texels: [u8], first: usize, last: usize, full: u8) -> usize {
+    let mut count = 0;
+    for x in first..last {
+        let value = at(texels, x, 32).0 as u32;
+        if value * 6 > full as u32 && value * 6 < full as u32 * 5 {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[test]
+fn the_suns_shadows_widen_with_the_distance_to_what_casts_them() {
+    let mut stage = stage(Format::Rgba8);
+    let high = stage.gpu.tier().at_least(Tier::High);
+    let (ground, small, chalk) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage));
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, true));
+    lighting.shadows = Shadows { cascades: 1, distance: 12.0, sun_size: 0.1, ..Shadows::new() };
+    // a plate half a unit over the ground, the sun from the right at 45 degrees: its
+    // shadow's left edge is a quarter of a unit left of the middle
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let full = at(texels.as_slice(), 6, 32).0;
+    assert(full > 150);
+    // deep in the shadow it is dark, far from it light
+    assert(at(texels.as_slice(), 31, 32).0 < 8);
+    let far_edge = edge_width(texels.as_slice(), 10, 32, full);
+    // the same plate a tenth of a unit over the ground: the edge is where it was, since
+    // the plate moved along the light
+    list.clear();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.1, 0.0, 0.1)));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(at(texels.as_slice(), 25, 32).0 < 8 && at(texels.as_slice(), 14, 32).0 > 150);
+    let near_edge = edge_width(texels.as_slice(), 10, 26, full);
+    // with a sun that is a point, the edge of the far one is as narrow
+    lighting.shadows.sun_size = 0.0;
+    list.clear();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let hard_edge = edge_width(texels.as_slice(), 10, 32, full);
+    assert(hard_edge <= 2 && near_edge <= 2);
+    if high {
+        // a tenth of 0.7 units to each side, on ground that slants: some six texels
+        assert(far_edge >= 4 && far_edge <= 9);
+    } else {
+        // the Baseline tier's edges are of one width
+        assert_eq(far_edge, hard_edge);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_lamps_shadows_widen_with_its_size() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (ground, small, chalk) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let mut lighting = Lighting::dark();
+    lighting.spots.push(SpotLight::new(Vec3::new(2.0, 0.0, 2.0), Vec3::new(-1.0, 0.0, -1.0), Color::white(), 20.0, 8.0, 0.5).with_shadows());
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let full = at(texels.as_slice(), 12, 32).0;
+    let hard = edge_width(texels.as_slice(), 12, 30, full);
+    assert(full > 100 && at(texels.as_slice(), 30, 32).0 < 8);
+    // a lamp two fifths of a unit big, a third of the way further to the ground than to
+    // the plate: an edge a seventh of a unit to each side on ground that slants, or as
+    // wide as lookups are spread at most
+    lighting.shadows.lamp_size = 0.4;
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let soft = edge_width(texels.as_slice(), 12, 30, full);
+    assert(at(texels.as_slice(), 30, 32).0 < 8 && at(texels.as_slice(), 12, 32).0 > 100);
+    assert(hard <= 2);
+    assert(soft >= 4 && soft <= 14);
+    // a light at a point as well
+    lighting.spots.clear();
+    lighting.points.push(PointLight::new(Vec3::new(2.0, 0.0, 2.0), Color::white(), 20.0, 8.0).with_shadows());
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let full = at(texels.as_slice(), 12, 32).0;
+    let soft = edge_width(texels.as_slice(), 12, 30, full);
+    assert(at(texels.as_slice(), 31, 32).0 < 8 && full > 100);
+    assert(soft >= 4 && soft <= 14);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_suns_slices_are_mixed_where_they_meet() {
+    let mut stage = stage(Format::Rgba8);
+    let (ground, small, chalk) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, true));
+    // the camera is five units from the ground: with slices that end at four and at
+    // eight units and half of each mixed with the next, the ground is drawn from the
+    // second slice alone; with slices that end at 5.5 and 11, from both
+    for distance in [8.0f32, 11.0] {
+        lighting.shadows = Shadows { cascades: 2, distance, split: 0.0, blend: 0.5, ..Shadows::new() };
+        let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+        assert_eq(stage.renderer.shadow_views(), 2);
+        // the shadow is where it is with one slice, and the light around it
+        assert(at(texels.as_slice(), 28, 32).0 < 8);
+        assert(at(texels.as_slice(), 12, 32).0 > 150 && at(texels.as_slice(), 32, 12).0 > 150 && at(texels.as_slice(), 32, 52).0 > 150);
+        assert(at(texels.as_slice(), 20, 32).0 > 150 && at(texels.as_slice(), 28, 20).0 > 150);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn small_shadows_are_found_in_what_the_view_saw() {
+    let mut stage = stage(Format::Rgba8);
+    let high = stage.gpu.tier().at_least(Tier::High);
+    let (ground, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    // a block a fifth of a unit high lying on the ground
+    let mut builder = MeshBuilder::new();
+    builder.cuboid(Vec3::new(0.0, 0.0, 0.1), Vec3::new(0.5, 0.5, 0.2));
+    let block = builder.build(&stage.gpu, "block");
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&block, &chalk, Mat4::IDENTITY);
+    // the sun from the right at 45 degrees, casting no shadows of its own
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, false));
+    let mut graph = FrameGraph::new();
+    let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &lighting, &list, 1);
+    assert(scene.seen.is_none() && !graph.has("scene seen"));
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let lit = at(texels.as_slice(), 10, 32).0;
+    assert(lit > 150);
+    // nothing shades the ground beside the block
+    assert(within(at(texels.as_slice(), 21, 32).0, lit as i32, 3));
+
+    // looking a third of a unit towards the sun: the ground left of the block, as far
+    // from it as the block is high, has the block in the way
+    lighting.shadows = Shadows { contact: 0.3, ..Shadows::new() };
+    let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &lighting, &list, 1);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    if !high {
+        // without a prepass nothing is known of what the view saw
+        assert(scene.seen.is_none());
+        assert(within(at(texels.as_slice(), 21, 32).0, lit as i32, 3));
+        assert(clean(&mut stage));
+        return;
+    }
+    assert(scene.seen.is_some() && graph.has("scene seen"));
+    assert_eq(graph.passes().len(), 3);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str(), graph.passes()[2].as_str()), ("scene prepass", "scene seen", "scene"));
+    assert(at(texels.as_slice(), 22, 32).0 < 8 && at(texels.as_slice(), 20, 32).0 < 8);
+    // further from it than it is high, on its other side, beside it and on top of it:
+    // the sun
+    assert(within(at(texels.as_slice(), 14, 32).0, lit as i32, 3));
+    assert(within(at(texels.as_slice(), 44, 32).0, lit as i32, 3));
+    assert(within(at(texels.as_slice(), 21, 12).0, lit as i32, 3));
+    assert(within(at(texels.as_slice(), 32, 32).0, lit as i32, 3));
+    // the floats hold the depth target's numbers: more where the block is nearer
+    let seen = scene.seen.clone().unwrap();
+    assert_eq((seen.format(), seen.width()), (Format::R32Float, 64));
+    let floats = stage.gpu.read_texture(&seen, 0, 0).unwrap();
+    let depth_at = |x: usize, y: usize| -> f32 {
+        let i = (y * 64 + x) * 4;
+        f32::from_bits(floats[i] as u32 | (floats[i + 1] as u32) << 8 | (floats[i + 2] as u32) << 16 | (floats[i + 3] as u32) << 24)
+    };
+    assert(depth_at(32, 32) > depth_at(10, 32) && depth_at(10, 32) > 0.0 && depth_at(32, 32) < 1.0);
+
+    // with four samples a texel there is no prepass: nothing is looked through
+    let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &lighting, &list, 4);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert(scene.seen.is_none());
+    assert(within(at(texels.as_slice(), 21, 32).0, lit as i32, 3));
+    // and the view goes back to it
+    let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &lighting, &list, 1);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert(at(texels.as_slice(), 21, 32).0 < 8);
+    assert(clean(&mut stage));
+}

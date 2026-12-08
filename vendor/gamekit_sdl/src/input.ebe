@@ -1,0 +1,290 @@
+// The keyboard and the mouse as raylib reads them: what is held, what went down or up since
+// the last frame, the characters typed, the pointer, its movement and the wheel. The window
+// ([open_window]) feeds SDL's events in at the end of each frame ([end_frame]), so a frame
+// sees what happened during the one before, as with raylib.
+
+use core::Cell;
+use core::math3d::Vec2;
+use sdl3;
+use sdl3::Event;
+
+/// A set of key numbers (0 to [KEY_COUNT]), a bit each.
+#[copy]
+pub struct KeySet {
+    bits: [u64; 6],
+}
+
+impl KeySet {
+    /// An empty set.
+    pub fn new() -> KeySet {
+        KeySet { bits: [0; 6] }
+    }
+
+    /// Whether `key` is in the set; false for numbers out of range.
+    pub fn has(&self, key: i32) -> bool {
+        if key <= 0 || key >= KEY_COUNT {
+            return false;
+        }
+        self.bits[(key / 64) as usize] & ((1 as u64) << ((key % 64) as u64)) != 0
+    }
+
+    /// Puts `key` in (`on`) or takes it out.
+    pub fn set(&mut self, key: i32, on: bool) {
+        if key <= 0 || key >= KEY_COUNT {
+            return;
+        }
+        let i = (key / 64) as usize;
+        let bit = (1 as u64) << ((key % 64) as u64);
+        if on {
+            self.bits[i] = self.bits[i] | bit;
+        } else {
+            self.bits[i] = self.bits[i] & !bit;
+        }
+    }
+
+    /// Takes every key out.
+    pub fn clear(&mut self) {
+        self.bits = [0; 6];
+    }
+}
+
+/// Characters typed, queued until read: raylib keeps 16.
+const CHAR_QUEUE: usize = 16;
+
+/// The input of one frame.
+#[copy]
+pub struct InputFrame {
+    /// Keys held.
+    pub down: KeySet,
+    /// Keys that went down since the last frame.
+    pub pressed: KeySet,
+    /// Keys the system repeated while held (raylib's `IsKeyPressedRepeat`).
+    pub repeated: KeySet,
+    /// Keys that came up since the last frame.
+    pub released: KeySet,
+    /// Keys that went down and up within one frame: held for that frame, let go at the next
+    /// (or a quick tap would never be seen held).
+    tapped: KeySet,
+    chars: [u32; 16],
+    char_count: usize,
+    /// The pointer, in the window's logical pixels from the top left.
+    pub mouse: Vec2,
+    /// How far the pointer moved during the last frame, in logical pixels.
+    pub mouse_delta: Vec2,
+    /// How far the wheel turned during the last frame, in notches; up is positive.
+    pub wheel: f32,
+    /// Mouse buttons held, a bit for each raylib button number.
+    pub buttons_down: u32,
+    /// Mouse buttons that went down since the last frame, a bit for each raylib button number.
+    pub buttons_pressed: u32,
+    /// Mouse buttons that came up since the last frame, a bit for each raylib button number.
+    pub buttons_released: u32,
+    /// Buttons that went down and up within one frame, let go at the next.
+    buttons_tapped: u32,
+    /// Whether the window has the keyboard focus.
+    pub focused: bool,
+}
+
+impl InputFrame {
+    /// Nothing held, the pointer at the origin and the window focused.
+    pub fn new() -> InputFrame {
+        InputFrame { down: KeySet::new(), pressed: KeySet::new(), repeated: KeySet::new(), released: KeySet::new(), tapped: KeySet::new(), chars: [0; 16], char_count: 0, mouse: Vec2::ZERO, mouse_delta: Vec2::ZERO, wheel: 0.0, buttons_down: 0, buttons_pressed: 0, buttons_released: 0, buttons_tapped: 0, focused: true }
+    }
+
+    /// Forgets the edges, the movement, the wheel and the characters of the frame before;
+    /// what is held stays.
+    pub fn next_frame(&mut self) {
+        self.pressed.clear();
+        self.repeated.clear();
+        self.released.clear();
+        for i in 0..6 {
+            let bits = self.tapped.bits[i];
+            if bits != 0 {
+                self.down.bits[i] = self.down.bits[i] & !bits;
+                self.released.bits[i] = self.released.bits[i] | bits;
+            }
+        }
+        self.tapped.clear();
+        self.mouse_delta = Vec2::ZERO;
+        self.wheel = 0.0;
+        self.buttons_pressed = 0;
+        self.buttons_released = self.buttons_tapped;
+        self.buttons_down = self.buttons_down & !self.buttons_tapped;
+        self.buttons_tapped = 0;
+    }
+
+    /// Takes in one event.
+    pub fn feed(&mut self, event: &Event) {
+        match event {
+            Event::KeyDown { scancode, repeat, .. } => {
+                let key = key_from_scancode(*scancode);
+                if *repeat {
+                    self.repeated.set(key, true);
+                } else if !self.down.has(key) {
+                    self.pressed.set(key, true);
+                }
+                self.down.set(key, true);
+            }
+            Event::KeyUp { scancode, .. } => {
+                let key = key_from_scancode(*scancode);
+                if self.pressed.has(key) {
+                    self.tapped.set(key, true);
+                } else {
+                    self.down.set(key, false);
+                    self.released.set(key, true);
+                }
+            }
+            Event::TextInput { text, .. } => {
+                for c in text.chars() {
+                    self.push_char(c as u32);
+                }
+            }
+            Event::MouseMotion { x, y, xrel, yrel, .. } => {
+                self.mouse = Vec2::new(*x, *y);
+                self.mouse_delta = self.mouse_delta + Vec2::new(*xrel, *yrel);
+            }
+            Event::MouseButtonDown { button, x, y, .. } => {
+                let b = mouse_button_from_sdl(*button);
+                if b >= 0 {
+                    self.buttons_down = self.buttons_down | ((1 as u32) << (b as u32));
+                    self.buttons_pressed = self.buttons_pressed | ((1 as u32) << (b as u32));
+                }
+                self.mouse = Vec2::new(*x, *y);
+            }
+            Event::MouseButtonUp { button, x, y, .. } => {
+                let b = mouse_button_from_sdl(*button);
+                if b >= 0 {
+                    let bit = (1 as u32) << (b as u32);
+                    if self.buttons_pressed & bit != 0 {
+                        self.buttons_tapped = self.buttons_tapped | bit;
+                    } else {
+                        self.buttons_down = self.buttons_down & !bit;
+                        self.buttons_released = self.buttons_released | bit;
+                    }
+                }
+                self.mouse = Vec2::new(*x, *y);
+            }
+            Event::MouseWheel { y, .. } => {
+                self.wheel += *y;
+            }
+            Event::Window { kind, .. } => {
+                if *kind == sdl3::EVENT_WINDOW_FOCUS_GAINED as i32 {
+                    self.focused = true;
+                } else if *kind == sdl3::EVENT_WINDOW_FOCUS_LOST as i32 {
+                    // keys let go while away would stay down
+                    self.focused = false;
+                    self.down.clear();
+                    self.buttons_down = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_char(&mut self, c: u32) {
+        if self.char_count < CHAR_QUEUE {
+            self.chars[self.char_count] = c;
+            self.char_count += 1;
+        }
+    }
+
+    /// The oldest character typed and not yet read, or 0 (raylib's `GetCharPressed`).
+    pub fn pop_char(&mut self) -> u32 {
+        if self.char_count == 0 {
+            return 0;
+        }
+        let c = self.chars[0];
+        for i in 1..self.char_count {
+            self.chars[i - 1] = self.chars[i];
+        }
+        self.char_count -= 1;
+        c
+    }
+}
+
+#[thread_local]
+static INPUT: Cell<InputFrame> = Cell::new(InputFrame { down: KeySet { bits: [0; 6] }, pressed: KeySet { bits: [0; 6] }, repeated: KeySet { bits: [0; 6] }, released: KeySet { bits: [0; 6] }, tapped: KeySet { bits: [0; 6] }, chars: [0; 16], char_count: 0, mouse: Vec2::ZERO, mouse_delta: Vec2::ZERO, wheel: 0.0, buttons_down: 0, buttons_pressed: 0, buttons_released: 0, buttons_tapped: 0, focused: true });
+
+/// This thread's input as of the last [end_frame].
+pub fn input_frame() -> InputFrame {
+    INPUT.get()
+}
+
+fn input_next_frame() {
+    let mut f = INPUT.get();
+    f.next_frame();
+    INPUT.set(f);
+}
+
+fn input_feed(event: &Event) {
+    let mut f = INPUT.get();
+    f.feed(event);
+    INPUT.set(f);
+}
+
+/// Whether `key` (`KEY_..`) is held.
+pub fn is_key_down(key: i32) -> bool {
+    INPUT.get().down.has(key)
+}
+
+/// Whether `key` went down during the last frame (not its repeats).
+pub fn is_key_pressed(key: i32) -> bool {
+    INPUT.get().pressed.has(key)
+}
+
+/// Whether the system repeated `key`, held, during the last frame.
+pub fn is_key_pressed_repeat(key: i32) -> bool {
+    INPUT.get().repeated.has(key)
+}
+
+/// Whether `key` came up during the last frame.
+pub fn is_key_released(key: i32) -> bool {
+    INPUT.get().released.has(key)
+}
+
+/// The oldest character typed and not yet read, as a code point, or 0 when there is none.
+pub fn char_pressed() -> i32 {
+    let mut f = INPUT.get();
+    let c = f.pop_char();
+    INPUT.set(f);
+    c as i32
+}
+
+/// The pointer, in the window's coordinates (logical pixels from the top left).
+pub fn mouse_position() -> Vec2 {
+    INPUT.get().mouse
+}
+
+/// How far the pointer moved during the last frame.
+pub fn mouse_delta() -> Vec2 {
+    INPUT.get().mouse_delta
+}
+
+/// How far the wheel turned during the last frame: up is positive, in notches.
+pub fn mouse_wheel_move() -> f32 {
+    INPUT.get().wheel
+}
+
+fn button_bit(button: i32) -> u32 {
+    if button < 0 || button > 7 { 0 } else { (1 as u32) << (button as u32) }
+}
+
+/// Whether `button` (`MOUSE_BUTTON_..`) is held.
+pub fn is_mouse_button_down(button: i32) -> bool {
+    INPUT.get().buttons_down & button_bit(button) != 0
+}
+
+/// Whether `button` went down during the last frame.
+pub fn is_mouse_button_pressed(button: i32) -> bool {
+    INPUT.get().buttons_pressed & button_bit(button) != 0
+}
+
+/// Whether `button` came up during the last frame.
+pub fn is_mouse_button_released(button: i32) -> bool {
+    INPUT.get().buttons_released & button_bit(button) != 0
+}
+
+/// Whether the window has the keyboard's focus.
+pub fn is_window_focused() -> bool {
+    INPUT.get().focused
+}

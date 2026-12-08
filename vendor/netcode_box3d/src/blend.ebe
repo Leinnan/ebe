@@ -1,0 +1,189 @@
+//! Hiding the jumps rollbacks make.
+
+use box3d::{Body, Quat, Transform, Vec3};
+
+/// How long a correction of a given size takes to blend away, and when it is too large to
+/// blend: the tiers Rocket League uses, more or less.
+#[copy]
+pub struct BlendTiers {
+    /// Corrections shorter than this many metres take `small_seconds`.
+    pub small: f32,
+    /// Seconds for a small correction.
+    pub small_seconds: f64,
+    /// Corrections shorter than this take `medium_seconds`.
+    pub medium: f32,
+    /// Seconds for a medium correction.
+    pub medium_seconds: f64,
+    /// Corrections shorter than this take `large_seconds`; longer ones snap.
+    pub snap: f32,
+    /// Seconds for a large correction.
+    pub large_seconds: f64,
+    /// Seconds for a rotation to blend away.
+    pub rotation_seconds: f64,
+}
+
+impl BlendTiers {
+    /// Under 25 cm in 80 ms, under 1 m in 150 ms, under 3 m in 250 ms, and further snaps;
+    /// rotations in 70 ms.
+    pub const DEFAULT: BlendTiers = BlendTiers {
+        small: 0.25,
+        small_seconds: 0.08,
+        medium: 1.0,
+        medium_seconds: 0.15,
+        snap: 3.0,
+        large_seconds: 0.25,
+        rotation_seconds: 0.07,
+    };
+
+    /// The seconds a correction of `distance` metres takes; 0 snaps.
+    pub fn seconds_for(&self, distance: f32) -> f64 {
+        if distance < self.small {
+            self.small_seconds
+        } else if distance < self.medium {
+            self.medium_seconds
+        } else if distance < self.snap {
+            self.large_seconds
+        } else {
+            0.0
+        }
+    }
+}
+
+struct Blending {
+    body: Body,
+    // where the body was drawn before the rollback
+    shown: Transform,
+    // what is added to the body's transform when drawing, as it was when the blend began
+    offset: Vec3,
+    rotation: Quat,
+    elapsed: f64,
+    seconds: f64,
+    rotation_seconds: f64,
+}
+
+/// Where to draw bodies a rollback moved: the body is where the server says, but what is
+/// drawn slides there from where it was shown before.
+///
+/// Around each rollback, call [CorrectionBlend::before_rollback] with the bodies it may
+/// move, then [CorrectionBlend::after_rollback] once they have been stepped again; each
+/// frame call [CorrectionBlend::update], and draw each body at
+/// [CorrectionBlend::transform].
+pub struct CorrectionBlend {
+    tiers: BlendTiers,
+    blending: Vec<Blending>,
+}
+
+fn smooth(t: f64) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
+impl Blending {
+    fn left(&self) -> f32 {
+        if self.seconds <= 0.0 { 0.0 } else { 1.0 - smooth(self.elapsed / self.seconds) }
+    }
+
+    fn rotation_left(&self) -> f32 {
+        if self.rotation_seconds <= 0.0 { 0.0 } else { 1.0 - smooth(self.elapsed / self.rotation_seconds) }
+    }
+
+    fn offset_now(&self) -> Vec3 {
+        self.offset * self.left()
+    }
+
+    fn rotation_now(&self) -> Quat {
+        Quat::identity().nlerp(self.rotation, self.rotation_left())
+    }
+
+    fn done(&self) -> bool {
+        self.elapsed >= self.seconds && self.elapsed >= self.rotation_seconds
+    }
+}
+
+impl CorrectionBlend {
+    /// A blend with the [BlendTiers::DEFAULT] tiers.
+    pub fn new() -> CorrectionBlend {
+        CorrectionBlend { tiers: BlendTiers::DEFAULT, blending: Vec::new() }
+    }
+
+    /// A blend with other tiers.
+    pub fn with_tiers(tiers: BlendTiers) -> CorrectionBlend {
+        CorrectionBlend { tiers, blending: Vec::new() }
+    }
+
+    fn find(&self, body: Body) -> Option<usize> {
+        for i in 0..self.blending.len() {
+            if self.blending[i].body == body {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Note where `bodies` are drawn now, before a rollback moves them.
+    pub fn before_rollback(&mut self, bodies: [Body]) {
+        for body in bodies.iter() {
+            let shown = self.transform(*body);
+            match self.find(*body) {
+                Some(i) => self.blending[i].shown = shown,
+                None => self.blending.push(Blending {
+                    body: *body,
+                    shown,
+                    offset: Vec3::zero(),
+                    rotation: Quat::identity(),
+                    elapsed: 0.0,
+                    seconds: 0.0,
+                    rotation_seconds: 0.0,
+                }),
+            }
+        }
+    }
+
+    /// The rollback is done: blend each body from where it was drawn to where it is.
+    pub fn after_rollback(&mut self) {
+        let tiers = self.tiers;
+        for b in self.blending.iter_mut() {
+            let now = b.body.transform();
+            let offset = b.shown.p - now.p;
+            let rotation = (b.shown.q * now.q.conjugate()).normalize();
+            let moved = offset.length() > 1e-5 || angle_between(rotation, Quat::identity()) > 1e-5;
+            if !moved {
+                continue;
+            }
+            b.seconds = tiers.seconds_for(offset.length());
+            b.offset = if b.seconds > 0.0 { offset } else { Vec3::zero() };
+            b.rotation = if b.seconds > 0.0 { rotation } else { Quat::identity() };
+            b.rotation_seconds = if b.seconds > 0.0 { tiers.rotation_seconds } else { 0.0 };
+            b.elapsed = 0.0;
+        }
+        self.blending.retain(|b: &Blending| -> bool { !b.done() });
+    }
+
+    /// Let `seconds` of blending pass.
+    pub fn update(&mut self, seconds: f64) {
+        for b in self.blending.iter_mut() {
+            b.elapsed += seconds;
+        }
+        self.blending.retain(|b: &Blending| -> bool { !b.done() });
+    }
+
+    /// Where to draw `body`: its transform, plus what is left of its correction.
+    pub fn transform(&self, body: Body) -> Transform {
+        let t = body.transform();
+        match self.find(body) {
+            Some(i) => {
+                let b = &self.blending[i];
+                Transform { p: t.p + b.offset_now(), q: (b.rotation_now() * t.q).normalize() }
+            }
+            None => t,
+        }
+    }
+
+    /// How far from its body `body` is drawn, in metres.
+    pub fn offset(&self, body: Body) -> f32 {
+        match self.find(body) {
+            Some(i) => self.blending[i].offset_now().length(),
+            None => 0.0,
+        }
+    }
+}

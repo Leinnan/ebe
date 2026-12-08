@@ -4,7 +4,7 @@ use ebe_mir::{
     Body, Callee, Const, Glue, Instance, Operand, Place, Proj, Rvalue, Stmt, Term, needs_drop,
     operand_ty,
 };
-use ebe_sema::hir::{AtomicOp, BinOp, IntOp, UnOp};
+use ebe_sema::hir::{AtomicOp, BinOp, IntOp, SimdOp, UnOp};
 use ebe_sema::ty::{FloatTy, IntTy, Ty};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
@@ -20,12 +20,13 @@ use super::Unit;
 use super::abi::{Indirect, Pass, Piece, Signature};
 use crate::cabi::CTarget;
 use crate::layout::{Layout, ptr_size};
-use crate::step_ty;
+use crate::{FnConfig, Lanes, step_ty};
 
 pub(super) fn lower<'cx>(
     unit: &mut Unit<'cx, '_>,
     function: FunctionValue<'cx>,
     body: &Body,
+    config: &FnConfig,
     sig: &Signature<'cx>,
 ) -> Result<(), String> {
     let entry = unit.cx.append_basic_block(function, "entry");
@@ -45,6 +46,7 @@ pub(super) fn lower<'cx>(
         function,
         entry,
         body,
+        config: *config,
         blocks,
         slots: Vec::new(),
         output: None,
@@ -60,6 +62,8 @@ struct Lower<'a, 'cx, 'env> {
     function: FunctionValue<'cx>,
     entry: BasicBlock<'cx>,
     body: &'a Body,
+    /// How the function is built.
+    config: FnConfig,
     blocks: Vec<BasicBlock<'cx>>,
     slots: Vec<PointerValue<'cx>>,
     output: Option<PointerValue<'cx>>,
@@ -118,13 +122,21 @@ impl<'cx> Lower<'_, 'cx, '_> {
                 Pass::Skip => {}
                 Pass::Scalar(..) => {
                     let value = self.widen_abi_scalar(params.next().unwrap())?;
-                    self.store(addr, value)?;
+                    let align = self.unit.layouts.of(&self.body.locals[index + 1].ty).align as u32;
+                    self.store_aligned(addr, value, align)?;
                 }
                 // Ebe's pointer to the value, or (in a C entry) the address of a copy
                 Pass::Indirect(layout, Indirect::Ebe | Indirect::ByVal | Indirect::Copy) => {
-                    self.copy(
+                    let src_align = if matches!(pass, Pass::Indirect(_, Indirect::Ebe)) {
+                        layout.align as u32
+                    } else {
+                        1
+                    };
+                    self.copy_nonoverlapping(
                         addr,
+                        layout.align as u32,
                         params.next().unwrap().into_pointer_value(),
+                        src_align,
                         layout.size,
                     )?;
                 }
@@ -182,12 +194,20 @@ impl<'cx> Lower<'_, 'cx, '_> {
         ty: BasicTypeEnum<'cx>,
         addr: PointerValue<'cx>,
     ) -> Result<BasicValueEnum<'cx>, LowerError> {
+        self.load_aligned(ty, addr, 1)
+    }
+
+    fn load_aligned(
+        &self,
+        ty: BasicTypeEnum<'cx>,
+        addr: PointerValue<'cx>,
+        align: u32,
+    ) -> Result<BasicValueEnum<'cx>, LowerError> {
         let value = self.builder.build_load(ty, addr, "load")?;
-        // A raw pointer or a projected field can have less alignment than its IR type.
         value
             .as_instruction_value()
             .unwrap()
-            .set_alignment(1)
+            .set_alignment(align.max(1))
             .map_err(|error| format!("invalid load alignment: {error:?}"))?;
         Ok(value)
     }
@@ -197,9 +217,18 @@ impl<'cx> Lower<'_, 'cx, '_> {
         addr: PointerValue<'cx>,
         value: impl BasicValue<'cx>,
     ) -> Result<(), LowerError> {
+        self.store_aligned(addr, value, 1)
+    }
+
+    fn store_aligned(
+        &self,
+        addr: PointerValue<'cx>,
+        value: impl BasicValue<'cx>,
+        align: u32,
+    ) -> Result<(), LowerError> {
         self.builder
             .build_store(addr, value)?
-            .set_alignment(1)
+            .set_alignment(align.max(1))
             .map_err(|error| format!("invalid store alignment: {error:?}"))?;
         Ok(())
     }
@@ -210,9 +239,45 @@ impl<'cx> Lower<'_, 'cx, '_> {
         src: PointerValue<'cx>,
         size: u64,
     ) -> Result<(), LowerError> {
+        self.copy_aligned(dst, 1, src, 1, size)
+    }
+
+    fn copy_aligned(
+        &self,
+        dst: PointerValue<'cx>,
+        dst_align: u32,
+        src: PointerValue<'cx>,
+        src_align: u32,
+        size: u64,
+    ) -> Result<(), LowerError> {
         if size > 0 {
-            self.builder
-                .build_memmove(dst, 1, src, 1, self.word(size))?;
+            self.builder.build_memmove(
+                dst,
+                dst_align.max(1),
+                src,
+                src_align.max(1),
+                self.word(size),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn copy_nonoverlapping(
+        &self,
+        dst: PointerValue<'cx>,
+        dst_align: u32,
+        src: PointerValue<'cx>,
+        src_align: u32,
+        size: u64,
+    ) -> Result<(), LowerError> {
+        if size > 0 {
+            self.builder.build_memcpy(
+                dst,
+                dst_align.max(1),
+                src,
+                src_align.max(1),
+                self.word(size),
+            )?;
         }
         Ok(())
     }
@@ -229,6 +294,17 @@ impl<'cx> Lower<'_, 'cx, '_> {
         }?)
     }
 
+    fn inbounds_ptr_offset(
+        &self,
+        addr: PointerValue<'cx>,
+        offset: IntValue<'cx>,
+    ) -> Result<PointerValue<'cx>, LowerError> {
+        Ok(unsafe {
+            self.builder
+                .build_in_bounds_gep(self.unit.cx.i8_type(), addr, &[offset], "offset")
+        }?)
+    }
+
     fn offset(
         &self,
         addr: PointerValue<'cx>,
@@ -241,14 +317,27 @@ impl<'cx> Lower<'_, 'cx, '_> {
         }
     }
 
-    fn ptr_load(&self, addr: PointerValue<'cx>) -> Result<PointerValue<'cx>, LowerError> {
-        let ty = self.unit.cx.ptr_type(inkwell::AddressSpace::default());
-        Ok(self.load(ty.into(), addr)?.into_pointer_value())
+    fn inbounds_offset(
+        &self,
+        addr: PointerValue<'cx>,
+        offset: u64,
+    ) -> Result<PointerValue<'cx>, LowerError> {
+        if offset == 0 {
+            Ok(addr)
+        } else {
+            self.inbounds_ptr_offset(addr, self.word(offset))
+        }
     }
 
-    fn place(&mut self, place: &Place) -> Result<(PointerValue<'cx>, Ty), LowerError> {
+    fn ptr_load_aligned(&self, addr: PointerValue<'cx>, align: u32) -> Result<PointerValue<'cx>, LowerError> {
+        let ty = self.unit.cx.ptr_type(inkwell::AddressSpace::default());
+        Ok(self.load_aligned(ty.into(), addr, align)?.into_pointer_value())
+    }
+
+    fn place(&mut self, place: &Place) -> Result<(PointerValue<'cx>, Ty, u32), LowerError> {
         let mut ty = self.body.locals[place.local as usize].ty.clone();
         let mut addr = self.slots[place.local as usize];
+        let mut aligned = true;
         for proj in &place.proj {
             let next_ty = step_ty(&ty, proj, self.unit.env);
             addr = match *proj {
@@ -258,28 +347,43 @@ impl<'cx> Lower<'_, 'cx, '_> {
                         _ => None,
                     };
                     let offset = self.unit.layouts.field_offset(&ty, variant, field);
-                    self.offset(addr, offset)?
+                    self.inbounds_offset(addr, offset)?
                 }
-                Proj::Deref => self.ptr_load(addr)?,
+                Proj::Deref => {
+                    let ptr_align = if aligned { ptr_size() as u32 } else { 1 };
+                    aligned = false;
+                    self.ptr_load_aligned(addr, ptr_align)?
+                }
                 Proj::Index(index) => {
                     let i = self
-                        .load(self.unit.word_type().into(), self.slots[index as usize])?
+                        .load_aligned(
+                            self.unit.word_type().into(),
+                            self.slots[index as usize],
+                            ptr_size() as u32,
+                        )?
                         .into_int_value();
                     let stride = self.unit.layouts.of(&next_ty).size;
                     let base = if matches!(ty, Ty::Array(..)) {
                         addr
                     } else {
-                        self.ptr_load(addr)?
+                        let ptr_align = if aligned { ptr_size() as u32 } else { 1 };
+                        aligned = false;
+                        self.ptr_load_aligned(addr, ptr_align)?
                     };
                     let bytes = self
                         .builder
                         .build_int_mul(i, self.word(stride), "index.bytes")?;
-                    self.ptr_offset(base, bytes)?
+                    self.inbounds_ptr_offset(base, bytes)?
                 }
             };
             ty = next_ty;
         }
-        Ok((addr, ty))
+        let align = if aligned {
+            self.unit.layouts.of(&ty).align as u32
+        } else {
+            1
+        };
+        Ok((addr, ty, align))
     }
 
     fn operand_ty(&self, op: &Operand) -> Ty {
@@ -295,12 +399,12 @@ impl<'cx> Lower<'_, 'cx, '_> {
         let cx = self.unit.cx;
         match operand {
             Operand::Copy(place) | Operand::Move(place) => {
-                let (addr, ty) = self.place(place)?;
+                let (addr, ty, align) = self.place(place)?;
                 let scalar = self
                     .unit
                     .scalar_type(&ty)
                     .ok_or("expected scalar MIR operand")?;
-                self.load(scalar, addr)
+                self.load_aligned(scalar, addr, align)
             }
             Operand::Const(constant) => Ok(match constant {
                 Const::Int(value, ty) => match self.unit.scalar_type(ty) {
@@ -319,6 +423,15 @@ impl<'cx> Lower<'_, 'cx, '_> {
                     }
                 }
                 Const::Bool(value) => cx.i8_type().const_int(u64::from(*value), false).into(),
+                Const::DebugAssertions => cx.i8_type().const_int(u64::from(self.config.debug_assertions), false).into(),
+                Const::DevelopmentBuild => cx.i8_type().const_int(u64::from(self.config.development), false).into(),
+                // folded by monomorphisation; the answers that are always safe otherwise
+                Const::NeedsDrop(_) => cx.i8_type().const_int(1, false).into(),
+                Const::IsCopy(_) => cx.i8_type().const_int(0, false).into(),
+                // always folded by monomorphisation, which knows every type by now
+                Const::TypeId(_) | Const::TypeName(_) => {
+                    return Err("type_id/type_name of a type not known when compiled".into());
+                }
                 Const::Char(value) => cx.i32_type().const_int(u64::from(*value), false).into(),
                 Const::Null(_) => cx
                     .ptr_type(inkwell::AddressSpace::default())
@@ -356,6 +469,7 @@ impl<'cx> Lower<'_, 'cx, '_> {
                     let symbol = Instance::Static(*def).symbol(self.unit.env);
                     self.unit.static_addr(&symbol).into()
                 }
+                Const::Counters(symbol) => self.unit.static_addr(symbol).into(),
                 Const::Closure {
                     def,
                     targs,
@@ -383,17 +497,20 @@ impl<'cx> Lower<'_, 'cx, '_> {
         }
     }
 
-    fn aggregate_addr(&mut self, operand: &Operand) -> Result<PointerValue<'cx>, LowerError> {
+    fn aggregate_addr(&mut self, operand: &Operand) -> Result<(PointerValue<'cx>, u32), LowerError> {
         match operand {
-            Operand::Copy(place) | Operand::Move(place) => Ok(self.place(place)?.0),
+            Operand::Copy(place) | Operand::Move(place) => {
+                let (addr, _, align) = self.place(place)?;
+                Ok((addr, align))
+            }
             Operand::Const(Const::Str(_) | Const::Include { .. }) => {
                 let addr = self.alloca(Layout {
                     size: ptr_size() * 2,
                     align: ptr_size(),
                 })?;
                 let (data, len) = self.const_bytes(operand)?.expect("bytes of a constant");
-                self.write_slice(addr, data, self.word(len))?;
-                Ok(addr)
+                self.write_slice(addr, ptr_size() as u32, data, self.word(len))?;
+                Ok((addr, ptr_size() as u32))
             }
             _ => Err("expected aggregate MIR operand".into()),
         }
@@ -411,45 +528,46 @@ impl<'cx> Lower<'_, 'cx, '_> {
     fn write_slice(
         &self,
         addr: PointerValue<'cx>,
+        align: u32,
         data: PointerValue<'cx>,
         len: IntValue<'cx>,
     ) -> Result<(), LowerError> {
-        self.store(addr, data)?;
-        self.store(self.offset(addr, ptr_size())?, len)
+        self.store_aligned(addr, data, align)?;
+        self.store_aligned(self.inbounds_offset(addr, ptr_size())?, len, align)
     }
 
-    fn write(&mut self, addr: PointerValue<'cx>, operand: &Operand) -> Result<(), LowerError> {
+    fn write(&mut self, addr: PointerValue<'cx>, align: u32, operand: &Operand) -> Result<(), LowerError> {
         let ty = self.operand_ty(operand);
         if self.unit.scalar_type(&ty).is_some() {
             let value = self.scalar(operand)?;
-            return self.store(addr, value);
+            return self.store_aligned(addr, value, align);
         }
         if let Some((data, len)) = self.const_bytes(operand)? {
-            return self.write_slice(addr, data, self.word(len));
+            return self.write_slice(addr, align, data, self.word(len));
         }
         let size = self.unit.layouts.of(&ty).size;
         if size > 0 {
-            let src = self.aggregate_addr(operand)?;
-            self.copy(addr, src, size)?;
+            let (src, src_align) = self.aggregate_addr(operand)?;
+            self.copy_aligned(addr, align, src, src_align, size)?;
         }
         Ok(())
     }
 
     fn assign(&mut self, dest: &Place, rvalue: &Rvalue) -> Result<(), LowerError> {
-        let (addr, ty) = self.place(dest)?;
+        let (addr, ty, align) = self.place(dest)?;
         let cx = self.unit.cx;
         match rvalue {
-            Rvalue::Use(operand) => self.write(addr, operand),
+            Rvalue::Use(operand) => self.write(addr, align, operand),
             Rvalue::Ref(place) => {
-                let (pointer, _) = self.place(place)?;
-                self.store(addr, pointer)
+                let (pointer, _, _) = self.place(place)?;
+                self.store_aligned(addr, pointer, align)
             }
             Rvalue::BinOp(op, lhs, rhs) => {
                 let ty = self.operand_ty(lhs);
                 let lhs = self.scalar(lhs)?;
                 let rhs = self.scalar(rhs)?;
                 let value = self.binop(*op, &ty, lhs, rhs)?;
-                self.store(addr, value)
+                self.store_aligned(addr, value, align)
             }
             Rvalue::UnOp(op, operand) => {
                 let ty = self.operand_ty(operand);
@@ -469,11 +587,11 @@ impl<'cx> Lower<'_, 'cx, '_> {
                         .into(),
                     (UnOp::Not, _) => b.build_not(value.into_int_value(), "not")?.into(),
                 };
-                self.store(addr, result)
+                self.store_aligned(addr, result, align)
             }
             Rvalue::Cast(operand, from, to) => {
                 let value = self.scalar(operand)?;
-                self.store(addr, self.cast(value, from, to)?)
+                self.store_aligned(addr, self.cast(value, from, to)?, align)
             }
             Rvalue::Aggregate {
                 ty,
@@ -481,11 +599,20 @@ impl<'cx> Lower<'_, 'cx, '_> {
                 fields,
             } => {
                 if let Some(tag) = variant {
-                    self.store(addr, cx.i32_type().const_int(u64::from(*tag), false))?;
+                    self.store_aligned(
+                        addr,
+                        cx.i32_type().const_int(u64::from(*tag), false),
+                        align.min(4),
+                    )?;
                 }
                 for (index, field) in fields.iter().enumerate() {
                     let offset = self.unit.layouts.field_offset(ty, *variant, index as u32);
-                    self.write(self.offset(addr, offset)?, field)?;
+                    let field_align = if align > 1 {
+                        self.unit.layouts.of(&self.operand_ty(field)).align as u32
+                    } else {
+                        1
+                    };
+                    self.write(self.inbounds_offset(addr, offset)?, field_align, field)?;
                 }
                 Ok(())
             }
@@ -493,38 +620,44 @@ impl<'cx> Lower<'_, 'cx, '_> {
                 let Ty::Array(elem, _) = ty else {
                     return Err("expected array destination".into());
                 };
-                let stride = self.unit.layouts.of(&elem).size;
+                let elem_layout = self.unit.layouts.of(&elem);
+                let stride = elem_layout.size;
+                let elem_align = if align > 1 { elem_layout.align as u32 } else { 1 };
                 for (index, elem) in elems.iter().enumerate() {
-                    self.write(self.offset(addr, stride * index as u64)?, elem)?;
+                    self.write(self.inbounds_offset(addr, stride * index as u64)?, elem_align, elem)?;
                 }
                 Ok(())
             }
-            Rvalue::Repeat(operand, count) => self.repeat(addr, operand, *count),
+            Rvalue::Repeat(operand, count) => self.repeat(addr, align, operand, *count),
             Rvalue::Discriminant(place) => {
-                let (src, _) = self.place(place)?;
-                self.store(addr, self.load(cx.i32_type().into(), src)?)
+                let (src, _, src_align) = self.place(place)?;
+                self.store_aligned(addr, self.load_aligned(cx.i32_type().into(), src, src_align.min(4))?, align)
             }
             Rvalue::Len(place) => {
-                let (src, ty) = self.place(place)?;
+                let (src, ty, src_align) = self.place(place)?;
                 let len = match ty {
                     Ty::Array(_, length) => self.word(length).into(),
-                    _ => self.load(self.unit.word_type().into(), self.offset(src, ptr_size())?)?,
+                    _ => self.load_aligned(
+                        self.unit.word_type().into(),
+                        self.inbounds_offset(src, ptr_size())?,
+                        src_align,
+                    )?,
                 };
-                self.store(addr, len)
+                self.store_aligned(addr, len, align)
             }
             Rvalue::DataPtr(operand) => {
                 let data = if let Some((data, _)) = self.const_bytes(operand)? {
                     data
                 } else {
-                    let src = self.aggregate_addr(operand)?;
-                    self.ptr_load(src)?
+                    let (src, src_align) = self.aggregate_addr(operand)?;
+                    self.ptr_load_aligned(src, src_align)?
                 };
-                self.store(addr, data)
+                self.store_aligned(addr, data, align)
             }
             Rvalue::MakeSlice { ptr, len } => {
                 let ptr = self.scalar(ptr)?.into_pointer_value();
                 let len = self.scalar(len)?.into_int_value();
-                self.write_slice(addr, ptr, len)
+                self.write_slice(addr, align, ptr, len)
             }
             Rvalue::PtrOffset { ptr, offset, elem } => {
                 let ptr = self.scalar(ptr)?.into_pointer_value();
@@ -533,7 +666,7 @@ impl<'cx> Lower<'_, 'cx, '_> {
                 let bytes = self
                     .builder
                     .build_int_mul(offset, self.word(stride), "ptr.bytes")?;
-                self.store(addr, self.ptr_offset(ptr, bytes)?)
+                self.store_aligned(addr, self.ptr_offset(ptr, bytes)?, align)
             }
             Rvalue::Atomic { op, ty, ptr, args } => {
                 let pointer = self.scalar(ptr)?.into_pointer_value();
@@ -542,7 +675,7 @@ impl<'cx> Lower<'_, 'cx, '_> {
                     values.push(self.scalar(arg)?);
                 }
                 match self.atomic(*op, ty, pointer, &values)? {
-                    Some(before) => self.store(addr, before),
+                    Some(before) => self.store_aligned(addr, before, align),
                     None => Ok(()),
                 }
             }
@@ -556,9 +689,141 @@ impl<'cx> Lower<'_, 'cx, '_> {
                     None => None,
                 };
                 let value = self.int_op(*op, *int, a, b)?;
-                self.store(addr, value)
+                self.store_aligned(addr, value, align)
+            }
+            Rvalue::Simd { op, ty: vty, args } => {
+                let value = self.simd_op(*op, vty, &ty, args)?;
+                self.store_aligned(addr, value, align)
+            }
+            Rvalue::FrameAddress => {
+                let cx = self.unit.cx;
+                let ptr = cx.ptr_type(inkwell::AddressSpace::default());
+                let level = cx.i32_type().const_zero();
+                let value = self.intrinsic("llvm.frameaddress", &[ptr.into()], &[level.into()])?;
+                self.store_aligned(addr, value.try_as_basic_value().unwrap_basic(), align)
             }
         }
+    }
+
+    /// A SIMD operation on values of the `#[simd]` struct `ty`, giving a vector to store in
+    /// a value of type `rty`. Operands are loaded from memory as vectors of four lanes.
+    fn simd_op(&mut self, op: SimdOp, ty: &Ty, rty: &Ty, args: &[Operand]) -> Result<BasicValueEnum<'cx>, LowerError> {
+        let cx = self.unit.cx;
+        let lanes = Lanes::of(self.unit.env, ty)?;
+        let ints: BasicTypeEnum<'cx> = cx.i32_type().vec_type(4).into();
+        let vty: BasicTypeEnum<'cx> = if lanes == Lanes::F32 { cx.f32_type().vec_type(4).into() } else { ints };
+        let load = |this: &mut Self, operand: &Operand, t: BasicTypeEnum<'cx>| -> Result<inkwell::values::VectorValue<'cx>, LowerError> {
+            let (addr, align) = this.aggregate_addr(operand)?;
+            Ok(this.load_aligned(t, addr, align)?.into_vector_value())
+        };
+        let call = |this: &Self, name: &str, args: &[BasicMetadataValueEnum<'cx>]| -> Result<BasicValueEnum<'cx>, LowerError> {
+            Ok(this.intrinsic(name, &[vty], args)?.try_as_basic_value().unwrap_basic())
+        };
+        match op {
+            SimdOp::Splat => {
+                let x = self.scalar(&args[0])?;
+                let mut v = vty.into_vector_type().get_undef();
+                for lane in 0..4 {
+                    v = self.builder.build_insert_element(v, x, cx.i32_type().const_int(lane, false), "splat")?;
+                }
+                return Ok(v.into());
+            }
+            // the same bits
+            SimdOp::Bits => return Ok(load(self, &args[0], ints)?.into()),
+            SimdOp::Select => {
+                // worked out on the bits: the mask's lanes are as wide as the values'
+                let m = load(self, &args[0], ints)?;
+                let a = load(self, &args[1], ints)?;
+                let b = load(self, &args[2], ints)?;
+                let picked = self.builder.build_and(m, a, "picked")?;
+                let not_m = self.builder.build_not(m, "not.mask")?;
+                let rest = self.builder.build_and(not_m, b, "rest")?;
+                return Ok(self.builder.build_or(picked, rest, "select")?.into());
+            }
+            _ => {}
+        }
+        let mut vs = Vec::with_capacity(args.len());
+        for operand in args {
+            vs.push(load(self, operand, vty)?);
+        }
+        let a = vs[0];
+        let float = lanes == Lanes::F32;
+        let signed = lanes == Lanes::I32;
+        let b = &self.builder;
+        Ok(match op {
+            SimdOp::Cast => {
+                let to = Lanes::of(self.unit.env, rty)?;
+                let fty: BasicTypeEnum<'cx> = cx.f32_type().vec_type(4).into();
+                match (lanes, to) {
+                    (Lanes::F32, Lanes::I32) => self.intrinsic("llvm.fptosi.sat", &[ints, fty], &[a.into()])?.try_as_basic_value().unwrap_basic(),
+                    (Lanes::F32, Lanes::U32) => self.intrinsic("llvm.fptoui.sat", &[ints, fty], &[a.into()])?.try_as_basic_value().unwrap_basic(),
+                    (Lanes::I32, Lanes::F32) => b.build_cast(inkwell::values::InstructionOpcode::SIToFP, a, fty, "cast")?,
+                    (Lanes::U32, Lanes::F32) => b.build_cast(inkwell::values::InstructionOpcode::UIToFP, a, fty, "cast")?,
+                    _ => a.into(),
+                }
+            }
+            SimdOp::Add if float => b.build_float_add(a, vs[1], "add")?.into(),
+            SimdOp::Add => b.build_int_add(a, vs[1], "add")?.into(),
+            SimdOp::Sub if float => b.build_float_sub(a, vs[1], "sub")?.into(),
+            SimdOp::Sub => b.build_int_sub(a, vs[1], "sub")?.into(),
+            SimdOp::Mul if float => b.build_float_mul(a, vs[1], "mul")?.into(),
+            SimdOp::Mul => b.build_int_mul(a, vs[1], "mul")?.into(),
+            SimdOp::Div => b.build_float_div(a, vs[1], "div")?.into(),
+            SimdOp::Min if float => call(self, "llvm.minimum", &[a.into(), vs[1].into()])?,
+            SimdOp::Min if signed => call(self, "llvm.smin", &[a.into(), vs[1].into()])?,
+            SimdOp::Min => call(self, "llvm.umin", &[a.into(), vs[1].into()])?,
+            SimdOp::Max if float => call(self, "llvm.maximum", &[a.into(), vs[1].into()])?,
+            SimdOp::Max if signed => call(self, "llvm.smax", &[a.into(), vs[1].into()])?,
+            SimdOp::Max => call(self, "llvm.umax", &[a.into(), vs[1].into()])?,
+            SimdOp::And => b.build_and(a, vs[1], "and")?.into(),
+            SimdOp::Or => b.build_or(a, vs[1], "or")?.into(),
+            SimdOp::Xor => b.build_xor(a, vs[1], "xor")?.into(),
+            SimdOp::Neg if float => b.build_float_neg(a, "neg")?.into(),
+            SimdOp::Neg => b.build_int_neg(a, "neg")?.into(),
+            SimdOp::Abs if float => call(self, "llvm.fabs", &[a.into()])?,
+            SimdOp::Abs if signed => call(self, "llvm.abs", &[a.into(), cx.bool_type().const_zero().into()])?,
+            // an unsigned lane is its own size
+            SimdOp::Abs => a.into(),
+            SimdOp::Sqrt => call(self, "llvm.sqrt", &[a.into()])?,
+            SimdOp::Floor => call(self, "llvm.floor", &[a.into()])?,
+            SimdOp::Ceil => call(self, "llvm.ceil", &[a.into()])?,
+            SimdOp::Trunc => call(self, "llvm.trunc", &[a.into()])?,
+            // `rint` in the rounding mode programs always run in, to nearest with halves to even:
+            // without SSE4.1 `llvm.roundeven` becomes calls of `roundevenf`, which the C
+            // library of Windows does not have, where `rintf` it has everywhere
+            SimdOp::RoundEven => call(self, "llvm.rint", &[a.into()])?,
+            SimdOp::MulAdd => call(self, "llvm.fmuladd", &[a.into(), vs[1].into(), vs[2].into()])?,
+            SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge => {
+                let bits = if float {
+                    let p = match op {
+                        SimdOp::Eq => FloatPredicate::OEQ,
+                        SimdOp::Ne => FloatPredicate::UNE,
+                        SimdOp::Lt => FloatPredicate::OLT,
+                        SimdOp::Le => FloatPredicate::OLE,
+                        SimdOp::Gt => FloatPredicate::OGT,
+                        _ => FloatPredicate::OGE,
+                    };
+                    b.build_float_compare(p, a, vs[1], "cmp")?
+                } else {
+                    let p = match (op, signed) {
+                        (SimdOp::Eq, _) => IntPredicate::EQ,
+                        (SimdOp::Ne, _) => IntPredicate::NE,
+                        (SimdOp::Lt, true) => IntPredicate::SLT,
+                        (SimdOp::Lt, false) => IntPredicate::ULT,
+                        (SimdOp::Le, true) => IntPredicate::SLE,
+                        (SimdOp::Le, false) => IntPredicate::ULE,
+                        (SimdOp::Gt, true) => IntPredicate::SGT,
+                        (SimdOp::Gt, false) => IntPredicate::UGT,
+                        (_, true) => IntPredicate::SGE,
+                        (_, false) => IntPredicate::UGE,
+                    };
+                    b.build_int_compare(p, a, vs[1], "cmp")?
+                };
+                // a lane of all ones where it holds
+                b.build_int_s_extend(bits, ints.into_vector_type(), "mask")?.into()
+            }
+            SimdOp::Splat | SimdOp::Bits | SimdOp::Select => unreachable!("handled above"),
+        })
     }
 
     /// The integer operations of `IntOp`, through LLVM's intrinsics for them.
@@ -713,14 +978,17 @@ impl<'cx> Lower<'_, 'cx, '_> {
     fn repeat(
         &mut self,
         addr: PointerValue<'cx>,
+        align: u32,
         operand: &Operand,
         count: u64,
     ) -> Result<(), LowerError> {
-        let size = self.unit.layouts.of(&self.operand_ty(operand)).size;
+        let elem_layout = self.unit.layouts.of(&self.operand_ty(operand));
+        let size = elem_layout.size;
+        let elem_align = if align > 1 { elem_layout.align as u32 } else { 1 };
         if size == 0 || count == 0 {
             return Ok(());
         }
-        self.write(addr, operand)?;
+        self.write(addr, elem_align, operand)?;
         if count == 1 {
             return Ok(());
         }
@@ -737,7 +1005,7 @@ impl<'cx> Lower<'_, 'cx, '_> {
         phi.add_incoming(&[(&self.word(1), head)]);
         let index = phi.as_basic_value().into_int_value();
         let bytes = b.build_int_mul(index, self.word(size), "repeat.bytes")?;
-        self.copy(self.ptr_offset(addr, bytes)?, addr, size)?;
+        self.copy_nonoverlapping(self.inbounds_ptr_offset(addr, bytes)?, elem_align, addr, elem_align, size)?;
         let next = b.build_int_add(index, self.word(1), "next")?;
         phi.add_incoming(&[(&next, loop_block)]);
         let more = b.build_int_compare(IntPredicate::ULT, next, self.word(count), "more")?;
@@ -977,12 +1245,68 @@ impl<'cx> Lower<'_, 'cx, '_> {
         self.copy(dst, scratch, piece.bytes)
     }
 
+    /// Lower direct calls to pure C math library functions (`sqrtf`, `sinf`, `cosf`,
+    /// `floorf`, ...) to their LLVM intrinsics so LLVM avoids `errno` fallback branches and
+    /// can emit single hardware instructions or fused `sincos`.
+    fn try_math_intrinsic(
+        &mut self,
+        callee: &Callee,
+        args: &[Operand],
+        dest: PointerValue<'cx>,
+        dest_align: u32,
+    ) -> Result<bool, LowerError> {
+        let Callee::Fn(id, targs) = callee else { return Ok(false) };
+        if !targs.is_empty() || args.len() != 1 {
+            return Ok(false);
+        }
+        let Some(sig) = self.unit.env.fn_sig(*id) else { return Ok(false) };
+        if !sig.is_extern {
+            return Ok(false);
+        }
+        let link = sig.link_name.as_deref().unwrap_or(sig.name.as_str());
+        let (intrinsic, expected) = match link {
+            "sqrtf" => ("llvm.sqrt", Ty::Float(FloatTy::F32)),
+            "sqrt" => ("llvm.sqrt", Ty::Float(FloatTy::F64)),
+            "floorf" => ("llvm.floor", Ty::Float(FloatTy::F32)),
+            "floor" => ("llvm.floor", Ty::Float(FloatTy::F64)),
+            "ceilf" => ("llvm.ceil", Ty::Float(FloatTy::F32)),
+            "ceil" => ("llvm.ceil", Ty::Float(FloatTy::F64)),
+            "truncf" => ("llvm.trunc", Ty::Float(FloatTy::F32)),
+            "trunc" => ("llvm.trunc", Ty::Float(FloatTy::F64)),
+            "roundf" => ("llvm.round", Ty::Float(FloatTy::F32)),
+            "round" => ("llvm.round", Ty::Float(FloatTy::F64)),
+            "fabsf" => ("llvm.fabs", Ty::Float(FloatTy::F32)),
+            "fabs" => ("llvm.fabs", Ty::Float(FloatTy::F64)),
+            "sinf" => ("llvm.sin", Ty::Float(FloatTy::F32)),
+            "sin" => ("llvm.sin", Ty::Float(FloatTy::F64)),
+            "cosf" => ("llvm.cos", Ty::Float(FloatTy::F32)),
+            "cos" => ("llvm.cos", Ty::Float(FloatTy::F64)),
+            _ => return Ok(false),
+        };
+        if !matches!(sig.params.as_slice(), [(_, p)] if *p == expected) || sig.ret != expected {
+            return Ok(false);
+        }
+        let val = self.scalar(&args[0])?;
+        let ty = val.get_type();
+        let res = self
+            .intrinsic(intrinsic, &[ty], &[val.into()])?
+            .try_as_basic_value()
+            .unwrap_basic();
+        self.store_aligned(dest, res, dest_align)?;
+        Ok(true)
+    }
+
     fn call(
         &mut self,
         callee: &Callee,
         args: &[Operand],
         dest: PointerValue<'cx>,
+        dest_align: u32,
+        diverges: bool,
     ) -> Result<(), LowerError> {
+        if !diverges && self.try_math_intrinsic(callee, args, dest, dest_align)? {
+            return Ok(());
+        }
         let (function, pointer, sig) = match callee {
             Callee::Fn(id, args) => {
                 let (func, sig) = self.unit.resolve(&Instance::Fn(*id, args.clone()))?;
@@ -1014,7 +1338,7 @@ impl<'cx> Lower<'_, 'cx, '_> {
         let result_buffer = match sig.ret {
             // sret has an alignment requirement even when the MIR destination is a raw
             // address. A fresh slot also keeps the return buffer separate from arguments.
-            Pass::Indirect(layout, Indirect::Sret) => Some((self.alloca(layout)?, layout.size)),
+            Pass::Indirect(layout, Indirect::Sret) => Some((self.alloca(layout)?, layout)),
             _ => None,
         };
         if matches!(sig.ret, Pass::Indirect(..)) {
@@ -1023,17 +1347,17 @@ impl<'cx> Lower<'_, 'cx, '_> {
         for (arg, pass) in args.iter().zip(&sig.params) {
             match pass {
                 Pass::Skip => {}
-                Pass::Scalar(ty, _) => {
+                Pass::Scalar(ty, _, _) => {
                     let value = self.scalar(arg)?;
                     values.push(self.to_abi_scalar(value, *ty)?.into());
                 }
                 Pass::Direct(pieces) => {
-                    let src = self.aggregate_addr(arg)?;
+                    let (src, _) = self.aggregate_addr(arg)?;
                     for piece in pieces {
                         values.push(self.load_piece(src, piece)?.into());
                     }
                 }
-                Pass::Indirect(_, Indirect::Ebe) => values.push(self.aggregate_addr(arg)?.into()),
+                Pass::Indirect(_, Indirect::Ebe) => values.push(self.aggregate_addr(arg)?.0.into()),
                 Pass::Indirect(layout, kind) => {
                     let align = if matches!(kind, Indirect::ByVal) && self.unit.c_target != CTarget::Wasm {
                         layout.align.max(8)
@@ -1041,8 +1365,8 @@ impl<'cx> Lower<'_, 'cx, '_> {
                         layout.align
                     };
                     let scratch = self.alloca(Layout { align, ..*layout })?;
-                    let src = self.aggregate_addr(arg)?;
-                    self.copy(scratch, src, layout.size)?;
+                    let (src, src_align) = self.aggregate_addr(arg)?;
+                    self.copy_nonoverlapping(scratch, align as u32, src, src_align, layout.size)?;
                     values.push(scratch.into());
                 }
             }
@@ -1088,15 +1412,27 @@ impl<'cx> Lower<'_, 'cx, '_> {
             )?
         };
         sig.attributes(self.unit.cx, self.unit.c_target == CTarget::Wasm, |loc, attr| call.add_attribute(loc, attr));
+        if diverges {
+            for name in ["cold", "noreturn", "nounwind"] {
+                let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+                if kind != 0 {
+                    call.add_attribute(
+                        inkwell::attributes::AttributeLoc::Function,
+                        self.unit.cx.create_enum_attribute(kind, 0),
+                    );
+                }
+            }
+            return Ok(());
+        }
         match &sig.ret {
             Pass::Skip | Pass::Indirect(..) => {
-                if let Some((addr, size)) = result_buffer {
-                    self.copy(dest, addr, size)?;
+                if let Some((addr, layout)) = result_buffer {
+                    self.copy_nonoverlapping(dest, dest_align, addr, layout.align as u32, layout.size)?;
                 }
             }
             Pass::Scalar(..) => {
                 let value = self.widen_abi_scalar(call.try_as_basic_value().unwrap_basic())?;
-                self.store(dest, value)?;
+                self.store_aligned(dest, value, dest_align)?;
             }
             Pass::Direct(pieces) => {
                 let value = call.try_as_basic_value().unwrap_basic();
@@ -1117,6 +1453,19 @@ impl<'cx> Lower<'_, 'cx, '_> {
         Ok(())
     }
 
+    /// Whether a basic block immediately diverges or calls a `#[cold]` function.
+    fn is_cold_block(&self, block: ebe_mir::BlockIdx) -> bool {
+        let Some(b) = self.body.blocks.get(block as usize) else { return false };
+        match &b.term {
+            Term::Unreachable => true,
+            Term::Call { target: None, .. } => true,
+            Term::Call { callee: Callee::Fn(id, _), .. } => {
+                self.unit.env.fn_sig(*id).is_some_and(|s| s.cold)
+            }
+            _ => false,
+        }
+    }
+
     fn terminator(&mut self, term: &Term, ret: &Pass<'cx>) -> Result<(), LowerError> {
         match term {
             Term::Goto(target) => {
@@ -1132,25 +1481,51 @@ impl<'cx> Lower<'_, 'cx, '_> {
                 let ty = value.get_type();
                 let mut seen = std::collections::HashSet::new();
                 let mask = u64::MAX >> (64 - ty.get_bit_width());
-                let cases: Vec<_> = cases
+                let dedup: Vec<(u64, ebe_mir::BlockIdx)> = cases
                     .iter()
                     .filter(|(case, _)| seen.insert(*case & mask))
+                    .copied()
+                    .collect();
+                let llvm_cases: Vec<_> = dedup
+                    .iter()
                     .map(|(case, block)| (ty.const_int(*case, false), self.blocks[*block as usize]))
                     .collect();
-                self.builder
-                    .build_switch(value, self.blocks[*default as usize], &cases)?;
+                let switch = self.builder
+                    .build_switch(value, self.blocks[*default as usize], &llvm_cases)?;
+                if let [(_, case_block)] = dedup.as_slice() {
+                    let default_cold = self.is_cold_block(*default);
+                    let case_cold = self.is_cold_block(*case_block);
+                    if default_cold != case_cold {
+                        let cx = self.unit.cx;
+                        let i32_ty = cx.i32_type();
+                        let (dw, cw) = if default_cold { (1, 2000) } else { (2000, 1) };
+                        let md = cx.metadata_node(&[
+                            cx.metadata_string("branch_weights").into(),
+                            i32_ty.const_int(dw, false).into(),
+                            i32_ty.const_int(cw, false).into(),
+                        ]);
+                        let _ = switch.set_metadata(md, cx.get_kind_id("prof"));
+                    }
+                }
             }
             Term::Return => {
                 let addr = self.slots[0];
+                let slot_align = self.unit.layouts.of(&self.body.locals[0].ty).align as u32;
                 match ret {
                     Pass::Skip => self.builder.build_return(None)?,
-                    Pass::Scalar(ty, _) => {
+                    Pass::Scalar(ty, _, _) => {
                         let storage = self.unit.scalar_type(&self.body.locals[0].ty).unwrap();
-                        let value = self.to_abi_scalar(self.load(storage, addr)?, *ty)?;
+                        let value = self.to_abi_scalar(self.load_aligned(storage, addr, slot_align)?, *ty)?;
                         self.builder.build_return(Some(&value))?
                     }
                     Pass::Indirect(layout, _) => {
-                        self.copy(self.output.unwrap(), addr, layout.size)?;
+                        self.copy_nonoverlapping(
+                            self.output.unwrap(),
+                            layout.align as u32,
+                            addr,
+                            slot_align,
+                            layout.size,
+                        )?;
                         self.builder.build_return(None)?
                     }
                     // a C entry returning a struct in registers
@@ -1180,17 +1555,17 @@ impl<'cx> Lower<'_, 'cx, '_> {
                 dest,
                 target,
             } => {
-                let (dest, _) = self.place(dest)?;
-                self.call(callee, args, dest)?;
+                let (dest, _, dest_align) = self.place(dest)?;
+                self.call(callee, args, dest, dest_align, target.is_none())?;
                 if let Some(target) = target {
                     self.builder
                         .build_unconditional_branch(self.blocks[*target as usize])?;
                 } else {
-                    self.trap()?;
+                    self.builder.build_unreachable()?;
                 }
             }
             Term::Drop { place, target } => {
-                let (addr, ty) = self.place(place)?;
+                let (addr, ty, _) = self.place(place)?;
                 if needs_drop(&ty, self.unit.env) {
                     let (function, _) = self.unit.resolve(&Instance::Glue(Glue::Drop, ty))?;
                     self.builder

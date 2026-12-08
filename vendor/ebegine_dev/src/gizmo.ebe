@@ -1,0 +1,258 @@
+//! Interactive 3D Transform Gizmo (Translate / Rotate / Scale) drawn onto
+//! [ebegine::gizmos::Gizmos] with 3D ray picking and axis dragging.
+
+use core::math3d::{Quat, Ray3, Vec3};
+use ebegine::gizmos::Gizmos;
+use ebegine_world::Transform3d;
+use gfx_core::Color;
+
+/// Active manipulation mode of a [TransformGizmo].
+#[copy]
+pub enum GizmoMode {
+    /// Drag along X, Y, or Z axes.
+    Translate,
+    /// Rotate around X, Y, or Z axes.
+    Rotate,
+    /// Scale along X, Y, or Z axes.
+    Scale,
+}
+
+/// Highlighted or dragged axis of a [TransformGizmo].
+#[copy]
+pub enum GizmoAxis {
+    /// No axis active.
+    None,
+    /// World/local X axis (red).
+    X,
+    /// World/local Y axis (green).
+    Y,
+    /// World/local Z axis (blue).
+    Z,
+}
+
+impl GizmoAxis {
+    fn dir(self) -> Vec3 {
+        match self {
+            GizmoAxis::X => Vec3::X,
+            GizmoAxis::Y => Vec3::Y,
+            GizmoAxis::Z => Vec3::Z,
+            GizmoAxis::None => Vec3::ZERO,
+        }
+    }
+
+    fn is_some(self) -> bool {
+        match self {
+            GizmoAxis::None => false,
+            _ => true,
+        }
+    }
+}
+
+/// Interactive 3D transform manipulator for runtime scene editing.
+pub struct TransformGizmo {
+    /// Current tool mode (Translate, Rotate, or Scale).
+    pub mode: GizmoMode,
+    /// Optional translation snap increment (0 for free movement).
+    pub snap_move: f32,
+    /// Optional rotation snap increment in radians (0 for free rotation).
+    pub snap_angle: f32,
+    /// Optional scale snap increment (0 for free scaling).
+    pub snap_scale: f32,
+    /// Currently hovered axis.
+    pub hovered: GizmoAxis,
+    /// Currently dragged axis.
+    pub active: GizmoAxis,
+    drag_start_t: f32,
+    drag_start_transform: Transform3d,
+}
+
+impl TransformGizmo {
+    /// Creates a gizmo starting in [GizmoMode::Translate] with snapping disabled.
+    pub fn new() -> TransformGizmo {
+        TransformGizmo {
+            mode: GizmoMode::Translate,
+            snap_move: 0.0,
+            snap_angle: 0.0,
+            snap_scale: 0.0,
+            hovered: GizmoAxis::None,
+            active: GizmoAxis::None,
+            drag_start_t: 0.0,
+            drag_start_transform: Transform3d::identity(),
+        }
+    }
+
+    /// True while the user is actively dragging an axis handle.
+    pub fn is_dragging(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Computes screen-consistent gizmo world radius based on camera distance.
+    pub fn handle_length(&self, origin: Vec3, eye: Vec3) -> f32 {
+        let dist = (origin - eye).length();
+        (dist * 0.18).clamp(0.35, 12.0)
+    }
+
+    /// Updates hover/drag state from a camera pick `ray` and pointer state, mutating
+    /// `transform` while dragging. Returns `true` when `transform` changed this frame.
+    pub fn update(
+        &mut self,
+        ray: Ray3,
+        eye: Vec3,
+        mouse_pressed: bool,
+        mouse_down: bool,
+        transform: &mut Transform3d,
+    ) -> bool {
+        let origin = transform.translation;
+        let len = self.handle_length(origin, eye);
+
+        if !mouse_down {
+            self.active = GizmoAxis::None;
+        }
+
+        if !self.active.is_some() {
+            self.hovered = self.pick_axis(ray, origin, len);
+            if mouse_pressed && self.hovered.is_some() {
+                self.active = self.hovered;
+                self.drag_start_transform = *transform;
+                self.drag_start_t = ray_axis_param(ray, origin, self.active.dir());
+            }
+            return false;
+        }
+
+        // Active drag
+        let axis_dir = self.active.dir();
+        let cur_t = ray_axis_param(ray, self.drag_start_transform.translation, axis_dir);
+        let delta = cur_t - self.drag_start_t;
+        match self.mode {
+            GizmoMode::Translate => {
+                let d = snap_value(delta, self.snap_move);
+                transform.translation = self.drag_start_transform.translation + axis_dir * d;
+            }
+            GizmoMode::Rotate => {
+                let angle = snap_value(delta / len.max(0.1) * 1.5, self.snap_angle);
+                let q = Quat::from_axis_angle(axis_dir, angle);
+                transform.rotation = (q * self.drag_start_transform.rotation).normalize();
+            }
+            GizmoMode::Scale => {
+                let factor = snap_value(1.0 + delta / len.max(0.1), self.snap_scale).max(0.05);
+                let mut s = self.drag_start_transform.scale;
+                match self.active {
+                    GizmoAxis::X => s.x = (s.x * factor).max(0.01),
+                    GizmoAxis::Y => s.y = (s.y * factor).max(0.01),
+                    GizmoAxis::Z => s.z = (s.z * factor).max(0.01),
+                    GizmoAxis::None => {}
+                }
+                transform.scale = s;
+            }
+        }
+        true
+    }
+
+    /// Draws the X/Y/Z manipulator handles onto `gizmos` at `transform.translation`.
+    pub fn draw(&self, gizmos: &mut Gizmos, transform: &Transform3d, eye: Vec3) {
+        let origin = transform.translation;
+        let len = self.handle_length(origin, eye);
+        let cx = axis_color(GizmoAxis::X, self.hovered, self.active);
+        let cy = axis_color(GizmoAxis::Y, self.hovered, self.active);
+        let cz = axis_color(GizmoAxis::Z, self.hovered, self.active);
+
+        match self.mode {
+            GizmoMode::Translate => {
+                gizmos.arrow(origin, origin + Vec3::X * len, cx);
+                gizmos.arrow(origin, origin + Vec3::Y * len, cy);
+                gizmos.arrow(origin, origin + Vec3::Z * len, cz);
+            }
+            GizmoMode::Rotate => {
+                gizmos.circle(origin, Vec3::X, len * 0.85, cx);
+                gizmos.circle(origin, Vec3::Y, len * 0.85, cy);
+                gizmos.circle(origin, Vec3::Z, len * 0.85, cz);
+            }
+            GizmoMode::Scale => {
+                let box_sz = Vec3::splat(len * 0.14);
+                gizmos.line(origin, origin + Vec3::X * len, cx);
+                gizmos.cuboid(origin + Vec3::X * len, box_sz, cx);
+                gizmos.line(origin, origin + Vec3::Y * len, cy);
+                gizmos.cuboid(origin + Vec3::Y * len, box_sz, cy);
+                gizmos.line(origin, origin + Vec3::Z * len, cz);
+                gizmos.cuboid(origin + Vec3::Z * len, box_sz, cz);
+            }
+        }
+    }
+
+    fn pick_axis(&self, ray: Ray3, origin: Vec3, len: f32) -> GizmoAxis {
+        let threshold = len * 0.18;
+        let mut best_dist = threshold;
+        let mut best = GizmoAxis::None;
+        let axes = [GizmoAxis::X, GizmoAxis::Y, GizmoAxis::Z];
+        for axis in axes.iter() {
+            let d = ray_segment_distance(ray, origin, origin + axis.dir() * len);
+            if d < best_dist {
+                best_dist = d;
+                best = *axis;
+            }
+        }
+        best
+    }
+}
+
+fn axis_same(a: GizmoAxis, b: GizmoAxis) -> bool {
+    match (a, b) {
+        (GizmoAxis::X, GizmoAxis::X) => true,
+        (GizmoAxis::Y, GizmoAxis::Y) => true,
+        (GizmoAxis::Z, GizmoAxis::Z) => true,
+        (GizmoAxis::None, GizmoAxis::None) => true,
+        _ => false,
+    }
+}
+
+fn axis_color(axis: GizmoAxis, hovered: GizmoAxis, active: GizmoAxis) -> Color {
+    if axis_same(axis, active) {
+        return Color::rgb(255, 235, 80);
+    }
+    if axis_same(axis, hovered) {
+        return Color::rgb(255, 200, 120);
+    }
+    match axis {
+        GizmoAxis::X => Color::rgb(235, 70, 70),
+        GizmoAxis::Y => Color::rgb(80, 220, 95),
+        GizmoAxis::Z => Color::rgb(80, 140, 245),
+        GizmoAxis::None => Color::white(),
+    }
+}
+
+fn snap_value(v: f32, step: f32) -> f32 {
+    if step > 0.0001 { (v / step).round() * step } else { v }
+}
+
+/// Closest parameter `t` along line `origin + t * axis_dir` to `ray`.
+fn ray_axis_param(ray: Ray3, origin: Vec3, axis_dir: Vec3) -> f32 {
+    let rd = ray.direction.normalize_or_zero();
+    let w0 = origin - ray.origin;
+    let a = axis_dir.dot(axis_dir);
+    let b = axis_dir.dot(rd);
+    let c = rd.dot(rd);
+    let d = axis_dir.dot(w0);
+    let e = rd.dot(w0);
+    let denom = a * c - b * b;
+    if denom.abs() < 1e-6 {
+        0.0
+    } else {
+        (b * e - c * d) / denom
+    }
+}
+
+/// Shortest 3D distance between ray `ray` and finite segment `[a, b]`.
+fn ray_segment_distance(ray: Ray3, a: Vec3, b: Vec3) -> f32 {
+    let seg = b - a;
+    let seg_len = seg.length();
+    if seg_len < 1e-6 {
+        return 1e9;
+    }
+    let u = seg * (1.0 / seg_len);
+    let t = ray_axis_param(ray, a, u).clamp(0.0, seg_len);
+    let p_seg = a + u * t;
+    let rd = ray.direction.normalize_or_zero();
+    let s = (p_seg - ray.origin).dot(rd).max(0.0);
+    let p_ray = ray.origin + rd * s;
+    (p_seg - p_ray).length()
+}

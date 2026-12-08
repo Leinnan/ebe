@@ -122,6 +122,8 @@ impl<'a> Layouts<'a> {
         let result = match &def.kind {
             AdtKind::Struct(fields) => {
                 let (offsets, end, align) = place_fields(self, 0, fields);
+                // a `#[simd]` struct is kept where a vector register loads it in one step
+                let align = if def.simd { align.max(16) } else { align };
                 AdtLayout { layout: Layout { size: align_up(end, align), align }, offsets: vec![offsets] }
             }
             AdtKind::Enum(variants) if variants.is_empty() => {

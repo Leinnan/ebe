@@ -1,0 +1,548 @@
+//! Lights: the sun, lights at points and spots, the sky's light and fog, and the views
+//! their shadows are drawn from.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use gfx_core::Color;
+
+/// How many point lights light a scene at once where lights are not sorted into clusters
+/// ([Tier::Baseline]); with clusters, [MAX_CLUSTERED_LIGHTS] lights of both sorts do.
+pub const MAX_POINT_LIGHTS: usize = 16;
+
+/// How many spots light a scene at once where lights are not sorted into clusters.
+pub const MAX_SPOT_LIGHTS: usize = 8;
+
+/// How many slices the sun's shadows are cut into at most.
+pub const MAX_CASCADES: usize = 4;
+
+/// How many point lights cast shadows at once where each has a cube of maps of its own
+/// ([Tier::Baseline]); with the atlas, as many lights as it has room for.
+pub const MAX_POINT_SHADOWS: usize = 4;
+
+/// Light from far away, the same direction everywhere.
+#[copy]
+pub struct Sun {
+    /// The direction the light travels in, from the sun down to the scene; any length.
+    pub direction: Vec3,
+    /// Its colour.
+    pub color: Color,
+    /// How bright it is: 1 lights a surface facing it with its colour.
+    pub intensity: f32,
+    /// Whether it casts shadows.
+    pub shadows: bool,
+}
+
+impl Sun {
+    /// A nearly white sun of intensity 1 shining down `direction`, with shadows.
+    pub fn new(direction: Vec3) -> Sun {
+        Sun { direction, color: Color::rgb(255, 250, 240), intensity: 1.0, shadows: true }
+    }
+}
+
+/// Light from a point, fading with distance and gone at `range`.
+#[copy]
+pub struct PointLight {
+    /// Where it is.
+    pub position: Vec3,
+    /// Its colour.
+    pub color: Color,
+    /// How bright it is a unit away.
+    pub intensity: f32,
+    /// How far it reaches.
+    pub range: f32,
+    /// Whether it casts shadows: the first [MAX_POINT_SHADOWS] of a scene's lights that
+    /// ask do, and on [Tier::High] the first the shadow atlas has six squares for.
+    pub shadows: bool,
+}
+
+impl PointLight {
+    /// A light at `position` that casts no shadows.
+    pub fn new(position: Vec3, color: Color, intensity: f32, range: f32) -> PointLight {
+        PointLight { position, color, intensity, range, shadows: false }
+    }
+
+    /// The light casting shadows.
+    pub fn with_shadows(self) -> PointLight {
+        PointLight { shadows: true, ..self }
+    }
+}
+
+/// Light from a point into a cone, fading with distance and gone at `range`: a torch, a
+/// headlamp, a lamp under a shade.
+#[copy]
+pub struct SpotLight {
+    /// Where it is.
+    pub position: Vec3,
+    /// The way it shines; any length.
+    pub direction: Vec3,
+    /// Its colour.
+    pub color: Color,
+    /// How bright it is a unit away, in the middle of its cone.
+    pub intensity: f32,
+    /// How far it reaches.
+    pub range: f32,
+    /// The angle from the middle of the cone within which it is as bright as it gets, in
+    /// radians.
+    pub inner: f32,
+    /// The angle from the middle past which there is none of it, in radians: under a
+    /// quarter turn.
+    pub outer: f32,
+    /// Whether it casts shadows: on [Tier::High], the first of a scene's lights that the
+    /// shadow atlas has a square for. On [Tier::Baseline] a spot casts none.
+    pub shadows: bool,
+    /// A picture it shines through ([Renderer::add_cookie]), on [Tier::High].
+    pub cookie: Cookie,
+}
+
+impl SpotLight {
+    /// A spot at `position` shining along `direction` into a cone `outer` radians from its
+    /// middle, soft over the outer fifth of it, that casts no shadows.
+    pub fn new(position: Vec3, direction: Vec3, color: Color, intensity: f32, range: f32, outer: f32) -> SpotLight {
+        SpotLight { position, direction, color, intensity, range, inner: outer * 0.8, outer, shadows: false, cookie: Cookie::none() }
+    }
+
+    /// The spot casting shadows.
+    pub fn with_shadows(self) -> SpotLight {
+        SpotLight { shadows: true, ..self }
+    }
+
+    /// The spot as bright as it gets within `inner` radians of its middle.
+    pub fn with_inner(self, inner: f32) -> SpotLight {
+        SpotLight { inner, ..self }
+    }
+
+    /// The spot shining through `cookie`, which spans its cone.
+    pub fn with_cookie(self, cookie: Cookie) -> SpotLight {
+        SpotLight { cookie, ..self }
+    }
+}
+
+/// The numbers of the shader's `Light` for a light at a point: `face` is the first of its
+/// six shadow maps in the atlas, or -1.
+pub fn point_light_numbers(light: &PointLight, face: f32) -> [f32; 16] {
+    let color = light.color.linear() * light.intensity;
+    [light.position.x, light.position.y, light.position.z, light.range.max(0.0001), color.x, color.y, color.z, face, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// The numbers of the shader's `Light` for a spot: `face` is its shadow map in the atlas,
+/// or -1. The last two are which cookie it shines through, from 1, and how far across its
+/// cone is a unit along its axis, turned over.
+pub fn spot_light_numbers(light: &SpotLight, face: f32) -> [f32; 16] {
+    let color = light.color.linear() * light.intensity;
+    let along = light.direction.normalize_or(Vec3::NEG_Y);
+    let outer = light.outer.clamp(0.01, 1.5);
+    let (cos_outer, cos_inner) = (outer.cos(), light.inner.clamp(0.0, outer).cos());
+    // 0 at the outer angle and 1 at the inner one
+    let scale = 1.0 / (cos_inner - cos_outer).max(0.001);
+    [light.position.x, light.position.y, light.position.z, light.range.max(0.0001), color.x, color.y, color.z, face, along.x, along.y, along.z, 1.0, scale, -cos_outer * scale, light.cookie.number as f32, 1.0 / outer.tan()]
+}
+
+/// The numbers of the shader's `Spots`, what a scene's spots are given as where lights are
+/// not sorted into clusters: how many, then the first [MAX_SPOT_LIGHTS] of them. 132 in
+/// all.
+pub fn spots_numbers(lighting: &Lighting) -> Vec<f32> {
+    let count = if lighting.spots.len() < MAX_SPOT_LIGHTS { lighting.spots.len() } else { MAX_SPOT_LIGHTS };
+    let mut out: Vec<f32> = Vec::with_capacity(4 + MAX_SPOT_LIGHTS * 16);
+    out.extend_from_slice([count as f32, 0.0, 0.0, 0.0].as_slice());
+    for place in 0..MAX_SPOT_LIGHTS {
+        if place < count {
+            out.extend_from_slice(spot_light_numbers(&lighting.spots[place], -1.0).as_slice());
+        } else {
+            out.extend_from_slice([0.0f32; 16].as_slice());
+        }
+    }
+    out
+}
+
+/// The sky's colours, which also light the scene: from above with `zenith`, from the sides
+/// with `horizon` and from below with `ground`, as light bounced around would.
+#[copy]
+pub struct Sky {
+    /// The colour straight up.
+    pub zenith: Color,
+    /// The colour at the horizon.
+    pub horizon: Color,
+    /// The colour below the horizon, and of the light bounced up from the ground.
+    pub ground: Color,
+    /// How much the sky lights the scene: 0 not at all, 1 as bright as it looks.
+    pub ambient: f32,
+    /// How big the sun's disc is in the sky, 0 for none; about 0.01 looks right.
+    pub sun_size: f32,
+    /// How bright the colours are when the sky is drawn ([Renderer::draw_sky]), 1 as
+    /// they are.
+    pub brightness: f32,
+}
+
+impl Sky {
+    /// A clear day's sky.
+    pub fn day() -> Sky {
+        Sky { zenith: Color::rgb(70, 120, 200), horizon: Color::rgb(185, 205, 225), ground: Color::rgb(90, 85, 80), ambient: 0.6, sun_size: 0.01, brightness: 1.0 }
+    }
+
+    /// A black sky that lights nothing.
+    pub fn none() -> Sky {
+        Sky { zenith: Color::rgb(0, 0, 0), horizon: Color::rgb(0, 0, 0), ground: Color::rgb(0, 0, 0), ambient: 0.0, sun_size: 0.0, brightness: 1.0 }
+    }
+
+    /// A sky of one colour, lighting the scene with `ambient` of it.
+    pub fn plain(color: Color, ambient: f32) -> Sky {
+        Sky { zenith: color, horizon: color, ground: color, ambient, sun_size: 0.0, brightness: 1.0 }
+    }
+}
+
+/// Fog: what is far away fades into `color` from `start` to `end`, and fog that lies low
+/// thickens towards `height_base`.
+#[copy]
+pub struct Fog {
+    /// The colour things fade into.
+    pub color: Color,
+    /// How bright the colour is, 1 as it is.
+    pub brightness: f32,
+    /// The distance from the camera the fog begins at.
+    pub start: f32,
+    /// The distance past which the fog hides everything.
+    pub end: f32,
+    /// How thick the low fog is at `height_base`; 0 for none.
+    pub height_density: f32,
+    /// The height the low fog is thickest at, thinning upwards.
+    pub height_base: f32,
+    /// How fast the low fog thins with height.
+    pub height_falloff: f32,
+    /// How much the fog glows towards the sun when looking at it; 0 not at all.
+    pub sun_scatter: f32,
+}
+
+impl Fog {
+    /// No fog: it begins 100,000 units away.
+    pub fn none() -> Fog {
+        Fog { color: Color::rgb(185, 205, 225), brightness: 1.0, start: 100000.0, end: 100001.0, height_density: 0.0, height_base: 0.0, height_falloff: 0.5, sun_scatter: 0.0 }
+    }
+
+    /// Fog from `start` to `end`, in `color`.
+    pub fn distance(color: Color, start: f32, end: f32) -> Fog {
+        Fog { color, start, end, ..Fog::none() }
+    }
+
+    /// The fog with a low layer as thick as `density` at the height `base`, thinning
+    /// upwards by `falloff`.
+    pub fn with_height(self, density: f32, base: f32, falloff: f32) -> Fog {
+        Fog { height_density: density, height_base: base, height_falloff: falloff, ..self }
+    }
+}
+
+/// How shadows are made. The sun's: the view is cut into `cascades` slices by distance,
+/// each with a shadow map of `size` texels, so that near shadows are sharp and far ones
+/// still there. A point light's: six maps of `point_size` texels around it. On
+/// [Tier::High] the maps of point lights and spots are squares of one texture, the atlas.
+#[copy]
+pub struct Shadows {
+    /// How many slices, 1 to [MAX_CASCADES].
+    pub cascades: u32,
+    /// Texels on a side of each slice's shadow map.
+    pub size: u32,
+    /// How far from the camera the sun's shadows reach.
+    pub distance: f32,
+    /// How the slices are cut, from 0 (all as deep) to 1 (each much deeper than the one in
+    /// front, so the near ones are sharper).
+    pub split: f32,
+    /// How far towards the sun a surface is moved, in shadow-map texels, before it is
+    /// looked up: against shadows a surface casts on itself.
+    pub bias: f32,
+    /// How far along its normal it is moved as well, in shadow-map texels.
+    pub normal_bias: f32,
+    /// How soft the edges are, in shadow-map texels.
+    pub softness: f32,
+    /// Texels on a side of each of the six maps of a point light.
+    pub point_size: u32,
+    /// How much nearer to a point light than its map a surface must be to count as lit,
+    /// in units of the world.
+    pub point_bias: f32,
+    /// How soft the edges of a point light's shadows are: the lookups are spread this far
+    /// apart a unit from the light.
+    pub point_softness: f32,
+    /// Texels on a side of a spot's shadow map.
+    pub spot_size: u32,
+    /// Texels on a side of the atlas that holds the shadow maps of point lights and spots
+    /// on [Tier::High]: lights that ask for shadows get them in the order they are given,
+    /// while there is room.
+    pub atlas_size: u32,
+    /// How wide the sun's disc is, as the tangent of half its angle. With more than 0 its
+    /// shadows on [Tier::High] are sharp where they begin and wider the further what
+    /// casts them is from where they fall; 0 is an edge of one width, as the Baseline
+    /// tier always draws it.
+    pub sun_size: f32,
+    /// How big a point light or a spot is, as a radius in units: the same for their
+    /// shadows on [Tier::High].
+    pub lamp_size: f32,
+    /// How far, in units, each texel looks towards the sun through what the view itself
+    /// saw, for the small shadows of things that lie on other things, which the maps are
+    /// too coarse for. Only where [Renderer::render_view] draws after a prepass; 0 is not
+    /// at all.
+    pub contact: f32,
+    /// How much of the end of each of the sun's slices is mixed with the next one on
+    /// [Tier::High], so that no line shows where the maps change: a part of the slice's
+    /// reach, 0 for none.
+    pub blend: f32,
+}
+
+impl Shadows {
+    /// Three slices of 2048 texels reaching 80 units, point lights with maps of 512 and
+    /// spots with maps of 1024, in an atlas of 4096.
+    pub fn new() -> Shadows {
+        Shadows { cascades: 3, size: 2048, distance: 80.0, split: 0.75, bias: 1.0, normal_bias: 1.5, softness: 1.0, point_size: 512, point_bias: 0.05, point_softness: 0.01, spot_size: 1024, atlas_size: 4096, sun_size: 0.0, lamp_size: 0.0, contact: 0.0, blend: 0.0 }
+    }
+
+    /// These shadows as [Tier::High] draws them at its best: edges that widen with
+    /// distance, under a sun some three degrees across and lamps a twelfth of a unit big,
+    /// the small shadows of what lies on other things within a third of a unit, and the
+    /// last tenth of each slice mixed with the next. The Baseline tier draws them as
+    /// before.
+    pub fn softened(self) -> Shadows {
+        Shadows { sun_size: 0.025, lamp_size: 0.08, contact: 0.3, blend: 0.1, ..self }
+    }
+}
+
+/// Everything that lights a scene, given to [Renderer::set_lighting].
+///
+/// ```ebe
+/// # use core::math3d::Vec3;
+/// # use gfx_core::Color;
+/// let mut lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+/// lighting.points.push(PointLight::new(Vec3::new(2.0, 1.5, 0.0), Color::rgb(255, 170, 90), 4.0, 8.0).with_shadows());
+/// lighting.fog = Fog::distance(Color::rgb(160, 180, 200), 30.0, 120.0);
+/// ```
+pub struct Lighting {
+    /// Light from everywhere, the same on every side, in linear light.
+    pub ambient: Vec3,
+    /// The sky's colours and how much they light.
+    pub sky: Sky,
+    /// The sun, if there is one.
+    pub sun: Option<Sun>,
+    /// The lights at points: the first [MAX_POINT_LIGHTS] light, and on [Tier::High]
+    /// the first [MAX_CLUSTERED_LIGHTS] of these and the spots together.
+    pub points: Vec<PointLight>,
+    /// The spots: the first [MAX_SPOT_LIGHTS] light, and on [Tier::High] as many as are
+    /// left of [MAX_CLUSTERED_LIGHTS] after the lights at points.
+    pub spots: Vec<SpotLight>,
+    /// The rectangles that glow: on [Tier::High], as many as are left of
+    /// [MAX_CLUSTERED_LIGHTS] after the lights at points and the spots. Below it each is
+    /// a light at a point ([AreaLight::as_point]) after `points`, while there is room
+    /// among [MAX_POINT_LIGHTS].
+    pub areas: Vec<AreaLight>,
+    /// The fog.
+    pub fog: Fog,
+    /// Mist in all of the air that the lights light: only on [Tier::High].
+    pub mist: Mist,
+    /// Boxes with mist of their own, or with none: the first [MAX_MIST_BOXES], in order.
+    pub mist_boxes: Vec<MistBox>,
+    /// How shadows are made.
+    pub shadows: Shadows,
+    /// How bright the [Environment] given to the renderer lights and is mirrored, 1 as it
+    /// is.
+    pub environment: f32,
+}
+
+impl Lighting {
+    /// As bright from everywhere as if nothing were lit: white ambient light, no sun, no
+    /// lights, no fog. A scene with lights of its own turns `ambient` down.
+    pub fn new() -> Lighting {
+        Lighting { ambient: Vec3::ONE, sky: Sky::none(), sun: None, points: Vec::new(), spots: Vec::new(), areas: Vec::new(), fog: Fog::none(), mist: Mist::none(), mist_boxes: Vec::new(), shadows: Shadows::new(), environment: 1.0 }
+    }
+
+    /// No light at all: for a scene lit by what is added to it.
+    pub fn dark() -> Lighting {
+        Lighting { ambient: Vec3::ZERO, ..Lighting::new() }
+    }
+
+    /// A day outside: the sun shining down `direction` with shadows, and a clear sky.
+    pub fn day(direction: Vec3) -> Lighting {
+        Lighting { ambient: Vec3::ZERO, sky: Sky::day(), sun: Some(Sun::new(direction)), ..Lighting::new() }
+    }
+
+    /// Which point lights cast shadows: the places in `points` of the first
+    /// [MAX_POINT_SHADOWS] that ask to, among those that light at all.
+    pub fn shadowed_points(&self) -> Vec<usize> {
+        let mut places: Vec<usize> = Vec::new();
+        let count = if self.points.len() < MAX_POINT_LIGHTS { self.points.len() } else { MAX_POINT_LIGHTS };
+        for place in 0..count {
+            if self.points[place].shadows && places.len() < MAX_POINT_SHADOWS {
+                places.push(place);
+            }
+        }
+        places
+    }
+}
+
+/// One slice of the sun's shadows: what the sun sees of it.
+#[copy]
+pub struct Cascade {
+    /// The view its shadow map is drawn from.
+    pub view: View,
+    /// The distance from the camera the slice ends at.
+    pub split: f32,
+    /// The size of a texel of its shadow map, in units of the world.
+    pub texel: f32,
+}
+
+/// The views the sun's shadows are drawn from for what `view` sees: `shadows.cascades`
+/// slices from the camera out to `shadows.distance`, each a box around its slice that only
+/// moves by whole texels, so that shadows do not shimmer as the camera moves.
+pub fn fit_cascades(view: &View, sun_direction: Vec3, shadows: &Shadows) -> Vec<Cascade> {
+    let count = shadows.cascades.clamp(1, MAX_CASCADES as u32) as usize;
+    let size = shadows.size.max(16);
+    let near = view.near.max(0.0001);
+    let far = view.far.min(shadows.distance).max(near + 0.01);
+    let light_dir = sun_direction.normalize_or(Vec3::NEG_Y);
+    let up = if light_dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let light_view = Mat4::look_to_rh(Vec3::ZERO, light_dir, up);
+    let world_from_clip = view.clip_from_world.inverse();
+    let lambda = shadows.split.clamp(0.0, 1.0);
+    let mut cascades: Vec<Cascade> = Vec::new();
+    let mut before = near;
+    for c in 0..count {
+        let part = (c + 1) as f32 / count as f32;
+        let log = near * (far / near).powf(part);
+        let even = near + (far - near) * part;
+        let split = lambda * log + (1.0 - lambda) * even;
+        // the corners of this slice of the view, in the world
+        let (z_near, z_far) = (depth_at(view, before), depth_at(view, split));
+        let mut corners = [Vec3::ZERO; 8];
+        let mut center = Vec3::ZERO;
+        for k in 0..8 {
+            let ndc = Vec4::new(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { z_near } else { z_far }, 1.0);
+            let w = world_from_clip * ndc;
+            corners[k] = w.xyz() / w.w;
+            center = center + corners[k];
+        }
+        center = center / 8.0;
+        let mut radius = 0.0f32;
+        for k in 0..8 {
+            radius = radius.max((corners[k] - center).length());
+        }
+        // a radius that changes in steps keeps the shadows still as the camera turns
+        radius = (radius * 16.0).ceil() / 16.0;
+        let texel = 2.0 * radius / size as f32;
+        let mut in_light = light_view.transform_point3(center);
+        // and a map that stays on whole texels keeps them still as it moves
+        in_light.x = (in_light.x / texel).floor() * texel;
+        in_light.y = (in_light.y / texel).floor() * texel;
+        // casters up to 500 units towards the sun from the slice still cast into it
+        let near_plane = -in_light.z - radius - 500.0;
+        let far_plane = -in_light.z + radius;
+        let projection = Mat4::orthographic_rh(in_light.x - radius, in_light.x + radius, in_light.y - radius, in_light.y + radius, near_plane, far_plane);
+        let eye = center - light_dir * (radius + 500.0);
+        cascades.push(Cascade { view: View::from_matrices(light_view, projection, eye, near_plane, far_plane, size, size), split, texel });
+        before = split;
+    }
+    cascades
+}
+
+// the depth, from 0 to 1, of what is `distance` in front of a view's camera
+fn depth_at(view: &View, distance: f32) -> f32 {
+    let clip = view.clip_from_view * Vec4::new(0.0, 0.0, -distance, 1.0);
+    clip.z / clip.w
+}
+
+/// The view from `position` through one face of a cube around it, as a cube texture has
+/// its faces: 0 to 5 are +X, -X, +Y, -Y, +Z and -Z. What a point light's shadows and a
+/// probe's sides are drawn from. The picture is mirrored (a cube is looked at from
+/// inside), so what is drawn through it has its triangles the other way round.
+pub fn cube_face_view(position: Vec3, face: u32, near: f32, far: f32, size: u32) -> View {
+    // which way the face looks, and what is to the right and to the top of its image
+    let (forward, right, up) = match face {
+        0 => (Vec3::X, Vec3::NEG_Z, Vec3::Y),
+        1 => (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        2 => (Vec3::Y, Vec3::X, Vec3::NEG_Z),
+        3 => (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+        4 => (Vec3::Z, Vec3::X, Vec3::Y),
+        _ => (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
+    };
+    let back = -forward;
+    let view_from_world = Mat4::from_cols(
+        Vec4::new(right.x, up.x, back.x, 0.0),
+        Vec4::new(right.y, up.y, back.y, 0.0),
+        Vec4::new(right.z, up.z, back.z, 0.0),
+        Vec4::new(-right.dot(position), -up.dot(position), -back.dot(position), 1.0),
+    );
+    let projection = Mat4::perspective_rh(f32::PI * 0.5, 1.0, near, far);
+    View::from_matrices(view_from_world, projection, position, near, far, size, size)
+}
+
+/// Says in the numbers of the shader's `Scene`, as [scene_numbers] made them, that the
+/// environment's soft light is in the level `level` of its texture
+/// ([Environment::soft_level]), and not in the nine coefficients.
+pub fn gather_from_level(numbers: &mut Vec<f32>, level: u32) {
+    // the fourth number of the first coefficient, which nothing else uses
+    numbers[24 + MAX_CASCADES * 18 + 20 + 3] = level as f32 + 1.0;
+}
+
+/// The numbers of the shader's `Scene`: 280 of them, as WGSL lays the struct out.
+/// `cascades` are the sun's this frame, `environment_levels` the mip levels of the
+/// environment's cube (0 without one) and `sh` its light from every side.
+pub fn scene_numbers(lighting: &Lighting, cascades: [Cascade], environment_levels: u32, sh: [Vec3; 9], environment_as_sky: bool) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(280);
+    let sky = lighting.sky;
+    let (zenith, horizon, ground) = (sky.zenith.linear(), sky.horizon.linear(), sky.ground.linear());
+    out.extend_from_slice([lighting.ambient.x, lighting.ambient.y, lighting.ambient.z, sky.ambient].as_slice());
+    out.extend_from_slice([zenith.x, zenith.y, zenith.z, sky.sun_size].as_slice());
+    out.extend_from_slice([horizon.x, horizon.y, horizon.z, sky.brightness].as_slice());
+    out.extend_from_slice([ground.x, ground.y, ground.z, if environment_as_sky { 1.0 } else { 0.0 }].as_slice());
+    let shadows = lighting.shadows;
+    match lighting.sun {
+        Some(sun) => {
+            let to_sun = -sun.direction.normalize_or(Vec3::NEG_Y);
+            let color = sun.color.linear() * sun.intensity;
+            let count = if sun.shadows { cascades.len() } else { 0 };
+            out.extend_from_slice([to_sun.x, to_sun.y, to_sun.z, count as f32, color.x, color.y, color.z, 0.0].as_slice());
+        }
+        None => out.extend_from_slice([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].as_slice()),
+    }
+    let last = if cascades.len() > 0 { cascades[cascades.len() - 1].split } else { 0.0 };
+    for c in 0..MAX_CASCADES {
+        out.push(if c < cascades.len() { cascades[c].split } else { last });
+    }
+    for c in 0..MAX_CASCADES {
+        out.push(if c < cascades.len() { cascades[c].texel } else { 0.0 });
+    }
+    for c in 0..MAX_CASCADES {
+        let matrix = if c < cascades.len() { cascades[c].view.clip_from_world } else { Mat4::IDENTITY };
+        out.extend_from_slice(matrix.to_cols_array().as_slice());
+    }
+    out.extend_from_slice([shadows.bias, shadows.normal_bias, shadows.softness, 1.0 / shadows.size.max(16) as f32].as_slice());
+    out.extend_from_slice([POINT_SHADOW_NEAR, shadows.point_bias, shadows.point_softness, 0.0].as_slice());
+    let fog = lighting.fog;
+    let fog_color = fog.color.linear() * fog.brightness;
+    out.extend_from_slice([fog_color.x, fog_color.y, fog_color.z, fog.sun_scatter].as_slice());
+    out.extend_from_slice([fog.start, fog.end.max(fog.start + 0.0001), fog.height_density, fog.height_base].as_slice());
+    let count = if lighting.points.len() < MAX_POINT_LIGHTS { lighting.points.len() } else { MAX_POINT_LIGHTS };
+    // the rectangles that glow, as lights at points, in the places that are left
+    let areas = if lighting.areas.len() < MAX_POINT_LIGHTS - count { lighting.areas.len() } else { MAX_POINT_LIGHTS - count };
+    let levels = if environment_levels > 0 { lighting.environment } else { 0.0 };
+    out.extend_from_slice([fog.height_falloff, (count + areas) as f32, levels, if environment_levels > 1 { (environment_levels - 1) as f32 } else { 0.0 }].as_slice());
+    for band in sh.as_slice().iter() {
+        out.extend_from_slice([band.x, band.y, band.z, 0.0].as_slice());
+    }
+    let shadowed = lighting.shadowed_points();
+    for place in 0..MAX_POINT_LIGHTS {
+        if place < count {
+            let light = lighting.points[place];
+            let color = light.color.linear() * light.intensity;
+            let mut slot = -1.0f32;
+            for s in 0..shadowed.len() {
+                if shadowed[s] == place {
+                    slot = s as f32;
+                }
+            }
+            out.extend_from_slice([light.position.x, light.position.y, light.position.z, light.range.max(0.0001), color.x, color.y, color.z, slot].as_slice());
+        } else if place < count + areas {
+            let light = lighting.areas[place - count].as_point();
+            let color = light.color.linear() * light.intensity;
+            out.extend_from_slice([light.position.x, light.position.y, light.position.z, light.range.max(0.0001), color.x, color.y, color.z, -1.0].as_slice());
+        } else {
+            out.extend_from_slice([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0].as_slice());
+        }
+    }
+    out
+}
+
+/// The nearest a point light's shadow maps see: what is closer to the light casts none.
+pub const POINT_SHADOW_NEAR: f32 = 0.05;

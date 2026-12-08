@@ -1,0 +1,240 @@
+// Particles of a 2D world: bevy_enoki's effect files read unchanged, emitters that spawn
+// and move particles by enoki's rules, and particles drawn into a scene.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::particles2d::{EaseFunction, EmissionShape, Effect2d, Emitter2d, Look2d, OneShot, Rgba, ScaleCurve};
+use ebegine::sprite::{Scene2d, TextureId, View2d};
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+#[test]
+fn enoki_files_read_with_their_curves_and_shapes() {
+    let burst = Effect2d::from_ron(include_str("burst.particle.ron")).unwrap();
+    assert_eq(burst.spawn_amount, 8);
+    match burst.emission_shape {
+        EmissionShape::Circle(radius) => assert(near(radius, 4.0)),
+        EmissionShape::Point => assert(false),
+    }
+    assert(near(burst.lifetime.0, 0.75) && near(burst.lifetime.1, 0.1));
+    assert(burst.direction.is_some());
+    assert(burst.color.is_none());
+    assert(near(burst.scale_at(0.0).unwrap(), 2.0));
+    assert(near(burst.scale_at(0.5).unwrap(), 8.0));
+    let cubic_out_half = 1.0 - 0.5 * 0.5 * 0.5;
+    assert(near(burst.scale_at(0.25).unwrap(), 2.0 + 6.0 * cubic_out_half));
+    assert(near(burst.scale_at(0.75).unwrap(), 4.5));
+    assert(near(burst.scale_at(1.5).unwrap(), 1.0));
+    assert(near(burst.color_at(0.25).unwrap().w, 0.75));
+
+    let drift = Effect2d::from_ron(include_str("drift.particle.ron")).unwrap();
+    match drift.emission_shape {
+        EmissionShape::Point => {},
+        EmissionShape::Circle(_) => assert(false),
+    }
+    assert(drift.angular_speed.is_some() && drift.gravity_speed.is_some());
+    assert(drift.scale_curve.is_none() && drift.color_curve.is_none());
+}
+
+#[test]
+fn effects_write_back_as_text_that_reads_the_same() {
+    let effect = Effect2d::from_ron(include_str("burst.particle.ron")).unwrap();
+    let again = Effect2d::from_ron(effect.to_ron().as_str()).unwrap();
+    assert_eq(again.spawn_amount, effect.spawn_amount);
+    assert(near(again.scale_at(0.4).unwrap(), effect.scale_at(0.4).unwrap()));
+    assert(near(again.color_at(0.6).unwrap().x, effect.color_at(0.6).unwrap().x));
+}
+
+#[test]
+fn curves_are_put_in_order_and_hold_their_ends() {
+    let mut effect = Effect2d::default();
+    effect.scale_curve = Some(ScaleCurve { points: [(4.0, 1.0, None), (2.0, 0.5, Some(EaseFunction::Linear)), (0.0, 0.0, None)].as_slice().to_vec() });
+    effect.sort_curves();
+    assert(near(effect.scale_at(-1.0).unwrap(), 0.0));
+    assert(near(effect.scale_at(0.25).unwrap(), 1.0));
+    assert(near(effect.scale_at(0.75).unwrap(), 3.0));
+    assert(near(effect.scale_at(1.0).unwrap(), 4.0));
+}
+
+/// An effect without randomness: one particle every half second, setting off to the
+/// right at 10 units a second for 2 seconds.
+fn steady() -> Effect2d {
+    let mut effect = Effect2d::default();
+    effect.spawn_rate = 0.5;
+    effect.spawn_amount = 1;
+    effect.lifetime = (2.0, 0.0);
+    effect.linear_speed = Some((10.0, 0.0));
+    effect.direction = Some(((1.0, 0.0), 0.0));
+    effect.scale = Some((4.0, 0.0));
+    effect.color = Some(Rgba { red: 1.0, green: 0.5, blue: 0.25, alpha: 1.0 });
+    effect
+}
+
+#[test]
+fn an_emitter_spawns_on_its_rate_and_particles_die_at_the_end_of_their_lives() {
+    let mut emitter = Emitter2d::new(steady(), 1).at(Vec2::new(100.0, 50.0));
+    emitter.update(0.25);
+    assert_eq(emitter.len(), 0);
+    emitter.update(0.25);
+    assert_eq(emitter.len(), 1);
+    // spawned, then moved by the same step
+    assert(near(emitter.particle_position(0).x, 102.5));
+    assert(near(emitter.particle_progress(0), 0.125));
+    let mut t = 0.5;
+    while t < 3.0 {
+        emitter.update(0.25);
+        t += 0.25;
+    }
+    // particles live 2 seconds, one is spawned each half second
+    assert_eq(emitter.len(), 4);
+    assert(near(emitter.particle_scale(0), 4.0));
+    assert(near(emitter.particle_color(0).y, 0.5));
+}
+
+#[test]
+fn damping_slows_and_gravity_pulls_as_enoki_steps_them() {
+    let mut effect = steady();
+    effect.linear_damp = Some((2.0, 0.0));
+    effect.gravity_direction = Some(((0.0, -1.0), 0.0));
+    effect.gravity_speed = Some((8.0, 0.0));
+    let mut emitter = Emitter2d::new(effect, 1);
+    emitter.burst(1);
+    emitter.update(0.1);
+    // progress 0.05: speed times 1 - 0.05 * 2 * 0.1
+    let speed = 10.0 * (1.0 - 0.05 * 2.0 * 0.1);
+    assert(near(emitter.particle_position(0).x, speed * 0.1));
+    assert(near(emitter.particle_position(0).y, -8.0 * 0.1));
+}
+
+#[test]
+fn a_turned_emitter_sends_particles_its_way() {
+    let mut emitter = Emitter2d::new(steady(), 1).turned(1.5707964);
+    emitter.burst(1);
+    emitter.update(0.1);
+    let at = emitter.particle_position(0);
+    assert(near(at.x, 0.0) && near(at.y, 1.0));
+}
+
+#[test]
+fn circles_spread_particles_within_their_radius() {
+    let mut effect = steady();
+    effect.emission_shape = EmissionShape::Circle(5.0);
+    effect.linear_speed = None;
+    let mut emitter = Emitter2d::new(effect, 9).at(Vec2::new(10.0, 10.0));
+    emitter.burst(200);
+    let mut far = 0.0;
+    let mut i = 0;
+    while i < emitter.len() {
+        let d = (emitter.particle_position(i) - Vec2::new(10.0, 10.0)).length();
+        assert(d <= 5.0001);
+        if d > far {
+            far = d;
+        }
+        i += 1;
+    }
+    assert(far > 4.0);
+}
+
+#[test]
+fn randomness_varies_numbers_about_their_value() {
+    let mut effect = steady();
+    effect.scale = Some((10.0, 0.5));
+    let mut emitter = Emitter2d::new(effect, 3);
+    emitter.burst(300);
+    let (mut low, mut high) = (100.0, 0.0);
+    let mut i = 0;
+    while i < emitter.len() {
+        let s = emitter.particle_scale(i);
+        assert(s >= 5.0 && s <= 15.0);
+        if s < low {
+            low = s;
+        }
+        if s > high {
+            high = s;
+        }
+        i += 1;
+    }
+    assert(low < 6.0 && high > 14.0);
+}
+
+#[test]
+fn one_shot_emitters_spawn_once_and_then_finish() {
+    let mut effect = steady();
+    effect.spawn_rate = 0.001;
+    effect.spawn_amount = 5;
+    let mut emitter = Emitter2d::new(effect, 1).once(OneShot::Despawn);
+    emitter.update(0.016);
+    assert_eq(emitter.len(), 5);
+    assert(!emitter.is_active());
+    assert(!emitter.is_finished());
+    let mut t = 0.0;
+    while t < 2.1 {
+        emitter.update(0.1);
+        t += 0.1;
+    }
+    assert_eq(emitter.len(), 0);
+    assert(emitter.is_finished());
+    let kept = Emitter2d::new(steady(), 1).once(OneShot::Deactivate);
+    assert(!kept.is_finished());
+}
+
+#[test]
+fn relative_positioning_carries_particles_with_the_emitter() {
+    let mut effect = steady();
+    effect.linear_speed = None;
+    effect.relative_positioning = Some(true);
+    let mut emitter = Emitter2d::new(effect, 1);
+    emitter.update(0.0);
+    emitter.burst(1);
+    emitter.set_position(Vec2::new(30.0, 0.0));
+    emitter.update(0.01);
+    assert(near(emitter.particle_position(0).x, 30.0));
+}
+
+#[test]
+fn sheets_show_frames_from_the_bottom_left_as_enoki_plays_them() {
+    let look = Look2d::sheet(TextureId::white(), 2, 2);
+    let first = look.frame_uv(0.0);
+    assert(near(first.x, 0.0) && near(first.y, 0.5) && near(first.width, 0.5));
+    let second = look.frame_uv(0.3);
+    assert(near(second.x, 0.5) && near(second.y, 0.5));
+    let third = look.frame_uv(0.6);
+    assert(near(third.x, 0.0) && near(third.y, 0.0));
+    let whole = Look2d::plain(TextureId::white()).frame_uv(0.7);
+    assert(near(whole.width, 1.0) && near(whole.height, 1.0));
+}
+
+#[test]
+fn particles_draw_as_squares_of_their_colour() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let mut scene = Scene2d::new(&gpu, Format::Rgba8, 1).unwrap();
+    scene.begin(&gpu, 64, 64, View2d::fixed_height(Vec2::new(0.0, 0.0), 64.0), 0.0);
+    let mut effect = steady();
+    effect.linear_speed = None;
+    effect.scale = Some((8.0, 0.0));
+    effect.color = Some(Rgba { red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+    let mut emitter = Emitter2d::new(effect, 1).at(Vec2::new(-10.0, 10.0)).at_z(2.0);
+    emitter.burst(1);
+    emitter.draw(&mut scene, Look2d::plain(scene.white()).tinted(Vec4::new(1.0, 1.0, 1.0, 1.0)));
+    assert_eq(scene.len(), 1);
+    let encoder = gpu.encoder("particles");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    let texels = gpu.read_texture(&target, 0, 0).unwrap();
+    // (-10, 10) in a view 64 high about the origin, y up: pixel (22, 22)
+    let at = |x: usize, y: usize| -> (u8, u8, u8) {
+        let i = (y * 64 + x) * 4;
+        (texels[i], texels[i + 1], texels[i + 2])
+    };
+    assert_eq(at(22, 22), (255, 0, 0));
+    assert_eq(at(19, 19), (255, 0, 0));
+    assert_eq(at(17, 22), (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}

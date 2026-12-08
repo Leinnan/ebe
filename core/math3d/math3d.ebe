@@ -1,0 +1,68 @@
+//! Vectors, quaternions, matrices and transforms of `f32`s for 3D games, with the names and
+//! conventions of Rust's `glam` crate, so code written with glam translates call for call:
+//! right-handed, Y up, angles in radians, matrices stored column by column.
+//!
+//! * [Vec2], [Vec3] and [Vec4], [Quat], [Mat3] and [Mat4]: what most code uses. [Vec3] is
+//!   three plain `f32`s, 12 bytes, laid out as C's `{ float x, y, z; }`, as raylib's
+//!   `Vector3` and Box3D's `b3Vec3` are.
+//! * [Vec4], [Quat], [Mat4], [Vec3A], [Mat3A] and [Affine3A] work on four lanes at once with
+//!   the processor's vector unit, through `core::simd`. [Vec3A] is a [Vec3] in 16 bytes, for
+//!   hot loops over many points.
+//! * [DVec2] and [DVec3] in `f64`, [IVec2], [IVec3] and [UVec2] of integers.
+//! * [Transform] is a translation, a rotation and a scale, as Bevy's `Transform` is, with the
+//!   same methods: `looking_at`, `forward`, `rotate_y`, `transform_point`.
+//! * [Ray3], [Aabb3] and [Plane] for picking and culling.
+//! * In 2D: [Rot2] (Bevy's), [Mat2] and [Affine2] (glam's), and [Aabb2] for rectangles.
+//!
+//! Operators work as in glam: `+`, `-`, `*` and `/` between vectors lane by lane and with an
+//! `f32`, `Quat * Vec3` rotates, `Mat4 * Vec4` and `Mat4 * Mat4` multiply. Every type is
+//! `#[copy]` and `#[reflect]`, so `core::json`, `core::ron` and inspectors see its fields.
+
+/// The order in which [Quat::from_euler] and [Quat::to_euler] apply three rotations about the
+/// axes: `YXZ` is a rotation about Y, then about the new X, then about the new Z, which is
+/// yaw, pitch and roll for a camera looking down -Z.
+#[copy]
+#[reflect]
+pub enum EulerRot {
+    /// About X, then Y, then Z.
+    XYZ,
+    /// About X, then Z, then Y.
+    XZY,
+    /// About Y, then X, then Z: yaw, pitch, roll.
+    YXZ,
+    /// About Y, then Z, then X.
+    YZX,
+    /// About Z, then X, then Y.
+    ZXY,
+    /// About Z, then Y, then X.
+    ZYX,
+}
+
+impl EulerRot {
+    /// The three axes in order, 0 for X, 1 for Y and 2 for Z, and whether the order is an odd
+    /// permutation of XYZ.
+    fn axes(self) -> (u32, u32, u32, bool) {
+        match self {
+            EulerRot::XYZ => (0, 1, 2, false),
+            EulerRot::XZY => (0, 2, 1, true),
+            EulerRot::YXZ => (1, 0, 2, true),
+            EulerRot::YZX => (1, 2, 0, false),
+            EulerRot::ZXY => (2, 0, 1, false),
+            EulerRot::ZYX => (2, 1, 0, true),
+        }
+    }
+}
+
+/// A rotation of `angle` about axis 0, 1 or 2.
+fn axis_rotation(axis: u32, angle: f32) -> Quat {
+    match axis {
+        0 => Quat::from_rotation_x(angle),
+        1 => Quat::from_rotation_y(angle),
+        _ => Quat::from_rotation_z(angle),
+    }
+}
+
+/// `t` clamped to the range `asin` and `acos` take.
+fn unit_clamp(t: f32) -> f32 {
+    t.clamp(-1.0, 1.0)
+}

@@ -1,0 +1,114 @@
+//! See-through things put over a view all at once: [Transparency::Weighted].
+//!
+//! The see-through things ([Queue::Transparent]) of a view drawn so are drawn into two
+//! targets of their own (`scene weighted`): one adds up each fragment's light times how
+//! much it covers and how much it covers, both weighted by how near it is; the other
+//! multiplies together what each leaves of what is behind. A pass after
+//! (`scene weighted over`) divides the one sum by the other and puts the colour that gives
+//! over the picture, covering as much of it as was not left: the same whatever order the
+//! things were drawn in (McGuire and Bavoil 2013). What adds light ([Queue::Additive]) is
+//! drawn in that pass, after.
+
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, ColorTarget, Compare, DepthState, Format, Gpu, LayoutEntry, Pipeline, PipelineDesc, RenderPass, Sample, Shader, Texture, VertexLayout};
+use ebegine::shader::Library;
+
+// a group of the two sums kept for so many pairs of targets at most
+const WEIGHED_GROUPS: usize = 8;
+
+// What puts the sums of a view's see-through things over its picture.
+struct Weigher {
+    layout: BindLayout,
+    shader: Shader,
+    // a pipeline for each kind of target drawn into, by Target::number
+    pipelines: Vec<(u64, Pipeline)>,
+    // the group of each pair of sums, by their views' ids
+    groups: Vec<([u64; 2], BindGroup)>,
+}
+
+impl Weigher {
+    // its shader is put together in `library`, which gets the module `weighted`
+    fn new(gpu: &Gpu, library: &mut Library) -> Result<Weigher, Error> {
+        let layout = gpu.bind_layout("weighted", [LayoutEntry::loaded(0, gpu::FRAGMENT, Sample::Float), LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float)].as_slice());
+        if !library.has("weighted") {
+            library.add("weighted", WEIGHTED_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "weighted", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        Ok(Weigher { layout, shader, pipelines: Vec::new(), groups: Vec::new() })
+    }
+
+    // Puts the sums `sum` and `left` over what `pass` draws into, whose targets are as
+    // `target` says: with a depth target, it is neither tested nor written. False where
+    // its pipeline could not be made, with why in `errors`.
+    fn put_over(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, sum: &Texture, left: &Texture, errors: &mut Vec<String>) -> bool {
+        let number = target.number();
+        let mut at = self.pipelines.len();
+        for place in 0..self.pipelines.len() {
+            if self.pipelines[place].0 == number {
+                at = place;
+                break;
+            }
+        }
+        if at == self.pipelines.len() {
+            let depth = match target.depth {
+                Some(format) => Some(DepthState { write: false, compare: Compare::Always, ..DepthState::new(format) }),
+                None => None,
+            };
+            let no_buffers: Vec<VertexLayout> = Vec::new();
+            let made = gpu.pipeline_now(&PipelineDesc { label: "weighted", vertex_entry: "vs_weighted", fragment_entry: "fs_weighted", depth, samples: target.samples, ..PipelineDesc::new(&self.shader, [&self.layout].as_slice(), no_buffers.as_slice(), [ColorTarget::blended(target.format, Blend::Alpha)].as_slice()) });
+            match made {
+                Ok(pipeline) => self.pipelines.push((number, pipeline)),
+                Err(error) => {
+                    errors.push(format("the pipeline of weighted: {}", error.message()));
+                    return false;
+                }
+            }
+        }
+        let ids = [sum.view().id(), left.view().id()];
+        let mut group = self.groups.len();
+        for place in 0..self.groups.len() {
+            if self.groups[place].0 [0] == ids[0] && self.groups[place].0 [1] == ids[1] {
+                group = place;
+                break;
+            }
+        }
+        if group == self.groups.len() {
+            if self.groups.len() >= WEIGHED_GROUPS {
+                self.groups.remove(0);
+            }
+            self.groups.push((ids, gpu.bind_group("weighted", &self.layout, [Bind::view(0, sum.view()), Bind::view(1, left.view())].as_slice())));
+            group = self.groups.len() - 1;
+        }
+        pass.pipeline(&self.pipelines[at].1);
+        pass.bind(0, &self.groups[group].1);
+        pass.draw(3, 1);
+        true
+    }
+}
+
+/// The module `weighted`: the sums of a view's see-through things put over its picture,
+/// in a triangle that covers it.
+pub const WEIGHTED_WGSL: str = "
+@group(0) @binding(0) var sums: texture_2d<f32>;
+@group(0) @binding(1) var lefts: texture_2d<f32>;
+
+@vertex fn vs_weighted(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((v << 1u) & 2u), f32(v & 2u));
+    return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn fs_weighted(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(at.xy);
+    let left = textureLoad(lefts, pixel, 0).r;
+    if (left >= 1.0) {
+        discard;
+    }
+    let sum = textureLoad(sums, pixel, 0);
+    // the light of what covers, as much of it as the weights say, and how much covers
+    return vec4f(sum.rgb / clamp(sum.a, 0.00001, 50000.0), 1.0 - left);
+}
+";

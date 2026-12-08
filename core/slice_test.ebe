@@ -122,3 +122,81 @@ fn a_vec_borrows_the_methods_of_views() {
     assert_eq(numbers.as_slice(), [3, 4, 5, 2, 1, 0].as_slice());
     assert_eq(numbers.chunks(4).count(), 2);
 }
+
+/// The next number of a xorshift sequence, for test data that is the same on every run.
+fn next_random(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    *state = x;
+    x
+}
+
+#[test]
+fn unstable_sorts_agree_with_the_stable_one() {
+    let mut state: u64 = 0x9e3779b97f4a7c15;
+    // short views go by insertion, long ones by quicksort; few distinct values make runs of
+    // equal elements
+    for n in [0, 1, 2, 3, 15, 16, 17, 33, 100, 1000, 5000] {
+        for spread in [3u64, 1000, 1 << 40] {
+            let mut v: Vec<u64> = Vec::new();
+            for _ in 0..n {
+                v.push(next_random(&mut state) % spread);
+            }
+            let mut stable = v.clone();
+            stable.sort_by(|a: &u64, b: &u64| a.cmp(b));
+            let mut unstable = v.clone();
+            unstable.sort_unstable();
+            assert_eq(unstable.as_slice(), stable.as_slice());
+            let mut down = v.clone();
+            down.sort_unstable_by(|a: &u64, b: &u64| b.cmp(a));
+            down.reverse();
+            assert_eq(down.as_slice(), stable.as_slice());
+        }
+    }
+}
+
+#[test]
+fn unstable_sorts_of_ordered_and_equal_runs() {
+    // ascending, descending, all equal and organ-pipe orders, which push quicksort towards
+    // its worst case
+    let n = 3000;
+    let mut up: Vec<i32> = (0..n).collect();
+    let mut down: Vec<i32> = (0..n).collect();
+    down.reverse();
+    let mut same: Vec<i32> = Vec::new();
+    let mut pipe: Vec<i32> = Vec::new();
+    for i in 0..n {
+        same.push(7);
+        pipe.push(if i < n / 2 { i } else { n - i });
+    }
+    up.sort_unstable();
+    down.sort_unstable();
+    same.sort_unstable();
+    pipe.sort_unstable();
+    assert(up.is_sorted() && down.is_sorted() && same.is_sorted() && pipe.is_sorted());
+    let expected: Vec<i32> = (0..n).collect();
+    assert_eq(down.as_slice(), expected.as_slice());
+    assert_eq((pipe.len(), pipe[0], pipe[pipe.len() - 1]), (3000, 0, 1500));
+}
+
+#[test]
+fn unstable_sorts_by_a_key_move_owned_values() {
+    let mut names = Vec::new();
+    for word in ["pear", "fig", "apple", "kiwi", "banana", "plum", "date", "lime", "nectarine", "quince", "grape", "melon", "cherry", "lemon", "orange", "papaya", "mango", "guava"] {
+        names.push(String::from(word));
+    }
+    names.sort_unstable_by_key(|s: &String| s.len());
+    let mut i = 1;
+    while i < names.len() {
+        assert(names[i - 1].len() <= names[i].len());
+        i += 1;
+    }
+    names.sort_unstable();
+    assert(names.is_sorted() && names.len() == 18);
+    assert_eq((names[0].as_str(), names[17].as_str()), ("apple", "quince"));
+    let mut hand = [Card { rank: 3, suit: 'h' }, Card { rank: 1, suit: 's' }, Card { rank: 2, suit: 'c' }];
+    hand.sort_unstable_by_key(|c: &Card| c.rank);
+    assert_eq((hand[0].suit, hand[1].suit, hand[2].suit), ('s', 'c', 'h'));
+}

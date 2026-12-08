@@ -1,0 +1,423 @@
+//! Explorer: a file browser in a Dear ImGui window of its own, on GLFW and OpenGL 3.
+//!
+//! The tree on the left opens folders as they are expanded; the table on the right lists the
+//! folder chosen, sorts by any column and keeps only what the filter lets through.
+//! Double-click a folder to go into it, right-click an entry for what else can be done with it.
+//!
+//!     ebe run --example explorer             # starts in the current directory
+//!     ebe run --example explorer -- ~/Music  # or wherever it is told
+
+use core::env;
+use core::fs;
+use core::Map;
+use core::path::Path;
+use imgui;
+use imgui::{TextBuffer, TextFilter, vec2, vec4};
+use imgui_glfw::App;
+
+/// One line of the table.
+struct Entry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    modified: i64,
+    when: String,
+}
+
+/// The contents of a folder, folders first, sorted by name.
+fn read_folder(path: str, hidden: bool) -> Result<Vec<Entry>, String> {
+    let mut entries = Vec::new();
+    let listing = fs::read_dir(path).map_err(|e| format("{}", e))?;
+    for item in listing {
+        if let Ok(item) = item {
+            let name = String::from(item.file_name());
+            if !hidden && name.starts_with(".") {
+                continue;
+            }
+            // follows links, so a link to a folder lists as one
+            if let Ok(meta) = fs::metadata(item.path()) {
+                let modified = meta.modified();
+                entries.push(Entry {
+                    name: name,
+                    is_dir: meta.is_dir(),
+                    size: meta.len(),
+                    modified: modified.unix_seconds(),
+                    when: modified.to_local().format("%Y-%m-%d %H:%M"),
+                });
+            }
+        }
+    }
+    sort_entries(&mut entries, 0, true);
+    Ok(entries)
+}
+
+/// Sort by column (0 name, 1 size, 2 modified), folders always first.
+fn sort_entries(entries: &mut Vec<Entry>, column: i32, ascending: bool) {
+    entries.sort_by(|a, b| {
+        if a.is_dir != b.is_dir {
+            return if a.is_dir { Ordering::Less } else { Ordering::Greater };
+        }
+        let order = if column == 1 {
+            a.size.cmp(&b.size)
+        } else if column == 2 {
+            a.modified.cmp(&b.modified)
+        } else {
+            a.name.to_lower().cmp(&b.name.to_lower())
+        };
+        if ascending { order } else { order.reverse() }
+    });
+}
+
+fn human_size(bytes: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < 4 {
+        size = size / 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format("{} B", bytes) } else { format("{:.1} {}", size, units[unit]) }
+}
+
+fn join(folder: str, name: str) -> String {
+    Path::new(folder).join(name).into_string()
+}
+
+struct Browser {
+    folder: String,
+    entries: Vec<Entry>,
+    error: Option<String>,
+    selected: Option<usize>,
+    location: TextBuffer,
+    filter: TextFilter,
+    hidden: bool,
+    show_demo: bool,
+    light: bool,
+    /// The entry the details popup is about.
+    details: Option<usize>,
+    /// The folders in each folder the tree has opened, read once.
+    subfolders: Map<String, Vec<String>>,
+}
+
+impl Browser {
+    fn open(&mut self, folder: str) {
+        match read_folder(folder, self.hidden) {
+            Ok(entries) => {
+                self.folder = String::from(folder);
+                self.entries = entries;
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(format("{}: {}", folder, e));
+            }
+        }
+        self.selected = None;
+        self.details = None;
+        self.location.set(self.folder.as_str());
+    }
+
+    fn reload(&mut self) {
+        self.subfolders.clear();
+        let folder = self.folder.clone();
+        self.open(folder.as_str());
+    }
+
+    /// The names of the folders in `path`, read the first time they are asked for.
+    fn subfolders_of(&mut self, path: str) -> Vec<String> {
+        let key = String::from(path);
+        if let Some(names) = self.subfolders.get(&key) {
+            return names.clone();
+        }
+        let mut names = Vec::new();
+        if let Ok(entries) = read_folder(path, self.hidden) {
+            for entry in &entries {
+                if entry.is_dir {
+                    names.push(entry.name.clone());
+                }
+            }
+        }
+        self.subfolders.insert(key, names.clone());
+        names
+    }
+
+    fn up(&mut self) {
+        let parent = match Path::new(self.folder.as_str()).parent() {
+            Some(parent) => String::from(parent.as_str()),
+            None => return,
+        };
+        if parent.len() > 0 {
+            self.open(parent.as_str());
+        }
+    }
+}
+
+/// A folder in the tree and, when it is open, the folders in it.
+fn tree(browser: &mut Browser, path: str, label: str, depth: i32) {
+    let mut flags = imgui::TREE_NODE_FLAGS_OPEN_ON_ARROW | imgui::TREE_NODE_FLAGS_SPAN_AVAIL_WIDTH;
+    if browser.folder.as_str() == path {
+        flags = flags | imgui::TREE_NODE_FLAGS_SELECTED;
+    }
+    if depth == 0 {
+        imgui::set_next_item_open(true, imgui::COND_ONCE);
+    }
+    let open = imgui::tree_node_with_id(path, flags, label);
+    if imgui::is_item_clicked() && !imgui::is_item_toggled_open() {
+        browser.open(path);
+    }
+    if open {
+        for name in &browser.subfolders_of(path) {
+            let full = join(path, name.as_str());
+            tree(browser, full.as_str(), name.as_str(), depth + 1);
+        }
+        imgui::tree_pop();
+    }
+}
+
+fn menu_bar(browser: &mut Browser, app: &App) {
+    if imgui::begin_main_menu_bar() {
+        if imgui::begin_menu("File") {
+            if imgui::menu_item_ex("Up", "Backspace", false, true) {
+                browser.up();
+            }
+            if imgui::menu_item_ex("Home", "", false, true) {
+                if let Some(home) = env::home_dir() {
+                    browser.open(home.as_path().as_str());
+                }
+            }
+            if imgui::menu_item_ex("Reload", "F5", false, true) {
+                browser.reload();
+            }
+            imgui::separator();
+            if imgui::menu_item("Quit") {
+                app.close();
+            }
+            imgui::end_menu();
+        }
+        if imgui::begin_menu("View") {
+            if imgui::menu_item_toggle("Hidden files", "", &mut browser.hidden, true) {
+                browser.reload();
+            }
+            if imgui::menu_item_toggle("Light style", "", &mut browser.light, true) {
+                if browser.light {
+                    imgui::style().colors_light();
+                } else {
+                    imgui::style().colors_dark();
+                }
+            }
+            imgui::menu_item_toggle("ImGui demo", "", &mut browser.show_demo, true);
+            imgui::end_menu();
+        }
+        imgui::end_main_menu_bar();
+    }
+}
+
+/// The table of the folder's entries.
+fn listing(browser: &mut Browser) {
+    let flags = imgui::TABLE_FLAGS_RESIZABLE
+        | imgui::TABLE_FLAGS_SORTABLE
+        | imgui::TABLE_FLAGS_ROW_BG
+        | imgui::TABLE_FLAGS_BORDERS_OUTER
+        | imgui::TABLE_FLAGS_BORDERS_V
+        | imgui::TABLE_FLAGS_SCROLL_Y;
+    let room = imgui::content_region_avail();
+    if !imgui::begin_table_ex("entries", 3, flags, vec2(0.0, room.y - imgui::frame_height_with_spacing()), 0.0) {
+        return;
+    }
+    imgui::table_setup_scroll_freeze(0, 1);
+    imgui::table_setup_column_ex("Name", imgui::TABLE_COLUMN_FLAGS_DEFAULT_SORT | imgui::TABLE_COLUMN_FLAGS_WIDTH_STRETCH, 0.0, 0);
+    imgui::table_setup_column_ex("Size", imgui::TABLE_COLUMN_FLAGS_WIDTH_FIXED, 90.0, 1);
+    imgui::table_setup_column_ex("Modified", imgui::TABLE_COLUMN_FLAGS_WIDTH_FIXED, 130.0, 2);
+    imgui::table_headers_row();
+    if let Some(specs) = imgui::table_sort_specs_changed() {
+        if specs.len() > 0 {
+            let spec = specs[0];
+            sort_entries(&mut browser.entries, spec.column, spec.direction == imgui::SORT_DIRECTION_ASCENDING);
+            browser.selected = None;
+        }
+    }
+
+    // only the rows that pass the filter, so that the clipper can count them
+    let mut shown: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < browser.entries.len() {
+        if browser.filter.pass(browser.entries[i].name.as_str()) {
+            shown.push(i);
+        }
+        i += 1;
+    }
+    let mut go_into: Option<String> = None;
+    let clipper = imgui::ListClipper::new(shown.len() as i32);
+    while clipper.step() {
+        let mut row = clipper.display_start();
+        while row < clipper.display_end() {
+            let index = shown[row as usize];
+            let entry = &browser.entries[index];
+            imgui::table_next_row();
+            imgui::table_next_column();
+            imgui::push_id_int(index as i32);
+            let label = if entry.is_dir { format("[{}]", entry.name) } else { format(" {}", entry.name) };
+            let selected = browser.selected == Some(index);
+            let span = imgui::SELECTABLE_FLAGS_SPAN_ALL_COLUMNS | imgui::SELECTABLE_FLAGS_ALLOW_DOUBLE_CLICK;
+            if imgui::selectable_ex(label.as_str(), selected, span, vec2(0.0, 0.0)) {
+                browser.selected = Some(index);
+                if entry.is_dir && imgui::is_mouse_double_clicked(imgui::MOUSE_BUTTON_LEFT) {
+                    go_into = Some(join(browser.folder.as_str(), entry.name.as_str()));
+                }
+            }
+            if imgui::begin_popup_context_item() {
+                browser.selected = Some(index);
+                if imgui::menu_item("Details") {
+                    browser.details = Some(index);
+                }
+                if imgui::menu_item("Copy path") {
+                    imgui::set_clipboard_text(join(browser.folder.as_str(), entry.name.as_str()).as_str());
+                }
+                imgui::end_popup();
+            }
+            imgui::pop_id();
+            imgui::table_next_column();
+            if !entry.is_dir {
+                imgui::text(human_size(entry.size).as_str());
+            }
+            imgui::table_next_column();
+            imgui::text_disabled(entry.when.as_str());
+            row += 1;
+        }
+    }
+    imgui::end_table();
+
+    let mut total: u64 = 0;
+    for index in &shown {
+        total += browser.entries[*index].size;
+    }
+    imgui::text_disabled(format("{} of {} entries, {}", shown.len(), browser.entries.len(), human_size(total)).as_str());
+
+    // last: going into a folder replaces the entries `shown` counts into
+    if let Some(folder) = go_into {
+        browser.open(folder.as_str());
+    }
+}
+
+/// The modal popup with an entry's details.
+fn details(browser: &mut Browser) {
+    if let Some(index) = browser.details {
+        imgui::open_popup("Details");
+        browser.details = None;
+        browser.selected = Some(index);
+    }
+    let center = imgui::main_viewport().center();
+    imgui::set_next_window_pos_pivot(center, imgui::COND_APPEARING, vec2(0.5, 0.5));
+    imgui::set_next_window_size(vec2(560.0, 0.0), imgui::COND_APPEARING);
+    if imgui::begin_popup_modal("Details") {
+        let index = match browser.selected {
+            Some(index) if index < browser.entries.len() => Some(index),
+            _ => None,
+        };
+        if let Some(index) = index {
+            let entry = &browser.entries[index];
+            let path = join(browser.folder.as_str(), entry.name.as_str());
+            imgui::label_text("Name", entry.name.as_str());
+            imgui::label_text("Kind", if entry.is_dir { "Folder" } else { "File" });
+            if !entry.is_dir {
+                imgui::label_text("Size", format("{} ({} bytes)", human_size(entry.size), entry.size).as_str());
+            }
+            imgui::label_text("Modified", entry.when.as_str());
+            imgui::label_text("Path", path.as_str());
+        }
+        imgui::separator();
+        if imgui::button_sized("Close", vec2(120.0, 0.0)) || imgui::is_key_pressed(imgui::KEY_ESCAPE) {
+            imgui::close_current_popup();
+        }
+        imgui::end_popup();
+    }
+}
+
+fn main(args: Vec<String>) {
+    let start = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        match env::current_dir() {
+            Ok(dir) => dir.into_string(),
+            Err(_) => String::from("."),
+        }
+    };
+    let app = App::new("Explorer", 1100, 700).unwrap();
+    let mut browser = Browser {
+        folder: String::new(),
+        entries: Vec::new(),
+        error: None,
+        selected: None,
+        location: TextBuffer::new(),
+        filter: TextFilter::new(),
+        hidden: false,
+        show_demo: false,
+        light: false,
+        details: None,
+        subfolders: Map::new(),
+    };
+    browser.open(start.as_str());
+
+    while app.begin_frame() {
+        menu_bar(&mut browser, &app);
+        if !imgui::io().want_capture_keyboard() {
+            if imgui::is_key_pressed(imgui::KEY_BACKSPACE) {
+                browser.up();
+            }
+            if imgui::is_key_pressed(imgui::KEY_F5) {
+                browser.reload();
+            }
+        }
+
+        // one window that fills the space under the menu bar
+        let viewport = imgui::main_viewport();
+        imgui::set_next_window_pos(viewport.work_pos(), 0);
+        imgui::set_next_window_size(viewport.work_size(), 0);
+        let fixed = imgui::WINDOW_FLAGS_NO_DECORATION | imgui::WINDOW_FLAGS_NO_MOVE | imgui::WINDOW_FLAGS_NO_SAVED_SETTINGS;
+        if imgui::begin_ex("Explorer", fixed) {
+            if imgui::arrow_button("up", imgui::DIR_UP) {
+                browser.up();
+            }
+            imgui::set_item_tooltip("Up one folder");
+            imgui::same_line();
+            imgui::set_next_item_width(-260.0);
+            if imgui::input_text_ex("##location", &mut browser.location, imgui::INPUT_TEXT_FLAGS_ENTER_RETURNS_TRUE) {
+                let typed = browser.location.to_string();
+                browser.open(typed.as_str());
+            }
+            imgui::same_line();
+            imgui::set_next_item_width(-1.0);
+            browser.filter.draw_with_hint("##filter", "filter: incl,-excl");
+
+            if let Some(error) = &browser.error {
+                imgui::text_colored(vec4(1.0, 0.4, 0.4, 1.0), error.as_str());
+            }
+
+            if imgui::begin_child_ex("tree", vec2(280.0, 0.0), imgui::CHILD_FLAGS_RESIZE_X | imgui::CHILD_FLAGS_BORDERS, 0) {
+                let root = if cfg_windows() { String::from("C:\\") } else { String::from("/") };
+                tree(&mut browser, root.as_str(), root.as_str(), 0);
+            }
+            imgui::end_child();
+            imgui::same_line();
+            if imgui::begin_child("listing", vec2(0.0, 0.0)) {
+                listing(&mut browser);
+            }
+            imgui::end_child();
+        }
+        imgui::end();
+        details(&mut browser);
+        if browser.show_demo {
+            imgui::show_demo_window_closable(&mut browser.show_demo);
+        }
+        app.end_frame(vec4(0.08, 0.08, 0.1, 1.0));
+    }
+}
+
+#[cfg(os = "windows")]
+fn cfg_windows() -> bool {
+    true
+}
+
+#[cfg(family = "unix")]
+fn cfg_windows() -> bool {
+    false
+}

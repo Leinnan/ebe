@@ -1,0 +1,492 @@
+// The mixer on no device: what it plays is rendered and listened to.
+
+use core::fs;
+use core::math3d::Vec3;
+use core::testing::Test;
+use ebegine::audio::{wav_bytes, Bus, CueOptions, Falloff, Listener, Mixer, MusicId, Play, SoundBank, SoundId, VoiceId, DEFAULT_VOICES, RAMP_FRAMES, RENDER_RATE};
+
+/// `seconds` of samples that are all 1, at the mixer's rate: what is rendered of them is
+/// the gain they were played at.
+fn steady(seconds: f32) -> Vec<f32> {
+    let count = (seconds * RENDER_RATE as f32) as usize;
+    let mut out: Vec<f32> = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(1.0);
+    }
+    out
+}
+
+/// A silent mixer with a steady sound of `seconds` in it.
+fn mixer_with(seconds: f32) -> (Mixer, SoundId) {
+    let mut mixer = Mixer::silent().unwrap();
+    let sound = mixer.load_samples(steady(seconds).as_slice(), RENDER_RATE, 1).unwrap();
+    (mixer, sound)
+}
+
+/// The loudest sample of the left side and of the right, of 480 frames after the next
+/// [RAMP_FRAMES], in which a bus's gain moves to where it was set.
+fn heard(mixer: &mut Mixer) -> (f32, f32) {
+    let frames = mixer.render(RAMP_FRAMES + 480);
+    assert_eq(frames.len(), (RAMP_FRAMES + 480) * 2);
+    let mut left: f32 = 0.0;
+    let mut right: f32 = 0.0;
+    let mut i = RAMP_FRAMES * 2;
+    while i < frames.len() {
+        left = left.max(frames[i].abs());
+        right = right.max(frames[i + 1].abs());
+        i += 2;
+    }
+    (left, right)
+}
+
+fn about(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.02
+}
+
+fn is_tune(current: Option<MusicId>, id: MusicId) -> bool {
+    match current {
+        Some(tune) => tune.index == id.index,
+        None => false,
+    }
+}
+
+#[test]
+fn a_silent_mixer_plays_a_sound_to_its_end() {
+    let (mut mixer, sound) = mixer_with(0.1);
+    assert(mixer.is_silent());
+    assert(about(mixer.sound_seconds(sound).unwrap(), 0.1));
+    let voice = mixer.play(sound);
+    assert(!voice.is_none() && mixer.is_playing(voice));
+    mixer.update(0.05);
+    assert(mixer.is_playing(voice));
+    assert_eq(mixer.voices_playing(), 1);
+    mixer.update(0.1);
+    assert(!mixer.is_playing(voice));
+    assert_eq(mixer.voices_playing(), 0);
+    mixer.unload();
+}
+
+#[test]
+fn what_is_heard_follows_the_volumes() {
+    let (mut mixer, sound) = mixer_with(1.0);
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+    let voice = mixer.play_with(sound, Play::new().looped());
+    let (left, right) = heard(&mut mixer);
+    assert(about(left, 1.0) && about(right, 1.0));
+
+    mixer.set_volume(voice, 0.5);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.5));
+
+    mixer.set_bus_volume(Bus::Effects, 0.5);
+    mixer.set_bus_volume(Bus::Music, 0.0);
+    mixer.update(0.0);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.25));
+
+    mixer.set_master_volume(0.5);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.125));
+
+    mixer.set_sound_bus(sound, Bus::Music);
+    mixer.update(0.0);
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+
+    mixer.set_master_volume(7.0);
+    mixer.set_bus_volume(Bus::Voice, -1.0);
+    assert_eq((mixer.master_volume(), mixer.bus_volume(Bus::Voice), mixer.bus_volume(Bus::Effects)), (1.0, 0.0, 0.5));
+    mixer.unload();
+}
+
+#[test]
+fn a_panned_sound_is_on_one_side() {
+    let (mut mixer, sound) = mixer_with(1.0);
+    let voice = mixer.play_with(sound, Play::new().pan(1.0).looped());
+    let (left, right) = heard(&mut mixer);
+    assert(about(left, 0.0) && about(right, 1.0));
+    mixer.set_pan(voice, -0.5);
+    let (left, right) = heard(&mut mixer);
+    assert(about(left, 1.0) && about(right, 0.5));
+    mixer.unload();
+}
+
+#[test]
+fn a_sound_in_the_world_follows_the_listener() {
+    let (mut mixer, sound) = mixer_with(1.0);
+    mixer.falloff = Falloff { near: 2.0, far: 60.0, spread: 1.0 };
+    let voice = mixer.play_with(sound, Play::new().at(Vec3::new(1.0, 0.0, 0.0)).looped());
+    let (left, right) = heard(&mut mixer);
+    assert(about(left, 0.0) && about(right, 1.0));
+
+    // the listener walks past it: it is on the left now, and further away
+    mixer.listener = Listener { position: Vec3::new(11.0, 0.0, 0.0), ..Listener::new() };
+    mixer.update(0.0);
+    let (left, right) = heard(&mut mixer);
+    assert(about(right, 0.0) && left > 0.1 && left < 0.3);
+
+    mixer.set_position(voice, Vec3::new(500.0, 0.0, 0.0));
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+    assert(mixer.is_playing(voice));
+
+    let near = mixer.play_at(sound, Vec3::new(11.0, 0.0, -1.0));
+    let (left, right) = heard(&mut mixer);
+    assert(about(left, 1.0) && about(right, 1.0));
+    assert(mixer.is_playing(near));
+    mixer.unload();
+}
+
+#[test]
+fn a_sound_has_so_many_voices_and_then_takes_the_oldest() {
+    let (mut mixer, sound) = mixer_with(1.0);
+    mixer.set_sound_voices(sound, 2);
+    let first = mixer.play_with(sound, Play::new().volume(0.25));
+    let second = mixer.play_with(sound, Play::new().volume(0.25));
+    assert(mixer.is_playing(first) && mixer.is_playing(second));
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.5));
+    let third = mixer.play_with(sound, Play::new().volume(0.25));
+    assert(!mixer.is_playing(first) && mixer.is_playing(second) && mixer.is_playing(third));
+    assert_eq(mixer.voices_playing(), 2);
+    // a stale playing changes nothing
+    mixer.set_volume(first, 1.0);
+    mixer.stop(first);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.5));
+
+    mixer.set_sound_voices(sound, 1);
+    assert_eq(mixer.voices_playing(), 1);
+    mixer.stop_sound(sound);
+    assert_eq(mixer.voices_playing(), 0);
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+
+    let other = mixer.load_samples(steady(1.0).as_slice(), RENDER_RATE, 1).unwrap();
+    for _ in 0..DEFAULT_VOICES + 3 {
+        mixer.play(other);
+    }
+    assert_eq(mixer.voices_playing(), DEFAULT_VOICES);
+    mixer.stop_sounds();
+    assert_eq(mixer.voices_playing(), 0);
+    mixer.unload();
+}
+
+#[test]
+fn the_same_sound_twice_in_a_frame_can_sound_once() {
+    let (mut mixer, sound) = mixer_with(1.0);
+    let first = mixer.play_with(sound, Play::new().once_a_frame());
+    let again = mixer.play_with(sound, Play::new().once_a_frame());
+    assert_eq(mixer.voices_playing(), 1);
+    assert(mixer.is_playing(first) && mixer.is_playing(again));
+    mixer.stop(again);
+    assert(!mixer.is_playing(first));
+
+    mixer.update(0.01);
+    let one = mixer.play_with(sound, Play::new().once_a_frame());
+    mixer.update(0.01);
+    let two = mixer.play_with(sound, Play::new().once_a_frame());
+    assert_eq(mixer.voices_playing(), 2);
+    assert(mixer.is_playing(one) && mixer.is_playing(two));
+    // without the asking, each plays
+    mixer.play(sound);
+    assert_eq(mixer.voices_playing(), 3);
+    mixer.unload();
+}
+
+#[test]
+fn a_voice_stops_pauses_and_resumes() {
+    let (mut mixer, sound) = mixer_with(0.2);
+    let voice = mixer.play(sound);
+    mixer.pause(voice);
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+    mixer.update(1.0);
+    assert(mixer.is_playing(voice));
+    mixer.resume(voice);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 1.0));
+    mixer.update(0.1);
+    assert(mixer.is_playing(voice));
+    mixer.update(0.2);
+    assert(!mixer.is_playing(voice));
+
+    let a = mixer.play_with(sound, Play::new().looped());
+    mixer.pause_sounds();
+    let menu = mixer.play_with(sound, Play::new().volume(0.25).looped());
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.25));
+    mixer.resume_sounds();
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 1.25));
+    mixer.stop(a);
+    assert(!mixer.is_playing(a) && mixer.is_playing(menu));
+    mixer.unload();
+}
+
+#[test]
+fn a_voice_fades_in_and_out() {
+    let (mut mixer, sound) = mixer_with(1.0);
+    let voice = mixer.play_with(sound, Play::new().looped().fade_in(1.0));
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+    mixer.update(0.5);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.5));
+    mixer.update(0.75);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 1.0));
+
+    mixer.fade_out(voice, 2.0);
+    mixer.update(0.5);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.75));
+    assert(mixer.is_playing(voice));
+    mixer.update(1.6);
+    assert(!mixer.is_playing(voice));
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+
+    let quick = mixer.play_with(sound, Play::new().looped());
+    mixer.fade_out(quick, 0.0);
+    assert(!mixer.is_playing(quick));
+    mixer.unload();
+}
+
+#[test]
+fn pitch_makes_a_sound_shorter() {
+    let (mut mixer, sound) = mixer_with(0.4);
+    let plain = mixer.play(sound);
+    mixer.update(0.3);
+    assert(mixer.is_playing(plain));
+    mixer.stop(plain);
+    let high = mixer.play_with(sound, Play::new().pitch(2.0, 0.0));
+    mixer.update(0.3);
+    assert(!mixer.is_playing(high));
+    let low = mixer.play(sound);
+    mixer.set_pitch(low, 0.5);
+    mixer.update(0.6);
+    assert(mixer.is_playing(low));
+    mixer.unload();
+}
+
+#[test]
+fn music_fades_from_one_tune_into_the_next() {
+    let mut mixer = Mixer::silent().unwrap();
+    let bytes = wav_bytes(steady(0.5).as_slice(), RENDER_RATE);
+    let a = mixer.load_music(bytes.as_slice()).unwrap();
+    let b = mixer.load_music(bytes.as_slice()).unwrap();
+    assert(mixer.current_music().is_none());
+
+    mixer.play_music(a, 1.0);
+    assert(is_tune(mixer.current_music(), a));
+    assert_eq(mixer.music_level(a), 0.0);
+    mixer.update(0.5);
+    assert(about(mixer.music_level(a), 0.5));
+    let (left, right) = heard(&mut mixer);
+    assert(about(left, 0.707) && about(right, 0.707));
+    // asking again for the tune that plays changes nothing, and it loops past its end
+    mixer.play_music(a, 0.0);
+    mixer.update(0.75);
+    assert_eq(mixer.music_level(a), 1.0);
+    mixer.update(2.0);
+    assert(is_tune(mixer.current_music(), a));
+
+    mixer.play_music(b, 1.0);
+    assert(is_tune(mixer.current_music(), b));
+    mixer.update(0.5);
+    assert(about(mixer.music_level(a), 0.5) && about(mixer.music_level(b), 0.5));
+    // back to the first while it is still fading out: it comes up from where it is
+    mixer.play_music(a, 1.0);
+    mixer.update(0.25);
+    assert(about(mixer.music_level(a), 0.75) && about(mixer.music_level(b), 0.25));
+    mixer.play_music(b, 1.0);
+    mixer.update(1.0);
+    assert_eq((mixer.music_level(a), mixer.music_level(b)), (0.0, 1.0));
+
+    mixer.set_bus_volume(Bus::Music, 0.5);
+    mixer.set_music_gain(0.5);
+    mixer.update(0.0);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.25));
+    assert_eq(mixer.music_gain(), 0.5);
+
+    mixer.stop_music(1.0);
+    assert(mixer.current_music().is_none());
+    mixer.update(0.5);
+    assert(about(mixer.music_level(b), 0.5));
+    mixer.update(0.6);
+    assert_eq(mixer.music_level(b), 0.0);
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+    mixer.unload();
+}
+
+#[test]
+fn a_tune_played_once_ends() {
+    let mut mixer = Mixer::silent().unwrap();
+    let bytes = wav_bytes(steady(0.2).as_slice(), RENDER_RATE);
+    let jingle = mixer.load_music(bytes.as_slice()).unwrap();
+    mixer.play_music_once(jingle, 0.0);
+    assert_eq(mixer.music_level(jingle), 1.0);
+    mixer.update(0.1);
+    assert(is_tune(mixer.current_music(), jingle));
+    mixer.update(0.3);
+    assert(mixer.current_music().is_none());
+    assert_eq(mixer.music_level(jingle), 0.0);
+
+    mixer.play_music(jingle, 0.0);
+    mixer.unload_music(jingle);
+    assert(mixer.current_music().is_none());
+    mixer.play_music(jingle, 0.0);
+    assert(mixer.current_music().is_none());
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+    mixer.unload();
+}
+
+#[test]
+fn a_stream_plays_the_samples_it_is_given() {
+    let mut mixer = Mixer::silent().unwrap();
+    let stream = mixer.open_stream(RENDER_RATE, 1, Bus::Voice).unwrap();
+    assert_eq(mixer.queued_frames(stream), 0);
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+
+    assert(mixer.put_samples(stream, steady(0.02).as_slice()));
+    assert_eq(mixer.queued_frames(stream), 960);
+    let (left, right) = heard(&mut mixer);
+    assert(about(left, 1.0) && about(right, 1.0));
+    let _ = mixer.render(960);
+    assert_eq(mixer.queued_frames(stream), 0);
+    assert_eq(heard(&mut mixer), (0.0, 0.0));
+
+    // it ran dry, and plays again when there is more
+    mixer.set_stream_volume(stream, 0.5);
+    mixer.set_bus_volume(Bus::Voice, 0.5);
+    mixer.update(0.0);
+    assert(mixer.put_samples(stream, steady(0.5).as_slice()));
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 0.25));
+    mixer.clear_stream(stream);
+    assert_eq(mixer.queued_frames(stream), 0);
+
+    mixer.close_stream(stream);
+    assert(!mixer.put_samples(stream, steady(0.02).as_slice()));
+    assert(mixer.open_stream(0, 1, Bus::Effects).is_err());
+    mixer.unload();
+}
+
+#[test]
+fn nothing_moves_while_the_mixer_is_held() {
+    let (mut mixer, sound) = mixer_with(0.1);
+    let voice = mixer.play(sound);
+    mixer.set_paused(true);
+    assert(mixer.is_paused());
+    mixer.update(1.0);
+    assert(mixer.is_playing(voice));
+    mixer.set_paused(false);
+    mixer.update(0.2);
+    assert(!mixer.is_playing(voice));
+    mixer.unload();
+}
+
+#[test]
+fn sounds_load_from_bytes_and_files(t: &mut Test) {
+    let mut mixer = Mixer::silent().unwrap();
+    let bytes = wav_bytes(steady(0.25).as_slice(), RENDER_RATE);
+    let sound = mixer.load_sound(bytes.as_slice()).unwrap();
+    assert(about(mixer.sound_seconds(sound).unwrap(), 0.25));
+    let voice = mixer.play(sound);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 1.0));
+    mixer.stop(voice);
+
+    // the same samples at half the rate are twice as long, and are heard all the same (the
+    // change of rate rings a little where the sound starts)
+    let slow = mixer.load_sound(wav_bytes(steady(0.25).as_slice(), RENDER_RATE / 2).as_slice()).unwrap();
+    assert(about(mixer.sound_seconds(slow).unwrap(), 0.5));
+    let voice = mixer.play(slow);
+    let (left, _) = heard(&mut mixer);
+    assert(left > 0.8 && left < 1.3);
+    mixer.stop(voice);
+
+    assert(mixer.load_sound("not a sound".bytes()).is_err());
+    assert(mixer.load_music("not a tune".bytes()).is_err());
+    assert(mixer.load_samples([].as_slice(), RENDER_RATE, 1).is_err());
+
+    let dir = format("{}", t.temp_dir());
+    let path = format("{}/steady.wav", dir);
+    fs::write(path.as_str(), bytes.as_slice()).unwrap();
+    let from_file = mixer.load_sound_file(path.as_str()).unwrap();
+    assert_eq(from_file.index, slow.index + 1);
+    let tune = mixer.load_music_file(path.as_str()).unwrap();
+    mixer.play_music(tune, 0.0);
+    let (left, _) = heard(&mut mixer);
+    assert(about(left, 1.0));
+    let missing = format("{}/missing.wav", dir);
+    match mixer.load_sound_file(missing.as_str()) {
+        Ok(_) => panic("a file that is not there loaded"),
+        Err(e) => assert(e.contains("missing.wav")),
+    }
+    assert(mixer.load_music_file(missing.as_str()).is_err());
+
+    mixer.unload_sound(sound);
+    assert(mixer.play(sound).is_none());
+    assert(mixer.sound_seconds(sound).is_none());
+    assert(mixer.play(SoundId { index: 99 }).is_none());
+    assert(!mixer.is_playing(VoiceId::none()));
+    mixer.unload();
+}
+
+#[test]
+fn a_mixer_on_the_speakers_plays_silence(t: &mut Test) {
+    let mut mixer = match Mixer::new() {
+        Ok(mixer) => mixer,
+        Err(e) => t.skip(format("no sound device: {}", e)),
+    };
+    assert(!mixer.is_silent());
+    assert(mixer.render(16).is_empty());
+    let mut quiet: Vec<f32> = Vec::new();
+    for _ in 0..2400 {
+        quiet.push(0.0);
+    }
+    let sound = mixer.load_samples(quiet.as_slice(), RENDER_RATE, 1).unwrap();
+    let voice = mixer.play_with(sound, Play::new().looped());
+    assert(mixer.is_playing(voice));
+    mixer.update(0.016);
+    assert(mixer.is_playing(voice));
+    assert_eq(mixer.voices_playing(), 1);
+    let tune = mixer.load_music(wav_bytes(quiet.as_slice(), RENDER_RATE).as_slice()).unwrap();
+    mixer.play_music(tune, 0.5);
+    mixer.update(0.016);
+    assert(mixer.music_level(tune) > 0.0);
+    mixer.set_paused(true);
+    mixer.set_paused(false);
+    mixer.stop(voice);
+    assert(!mixer.is_playing(voice));
+    mixer.unload();
+
+    // and again: a mixer leaves nothing behind that stops the next
+    let again = Mixer::new_or_silent().unwrap();
+    assert(!again.is_silent());
+    again.unload();
+}
+
+#[test]
+fn sound_bank_shuffles_each_variation_and_throttles_the_whole_cue() {
+    let mut mixer = Mixer::silent().unwrap();
+    let a = mixer.load_samples([0.2; 128].as_slice(), 48000, 1).unwrap();
+    let b = mixer.load_samples([0.7; 128].as_slice(), 48000, 1).unwrap();
+    let mut bank = SoundBank::with_seed(8);
+    bank.add_cue("step", CueOptions { once_a_frame: true, bus: Bus::Voice, ..CueOptions::new() });
+    assert(bank.add_variation("step", a) && bank.add_variation("step", b));
+    assert(!bank.add_variation("step", b));
+    assert(bank.play(&mut mixer, "unknown").is_none());
+    let mut last = -1;
+    for _frame in 0..6 {
+        let voice = bank.play(&mut mixer, "step");
+        assert(!voice.is_none());
+        assert(!bank.play_at(&mut mixer, "step", Vec3::ZERO).is_none());
+        assert_eq(mixer.voices_playing(), 1);
+        let samples = mixer.render(128);
+        let kind = if samples.iter().any(|sample| *sample > 0.4) { 1 } else { 0 };
+        assert(kind != last);
+        last = kind;
+        mixer.stop(voice);
+        mixer.update(0.0);
+    }
+    assert_eq(mixer.sound_output(a).index, mixer.bus_id(Bus::Effects).index);
+    mixer.unload();
+}

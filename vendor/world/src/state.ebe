@@ -1,0 +1,205 @@
+// States: the mode a game is in, such as the menu or a level, with systems to run on the way
+// in and out.
+
+/// The current state of type `S`, as a resource of the world: [State::set] asks for another,
+/// which the [Runner] enters at its next transition, running the systems of
+/// [Runner::on_exit] for the old state and of [Runner::on_enter] for the new one.
+pub struct State<S> {
+    current: S,
+    next: Option<S>,
+    previous: Option<S>,
+    changed: bool,
+}
+
+impl<S> State<S> {
+    /// Starts in `initial`.
+    pub fn new(initial: S) -> State<S> {
+        State { current: initial, next: None, previous: None, changed: true }
+    }
+
+    /// The current state.
+    pub fn get(&self) -> &S {
+        &self.current
+    }
+
+    /// Whether the current state is `state`.
+    pub fn is(&self, state: &S) -> bool {
+        self.current == *state
+    }
+
+    /// The state before the last change, if there was one.
+    pub fn previous(&self) -> Option<&S> {
+        self.previous.as_ref()
+    }
+
+    /// Change to `state` at the next transition. Asking for the current state changes
+    /// nothing; asking twice, the second wins.
+    pub fn set(&mut self, state: S) {
+        self.next = Some(state);
+    }
+
+    /// The state asked for with [State::set], not entered yet.
+    pub fn pending(&self) -> Option<&S> {
+        self.next.as_ref()
+    }
+
+    /// Whether the last transition entered a state.
+    pub fn just_changed(&self) -> bool {
+        self.changed
+    }
+}
+
+/// The systems to run when entering and leaving states of type `S`.
+struct Machine<S> {
+    enter: Vec<(S, Schedule)>,
+    exit: Vec<(S, Schedule)>,
+    started: bool,
+}
+
+/// A [Machine] whatever its state type, as the [Runner] keeps it.
+trait Transitions {
+    /// Enter the state asked for, if any: `false` when there was nothing to do.
+    fn transition(&mut self, world: &mut World) -> bool;
+    /// Forget that the last frame entered a state.
+    fn settle(&mut self, world: &mut World);
+    fn machine(&mut self) -> *u8;
+}
+
+impl<S> Machine<S> {
+    fn new() -> Machine<S> {
+        Machine { enter: Vec::new(), exit: Vec::new(), started: false }
+    }
+
+    fn schedule(list: &mut Vec<(S, Schedule)>, state: S) -> &mut Schedule {
+        let mut i = 0;
+        while i < list.len() {
+            if list[i]._0 == state {
+                return &mut list[i]._1;
+            }
+            i += 1;
+        }
+        list.push((state, Schedule::new()));
+        let last = list.len() - 1;
+        &mut list[last]._1
+    }
+
+    fn run(list: &mut Vec<(S, Schedule)>, state: &S, world: &mut World) {
+        let mut i = 0;
+        while i < list.len() {
+            if list[i]._0 == *state {
+                list[i]._1.run(world);
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+impl<S> Transitions for Machine<S> {
+    fn transition(&mut self, world: &mut World) -> bool {
+        if !world.has_resource::<State<S>>() {
+            return false;
+        }
+        if !self.started {
+            self.started = true;
+            let state = world.resource_mut::<State<S>>();
+            state.changed = true;
+            let first = unchecked { &*(state.get() as *S) };
+            Machine::run(&mut self.enter, first, world);
+            return true;
+        }
+        let state = world.resource_mut::<State<S>>();
+        let next = match state.next.take() {
+            Some(next) => next,
+            None => return false,
+        };
+        if next == state.current {
+            return false;
+        }
+        let left = unchecked { &*(state.get() as *S) };
+        Machine::run(&mut self.exit, left, world);
+        let state = world.resource_mut::<State<S>>();
+        let old = core::replace(&mut state.current, next);
+        state.previous = Some(old);
+        state.changed = true;
+        let entered = unchecked { &*(state.get() as *S) };
+        Machine::run(&mut self.enter, entered, world);
+        true
+    }
+
+    fn settle(&mut self, world: &mut World) {
+        if let Some(state) = world.get_resource_mut::<State<S>>() {
+            state.changed = false;
+        }
+    }
+
+    fn machine(&mut self) -> *u8 {
+        self as *Machine<S> as *u8
+    }
+}
+
+/// Yes when the world's state of type `S` is `state`.
+pub fn in_state<S>(state: S) -> Condition {
+    |w: &mut World| {
+        match w.get_resource::<State<S>>() {
+            Some(current) => current.is(&state),
+            None => false,
+        }
+    }
+}
+
+/// Yes when the last transition entered a state of type `S`.
+pub fn state_changed<S>() -> Condition {
+    |w: &mut World| {
+        match w.get_resource::<State<S>>() {
+            Some(current) => current.just_changed(),
+            None => false,
+        }
+    }
+}
+
+/// The systems of a sub-state: a state of type `S` that exists only while the state of type
+/// `P` is `parent`, as Bevy's sub-states do. Its [State] resource is put in, at `initial`,
+/// when the parent enters `parent`, and taken away when the parent leaves it.
+struct SubMachine<S, P> {
+    inner: Machine<S>,
+    parent: P,
+    initial: S,
+}
+
+impl<S, P> Transitions for SubMachine<S, P> {
+    fn transition(&mut self, world: &mut World) -> bool {
+        let wanted = match world.get_resource::<State<P>>() {
+            Some(p) => p.is(&self.parent),
+            None => false,
+        };
+        let exists = world.has_resource::<State<S>>();
+        if wanted && !exists {
+            world.insert_resource(State::new(self.initial.clone()));
+            let state = world.resource_mut::<State<S>>();
+            let first = unchecked { &*(state.get() as *S) };
+            Machine::run(&mut self.inner.enter, first, world);
+            return true;
+        }
+        if !wanted && exists {
+            let state = world.resource_mut::<State<S>>();
+            let left = unchecked { &*(state.get() as *S) };
+            Machine::run(&mut self.inner.exit, left, world);
+            world.remove_resource::<State<S>>();
+            return true;
+        }
+        if !exists {
+            return false;
+        }
+        self.inner.started = true;
+        self.inner.transition(world)
+    }
+
+    fn settle(&mut self, world: &mut World) {
+        self.inner.settle(world);
+    }
+
+    fn machine(&mut self) -> *u8 {
+        &mut self.inner as *Machine<S> as *u8
+    }
+}

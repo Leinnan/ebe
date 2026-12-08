@@ -1,0 +1,244 @@
+// The frame graph: targets kept by name from frame to frame, and passes with names.
+
+use core::math3d::{Mat4, Vec4};
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::render::{DrawList, FrameGraph, Target};
+
+#[test]
+fn a_target_is_the_same_texture_while_what_is_asked_for_stays_the_same() {
+    let gpu = Gpu::headless().unwrap();
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    let first = graph.color(&gpu, "scene", 320, 200, Format::Rgba8);
+    assert_eq((first.width(), first.height()), (320, 200));
+    assert(graph.has("scene") && !graph.has("bloom"));
+    // asked again in the same frame, and in the next
+    let again = graph.color(&gpu, "scene", 320, 200, Format::Rgba8);
+    assert_eq(again.view().id(), first.view().id());
+    graph.begin();
+    let next = graph.color(&gpu, "scene", 320, 200, Format::Rgba8);
+    assert_eq(next.view().id(), first.view().id());
+    assert_eq(graph.target_count(), 1);
+    // the window changed its size: another texture under the same name
+    graph.begin();
+    let resized = graph.color(&gpu, "scene", 640, 400, Format::Rgba8);
+    assert(resized.view().id() != first.view().id());
+    assert_eq((resized.width(), graph.target_count()), (640, 1));
+    // another format is another texture too
+    let float = graph.color(&gpu, "scene", 640, 400, Format::Rgba16Float);
+    assert(float.view().id() != resized.view().id());
+    assert_eq(graph.target_count(), 1);
+    // a size of nothing is a texel
+    let dot = graph.color(&gpu, "dot", 0, 0, Format::Rgba8);
+    assert_eq((dot.width(), dot.height()), (1, 1));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn targets_no_frame_asks_for_are_let_go() {
+    let gpu = Gpu::headless().unwrap();
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    let _ = graph.color(&gpu, "scene", 64, 64, Format::Rgba8);
+    let _ = graph.depth(&gpu, "scene depth", 64, 64, 1);
+    let _ = graph.multisampled(&gpu, "scene samples", 64, 64, Format::Rgba8, 4);
+    assert_eq(graph.target_count(), 3);
+    // the scene is asked for every frame, the others no more
+    for _ in 0..3 {
+        graph.begin();
+        let _ = graph.color(&gpu, "scene", 64, 64, Format::Rgba8);
+    }
+    assert_eq(graph.target_count(), 3);
+    graph.begin();
+    assert_eq(graph.target_count(), 1);
+    assert(graph.has("scene") && !graph.has("scene depth"));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn passes_are_named_and_kept_in_order() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    for _ in 0..2 {
+        graph.begin();
+        assert_eq(graph.passes().len(), 0);
+        let scene = graph.multisampled(&stage.gpu, "scene", 64, 64, Format::Rgba8, 4);
+        let depth = graph.depth(&stage.gpu, "depth", 64, 64, 4);
+        assert_eq((scene.samples(), depth.samples()), (4, 4));
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("frame");
+        {
+            let mut pass = graph.pass(&encoder, "scene", &PassDesc::with_depth([ColorAttachment::resolved(scene.view(), stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(depth.view())));
+            stage.renderer.draw(&stage.gpu, &pass, Target::of(scene.view(), Some(depth.view())), &front(), &list);
+            pass.end();
+        }
+        {
+            let mut pass = graph.pass(&encoder, "over", &PassDesc::new([ColorAttachment::keep(stage.color.view())].as_slice()));
+            pass.end();
+        }
+        stage.gpu.submit(encoder);
+        assert_eq(graph.passes().len(), 2);
+        assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str()), ("scene", "over"));
+    }
+    let texels = stage.gpu.read_texture(&stage.color, 0, 0).unwrap();
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_graph_times_the_passes_begun_through_it() {
+    let gpu = Gpu::headless().unwrap();
+    let mut graph = FrameGraph::new();
+    // nothing is timed until it is told to
+    assert(!graph.is_timed());
+    assert_eq((graph.times().len(), graph.total_ms()), (0, 0.0));
+    graph.time_passes(&gpu, 2);
+    assert_eq(graph.is_timed(), gpu.caps().timestamps);
+    let mut frames = 0;
+    while frames < 50 && graph.times().len() == 0 {
+        graph.begin_timed(&gpu);
+        let scene = graph.color(&gpu, "scene", 64, 64, Format::Rgba8);
+        let encoder = gpu.encoder("timed");
+        let colors = [ColorAttachment::clear(scene.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))];
+        {
+            let mut first = graph.pass(&encoder, "scene", &PassDesc::new(colors.as_slice()));
+            first.end();
+            let mut second = graph.pass(&encoder, "picture", &PassDesc::new(colors.as_slice()));
+            second.end();
+            // a third is begun as any pass, past what the graph was told to time
+            let mut third = graph.pass(&encoder, "over", &PassDesc::new(colors.as_slice()));
+            third.end();
+        }
+        graph.end(&encoder);
+        gpu.submit(encoder);
+        gpu.wait_idle();
+        frames += 1;
+    }
+    assert_eq(graph.passes().len(), 3);
+    if !graph.is_timed() {
+        assert_eq(graph.times().len(), 0);
+        assert_eq(gpu.error_count(), 0);
+        return;
+    }
+    assert_eq(graph.times().len(), 2);
+    assert_eq((graph.times()[0].name.as_str(), graph.times()[1].name.as_str()), ("scene", "picture"));
+    assert(graph.total_ms() >= 0.0 && graph.total_ms() < 1000.0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_history_gives_what_the_frame_before_drew_into() {
+    let gpu = Gpu::headless().unwrap();
+    let mut graph = FrameGraph::new();
+    let desc = TextureDesc::target(32, 32, Format::Rgba8);
+    graph.begin();
+    let first = graph.history(&gpu, "light", &desc);
+    // nothing was drawn before the first frame
+    assert(first.fresh);
+    assert(first.now.view().id() != first.before.view().id());
+    assert_eq((first.now.width(), graph.target_count()), (32, 2));
+    assert(graph.has("light"));
+    // asked again in the same frame: the same answer
+    let again = graph.history(&gpu, "light", &desc);
+    assert(again.fresh);
+    assert_eq((again.now.view().id(), again.before.view().id()), (first.now.view().id(), first.before.view().id()));
+    // the next frame draws into the other, and reads what this one drew
+    graph.begin();
+    let second = graph.history(&gpu, "light", &desc);
+    assert(!second.fresh);
+    assert_eq((second.before.view().id(), second.now.view().id()), (first.now.view().id(), first.before.view().id()));
+    graph.begin();
+    let third = graph.history(&gpu, "light", &desc);
+    assert(!third.fresh);
+    assert_eq((third.before.view().id(), third.now.view().id()), (second.now.view().id(), first.now.view().id()));
+    // a frame that did not ask: what the other texture holds is two frames old
+    graph.begin();
+    graph.begin();
+    let late = graph.history(&gpu, "light", &desc);
+    assert(late.fresh);
+    graph.begin();
+    assert(!graph.history(&gpu, "light", &desc).fresh);
+    // another size is another pair, with nothing in it
+    graph.begin();
+    let big = graph.history(&gpu, "light", &TextureDesc::target(64, 64, Format::Rgba8));
+    assert(big.fresh);
+    assert_eq((big.now.width(), big.before.width(), graph.target_count()), (64, 64, 2));
+    // and it is let go like any target
+    for _ in 0..4 {
+        graph.begin();
+    }
+    assert_eq(graph.target_count(), 0);
+    assert(!graph.has("light"));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_compute_pass_is_named_and_timed_like_the_others() {
+    let gpu = Gpu::headless().unwrap();
+    if !gpu.caps().compute {
+        return;
+    }
+    let mut graph = FrameGraph::new();
+    graph.time_passes(&gpu, 4);
+    let mut frames = 0;
+    while frames < 50 && graph.times().len() == 0 {
+        graph.begin_timed(&gpu);
+        let scene = graph.color(&gpu, "scene", 64, 64, Format::Rgba8);
+        let encoder = gpu.encoder("timed");
+        {
+            let mut count = graph.compute_pass(&encoder, "count");
+            count.end();
+            let mut show = graph.pass(&encoder, "scene", &PassDesc::new([ColorAttachment::clear(scene.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+            show.end();
+        }
+        graph.end(&encoder);
+        gpu.submit(encoder);
+        gpu.wait_idle();
+        frames += 1;
+    }
+    assert_eq(graph.passes().len(), 2);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str()), ("count", "scene"));
+    if graph.is_timed() {
+        assert_eq(graph.times().len(), 2);
+        assert_eq(graph.times()[0].name.as_str(), "count");
+    }
+    assert_eq(gpu.error_count(), 0);
+}
+
+/// The names of the graph's passes this frame, a space between each.
+fn pass_names(graph: &FrameGraph) -> String {
+    let mut all = String::new();
+    for name in graph.passes().iter() {
+        if !all.is_empty() {
+            all.push_str(" ");
+        }
+        all.push_str(name.as_str());
+    }
+    all
+}
+
+#[test]
+fn the_passes_of_a_frame_are_its_own_when_the_list_changes() {
+    let gpu = Gpu::headless().unwrap();
+    let mut graph = FrameGraph::new();
+    let frames = [["shadows", "scene", "post", ""], ["shadows", "bloom", "", ""], ["shadows", "bloom", "post", "ui"], ["", "", "", ""]];
+    let wanted = ["shadows scene post", "shadows bloom", "shadows bloom post ui", ""];
+    for f in 0..frames.len() {
+        graph.begin();
+        let target = graph.color(&gpu, "target", 8, 8, Format::Rgba8);
+        let encoder = gpu.encoder("frame");
+        for name in frames[f].iter() {
+            if name.is_empty() {
+                continue;
+            }
+            let mut pass = graph.pass(&encoder, *name, &PassDesc::new([ColorAttachment::clear(target.view(), Vec4::ZERO)].as_slice()));
+            pass.end();
+        }
+        gpu.submit(encoder);
+        assert_eq(pass_names(&graph).as_str(), wanted[f]);
+    }
+    assert_eq(gpu.error_count(), 0);
+}

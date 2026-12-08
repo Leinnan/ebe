@@ -1,4 +1,4 @@
-// Tests of `swap` and `replace`.
+// Tests of `swap`, `replace` and `trim_heap`.
 
 #[test]
 fn swap_and_replace_values_behind_references() {
@@ -9,4 +9,77 @@ fn swap_and_replace_values_behind_references() {
     assert_eq(a, "new");
     assert_eq(b, "left");
     assert_eq(old, "right");
+}
+
+#[test]
+fn freed_memory_is_given_back() {
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < 64 {
+        let mut block: Vec<u8> = Vec::new();
+        block.resize(64 * 1024, i as u8);
+        blocks.push(block);
+        i += 1;
+    }
+    blocks.truncate(1);
+    trim_heap();
+    assert_eq(blocks[0][100], 0);
+}
+
+#[test]
+fn byte_blocks_keep_their_contents_when_they_grow() {
+    unchecked {
+        let p = alloc_bytes(16, 8);
+        let mut i = 0;
+        while i < 16 {
+            p.add(i).write(i as u8);
+            i += 1;
+        }
+        let q = grow_bytes(p, 16, 4096, 8);
+        let mut same = true;
+        let mut k = 0;
+        while k < 16 {
+            same = same && q.add(k).read() == k as u8;
+            k += 1;
+        }
+        dealloc_bytes(q, 4096, 8);
+        assert(same);
+    }
+}
+
+#[test]
+fn zeroed_blocks_and_empty_blocks() {
+    unchecked {
+        let p = alloc_zeroed_bytes(100, 4);
+        let mut zero = true;
+        let mut i = 0;
+        while i < 100 {
+            zero = zero && p.add(i).read() == 0;
+            i += 1;
+        }
+        dealloc_bytes(p, 100, 4);
+        assert(zero);
+        assert(alloc_bytes(0, 8).is_null());
+        let grown = grow_bytes(null::<u8>(), 0, 8, 8);
+        assert(grown != null::<u8>());
+        dealloc_bytes(grown, 8, 8);
+    }
+}
+
+#[test]
+fn blocks_aligned_beyond_the_system_alignment() {
+    unchecked {
+        let mut sizes: [usize; 3] = [1, 100, 5000];
+        let mut i = 0;
+        while i < 3 {
+            let p = alloc_bytes(sizes[i], 256);
+            assert_eq(p as usize % 256, 0);
+            p.write(7);
+            let q = grow_bytes(p, sizes[i], sizes[i] * 3, 256);
+            assert_eq(q as usize % 256, 0);
+            assert_eq(q.read(), 7);
+            dealloc_bytes(q, sizes[i] * 3, 256);
+            i += 1;
+        }
+    }
 }

@@ -1,0 +1,343 @@
+//! Flecs for Ebe. Store typed data and tags on entities, iterate archetype batches, and run
+//! systems in the update pipeline. A [World] owns its Flecs objects and stays on its
+//! creating thread. Parallel systems access the rows Flecs assigns to their callback.
+
+use core::sync::Atomic;
+
+static NEXT_WORLD: Atomic<u64> = Atomic::new(1);
+
+/// An operation rejected by the Ebe binding or by Flecs.
+#[copy]
+pub enum Error {
+    Busy,
+    DeadOrForeignEntity,
+    ForeignHandle,
+    InvalidComponent,
+    InvalidQuery,
+    UnknownQuery,
+    InvalidParent,
+    InvalidThreadCount,
+    ThreadingUnavailable,
+    InvalidDelta,
+    NativeFailure,
+}
+
+/// A generation-aware entity ID. It is valid only in the world that created it.
+#[copy]
+pub struct Entity {
+    owner: u64,
+    id: u64,
+}
+
+/// A registered data component in a particular world.
+#[copy]
+pub struct Component<T> {
+    owner: u64,
+    id: u64,
+}
+
+/// A registered marker with no data. Also usable as a custom relationship.
+#[copy]
+pub struct Tag {
+    owner: u64,
+    id: u64,
+}
+
+/// Owns a Flecs world, including its registered queries, systems and observers.
+pub struct World {
+    native: *u8,
+    owner: u64,
+    busy: bool,
+    components: Map<u64, u64>,
+    tags: Map<u64, u64>,
+    queries: Map<u64, QueryState>,
+    next_query: u64,
+    systems: Map<u64, *SystemContext>,
+    observers: Map<u64, *ObserverContext>,
+}
+
+impl !Send for World {}
+impl !Sync for World {}
+
+impl World {
+    /// Start an empty world with the default update pipeline and one execution thread.
+    pub fn new() -> Result<World, Error> {
+        let native = unchecked { ebe_flecs_open() };
+        if unchecked { native.is_null() } {
+            return Err(Error::NativeFailure);
+        }
+        let owner = NEXT_WORLD.fetch_add(1);
+        assert(owner != 0, "Flecs world IDs exhausted");
+        Ok(World {
+            native,
+            owner,
+            busy: false,
+            components: Map::new(),
+            tags: Map::new(),
+            queries: Map::new(),
+            next_query: 1,
+            systems: Map::new(),
+            observers: Map::new(),
+        })
+    }
+
+    fn idle(&self) -> Result<(), Error> {
+        if self.busy { Err(Error::Busy) } else { Ok(()) }
+    }
+
+    fn entity(&self, id: u64) -> Entity {
+        Entity { owner: self.owner, id }
+    }
+
+    fn owns(&self, owner: u64) -> Result<(), Error> {
+        if self.owner == owner { Ok(()) } else { Err(Error::ForeignHandle) }
+    }
+
+    fn live_id(&self, entity: Entity) -> Result<u64, Error> {
+        if self.is_alive(entity) { Ok(entity.id) } else { Err(Error::DeadOrForeignEntity) }
+    }
+
+    /// Register a data type and return its handle. Repeated registration returns the
+    /// existing component. T must be copyable, nonempty, free of references and pointers,
+    /// valid with all bytes zero, and aligned no more strictly than C allocations. Flecs copies and relocates its bytes without Ebe hooks.
+    pub unchecked fn component<T>(&mut self) -> Result<Component<T>, Error> {
+        self.idle()?;
+        let key = type_id::<T>();
+        if let Some(id) = self.components.get(&key) {
+            return Ok(Component { owner: self.owner, id: *id });
+        }
+        let size = size_of::<T>();
+        let alignment = align_of::<T>();
+        if !is_copy::<T>() || size == 0 || size > 2147483647 || alignment > ebe_flecs_max_alignment() as usize {
+            return Err(Error::InvalidComponent);
+        }
+        let id = ebe_flecs_component(self.native, size as i32, alignment as i32);
+        if id == 0 {
+            return Err(Error::NativeFailure);
+        }
+        self.components.insert(key, id);
+        Ok(Component { owner: self.owner, id })
+    }
+
+    /// Register a marker keyed by its Ebe type. Only the marker's identity is used.
+    pub fn tag<T>(&mut self) -> Result<Tag, Error> {
+        self.idle()?;
+        let key = type_id::<T>();
+        if let Some(id) = self.tags.get(&key) {
+            return Ok(Tag { owner: self.owner, id: *id });
+        }
+        let id = unchecked { ecs_new(self.native) };
+        if id == 0 {
+            return Err(Error::NativeFailure);
+        }
+        self.tags.insert(key, id);
+        Ok(Tag { owner: self.owner, id })
+    }
+
+    /// Spawn an entity with no components.
+    pub fn spawn(&mut self) -> Result<Entity, Error> {
+        self.idle()?;
+        let id = unchecked { ecs_new(self.native) };
+        if id == 0 { Err(Error::NativeFailure) } else { Ok(self.entity(id)) }
+    }
+
+    /// Whether this entity still exists in this world. Returns false during a callback.
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        !self.busy && entity.owner == self.owner && unchecked { ecs_is_alive(self.native, entity.id) }
+    }
+
+    /// Despawn an entity, including its descendants.
+    pub fn despawn(&mut self, entity: Entity) -> Result<(), Error> {
+        self.idle()?;
+        let id = self.live_id(entity)?;
+        self.busy = true;
+        unchecked {
+            ecs_delete(self.native, id);
+        }
+        self.busy = false;
+        Ok(())
+    }
+
+    /// Copy out a component value, if present and both handles belong to this world.
+    pub fn get<T>(&self, entity: Entity, component: Component<T>) -> Option<T> {
+        if component.owner != self.owner || !self.is_alive(entity) {
+            return None;
+        }
+        let value = unchecked { ecs_get_id(self.native, entity.id, component.id) as *T };
+        if unchecked { value.is_null() } { None } else { Some(unchecked { value.read() }) }
+    }
+
+    /// Insert or replace a component. Setting a value emits the corresponding set event.
+    pub fn set<T>(&mut self, entity: Entity, component: Component<T>, value: T) -> Result<(), Error> {
+        self.idle()?;
+        self.owns(component.owner)?;
+        let id = self.live_id(entity)?;
+        self.busy = true;
+        unchecked {
+            ecs_set_id(self.native, id, component.id, size_of::<T>(), &value as *T as *u8);
+        }
+        self.busy = false;
+        Ok(())
+    }
+
+    /// Whether the entity has this component.
+    pub fn has<T>(&self, entity: Entity, component: Component<T>) -> bool {
+        self.has_id(entity, component.owner, component.id)
+    }
+
+    /// Remove a component. Removing an absent component succeeds.
+    pub fn remove<T>(&mut self, entity: Entity, component: Component<T>) -> Result<(), Error> {
+        self.remove_id(entity, component.owner, component.id)
+    }
+
+    /// Whether the entity has this marker.
+    pub fn has_tag(&self, entity: Entity, tag: Tag) -> bool {
+        self.has_id(entity, tag.owner, tag.id)
+    }
+
+    /// Add a marker to an entity.
+    pub fn add_tag(&mut self, entity: Entity, tag: Tag) -> Result<(), Error> {
+        self.idle()?;
+        self.owns(tag.owner)?;
+        let id = self.live_id(entity)?;
+        self.busy = true;
+        unchecked {
+            ecs_add_id(self.native, id, tag.id);
+        }
+        self.busy = false;
+        Ok(())
+    }
+
+    /// Remove a marker. Removing an absent marker succeeds.
+    pub fn remove_tag(&mut self, entity: Entity, tag: Tag) -> Result<(), Error> {
+        self.remove_id(entity, tag.owner, tag.id)
+    }
+
+    fn has_id(&self, entity: Entity, owner: u64, id: u64) -> bool {
+        owner == self.owner && self.is_alive(entity) && unchecked { ecs_has_id(self.native, entity.id, id) }
+    }
+
+    fn remove_id(&mut self, entity: Entity, owner: u64, component: u64) -> Result<(), Error> {
+        self.idle()?;
+        self.owns(owner)?;
+        let id = self.live_id(entity)?;
+        self.busy = true;
+        unchecked {
+            ecs_remove_id(self.native, id, component);
+        }
+        self.busy = false;
+        Ok(())
+    }
+
+    /// Read the parent of a live entity.
+    pub fn parent(&self, child: Entity) -> Option<Entity> {
+        let id = self.live_id(child).ok()?;
+        let parent = unchecked { ecs_get_parent(self.native, id) };
+        if parent == 0 { None } else { Some(self.entity(parent)) }
+    }
+
+    /// Set, replace or detach a parent. Rejects cycles.
+    pub fn set_parent(&mut self, child: Entity, parent: Option<Entity>) -> Result<(), Error> {
+        self.idle()?;
+        let child_id = self.live_id(child)?;
+        let parent_id = match parent {
+            Some(entity) => self.live_id(entity)?,
+            None => 0,
+        };
+        let mut ancestor = parent_id;
+        while ancestor != 0 {
+            if ancestor == child_id {
+                return Err(Error::InvalidParent);
+            }
+            ancestor = unchecked { ecs_get_parent(self.native, ancestor) };
+        }
+        self.busy = true;
+        unchecked {
+            ebe_flecs_parent(self.native, child_id, parent_id);
+        }
+        self.busy = false;
+        Ok(())
+    }
+
+    /// Collect the direct children of an entity in Flecs iteration order.
+    pub fn children(&self, parent: Entity) -> Result<Vec<Entity>, Error> {
+        self.idle()?;
+        let id = self.live_id(parent)?;
+        let mut output = Children { owner: self.owner, entities: Vec::new() };
+        unchecked {
+            ebe_flecs_children(self.native, id, collect_child, &mut output as *Children as *u8);
+        }
+        let Children { owner: _, entities } = output;
+        Ok(entities)
+    }
+
+    /// Add a custom relationship from source to target. A source may have multiple targets.
+    pub fn relate(&mut self, source: Entity, relationship: Tag, target: Entity) -> Result<(), Error> {
+        self.set_pair(source, relationship, target, true)
+    }
+
+    /// Remove one custom relationship pair.
+    pub fn unrelate(&mut self, source: Entity, relationship: Tag, target: Entity) -> Result<(), Error> {
+        self.set_pair(source, relationship, target, false)
+    }
+
+    fn set_pair(&mut self, source: Entity, relationship: Tag, target: Entity, add: bool) -> Result<(), Error> {
+        self.idle()?;
+        self.owns(relationship.owner)?;
+        let source_id = self.live_id(source)?;
+        let target_id = self.live_id(target)?;
+        self.busy = true;
+        unchecked {
+            ebe_flecs_pair(self.native, source_id, relationship.id, target_id, add);
+        }
+        self.busy = false;
+        Ok(())
+    }
+
+    /// Collect the live targets of the source's custom relationship.
+    pub fn targets(&self, source: Entity, relationship: Tag) -> Result<Vec<Entity>, Error> {
+        self.idle()?;
+        self.owns(relationship.owner)?;
+        let id = self.live_id(source)?;
+        let mut targets = Vec::new();
+        loop {
+            let at = targets.len() as i32;
+            let target = unchecked { ecs_get_target(self.native, id, relationship.id, at) };
+            if target == 0 {
+                break;
+            }
+            targets.push(self.entity(target));
+        }
+        Ok(targets)
+    }
+}
+
+struct Children {
+    owner: u64,
+    entities: Vec<Entity>,
+}
+
+fn collect_child(id: u64, ctx: *u8) {
+    let output = unchecked { &mut *(ctx as *Children) };
+    output.entities.push(Entity { owner: output.owner, id });
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        unchecked {
+            for id in self.observers.keys() {
+                ecs_delete(self.native, *id);
+            }
+            for query in self.queries.values() {
+                ecs_query_fini(query.native);
+            }
+            ebe_flecs_close(self.native);
+            for ctx in self.systems.values() {
+                free_system(*ctx);
+            }
+            for ctx in self.observers.values() {
+                free_observer(*ctx);
+            }
+        }
+    }
+}

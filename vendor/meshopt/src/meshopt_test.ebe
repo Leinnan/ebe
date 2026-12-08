@@ -1,0 +1,174 @@
+// meshoptimizer's functions on small meshes whose answers are known.
+
+// a flat grid of `n` by `n` squares from 0 to 1 in X and Y, two triangles each, its
+// positions three floats a vertex
+fn grid(n: u32) -> (Vec<f32>, Vec<u32>) {
+    let mut positions: Vec<f32> = Vec::new();
+    for y in 0..n + 1 {
+        for x in 0..n + 1 {
+            positions.extend_from_slice([x as f32 / n as f32, y as f32 / n as f32, 0.0].as_slice());
+        }
+    }
+    let mut indices: Vec<u32> = Vec::new();
+    for y in 0..n {
+        for x in 0..n {
+            let a = y * (n + 1) + x;
+            let (b, c, d) = (a + 1, a + n + 1, a + n + 2);
+            indices.extend_from_slice([a, b, d, a, d, c].as_slice());
+        }
+    }
+    (positions, indices)
+}
+
+// a grid whose middle is raised into a sharp ridge along Y
+fn ridge(n: u32) -> (Vec<f32>, Vec<u32>) {
+    let (mut positions, indices) = grid(n);
+    for v in 0..positions.len() / 3 {
+        if positions[v * 3] == 0.5 {
+            positions[v * 3 + 2] = 0.5;
+        }
+    }
+    (positions, indices)
+}
+
+#[test]
+fn the_version_is_the_one_built() {
+    assert_eq(version(), 1030);
+}
+
+#[test]
+fn a_flat_grid_simplifies_to_its_two_triangles() {
+    let (positions, indices) = grid(8);
+    assert_eq(indices.len(), 8 * 8 * 6);
+    let simpler = simplify(indices.as_slice(), positions.as_slice(), 3, 0, 0.001, 0);
+    // a flat square is two triangles whatever is asked for, without error
+    assert_eq(simpler.indices.len(), 6);
+    assert(simpler.error < 0.001);
+    // and only of its corners
+    for index in simpler.indices.iter() {
+        let (x, y) = (positions[*index as usize * 3], positions[*index as usize * 3 + 1]);
+        assert((x == 0.0 || x == 1.0) && (y == 0.0 || y == 1.0));
+    }
+    assert(simplify_scale(positions.as_slice(), 3) > 0.99);
+}
+
+#[test]
+fn a_ridge_is_kept_within_the_error() {
+    let (positions, indices) = ridge(8);
+    let tight = simplify(indices.as_slice(), positions.as_slice(), 3, 0, 0.001, 0);
+    // the two flat sides of the ridge in a few triangles, and the ridge's two ends kept
+    assert(tight.indices.len() >= 4 * 3 && tight.indices.len() <= 8 * 3);
+    assert(tight.error < 0.001);
+    let mut ends = 0;
+    for index in tight.indices.iter() {
+        let at = *index as usize * 3;
+        if positions[at + 2] == 0.5 && (positions[at + 1] == 0.0 || positions[at + 1] == 1.0) {
+            ends += 1;
+        }
+    }
+    assert(ends >= 2);
+    // a target it cannot reach without losing the ridge stops at the error asked for
+    let stopped = simplify(indices.as_slice(), positions.as_slice(), 3, 3, 0.001, 0);
+    assert_eq(stopped.indices.len(), tight.indices.len());
+    // allowed a large error, it goes further
+    let loose = simplify(indices.as_slice(), positions.as_slice(), 3, 3, 1.0, 0);
+    assert(loose.indices.len() < tight.indices.len());
+    assert(loose.error > 0.01);
+    // in the mesh's own units, the same as relative error times the scale
+    let scale = simplify_scale(positions.as_slice(), 3);
+    let absolute = simplify(indices.as_slice(), positions.as_slice(), 3, 3, 1.0 * scale, SIMPLIFY_ERROR_ABSOLUTE);
+    assert_eq(absolute.indices.len(), loose.indices.len());
+}
+
+#[test]
+fn locked_borders_and_attributes_are_kept() {
+    let (positions, indices) = grid(8);
+    let locked = simplify(indices.as_slice(), positions.as_slice(), 3, 0, 0.001, SIMPLIFY_LOCK_BORDER);
+    // every vertex of the border stays: 32 of them around a grid of 8
+    let mut border: Vec<bool> = Vec::new();
+    border.resize(81, false);
+    for index in locked.indices.iter() {
+        border[*index as usize] = true;
+    }
+    let mut kept = 0;
+    for v in 0..81 {
+        let (x, y) = (positions[v * 3], positions[v * 3 + 1]);
+        if (x == 0.0 || x == 1.0 || y == 0.0 || y == 1.0) && border[v] {
+            kept += 1;
+        }
+    }
+    assert_eq(kept, 32);
+    // a colour that changes across the middle keeps the vertices there
+    let mut colours: Vec<f32> = Vec::new();
+    for v in 0..81 {
+        colours.push(if positions[v * 3] < 0.5 { 0.0 } else if positions[v * 3] > 0.5 { 1.0 } else { 0.5 });
+    }
+    let plain = simplify(indices.as_slice(), positions.as_slice(), 3, 0, 0.01, 0);
+    let coloured = simplify_with_attributes(indices.as_slice(), positions.as_slice(), 3, colours.as_slice(), 1, [1.0f32].as_slice(), [].as_slice(), 0, 0.01, 0);
+    assert(coloured.indices.len() > plain.indices.len());
+}
+
+#[test]
+fn a_sloppy_simplification_reaches_its_target() {
+    let (positions, indices) = ridge(16);
+    let sloppy = simplify_sloppy(indices.as_slice(), positions.as_slice(), 3, 60, 1.0);
+    assert(sloppy.indices.len() <= 60 && sloppy.indices.len() > 0);
+    assert_eq(sloppy.indices.len() % 3, 0);
+}
+
+#[test]
+fn the_orders_keep_the_triangles() {
+    let (positions, indices) = ridge(8);
+    let cached = optimize_vertex_cache(indices.as_slice(), 81);
+    assert_eq(cached.len(), indices.len());
+    let fewer = optimize_overdraw(cached.as_slice(), positions.as_slice(), 3, 1.05);
+    assert_eq(fewer.len(), indices.len());
+    // the same triangles: each one's sorted corners, counted
+    assert_eq(sorted_triangles(fewer.as_slice()), sorted_triangles(indices.as_slice()));
+    // vertices in the order the triangles use them: the first triangle's are 0, 1, 2
+    let mut bytes: Vec<u8> = Vec::new();
+    for v in 0..81u32 {
+        bytes.extend_from_slice([(v & 255) as u8, (v >> 8) as u8, 0, 0].as_slice());
+    }
+    let mut moved = fewer.clone();
+    let fetched = optimize_vertex_fetch(&mut moved, bytes.as_slice(), 4);
+    assert_eq(fetched.len(), 81 * 4);
+    assert_eq((moved[0], moved[1], moved[2]), (0, 1, 2));
+    // each moved index still finds the vertex it found
+    for i in 0..moved.len() {
+        let was = fewer[i];
+        let now = moved[i] as usize;
+        assert_eq((fetched[now * 4] as u32) | ((fetched[now * 4 + 1] as u32) << 8), was);
+    }
+}
+
+#[test]
+fn copies_of_a_vertex_are_joined() {
+    // two triangles of a quad whose shared corners were each given twice
+    let positions = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+    let mut bytes: Vec<u8> = Vec::new();
+    for value in positions.iter() {
+        bytes.extend_from_slice(value.to_bits().to_le_bytes().as_slice());
+    }
+    let indices = [0u32, 1, 2, 3, 4, 5];
+    let (remap, unique) = generate_vertex_remap(indices.as_slice(), bytes.as_slice(), 12);
+    assert_eq(unique, 4);
+    assert_eq(remap[3], remap[0]);
+    assert_eq(remap[4], remap[2]);
+    let joined = remap_indices(indices.as_slice(), remap.as_slice());
+    assert_eq(joined[3], joined[0]);
+    assert_eq(remap_vertices(bytes.as_slice(), 12, remap.as_slice(), unique).len(), 4 * 12);
+}
+
+fn sorted_triangles(indices: [u32]) -> Vec<(u32, u32, u32)> {
+    let mut triangles: Vec<(u32, u32, u32)> = Vec::new();
+    let mut t = 0;
+    while t < indices.len() {
+        let mut corners = [indices[t], indices[t + 1], indices[t + 2]];
+        corners.sort();
+        triangles.push((corners[0], corners[1], corners[2]));
+        t += 3;
+    }
+    triangles.sort();
+    triangles
+}

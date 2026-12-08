@@ -26,6 +26,21 @@ impl FontAtlas {
         Font { raw: unchecked { sys::ImFontAtlas_AddFontDefault(self.raw, null::<sys::ImFontConfig>()) } }
     }
 
+    /// ImGui's own font in its scalable form (ProggyForever, drawn like ProggyClean), with
+    /// `size` its size in pixels. Unlike [FontAtlas::add_font_default], which picks the
+    /// bitmap or the scalable form from the screen's scale when it is called, fonts merged
+    /// into it may set their own size, glyph widths and offsets, and nothing changes when
+    /// the window moves to another screen.
+    pub fn add_font_default_sized(self, size: f32) -> Font {
+        unchecked {
+            let config = ebe_imgui_font_config_new();
+            (*config).SizePixels = size;
+            let raw = sys::ImFontAtlas_AddFontDefaultVector(self.raw, config);
+            ebe_imgui_font_config_free(config);
+            Font { raw: raw }
+        }
+    }
+
     /// A TrueType or OpenType font from a file, with `size` its default size in pixels. The
     /// first font added is the default one. `None` when the file cannot be read.
     pub fn add_font_from_file(self, path: str, size: f32) -> Option<Font> {
@@ -47,6 +62,55 @@ impl FontAtlas {
         }
     }
 
+    /// A TrueType or OpenType font from its file's bytes (`include_bytes`, or read from a
+    /// pak), with `size` its default size in pixels. The atlas keeps its own copy. `None`
+    /// when the bytes are not a font.
+    pub fn add_font_from_bytes(self, bytes: [u8], size: f32) -> Option<Font> {
+        unchecked {
+            let config = ebe_imgui_font_config_new();
+            let raw = self.add_bytes(bytes, size, config);
+            ebe_imgui_font_config_free(config);
+            raw
+        }
+    }
+
+    /// A font from its file's bytes merged into the font added before it, as
+    /// [FontAtlas::merge_font_from_file] does. Icon fonts want each glyph at least
+    /// `min_advance` pixels wide (their size, to line icons up; 0 to keep their own widths)
+    /// and moved down `offset_y` pixels to sit on the text's line.
+    ///
+    /// A `size` of 0 draws it at the size of the font it is merged into, without
+    /// `min_advance` or `offset_y` (ImGui needs a size to scale them from). It must be 0
+    /// when that font was added without a size of its own ([FontAtlas::add_font_default]):
+    /// ImGui stops the program otherwise.
+    pub fn merge_font_from_bytes(self, bytes: [u8], size: f32, min_advance: f32, offset_y: f32) -> Option<Font> {
+        unchecked {
+            let config = ebe_imgui_font_config_new();
+            (*config).MergeMode = true;
+            if size > 0.0 {
+                (*config).GlyphMinAdvanceX = min_advance;
+                (*config).GlyphOffset = sys::ImVec2 { x: 0.0, y: offset_y };
+            }
+            let raw = self.add_bytes(bytes, size, config);
+            ebe_imgui_font_config_free(config);
+            raw
+        }
+    }
+
+    // the font of `bytes`, copied into memory ImGui frees with the atlas
+    unchecked fn add_bytes(self, bytes: [u8], size: f32, config: *sys::ImFontConfig) -> Option<Font> {
+        if bytes.len() < 12 {
+            return None;
+        }
+        let data = sys::ImGui_MemAlloc(bytes.len());
+        for i in 0..bytes.len() {
+            data.add(i).write(bytes[i]);
+        }
+        (*config).FontDataOwnedByAtlas = true;
+        let raw = sys::ImFontAtlas_AddFontFromMemoryTTF(self.raw, data, bytes.len() as i32, size, config, null::<u16>());
+        if raw.is_null() { None } else { Some(Font { raw: raw }) }
+    }
+
     /// Forget every font.
     pub fn clear(self) {
         unchecked {
@@ -59,6 +123,12 @@ impl Font {
     /// The `ImFont *`, for what is not wrapped here.
     pub fn raw(self) -> *sys::ImFont {
         self.raw
+    }
+
+    /// Whether the font, or one merged into it, has a glyph for `c`.
+    pub fn has_glyph(self, c: char) -> bool {
+        let code = c as u32;
+        code <= 0xffff && unchecked { sys::ImFont_IsGlyphInFont(self.raw, code as u16) }
     }
 
     /// The name the font was added under.

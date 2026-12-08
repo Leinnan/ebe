@@ -1,0 +1,50 @@
+//! Lua 5.4 in an Ebe program: scripts run in a sandboxed [State], call functions the
+//! program registers, and hold handles to the program's values.
+//!
+//! - **States.** [State::new] makes an interpreter that reaches no files, no operating
+//!   system and no modules, with `math.random` seeded so that runs repeat. [Lua::run] runs
+//!   a chunk, [Lua::load] compiles one, [Lua::globals] is the table of global variables.
+//! - **Values.** A [Value] is nil, a boolean, a number, a string, a [Table], a [Function], a
+//!   [Handle] or an [Opaque] value. Tables and functions stay in the state until the last
+//!   Ebe value holding them is dropped; [Table::get] and [Table::set] work as a script's
+//!   `t[k]` does, [Function::call] calls a function protected.
+//! - **Functions.** [Lua::register] makes a closure the function a script calls by a name,
+//!   `"World.rand"`; it reads its arguments from a [Call] and pushes its results. An error
+//!   it returns is raised in the script where it called, with the place in front.
+//! - **Handles.** [Lua::kind] makes a kind of handle; [Lua::method], [Lua::getter] and
+//!   [Lua::setter] give it methods (`location:set_known()`) and fields (`location.st = 5`),
+//!   and [Lua::handle] gives a script one, numbered as the program likes.
+//! - **Saves.** [Lua::to_data] turns a value into [Data], plain `#[reflect]` data that
+//!   `core::msgpack` and the like write, and [Lua::from_data] makes it again in a new state.
+//!   [Lua::to_lua] and [from_lua] carry any `#[reflect]` value to Lua and back.
+//! - **Editors.** [Doc] describes what is registered, and [Lua::definitions] writes the
+//!   LuaLS definitions an editor checks scripts against.
+//!
+//! ```ebe
+//! use lua::{Doc, State, Value};
+//!
+//! let state = State::new();
+//! let place = state.kind("Location", "A place on the world map.");
+//! state.getter(place, "name", Doc::new("What it is called.").returns("string"), |call| {
+//!     let id = call.handle(1, place)?;
+//!     call.returns(Value::Str(format("place {}", id)))
+//! });
+//! state.register("World.location", Doc::new("The place numbered `id`.")
+//!     .param("id", "integer").returns("Location"), |call| {
+//!     let id = call.int(1)?;
+//!     call.returns(call.lua.handle(place, id as u64))
+//! })?;
+//! let name = state.run("return World.location(3).name", "example")?;
+//! assert(name[0].as_str() == Some("place 3"));
+//! ```
+//!
+//! # Errors and the C boundary
+//!
+//! Lua raises an error by jumping to the nearest protected call, which would skip the drops
+//! of any Ebe frame on the way. The package never lets it: a registered function returns
+//! its error, and the C side raises it once the Ebe frame has returned; what Ebe asks of
+//! Lua that can run a metamethod ([Table::get], [Table::set], [Function::call]) runs
+//! protected and comes back as an [Error]. Running out of memory outside a protected call
+//! ends the program with a message.
+//!
+//! A state is used from one thread at a time.

@@ -1,0 +1,466 @@
+// ChaCha as a random number generator, with the sampling of Rust's `rand` 0.9.
+
+/// A random number generator on the ChaCha stream cipher, giving the same numbers as Rust's
+/// `rand_chacha` 0.9 for the same seed, and drawing from them with the algorithms of `rand`
+/// 0.9: `ChaCha::std_rng(seed)` followed by `range_i32(0, 10)` gives what
+/// `StdRng::seed_from_u64(seed)` followed by `random_range(0..10)` gives in Rust, on every
+/// system. Worlds made from a seed in a Rust program can be made again in Ebe.
+///
+/// It is slower than [Rng] but its numbers cannot be told from chance, with 8, 12 or 20
+/// rounds (`rand`'s `ChaCha8Rng`, `ChaCha12Rng` = `StdRng`, `ChaCha20Rng`).
+///
+/// ```
+/// use core::rand::ChaCha;
+///
+/// let mut rng = ChaCha::std_rng(42);
+/// let roll = rng.range_i32(1, 7);
+/// assert(roll >= 1 && roll < 7);
+/// let mut again = ChaCha::std_rng(42);
+/// assert(again.range_i32(1, 7) == roll);
+/// ```
+pub struct ChaCha {
+    key: [u32; 8],
+    /// The block the next refill starts at.
+    counter: u64,
+    double_rounds: u32,
+    /// Four blocks of output, used from `index` on.
+    results: [u32; 64],
+    index: usize,
+}
+
+impl ChaCha {
+    /// A generator of `rounds` rounds (8, 12 or 20) keyed with the 32 bytes of `seed`, as
+    /// `rand`'s `from_seed`.
+    #[track_caller]
+    pub fn from_seed(seed: [u8; 32], rounds: u32) -> ChaCha {
+        if rounds != 8 && rounds != 12 && rounds != 20 {
+            panic("ChaCha has 8, 12 or 20 rounds, not {}", rounds);
+        }
+        let mut key: [u32; 8] = [0; 8];
+        let mut i = 0;
+        while i < 8 {
+            key[i] = seed[i * 4] as u32 | (seed[i * 4 + 1] as u32) << 8 | (seed[i * 4 + 2] as u32) << 16 | (seed[i * 4 + 3] as u32) << 24;
+            i += 1;
+        }
+        ChaCha { key, counter: 0, double_rounds: rounds / 2, results: [0; 64], index: 64 }
+    }
+
+    /// A generator of `rounds` rounds seeded from a number, as `rand`'s `seed_from_u64`: the
+    /// 32 bytes of the key come from PCG32 started at `seed`.
+    #[track_caller]
+    pub fn seed_from_u64(seed: u64, rounds: u32) -> ChaCha {
+        let mut state = seed;
+        let mut bytes: [u8; 32] = [0; 32];
+        let mut i = 0;
+        while i < 8 {
+            state = state * 6364136223846793005 + 11634580027462260723;
+            let xorshifted = (((state >> 18) ^ state) >> 27) as u32;
+            let x = xorshifted.rotate_right((state >> 59) as u32);
+            bytes[i * 4] = x as u8;
+            bytes[i * 4 + 1] = (x >> 8) as u8;
+            bytes[i * 4 + 2] = (x >> 16) as u8;
+            bytes[i * 4 + 3] = (x >> 24) as u8;
+            i += 1;
+        }
+        ChaCha::from_seed(bytes, rounds)
+    }
+
+    /// The generator `rand` 0.9 calls `StdRng`, seeded as `StdRng::seed_from_u64(seed)`:
+    /// ChaCha with 12 rounds.
+    pub fn std_rng(seed: u64) -> ChaCha {
+        ChaCha::seed_from_u64(seed, 12)
+    }
+
+    /// ChaCha with 8 rounds, as `ChaCha8Rng::seed_from_u64(seed)`.
+    pub fn chacha8(seed: u64) -> ChaCha {
+        ChaCha::seed_from_u64(seed, 8)
+    }
+
+    /// ChaCha with 20 rounds, as `ChaCha20Rng::seed_from_u64(seed)`.
+    pub fn chacha20(seed: u64) -> ChaCha {
+        ChaCha::seed_from_u64(seed, 20)
+    }
+
+    /// The next 32 bits of the stream.
+    pub fn next_u32(&mut self) -> u32 {
+        if self.index >= 64 {
+            self.refill();
+            self.index = 0;
+        }
+        let value = self.results[self.index];
+        self.index += 1;
+        value
+    }
+
+    /// The next 64 bits of the stream: two words, the first the low half.
+    pub fn next_u64(&mut self) -> u64 {
+        let index = self.index;
+        if index < 63 {
+            self.index += 2;
+            return self.results[index] as u64 | (self.results[index + 1] as u64) << 32;
+        }
+        if index >= 64 {
+            self.refill();
+            self.index = 2;
+            return self.results[0] as u64 | (self.results[1] as u64) << 32;
+        }
+        // the low half is the last word of these blocks, the high half the first of the next
+        let low = self.results[63] as u64;
+        self.refill();
+        self.index = 1;
+        low | (self.results[0] as u64) << 32
+    }
+
+    /// Fill `dest` with the next bytes of the stream, each word in little-endian order.
+    pub fn fill_bytes(&mut self, dest: [mut u8]) {
+        let mut done = 0;
+        while done < dest.len() {
+            if self.index >= 64 {
+                self.refill();
+                self.index = 0;
+            }
+            let word = self.results[self.index];
+            self.index += 1;
+            let mut b = 0;
+            while b < 4 && done < dest.len() {
+                dest[done] = (word >>(b * 8)) as u8;
+                done += 1;
+                b += 1;
+            }
+        }
+    }
+
+    /// The next four blocks.
+    fn refill(&mut self) {
+        let mut block = 0;
+        while block < 4 {
+            let counter = self.counter + block as u64;
+            let mut input: [u32; 16] = [0; 16];
+            input[0] = 0x61707865;
+            input[1] = 0x3320646E;
+            input[2] = 0x79622D32;
+            input[3] = 0x6B206574;
+            let mut i = 0;
+            while i < 8 {
+                input[4 + i] = self.key[i];
+                i += 1;
+            }
+            input[12] = counter as u32;
+            input[13] = (counter >> 32) as u32;
+            // words 14 and 15 are the stream, always the first
+            let mut x = input;
+            let mut round = 0;
+            while round < self.double_rounds {
+                quarter(&mut x, 0, 4, 8, 12);
+                quarter(&mut x, 1, 5, 9, 13);
+                quarter(&mut x, 2, 6, 10, 14);
+                quarter(&mut x, 3, 7, 11, 15);
+                quarter(&mut x, 0, 5, 10, 15);
+                quarter(&mut x, 1, 6, 11, 12);
+                quarter(&mut x, 2, 7, 8, 13);
+                quarter(&mut x, 3, 4, 9, 14);
+                round += 1;
+            }
+            let mut i = 0;
+            while i < 16 {
+                self.results[block * 16 + i] = x[i] + input[i];
+                i += 1;
+            }
+            block += 1;
+        }
+        self.counter = self.counter + 4;
+    }
+
+    // --- the sampling of `rand` 0.9 ------------------------------------------------------------
+
+    /// A float in `0.0..1.0` with 24 random bits, as `random::<f32>()`.
+    pub fn random_f32(&mut self) -> f32 {
+        (self.next_u32() >> 8) as f32 * (1.0 / 16777216.0)
+    }
+
+    /// A float in `0.0..1.0` with 53 random bits, as `random::<f64>()`.
+    pub fn random_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / 9007199254740992.0)
+    }
+
+    /// True with probability `p`, as `random_bool(p)`. A `p` of 1.0 draws nothing; one
+    /// outside `0.0..=1.0` panics.
+    #[track_caller]
+    pub fn random_bool(&mut self, p: f64) -> bool {
+        if p == 1.0 {
+            return true;
+        }
+        if !(p >= 0.0 && p < 1.0) {
+            panic("p={} is outside range [0.0, 1.0]", p);
+        }
+        self.next_u64() < (p * 18446744073709551616.0) as u64
+    }
+
+    /// True with probability `numerator / denominator`, as `random_ratio`.
+    #[track_caller]
+    pub fn random_ratio(&mut self, numerator: u32, denominator: u32) -> bool {
+        if denominator == 0 || numerator > denominator {
+            panic("`random_ratio` needs 0 <= {} <= {} and a denominator above zero", numerator, denominator);
+        }
+        if numerator == denominator {
+            return true;
+        }
+        let p_int = ((numerator as f64 / denominator as f64) * 18446744073709551616.0) as u64;
+        self.next_u64() < p_int
+    }
+
+    /// A number in `0..range` (all of `u32` when `range` is 0), by Canon's method as `rand`
+    /// samples a single number.
+    fn below_u32(&mut self, range: u32) -> u32 {
+        if range == 0 {
+            return self.next_u32();
+        }
+        let (lo_order, result) = self.next_u32().widening_mul(range);
+        if lo_order > 0 - range {
+            let (_, new_hi_order) = self.next_u32().widening_mul(range);
+            if lo_order.checked_add(new_hi_order).is_none() {
+                return result + 1;
+            }
+        }
+        result
+    }
+
+    /// A number in `0..range` (all of `u64` when `range` is 0).
+    fn below_u64(&mut self, range: u64) -> u64 {
+        if range == 0 {
+            return self.next_u64();
+        }
+        let (lo_order, result) = self.next_u64().widening_mul(range);
+        if lo_order > 0 - range {
+            let (_, new_hi_order) = self.next_u64().widening_mul(range);
+            if lo_order.checked_add(new_hi_order).is_none() {
+                return result + 1;
+            }
+        }
+        result
+    }
+
+    /// A number in `low..high`, as `random_range(low..high)`.
+    #[track_caller]
+    pub fn range_i32(&mut self, low: i32, high: i32) -> i32 {
+        if !(low < high) {
+            panic("cannot sample empty range {}..{}", low, high);
+        }
+        self.range_i32_inclusive(low, high - 1)
+    }
+
+    /// A number in `low..=high`, as `random_range(low..=high)`.
+    #[track_caller]
+    pub fn range_i32_inclusive(&mut self, low: i32, high: i32) -> i32 {
+        if !(low <= high) {
+            panic("cannot sample empty range {}..={}", low, high);
+        }
+        let range = (high - low + 1) as u32;
+        if range == 0 {
+            // all of `i32`: the bits as they come
+            return self.next_u32() as i32;
+        }
+        low + self.below_u32(range) as i32
+    }
+
+    /// A number in `low..high`, as `random_range(low..high)`.
+    #[track_caller]
+    pub fn range_u32(&mut self, low: u32, high: u32) -> u32 {
+        if !(low < high) {
+            panic("cannot sample empty range {}..{}", low, high);
+        }
+        self.range_u32_inclusive(low, high - 1)
+    }
+
+    /// A number in `low..=high`, as `random_range(low..=high)`.
+    #[track_caller]
+    pub fn range_u32_inclusive(&mut self, low: u32, high: u32) -> u32 {
+        if !(low <= high) {
+            panic("cannot sample empty range {}..={}", low, high);
+        }
+        low + self.below_u32(high - low + 1)
+    }
+
+    /// A number in `low..high`, as `random_range(low..high)`.
+    #[track_caller]
+    pub fn range_i64(&mut self, low: i64, high: i64) -> i64 {
+        if !(low < high) {
+            panic("cannot sample empty range {}..{}", low, high);
+        }
+        self.range_i64_inclusive(low, high - 1)
+    }
+
+    /// A number in `low..=high`, as `random_range(low..=high)`.
+    #[track_caller]
+    pub fn range_i64_inclusive(&mut self, low: i64, high: i64) -> i64 {
+        if !(low <= high) {
+            panic("cannot sample empty range {}..={}", low, high);
+        }
+        let range = (high - low + 1) as u64;
+        if range == 0 {
+            return self.next_u64() as i64;
+        }
+        low + self.below_u64(range) as i64
+    }
+
+    /// A number in `low..high`, as `random_range(low..high)`.
+    #[track_caller]
+    pub fn range_u64(&mut self, low: u64, high: u64) -> u64 {
+        if !(low < high) {
+            panic("cannot sample empty range {}..{}", low, high);
+        }
+        self.range_u64_inclusive(low, high - 1)
+    }
+
+    /// A number in `low..=high`, as `random_range(low..=high)`.
+    #[track_caller]
+    pub fn range_u64_inclusive(&mut self, low: u64, high: u64) -> u64 {
+        if !(low <= high) {
+            panic("cannot sample empty range {}..={}", low, high);
+        }
+        low + self.below_u64(high - low + 1)
+    }
+
+    /// A number in `low..high`, as `random_range(low..high)`: drawn as a `u32` when `high`
+    /// fits in one, as `rand` does so that 32-bit and 64-bit systems agree.
+    #[track_caller]
+    pub fn range_usize(&mut self, low: usize, high: usize) -> usize {
+        if !(low < high) {
+            panic("cannot sample empty range {}..{}", low, high);
+        }
+        if high as u64 > 4294967295 {
+            return self.range_u64(low as u64, high as u64) as usize;
+        }
+        self.range_u32(low as u32, high as u32) as usize
+    }
+
+    /// A number in `low..=high`, as `random_range(low..=high)`.
+    #[track_caller]
+    pub fn range_usize_inclusive(&mut self, low: usize, high: usize) -> usize {
+        if !(low <= high) {
+            panic("cannot sample empty range {}..={}", low, high);
+        }
+        if high as u64 > 4294967295 {
+            return self.range_u64_inclusive(low as u64, high as u64) as usize;
+        }
+        self.range_u32_inclusive(low as u32, high as u32) as usize
+    }
+
+    /// A number in `0..len`, as `random_range(..len)`, for an index into something `len` long.
+    #[track_caller]
+    pub fn index(&mut self, len: usize) -> usize {
+        self.range_usize(0, len)
+    }
+
+    /// A number from `low` to `high`, as `random_range(low..high)` and `random_range(low..=high)`
+    /// (which `rand` 0.9 samples alike): rarely, rounding gives `high` itself.
+    #[track_caller]
+    pub fn range_f32(&mut self, low: f32, high: f32) -> f32 {
+        if !(low <= high) {
+            panic("cannot sample empty range {}..{}", low, high);
+        }
+        let scale = high - low;
+        if !(scale - scale == 0.0) {
+            panic("cannot sample the range {}..{}: it is not finite", low, high);
+        }
+        // a float in 1.0..2.0 from 23 random bits, then in 0.0..1.0
+        let value1_2 = f32::from_bits((self.next_u32() >> 9) | (127 << 23));
+        let value0_1 = value1_2 - 1.0;
+        value0_1 * scale + low
+    }
+
+    /// A number from `low` to `high`, as `random_range` on `f64`s: see [ChaCha::range_f32].
+    #[track_caller]
+    pub fn range_f64(&mut self, low: f64, high: f64) -> f64 {
+        if !(low <= high) {
+            panic("cannot sample empty range {}..{}", low, high);
+        }
+        let scale = high - low;
+        if !(scale - scale == 0.0) {
+            panic("cannot sample the range {}..{}: it is not finite", low, high);
+        }
+        let value1_2 = f64::from_bits((self.next_u64() >> 12) | (1023 << 52));
+        let value0_1 = value1_2 - 1.0;
+        value0_1 * scale + low
+    }
+
+    /// An element picked at random, or `None` when there are none, as `choose`.
+    pub fn choose<T>(&mut self, items: [T]) -> Option<&T> {
+        if items.len() == 0 {
+            return None;
+        }
+        let i = self.index(items.len());
+        unchecked { Some(&*items.ptr().add(i)) }
+    }
+
+    /// Put the elements in a random order, as `shuffle`: the same order `rand` 0.9 gives.
+    pub fn shuffle<T>(&mut self, items: [mut T]) {
+        let len = items.len();
+        if len <= 1 {
+            return;
+        }
+        if len as u64 >= 4294967295 {
+            let mut i = 0;
+            while i < len {
+                let j = self.index(i + 1);
+                items.swap(i, j);
+                i += 1;
+            }
+            return;
+        }
+        // `rand`'s IncreasingUniform: several small indices from one draw
+        let mut n: u32 = 0;
+        let mut chunk: u32 = 0;
+        let mut chunk_remaining: u32 = 1;
+        let mut i = 0;
+        while i < len {
+            let next_n = n + 1;
+            let next_remaining = if chunk_remaining > 0 {
+                chunk_remaining - 1
+            } else {
+                let (bound, count) = chunk_bound(next_n);
+                chunk = self.range_u32(0, bound);
+                count - 1
+            };
+            let j = if next_remaining == 0 {
+                chunk as usize
+            } else {
+                let r = chunk % next_n;
+                chunk = chunk / next_n;
+                r as usize
+            };
+            chunk_remaining = next_remaining;
+            n = next_n;
+            items.swap(i, j);
+            i += 1;
+        }
+    }
+}
+
+/// The ChaCha quarter round on four words of the state.
+fn quarter(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    x[a] = x[a] + x[b];
+    x[d] = (x[d] ^ x[a]).rotate_left(16);
+    x[c] = x[c] + x[d];
+    x[b] = (x[b] ^ x[c]).rotate_left(12);
+    x[a] = x[a] + x[b];
+    x[d] = (x[d] ^ x[a]).rotate_left(8);
+    x[c] = x[c] + x[d];
+    x[b] = (x[b] ^ x[c]).rotate_left(7);
+}
+
+/// The product of `m`, `m + 1`, .. as long as it fits in a `u32`, and how many numbers it
+/// took.
+fn chunk_bound(m: u32) -> (u32, u32) {
+    let mut product = m;
+    let mut current = m + 1;
+    loop {
+        match product.checked_mul(current) {
+            Some(p) => {
+                product = p;
+                current += 1;
+            }
+            None => return (product, current - m),
+        }
+    }
+}

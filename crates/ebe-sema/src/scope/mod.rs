@@ -183,9 +183,24 @@ pub struct AdtDef {
     pub doc: Option<String>,
     /// Attributes kept as data for reflection; only a `#[reflect]` type has any.
     pub attrs: Vec<MetaAttr>,
+    /// `#[simd]`: a struct of four lanes of one 32-bit number type, which the `simd_*`
+    /// built-in functions work on all at once.
+    #[serde(default)]
+    pub simd: bool,
+    /// `#[must_use]`, with its reason (empty when none is given).
+    #[serde(default)]
+    pub must_use: Option<String>,
 }
 
 impl AdtDef {
+    /// The type of the lanes of a `#[simd]` struct.
+    pub fn simd_lane(&self) -> Option<&Ty> {
+        if !self.simd {
+            return None;
+        }
+        self.struct_fields().first().map(|f| &f.ty)
+    }
+
     pub fn is_enum(&self) -> bool {
         matches!(self.kind, AdtKind::Enum(_))
     }
@@ -264,6 +279,18 @@ pub fn is_core_package(path: &str) -> bool {
     path == CORE || path.starts_with("core/")
 }
 
+/// Where the packages of a project's examples are: `examples/<name>`, and the packages under
+/// a directory example (`examples/<name>/store`).
+pub const EXAMPLES: &str = "examples";
+
+/// The package an example's own paths start from, for a package of an example:
+/// `examples/inventory` for `examples/inventory` and `examples/inventory/store`.
+pub fn example_root(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(EXAMPLES)?.strip_prefix('/')?;
+    let name = rest.split('/').next().filter(|n| !n.is_empty())?;
+    Some(&path[..EXAMPLES.len() + 1 + name.len()])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FnSig {
     pub id: DefId,
@@ -296,6 +323,19 @@ pub struct FnSig {
     /// Marked `#[track_caller]`: calls pass the place they are written at as a hidden last
     /// argument.
     pub track_caller: bool,
+    /// `#[must_use]`, with its reason (empty when none is given): leaving the result of a
+    /// call unused is warned about.
+    #[serde(default)]
+    pub must_use: Option<String>,
+    /// `#[inline]` or `#[inline(never)]`.
+    #[serde(default)]
+    pub inline: Option<crate::item_tree::Inline>,
+    /// `#[cold]`: the function is seldom called.
+    #[serde(default)]
+    pub cold: bool,
+    /// `#[optimize(..)]`.
+    #[serde(default)]
+    pub optimize: Option<crate::item_tree::Optimize>,
     pub package: String,
     /// How many of `generics` belong to what the function is written in: the type parameters
     /// of the impl, or `Self` and the type parameters of the trait.
@@ -482,6 +522,17 @@ pub struct ConstSig {
     pub aggregate: Option<crate::consteval::ConstVal>,
 }
 
+/// `type Name<T> = Type;`: what the alias stands for, with its own type parameters as
+/// `Ty::Param`s, which a use of it replaces by the arguments it gives.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AliasSig {
+    pub id: DefId,
+    pub name: String,
+    pub generics: Vec<String>,
+    pub ty: Ty,
+    pub is_pub: bool,
+}
+
 /// What a `use` declaration brought into a file. A name may denote a package, or a type
 /// and/or value from another package.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -508,6 +559,8 @@ pub struct PackageScope {
     pub fns: BTreeMap<DefId, FnSig>,
     pub consts: BTreeMap<DefId, ConstSig>,
     pub statics: BTreeMap<DefId, StaticSig>,
+    /// The type aliases of the package.
+    pub aliases: BTreeMap<DefId, AliasSig>,
     pub methods: BTreeMap<DefId, BTreeMap<String, DefId>>,
     /// Methods `core` defines on built-in types, by type name (`str`, `char`, `i32`, ...).
     pub prim_methods: BTreeMap<String, BTreeMap<String, DefId>>,
@@ -519,10 +572,16 @@ pub struct PackageScope {
     /// Where each impl of a trait starts and its type ends, for messages about it.
     pub impl_spans: BTreeMap<ImplId, Span>,
     pub def_info: BTreeMap<DefId, DefInfo>,
+    /// The `#[deprecated]` definitions, with their notes (empty when none is given).
+    #[serde(default)]
+    pub deprecated: BTreeMap<DefId, String>,
     /// The index of each definition's `DefId`, by its position in its file's item tree.
     pub def_keys: BTreeMap<FileId, Vec<u32>>,
     /// The files that hold tests only (`*_test.ebe`): nothing in them is part of a program.
     pub test_files: BTreeSet<FileId>,
+    /// The features of the package's manifest, and which of them the build turned on: what
+    /// `#[cfg(feature = "..")]` in its files sees.
+    pub features: crate::cfg::Features,
     pub diagnostics: Vec<(FileId, Diagnostic)>,
     /// Hash of everything other code can observe. Body edits never change it.
     pub interface_hash: [u8; 32],

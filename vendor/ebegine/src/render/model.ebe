@@ -1,0 +1,910 @@
+//! Models from glTF files: meshes with their materials and a skeleton.
+
+use core::math3d::{Aabb3, Mat4, Transform, Vec2, Vec3, Vec4};
+use ebegine::anim::BoneAliasMap;
+use ebegine::assets::{Source, image_from_ktx2, is_ktx2, texture_from_ktx2};
+use ebegine::gpu;
+use ebegine::gpu::{Address, Cull, Filter, Gpu, Sampler, SamplerDesc, Texture, TextureView};
+use gfx_core::{Color, Image};
+use gltf;
+use gltf::Document;
+use ebegine::files;
+use ebegine::kit::LoadTimer;
+
+/// A bone of a model's skeleton.
+pub struct Bone {
+    /// Its node's name.
+    pub name: String,
+    /// The bone it hangs from, -1 for a root.
+    pub parent: i32,
+    /// The glTF node it is.
+    pub node: usize,
+}
+
+/// A model from a glTF file on the GPU:
+///
+/// - one mesh for each triangle primitive of each node with a mesh, in the order of the
+///   nodes, its vertices placed by its node's transform in the file (a skinned one too);
+/// - [Model::mesh_material] the glTF material's index plus one, 0 being a default
+///   material; the materials are of the built-in kinds `pbr` and `unlit`
+///   (`KHR_materials_unlit`), cut out, see-through or two-sided as the file says;
+/// - the bones the joints of the first skin, in its order, each hanging from the nearest
+///   joint above it, their bind pose the inverse of the inverse bind matrices; and the same
+///   as a [Skeleton] ([Model::skeleton]) for poses and clips.
+///
+/// ```ebe no_run
+/// # use core::math3d::{Mat4, Vec3};
+/// # use ebegine::anim::Animator;
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::assets::Source;
+/// # use ebegine::shader::Library;
+/// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let mut library = Library::new();
+/// # let renderer = Renderer::new(app.gpu(), &mut library)?;
+/// # let assets = Source::resources();
+/// # let mut list = DrawList::new();
+/// # let (at, dt) = (Vec3::new(0.0, 0.0, -4.0), 1.0 / 60.0);
+/// let rider = Model::from_glb(app.gpu(), &renderer, "rider", assets.bytes("rider.glb")?.as_slice())?;
+/// let mut animator = Animator::new(rider.clips());
+/// let mut pose = rider.pose();
+/// // each frame
+/// animator.update(dt);
+/// animator.sample(&mut pose);
+/// rider.draw_posed(&mut list, Mat4::from_translation(at), &pose);
+/// ```
+pub struct Model {
+    /// Its meshes.
+    pub meshes: Vec<Mesh>,
+    /// What each mesh's vertices were, for code that reads them.
+    pub mesh_data: Vec<MeshBuilder>,
+    /// The material of each mesh: the glTF material's index plus one, 0 for none.
+    pub mesh_material: Vec<usize>,
+    /// The node each mesh comes from.
+    pub mesh_node: Vec<usize>,
+    /// How much of each of its morph targets each mesh takes where nothing animates them:
+    /// the file's weights of its mesh ([Model::weights_at] gives an animation's).
+    pub mesh_weights: Vec<Vec<f32>>,
+    /// The levels of detail of each mesh, where [Model::make_lods] made them: what
+    /// [Model::draw] draws a mesh that is not bent with.
+    pub mesh_lods: Vec<Option<MeshLods>>,
+    /// The materials: a default one, then the file's.
+    pub materials: Vec<Material>,
+    /// What each material was made from: change a copy of one and make it with
+    /// [Renderer::material] for a material like the file's but for a colour or a queue.
+    pub material_descs: Vec<MaterialDesc>,
+    /// The textures the materials read.
+    pub textures: Vec<Texture>,
+    /// The skeleton.
+    pub bones: Vec<Bone>,
+    /// Where each bone is as modelled, in the model's space.
+    pub bind_pose: Vec<Transform>,
+    /// The skeleton of the first skin, which its poses and clips are of; no bones when the
+    /// file has no skin.
+    pub skeleton: Skeleton,
+    /// A transform before the one each draw gives.
+    pub transform: Mat4,
+    /// The box around its vertices, in its own space.
+    pub bounds: Aabb3,
+    /// The file, for its nodes and animations.
+    pub document: Document,
+}
+
+impl Model {
+    /// The model in a `.glb` file's bytes. `label` names its meshes and textures in error
+    /// messages and GPU debuggers.
+    pub fn from_glb(gpu: &Gpu, renderer: &Renderer, label: str, bytes: [u8]) -> Result<Model, String> {
+        let timer = LoadTimer::start();
+        let document = Document::from_glb(bytes)?;
+        timer.done("glb parse", label);
+        Ok(Model::from_document(gpu, renderer, label, document))
+    }
+
+    /// The model in the file at `path`: a `.glb`, or a `.gltf` whose buffer and images are
+    /// files beside it. `label` names its meshes and textures.
+    pub fn open(gpu: &Gpu, renderer: &Renderer, label: str, path: str) -> Result<Model, String> {
+        if !path.to_lower().ends_with(".gltf") {
+            let bytes = files::read(path).map_err(|e| format("{}: {}", path, e))?;
+            return Model::from_glb(gpu, renderer, label, bytes.as_slice());
+        }
+        let text = files::read_text(path).map_err(|e| format("{}: {}", path, e))?;
+        let folder = match path.rfind('/') {
+            Some(at) => String::from(path[0..at + 1]),
+            None => String::new(),
+        };
+        let document = Document::from_gltf(text.as_str(), |uri: str| -> Result<Vec<u8>, String> {
+            let file = format("{}{}", folder, uri);
+            files::read(file.as_str()).map_err(|e| format("{}: {}", file, e))
+        })?;
+        Ok(Model::from_document(gpu, renderer, label, document))
+    }
+
+    /// Loads a model and its companion files from an asset source, including mounted paks.
+    pub fn from_source(gpu: &Gpu, renderer: &Renderer, source: &Source, label: str, path: str) -> Result<Model, String> {
+        let document = source.gltf(path).map_err(|why| String::from(why.message()))?;
+        Ok(Model::from_document(gpu, renderer, label, document))
+    }
+
+    /// Loads external clips for this model's skeleton. Pass aliases to transfer rest-pose
+    /// deltas, or leave them out to copy tracks by exact bone name.
+    pub fn load_clips_from_glb(&self, bytes: [u8], aliases: Option<&BoneAliasMap>) -> Result<Vec<Clip>, String> {
+        let document = Document::from_glb(bytes)?;
+        let mut source = Skeleton::from_gltf_nodes(&document);
+        let mut best = 0;
+        for i in 0..document.skins.len() {
+            let candidate = Skeleton::from_gltf(&document, i);
+            let mut count = 0;
+            for b in 0..candidate.len() {
+                let name = candidate.name(b);
+                let found = match aliases {
+                    Some(map) => map.find(&self.skeleton, name),
+                    None => self.skeleton.find(name),
+                };
+                if found.is_some() {
+                    count += 1;
+                }
+            }
+            if count > best {
+                best = count;
+                source = candidate;
+            }
+        }
+        let mut clips = Vec::new();
+        for clip in Clip::all_from_gltf(&document, &source).iter() {
+            clips.push(match aliases {
+                Some(map) => clip.retarget_humanoid(&source, &self.skeleton, map),
+                None => clip.retarget(&self.skeleton),
+            });
+        }
+        Ok(clips)
+    }
+
+    /// The model `document` describes; its images are decoded and uploaded. An image that
+    /// cannot be decoded is left out, and what would read it is white.
+    pub fn from_document(gpu: &Gpu, renderer: &Renderer, label: str, document: Document) -> Model {
+        let timer = LoadTimer::start();
+        let (material_descs, textures, bumped) = load_materials(gpu, renderer, label, &document);
+        timer.done("model textures", label);
+        let mut materials: Vec<Material> = Vec::with_capacity(material_descs.len());
+        for desc in material_descs.iter() {
+            materials.push(renderer.material(gpu, desc));
+        }
+        let mut meshes: Vec<Mesh> = Vec::new();
+        let mut mesh_data: Vec<MeshBuilder> = Vec::new();
+        let mut mesh_material: Vec<usize> = Vec::new();
+        let mut mesh_node: Vec<usize> = Vec::new();
+        let mut mesh_weights: Vec<Vec<f32>> = Vec::new();
+        let mut bounds: Option<Aabb3> = None;
+        for n in 0..document.nodes.len() {
+            let Some(m) = document.nodes[n].mesh else { continue };
+            if m >= document.meshes.len() {
+                continue;
+            }
+            let world = document.world(n);
+            let normal_matrix = world.inverse().transpose();
+            for prim in document.meshes[m].primitives.iter() {
+                if prim.mode != 4 || prim.positions.is_empty() {
+                    continue;
+                }
+                let material = match prim.material {
+                    Some(i) if i + 1 < materials.len() => i + 1,
+                    _ => 0,
+                };
+                let mut b = primitive_builder(prim, world, normal_matrix);
+                // a normal map needs tangents
+                if bumped[material] && b.tangents.is_empty() {
+                    b.use_tangents = true;
+                }
+                if let Some(bb) = b.bounds() {
+                    bounds = Some(match bounds {
+                        Some(all) => all.union(bb),
+                        None => bb,
+                    });
+                }
+                meshes.push(b.build(gpu, label));
+                mesh_data.push(b);
+                mesh_material.push(material);
+                mesh_node.push(n);
+                let mut weights: Vec<f32> = Vec::new();
+                weights.extend_from_slice(document.meshes[m].weights.as_slice());
+                mesh_weights.push(weights);
+            }
+        }
+        let mut bones: Vec<Bone> = Vec::new();
+        let mut bind_pose: Vec<Transform> = Vec::new();
+        if document.skins.len() > 0 {
+            let skin = &document.skins[0];
+            for j in 0..skin.joints.len() {
+                let node = skin.joints[j];
+                // the nearest joint above it
+                let mut parent = -1i32;
+                let mut up = document.nodes[node].parent;
+                while let Some(p) = up {
+                    if let Some(k) = skin.joints.iter().position(|q| *q == p) {
+                        parent = k as i32;
+                        break;
+                    }
+                    up = document.nodes[p].parent;
+                }
+                bones.push(Bone { name: document.nodes[node].name.clone(), parent, node });
+                let bind = if j < skin.inverse_bind.len() { skin.inverse_bind[j].inverse() } else { document.world(node) };
+                bind_pose.push(Transform::from_matrix(bind));
+            }
+        }
+        timer.done("model", label);
+        Model {
+            meshes,
+            mesh_data,
+            mesh_material,
+            mesh_node,
+            mesh_weights,
+            mesh_lods: Vec::new(),
+            materials,
+            material_descs,
+            textures,
+            bones,
+            bind_pose,
+            skeleton: Skeleton::from_gltf(&document, 0),
+            transform: Mat4::IDENTITY,
+            bounds: bounds.unwrap_or(Aabb3::new(Vec3::ZERO, Vec3::ZERO)),
+            document,
+        }
+    }
+
+    /// Makes levels of detail of each mesh that bones and morph targets do not move, as
+    /// `desc` asks ([MeshLods]), of the same vertices: from then on [Model::draw] and the
+    /// draws like it draw each such mesh at the level each view chooses. Says how many
+    /// meshes have more than one level.
+    pub fn make_lods(&mut self, gpu: &Gpu, desc: &LodDesc) -> usize {
+        self.mesh_lods.clear();
+        let mut made = 0;
+        for mesh in 0..self.meshes.len() {
+            let built = &self.meshes[mesh];
+            if built.is_skinned() || built.morph_targets() > 0 {
+                self.mesh_lods.push(None);
+                continue;
+            }
+            let lods = MeshLods::of_mesh(gpu, "lods", built, &self.mesh_data[mesh], desc);
+            if lods.len() > 1 {
+                made += 1;
+                self.mesh_lods.push(Some(lods));
+            } else {
+                self.mesh_lods.push(None);
+            }
+        }
+        made
+    }
+
+    /// How many meshes it has.
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// The rest pose of its skeleton, to play clips into.
+    pub fn pose(&self) -> Pose {
+        Pose::new(&self.skeleton)
+    }
+
+    /// The clips of its file, one for each animation, for its skeleton.
+    pub fn clips(&self) -> Vec<Clip> {
+        Clip::all_from_gltf(&self.document, &self.skeleton)
+    }
+
+    /// Takes `pose`, a pose of its skeleton, as a skin of `list`, to draw its meshes bent by
+    /// it ([Model::draw_skinned], [Model::draw_parts]). On the Baseline tier a skeleton of
+    /// more than [MAX_BONES] bones is cut short.
+    pub fn skin(&self, pose: &Pose, list: &mut DrawList) -> Skin {
+        list.skin(pose.matrices(&self.skeleton).as_slice())
+    }
+
+    /// How its skin's joints are bent by the bones of `skeleton` with the same names: a part
+    /// modelled apart from a body (a helmet, boots) put on it.
+    pub fn binding(&self, skeleton: &Skeleton) -> SkinBinding {
+        SkinBinding::new(&self.skeleton, skeleton)
+    }
+
+    /// Takes `pose`, a pose of another skeleton that `binding` ([Model::binding]) binds this
+    /// model's skin to, as a skin of `list`.
+    pub fn skin_bound(&self, pose: &Pose, binding: &SkinBinding, list: &mut DrawList) -> Skin {
+        list.skin(pose.matrices_for(binding).as_slice())
+    }
+
+    /// Draws every mesh with its own material, bent by `pose` of another skeleton through
+    /// `binding`: a part on a body.
+    pub fn draw_bound(&self, list: &mut DrawList, world: Mat4, pose: &Pose, binding: &SkinBinding) {
+        let skin = self.skin_bound(pose, binding, list);
+        self.draw_with(list, self.materials.as_slice(), world, None, Some(skin));
+    }
+
+    /// How many bones its skeleton has.
+    pub fn bone_count(&self) -> usize {
+        self.bones.len()
+    }
+
+    /// The index of the bone named `name`.
+    pub fn find_bone(&self, name: str) -> Option<usize> {
+        self.bones.iter().position(|b| b.name.as_str() == name)
+    }
+
+    /// Whether any of its meshes has bone weights, so that a pose bends it.
+    pub fn is_skinned(&self) -> bool {
+        for mesh in self.meshes.iter() {
+            if mesh.is_skinned() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The model's materials again, each with the light baked for the model
+    /// ([MaterialDesc::with_lightmap]), which its meshes' second texture coordinates
+    /// (`TEXCOORD_1` of the file) are laid out for: to draw it with by
+    /// [Model::draw_with]. Tell the renderer of them ([Renderer::want]) and call
+    /// [Renderer::prepare] before the first frame that draws them.
+    pub fn lightmapped(&self, gpu: &Gpu, renderer: &Renderer, view: &TextureView, sampler: &Sampler) -> Vec<Material> {
+        let mut all: Vec<Material> = Vec::with_capacity(self.material_descs.len());
+        for desc in self.material_descs.iter() {
+            all.push(renderer.material(gpu, &desc.clone().with_lightmap(view, sampler)));
+        }
+        all
+    }
+
+    /// Draws every mesh with its own material as it was modelled, placed by `world` after
+    /// the model's own transform.
+    pub fn draw(&self, list: &mut DrawList, world: Mat4) {
+        self.draw_with(list, self.materials.as_slice(), world, None, None);
+    }
+
+    /// Draws every mesh with its own material, bent by `pose`: a character. One skin is
+    /// taken in `list` for it; to draw one pose more than once (several meshes apart, or
+    /// again for a reflection) take the skin with [Model::skin] and use
+    /// [Model::draw_skinned].
+    pub fn draw_posed(&self, list: &mut DrawList, world: Mat4, pose: &Pose) {
+        let skin = self.skin(pose, list);
+        self.draw_with(list, self.materials.as_slice(), world, None, Some(skin));
+    }
+
+    /// Draws every mesh with its own material, bent by `skin`.
+    pub fn draw_skinned(&self, list: &mut DrawList, world: Mat4, skin: Skin) {
+        self.draw_with(list, self.materials.as_slice(), world, None, Some(skin));
+    }
+
+    /// Draws the model with a linear-light tint multiplied into each mesh.
+    pub fn draw_tinted(&self, list: &mut DrawList, world: Mat4, tint: Vec4) {
+        self.draw_with_instance(list, self.materials.as_slice(), Instance::new(world).with_tint(tint), None, None);
+    }
+
+    /// Draws a posed model with a linear-light tint.
+    pub fn draw_posed_tinted(&self, list: &mut DrawList, world: Mat4, pose: &Pose, tint: Vec4) {
+        let skin = self.skin(pose, list);
+        self.draw_with_instance(list, self.materials.as_slice(), Instance::new(world).with_tint(tint), None, Some(skin));
+    }
+
+    /// Draws static copies of the model, batching each mesh. Morph meshes use their default
+    /// weights, and supplied instance tints, keys and custom data are preserved.
+    pub fn draw_instances(&self, list: &mut DrawList, instances: [Instance]) {
+        if self.materials.is_empty() || instances.is_empty() {
+            return;
+        }
+        let mut placed = Vec::with_capacity(instances.len());
+        for instance in instances.iter() {
+            placed.push(Instance { world: instance.world * self.transform, ..*instance });
+        }
+        for i in 0..self.meshes.len() {
+            let mesh = &self.meshes[i];
+            let material = &self.materials[self.mesh_material[i].min(self.materials.len() - 1)];
+            if mesh.morph_targets() > 0 {
+                for instance in placed.iter() {
+                    list.draw_morphed_instance(mesh, material, *instance, None, self.mesh_weights[i].as_slice());
+                }
+            } else if let Some(Some(lods)) = self.mesh_lods.get(i) {
+                list.draw_lods_instances(lods, material, placed.as_slice());
+            } else {
+                list.draw_instances(mesh, material, placed.as_slice());
+            }
+        }
+    }
+
+    /// The posed bone's world transform, including the model's own transform.
+    pub fn bone_world(&self, world: Mat4, pose: &Pose, bone: usize) -> Mat4 {
+        world * self.transform * pose.bone_matrix(bone)
+    }
+
+    /// Draws the meshes `meshes` only, bent by `skin` when there is one: one model drawn
+    /// as several characters, each with its own pose and some of the meshes.
+    pub fn draw_parts(&self, list: &mut DrawList, world: Mat4, meshes: [usize], skin: Option<Skin>) {
+        self.draw_with(list, self.materials.as_slice(), world, Some(meshes), skin);
+    }
+
+    /// Draws with `materials` in place of the model's own, each mesh with the one its
+    /// material index picks (the last for an index past them): all the meshes, or `meshes`
+    /// only; bent by `skin` when there is one.
+    pub fn draw_with(&self, list: &mut DrawList, materials: [Material], world: Mat4, meshes: Option<[usize]>, skin: Option<Skin>) {
+        self.draw_with_instance(list, materials, Instance::new(world), meshes, skin);
+    }
+
+    /// Draws with replacement materials and an instance's custom data.
+    pub fn draw_with_instance(&self, list: &mut DrawList, materials: [Material], instance: Instance, meshes: Option<[usize]>, skin: Option<Skin>) {
+        if materials.len() == 0 {
+            return;
+        }
+        let place = Instance { world: instance.world * self.transform, ..instance };
+        match meshes {
+            Some(some) => {
+                for k in some.iter() {
+                    if *k < self.meshes.len() {
+                        self.draw_mesh(list, materials, place, *k, skin);
+                    }
+                }
+            }
+            None => {
+                for i in 0..self.meshes.len() {
+                    self.draw_mesh(list, materials, place, i, skin);
+                }
+            }
+        }
+    }
+
+    /// How much of each of its morph targets each mesh takes `seconds` into the animation
+    /// `animation` of its file, blended between keys (cubic keys as straight lines): the
+    /// mesh's own weights ([Model::mesh_weights]) where the animation does not move them.
+    pub fn weights_at(&self, animation: usize, seconds: f32) -> Vec<Vec<f32>> {
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(self.mesh_weights.len());
+        for weights in self.mesh_weights.iter() {
+            let mut copy: Vec<f32> = Vec::with_capacity(weights.len());
+            copy.extend_from_slice(weights.as_slice());
+            out.push(copy);
+        }
+        if animation >= self.document.animations.len() {
+            return out;
+        }
+        for c in self.document.animations[animation].channels.iter() {
+            let weighs = match c.path {
+                gltf::Path::Weights => true,
+                _ => false,
+            };
+            let n = c.times.len();
+            if !weighs || n == 0 || c.weights.len() < n {
+                continue;
+            }
+            let per = c.weights.len() / n;
+            // the keys before and after, and how far between them
+            let mut k = 0;
+            while k + 1 < n && c.times[k + 1] < seconds {
+                k += 1;
+            }
+            let after = if seconds <= c.times[0] { 0 } else { (k + 1).min(n - 1) };
+            let before = if seconds <= c.times[0] { 0 } else { k };
+            let span = c.times[after] - c.times[before];
+            let f = if c.step || span <= 0.000001 { 0.0 } else { ((seconds - c.times[before]) / span).clamp(0.0, 1.0) };
+            for mesh in 0..self.meshes.len() {
+                if self.mesh_node[mesh] != c.node {
+                    continue;
+                }
+                let mut weights: Vec<f32> = Vec::with_capacity(per);
+                for i in 0..per {
+                    let (a, b) = (c.weights[before * per + i], c.weights[after * per + i]);
+                    weights.push(a + (b - a) * f);
+                }
+                out[mesh] = weights;
+            }
+        }
+        out
+    }
+
+    /// Draws every mesh with its own material, those with morph targets moved by
+    /// `weights` (one list a mesh, as [Model::weights_at] gives), bent by `skin` when there
+    /// is one.
+    pub fn draw_weighted(&self, list: &mut DrawList, world: Mat4, weights: [Vec<f32>], skin: Option<Skin>) {
+        if self.materials.len() == 0 {
+            return;
+        }
+        let place = world * self.transform;
+        for mesh in 0..self.meshes.len() {
+            if self.meshes[mesh].morph_targets() > 0 && mesh < weights.len() {
+                let material = &self.materials[self.mesh_material[mesh].min(self.materials.len() - 1)];
+                list.draw_morphed_skinned(&self.meshes[mesh], material, place, skin, weights[mesh].as_slice());
+            } else {
+                self.draw_mesh(list, self.materials.as_slice(), Instance::new(place), mesh, skin);
+            }
+        }
+    }
+
+    fn draw_mesh(&self, list: &mut DrawList, materials: [Material], place: Instance, mesh: usize, skin: Option<Skin>) {
+        let material = &materials[self.mesh_material[mesh].min(materials.len() - 1)];
+        if self.meshes[mesh].morph_targets() > 0 {
+            list.draw_morphed_instance(&self.meshes[mesh], material, place, skin, self.mesh_weights[mesh].as_slice());
+            return;
+        }
+        if let Some(skin) = skin {
+            list.draw_skinned_instance(&self.meshes[mesh], material, place, skin);
+            return;
+        }
+        if mesh < self.mesh_lods.len() {
+            if let Some(lods) = &self.mesh_lods[mesh] {
+                list.draw_lods_instances(lods, material, [place].as_slice());
+                return;
+            }
+        }
+        list.draw_instance(&self.meshes[mesh], material, place);
+    }
+}
+
+/// A primitive's vertices, placed by `world`.
+fn primitive_builder(prim: &gltf::Primitive, world: Mat4, normal_matrix: Mat4) -> MeshBuilder {
+    let n = prim.positions.len();
+    let mut b = MeshBuilder::new();
+    let colored = prim.colors.len() == n;
+    for i in 0..n {
+        let p = world.transform_point3(prim.positions[i]);
+        let nm = if i < prim.normals.len() { normal_matrix.transform_vector3(prim.normals[i]).normalize_or_zero() } else { Vec3::Y };
+        let uv = if i < prim.uvs.len() { prim.uvs[i] } else { Vec2::ZERO };
+        b.positions.push(p);
+        b.normals.push(nm);
+        b.uvs.push(uv);
+        // the file's colours are light; a vertex keeps the bytes of a picture
+        b.colors.push(if colored { Color::from_linear(Vec3::new(prim.colors[i].x, prim.colors[i].y, prim.colors[i].z), prim.colors[i].w) } else { Color::white() });
+    }
+    if prim.uvs1.len() == n {
+        b.uvs1.extend_from_slice(prim.uvs1.as_slice());
+    }
+    if prim.tangents.len() == n {
+        for t in prim.tangents.iter() {
+            let d = world.transform_vector3(Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
+            b.tangents.push(Vec4::new(d.x, d.y, d.z, t.w));
+        }
+    }
+    if prim.joints.len() == n && prim.weights.len() == n {
+        b.joints.extend_from_slice(prim.joints.as_slice());
+        b.weights.extend_from_slice(prim.weights.as_slice());
+    }
+    if prim.indices.is_empty() {
+        for i in 0..n {
+            b.indices.push(i as u32);
+        }
+    } else {
+        b.indices.extend_from_slice(prim.indices.as_slice());
+    }
+    if prim.normals.len() != n {
+        b.compute_normals();
+    }
+    // the shapes it is moved towards, placed as its vertices are
+    for target in prim.targets.iter() {
+        let mut positions: Vec<Vec3> = Vec::with_capacity(target.positions.len());
+        for p in target.positions.iter() {
+            positions.push(world.transform_vector3(*p));
+        }
+        let mut normals: Vec<Vec3> = Vec::with_capacity(target.normals.len());
+        for q in target.normals.iter() {
+            normals.push(normal_matrix.transform_vector3(*q));
+        }
+        b.morph_target(positions.as_slice(), normals.as_slice());
+    }
+    b
+}
+
+// the textures of a file as they are uploaded: each once, with the sampler it asks for
+struct Uploads {
+    // the GPU texture of each glTF texture, once made
+    made: Vec<Option<Texture>>,
+    all: Vec<Texture>,
+    // by wrapping (clamped, repeating, mirrored) and filter (blended, nearest)
+    samplers: Vec<Option<Sampler>>,
+    // the images of textures decoded to be packed into others, once each
+    decoded: Vec<Option<Image>>,
+    // the textures packed of the channels of others, by what they were packed of
+    packed: Vec<(String, Texture)>,
+}
+
+/// What the document's materials are made from, after a default one, the textures they
+/// read, and whether each has a normal map: the factors, the five maps (base colour and
+/// emission as sRGB textures, the rest as data), the alpha mode, two-sidedness and
+/// `KHR_materials_unlit`.
+fn load_materials(gpu: &Gpu, renderer: &Renderer, label: str, doc: &Document) -> (Vec<MaterialDesc>, Vec<Texture>, Vec<bool>) {
+    let mut uploads = Uploads { made: Vec::new(), all: Vec::new(), samplers: Vec::new(), decoded: Vec::new(), packed: Vec::new() };
+    for _ in 0..doc.textures.len() {
+        uploads.made.push(None);
+        uploads.decoded.push(None);
+    }
+    for _ in 0..6 {
+        uploads.samplers.push(None);
+    }
+    let mut out: Vec<MaterialDesc> = Vec::with_capacity(doc.materials.len() + 1);
+    let mut bumped: Vec<bool> = Vec::with_capacity(doc.materials.len() + 1);
+    let plain = Pbr::new(Color::white()).params();
+    out.push(MaterialDesc::new(renderer.pbr()).with_params(gpu::bytes_of(plain.as_slice())));
+    bumped.push(false);
+    for m in doc.materials.iter() {
+        let mut color = m.base_color;
+        let queue = match m.alpha_mode {
+            gltf::AlphaMode::Mask => {
+                // the cut is at a half: the alpha is scaled so that the file's cut-off lands there
+                color.w = color.w * 0.5 / m.alpha_cutoff.clamp(0.01, 1.0);
+                Queue::Masked
+            }
+            gltf::AlphaMode::Blend => Queue::Transparent,
+            _ => Queue::Opaque,
+        };
+        let (scale, offset) = match m.base_color_texture {
+            Some(r) => (r.scale, r.offset),
+            None => (Vec2::ONE, Vec2::ZERO),
+        };
+        let mut desc = if m.unlit {
+            MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params_uv(color, scale, offset).as_slice()))
+        } else {
+            let mut emissive = m.emissive;
+            // a picture of light with no factor beside it is shown as it is
+            if m.emissive_texture.is_some() && emissive == Vec3::ZERO {
+                emissive = Vec3::ONE;
+            }
+            let values = Pbr {
+                color,
+                emissive,
+                metallic: m.metallic.clamp(0.0, 1.0),
+                roughness: m.roughness.clamp(0.0, 1.0),
+                normal_scale: if m.normal_texture.is_some() { m.normal_scale } else { 0.0 },
+                occlusion: if m.occlusion_texture.is_some() { m.occlusion_strength } else { 0.0 },
+                uv_scale: scale,
+                uv_offset: offset,
+                parallax: 0.0,
+                relief_shadows: false,
+            };
+            match (m.layered, renderer.layered()) {
+                (true, Some(kind)) => MaterialDesc::new(kind).with_params(gpu::bytes_of(layered_of(m, values).params().as_slice())),
+                _ => MaterialDesc::new(renderer.pbr()).with_params(gpu::bytes_of(values.params().as_slice())),
+            }
+        };
+        let layers = m.layered && !m.unlit && renderer.layered().is_some();
+        desc = desc.with_queue(queue);
+        // what light passes through shows what is behind it, which is drawn first
+        if layers && m.transmission > 0.0 {
+            desc = desc.with_refraction();
+        }
+        if m.double_sided {
+            desc = desc.with_cull(Cull::None);
+        }
+        desc = with_map(desc, 0, gpu, label, doc, m.base_color_texture, true, &mut uploads);
+        let mut bump = false;
+        if layers {
+            // occlusion, roughness and metalness in one: the file's own when they are one
+            // already, or when there is no occlusion to read
+            let same = match (m.occlusion_texture, m.metallic_roughness_texture) {
+                (Some(o), Some(r)) => o.texture == r.texture,
+                (None, _) => true,
+                _ => false,
+            };
+            // and the thickness, in alpha
+            if same && m.thickness_texture.is_none() {
+                desc = with_map(desc, 1, gpu, label, doc, m.metallic_roughness_texture, false, &mut uploads);
+            } else {
+                desc = with_packed(desc, 1, gpu, label, doc, [(m.occlusion_texture, 0), (m.metallic_roughness_texture, 1), (m.metallic_roughness_texture, 2), (m.thickness_texture, 1)], false, &mut uploads);
+            }
+            let before = desc.textures.len();
+            desc = with_map(desc, 2, gpu, label, doc, m.normal_texture, false, &mut uploads);
+            bump = desc.textures.len() > before && m.normal_scale != 0.0;
+            // the light given off, and how much passes through in alpha
+            if m.transmission_texture.is_some() {
+                desc = with_packed(desc, 3, gpu, label, doc, [(m.emissive_texture, 0), (m.emissive_texture, 1), (m.emissive_texture, 2), (m.transmission_texture, 0)], true, &mut uploads);
+            } else {
+                desc = with_map(desc, 3, gpu, label, doc, m.emissive_texture, true, &mut uploads);
+            }
+            // the clear coat, its roughness, the sheen's roughness and how much dielectrics
+            // mirror, in one
+            desc = with_packed(desc, 4, gpu, label, doc, [(m.clearcoat_texture, 0), (m.clearcoat_roughness_texture, 1), (m.sheen_roughness_texture, 3), (m.specular_texture, 3)], false, &mut uploads);
+            if m.anisotropy_texture.is_some() {
+                desc = with_map(desc, 5, gpu, label, doc, m.anisotropy_texture, false, &mut uploads);
+            } else {
+                desc = with_map(desc, 5, gpu, label, doc, m.sheen_color_texture, true, &mut uploads);
+            }
+        } else if !m.unlit {
+            desc = with_map(desc, 1, gpu, label, doc, m.metallic_roughness_texture, false, &mut uploads);
+            let before = desc.textures.len();
+            desc = with_map(desc, 2, gpu, label, doc, m.normal_texture, false, &mut uploads);
+            bump = desc.textures.len() > before && m.normal_scale != 0.0;
+            desc = with_map(desc, 3, gpu, label, doc, m.occlusion_texture, false, &mut uploads);
+            desc = with_map(desc, 4, gpu, label, doc, m.emissive_texture, true, &mut uploads);
+        }
+        out.push(desc);
+        bumped.push(bump);
+    }
+    let Uploads { all, .. } = uploads;
+    (out, all, bumped)
+}
+
+/// The values of the kind `layered` of a material with layers, over `pbr`: its clear coat,
+/// sheen, anisotropy, specular and index of refraction, and the turn of its base colour's
+/// texture coordinates and their set, which every texture of it is read with.
+fn layered_of(m: &gltf::Material, pbr: Pbr) -> Layered {
+    let lobe = if m.anisotropy_texture.is_some() {
+        Lobe::Stretch
+    } else if m.sheen_color_texture.is_some() {
+        Lobe::SheenColor
+    } else {
+        Lobe::Nothing
+    };
+    let (turn, second) = match m.base_color_texture {
+        Some(r) => (r.rotation, r.uv_set == 1),
+        None => (0.0, false),
+    };
+    Layered {
+        pbr,
+        uv_turn: turn,
+        second_uv: second,
+        clearcoat: m.clearcoat.clamp(0.0, 1.0),
+        clearcoat_roughness: m.clearcoat_roughness.clamp(0.0, 1.0),
+        sheen: m.sheen_color,
+        sheen_roughness: m.sheen_roughness.clamp(0.0, 1.0),
+        anisotropy: m.anisotropy.clamp(-1.0, 1.0),
+        anisotropy_turn: m.anisotropy_rotation,
+        specular: m.specular.max(0.0) * 0.5,
+        specular_color: m.specular_color,
+        ior: if m.ior >= 1.0 { m.ior } else { 1.5 },
+        lobe,
+        transmission: m.transmission.clamp(0.0, 1.0),
+        thickness: m.thickness.max(0.0),
+        attenuation_color: m.attenuation_color,
+        attenuation_distance: m.attenuation_distance.max(0.0),
+        diffuse_transmission: m.diffuse_transmission.clamp(0.0, 1.0),
+        diffuse_transmission_color: m.diffuse_transmission_color,
+        subsurface: 0.0,
+        subsurface_color: Vec3::ONE,
+    }
+}
+
+// Decodes the image of the glTF texture `texture` into the uploads, once.
+fn decode_into(doc: &Document, texture: usize, uploads: &mut Uploads) {
+    if texture >= uploads.decoded.len() || uploads.decoded[texture].is_some() {
+        return;
+    }
+    let Some(image) = doc.texture_image(texture) else { return };
+    let decoded = if is_ktx2(image.bytes.as_slice()) { image_from_ktx2(image.bytes.as_slice()) } else { Image::decode(image.bytes.as_slice()) };
+    if let Ok(i) = decoded {
+        uploads.decoded[texture] = Some(i);
+    }
+}
+
+// The texels of a texture packed of channels of the decoded images of `sources`, and its
+// size: the size of the biggest of them, the others stretched to it.
+fn packed_pixels(sources: [(Option<gltf::TextureRef>, usize); 4], decoded: [Option<Image>]) -> (Vec<u8>, i32, i32) {
+    let (mut width, mut height) = (1i32, 1i32);
+    for (r, _) in sources.iter() {
+        if let Some(r) = r {
+            if let Some(Some(i)) = decoded.get(r.texture) {
+                width = width.max(i.width);
+                height = height.max(i.height);
+            }
+        }
+    }
+    let count = (width * height) as usize;
+    let mut pixels: Vec<u8> = Vec::with_capacity(count * 4);
+    for _ in 0..count * 4 {
+        pixels.push(255);
+    }
+    for k in 0..4 {
+        let Some(r) = sources[k].0 else { continue };
+        let Some(Some(image)) = decoded.get(r.texture) else { continue };
+        let channel = sources[k].1;
+        if image.width == width && image.height == height {
+            for i in 0..count {
+                pixels[i * 4 + k] = image.pixels[i * 4 + channel];
+            }
+        } else {
+            let sized = image.resized(width, height);
+            for i in 0..count {
+                pixels[i * 4 + k] = sized.pixels[i * 4 + channel];
+            }
+        }
+    }
+    (pixels, width, height)
+}
+
+/// `desc` with a texture packed of channels of others as its texture number `slot`: its
+/// red, green, blue and alpha each the channel (0 red to 3 alpha) of the texture named for
+/// it, or 255 where none is; read with the first one's sampler, as stored. Left as it is
+/// when none of them is there.
+fn with_packed(desc: MaterialDesc, slot: usize, gpu: &Gpu, label: str, doc: &Document, sources: [(Option<gltf::TextureRef>, usize); 4], srgb: bool, uploads: &mut Uploads) -> MaterialDesc {
+    let mut first: Option<gltf::TextureRef> = None;
+    let mut key = String::from(if srgb { "srgb " } else { "" });
+    for (r, channel) in sources.iter() {
+        match r {
+            Some(r) => {
+                if first.is_none() {
+                    first = Some(*r);
+                }
+                key.push_str(format("{}.{} ", r.texture, channel).as_str());
+            }
+            None => key.push_str("- "),
+        }
+    }
+    let Some(first) = first else { return desc };
+    let mut found: Option<Texture> = None;
+    for (made, texture) in uploads.packed.iter() {
+        if made.as_str() == key.as_str() {
+            found = Some(texture.clone());
+        }
+    }
+    let texture = match found {
+        Some(texture) => texture,
+        None => {
+            for (r, _) in sources.iter() {
+                if let Some(r) = r {
+                    decode_into(doc, r.texture, uploads);
+                }
+            }
+            let (pixels, width, height) = packed_pixels(sources, uploads.decoded.as_slice());
+            let texture = gpu.texture_from_rgba(label, width as u32, height as u32, pixels.as_slice(), srgb, true);
+            uploads.all.push(texture.clone());
+            uploads.packed.push((key, texture.clone()));
+            texture
+        }
+    };
+    let which = sampler_of(gpu, label, doc, first, uploads);
+    match &uploads.samplers[which] {
+        Some(sampler) => desc.with_texture(slot, texture.view(), sampler),
+        None => desc,
+    }
+}
+
+// Which of the uploads' samplers the texture `r` asks for, made the first time.
+fn sampler_of(gpu: &Gpu, label: str, doc: &Document, r: gltf::TextureRef, uploads: &mut Uploads) -> usize {
+    // 33071 clamps and 33648 mirrors; 9728 is the nearest texel
+    let (mut wrap, mut nearest) = (1, 0);
+    if r.texture < doc.textures.len() {
+        if let Some(s) = doc.textures[r.texture].sampler {
+            if s < doc.samplers.len() {
+                wrap = match doc.samplers[s].wrap_s {
+                    33071 => 0,
+                    33648 => 2,
+                    _ => 1,
+                };
+                nearest = if doc.samplers[s].mag_filter == 9728 { 1 } else { 0 };
+            }
+        }
+    }
+    let which = wrap * 2 + nearest;
+    if uploads.samplers[which].is_none() {
+        let address = match wrap {
+            0 => Address::Clamp,
+            2 => Address::Mirror,
+            _ => Address::Repeat,
+        };
+        // blended textures are read along slanted surfaces too; the nearest texel cannot be
+        let desc = if nearest == 1 { SamplerDesc { label, filter: Filter::Nearest, address, ..SamplerDesc::linear() } } else { SamplerDesc { label, address, ..SamplerDesc::surface() } };
+        uploads.samplers[which] = Some(gpu.sampler(&desc));
+    }
+    which
+}
+
+/// `desc` with the texture `r` reads as its texture number `slot`, uploaded the first
+/// time: an sRGB texture for colours (`srgb`), else as stored. Left as it is when there is
+/// no such texture or its image cannot be decoded.
+fn with_map(desc: MaterialDesc, slot: usize, gpu: &Gpu, label: str, doc: &Document, r: Option<gltf::TextureRef>, srgb: bool, uploads: &mut Uploads) -> MaterialDesc {
+    let Some(r) = r else { return desc };
+    if r.texture >= uploads.made.len() {
+        return desc;
+    }
+    if uploads.made[r.texture].is_none() {
+        let Some(image) = doc.texture_image(r.texture) else { return desc };
+        let texture = if is_ktx2(image.bytes.as_slice()) {
+            // a KTX2 picture keeps its levels and goes to the GPU in a block format
+            let Ok(texture) = texture_from_ktx2(gpu, label, image.bytes.as_slice(), srgb) else { return desc };
+            texture
+        } else {
+            let (mut decoded, opaque) = match Image::decode_noting_opacity(image.bytes.as_slice()) {
+                Ok(i) => i,
+                Err(_) => return desc,
+            };
+            // the smaller levels would average in the colour of what is transparent
+            if !opaque && decoded.has_alpha() {
+                decoded.fill_transparent(4);
+            }
+            gpu.texture_from_rgba(label, decoded.width as u32, decoded.height as u32, decoded.pixels.as_slice(), srgb, true)
+        };
+        uploads.all.push(texture.clone());
+        uploads.made[r.texture] = Some(texture);
+    }
+    let which = sampler_of(gpu, label, doc, r, uploads);
+    match (&uploads.made[r.texture], &uploads.samplers[which]) {
+        (Some(texture), Some(sampler)) => desc.with_texture(slot, texture.view(), sampler),
+        _ => desc,
+    }
+}

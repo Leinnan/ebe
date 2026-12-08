@@ -1,0 +1,72 @@
+// A netcode server and client on two iroh endpoints of this machine, relays off: they
+// connect, exchange reliable and unreliable messages, and part.
+
+use core::time::{Duration, Instant};
+use iroh::{Endpoint, RelayMode};
+use netcode::{Client, ClientEvent, Config, Delivery, Server, ServerEvent, Transport};
+
+const ALPN: str = "netcode-test/0";
+
+fn local(alpn: str) -> Endpoint {
+    Endpoint::empty_builder(RelayMode::Disabled).alpn(alpn).bind().unwrap()
+}
+
+#[test]
+fn netcode_runs_over_iroh() {
+    let server_end = local(ALPN);
+    let addr = server_end.addr();
+    let server_transport = IrohTransport::listen(server_end);
+    let mut server = Server::new(Box::new(server_transport), Config::named("netcode-iroh-test/1"));
+    let client_end = Endpoint::empty_builder(RelayMode::Disabled).bind().unwrap();
+    let (transport, peer) = IrohTransport::connect(client_end, addr, ALPN).unwrap();
+    assert(transport.is_open(peer));
+    assert(transport.max_datagram() <= IROH_MAX_DATAGRAM && transport.max_datagram() > 1000);
+    let start = Instant::now();
+    let mut client = Client::new(Box::new(transport), peer, Config::named("netcode-iroh-test/1"), "iroh".bytes(), 0.0);
+
+    let mut big: Vec<u8> = Vec::new();
+    for i in 0..20000 {
+        big.push((i % 253) as u8);
+    }
+    let mut got_big = false;
+    let mut echoes = 0;
+    let mut sent = false;
+    while start.elapsed().as_secs_f64() < 10.0 && !(got_big && echoes >= 10) {
+        let now = start.elapsed().as_secs_f64();
+        server.update(now);
+        for e in server.events().into_iter() {
+            match e {
+                ServerEvent::Connected(_, data) => assert(data.as_slice() == "iroh".bytes()),
+                ServerEvent::Message(id, bytes) => {
+                    if bytes.len() == big.len() {
+                        got_big = bytes == big;
+                    } else {
+                        server.send(id, Delivery::Unreliable, bytes.as_slice()).unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        client.update(now);
+        for e in client.events().into_iter() {
+            if let ClientEvent::Message(_) = e {
+                echoes += 1;
+            }
+        }
+        if client.is_connected() {
+            if !sent {
+                client.send(Delivery::Reliable, big.as_slice()).unwrap();
+                sent = true;
+            }
+            client.send(Delivery::Unreliable, "ping".bytes()).unwrap();
+        }
+        server.flush(now);
+        client.flush(now);
+        core::time::sleep(Duration::from_millis(5));
+    }
+    assert(got_big);
+    assert(echoes >= 10);
+    let rtt = client.stats().unwrap().rtt;
+    assert(rtt > 0.0 && rtt < 0.5);
+    client.disconnect(start.elapsed().as_secs_f64());
+}

@@ -31,7 +31,7 @@ fn main() {
 * `close()` makes the next `begin_frame` return false. `set_title`, `framebuffer_size` and
   `window()` (the `GLFWwindow *`) are there for the rest.
 
-[`examples/explorer`](../../examples/explorer) is a complete program.
+[`examples/explorer`](examples/explorer) is a complete program.
 
 A program uses this package or `vendor/raylib`, not both: raylib carries its own GLFW, and the
 two would clash when the program is linked.

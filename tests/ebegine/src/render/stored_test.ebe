@@ -1,0 +1,142 @@
+// Instances and bones in storage buffers, where the GPU has them (the High tier): the
+// same pictures as the portable way of sending them, and what only this way can do.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, PassDesc, TextureDesc, Tier};
+use ebegine::render::{Camera, DrawList, Instance, Mesh, MeshBuilder, Target, Variant, Viewport};
+
+#[test]
+fn a_tier_draws_every_kind_with_the_switches_it_adds() {
+    let stage = stage(Format::Rgba8);
+    let renderer = &stage.renderer;
+    let high = stage.gpu.tier().at_least(Tier::High);
+    // what a game names is what the tier draws, with what the tier adds to it
+    let drawn = renderer.drawn_as(Variant::of(Variant::MASKED));
+    assert(drawn.has(Variant::MASKED));
+    assert_eq(drawn.has(Variant::STORAGE_INSTANCES), high);
+    assert_eq(renderer.drawn_as(drawn).bits, drawn.bits);
+    let defines = renderer.defines(renderer.pbr(), drawn);
+    assert_eq(defines.contains(&String::from("STORAGE_INSTANCES")), high);
+    // and it is those that are compiled
+    assert(renderer.has_variant(renderer.pbr(), Variant::of(Variant::MASKED)));
+    assert(renderer.has_variant(renderer.pbr(), drawn));
+    assert(renderer.has_variant(renderer.unlit(), Variant::of(Variant::SKINNED | Variant::DEPTH)));
+    // the shader of a tier reads an instance where the tier keeps it
+    let mut names: Vec<str> = Vec::new();
+    for define in defines.iter() {
+        names.push(define.as_str());
+    }
+    let source = stage.library.compose("render with pbr", names.as_slice()).unwrap();
+    assert_eq(source.source().contains("var<storage, read> instances"), high);
+    assert_eq(source.source().contains("@location(6) world0"), !high);
+}
+
+#[test]
+fn a_list_added_to_after_it_was_drawn_is_drawn_whole() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 0.5), red(&stage));
+    let other = stage.gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)));
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("test");
+    let target = Target::of(stage.color.view(), Some(stage.depth.view()));
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+        stage.renderer.draw(&stage.gpu, &pass, target, &front(), &list);
+        pass.end();
+    }
+    // the same list, one more in it, in a second pass of the frame
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)));
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(other.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+        stage.renderer.draw(&stage.gpu, &pass, target, &front(), &list);
+        pass.end();
+    }
+    stage.gpu.submit(encoder);
+    // the first pass drew what the list held then
+    let first = stage.gpu.read_texture(&stage.color, 0, 0).unwrap();
+    assert_eq((at(first.as_slice(), 16, 32), at(first.as_slice(), 48, 32)), ((255, 0, 0), (0, 0, 0)));
+    let second = stage.gpu.read_texture(&other, 0, 0).unwrap();
+    assert_eq((at(second.as_slice(), 16, 32), at(second.as_slice(), 48, 32)), ((255, 0, 0), (255, 0, 0)));
+    assert_eq(stage.renderer.stats().instances, 3);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn views_of_one_list_each_draw_their_own_part_of_it() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red, green) = (plate(&stage, 0.5), red(&stage), green(&stage));
+    let mut list = DrawList::new();
+    // a row of plates, red and green in turn, tinted darker to the right
+    let mut reds: Vec<Instance> = Vec::new();
+    let mut greens: Vec<Instance> = Vec::new();
+    for place in 0..8 {
+        let instance = Instance::at(Vec3::new(-3.5 + place as f32, 0.0, 0.0));
+        if place % 2 == 0 {
+            reds.push(instance);
+        } else {
+            greens.push(instance);
+        }
+    }
+    list.draw_instances(&plate, &red, reds.as_slice());
+    list.draw_instances(&plate, &green, greens.as_slice());
+    // a camera over each plate in turn sees that plate and no other, whatever its place in
+    // the list: one frame, the list sent once
+    for place in 0..8 {
+        let x = -3.5 + place as f32;
+        let over = Camera::orthographic(0.9).looking_at(Vec3::new(x, 0.0, 5.0), Vec3::new(x, 0.0, 0.0), Vec3::Y).seen_in(Viewport::new(64, 64));
+        let texels = show(&mut stage, &over, &list);
+        let expected = if place % 2 == 0 { (255u8, 0u8, 0u8) } else { (0u8, 255u8, 0u8) };
+        assert_eq(at(texels.as_slice(), 32, 32), expected);
+        assert_eq((stage.renderer.stats().draws, stage.renderer.stats().instances, stage.renderer.stats().culled), (1, 1, 7));
+    }
+    assert(clean(&mut stage));
+}
+
+/// The bar of the skin tests with its top edge on the bone `top`.
+fn bar_on(stage: &Stage, top: u16) -> Mesh {
+    let mut builder = MeshBuilder::new();
+    let rows = [(-0.75f32, 0.0f32, 0u16, 0u16), (0.0, 0.75, 0, top)];
+    for row in rows {
+        let (low, high, bone_low, bone_high) = row;
+        let a = builder.vertex(Vec3::new(-0.25, high, 0.0), Vec3::Z, Vec2::new(0.0, 0.0));
+        let b = builder.vertex(Vec3::new(-0.25, low, 0.0), Vec3::Z, Vec2::new(0.0, 1.0));
+        let c = builder.vertex(Vec3::new(0.25, low, 0.0), Vec3::Z, Vec2::new(1.0, 1.0));
+        let d = builder.vertex(Vec3::new(0.25, high, 0.0), Vec3::Z, Vec2::new(1.0, 0.0));
+        builder.quad(a, b, c, d);
+        for bone in [bone_high, bone_low, bone_low, bone_high] {
+            builder.joints.push([bone, 0, 0, 0]);
+            builder.weights.push(Vec4::new(1.0, 0.0, 0.0, 0.0));
+        }
+    }
+    builder.build(&stage.gpu, "bar")
+}
+
+#[test]
+fn a_skin_in_storage_has_as_many_bones_as_it_was_given() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        // the portable profile's skin is of MAX_BONES
+        return;
+    }
+    let (bar, red) = (bar_on(&stage, 300), red(&stage));
+    let mut bones: Vec<Mat4> = Vec::new();
+    bones.resize(301, Mat4::IDENTITY);
+    bones[300] = Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0));
+    let mut list = DrawList::new();
+    // a skin before it, so that the leaning one's bones do not start the buffer
+    let straight = list.skin(bones.as_slice()[0..2]);
+    let leaning = list.skin(bones.as_slice());
+    list.draw_skinned(&bar, &red, Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)), straight);
+    list.draw_skinned(&bar, &red, Mat4::IDENTITY, leaning);
+    for _ in 0..2 {
+        let texels = show(&mut stage, &front(), &list);
+        // the top edge follows bone 300, half a unit to the right
+        assert_eq(at(texels.as_slice(), 52, 10), (255, 0, 0));
+        assert_eq(at(texels.as_slice(), 44, 20), (255, 0, 0));
+        // the two bars are one mesh with one material: one call
+        assert_eq((stage.renderer.stats().draws, stage.renderer.stats().instances), (1, 2));
+    }
+    assert(clean(&mut stage));
+}

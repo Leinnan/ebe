@@ -1,0 +1,103 @@
+//! Drawing a ragdoll's joint limits and a skeleton's bones with any Box3D `DebugDraw`.
+
+use box3d::{DebugDraw, Quat, Transform, Vec3};
+
+/// The color of a ball's swing range: orange.
+pub const SWING_COLOR: u32 = 0xff9020;
+/// The color of a ball's tilt range: cyan.
+pub const TILT_COLOR: u32 = 0x20d0e0;
+/// The color of a hinge's range: magenta.
+pub const HINGE_COLOR: u32 = 0xe040e0;
+/// The color of the cone Box3D keeps a ball in: yellow.
+pub const CONE_COLOR: u32 = 0xe0e040;
+/// The color of the child's twist axis: white.
+pub const TWIST_COLOR: u32 = 0xffffff;
+/// The color of the child's tilt axis: green.
+pub const AXIS_COLOR: u32 = 0x40e040;
+
+const STEPS: i32 = 16;
+
+fn arc(draw: &mut dyn DebugDraw, center: Vec3, directions: [Vec3], radius: f32, color: u32) {
+    for k in 1..directions.len() {
+        draw.segment(center + directions[k - 1] * radius, center + directions[k] * radius, color);
+    }
+    if !directions.is_empty() {
+        draw.segment(center, center + directions[0] * radius, color);
+        draw.segment(center, center + directions[directions.len() - 1] * radius, color);
+    }
+}
+
+/// Draw the limits of each joint of `ragdoll` while it is simulated, `radius` meters from
+/// each joint: a ball's swing range (orange), its tilt range (cyan) and the cone Box3D keeps
+/// it in (yellow); a hinge's range (magenta); and where the child's twist axis (white) and
+/// tilt axis (green) point now.
+pub fn draw_limits(ragdoll: &Ragdoll, draw: &mut dyn DebugDraw, radius: f32) {
+    let blueprint = ragdoll.blueprint();
+    let bodies = ragdoll.bodies();
+    if bodies.len() < blueprint.bodies.len() {
+        return;
+    }
+    for (i, body) in blueprint.bodies.iter().enumerate() {
+        let (Some(p), Some(j)) = (body.parent, body.joint) else { continue };
+        let parent = bodies[p].transform();
+        let child = bodies[i].transform();
+        let pivot = parent.apply(j.anchor_a * ragdoll.scale());
+        let frame = parent.q * j.basis_a;
+        let m = j.mapped;
+        match m.kind {
+            MappedKind::Hinge => {
+                let mut dirs = Vec::new();
+                for k in 0..STEPS + 1 {
+                    let angle = m.lower + (m.upper - m.lower) * k as f32 / STEPS as f32;
+                    let q = m.frame_a * Quat::from_axis_angle(Vec3::z_axis(), angle) * m.frame_b.conjugate();
+                    dirs.push(frame.rotate(q.rotate(Vec3::x_axis())));
+                }
+                arc(draw, pivot, dirs.as_slice(), radius, HINGE_COLOR);
+            }
+            MappedKind::Ball => {
+                let l = j.limits;
+                let mut swing = Vec::new();
+                let mut tilt = Vec::new();
+                for k in 0..STEPS + 1 {
+                    let f = k as f32 / STEPS as f32;
+                    let s = JointAngles { twist: 0.0, swing: l.swing.min + l.swing.width().min(6.2) * f, tilt: l.tilt.center() };
+                    let t = JointAngles { twist: 0.0, swing: l.swing.center(), tilt: l.tilt.min + l.tilt.width().min(3.1) * f };
+                    swing.push(frame.rotate(s.rotation().rotate(Vec3::x_axis())));
+                    tilt.push(frame.rotate(t.rotation().rotate(Vec3::x_axis())));
+                }
+                arc(draw, pivot, swing.as_slice(), radius, SWING_COLOR);
+                arc(draw, pivot, tilt.as_slice(), radius, TILT_COLOR);
+                if m.cone_enabled {
+                    // the rim of the cone about frame A's z axis
+                    let cone = frame * m.frame_a;
+                    let (sc, cc) = m.cone_angle.sin_cos();
+                    let mut rim = Vec::new();
+                    for k in 0..2 * STEPS + 1 {
+                        let a = 6.2831853 * k as f32 / (2 * STEPS) as f32;
+                        rim.push(cone.rotate(Vec3::new(sc * a.cos(), sc * a.sin(), cc)));
+                    }
+                    for k in 1..rim.len() {
+                        draw.segment(pivot + rim[k - 1] * radius, pivot + rim[k] * radius, CONE_COLOR);
+                    }
+                }
+            }
+        }
+        let child_frame = child.q * j.basis_b;
+        draw.segment(pivot, pivot + child_frame.rotate(Vec3::x_axis()) * (radius * 1.4), TWIST_COLOR);
+        draw.segment(pivot, pivot + child_frame.rotate(Vec3::y_axis()) * (radius * 0.5), AXIS_COLOR);
+    }
+}
+
+/// Draw `pose` (one transform a bone, in the world's frame, as [Ragdoll::world_pose] gives)
+/// of `skeleton` as a line from each bone to its parent, and a point at each bone.
+pub fn draw_skeleton(skeleton: &SkeletonDef, pose: [Transform], draw: &mut dyn DebugDraw, color: u32) {
+    if pose.len() < skeleton.len() {
+        return;
+    }
+    for b in 0..skeleton.len() {
+        if let Some(p) = skeleton.parent(b) {
+            draw.segment(pose[p].p, pose[b].p, color);
+        }
+        draw.point(pose[b].p, 4.0, color);
+    }
+}

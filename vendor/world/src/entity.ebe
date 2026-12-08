@@ -1,0 +1,129 @@
+// Entities: the numbers that stand for things in a world.
+
+/// A thing in a [World]: a number for its slot and a generation, so that an entity kept after
+/// its thing was despawned no longer finds the thing that took its slot.
+#[copy]
+#[reflect]
+pub struct Entity {
+    index: u32,
+    generation: u32,
+}
+
+impl Entity {
+    /// An entity that stands for nothing, for a field to hold before it has a real one.
+    pub fn placeholder() -> Entity {
+        Entity { index: 4294967295, generation: 0 }
+    }
+
+    /// The slot: entities alive at the same time have different slots.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// How many entities had the slot before this one.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// The entity as one number, as [Entity::from_bits] takes it back.
+    pub fn to_bits(&self) -> u64 {
+        (self.generation as u64) << 32 | self.index as u64
+    }
+
+    /// The entity [Entity::to_bits] gave.
+    pub fn from_bits(bits: u64) -> Entity {
+        Entity { index: bits as u32, generation: (bits >> 32) as u32 }
+    }
+}
+
+impl Fmt for Entity {
+    fn fmt(&self, out: &mut String) {
+        format_into(out, "{}v{}", self.index, self.generation);
+    }
+}
+
+/// Hands out entities and takes them back, reusing slots with a newer generation.
+struct Entities {
+    generations: Vec<u32>,
+    alive: Vec<bool>,
+    /// The columns (see [World::column_of]) of the components each entity has.
+    components: Vec<Vec<u32>>,
+    /// The change tick each entity was spawned at.
+    spawned: Vec<u64>,
+    free: Vec<u32>,
+    /// Slots handed out by [Entities::reserve], alive at the next [Entities::flush].
+    reserved: Vec<u32>,
+    live: usize,
+}
+
+impl Entities {
+    fn new() -> Entities {
+        Entities { generations: Vec::new(), alive: Vec::new(), components: Vec::new(), spawned: Vec::new(), free: Vec::new(), reserved: Vec::new(), live: 0 }
+    }
+
+    /// A free slot with its generation, alive or not as `alive` says.
+    fn take_slot(&mut self, alive: bool) -> Entity {
+        if let Some(index) = self.free.pop() {
+            self.alive[index as usize] = alive;
+            return Entity { index, generation: self.generations[index as usize] };
+        }
+        let index = self.generations.len() as u32;
+        self.generations.push(0);
+        self.alive.push(alive);
+        self.components.push(Vec::new());
+        self.spawned.push(0);
+        Entity { index, generation: 0 }
+    }
+
+    fn alloc(&mut self, tick: u64) -> Entity {
+        self.live += 1;
+        let entity = self.take_slot(true);
+        self.spawned[entity.index as usize] = tick;
+        entity
+    }
+
+    /// An entity that is not alive yet: [Entities::flush] makes it so.
+    fn reserve(&mut self) -> Entity {
+        let entity = self.take_slot(false);
+        self.reserved.push(entity.index);
+        entity
+    }
+
+    /// Make the reserved entities alive, spawned at `tick`.
+    fn flush(&mut self, tick: u64) {
+        for index in &self.reserved {
+            let i = *index as usize;
+            self.alive[i] = true;
+            self.spawned[i] = tick;
+            self.live += 1;
+        }
+        self.reserved.clear();
+    }
+
+    fn contains(&self, entity: Entity) -> bool {
+        let i = entity.index as usize;
+        i < self.alive.len() && self.alive[i] && self.generations[i] == entity.generation
+    }
+
+    fn free(&mut self, entity: Entity) -> bool {
+        if !self.contains(entity) {
+            return false;
+        }
+        let i = entity.index as usize;
+        self.alive[i] = false;
+        self.generations[i] = self.generations[i].wrapping_add(1);
+        self.free.push(entity.index);
+        self.live -= 1;
+        true
+    }
+
+    /// The entity alive in slot `index`.
+    fn at(&self, index: u32) -> Option<Entity> {
+        let i = index as usize;
+        if i < self.alive.len() && self.alive[i] {
+            Some(Entity { index, generation: self.generations[i] })
+        } else {
+            None
+        }
+    }
+}

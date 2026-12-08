@@ -1,0 +1,125 @@
+// Streamed textures: the small levels at first, the larger ones a level a frame once they
+// are drawn large enough to show them, within a budget, and let go when no longer seen.
+
+use core::math3d::{Mat4, Vec4};
+use ebegine::gpu::{Format, SamplerDesc};
+use ebegine::render::{DrawList, StreamSettings, StreamedTexture, TextureSource};
+
+// 256 by 256 texels with all their levels, each of one colour: red, green, blue, then white
+fn streamed_levels() -> TextureSource {
+    let mut levels: Vec<Vec<u8>> = Vec::new();
+    for level in 0..9u32 {
+        let side = 256u32 >> level;
+        let colour = match level {
+            0 => [255u8, 0, 0, 255],
+            1 => [0u8, 255, 0, 255],
+            2 => [0u8, 0, 255, 255],
+            _ => [255u8, 255, 255, 255],
+        };
+        let mut texels: Vec<u8> = Vec::with_capacity((side * side * 4) as usize);
+        for _ in 0..side * side {
+            texels.extend_from_slice(colour.as_slice());
+        }
+        levels.push(texels);
+    }
+    TextureSource::Levels { width: 256, height: 256, format: Format::Rgba8, levels }
+}
+
+// a plate of `size` in the middle of the view, of a material that reads `texture`
+fn streamed_plate(stage: &mut Stage, texture: StreamedTexture, size: f32) -> DrawList {
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    let plate = plate(stage, size);
+    let material = stage.renderer.streamed_material(&stage.gpu, &plain(stage, Vec4::ONE), [(0usize, texture, sampler)].as_slice());
+    let mut list = DrawList::new();
+    list.draw(&plate, &material, Mat4::IDENTITY);
+    list
+}
+
+#[test]
+fn a_streamed_texture_gains_its_levels_as_it_is_drawn_larger() {
+    let mut stage = stage(Format::Rgba8);
+    let texture = stage.renderer.stream_texture(&stage.gpu, "levels", streamed_levels()).unwrap();
+    // levels of 64 texels and smaller to begin with
+    assert_eq(stage.renderer.streamed_level(texture), 2);
+    let tail = stage.renderer.stream_stats().resident;
+    // a plate twice the view's size: 128 pixels over the 256 texels of the full size
+    let list = streamed_plate(&mut stage, texture, 4.0);
+    let first = show(&mut stage, &front(), &list);
+    assert_eq(at(first.as_slice(), 32, 32), (0, 0, 255));
+    // a level a frame
+    let second = show(&mut stage, &front(), &list);
+    assert_eq(stage.renderer.streamed_level(texture), 1);
+    assert_eq(at(second.as_slice(), 32, 32), (0, 255, 0));
+    let third = show(&mut stage, &front(), &list);
+    assert_eq(stage.renderer.streamed_level(texture), 0);
+    assert_eq(at(third.as_slice(), 32, 32), (0, 255, 0));
+    let stats = stage.renderer.stream_stats();
+    assert_eq(stats.resident, tail + 128 * 128 * 4 + 256 * 256 * 4);
+    assert_eq(stats.grown, 2);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_streamed_texture_keeps_to_its_budget_and_lets_go_of_what_is_not_seen() {
+    let mut stage = stage(Format::Rgba8);
+    let texture = stage.renderer.stream_texture(&stage.gpu, "levels", streamed_levels()).unwrap();
+    let tail = stage.renderer.stream_stats().resident;
+    // room for the level of 128 texels, not for the full size
+    stage.renderer.set_streaming(StreamSettings { forget: 2, ..StreamSettings::new().with_budget(tail + 128 * 128 * 4) });
+    let list = streamed_plate(&mut stage, texture, 4.0);
+    for _ in 0..4 {
+        show(&mut stage, &front(), &list);
+    }
+    assert_eq(stage.renderer.streamed_level(texture), 1);
+    assert(stage.renderer.stream_stats().resident <= stage.renderer.stream_stats().budget);
+    // not drawn for a few frames: back to the levels it always has
+    let nothing = DrawList::new();
+    for _ in 0..4 {
+        show(&mut stage, &front(), &nothing);
+    }
+    assert_eq(stage.renderer.streamed_level(texture), 2);
+    assert_eq(stage.renderer.stream_stats().resident, tail);
+    assert_eq(stage.renderer.stream_stats().shrunk, 1);
+    let again = show(&mut stage, &front(), &list);
+    assert_eq(at(again.as_slice(), 32, 32), (0, 0, 255));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_levels_of_a_ktx2_file_are_made_on_threads() {
+    let mut stage = stage(Format::Rgba8);
+    stage.renderer.set_streaming(StreamSettings::new().with_tail(8));
+    let source = TextureSource::Ktx2 { bytes: KTX2_UASTC.to_vec(), srgb: false };
+    let texture = stage.renderer.stream_texture(&stage.gpu, "quarters", source).unwrap();
+    assert_eq(stage.renderer.streamed_level(texture), 2);
+    let list = streamed_plate(&mut stage, texture, 2.0);
+    let mut frames = 0;
+    while stage.renderer.streamed_level(texture) > 0 && frames < 2000 {
+        show(&mut stage, &front(), &list);
+        frames += 1;
+    }
+    assert_eq(stage.renderer.streamed_level(texture), 0);
+    let texels = show(&mut stage, &front(), &list);
+    assert(ktx2_quarters(texels.as_slice(), 40));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn rgba_texels_are_streamed_with_levels_made_of_them() {
+    let mut stage = stage(Format::Rgba8);
+    let mut rgba: Vec<u8> = Vec::new();
+    for _ in 0..128 * 128 {
+        rgba.extend_from_slice([0u8, 0, 255, 255].as_slice());
+    }
+    let texture = stage.renderer.stream_texture(&stage.gpu, "blue", TextureSource::Rgba { width: 128, height: 128, rgba, srgb: false }).unwrap();
+    assert_eq(stage.renderer.streamed_level(texture), 1);
+    let list = streamed_plate(&mut stage, texture, 2.0);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 255));
+    show(&mut stage, &front(), &list);
+    assert_eq(stage.renderer.streamed_level(texture), 0);
+    // too few bytes
+    let wrong = stage.renderer.stream_texture(&stage.gpu, "short", TextureSource::Rgba { width: 4, height: 4, rgba: Vec::new(), srgb: false });
+    assert(wrong.is_err());
+    assert(clean(&mut stage));
+}

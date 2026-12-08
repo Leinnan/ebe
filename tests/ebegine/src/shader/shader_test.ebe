@@ -1,0 +1,121 @@
+use ebegine::gpu::Gpu;
+use ebegine::shader::{Error, Library};
+
+fn library() -> Library {
+    let mut library = Library::new();
+    library.add("math", "const PI = 3.14159;\nfn half(x: f32) -> f32 { return x * 0.5; }");
+    library.add("fog", "#import math\nfn fog(d: f32) -> f32 { return half(d) * DENSITY; }");
+    library.add("ground", "#import math\n#import fog\n#ifdef SNOW\nconst WHITE = 0.9;\n#else\nconst WHITE = 0.0;\n#endif\nfn shade() -> f32 { return fog(1.0) + WHITE; }");
+    library
+}
+
+#[test]
+fn a_module_is_imported_once() {
+    let composed = library().compose("ground", ["DENSITY=0.25"].as_slice()).unwrap();
+    assert_eq(composed.source().split("const PI").count(), 2);
+    assert(composed.source().find("fn half").unwrap() < composed.source().find("fn fog").unwrap());
+    assert(composed.source().find("fn fog").unwrap() < composed.source().find("fn shade").unwrap());
+}
+
+#[test]
+fn a_define_with_a_value_replaces_whole_words() {
+    let mut library = Library::new();
+    library.add("a", "#define COUNT 4\nconst N = COUNT; const COUNTER = COUNT_MAX + COUNT;");
+    let composed = library.compose("a", [].as_slice()).unwrap();
+    assert_eq(composed.source(), "const N = 4; const COUNTER = COUNT_MAX + 4;\n");
+}
+
+#[test]
+fn ifdef_keeps_one_side() {
+    let with = library().compose("ground", ["SNOW", "DENSITY=1.0"].as_slice()).unwrap();
+    assert(with.source().contains("const WHITE = 0.9;"));
+    assert(!with.source().contains("const WHITE = 0.0;"));
+    let without = library().compose("ground", ["DENSITY=1.0"].as_slice()).unwrap();
+    assert(without.source().contains("const WHITE = 0.0;"));
+    assert(!without.source().contains("const WHITE = 0.9;"));
+}
+
+#[test]
+fn ifdefs_nest_and_a_left_out_part_defines_and_imports_nothing() {
+    let mut library = Library::new();
+    library.add("a", "#ifdef OUTER\n#ifndef INNER\nconst A = 1;\n#else\nconst A = 2;\n#endif\n#define LATE\n#import missing\n#else\nconst A = 3;\n#endif\n#ifdef LATE\nconst B = 1;\n#endif");
+    let composed = library.compose("a", [].as_slice()).unwrap();
+    assert_eq(composed.source(), "const A = 3;\n");
+    match library.compose("a", ["OUTER", "INNER"].as_slice()) {
+        Err(Error::Missing(text)) => assert(text.contains("`missing`")),
+        _ => panic("the import of a module that is not there passed"),
+    }
+}
+
+#[test]
+fn the_same_modules_and_defines_give_the_same_text() {
+    let a = library().compose("ground", ["SNOW", "DENSITY=0.5"].as_slice()).unwrap();
+    let b = library().compose("ground", ["SNOW", "DENSITY=0.5"].as_slice()).unwrap();
+    assert_eq(a.source(), b.source());
+}
+
+#[test]
+fn lines_know_where_they_came_from() {
+    let composed = library().compose("ground", ["DENSITY=1.0"].as_slice()).unwrap();
+    // math's two lines, fog's one, then ground's
+    assert_eq(composed.origin(1), Some(("math", 1)));
+    assert_eq(composed.origin(2), Some(("math", 2)));
+    assert_eq(composed.origin(3), Some(("fog", 2)));
+    assert_eq(composed.origin(4), Some(("ground", 6)));
+    assert_eq(composed.origin(5), Some(("ground", 8)));
+    assert_eq(composed.origin(6), None);
+    assert_eq(composed.origin(0), None);
+}
+
+#[test]
+fn a_compilers_places_become_the_modules() {
+    let composed = library().compose("ground", ["DENSITY=1.0"].as_slice()).unwrap();
+    assert_eq(composed.explain(":3:14 error: unresolved value 'x'"), "fog:2:14 error: unresolved value 'x'");
+    assert_eq(composed.explain("   ┌─ wgsl:5:9\n"), "   ┌─ ground:8:9\n");
+    // a place outside the text, and a time, are left alone
+    assert_eq(composed.explain("at 12:30:15, :99:1"), "at 12:30:15, :99:1");
+}
+
+#[test]
+fn wrong_directives_are_errors() {
+    let mut library = Library::new();
+    library.add("open", "#ifdef A\nconst X = 1;");
+    library.add("closed", "const X = 1;\n#endif");
+    library.add("unknown", "#include \"x\"");
+    for name in ["open", "closed", "unknown"].as_slice().iter() {
+        match library.compose(*name, [].as_slice()) {
+            Err(Error::Directive(_)) => {}
+            _ => panic("`{}` was taken", name),
+        }
+    }
+    match library.compose("nowhere", [].as_slice()) {
+        Err(Error::Missing(_)) => {}
+        _ => panic("a module that is not there was composed"),
+    }
+}
+
+#[test]
+fn the_variants_of_a_shader_are_built_together() {
+    let gpu = Gpu::headless().unwrap();
+    let mut library = Library::new();
+    library.add("tint", "fn tint() -> vec4f {\n#ifdef WRONG\n    return no_such_tint;\n#else\n    return vec4f(TINT);\n#endif\n}");
+    library.add("paint", "#import tint\n#ifdef LOST\n#import nowhere\n#endif\n@fragment fn fs() -> @location(0) vec4f { return tint(); }");
+    let sets: [Vec<str>; 4] = [["TINT=1.0"].to_vec(), ["WRONG"].to_vec(), ["TINT=0.5", "LOST"].to_vec(), ["TINT=0.25"].to_vec()];
+    let built = library.build_all(&gpu, "paint", sets.as_slice());
+    assert_eq(built.len(), 4);
+    assert(built[0].is_ok() && built[3].is_ok());
+    // what the compiler says of one names the module and its line
+    match &built[1] {
+        Err(Error::Compile(message)) => assert(message.as_str().contains("no_such_tint") && message.as_str().contains("tint:3:")),
+        _ => assert(false),
+    }
+    // one that cannot be put together is not sent to the GPU
+    match &built[2] {
+        Err(Error::Missing(message)) => assert(message.as_str().contains("nowhere")),
+        _ => assert(false),
+    }
+    assert_eq(gpu.error_count(), 0);
+    // each is what building it alone gives
+    assert(library.build(&gpu, "paint", ["TINT=1.0"].as_slice()).is_ok());
+    assert(library.build(&gpu, "paint", ["WRONG"].as_slice()).is_err());
+}

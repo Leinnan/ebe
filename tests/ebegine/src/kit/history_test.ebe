@@ -1,0 +1,84 @@
+// Undo and redo by snapshots: steps, joined edits, the limit and order across histories.
+
+use ebegine::kit::{History, latest};
+
+#[test]
+fn edits_undo_and_redo_by_swapping_snapshots() {
+    let mut doc = String::from("a");
+    let mut h: History<String> = History::new(10);
+    assert(!h.undo(&mut doc));
+    let before = core::replace(&mut doc, String::from("ab"));
+    h.record(before, None, "type b", None);
+    let before = core::replace(&mut doc, String::from("abc"));
+    h.record(before, None, "type c", None);
+    assert_eq(h.next_undo().unwrap().1, "type c");
+    assert(h.undo(&mut doc));
+    assert_eq(doc.as_str(), "ab");
+    assert_eq(h.next_redo().unwrap().1, "type c");
+    assert(h.undo(&mut doc));
+    assert_eq(doc.as_str(), "a");
+    assert(h.redo(&mut doc));
+    assert_eq(doc.as_str(), "ab");
+    let steps = h.steps();
+    assert_eq(steps.len(), 2);
+    assert(!steps[0].2 && steps[1].2);
+    assert_eq(steps[1].1, "type c");
+    // a new edit drops what could be redone
+    let before = core::replace(&mut doc, String::from("abx"));
+    h.record(before, None, "type x", None);
+    assert(h.next_redo().is_none());
+}
+
+#[test]
+fn edits_with_one_key_in_a_row_join_one_step() {
+    let mut x = 0;
+    let mut h: History<i32> = History::new(10);
+    let mut i = 1;
+    while i <= 5 {
+        let before = x;
+        x = i * 10;
+        h.record(before, Some("drag"), "Move", None);
+        i += 1;
+    }
+    assert_eq(h.steps().len(), 1);
+    assert(h.is_editing());
+    h.end_edit();
+    let before = x;
+    x = 99;
+    h.record(before, Some("drag"), "Move again", None);
+    assert_eq(h.steps().len(), 2);
+    assert(h.undo(&mut x));
+    assert_eq(x, 50);
+    // the joined step keeps the value from before its first edit
+    assert(h.undo(&mut x));
+    assert_eq(x, 0);
+}
+
+#[test]
+fn the_oldest_steps_go_past_the_limit_and_stamps_order_histories() {
+    let mut a = 0;
+    let mut h: History<i32> = History::new(3);
+    let mut i = 1;
+    while i <= 5 {
+        let before = a;
+        a = i;
+        h.record(before, None, "set", None);
+        i += 1;
+    }
+    let mut undone = 0;
+    while h.undo(&mut a) {
+        undone += 1;
+    }
+    assert_eq(undone, 3);
+    assert_eq(a, 2);
+    // two documents: the later edit is undone first
+    let mut first: History<i32> = History::new(5);
+    let mut second: History<i32> = History::new(5);
+    first.record(1, None, "one", None);
+    second.record(2, None, "two", None);
+    assert_eq(latest([first.next_undo(), second.next_undo()].as_slice()), Some(1));
+    let mut doc = 3;
+    second.undo(&mut doc);
+    assert_eq(latest([first.next_undo(), second.next_undo()].as_slice()), Some(0));
+    assert_eq(latest([first.next_redo(), second.next_redo()].as_slice()), Some(1));
+}

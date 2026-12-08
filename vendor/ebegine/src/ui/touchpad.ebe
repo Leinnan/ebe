@@ -1,0 +1,98 @@
+//! An on-screen pad drawn into a batch.
+
+use ebegine::text::Font;
+use ebegine::draw2d::Draw2d;
+use ebegine::input::TouchPad;
+use gfx_core::Color;
+
+/// `color` with its alpha multiplied by `by`, at most opaque.
+fn stronger(color: Color, by: f32) -> Color {
+    let alpha = (color.a as f32 * by).min(255.0);
+    Color::rgba(color.r, color.g, color.b, alpha as u8)
+}
+
+/// Draws the sticks and buttons of an on-screen pad into `draw`, in the frame's pixels (set
+/// no camera, or one that maps pixels to themselves): a ring and a knob for each stick, a
+/// disc for each button, in `color`, stronger where a finger is. A see-through colour lets
+/// the game show beneath. Draw it only once [TouchPad::seen] is true, so that a desktop
+/// shows none.
+///
+/// A floating stick on the left half of a landscape phone that presses the W, A, S and D
+/// keys, and a jump button:
+///
+/// ```ebe no_run
+/// # use core::math3d::Vec2;
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::draw2d::Draw2d;
+/// # use ebegine::input::{Input, TouchPad, KEY_A, KEY_D, KEY_S, KEY_SPACE, KEY_W};
+/// # use ebegine::ui;
+/// # use gfx_core::{Color, Rect};
+/// # struct Hero { at: Vec2, jumping: bool }
+/// # impl Hero {
+/// #     fn jump(&mut self) { self.jumping = true; }
+/// #     fn walk(&mut self, by: Vec2) { self.at = self.at + by; }
+/// # }
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let mut draw = Draw2d::new(app.gpu(), app.format())?;
+/// # let mut input = Input::new();
+/// # let mut hero = Hero { at: Vec2::ZERO, jumping: false };
+/// let mut pad = TouchPad::new();
+/// let walk = pad.add_floating_stick(Rect::new(0.0, 0.0, 400.0, 720.0), 90.0, [KEY_W, KEY_S, KEY_A, KEY_D]);
+/// let jump = pad.add_button(Vec2::new(1160.0, 600.0), 70.0, KEY_SPACE);
+/// loop {
+///     let frame = match app.frame() {
+///         Some(frame) => frame,
+///         None => break,
+///     };
+///     input.update(&app);
+///     pad.update(&mut input);
+///     if input.key_pressed(KEY_SPACE) { hero.jump(); }
+///     hero.walk(pad.stick(walk).value() * frame.dt);
+///     if pad.seen() {
+///         ui::draw_touch_pad(&mut draw, &pad, Color::rgba(255, 255, 255, 90));
+///     }
+///     // .. flush the batch into the frame's pass ..
+///     app.finish(frame);
+/// }
+/// ```
+pub fn draw_touch_pad(draw: &mut Draw2d, pad: &TouchPad, color: Color) {
+    for stick in pad.sticks().iter() {
+        let thickness = (stick.radius * 0.06).max(2.0);
+        draw.ring(stick.center, stick.radius, thickness, if stick.held() { stronger(color, 1.6) } else { color });
+        draw.circle(stick.knob(), stick.radius * 0.45, if stick.held() { stronger(color, 2.0) } else { color });
+    }
+    for button in pad.buttons().iter() {
+        let thickness = (button.radius * 0.08).max(2.0);
+        draw.ring(button.center, button.radius, thickness, stronger(color, 1.6));
+        if button.down() {
+            draw.circle(button.center, button.radius, stronger(color, 2.0));
+        } else {
+            draw.circle(button.center, button.radius, stronger(color, 0.5));
+        }
+    }
+}
+
+/// Draws the pad with labeled buttons and an extra ring at each enabled outer zone.
+/// Scale is the number of frame pixels per UI unit.
+pub fn draw_touch_pad_labeled(draw: &mut Draw2d, font: &mut Font, pad: &TouchPad, color: Color, scale: f32) {
+    draw_touch_pad(draw, pad, color);
+    for stick in pad.sticks().iter() {
+        if stick.outer_zone > 0.0 {
+            let ring = if stick.in_outer_zone() { stronger(color, 2.5) } else { color };
+            draw.ring(stick.center, stick.radius * stick.outer_zone, (2.0 * scale).max(1.0), ring);
+        }
+    }
+    for button in pad.buttons().iter() {
+        if button.label.is_empty() || button.radius <= 0.0 || scale <= 0.0 {
+            continue;
+        }
+        let label = button.label.as_str();
+        let mut size = (16.0 * scale).min(button.radius);
+        let width = font.measure(label, size, 0.0).x;
+        if width > button.radius * 1.65 {
+            size *= button.radius * 1.65 / width;
+        }
+        let at = button.center - font.measure(label, size, 0.0) * 0.5;
+        font.draw(draw, label, at, size, 0.0, Color::white());
+    }
+}

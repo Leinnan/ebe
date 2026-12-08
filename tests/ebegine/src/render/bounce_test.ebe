@@ -1,0 +1,143 @@
+// The light that what is lit in the picture throws onto what is beside it: a floor lit by
+// the post that stands on it, where a view is drawn after a prepass and has a frame before
+// to look at.
+
+use core::math3d::{Vec3, Vec4};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{Bounce, DrawList, FrameGraph, Lighting, SceneSettings, SceneTargets, View, ViewId};
+
+// one frame of the main view under `lighting`, without a sky
+fn thrown_frame(stage: &mut Stage, graph: &mut FrameGraph, view: &View, lighting: &Lighting, list: &DrawList, how: Bounce, samples: u32) -> SceneTargets {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, bounce: how, ..SceneSettings::new().with_format(Format::Rgba8).multisampled(samples) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, view, lighting, list, &settings);
+    stage.gpu.submit(encoder);
+    scene
+}
+
+#[test]
+fn what_shines_lights_the_floor_it_stands_on() {
+    let mut stage = stage(Format::Rgba8);
+    let (floor, post, chalk, red) = (plate(&stage, 6.0), post(&stage), grey_chalk(&stage), red(&stage));
+    let mut list = DrawList::new();
+    floor_and_post(&mut list, &floor, &post, &chalk, &red);
+    let view = over_the_floor();
+    let dark = Lighting::dark();
+    let mut graph = FrameGraph::new();
+    let scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, Bounce::off(), 1);
+    assert(scene.bounced.is_none() && !graph.has("scene gi"));
+    let plain = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    // the post is seen, and under no light the floor in front of it is black
+    let foot = foot_of_the_post(plain.as_slice());
+    assert(foot > 16 && foot < 50);
+    assert(at(plain.as_slice(), 32, foot + 3).0 < 4);
+
+    // the first frame has no frame before whose light could be thrown back
+    let scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, Bounce::new(), 1);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert(at(texels.as_slice(), 32, foot + 3).0 < 4);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        assert(scene.bounced.is_none());
+        assert(clean(&mut stage));
+        return;
+    }
+    assert_eq(graph.passes().len(), 5);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str(), graph.passes()[2].as_str()), ("scene prepass", "scene seen", "scene gi"));
+    assert_eq((graph.passes()[3].as_str(), graph.passes()[4].as_str()), ("scene gi settle", "scene"));
+    assert_eq(scene.seen.clone().unwrap().mips(), 7);
+
+    // then, the frames joined, the floor in front of the post is red of its light, and
+    // far less so far from it
+    let mut scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, Bounce::new(), 1);
+    for _ in 0..40 {
+        scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, Bounce::new(), 1);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let lit = at(texels.as_slice(), 32, foot + 3);
+    println("in front of the post {} {} {}, in the corner {}", lit.0, lit.1, lit.2, at(texels.as_slice(), 2, 61).0);
+    assert(lit.0 > 12 && lit.1 < 4 && lit.2 < 4);
+    assert((at(texels.as_slice(), 2, 61).0 as u32) * 3 < lit.0 as u32);
+    // what was found says so too: as big as the view, though its rays are a quarter as many
+    let found = scene.bounced.clone().unwrap();
+    assert_eq((found.format(), found.width(), found.height()), (Format::Rgba16Float, 64, 64));
+    let here = halves(&stage, &found, 32, foot + 3, 4);
+    assert(here[0] > 0.03 && here[1] < 0.01 && here[3] > 0.05 && here[3] <= 1.0);
+
+    // half of it counts where half is asked for
+    let mut half = Bounce::new();
+    half.strength = 0.5;
+    for _ in 0..2 {
+        scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, half, 1);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let less = at(texels.as_slice(), 32, foot + 3).0 as u32;
+    assert(less * 10 > lit.0 as u32 * 3 && less * 10 < lit.0 as u32 * 7);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_stands_beside_a_floor_keeps_the_light_from_all_around_off_it() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (floor, post, chalk, red) = (plate(&stage, 6.0), post(&stage), grey_chalk(&stage), red(&stage));
+    let black = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 0.0, 1.0)));
+    let view = over_the_floor();
+    let dark = Lighting::dark();
+    let mut graph = FrameGraph::new();
+    // where the post stands, found with one that shines
+    let mut list = DrawList::new();
+    floor_and_post(&mut list, &floor, &post, &chalk, &red);
+    let scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, Bounce::off(), 1);
+    let foot = foot_of_the_post(stage.gpu.read_texture(&scene.color, 0, 0).unwrap().as_slice());
+    assert(foot > 16 && foot < 50);
+
+    // a black post under light that comes the same from every side
+    floor_and_post(&mut list, &floor, &post, &chalk, &black);
+    let mut even = Lighting::dark();
+    even.ambient = Vec3::new(0.5, 0.5, 0.5);
+    let scene = thrown_frame(&mut stage, &mut graph, &view, &even, &list, Bounce::off(), 1);
+    let plain = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let open = at(plain.as_slice(), 32, foot + 3).0;
+    assert(open > 40);
+    assert(close(at(plain.as_slice(), 2, 61), at(plain.as_slice(), 32, foot + 3)));
+
+    // the post throws no light, and stands in the way of what would come past it
+    let mut scene = thrown_frame(&mut stage, &mut graph, &view, &even, &list, Bounce::new(), 1);
+    for _ in 0..40 {
+        scene = thrown_frame(&mut stage, &mut graph, &view, &even, &list, Bounce::new(), 1);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let shaded = at(texels.as_slice(), 32, foot + 3).0;
+    println("in front of the post {} of {}, in the corner {}", shaded, open, at(texels.as_slice(), 2, 61).0);
+    assert(shaded + 8 < open);
+    // far from it the floor is lit as it was: what it gets from the floor around it is
+    // what that floor stands in the way of
+    let far = at(texels.as_slice(), 2, 61).0;
+    assert(far + 10 > open && far < open + 10);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn nothing_is_thrown_back_for_a_view_of_several_samples() {
+    let mut stage = stage(Format::Rgba8);
+    let (floor, post, chalk, red) = (plate(&stage, 6.0), post(&stage), grey_chalk(&stage), red(&stage));
+    let mut list = DrawList::new();
+    floor_and_post(&mut list, &floor, &post, &chalk, &red);
+    let view = over_the_floor();
+    let dark = Lighting::dark();
+    let mut graph = FrameGraph::new();
+    let mut scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, Bounce::new(), 4);
+    for _ in 0..3 {
+        scene = thrown_frame(&mut stage, &mut graph, &view, &dark, &list, Bounce::new(), 4);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert(scene.bounced.is_none() && scene.seen.is_none() && !graph.has("scene gi"));
+    let foot = foot_of_the_post(texels.as_slice());
+    assert(foot > 16 && foot < 50);
+    assert(at(texels.as_slice(), 32, foot + 4).0 < 4);
+    assert(clean(&mut stage));
+}

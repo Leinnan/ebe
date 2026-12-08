@@ -1,0 +1,232 @@
+//! Cloth on the ebegine engine (`vendor/ebegine_cloth`): a flag on a pole in gusts of wind,
+//! and a cape pinned to the shoulders of a body that sways and turns, kept out of its back
+//! by capsules. Both have a lining, so their backs are lit as backs.
+//!
+//!   ebegine-cloth                      a window; Escape quits, F toggles fullscreen,
+//!                                      W turns the wind off and on
+//!   ebegine-cloth --frames 120         draw 120 frames and quit
+//!   ebegine-cloth --headless           no window: draw to a texture
+//!   ebegine-cloth --screenshot a.png   save the last frame (with --frames) or the 61st
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, PassDesc};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::render::{Camera, DrawList, Fog, FrameGraph, KindId, Lighting, MaterialDesc, MeshBuilder, Pbr, Renderer, Shadows, Sky, Sun, Target, Viewport};
+use ebegine::shader::Library;
+use ebegine_cloth::{Anchor, Cloth, ClothCapsule, ClothColliders, ClothConfig, ClothFrame, ClothMesh, Pin, StickLength, StickMode, Sticks, sheet};
+use gfx_core::Color;
+
+// the flag: 24 by 16 points, 1.8 by 1.2 units, its edge along the pole pinned
+const FLAG_COLUMNS: usize = 24;
+const FLAG_ROWS: usize = 16;
+// the cape: 14 by 18 points, 0.7 by 1.1 units, its top row pinned to the shoulders
+const CAPE_COLUMNS: usize = 14;
+const CAPE_ROWS: usize = 18;
+
+struct Options {
+    frames: Option<u64>,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+// where the body is at `time`: swaying from side to side and turning a little
+fn body_at(time: f32) -> Mat4 {
+    let sway = Vec3::new(1.2 * (time * 0.9).sin(), 0.0, 0.3 * (time * 1.7).sin());
+    Mat4::from_rotation_translation(Quat::from_rotation_y(0.6 * (time * 0.6).sin()), Vec3::new(1.5, 0.0, 0.0) + sway)
+}
+
+// the wind at `time`: from the side, in gusts
+fn wind_at(time: f32) -> Vec3 {
+    let gust = 0.6 + 0.4 * (time * 0.7).sin() * (time * 2.3).sin();
+    Vec3::new(14.0 * gust, 0.0, 4.0 * (time * 0.4).cos())
+}
+
+// a painted surface of `color`, as rough as `rough`
+fn painted(pbr: KindId, color: Color, rough: f32) -> MaterialDesc {
+    MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(color).with_metal(0.0, rough).params().as_slice()))
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine cloth", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+    let mut library = Library::new();
+    let mut renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    let pbr = renderer.pbr();
+    let grass = renderer.material(app.gpu(), &painted(pbr, Color::rgb(90, 130, 70), 0.95));
+    let wood = renderer.material(app.gpu(), &painted(pbr, Color::rgb(120, 90, 60), 0.8));
+    let red = renderer.material(app.gpu(), &painted(pbr, Color::rgb(170, 30, 35), 0.85));
+    let blue = renderer.material(app.gpu(), &painted(pbr, Color::rgb(40, 60, 140), 0.9));
+    let skin = renderer.material(app.gpu(), &painted(pbr, Color::rgb(200, 170, 140), 0.7));
+
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(40.0, 40.0));
+    let ground = builder.build(app.gpu(), "ground");
+    builder.clear();
+    builder.cylinder(Vec3::ZERO, Vec3::new(0.0, 4.0, 0.0), 0.05, 12);
+    let pole = builder.build(app.gpu(), "pole");
+    builder.clear();
+    builder.cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.45, 0.0), 0.22, 16);
+    builder.sphere(Vec3::new(0.0, 1.75, 0.0), 0.17, 12, 16);
+    let body = builder.build(app.gpu(), "body");
+
+    // the flag hangs from the top of the pole, along +X, its rows going down
+    let flag_shape = sheet(FLAG_COLUMNS, FLAG_ROWS, Vec3::new(1.8 / (FLAG_COLUMNS - 1) as f32, 0.0, 0.0), Vec3::new(0.0, -1.2 / (FLAG_ROWS - 1) as f32, 0.0));
+    let flag_at = Mat4::from_translation(Vec3::new(-2.0, 3.9, 0.0));
+    let mut flag_pins: Vec<Pin> = Vec::new();
+    for y in 0..FLAG_ROWS {
+        flag_pins.push(Pin::new(y * FLAG_COLUMNS));
+    }
+    let mut flag = Cloth::of(&flag_shape, flag_pins.as_slice(), Sticks::Quads, flag_at);
+    flag.settle_steps = 60;
+    let mut flag_mesh = ClothMesh::new(app.gpu(), "flag", &flag_shape, true);
+
+    // the cape hangs behind the shoulders (+Z of the body, toward the camera), held by the body's place; its
+    // top row eases from fast at the middle to softer at the ends
+    let cape_shape = sheet(CAPE_COLUMNS, CAPE_ROWS, Vec3::new(0.7 / (CAPE_COLUMNS - 1) as f32, 0.0, 0.0), Vec3::new(0.0, -1.1 / (CAPE_ROWS - 1) as f32, 0.0));
+    let cape_local = Mat4::from_translation(Vec3::new(-0.35, 1.45, 0.26));
+    let mut cape_pins: Vec<Pin> = Vec::new();
+    for x in 0..CAPE_COLUMNS {
+        let from_middle = ((x as f32 / (CAPE_COLUMNS - 1) as f32) - 0.5).abs() * 2.0;
+        cape_pins.push(Pin::at(x, Anchor::to_target(0), 1.0 - 0.4 * from_middle * from_middle));
+    }
+    let none: Vec<Vec3> = Vec::new();
+    let mut cape = Cloth::new(cape_shape.positions.as_slice(), cape_shape.indices.as_slice(), cape_pins.as_slice(), Sticks::Quads, StickLength::Auto, StickMode::Spring(0.6, 1.0), cape_local, none.as_slice());
+    cape.settle_steps = 60;
+    let mut cape_mesh = ClothMesh::new(app.gpu(), "cape", &cape_shape, true);
+
+    let flag_config = ClothConfig::new().with(0.02, 5);
+    let cape_config = ClothConfig::new().with(0.04, 6);
+    let lighting = Lighting { sun: Some(Sun { intensity: 1.0, ..Sun::new(Vec3::new(-0.4, -0.8, -0.45)) }), sky: Sky { ambient: 0.35, ..Sky::day() }, fog: Fog::distance(Color::rgb(185, 205, 225), 15.0, 60.0), shadows: Shadows { distance: 20.0, ..Shadows::new() }, ..Lighting::dark() };
+
+    let mut graph = FrameGraph::new();
+    let mut list = DrawList::new();
+    let mut windy = true;
+    let mut drawn = 0u64;
+    let mut time: f32 = 0.0;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        if keys.key_pressed(input::KEY_W) {
+            windy = !windy;
+        }
+        // headless frames come as fast as they are drawn: give each a sixtieth
+        let dt = if options.headless { 1.0 / 60.0 } else { frame.dt.min(0.1) };
+        time += dt;
+        let wind = if windy { wind_at(time) } else { Vec3::ZERO };
+
+        flag.update(dt, &flag_config, &ClothFrame::at(flag_at).with_wind(wind), None);
+        // the cape follows the body's shoulders, out of its back, in a tenth of the wind
+        let body_now = body_at(time);
+        let shoulders = body_now * cape_local;
+        let mut colliders = ClothColliders::new();
+        colliders.capsules.push(ClothCapsule::new(body_now.transform_point3(Vec3::new(0.0, 0.2, 0.0)), body_now.transform_point3(Vec3::new(0.0, 1.3, 0.0)), 0.24));
+        colliders.capsules.push(ClothCapsule::tapered(body_now.transform_point3(Vec3::new(-0.3, 1.38, 0.02)), body_now.transform_point3(Vec3::new(0.3, 1.38, 0.02)), 0.1, 0.1));
+        let cape_frame = ClothFrame::at(shoulders).with_targets([shoulders].as_slice()).with_wind(wind * 0.1);
+        cape.update(dt, &cape_config, &cape_frame, Some(&colliders));
+        flag_mesh.update(app.gpu(), &flag, flag_at);
+        cape_mesh.update(app.gpu(), &cape, Mat4::IDENTITY);
+
+        let eye = Vec3::new(1.0 + 4.0 * (time * 0.12).sin(), 2.4, 5.5);
+        let camera = Camera::perspective(0.9).looking_at(eye, Vec3::new(0.0, 1.8, 0.0), Vec3::Y).with_range(0.1, 100.0);
+        let view = camera.seen_in(Viewport::new(frame.width(), frame.height()));
+
+        list.clear();
+        list.draw(&ground, &grass, Mat4::IDENTITY);
+        list.draw(&pole, &wood, Mat4::from_translation(Vec3::new(-2.0, 0.0, 0.0)));
+        list.draw(&body, &skin, body_now);
+        list.draw(flag_mesh.mesh(), &red, flag_at);
+        list.draw(cape_mesh.mesh(), &blue, Mat4::IDENTITY);
+
+        graph.begin();
+        renderer.begin(app.gpu(), time);
+        renderer.set_lighting(app.gpu(), &lighting, &view);
+        renderer.draw_shadows(app.gpu(), frame.encoder(), &list);
+        let scene = graph.multisampled(app.gpu(), "scene", frame.width(), frame.height(), app.format(), 4);
+        let depth = graph.depth(app.gpu(), "scene depth", frame.width(), frame.height(), 4);
+        {
+            let color = ColorAttachment::resolved(scene.view(), frame.view(), Vec4::new(0.0, 0.0, 0.0, 1.0));
+            let mut pass = graph.pass(frame.encoder(), "scene", &PassDesc::with_depth([color].as_slice(), DepthAttachment::clear(depth.view())));
+            let target = Target::of(scene.view(), Some(depth.view()));
+            renderer.draw_solid(app.gpu(), &pass, target, &view, &list);
+            renderer.draw_sky(app.gpu(), &pass, target, &view);
+            renderer.draw_blended(app.gpu(), &pass, target, &view, &list);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+        drawn += 1;
+
+        // a screenshot is taken as the next frame is finished
+        let shoot = match options.frames {
+            Some(most) => drawn + 1 == most,
+            None => drawn == 60,
+        };
+        let last = match options.frames {
+            Some(most) => drawn >= most,
+            None => drawn == 60,
+        };
+        if shoot {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 3 || last {
+            let mut wrong = app.gpu().error_count() as usize;
+            for error in renderer.take_errors().iter() {
+                eprintln("ebegine-cloth: {}", error);
+                wrong += 1;
+            }
+            // how far the flag's free corner blew from where it hung, and the cape's lowest point
+            let corner = flag.vertex_position(FLAG_ROWS * FLAG_COLUMNS - 1);
+            let hem = cape.vertex_position(CAPE_ROWS * CAPE_COLUMNS - CAPE_COLUMNS / 2);
+            println("drawing {}x{}, {} errors, frame {}", width, height, wrong, drawn);
+            println("flag corner {} {} {}, cape hem {} {} {}", corner.x, corner.y, corner.z, hem.x, hem.y, hem.z);
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-cloth: {}", why),
+    }
+    println("done");
+}

@@ -1,0 +1,1171 @@
+//! The window, the frame loop and the screen.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec4;
+//! # use ebegine::gpu::{ColorAttachment, PassDesc};
+//! # let sky = Vec4::new(0.45, 0.65, 0.9, 1.0);
+//! let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! // .. make pipelines for app.format() with app.gpu() ..
+//! loop {
+//!     let frame = match app.frame() {
+//!         Some(frame) => frame,
+//!         None => break,
+//!     };
+//!     {
+//!         let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), sky)].as_slice()));
+//!         // .. draw ..
+//!     }
+//!     app.finish(frame);
+//! }
+//! ```
+//!
+//! [App::frame] reads the system's events, measures the time since the last frame and gives
+//! the [Frame] to draw: an encoder for its passes and the view of the screen. [App::finish]
+//! submits the passes and shows the frame. The loop ends when the window is closed or
+//! [App::quit] is called. In a browser the same loop runs on the page's canvas, and
+//! `finish` gives the page its turn.
+//!
+//! A frame always has something to draw to. When the window is hidden, covered or
+//! minimised, the system gives no texture of the window, and the frame draws to a texture
+//! of the app's own that nobody sees, so that the game goes on as before. The same texture
+//! is what an app without a window ([AppDesc::headless]) draws every frame to and what a
+//! screenshot is read from ([App::screenshot], [App::captured]).
+
+use ebegine::gpu;
+use ebegine::app::web;
+use ebegine::gpu::{Encoder, Format, Gpu, GpuDesc, Screen, ScreenFrame, Texture, TextureDesc, TextureView, Tier};
+use core::fs;
+use core::io;
+use core::math3d::Vec2;
+use gfx_core::Image;
+use sdl3;
+use sdl3::{Accessibility, Event, Haptic, ScreenEdges, Window};
+
+/// The runtime target of an application.
+#[copy]
+pub enum Platform {
+    /// Native desktop application.
+    Desktop,
+    /// Browser application.
+    Web,
+    /// iOS device or simulator.
+    Ios,
+    /// Android application.
+    Android,
+}
+
+#[cfg(arch = "wasm32")]
+fn platform() -> Platform { Platform::Web }
+#[cfg(os = "ios")]
+fn platform() -> Platform { Platform::Ios }
+#[cfg(os = "android")]
+fn platform() -> Platform { Platform::Android }
+#[cfg(not(any(arch = "wasm32", os = "ios", os = "android")))]
+fn platform() -> Platform { Platform::Desktop }
+
+/// Why an app could not start, or a frame could not be read.
+pub enum Error {
+    /// SDL could not start or open the window.
+    Window(String),
+    /// There is no usable GPU, or it failed.
+    Gpu(gpu::Error),
+}
+
+impl Error {
+    /// What went wrong.
+    pub fn message(&self) -> str {
+        match self {
+            Error::Window(text) => text.as_str(),
+            Error::Gpu(error) => error.message(),
+        }
+    }
+}
+
+/// How [App::new] starts the app.
+pub struct AppDesc {
+    /// The window's title.
+    pub title: str,
+    /// The window's width in the system's units (pixels on an ordinary screen, fewer than
+    /// the pixels on a dense one).
+    pub width: i32,
+    /// The window's height in the system's units.
+    pub height: i32,
+    /// The user can resize the window.
+    pub resizable: bool,
+    /// Draw every pixel of a dense screen. Without it the frame has the window's size in
+    /// units and the system scales it up.
+    pub high_dpi: bool,
+    /// Frames wait for the display.
+    pub vsync: bool,
+    /// The screen encodes what passes write to it, so they write linear colours. False for
+    /// a game that works in sRGB bytes throughout.
+    pub srgb: bool,
+    /// The most frames a second, on top of vsync; 0 for no cap. Not in a browser, which
+    /// paces frames itself.
+    pub fps_cap: u32,
+    /// No window: every frame draws to a texture ([App::captured] reads it). For tests and
+    /// tools.
+    pub headless: bool,
+    /// In a browser: the canvas fills the page and follows its size.
+    pub fill_page: bool,
+    /// The highest tier the GPU device is used at ([gpu::GpuDesc::max_tier]):
+    /// [Tier::Baseline] runs the engine as it runs on the plainest GPUs.
+    pub max_tier: Tier,
+    /// A file where the GPU's pipeline cache is kept between runs, empty for none: read
+    /// before the first pipeline is made and written when the app leaves the screen, at
+    /// its end and now and then while it runs ([App::save_pipeline_cache]). Where the GPU
+    /// keeps such a cache (Vulkan: Android, Linux, Windows) the driver then does not
+    /// compile every shader again at each start, which on a phone is seconds. Put it where
+    /// the program keeps its own files: [sdl3::pref_path].
+    pub pipeline_cache: str,
+    /// The window opens covering the display, as [App::set_fullscreen] makes it, rather
+    /// than as a window that is made fullscreen after. On Android this is the usual phone
+    /// game: SDL's switch to or from it waits until the system resized the window, up to
+    /// half a second, and a window drawn edge to edge never resizes, so a window opened as
+    /// a plain one waits that long at its start.
+    pub fullscreen: bool,
+    /// Open the window without OS title bar or border.
+    pub borderless: bool,
+    /// Minimum window dimensions `(width, height)` in system units.
+    pub min_size: Option<(i32, i32)>,
+    /// Prevent the OS screensaver / display sleep while the game runs.
+    pub disable_screensaver: bool,
+    /// Milliseconds to sleep each frame when the window does not have focus (0 for no
+    /// throttling; MonoGame `InactiveSleepTime` parity).
+    pub inactive_sleep_ms: u32,
+    /// Optional display id from [displays] to open the window on.
+    pub display: Option<u32>,
+}
+
+impl AppDesc {
+    /// A resizable window that draws every pixel, with vsync and an sRGB screen.
+    pub fn new(title: str, width: i32, height: i32) -> AppDesc {
+        AppDesc {
+            title,
+            width,
+            height,
+            resizable: true,
+            high_dpi: true,
+            vsync: true,
+            srgb: true,
+            fps_cap: 0,
+            headless: false,
+            fill_page: false,
+            max_tier: Tier::Ultra,
+            pipeline_cache: "",
+            fullscreen: false,
+            borderless: false,
+            min_size: None,
+            disable_screensaver: false,
+            inactive_sleep_ms: 0,
+            display: None,
+        }
+    }
+
+    /// No window: frames of `width` by `height` pixels drawn to a texture.
+    pub fn headless(width: i32, height: i32) -> AppDesc {
+        AppDesc { headless: true, ..AppDesc::new("", width, height) }
+    }
+}
+
+/// One frame: where its passes are recorded and what they draw to.
+pub struct Frame {
+    /// Seconds since the frame before, at most a quarter of a second (a pause, a debugger
+    /// or a hidden tab does not become one huge step).
+    pub dt: f32,
+    /// Seconds since the app started.
+    pub time: f64,
+    /// How many frames came before this one.
+    pub number: u64,
+    trace: core::TraceFrame,
+    encoder: Encoder,
+    screen: Option<ScreenFrame>,
+    offscreen: Option<TextureView>,
+    width: u32,
+    height: u32,
+}
+
+impl Frame {
+    /// Where the frame's passes are recorded. [App::finish] submits it.
+    pub fn encoder(&self) -> &Encoder {
+        &self.encoder
+    }
+
+    /// What the last pass of the frame draws to: the window, or the app's own texture when
+    /// there is no window to draw to. Its format is [App::format].
+    pub fn view(&self) -> &TextureView {
+        match &self.screen {
+            Some(frame) => frame.view(),
+            None => match &self.offscreen {
+                Some(view) => view,
+                None => panic("a frame has something to draw to"),
+            },
+        }
+    }
+
+    /// The width of [Frame::view] in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height of [Frame::view] in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The width over the height, for a projection.
+    pub fn aspect(&self) -> f32 {
+        self.width as f32 / self.height as f32
+    }
+
+    /// Whether the frame will be seen: false when it draws to the app's own texture.
+    pub fn on_screen(&self) -> bool {
+        self.screen.is_some()
+    }
+}
+
+/// The program's window, its GPU and its frame loop. One a program, on its main thread.
+pub struct App {
+    window: Option<Window>,
+    device: Gpu,
+    screen: Option<Screen>,
+    /// What frames draw to when there is no texture of the window.
+    offscreen: Option<Texture>,
+    format: Format,
+    events: Vec<Event>,
+    raw: Vec<sdl3::sys::SDL_Event>,
+    running: bool,
+    started: u64,
+    /// When the frame before began, in SDL's nanoseconds; 0 before the first.
+    last: u64,
+    number: u64,
+    fps_cap: u32,
+    /// What the display is asked for, in frames a second; 0 for nothing.
+    display_rate: f32,
+    fps: f32,
+    size: (u32, u32),
+    /// Where the next frame is saved, when a screenshot was asked for.
+    shot: Option<String>,
+    /// The next frame draws to the app's texture.
+    capture: bool,
+    /// The pointer is hidden and only its movement told.
+    mouse_locked: bool,
+    /// Where the pipeline cache is kept ([AppDesc::pipeline_cache]), empty for nowhere.
+    cache_path: String,
+    /// How many bytes of the cache the file has, to write it only when it grew.
+    cache_saved: usize,
+    /// The system took the program off the screen: no frame until it is back.
+    suspended: bool,
+    /// Whether the window currently has OS input focus.
+    focused: bool,
+    /// Milliseconds to sleep per frame while unfocused (0 for none).
+    inactive_sleep_ms: u32,
+    /// What the system said before the frame that is being drawn: see [App::suspending],
+    /// [App::resumed] and [App::low_memory].
+    leaving: bool,
+    returned: bool,
+    short_of_memory: bool,
+    /// Saved device config for [App::recover_device] and [App::open_window].
+    srgb: bool,
+    max_tier: Tier,
+    next_window_id: u32,
+}
+
+#[cfg(arch = "wasm32")]
+fn page_flags(fill: bool) -> u64 {
+    if fill { sdl3::WINDOW_FILL_DOCUMENT } else { 0 }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn page_flags(_fill: bool) -> u64 {
+    0
+}
+
+impl App {
+    /// The runtime target of this app.
+    pub fn platform(&self) -> Platform {
+        platform()
+    }
+
+    /// Whether this is a mobile target or the browser reports a touch device.
+    pub fn is_touch_device(&self) -> bool {
+        match self.platform() {
+            Platform::Ios | Platform::Android => true,
+            Platform::Web => web::touch_device(),
+            Platform::Desktop => false,
+        }
+    }
+
+    /// Starts SDL, opens the window and makes the GPU device that draws to it.
+    pub fn new(desc: &AppDesc) -> Result<App, Error> {
+        let started = sdl3::ticks_ns();
+        if desc.headless {
+            let device = Gpu::headless_with(&GpuDesc::at_most(desc.max_tier))?;
+            let width = if desc.width > 0 { desc.width as u32 } else { 1 };
+            let height = if desc.height > 0 { desc.height as u32 } else { 1 };
+            return Ok(App {
+                window: None,
+                device,
+                screen: None,
+                offscreen: None,
+                format: if desc.srgb { Format::Rgba8Srgb } else { Format::Rgba8 },
+                events: Vec::new(),
+                raw: Vec::new(),
+                running: true,
+                started,
+                last: 0,
+                number: 0,
+                fps_cap: 0,
+                display_rate: 0.0,
+                fps: 0.0,
+                size: (width, height),
+                shot: None,
+                capture: false,
+                mouse_locked: false,
+                cache_path: String::new(),
+                cache_saved: 0,
+                suspended: false,
+                focused: true,
+                inactive_sleep_ms: 0,
+                leaving: false,
+                returned: false,
+                short_of_memory: false,
+                srgb: desc.srgb,
+                max_tier: desc.max_tier,
+                next_window_id: 2,
+            });
+        }
+        // fullscreen at once, not in a Space of its own with its animation
+        sdl3::set_hint(sdl3::HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+        // an Android app waits in [App::frame] while it is off the screen, after a frame in
+        // which the game is told: SDL would hold it at once, inside its reading of events
+        sdl3::set_hint(sdl3::HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+        match sdl3::init(sdl3::INIT_VIDEO | sdl3::INIT_EVENTS) {
+            Ok(_) => {}
+            Err(why) => return Err(Error::Window(why)),
+        }
+        sdl3::watch_lifecycle();
+        let mut flags = gpu::window_flags() | page_flags(desc.fill_page);
+        if desc.resizable {
+            flags = flags | sdl3::WINDOW_RESIZABLE;
+        }
+        if desc.high_dpi {
+            flags = flags | sdl3::WINDOW_HIGH_PIXEL_DENSITY;
+        }
+        if desc.fullscreen {
+            flags = flags | sdl3::WINDOW_FULLSCREEN;
+        }
+        if desc.borderless {
+            flags = flags | sdl3::WINDOW_BORDERLESS;
+        }
+        let window = match Window::new(desc.title, desc.width, desc.height, flags) {
+            Ok(window) => window,
+            Err(why) => {
+                sdl3::quit();
+                return Err(Error::Window(why));
+            }
+        };
+        if let Some((min_w, min_h)) = desc.min_size {
+            window.set_minimum_size(min_w, min_h);
+        }
+        if let Some(disp) = desc.display {
+            if let Some(b) = sdl3::display_bounds(disp) {
+                window.set_position(b.x + (b.w - desc.width).max(0) / 2, b.y + (b.h - desc.height).max(0) / 2);
+            }
+        }
+        if desc.disable_screensaver {
+            unchecked {
+                let _ = sdl3::sys::SDL_DisableScreenSaver();
+            }
+        }
+        let (device, mut screen) = match Gpu::for_window_with(window, desc.srgb, &GpuDesc::at_most(desc.max_tier)) {
+            Ok(made) => made,
+            Err(error) => {
+                window.destroy();
+                sdl3::quit();
+                return Err(Error::Gpu(error));
+            }
+        };
+        screen.set_vsync(desc.vsync);
+        let format = screen.format();
+        let size = screen.size();
+        let cache_saved = load_pipeline_cache(&device, desc.pipeline_cache);
+        Ok(App {
+            window: Some(window),
+            device,
+            screen: Some(screen),
+            offscreen: None,
+            format,
+            events: Vec::new(),
+            raw: Vec::new(),
+            running: true,
+            started,
+            last: 0,
+            number: 0,
+            fps_cap: desc.fps_cap,
+            display_rate: 0.0,
+            fps: 0.0,
+            size,
+            shot: None,
+            capture: false,
+            mouse_locked: false,
+            cache_path: String::from(desc.pipeline_cache),
+            cache_saved,
+            suspended: false,
+            focused: true,
+            inactive_sleep_ms: desc.inactive_sleep_ms,
+            leaving: false,
+            returned: false,
+            short_of_memory: false,
+            srgb: desc.srgb,
+            max_tier: desc.max_tier,
+            next_window_id: 2,
+        })
+    }
+
+    /// Writes the GPU's pipeline cache to [AppDesc::pipeline_cache] when it holds more than
+    /// the file does. The app does it by itself when it leaves the screen, at its end and
+    /// at a few frames while it runs; a game may call it after it made many pipelines at
+    /// once. Nothing without a file or a cache.
+    pub fn save_pipeline_cache(&mut self) {
+        if self.cache_path.is_empty() {
+            return;
+        }
+        let data = self.device.pipeline_cache_data();
+        if data.len() <= self.cache_saved {
+            return;
+        }
+        match write_pipeline_cache(self.cache_path.as_str(), data.as_slice()) {
+            Ok(_) => self.cache_saved = data.len(),
+            Err(why) => {
+                eprintln("pipeline cache {}: {}", self.cache_path, why);
+                // not again at every chance
+                self.cache_path = String::new();
+            }
+        }
+    }
+
+    /// The GPU device: what makes textures, buffers, shaders and pipelines.
+    pub fn gpu(&self) -> &Gpu {
+        &self.device
+    }
+
+    /// The format of what frames draw to: what pipelines of a frame's last pass name as
+    /// their target.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// The size of the frames in pixels, as of the last frame begun.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// The window; `None` for an app without one.
+    pub fn window(&self) -> Option<Window> {
+        self.window
+    }
+
+    /// How many pixels of the frame one of the system's units is across: 2 on most dense
+    /// screens for a window that draws every pixel, 1 otherwise, and 1 on Android, whose
+    /// units are pixels. What the system's coordinates (the mouse's) are multiplied by. For
+    /// how big to draw, see [App::display_scale].
+    pub fn scale(&self) -> f32 {
+        match self.window {
+            Some(window) => {
+                let (units, _) = window.size();
+                let (pixels, _) = window.size_in_pixels();
+                if units > 0 && pixels > 0 { pixels as f32 / units as f32 } else { 1.0 }
+            }
+            None => 1.0,
+        }
+    }
+
+    /// How many pixels of the frame something a pixel big on an ordinary screen is to be
+    /// drawn across, to be as big to the eye and under a finger: 1 on an ordinary screen, 2
+    /// on most dense ones, 2 to 4 on phones, and what the user set where a system lets
+    /// text be made bigger. A UI laid out in such units multiplies by it (`Ui::set_scale`).
+    pub fn display_scale(&self) -> f32 {
+        match self.window {
+            Some(window) => {
+                let scale = window.display_scale();
+                if scale > 0.0 { scale } else { 1.0 }
+            }
+            None => 1.0,
+        }
+    }
+
+    /// Gives the window another size, in the system's units; in a browser, the canvas.
+    /// Frames have the new size from the next one on.
+    pub fn set_size(&mut self, width: i32, height: i32) {
+        if let Some(window) = self.window {
+            window.set_size(width, height);
+        }
+    }
+
+    /// Gives the window another title.
+    pub fn set_title(&mut self, title: str) {
+        if let Some(window) = self.window {
+            window.set_title(title);
+        }
+    }
+
+    /// The events the system sent since the frame before, in order.
+    pub fn events(&self) -> [Event] {
+        self.events.as_slice()
+    }
+
+    /// The same events as SDL's own structs, for code that reads what [sdl3::Event] leaves
+    /// out (touches, pens) or hands them on (ImGui's SDL backend).
+    pub fn raw_events(&self) -> [sdl3::sys::SDL_Event] {
+        self.raw.as_slice()
+    }
+
+    /// True in the one frame in which the system takes the program off the screen: the
+    /// home button of a phone, another app, a call. Save now what must not be lost. No
+    /// frame comes until the program is back ([App::frame] waits for that), and the system
+    /// may end the program meanwhile without another word. Never true on a desktop.
+    pub fn suspending(&self) -> bool {
+        self.leaving
+    }
+
+    /// True in the first frame after the program came back to the screen.
+    pub fn resumed(&self) -> bool {
+        self.returned
+    }
+
+    /// True in a frame before which the system said it is short of memory, as a phone's
+    /// does before it ends programs: let go of what can be loaded again.
+    pub fn low_memory(&self) -> bool {
+        self.short_of_memory
+    }
+
+    /// The part of the frame nothing of the device covers: not the notch, the rounded
+    /// corners or the system's bars of a phone. `(x, y, width, height)` in the frame's
+    /// pixels; the whole frame on a desktop and for an app without a window. Keep what is
+    /// to be read or touched inside it, and let the picture fill the frame.
+    pub fn safe_area(&self) -> (u32, u32, u32, u32) {
+        let (width, height) = self.size;
+        let window = match self.window {
+            Some(window) => window,
+            None => return (0, 0, width, height),
+        };
+        let mut rect = sdl3::sys::SDL_Rect { x: 0, y: 0, w: 0, h: 0 };
+        let known = unchecked { sdl3::sys::SDL_GetWindowSafeArea(window.raw(), &mut rect as *sdl3::sys::SDL_Rect) };
+        if !known || rect.w <= 0 || rect.h <= 0 {
+            return (0, 0, width, height);
+        }
+        let scale = self.scale();
+        let left = ((rect.x.max(0) as f32 * scale) as u32).min(width);
+        let top = ((rect.y.max(0) as f32 * scale) as u32).min(height);
+        let right = (((rect.x + rect.w).max(0) as f32 * scale) as u32).min(width).max(left);
+        let bottom = (((rect.y + rect.h).max(0) as f32 * scale) as u32).min(height).max(top);
+        (left, top, right - left, bottom - top)
+    }
+
+    /// Ends the loop: the next [App::frame] gives `None`.
+    pub fn quit(&mut self) {
+        self.running = false;
+    }
+
+    /// Whether the loop goes on.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Frames a second, smoothed over the last few.
+    pub fn fps(&self) -> f32 {
+        self.fps
+    }
+
+    /// Whether frames wait for the display.
+    pub fn vsync(&self) -> bool {
+        match &self.screen {
+            Some(screen) => screen.vsync(),
+            None => false,
+        }
+    }
+
+    /// Makes frames wait for the display, or not, from the next frame on.
+    pub fn set_vsync(&mut self, vsync: bool) {
+        match &mut self.screen {
+            Some(screen) => screen.set_vsync(vsync),
+            None => {}
+        }
+    }
+
+    /// The most frames a second, on top of vsync; 0 for no cap.
+    pub fn set_fps_cap(&mut self, fps: u32) {
+        self.fps_cap = fps;
+    }
+
+    /// Asks the display for `fps` frames a second, 0 for whatever it likes: an Android phone
+    /// whose display does 90 or 120 is kept at 60 this way, which a cap alone
+    /// ([App::set_fps_cap]) does not do evenly. Android 11 and later; nothing elsewhere.
+    pub fn set_display_rate(&mut self, fps: f32) {
+        self.display_rate = if fps > 0.0 { fps } else { 0.0 };
+    }
+
+    /// Taps the phone's motor once; nothing on a device without one. An Android app needs
+    /// the `VIBRATE` permission for it (`[metadata.android] permissions`).
+    pub fn haptic(&self, strength: Haptic) {
+        sdl3::haptic(strength);
+    }
+
+    /// The accessibility settings of the system as they are now (Reduce Motion, bold text,
+    /// a screen reader running): `None` on a desktop and in a browser. They change while
+    /// the program runs, and asking costs a call into the system: ask about once a second,
+    /// not every frame.
+    pub fn accessibility(&self) -> Option<Accessibility> {
+        sdl3::accessibility()
+    }
+
+    /// What UIKit says of the window's edges: the safe area in points, the edges whose
+    /// system gestures the app puts off, whether the home indicator hides itself. `None`
+    /// off iOS. For where to draw, see [App::safe_area].
+    pub fn screen_edges(&self) -> Option<ScreenEdges> {
+        match self.window {
+            Some(window) => sdl3::screen_edges(window),
+            None => None,
+        }
+    }
+
+    /// Whether the window covers its display.
+    pub fn is_fullscreen(&self) -> bool {
+        match self.window {
+            Some(window) => window.is_fullscreen(),
+            None => false,
+        }
+    }
+
+    /// Makes the window cover its display, without a border and at the desktop's
+    /// resolution, or puts it back.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.set_fullscreen_mode(if fullscreen { FullscreenMode::Borderless } else { FullscreenMode::Windowed });
+    }
+
+    /// Switches between [FullscreenMode::Windowed], [FullscreenMode::Borderless], and
+    /// [FullscreenMode::Exclusive] at a chosen [DisplayMode].
+    pub fn set_fullscreen_mode(&mut self, mode: FullscreenMode) {
+        if let Some(window) = self.window {
+            match mode {
+                FullscreenMode::Windowed => {
+                    window.set_fullscreen(false);
+                }
+                FullscreenMode::Borderless => {
+                    unchecked {
+                        sdl3::sys::SDL_SetWindowFullscreenMode(window.raw(), null::<sdl3::sys::SDL_DisplayMode>());
+                    }
+                    window.set_fullscreen(true);
+                }
+                FullscreenMode::Exclusive(dm) => {
+                    let mut closest = sdl3::sys::SDL_DisplayMode {
+                        displayID: 0,
+                        format: 0,
+                        w: 0,
+                        h: 0,
+                        pixel_density: 0.0,
+                        refresh_rate: 0.0,
+                        refresh_rate_numerator: 0,
+                        refresh_rate_denominator: 0,
+                        internal: null::<sdl3::sys::SDL_DisplayModeData>(),
+                    };
+                    let disp = unchecked { sdl3::sys::SDL_GetDisplayForWindow(window.raw()) };
+                    let found = unchecked {
+                        sdl3::sys::SDL_GetClosestFullscreenDisplayMode(disp, dm.width, dm.height, dm.refresh_rate, true, &mut closest as *sdl3::sys::SDL_DisplayMode)
+                    };
+                    if found {
+                        unchecked {
+                            let _ = sdl3::sys::SDL_SetWindowFullscreenMode(window.raw(), &closest as *sdl3::sys::SDL_DisplayMode);
+                        }
+                    } else {
+                        unchecked {
+                            let _ = sdl3::sys::SDL_SetWindowFullscreenMode(window.raw(), null::<sdl3::sys::SDL_DisplayMode>());
+                        }
+                    }
+                    window.set_fullscreen(true);
+                }
+            }
+        }
+    }
+
+    /// Sets the window icon from PNG bytes.
+    pub fn set_icon_png(&mut self, png: [u8]) -> Result<(), String> {
+        match self.window {
+            Some(window) => window.set_icon_png(png),
+            None => Ok(()),
+        }
+    }
+
+    /// Sets the minimum window size in system units.
+    pub fn set_min_size(&mut self, width: i32, height: i32) {
+        if let Some(window) = self.window {
+            window.set_minimum_size(width, height);
+        }
+    }
+
+    /// The window's top-left position on the desktop, in system units.
+    pub fn position(&self) -> (i32, i32) {
+        match self.window {
+            Some(window) => window.position(),
+            None => (0, 0),
+        }
+    }
+
+    /// Moves the window to `(x, y)` on the desktop, in system units.
+    pub fn set_position(&mut self, x: i32, y: i32) {
+        if let Some(window) = self.window {
+            window.set_position(x, y);
+        }
+    }
+
+    /// Maximizes the window.
+    pub fn maximize(&mut self) {
+        if let Some(window) = self.window {
+            window.maximize();
+        }
+    }
+
+    /// Minimizes the window.
+    pub fn minimize(&mut self) {
+        if let Some(window) = self.window {
+            window.minimize();
+        }
+    }
+
+    /// Restores a minimized or maximized window.
+    pub fn restore(&mut self) {
+        if let Some(window) = self.window {
+            window.restore();
+        }
+    }
+
+    /// Sets the active OS mouse cursor, or restores the default cursor when `None`.
+    pub fn set_cursor(&mut self, cursor: Option<&Cursor>) {
+        if self.window.is_none() {
+            return;
+        }
+        match cursor {
+            Some(c) => {
+                unchecked {
+                    let _ = sdl3::sys::SDL_SetCursor(c.raw());
+                }
+            }
+            None => {
+                unchecked {
+                    let def = sdl3::sys::SDL_GetDefaultCursor();
+                    if !def.is_null() {
+                        let _ = sdl3::sys::SDL_SetCursor(def);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shows or hides the OS mouse cursor.
+    pub fn set_cursor_visible(&mut self, visible: bool) {
+        if self.window.is_none() {
+            return;
+        }
+        if visible {
+            let _ = sdl3::show_cursor();
+        } else {
+            let _ = sdl3::hide_cursor();
+        }
+    }
+
+    /// Moves the OS mouse pointer to `pos` (in frame pixels from the window's top-left).
+    pub fn warp_mouse(&mut self, pos: Vec2) {
+        if let Some(window) = self.window {
+            let scale = self.scale();
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            unchecked {
+                sdl3::sys::SDL_WarpMouseInWindow(window.raw(), pos.x / s, pos.y / s);
+            }
+        }
+    }
+
+    /// Milliseconds to sleep each frame when unfocused (0 disables throttling).
+    pub fn set_inactive_sleep(&mut self, millis: u32) {
+        self.inactive_sleep_ms = millis;
+    }
+
+    /// Whether the window currently has OS input focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Whether the pointer is locked to the window: see [App::set_mouse_locked].
+    pub fn is_mouse_locked(&self) -> bool {
+        self.mouse_locked
+    }
+
+    /// Locks the pointer to the window (hides it and tells only how the mouse moves, as
+    /// far as it moves, which is what turns a camera) or frees it. In a browser the page
+    /// may lock the pointer only while a key or a button is being handled, and Escape
+    /// frees it. An app without a window only remembers what was asked.
+    pub fn set_mouse_locked(&mut self, locked: bool) {
+        self.mouse_locked = locked;
+        if let Some(window) = self.window {
+            window.set_relative_mouse_mode(locked);
+        }
+    }
+
+    /// Saves the next frame as a PNG file. That frame is drawn to the app's texture and not
+    /// shown, which nobody notices of a single one. A failure to save is reported on the
+    /// standard error.
+    pub fn screenshot(&mut self, path: str) {
+        self.shot = Some(String::from(path));
+        self.capture = true;
+    }
+
+    /// Has the next frame draw to the app's texture, for [App::captured] to read after it
+    /// is finished. An app without a window always draws there.
+    pub fn capture_next(&mut self) {
+        self.capture = true;
+    }
+
+    /// The last frame that was drawn to the app's texture, as an image: every frame of an
+    /// app without a window, else the one after [App::capture_next]. This waits for the
+    /// GPU.
+    pub fn captured(&self) -> Result<Image, Error> {
+        let texture = match &self.offscreen {
+            Some(texture) => texture,
+            None => return Err(Error::Gpu(gpu::Error::Read(String::from("no frame has been drawn to the app's texture")))),
+        };
+        let mut texels = self.device.read_texture(texture, 0, 0)?;
+        if self.format == Format::Bgra8 || self.format == Format::Bgra8Srgb {
+            let mut i = 0;
+            while i + 3 < texels.len() {
+                let blue = texels[i];
+                texels[i] = texels[i + 2];
+                texels[i + 2] = blue;
+                i += 4;
+            }
+        }
+        Ok(Image::from_rgba(texture.width() as i32, texture.height() as i32, texels))
+    }
+
+    /// Returns the driver's error message if the GPU device was lost, or `None` while healthy.
+    pub fn device_lost(&self) -> Option<String> {
+        self.device.lost()
+    }
+
+    /// Recreates the GPU device and main window swapchain surface after a device-lost event.
+    /// After this returns `Ok(())`, the game should recreate its GPU pipelines and targets.
+    pub fn recover_device(&mut self) -> Result<(), Error> {
+        let vsync = self.vsync();
+        self.offscreen = None;
+        self.screen = None;
+        let desc = GpuDesc::at_most(self.max_tier);
+        match self.window {
+            Some(window) => {
+                let (device, mut screen) = match Gpu::for_window_with(window, self.srgb, &desc) {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(Error::Gpu(e)),
+                };
+                screen.set_vsync(vsync);
+                self.format = screen.format();
+                self.size = screen.size();
+                self.device = device;
+                self.screen = Some(screen);
+                Ok(())
+            }
+            None => {
+                let device = match Gpu::headless_with(&desc) {
+                    Ok(d) => d,
+                    Err(e) => return Err(Error::Gpu(e)),
+                };
+                self.device = device;
+                Ok(())
+            }
+        }
+    }
+
+    /// Opens an additional OS window (or headless target when `self` is headless) sharing
+    /// this app's [gpu::Gpu] device, textures, buffers, and pipelines.
+    pub fn open_window(&mut self, title: str, width: i32, height: i32, resizable: bool) -> Result<SecondaryWindow, Error> {
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        match self.window {
+            Some(_) => SecondaryWindow::open_native(&self.device, title, width, height, resizable, self.srgb, self.vsync()),
+            None => Ok(SecondaryWindow::open_headless(self.format, width.max(1) as u32, height.max(1) as u32, id)),
+        }
+    }
+
+    /// Reads the system's events into [App::events], after those already there, and ends
+    /// the loop on a request to close.
+    fn pump(&mut self) {
+        if self.window.is_none() {
+            return;
+        }
+        let main_id = match self.window {
+            Some(w) => w.id(),
+            None => 0,
+        };
+        let mut raw = sdl3::sys::SDL_Event { data: [0; 16] };
+        while sdl3::poll_raw(&mut raw) {
+            let event = Event::from_raw(&raw);
+            match &event {
+                Event::Quit => self.running = false,
+                Event::Window { kind, window_id, .. } => {
+                    if *window_id == main_id {
+                        if *kind == sdl3::EVENT_WINDOW_CLOSE_REQUESTED {
+                            self.running = false;
+                        } else if *kind == sdl3::EVENT_WINDOW_FOCUS_GAINED {
+                            self.focused = true;
+                        } else if *kind == sdl3::EVENT_WINDOW_FOCUS_LOST {
+                            self.focused = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.raw.push(raw);
+            self.events.push(event);
+        }
+        self.told();
+    }
+
+    /// Takes in what the system said of the program as a whole, which a phone's does: it
+    /// leaves the screen, it is back, memory is short, it is about to be ended. SDL does
+    /// not queue these with the events: it notes them as the system says them.
+    fn told(&mut self) {
+        let said = sdl3::take_lifecycle();
+        if said.terminating {
+            self.running = false;
+        }
+        if said.low_memory {
+            self.short_of_memory = true;
+        }
+        if said.left {
+            if !self.suspended {
+                self.leaving = true;
+                // a phone may end a program off the screen without a word
+                self.save_pipeline_cache();
+            }
+            self.suspended = true;
+        }
+        if said.returned {
+            if self.suspended {
+                self.returned = true;
+            }
+            self.suspended = false;
+        }
+    }
+
+    /// Waits until the program is back on the screen, or over, with its sound stopped. iOS
+    /// stops the whole program a moment after it left, and this is where it finds it again.
+    #[cfg(any(os = "ios", os = "android"))]
+    fn wait_for_return(&mut self) {
+        sdl3::pause_audio_off_screen(true);
+        while self.suspended && self.running {
+            unchecked {
+                sdl3::sys::SDL_WaitEventTimeout(null::<sdl3::sys::SDL_Event>(), 100);
+            }
+            self.pump();
+        }
+        sdl3::pause_audio_off_screen(false);
+        // the time away is no frame's
+        self.last = 0;
+    }
+
+    #[cfg(not(any(os = "ios", os = "android")))]
+    fn wait_for_return(&mut self) {}
+
+    /// The app's own texture at the size frames have now, made anew when the size changed.
+    fn offscreen_view(&mut self) -> TextureView {
+        let (width, height) = self.size;
+        let fits = match &self.offscreen {
+            Some(texture) => texture.width() == width && texture.height() == height,
+            None => false,
+        };
+        if !fits {
+            self.offscreen = Some(self.device.texture(&TextureDesc { label: "frame", ..TextureDesc::target(width, height, self.format) }));
+        }
+        match &self.offscreen {
+            Some(texture) => texture.view().clone(),
+            None => panic("the app's texture was just made"),
+        }
+    }
+
+    /// Begins a frame: reads the events, measures the time and gives what to draw to.
+    /// `None` when the loop has ended.
+    ///
+    /// On a phone this is also where the program waits while it is off the screen: the
+    /// frame in which [App::suspending] is true is the last before the wait, and the first
+    /// after it has [App::resumed] true and the events of the time between.
+    pub fn frame(&mut self) -> Option<Frame> {
+        self.events.clear();
+        self.raw.clear();
+        // what the frame before was told, it was told once
+        self.leaving = false;
+        self.returned = false;
+        self.short_of_memory = false;
+        if self.suspended {
+            self.wait_for_return();
+        }
+        let trace = core::trace_frame("ebegine");
+        self.pump();
+        if !self.running {
+            self.save_pipeline_cache();
+            trace.discard();
+            return None;
+        }
+        // what the first screens and the first minutes made, in case the program ends
+        // without leaving the screen first
+        if self.number == CACHE_FIRST_SAVE || (self.number > 0 && self.number % CACHE_SAVE_EVERY == 0) {
+            self.save_pipeline_cache();
+        }
+        if self.display_rate > 0.0 {
+            if let Some(window) = self.window {
+                // Android gives the window another surface each time the app is back
+                sdl3::request_frame_rate(window, self.display_rate);
+            }
+        }
+        let now = sdl3::ticks_ns();
+        let mut dt = if self.last == 0 { 1.0 / 60.0 } else { (now - self.last) as f32 / 1000000000.0 };
+        self.last = now;
+        if dt > 0.0 {
+            let rate = 1.0 / dt;
+            self.fps = if self.fps == 0.0 { rate } else { self.fps + (rate - self.fps) * 0.1 };
+        }
+        if dt > 0.25 {
+            dt = 0.25;
+        }
+        let mut on_screen: Option<ScreenFrame> = None;
+        match &mut self.screen {
+            Some(screen) => {
+                if !self.capture {
+                    on_screen = screen.acquire();
+                }
+                let (width, height) = screen.size();
+                self.size = (if width > 0 { width } else { 1 }, if height > 0 { height } else { 1 });
+            }
+            None => {}
+        }
+        let offscreen = if on_screen.is_some() { None } else { Some(self.offscreen_view()) };
+        let frame = Frame {
+            dt,
+            time: (now - self.started) as f64 / 1000000000.0,
+            number: self.number,
+            trace,
+            encoder: self.device.encoder("frame"),
+            screen: on_screen,
+            offscreen,
+            width: self.size.0,
+            height: self.size.1,
+        };
+        self.number += 1;
+        Some(frame)
+    }
+
+    /// Ends a frame: submits its passes and shows it.
+    pub fn finish(&mut self, frame: Frame) {
+        let Frame { dt: _, time: _, number: _, trace, encoder, screen: on_screen, offscreen, width: _, height: _ } = frame;
+        self.device.submit(encoder);
+        match on_screen {
+            Some(shown) => match &mut self.screen {
+                Some(screen) => screen.present(shown),
+                None => {}
+            },
+            None => {
+                let wanted = self.capture;
+                self.capture = false;
+                // the view is let go before the texture is read or made anew
+                let _ = offscreen;
+                match self.shot.take() {
+                    Some(path) => match self.captured() {
+                        Ok(image) => match image.save_png(path.as_str()) {
+                            Ok(_) => {}
+                            Err(why) => eprintln("screenshot {}: {}", path, why),
+                        },
+                        Err(error) => eprintln("screenshot {}: {}", path, error.message()),
+                    },
+                    None => {}
+                }
+                match &mut self.screen {
+                    Some(screen) => {
+                        screen.skip();
+                        // nothing paces a loop whose window gets no frames
+                        if !wanted {
+                            sdl3::delay(10);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if self.fps_cap > 0 {
+            self.wait_for_cap();
+        }
+        if !self.focused && self.inactive_sleep_ms > 0 && self.window.is_some() {
+            sdl3::delay(self.inactive_sleep_ms);
+        }
+        trace.finish();
+    }
+
+    #[cfg(not(arch = "wasm32"))]
+    fn wait_for_cap(&self) {
+        let frame = 1000000000 / self.fps_cap as u64;
+        let spent = sdl3::ticks_ns() - self.last;
+        if spent < frame {
+            sdl3::delay_ns(frame - spent);
+        }
+    }
+
+    #[cfg(arch = "wasm32")]
+    fn wait_for_cap(&self) {}
+}
+
+/// The frame at which the pipeline cache is first written, about ten seconds in, and how
+/// many frames later it is written again when it grew: about five minutes.
+const CACHE_FIRST_SAVE: u64 = 600;
+const CACHE_SAVE_EVERY: u64 = 18000;
+
+/// Gives the device the pipeline cache kept at `path`, a new one when there is none yet,
+/// and says how many bytes the file had. Nothing for an empty path or a GPU without such a
+/// cache.
+#[cfg(not(arch = "wasm32"))]
+fn load_pipeline_cache(device: &Gpu, path: str) -> usize {
+    if path.is_empty() {
+        return 0;
+    }
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(_) => Vec::new(),
+    };
+    if device.set_pipeline_cache(data.as_slice()) { data.len() } else { 0 }
+}
+
+#[cfg(arch = "wasm32")]
+fn load_pipeline_cache(_device: &Gpu, _path: str) -> usize {
+    0
+}
+
+/// Writes the cache whole or not at all: a program ended halfway leaves the old file.
+#[cfg(not(arch = "wasm32"))]
+fn write_pipeline_cache(path: str, data: [u8]) -> Result<(), io::Error> {
+    fs::write_atomic(path, data)
+}
+
+#[cfg(arch = "wasm32")]
+fn write_pipeline_cache(_path: str, _data: [u8]) -> Result<(), io::Error> {
+    Ok(())
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.save_pipeline_cache();
+        // the screen goes before its window
+        self.offscreen = None;
+        self.screen = None;
+        match self.window {
+            Some(window) => {
+                window.destroy();
+                sdl3::quit();
+            }
+            None => {}
+        }
+    }
+}

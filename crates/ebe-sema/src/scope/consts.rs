@@ -9,6 +9,8 @@ pub(super) struct ConstCx<'a> {
     pub(super) imports: &'a BTreeMap<FileId, BTreeMap<String, Import>>,
     pub(super) own_arity: &'a HashMap<DefId, usize>,
     pub(super) own_traits: &'a BTreeMap<DefId, usize>,
+    pub(super) assoc_consts: &'a BTreeMap<DefId, BTreeMap<String, DefId>>,
+    pub(super) aliases: &'a BTreeMap<DefId, AliasSig>,
     pub(super) done: BTreeMap<DefId, ConstSig>,
     pub(super) visiting: Vec<DefId>,
     pub(super) diags: Vec<(FileId, Diagnostic)>,
@@ -42,6 +44,8 @@ impl ConstCx<'_> {
             own_traits: Some(self.own_traits),
             own_trait_defs: None,
             own_unsized: None,
+            own_assoc_consts: Some(self.assoc_consts),
+            own_aliases: Some(self.aliases),
         };
         let mut local = Vec::new();
         let cx = TyCx::new(&[], None);
@@ -141,6 +145,8 @@ pub(super) struct AggCx<'a> {
     pub(super) imports: &'a BTreeMap<FileId, BTreeMap<String, Import>>,
     pub(super) own_arity: &'a HashMap<DefId, usize>,
     pub(super) own_traits: &'a BTreeMap<DefId, usize>,
+    pub(super) assoc_consts: &'a BTreeMap<DefId, BTreeMap<String, DefId>>,
+    pub(super) aliases: &'a BTreeMap<DefId, AliasSig>,
     pub(super) adts: &'a BTreeMap<DefId, AdtDef>,
     pub(super) consts: &'a mut BTreeMap<DefId, ConstSig>,
     pub(super) visiting: Vec<DefId>,
@@ -244,6 +250,8 @@ impl AggCx<'_> {
             own_traits: Some(self.own_traits),
             own_trait_defs: None,
             own_unsized: None,
+            own_assoc_consts: Some(self.assoc_consts),
+            own_aliases: Some(self.aliases),
         }
     }
 
@@ -341,11 +349,11 @@ impl AggCx<'_> {
                     let (last, head) = path.split_last()?;
                     let index = variants.iter().position(|v| &v.name == last)?;
                     let named_here = head.is_empty() && matches!(last.as_str(), "Some" | "None" | "Ok" | "Err");
-                    let same = !head.is_empty() && this.resolver(file).resolve_type_path(head).ok() == Some(*id);
+                    let same = !head.is_empty() && this.resolver(file).resolve_adt_path(head) == Some(*id);
                     (named_here || same).then_some(index)
                 };
                 let is_this_struct = |this: &Self, path: &[String]| {
-                    matches!(def.kind, AdtKind::Struct(_)) && this.resolver(file).resolve_type_path(path).ok() == Some(*id)
+                    matches!(def.kind, AdtKind::Struct(_)) && this.resolver(file).resolve_adt_path(path) == Some(*id)
                 };
                 match expr {
                     ConstExpr::Struct { path, fields } => {
@@ -403,3 +411,110 @@ impl AggCx<'_> {
     }
 }
 
+
+/// Resolves the type aliases of a package, each after the aliases it names.
+pub(super) struct AliasCx<'a> {
+    pub(super) input: &'a PackageInput<'a>,
+    pub(super) env: &'a Env,
+    pub(super) types: &'a BTreeMap<String, DefId>,
+    pub(super) values: &'a BTreeMap<String, DefId>,
+    pub(super) imports: &'a BTreeMap<FileId, BTreeMap<String, Import>>,
+    pub(super) own_arity: &'a HashMap<DefId, usize>,
+    pub(super) own_traits: &'a BTreeMap<DefId, usize>,
+    pub(super) own_unsized: &'a HashMap<DefId, Vec<u32>>,
+    pub(super) own_consts: Option<&'a BTreeMap<DefId, ConstSig>>,
+    pub(super) assoc_consts: &'a BTreeMap<DefId, BTreeMap<String, DefId>>,
+    pub(super) done: BTreeMap<DefId, AliasSig>,
+    pub(super) visiting: Vec<DefId>,
+    pub(super) diags: Vec<(FileId, Diagnostic)>,
+}
+
+impl AliasCx<'_> {
+    fn resolver(&self, file: FileId) -> Resolver<'_> {
+        Resolver {
+            env: self.env,
+            pkg: &self.input.path,
+            file: None,
+            types: self.types,
+            values: self.values,
+            imports: self.imports.get(&file),
+            own_arity: Some(self.own_arity),
+            own_consts: self.own_consts,
+            own_traits: Some(self.own_traits),
+            own_trait_defs: None,
+            own_unsized: Some(self.own_unsized),
+            own_assoc_consts: Some(self.assoc_consts),
+            own_aliases: Some(&self.done),
+        }
+    }
+
+    /// Every alias of the package.
+    pub(super) fn define_all(&mut self) {
+        for (file, tree) in &self.input.files {
+            for (index, def) in tree.defs.iter().enumerate() {
+                if matches!(def.kind, DefKind::TypeAlias(_)) {
+                    self.define(DefId { file: *file, index: tree.def_index(index) });
+                }
+            }
+        }
+    }
+
+    fn define(&mut self, id: DefId) {
+        if self.done.contains_key(&id) || self.visiting.contains(&id) {
+            return;
+        }
+        let Some(tree) = self.input.files.iter().find(|(file, _)| *file == id.file).map(|f| f.1) else { return };
+        let Some(def) = tree.def(id.index) else { return };
+        let DefKind::TypeAlias(target) = &def.kind else { return };
+        self.visiting.push(id);
+        // the aliases this one names come first
+        let mut named = Vec::new();
+        type_paths(target, &mut named);
+        let mut cycle = false;
+        for segments in named {
+            if segments.len() == 1 && def.generics.contains(&segments[0]) {
+                continue;
+            }
+            let Ok(other) = self.resolver(id.file).resolve_type_path(&segments) else { continue };
+            if other == id || self.visiting.contains(&other) {
+                cycle = true;
+            } else if self.input.files.iter().any(|(file, _)| *file == other.file) {
+                self.define(other);
+            }
+        }
+        self.visiting.pop();
+        let mut local = Vec::new();
+        let ty = if cycle {
+            local.push(Diagnostic::error(
+                def.name_span,
+                format!("type alias `{}` stands for a type that names it again; a type alias cannot refer to itself", def.name),
+            ));
+            Ty::Error
+        } else {
+            let cx = TyCx::new(&def.generics, None);
+            self.resolver(id.file).resolve_type(target, &cx, &mut local)
+        };
+        self.diags.extend(local.into_iter().map(|d| (id.file, d)));
+        self.done.insert(id, AliasSig { id, name: def.name.clone(), generics: def.generics.clone(), ty, is_pub: def.is_pub });
+    }
+}
+
+/// The paths of the named types in `ty`, at any depth.
+fn type_paths(ty: &TypeRef, out: &mut Vec<Vec<String>>) {
+    match ty {
+        TypeRef::Path { segments, args, .. } => {
+            out.push(segments.clone());
+            args.iter().for_each(|a| type_paths(a, out));
+        }
+        TypeRef::Ref(t, _) | TypeRef::Ptr(t) | TypeRef::Array(t, _, _) | TypeRef::SliceMut(t) | TypeRef::Slice(t) => {
+            type_paths(t, out)
+        }
+        TypeRef::FnPtr(params, ret) | TypeRef::Closure(_, params, ret) => {
+            params.iter().for_each(|p| type_paths(p, out));
+            type_paths(ret, out);
+        }
+        TypeRef::Tuple(items, _) => items.iter().for_each(|t| type_paths(t, out)),
+        TypeRef::Dyn(bound) => bound.args.iter().chain(bound.assoc.iter().map(|(_, t)| t)).for_each(|t| type_paths(t, out)),
+        TypeRef::Unit | TypeRef::Never | TypeRef::Infer(_) | TypeRef::Error => {}
+    }
+}

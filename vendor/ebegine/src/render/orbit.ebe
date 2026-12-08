@@ -1,0 +1,175 @@
+//! A camera that orbits what it follows: the mouse turns it while the pointer is locked to
+//! the window, the wheel moves it nearer and farther, and it catches up with its target
+//! smoothly.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::input::Input;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let input = Input::new();
+//! # let player = Vec3::new(0.0, 1.0, 0.0);
+//! let mut orbit = OrbitCamera::looking_from(Vec3::new(5.0, 6.0, 9.0), player);
+//! // each frame, after `input.update(&app)`:
+//! orbit.target = player;
+//! orbit.update(&mut app, &input, frame.dt);
+//! let view = orbit.camera().seen_in(Viewport::new(frame.width(), frame.height()));
+//! ```
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::app::App;
+use ebegine::input;
+use ebegine::input::Input;
+
+/// A camera that orbits a target at a distance, turned by the mouse and zoomed by the wheel.
+/// Call [OrbitCamera::update] every frame and draw with [OrbitCamera::camera].
+#[reflect]
+pub struct OrbitCamera {
+    /// The point looked at; set it to what the camera follows.
+    pub target: Vec3,
+    /// The turn around the vertical axis, in radians; at 0 the camera is on the +Z side of
+    /// the target, looking along -Z.
+    pub yaw: f32,
+    /// The angle above the horizon, in radians.
+    pub pitch: f32,
+    /// How far the camera is from the target, in world units.
+    pub distance: f32,
+    /// The nearest the wheel zooms in to; half the starting distance at first.
+    pub min_distance: f32,
+    /// The farthest the wheel zooms out to; twice the starting distance at first.
+    pub max_distance: f32,
+    /// The lowest the mouse tilts the camera, in radians above the horizon.
+    pub min_pitch: f32,
+    /// The highest the mouse tilts the camera, in radians above the horizon.
+    pub max_pitch: f32,
+    /// Radians a unit of mouse movement, in the system's units (what a pixel of an ordinary
+    /// screen is).
+    pub sensitivity: f32,
+    /// How much one notch of the wheel changes the distance.
+    pub zoom_step: f32,
+    /// How quickly the camera catches up with its target; 0 jumps at once.
+    pub smoothing: f32,
+    /// The key (`input::KEY_..`) that locks the pointer to the window and frees it;
+    /// `input::KEY_NULL` for none. Space at first.
+    pub lock_key: i32,
+    /// The vertical field of view, in radians; 45 degrees at first.
+    pub fov_y: f32,
+    /// Whether [OrbitCamera::update] reads the mouse, the wheel and the lock key. Turn it
+    /// off while something else has them; the camera still follows.
+    pub input: bool,
+    locked: bool,
+    focus: Vec3,
+}
+
+impl OrbitCamera {
+    /// A camera `distance` away from `target`, looking down at it from `pitch` radians.
+    pub fn new(target: Vec3, distance: f32, pitch: f32) -> OrbitCamera {
+        OrbitCamera {
+            target,
+            yaw: 0.0,
+            pitch,
+            distance,
+            min_distance: distance * 0.5,
+            max_distance: distance * 2.0,
+            min_pitch: 0.1,
+            max_pitch: 1.45,
+            sensitivity: 0.004,
+            zoom_step: 0.5,
+            smoothing: 12.0,
+            lock_key: input::KEY_SPACE,
+            fov_y: f32::FRAC_PI_4,
+            input: true,
+            locked: false,
+            focus: target,
+        }
+    }
+
+    /// A camera placed like one at `position` looking at `target`.
+    pub fn looking_from(position: Vec3, target: Vec3) -> OrbitCamera {
+        let d = position - target;
+        let distance = d.length().max(0.001);
+        let pitch = (d.y / distance).clamp(-1.0, 1.0).asin();
+        let mut orbit = OrbitCamera::new(target, distance, pitch);
+        orbit.yaw = d.x.atan2(d.z);
+        orbit
+    }
+
+    /// Whether the pointer is locked, the mouse turning the camera.
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Locks the pointer to `app`'s window, to turn the camera with the mouse, or frees it.
+    pub fn set_locked(&mut self, app: &mut App, locked: bool) {
+        if locked != self.locked {
+            self.locked = locked;
+            app.set_mouse_locked(locked);
+        }
+    }
+
+    /// Reads the frame's input and follows the target: the lock key unless the keyboard is
+    /// taken ([Input::keyboard_taken]), the mouse's movement while the pointer is locked, and
+    /// the wheel unless the mouse is taken ([Input::mouse_taken]).
+    pub fn update(&mut self, app: &mut App, input: &Input, dt: f32) {
+        if self.input {
+            if self.lock_key != input::KEY_NULL && !input.keyboard_taken() && input.key_pressed(self.lock_key) {
+                let locked = !self.locked;
+                self.set_locked(app, locked);
+            }
+            if self.locked {
+                self.turn(input.mouse_delta() / app.scale());
+            }
+            if !input.mouse_taken() {
+                self.zoom(input.wheel().y);
+            }
+        }
+        self.follow(dt);
+    }
+
+    /// Turns the camera as the mouse moving by `delta` does: to the right turns it to the
+    /// left around the target, down lifts it, no further than the two pitches allow.
+    pub fn turn(&mut self, delta: Vec2) {
+        self.yaw -= delta.x * self.sensitivity;
+        self.pitch = (self.pitch + delta.y * self.sensitivity).clamp(self.min_pitch, self.max_pitch);
+    }
+
+    /// Moves the camera nearer by `notches` of the wheel, or farther when negative, no
+    /// further than the two distances allow.
+    pub fn zoom(&mut self, notches: f32) {
+        if notches != 0.0 {
+            self.distance = (self.distance - notches * self.zoom_step).clamp(self.min_distance, self.max_distance);
+        }
+    }
+
+    /// Moves what the camera looks at toward the target, as `dt` seconds passing do.
+    pub fn follow(&mut self, dt: f32) {
+        if self.smoothing <= 0.0 {
+            self.focus = self.target;
+        } else {
+            let t = (self.smoothing * dt).min(1.0);
+            self.focus = self.focus.lerp(self.target, t);
+        }
+    }
+
+    /// Jumps straight to the target, as after a teleport.
+    pub fn snap(&mut self) {
+        self.focus = self.target;
+    }
+
+    /// The point the camera looks at now: the target, once it has caught up.
+    pub fn focus(&self) -> Vec3 {
+        self.focus
+    }
+
+    /// Where the camera is.
+    pub fn position(&self) -> Vec3 {
+        let horizontal = self.distance * self.pitch.cos();
+        self.focus + Vec3::new(horizontal * self.yaw.sin(), self.distance * self.pitch.sin(), horizontal * self.yaw.cos())
+    }
+
+    /// The camera to draw the frame with.
+    pub fn camera(&self) -> Camera {
+        Camera::perspective(self.fov_y).looking_at(self.position(), self.focus, Vec3::Y)
+    }
+}

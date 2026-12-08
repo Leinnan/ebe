@@ -1,0 +1,174 @@
+// Tests of groups, storage sorting, bundles, required components and copies of entities.
+
+#[copy]
+#[reflect]
+struct Gp { v: i32 }
+#[copy]
+#[reflect]
+struct Gv { v: i32 }
+#[reflect]
+struct Gtag {}
+struct Gmass { kg: i32 }
+struct Gbody {}
+struct Gshape { sides: i32 }
+
+/// The sum of `Gp * Gv` over the entities that have both, by plain query.
+fn joined(w: &mut World) -> i32 {
+    let mut total = 0;
+    let sum = &mut total;
+    Query::<(Read<Gp>, Read<Gv>)>::new().for_each(w, |_w, _e, row| {
+        let (p, v) = row;
+        *sum += p.v * v.v;
+    });
+    total
+}
+
+/// Every group row has all the owned components, and every entity with them is in it.
+fn check_group(w: &mut World) {
+    let members = Query::<(Read<Gp>, Read<Gv>)>::new().entities(w);
+    assert_eq(w.group_len::<(Gp, Gv)>(), Some(members.len()));
+    let mut rows = 0;
+    let count = &mut rows;
+    Query::<(Read<Gp>, Read<Gv>)>::new().for_each_slice(w, |world, entities, cols| {
+        let (ps, vs) = cols;
+        let mut i = 0usize;
+        while i < entities.len() {
+            assert_eq(world.component::<Gp>(entities[i]).unwrap().v, ps[i].v);
+            assert_eq(world.component::<Gv>(entities[i]).unwrap().v, vs[i].v);
+            i += 1;
+        }
+        *count += entities.len();
+    });
+    assert_eq(rows, members.len());
+}
+
+#[test]
+fn groups_keep_their_tables_in_step_through_changes() {
+    let mut w = World::new();
+    let mut es: Vec<Entity> = Vec::new();
+    for i in 0..40 {
+        let e = w.spawn();
+        w.insert(e, Gp { v: i });
+        if i % 3 != 0 {
+            w.insert(e, Gv { v: i % 5 });
+        }
+        es.push(e);
+    }
+    let before = joined(&mut w);
+    // declaring the group sorts the existing entities in
+    w.group::<(Gp, Gv)>();
+    w.group::<(Gv, Gp)>();
+    check_group(&mut w);
+    assert_eq(joined(&mut w), before);
+    // new members, removals and despawns keep the group whole
+    w.insert(es[0], Gv { v: 7 });
+    w.remove::<Gv>(es[1]);
+    w.remove::<Gp>(es[2]);
+    w.despawn(es[4]);
+    let late = w.spawn_with((Gp { v: 100 }, Gv { v: 2 }));
+    check_group(&mut w);
+    let mut expect = 0;
+    for e in w.entities() {
+        if let (Some(p), Some(v)) = (w.component::<Gp>(e), w.component::<Gv>(e)) {
+            expect += p.v * v.v;
+        }
+    }
+    assert_eq(joined(&mut w), expect);
+    assert(w.has::<Gv>(late));
+    // a query with more terms than the group drives from it and looks the rest up
+    w.insert(es[5], Gtag {});
+    assert_eq(Query::<(Read<Gp>, Read<Gv>, Read<Gtag>)>::new().count(&w), 1);
+    assert_eq(Query::<(Read<Gp>, Read<Gv>)>::new().without::<Gtag>().count(&w), w.group_len::<(Gp, Gv)>().unwrap() - 1);
+}
+
+#[test(panics = "is in a group already")]
+fn a_table_belongs_to_one_group() {
+    let mut w = World::new();
+    w.group::<(Gp, Gv)>();
+    w.group::<(Gp, Gtag)>();
+}
+
+#[test]
+fn sorting_orders_a_table_and_its_group() {
+    let mut w = World::new();
+    for i in 0..10 {
+        let e = w.spawn();
+        w.insert(e, Gp { v: (i * 7) % 10 });
+        w.insert(e, Gv { v: i });
+    }
+    w.sort::<Gp>(|a: &Gp, b: &Gp| -> Ordering { if a.v < b.v { Ordering::Less } else if a.v > b.v { Ordering::Greater } else { Ordering::Equal } });
+    let mut seen: Vec<i32> = Vec::new();
+    let out = &mut seen;
+    Query::<Read<Gp>>::new().for_each(&mut w, |_w, _e, p| {
+        out.push(p.v);
+    });
+    assert_eq(format("{:?}", seen.as_slice()), "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]");
+    // in a group, the other table follows
+    w.group::<(Gp, Gv)>();
+    w.sort::<Gv>(|a: &Gv, b: &Gv| -> Ordering { if a.v > b.v { Ordering::Less } else if a.v < b.v { Ordering::Greater } else { Ordering::Equal } });
+    let mut pairs: Vec<(i32, i32)> = Vec::new();
+    let out = &mut pairs;
+    Query::<(Read<Gp>, Read<Gv>)>::new().for_each_slice(&mut w, |_w, _e, cols| {
+        let (ps, vs) = cols;
+        for i in 0..ps.len() {
+            out.push((vs[i].v, ps[i].v));
+        }
+    });
+    assert_eq(pairs[0]._0, 9);
+    for pair in &pairs {
+        assert_eq(pair._1, (pair._0 * 7) % 10);
+    }
+    check_group(&mut w);
+}
+
+#[test]
+fn bundles_are_in_place_before_hooks_run() {
+    let mut w = World::new();
+    w.insert_resource(0i32);
+    w.on_add::<Gp>(|w: &mut World, e: Entity| {
+        // the bundle's other component is there already
+        let v = w.component::<Gv>(e).unwrap().v;
+        *w.resource_mut::<i32>() += v;
+    });
+    let e = w.spawn_with((Gp { v: 1 }, Gv { v: 5 }));
+    assert_eq(*w.resource::<i32>(), 5);
+    w.insert_bundle(e, (Gp { v: 2 }, Gtag {}));
+    assert_eq(w.component::<Gp>(e).unwrap().v, 2);
+    assert(w.has::<Gtag>(e));
+    let many = w.spawn_batch(4, |i| (Gv { v: i as i32 }, Gp { v: 0 }));
+    assert_eq(many.len(), 4);
+    assert_eq(*w.resource::<i32>(), 5 + 0 + 1 + 2 + 3);
+}
+
+#[test]
+fn required_components_come_along_and_chain() {
+    let mut w = World::new();
+    w.require::<Gbody, Gmass>(|| Gmass { kg: 1 });
+    w.require::<Gmass, Gshape>(|| Gshape { sides: 4 });
+    let rock = w.spawn();
+    w.insert(rock, Gbody {});
+    assert_eq(w.component::<Gmass>(rock).unwrap().kg, 1);
+    assert_eq(w.component::<Gshape>(rock).unwrap().sides, 4);
+    // what is given is kept
+    let feather = w.spawn_with((Gbody {}, Gmass { kg: 0 }));
+    assert_eq(w.component::<Gmass>(feather).unwrap().kg, 0);
+    assert_eq(w.component::<Gshape>(feather).unwrap().sides, 4);
+}
+
+#[test]
+fn entities_are_copied_with_their_registered_components() {
+    let mut w = World::new();
+    w.register::<Gp>();
+    w.register::<Gv>();
+    let parent = w.spawn();
+    let e = w.spawn_with((Gp { v: 3 }, Gv { v: 4 }));
+    w.insert(e, Name::new("orc"));
+    w.set_parent(e, parent);
+    let copy = w.clone_entity(e);
+    assert(copy != e);
+    assert_eq(w.component::<Gp>(copy).unwrap().v, 3);
+    assert_eq(w.component::<Gv>(copy).unwrap().v, 4);
+    assert_eq(w.component::<Name>(copy).unwrap().as_str(), "orc");
+    assert(w.parent(copy).is_none());
+    assert_eq(w.children(parent).len(), 1);
+}

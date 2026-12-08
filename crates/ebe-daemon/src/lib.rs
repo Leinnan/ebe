@@ -1,9 +1,10 @@
-//! The Ebe daemon: one long-lived process per workspace that owns the compiler engine and the
-//! redb cache. Editors (through `ebe lsp`) and the command line are thin clients that talk to
-//! it over a Unix domain socket, or on Windows over an authenticated loopback connection.
+//! Compiler daemons for each workspace configuration. Editors and command-line clients talk
+//! to them over Unix domain sockets or authenticated loopback connections on Windows.
 
 pub mod client;
+pub mod configuration;
 mod lsp;
+mod lsp_bridge;
 pub mod proto;
 pub mod server;
 pub mod transport;

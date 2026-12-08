@@ -240,12 +240,28 @@ pub struct ImVector_ImFontConfigPtr {
     pub Data: **ImFontConfig,
 }
 
+/// Instantiation of ImVector<ImGuiPlatformMonitor>
+#[copy]
+pub struct ImVector_ImGuiPlatformMonitor {
+    pub Size: i32,
+    pub Capacity: i32,
+    pub Data: *ImGuiPlatformMonitor,
+}
+
 /// Instantiation of ImVector<ImTextureData*>
 #[copy]
 pub struct ImVector_ImTextureDataPtr {
     pub Size: i32,
     pub Capacity: i32,
     pub Data: **ImTextureData,
+}
+
+/// Instantiation of ImVector<ImGuiViewport*>
+#[copy]
+pub struct ImVector_ImGuiViewportPtr {
+    pub Size: i32,
+    pub Capacity: i32,
+    pub Data: **ImGuiViewport,
 }
 
 #[copy]
@@ -374,6 +390,10 @@ pub struct ImGuiStyle {
     pub DisplayWindowPadding: ImVec2,
     /// Apply to every windows, menus, popups, tooltips: amount where we avoid displaying contents. Adjust if you cannot see the edges of your screen (e.g. on a TV where scaling has not been configured).
     pub DisplaySafeAreaPadding: ImVec2,
+    /// Docking node has their own CloseButton() to close all docked windows.
+    pub DockingNodeHasCloseButton: bool,
+    /// Thickness of resizing border between docked windows
+    pub DockingSeparatorSize: f32,
     /// Scale software rendered mouse cursor (when io.MouseDrawCursor is enabled). We apply per-monitor DPI scaling over this scale. May be removed later.
     pub MouseCursorScale: f32,
     /// Width/height factor of arrows (0.0f..1.0f).
@@ -390,7 +410,7 @@ pub struct ImGuiStyle {
     pub CurveTessellationMaxError: f32,
     /// Maximum error (in pixels) allowed when using AddCircle()/AddCircleFilled() or drawing rounded corner rectangles with no explicit segment count specified. Decrease for higher quality but more geometry.
     pub CircleTessellationMaxError: f32,
-    pub Colors: [ImVec4; 61],
+    pub Colors: [ImVec4; 63],
     /// Delay for IsItemHovered(ImGuiHoveredFlags_Stationary). Time required to consider mouse stationary.
     pub HoverStationaryDelay: f32,
     /// Delay for IsItemHovered(ImGuiHoveredFlags_DelayShort). Usually used along with HoverStationaryDelay.
@@ -461,6 +481,30 @@ pub struct ImGuiIO {
     pub ConfigNavCursorVisibleAuto: bool,
     /// = false          // Navigation cursor is always visible.
     pub ConfigNavCursorVisibleAlways: bool,
+    /// = false          // Simplified docking mode: disable window splitting, so docking is limited to merging multiple windows together into tab-bars.
+    pub ConfigDockingNoSplit: bool,
+    /// = false          // Simplified docking mode: disable window merging into a same tab-bar, so docking is limited to splitting windows.
+    pub ConfigDockingNoDockingOver: bool,
+    /// = false          // Enable docking with holding Shift key (reduce visual noise, allows dropping in wider space)
+    pub ConfigDockingWithShift: bool,
+    /// = false          // [BETA] [FIXME: This currently creates regression with auto-sizing and general overhead] Make every single floating window display within a docking node.
+    pub ConfigDockingAlwaysTabBar: bool,
+    /// = false          // [BETA] Make window or viewport transparent when docking and only display docking boxes on the target viewport. Useful if rendering of multiple viewport cannot be synced. Best used with ConfigViewportsNoAutoMerge.
+    pub ConfigDockingTransparentPayload: bool,
+    /// = false;         // Set to make all floating imgui windows always create their own viewport. Otherwise, they are merged into the main host viewports when overlapping it. May also set ImGuiViewportFlags_NoAutoMerge on individual viewport.
+    pub ConfigViewportsNoAutoMerge: bool,
+    /// = false          // Disable default OS task bar icon flag for secondary viewports. When a viewport doesn't want a task bar icon, ImGuiViewportFlags_NoTaskBarIcon will be set on it.
+    pub ConfigViewportsNoTaskBarIcon: bool,
+    /// = true           // Disable default OS window decoration flag for secondary viewports. When a viewport doesn't want window decorations, ImGuiViewportFlags_NoDecoration will be set on it. Enabling decoration can create subsequent issues at OS levels (e.g. minimum window size).
+    pub ConfigViewportsNoDecoration: bool,
+    /// = true           // Disable setting OS window parent to main viewport by default. The platform backend is expected to honor `viewport->ParentViewportID` to setup a parent/child relationship between the OS windows (supported if ImGuiBackendFlags_HasParentViewport is set). When parented: child windows always appear in front of their parent. Set to false if you want viewports to automatically be parent of main viewport, otherwise all viewports will be top-level OS windows. Parent/child relationship may be set on a per-window basis using ImGuiWindowClass.
+    pub ConfigViewportsNoDefaultParent: bool,
+    /// = true // When a platform window is focused (e.g. using Alt+Tab, clicking Platform Title Bar), apply corresponding focus on imgui windows (may clear focus/active id from imgui windows location in other platform windows). In principle this is better enabled but we provide an opt-out, because some Linux window managers tend to eagerly focus windows (e.g. on mouse hover, or even a simple window pos/size change).
+    pub ConfigViewportsPlatformFocusSetsImGuiFocus: bool,
+    /// = false          // [EXPERIMENTAL] Automatically overwrite style.FontScaleDpi when Monitor DPI changes. This will scale fonts but _NOT_ scale sizes/padding for now.
+    pub ConfigDpiScaleFonts: bool,
+    /// = false          // [EXPERIMENTAL] Scale Dear ImGui and Platform Windows when Monitor DPI changes.
+    pub ConfigDpiScaleViewports: bool,
     /// = defined(__APPLE__) // Swap Cmd<>Ctrl keys + OS X style text editing cursor movement using Alt instead of Ctrl, Shortcuts using Cmd/Super instead of Ctrl, Line/Text Start and End using Cmd+Arrows instead of Home/End, Double click selects by word instead of selecting whole text, Multi-selection in lists uses Cmd/Super instead of Ctrl.
     pub ConfigMacOSXBehaviors: bool,
     /// = true           // Enable input queue trickling: some types of events submitted during the same frame (e.g. button down + up) will be spread over multiple frames, improving interactions with low framerates.
@@ -573,6 +617,8 @@ pub struct ImGuiIO {
     pub MouseWheelH: f32,
     /// Mouse actual input peripheral (Mouse/TouchScreen/Pen).
     pub MouseSource: i32,
+    /// (Optional) Modify using io.AddMouseViewportEvent(). With multi-viewports: viewport the OS mouse is hovering. If possible _IGNORING_ viewports with the ImGuiViewportFlags_NoInputs flag is much better (few backends can handle that). Set io.BackendFlags |= ImGuiBackendFlags_HasMouseHoveredViewport if you can provide this info. If you don't imgui will infer the value using the rectangles and last focused time of the viewports it knows about (ignoring other OS windows).
+    pub MouseHoveredViewport: u32,
     /// Keyboard modifier down: Ctrl (non-macOS), Cmd (macOS)
     pub KeyCtrl: bool,
     /// Keyboard modifier down: Shift
@@ -617,6 +663,8 @@ pub struct ImGuiIO {
     pub MouseDownDuration: [f32; 5],
     /// Previous time the mouse button has been down
     pub MouseDownDurationPrev: [f32; 5],
+    /// Maximum distance, absolute, on each axis, of how much mouse has traveled from the clicking point
+    pub MouseDragMaxDistanceAbs: [ImVec2; 5],
     /// Squared maximum distance of how much mouse has traveled from the clicking point (used for moving thresholds)
     pub MouseDragMaxDistanceSqr: [f32; 5],
     /// Touch/Pen pressure (0.0f to 1.0f, should be >0.0f only when MouseDown[0] == true). Helper storage currently unused by Dear ImGui.
@@ -686,6 +734,37 @@ pub struct ImGuiSizeCallbackData {
     pub CurrentSize: ImVec2,
     /// Read-write.  Desired size, based on user's mouse position. Write to this field to restrain resizing.
     pub DesiredSize: ImVec2,
+}
+
+// [ALPHA] Rarely used / very advanced uses only. Use with SetNextWindowClass() and DockSpace() functions.
+// Important: the content of this class is still highly WIP and likely to change and be refactored
+// before we stabilize Docking features. Please be mindful if using this.
+// Provide hints:
+// - To the platform backend via altered viewport flags (enable/disable OS decoration, OS task bar icons, etc.)
+// - To the platform backend for OS level parent/child relationships of viewport (otherwise: default is configured via io.ConfigViewportsNoDefaultParent)
+// - To the docking system for various options and filtering.
+#[copy]
+pub struct ImGuiWindowClass {
+    /// User data. 0 = Default class (unclassed). Windows of different classes cannot be docked with each others.
+    pub ClassId: u32,
+    /// Hint for the platform backend. -1: use default. 0: request platform backend to not parent the platform. != 0: request platform backend to create a parent<>child relationship between the platform windows. Not conforming backends are free to e.g. parent every viewport to the main viewport or not.
+    pub ParentViewportId: u32,
+    /// ID of parent window for shortcut focus route evaluation, e.g. Shortcut() call from Parent Window will succeed when this window is focused.
+    pub FocusRouteParentWindowId: u32,
+    /// Viewport flags to set when a window of this class owns a viewport. This allows you to enforce OS decoration or task bar icon, override the defaults on a per-window basis.
+    pub ViewportFlagsOverrideSet: i32,
+    /// Viewport flags to clear when a window of this class owns a viewport. This allows you to enforce OS decoration or task bar icon, override the defaults on a per-window basis.
+    pub ViewportFlagsOverrideClear: i32,
+    /// [EXPERIMENTAL] TabItem flags to set when a window of this class gets submitted into a dock node tab bar. May use with ImGuiTabItemFlags_Leading or ImGuiTabItemFlags_Trailing.
+    pub TabItemFlagsOverrideSet: i32,
+    /// [EXPERIMENTAL] Dock node flags to set when a window of this class is hosted by a dock node (it doesn't have to be selected!)
+    pub DockNodeFlagsOverrideSet: i32,
+    /// Set to true to enforce single floating windows of this class always having their own docking node (equivalent of setting the global io.ConfigDockingAlwaysTabBar)
+    pub DockingAlwaysTabBar: bool,
+    /// Set to true to allow windows of this class to be docked/merged with an unclassed window. // FIXME-DOCK: Move to DockNodeFlags override?
+    pub DockingAllowUnclassed: bool,
+    /// [EXPERIMENTAL] Pass opaque data for Platform backend to handle.
+    pub PlatformIconData: *u8,
 }
 
 // Data payload for Drag and Drop operations: AcceptDragDropPayload(), GetDragDropPayload()
@@ -1345,7 +1424,7 @@ pub struct ImFont {
 }
 
 // - Currently represents the Platform Window created by the application which is hosting our Dear ImGui windows.
-// - In 'docking' branch with multi-viewport enabled, we extend this concept to have multiple active viewports.
+// - With multi-viewport enabled, we extend this concept to have multiple active viewports.
 // - In the future we will extend this concept further to also represent Platform Monitor and support a "no main platform window" operation mode.
 // - About Main Area vs Work Area:
 //   - Main Area = entire viewport.
@@ -1367,10 +1446,32 @@ pub struct ImGuiViewport {
     pub WorkPos: ImVec2,
     /// Work Area: Size of the viewport minus task bars, menu bars, status bars (<= Size)
     pub WorkSize: ImVec2,
-    /// void* to hold higher-level, platform window handle (e.g. HWND, GLFWWindow*, SDL_Window*)
+    /// 1.0f = 96 DPI = No extra scale.
+    pub DpiScale: f32,
+    /// (Advanced) 0: no parent. Instruct the platform backend to setup a parent/child relationship between platform windows.
+    pub ParentViewportId: u32,
+    /// (Advanced) Direct shortcut to ImGui::FindViewportByID(ParentViewportId). NULL: no parent.
+    pub ParentViewport: *ImGuiViewport,
+    /// The ImDrawData corresponding to this viewport. Valid after Render() and until the next call to NewFrame().
+    pub DrawData: *ImDrawData,
+    /// void* to hold custom data structure for the renderer (e.g. swap chain, framebuffers etc.). generally set by your Renderer_CreateWindow function.
+    pub RendererUserData: *u8,
+    /// void* to hold custom data structure for the OS / platform (e.g. windowing info, render context). generally set by your Platform_CreateWindow function.
+    pub PlatformUserData: *u8,
+    /// void* to hold custom data structure for the OS / platform to specify an icon. Currently unused for exposed to allow experiments.
+    pub PlatformIconData: *u8,
+    /// void* to hold higher-level, platform window handle (e.g. HWND for Win32 backend, Uint32 WindowID for SDL, GLFWWindow* for GLFW), for FindViewportByPlatformHandle().
     pub PlatformHandle: *u8,
-    /// void* to hold lower-level, platform-native window handle (under Win32 this is expected to be a HWND, unused for other platforms)
+    /// void* to hold lower-level, platform-native window handle (always HWND on Win32 platform, unused for other platforms).
     pub PlatformHandleRaw: *u8,
+    /// Platform window has been created (Platform_CreateWindow() has been called). This is false during the first frame where a viewport is being created.
+    pub PlatformWindowCreated: bool,
+    /// Platform window requested move (e.g. window was moved by the OS / host window manager, authoritative position will be OS window position)
+    pub PlatformRequestMove: bool,
+    /// Platform window requested resize (e.g. window was resized by the OS / host window manager, authoritative size will be OS window size)
+    pub PlatformRequestResize: bool,
+    /// Platform window requested closure (e.g. window was moved by the OS / host window manager, e.g. pressing ALT-F4)
+    pub PlatformRequestClose: bool,
 }
 
 // Access via ImGui::GetPlatformIO()
@@ -1399,8 +1500,79 @@ pub struct ImGuiPlatformIO {
     pub DrawCallback_SetSamplerNearest: fn(*ImDrawList, *ImDrawCmd),
     /// Request backend to use sampler associated to texture - only available in some backends: OpenGL2/3 and SDLRenderer3.
     pub DrawCallback_SetSamplerFromTex: fn(*ImDrawList, *ImDrawCmd),
+    /// . . U . .  // Create a new platform window for the given viewport
+    pub Platform_CreateWindow: fn(*ImGuiViewport),
+    /// N . U . D  //
+    pub Platform_DestroyWindow: fn(*ImGuiViewport),
+    /// . . U . .  // Newly created windows are initially hidden so SetWindowPos/Size/Title can be called on them before showing the window
+    pub Platform_ShowWindow: fn(*ImGuiViewport),
+    /// . . U . .  // Set platform window position (given the upper-left corner of client area)
+    pub Platform_SetWindowPos: fn(*ImGuiViewport, ImVec2),
+    /// N . . . .  // (Use ImGuiPlatformIO_SetPlatform_GetWindowPos() to set this from C, otherwise you will likely encounter stack corruption)
+    pub Platform_GetWindowPos: fn(*ImGuiViewport) -> ImVec2,
+    /// . . U . .  // Set platform window client area size (ignoring OS decorations such as OS title bar etc.)
+    pub Platform_SetWindowSize: fn(*ImGuiViewport, ImVec2),
+    /// N . . . .  // Get platform window client area size (Use ImGuiPlatformIO_SetPlatform_GetWindowSize() to set this from C, otherwise you will likely encounter stack corruption)
+    pub Platform_GetWindowSize: fn(*ImGuiViewport) -> ImVec2,
+    /// N . . . .  // Return viewport density. Always 1,1 on Windows, often 2,2 on Retina display on macOS/iOS. MUST BE INTEGER VALUES. (Use ImGuiPlatformIO_SetPlatform_GetWindowFramebufferScale() to set this from C, otherwise you will likely encounter stack corruption)
+    pub Platform_GetWindowFramebufferScale: fn(*ImGuiViewport) -> ImVec2,
+    /// N . . . .  // Move window to front and set input focus
+    pub Platform_SetWindowFocus: fn(*ImGuiViewport),
+    /// . . U . .  //
+    pub Platform_GetWindowFocus: fn(*ImGuiViewport) -> bool,
+    /// N . . . .  // Get platform window minimized state. When minimized, we generally won't attempt to get/set size and contents will be culled more easily
+    pub Platform_GetWindowMinimized: fn(*ImGuiViewport) -> bool,
+    /// . . U . .  // Set platform window title (given an UTF-8 string)
+    pub Platform_SetWindowTitle: fn(*ImGuiViewport, *u8),
+    /// . . U . .  // (Optional) Setup global transparency (not per-pixel transparency)
+    pub Platform_SetWindowAlpha: fn(*ImGuiViewport, f32),
+    /// . . U . .  // (Optional) Called by UpdatePlatformWindows(). Optional hook to allow the platform backend from doing general book-keeping every frame.
+    pub Platform_UpdateWindow: fn(*ImGuiViewport),
+    /// . . . R .  // (Optional) Main rendering (platform side! This is often unused, or just setting a "current" context for OpenGL bindings). 'render_arg' is the value passed to RenderPlatformWindowsDefault().
+    pub Platform_RenderWindow: fn(*ImGuiViewport, *u8),
+    /// . . . R .  // (Optional) Call Present/SwapBuffers (platform side! This is often unused!). 'render_arg' is the value passed to RenderPlatformWindowsDefault().
+    pub Platform_SwapBuffers: fn(*ImGuiViewport, *u8),
+    /// N . . . .  // (Optional) [BETA] FIXME-DPI: DPI handling: Return DPI scale for this viewport. 1.0f = 96 DPI.
+    pub Platform_GetWindowDpiScale: fn(*ImGuiViewport) -> f32,
+    /// . F . . .  // (Optional) [BETA] FIXME-DPI: DPI handling: Called during Begin() every time the viewport we are outputting into changes, so backend has a chance to swap fonts to adjust style.
+    pub Platform_OnChangedViewport: fn(*ImGuiViewport),
+    /// N . . . .  // (Optional) [BETA] Get initial work area inset for the viewport (won't be covered by main menu bar, dockspace over viewport etc.). Default to (0,0),(0,0). 'safeAreaInsets' in iOS land, 'DisplayCutout' in Android land. (Use ImGuiPlatformIO_SetPlatform_GetWindowWorkAreaInsets() to set this from C, otherwise you will likely encounter stack corruption)
+    pub Platform_GetWindowWorkAreaInsets: fn(*ImGuiViewport) -> ImVec4,
+    /// (Optional) For a Vulkan Renderer to call into Platform code (since the surface creation needs to tie them both).
+    pub Platform_CreateVkSurface: fn(*ImGuiViewport, u64, *u8, *u64) -> i32,
+    /// . . U . .  // Create swap chain, frame buffers etc. (called after Platform_CreateWindow)
+    pub Renderer_CreateWindow: fn(*ImGuiViewport),
+    /// N . U . D  // Destroy swap chain, frame buffers etc. (called before Platform_DestroyWindow)
+    pub Renderer_DestroyWindow: fn(*ImGuiViewport),
+    /// . . U . .  // Resize swap chain, frame buffers etc. (called after Platform_SetWindowSize)
+    pub Renderer_SetWindowSize: fn(*ImGuiViewport, ImVec2),
+    /// . . . R .  // (Optional) Clear framebuffer, setup render target, then render the viewport->DrawData. 'render_arg' is the value passed to RenderPlatformWindowsDefault().
+    pub Renderer_RenderWindow: fn(*ImGuiViewport, *u8),
+    /// . . . R .  // (Optional) Call Present/SwapBuffers. 'render_arg' is the value passed to RenderPlatformWindowsDefault().
+    pub Renderer_SwapBuffers: fn(*ImGuiViewport, *u8),
+    pub Monitors: ImVector_ImGuiPlatformMonitor,
     /// List of textures used by Dear ImGui (most often 1) + contents of external texture list is automatically appended into this.
     pub Textures: ImVector_ImTextureDataPtr,
+    /// Main viewports, followed by all secondary viewports.
+    pub Viewports: ImVector_ImGuiViewportPtr,
+}
+
+// (Optional) This is required when enabling multi-viewport. Represent the bounds of each connected monitor/display and their DPI.
+// We use this information for multiple DPI support + clamping the position of popups and tooltips so they don't straddle multiple monitors.
+#[copy]
+pub struct ImGuiPlatformMonitor {
+    /// Coordinates of the area displayed on this monitor (Min = upper left, Max = bottom right)
+    pub MainPos: ImVec2,
+    /// Coordinates of the area displayed on this monitor (Min = upper left, Max = bottom right)
+    pub MainSize: ImVec2,
+    /// Coordinates without task bars / side bars / menu bars. Used to avoid positioning popups/tooltips inside this region. If you don't have this info, please copy the value for MainPos/MainSize.
+    pub WorkPos: ImVec2,
+    /// Coordinates without task bars / side bars / menu bars. Used to avoid positioning popups/tooltips inside this region. If you don't have this info, please copy the value for MainPos/MainSize.
+    pub WorkSize: ImVec2,
+    /// 1.0f = 96 DPI
+    pub DpiScale: f32,
+    /// Backend dependant data (e.g. HMONITOR, GLFWmonitor*, SDL Display Index, NSScreen*)
+    pub PlatformHandle: *u8,
 }
 
 // (Optional) Support for IME (Input Method Editor) via the platform_io.Platform_SetImeDataFn() function. Handler is called during EndFrame().
@@ -1517,6 +1689,9 @@ extern "C" {
     /// get draw list associated to the current window, to append your own drawing primitives
     pub fn ImGui_GetWindowDrawList() -> *ImDrawList;
 
+    /// get DPI scale currently associated to the current window's viewport.
+    pub fn ImGui_GetWindowDpiScale() -> f32;
+
     /// get current window position in screen space (IT IS UNLIKELY YOU EVER NEED TO USE THIS. Consider always using GetCursorScreenPos() and GetContentRegionAvail() instead)
     pub fn ImGui_GetWindowPos() -> ImVec2;
 
@@ -1528,6 +1703,9 @@ extern "C" {
 
     /// get current window height (IT IS UNLIKELY YOU EVER NEED TO USE THIS). Shortcut for GetWindowSize().y.
     pub fn ImGui_GetWindowHeight() -> f32;
+
+    /// get viewport currently associated to the current window.
+    pub fn ImGui_GetWindowViewport() -> *ImGuiViewport;
 
     /// Implied pivot = ImVec2(0, 0)
     pub fn ImGui_SetNextWindowPos(pos: ImVec2, cond: i32);
@@ -1555,6 +1733,9 @@ extern "C" {
 
     /// set next window background color alpha. helper to easily override the Alpha component of ImGuiCol_WindowBg/ChildBg/PopupBg. you may also use ImGuiWindowFlags_NoBackground.
     pub fn ImGui_SetNextWindowBgAlpha(alpha: f32);
+
+    /// set next window viewport
+    pub fn ImGui_SetNextWindowViewport(viewport_id: u32);
 
     /// (not recommended) set current window position - call within Begin()/End(). prefer using SetNextWindowPos(), as this may incur tearing and side-effects.
     pub fn ImGui_SetWindowPos(pos: ImVec2, cond: i32);
@@ -2433,6 +2614,28 @@ extern "C" {
     /// notify TabBar or Docking system of a closed tab/window ahead (useful to reduce visual flicker on reorderable tab bars). For tab-bar: call after BeginTabBar() and before Tab submissions. Otherwise call with a window name.
     pub fn ImGui_SetTabItemClosed(tab_or_docked_window_label: *u8);
 
+    /// Implied size = ImVec2(0, 0), flags = 0, window_class = NULL
+    pub fn ImGui_DockSpace(dockspace_id: u32) -> u32;
+
+    pub fn ImGui_DockSpaceEx(dockspace_id: u32, size: ImVec2, flags: i32, window_class: *ImGuiWindowClass) -> u32;
+
+    /// Implied dockspace_id = 0, viewport = NULL, flags = 0, window_class = NULL
+    pub fn ImGui_DockSpaceOverViewport() -> u32;
+
+    pub fn ImGui_DockSpaceOverViewportEx(dockspace_id: u32, viewport: *ImGuiViewport, flags: i32, window_class: *ImGuiWindowClass) -> u32;
+
+    /// set next window dock id
+    pub fn ImGui_SetNextWindowDockID(dock_id: u32, cond: i32);
+
+    /// set next window class (control docking compatibility + provide hints to platform backend via custom viewport flags and platform parent/child relationship)
+    pub fn ImGui_SetNextWindowClass(window_class: *ImGuiWindowClass);
+
+    /// get dock id of current window, or 0 if not associated to any docking node.
+    pub fn ImGui_GetWindowDockID() -> u32;
+
+    /// is current window docked into another window?
+    pub fn ImGui_IsWindowDocked() -> bool;
+
     /// start logging to tty (stdout)
     pub fn ImGui_LogToTTY(auto_open_depth: i32);
 
@@ -2567,11 +2770,17 @@ extern "C" {
     /// return primary/default viewport. This can never be NULL.
     pub fn ImGui_GetMainViewport() -> *ImGuiViewport;
 
-    /// this draw list will be the first rendered one. Useful to quickly draw shapes/text behind dear imgui contents.
+    /// Implied viewport = NULL
     pub fn ImGui_GetBackgroundDrawList() -> *ImDrawList;
 
-    /// this draw list will be the last rendered one. Useful to quickly draw shapes/text over dear imgui contents.
+    /// get background draw list for the given viewport or viewport associated to the current window. this draw list will be the first rendering one. Useful to quickly draw shapes/text behind dear imgui contents.
+    pub fn ImGui_GetBackgroundDrawListEx(viewport: *ImGuiViewport) -> *ImDrawList;
+
+    /// Implied viewport = NULL
     pub fn ImGui_GetForegroundDrawList() -> *ImDrawList;
+
+    /// get foreground draw list for the given viewport or viewport associated to the current window. this draw list will be the top-most rendered one. Useful to quickly draw shapes/text over dear imgui contents.
+    pub fn ImGui_GetForegroundDrawListEx(viewport: *ImGuiViewport) -> *ImDrawList;
 
     /// test if rectangle (of given size, starting from cursor position) is visible / not clipped.
     pub fn ImGui_IsRectVisibleBySize(size: ImVec2) -> bool;
@@ -2741,11 +2950,41 @@ extern "C" {
 
     pub fn ImGui_MemFree(ptr: *u8);
 
+    /// call in main loop. will call CreateWindow/ResizeWindow/etc. platform functions for each secondary viewport, and DestroyWindow for each inactive viewport.
+    pub fn ImGui_UpdatePlatformWindows();
+
+    /// Implied platform_render_arg = NULL, renderer_render_arg = NULL
+    pub fn ImGui_RenderPlatformWindowsDefault();
+
+    /// call in main loop. will call RenderWindow/SwapBuffers platform functions for each secondary viewport which doesn't have the ImGuiViewportFlags_Minimized flag set. May be reimplemented by user for custom rendering needs.
+    pub fn ImGui_RenderPlatformWindowsDefaultEx(platform_render_arg: *u8, renderer_render_arg: *u8);
+
+    /// call DestroyWindow platform functions for all viewports. call from backend Shutdown() if you need to close platform windows before imgui shutdown. otherwise will be called by DestroyContext().
+    pub fn ImGui_DestroyPlatformWindows();
+
+    /// this is a helper for backends.
+    pub fn ImGui_FindViewportByID(viewport_id: u32) -> *ImGuiViewport;
+
+    /// this is a helper for backends. the type platform_handle is decided by the backend (e.g. HWND, MyWindow*, GLFWwindow* etc.)
+    pub fn ImGui_FindViewportByPlatformHandle(platform_handle: *u8) -> *ImGuiViewport;
+
     /// Construct a zero-size ImVector<> (of any type). This is primarily useful when calling ImFontGlyphRangesBuilder_BuildRanges()
     pub fn ImVector_Construct(vector: *u8);
 
     /// Destruct an ImVector<> (of any type). Important: Frees the vector memory but does not call destructors on contained objects (if they have them)
     pub fn ImVector_Destruct(vector: *u8);
+
+    /// Set ImGuiPlatformIO::Platform_GetWindowWorkAreaInsets in a C-compatible mannner
+    pub fn ImGuiPlatformIO_SetPlatform_GetWindowWorkAreaInsets(getWindowWorkAreaInsetsFunc: fn(*ImGuiViewport, *ImVec4));
+
+    /// Set ImGuiPlatformIO::Platform_GetWindowFramebufferScale in a C-compatible mannner
+    pub fn ImGuiPlatformIO_SetPlatform_GetWindowFramebufferScale(getWindowFramebufferScaleFunc: fn(*ImGuiViewport, *ImVec2));
+
+    /// Set ImGuiPlatformIO::Platform_GetWindowPos in a C-compatible mannner
+    pub fn ImGuiPlatformIO_SetPlatform_GetWindowPos(getWindowPosFunc: fn(*ImGuiViewport, *ImVec2));
+
+    /// Set ImGuiPlatformIO::Platform_GetWindowSize in a C-compatible mannner
+    pub fn ImGuiPlatformIO_SetPlatform_GetWindowSize(getWindowSizeFunc: fn(*ImGuiViewport, *ImVec2));
 
     /// Get the Dear Bindings version which generated these bindings as a string.
     pub fn DearBindings_GetVersion() -> *u8;
@@ -2773,6 +3012,9 @@ extern "C" {
 
     /// Queue a mouse source change (Mouse/TouchScreen/Pen)
     pub fn ImGuiIO_AddMouseSourceEvent(this: *ImGuiIO, source: i32);
+
+    /// Queue a mouse hovered viewport. Requires backend to set ImGuiBackendFlags_HasMouseHoveredViewport to call this (for multi-viewport support).
+    pub fn ImGuiIO_AddMouseViewportEvent(this: *ImGuiIO, id: u32);
 
     /// Queue a gain/loss of focus for the application (generally based on OS/platform focus of your window)
     pub fn ImGuiIO_AddFocusEvent(this: *ImGuiIO, focused: bool);
@@ -3336,6 +3578,8 @@ extern "C" {
     pub fn ImGuiViewport_GetCenter(this: *ImGuiViewport) -> ImVec2;
 
     pub fn ImGuiViewport_GetWorkCenter(this: *ImGuiViewport) -> ImVec2;
+
+    pub fn ImGuiViewport_GetDebugName(this: *ImGuiViewport) -> *u8;
 
     /// Clear all Platform_XXX fields. Typically called on Platform Backend shutdown.
     pub fn ImGuiPlatformIO_ClearPlatformHandlers(this: *ImGuiPlatformIO);

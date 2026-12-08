@@ -235,7 +235,7 @@ fn text_that_is_not_json_is_an_error() {
 
 #[test]
 fn json_of_another_type_is_an_error() {
-    assert_eq(outcome(from_str::<Inner>("{\"a\": 1}")), "field `b` of `Inner` has no value");
+    assert_eq(outcome(from_str::<Inner>("{\"a\": 1}")), "missing field `b` of `Inner`");
     assert_eq(outcome(from_str::<Inner>("{\"a\": 256, \"b\": 2}")), "the number does not fit in a `u8` at byte 6");
     assert_eq(outcome(from_str::<Inner>("{\"a\": -1, \"b\": 2}")), "`-1` is not a whole number that fits in a `u8` at byte 6");
     assert_eq(outcome(from_str::<Inner>("{\"a\": 1.5, \"b\": 2}")), "`1.5` is not a whole number that fits in a `u8` at byte 6");
@@ -252,8 +252,8 @@ fn json_of_another_type_is_an_error() {
     assert_eq(outcome(from_str::<Shape>("\"Circle\"")), "field `0` of `Shape` has no value");
     assert_eq(outcome(from_str::<Shape>("{\"Circle\": 1, \"Empty\": null}")), "expected `}` at byte 12");
     assert_eq(outcome(from_str::<Shape>("{\"Empty\": 1}")), "`Empty` has no fields: expected `null` at byte 10");
-    assert_eq(outcome(from_str::<Shape>("{\"Rect\": {\"w\": 1}}")), "field `h` of `Shape` has no value");
-    assert_eq(outcome(from_str::<Shape>("{\"Rect\": {\"w\": 1, \"h\": 2}}")), "field `h` of `Shape` has no value");
+    assert_eq(outcome(from_str::<Shape>("{\"Rect\": {\"w\": 1}}")), "missing field `height` of `Rect` at byte 8");
+    assert_eq(outcome(from_str::<Shape>("{\"Rect\": {\"w\": 1, \"h\": 2}}")), "missing field `height` of `Rect` at byte 8");
     assert_eq(outcome(from_str::<Shape>("\"Point\"")), "`Shape` has no variant `Point`");
     assert_eq(outcome(from_str::<Shape>("3")), "expected the name of a variant, or an object with one");
     assert_eq(outcome(from_str::<Map<i32, bool>>("{\"x\": true}")), "the key `x` is not a `i32` at byte 1");
@@ -356,10 +356,10 @@ fn a_failed_read_destroys_what_it_had_built() {
     assert_eq(lines[lines.len() - 1], "-- end");
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const LC_NUMERIC: i32 = 4;
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const LC_NUMERIC: i32 = 1;
 
 #[cfg(os = "windows")]
@@ -483,4 +483,123 @@ fn reading_into_fails_on_text_that_is_not_json() {
     assert(read_into("\"five\"", reflect::of_mut(&mut number)).is_err());
     read_into("7", reflect::of_mut(&mut number)).unwrap();
     assert_eq(number, 7);
+}
+
+#[reflect]
+enum Quality {
+    Low,
+    Medium,
+    High,
+}
+
+#[reflect]
+struct Audio {
+    #[default]
+    volume: f32,
+    #[default(0.75)]
+    music: f32,
+    #[default(Medium)]
+    quality: Quality,
+    #[default("Main")]
+    bus: String,
+    #[json(skip)]
+    playing: Vec<u32>,
+    #[json(alias = "recoil_strength")]
+    recoil: f32,
+}
+
+#[test]
+fn missing_fields_take_their_defaults() {
+    let value = from_str::<Audio>("{\"recoil\": 2.0}").unwrap();
+    assert_eq(value.volume, 0.0);
+    assert_eq(value.music, 0.75);
+    assert(value.quality == Quality::Medium);
+    assert_eq(value.bus.as_str(), "Main");
+    assert_eq(value.playing.len(), 0);
+    assert_eq(value.recoil, 2.0);
+    // a skipped field is neither written nor read
+    let mut written = value;
+    written.playing.push(3);
+    let text = to_string(&written).unwrap();
+    assert_eq(text, "{\"volume\":0.0,\"music\":0.75,\"quality\":\"Medium\",\"bus\":\"Main\",\"recoil\":2.0}");
+    let back = from_str::<Audio>("{\"recoil\": 1, \"playing\": [1, 2]}").unwrap();
+    assert_eq(back.playing.len(), 0);
+}
+
+#[test]
+fn an_alias_is_read_but_not_written() {
+    let value = from_str::<Audio>("{\"recoil_strength\": 4.5}").unwrap();
+    assert_eq(value.recoil, 4.5);
+    assert(to_string(&value).unwrap().contains("\"recoil\":4.5"));
+}
+
+#[reflect]
+#[default]
+struct Settings2 {
+    width: u32,
+    title: String,
+    fullscreen: bool,
+}
+
+impl Default for Settings2 {
+    fn default() -> Settings2 {
+        Settings2 { width: 1280, title: String::from("Game"), fullscreen: true }
+    }
+}
+
+#[test]
+fn a_default_struct_fills_every_missing_field_from_its_default() {
+    let value = from_str::<Settings2>("{\"title\": \"Mine\"}").unwrap();
+    assert_eq(value.width, 1280);
+    assert_eq(value.title.as_str(), "Mine");
+    assert(value.fullscreen);
+    let empty = from_str::<Settings2>("{}").unwrap();
+    assert_eq(empty.title.as_str(), "Game");
+}
+
+#[reflect]
+struct Plain {
+    a: i32,
+}
+
+#[reflect]
+struct WantsDefault {
+    #[default]
+    inner: Plain,
+}
+
+#[test]
+fn a_default_that_cannot_be_made_is_an_error() {
+    let missing = from_str::<Plain>("{}").unwrap_err();
+    assert(missing.message.as_str().contains("missing field `a` of `Plain`"), "{}", missing);
+    let undefaulted = from_str::<WantsDefault>("{}").unwrap_err();
+    assert(undefaulted.message.as_str().contains("does not implement `Default`"), "{}", undefaulted);
+}
+
+#[reflect]
+#[json(rename_all = "camelCase")]
+struct Camel {
+    max_speed: f32,
+    #[json(rename = "HP")]
+    hit_points: i32,
+}
+
+#[reflect]
+#[json(rename_all = "lowercase")]
+enum Tier {
+    Off,
+    VeryHigh,
+    Custom { blade_count: u32 },
+}
+
+#[test]
+fn rename_all_renames_fields_of_a_struct_and_variants_of_an_enum() {
+    let text = to_string(&Camel { max_speed: 1.5, hit_points: 3 }).unwrap();
+    assert_eq(text, "{\"maxSpeed\":1.5,\"HP\":3}");
+    let back = from_str::<Camel>(text.as_str()).unwrap();
+    assert_eq(back.max_speed, 1.5);
+    assert_eq(to_string(&Tier::VeryHigh).unwrap(), "\"veryhigh\"");
+    // the fields of a variant keep their names
+    assert_eq(to_string(&Tier::Custom { blade_count: 4 }).unwrap(), "{\"custom\":{\"blade_count\":4}}");
+    assert(from_str::<Tier>("\"off\"").unwrap() == Tier::Off);
 }

@@ -1,0 +1,951 @@
+//! Particles: simulated on the CPU, drawn as quads that face the camera, all those of one
+//! look in one mesh.
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use core::rand::Rng;
+use ebegine::gpu::{Cull, Gpu, Texture};
+use ebegine::shader::Library;
+use gfx_core::{Color, Rect};
+
+/// Where an [Emitter] starts its particles, around the emitter's own transform.
+#[copy]
+pub enum EmitShape {
+    /// At the emitter.
+    Point,
+    /// Anywhere in a ball of this radius.
+    Sphere(f32),
+    /// Anywhere in a box of these half sizes.
+    Box(Vec3),
+    /// Anywhere on a disc of this radius, across the emitter's Y axis.
+    Disc(f32),
+    /// On the edge of a circle of this radius, across the emitter's Y axis.
+    Ring(f32),
+}
+
+/// How a particle's size changes over its life ([ParticleSettings::growth]).
+#[copy]
+pub enum Growth {
+    /// From [ParticleSettings::size]'s `x` at birth to its `y` at death.
+    Linear,
+    /// A size taken at random between `size.x` and `size.y`, grown from nothing over the
+    /// first `rise` of its life (0 to 1), then from `fall` on blended towards `end` times
+    /// itself at death, both eased: `size * smoothstep(0, rise, t) * mix(1, end,
+    /// smoothstep(fall, 1, t))`.
+    Envelope(f32, f32, f32),
+}
+
+impl Growth {
+    /// What the size is multiplied by at `t`, from 0 at birth to 1 at death, for
+    /// [Growth::Envelope]; 1 for [Growth::Linear].
+    pub fn factor(self, t: f32) -> f32 {
+        match self {
+            Growth::Linear => 1.0,
+            Growth::Envelope(rise, fall, end) => {
+                let up = if rise <= 0.0 { 1.0 } else { smooth(0.0, rise, t) };
+                let down = if fall >= 1.0 { 0.0 } else { smooth(fall, 1.0, t) };
+                up * (1.0 + (end - 1.0) * down)
+            }
+        }
+    }
+}
+
+/// Which way a particle's quad lies ([ParticleSettings::facing]).
+#[copy]
+pub enum Facing {
+    /// Facing the camera, turned in the screen's plane by the particle's angle.
+    Camera,
+    /// Along the way it moves, as wide as [ParticleSettings::width] says and longer the
+    /// faster it goes ([ParticleSettings::stretch]), turned about that to face the camera
+    /// as well as it can: sparks, rain, droplets.
+    Velocity,
+}
+
+/// Up to eight colours at times from 0 to 1, in linear light with alpha, blended between:
+/// what a particle's colour is over its life, or a trail's along its age. Colours may be
+/// brighter than 1, to glow.
+///
+/// ```ebe
+/// # use core::math3d::Vec4;
+/// let fire = Gradient::new().key(0.0, Vec4::new(6.0, 4.4, 2.4, 0.0)).key(0.1, Vec4::new(6.0, 4.0, 2.0, 0.55)).key(1.0, Vec4::new(0.6, 0.08, 0.02, 0.0));
+/// ```
+#[copy]
+pub struct Gradient {
+    times: [f32; 8],
+    colors: [Vec4; 8],
+    count: u32,
+}
+
+impl Gradient {
+    /// No colours: a particle with it takes [ParticleSettings::color_start] and
+    /// [ParticleSettings::color_end].
+    pub fn new() -> Gradient {
+        Gradient { times: [0.0; 8], colors: [Vec4::ZERO; 8], count: 0 }
+    }
+
+    /// One colour at all times.
+    pub fn solid(color: Vec4) -> Gradient {
+        Gradient::new().key(0.0, color)
+    }
+
+    /// From `start` at 0 to `end` at 1.
+    pub fn between(start: Vec4, end: Vec4) -> Gradient {
+        Gradient::new().key(0.0, start).key(1.0, end)
+    }
+
+    /// The gradient with `color` at `time`, after the keys it has: keys are given in the
+    /// order of their times. A ninth is not kept.
+    pub fn key(self, time: f32, color: Vec4) -> Gradient {
+        let mut g = self;
+        if g.count < 8 {
+            g.times[g.count as usize] = time;
+            g.colors[g.count as usize] = color;
+            g.count += 1;
+        }
+        g
+    }
+
+    /// How many keys it has.
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    /// Whether it has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The colour at `t`: that of the first key before it, that of the last after it, and
+    /// blended in between.
+    pub fn at(&self, t: f32) -> Vec4 {
+        let n = self.count as usize;
+        if n == 0 {
+            return Vec4::ONE;
+        }
+        if t <= self.times[0] {
+            return self.colors[0];
+        }
+        for i in 1..n {
+            if t <= self.times[i] {
+                let span = self.times[i] - self.times[i - 1];
+                let k = if span <= 0.0 { 1.0 } else { (t - self.times[i - 1]) / span };
+                return self.colors[i - 1].lerp(self.colors[i], k);
+            }
+        }
+        self.colors[n - 1]
+    }
+}
+
+/// How an [Emitter]'s particles start and live. Ranges are `Vec2`s, `x` to `y`, each
+/// particle taking a value at random between them.
+#[copy]
+pub struct ParticleSettings {
+    /// Particles started each second while the emitter emits.
+    pub rate: f32,
+    /// The most particles alive at once; more are not started.
+    pub max: usize,
+    /// Where particles start.
+    pub shape: EmitShape,
+    /// Which way particles go, in the emitter's space.
+    pub direction: Vec3,
+    /// How far from `direction` they may go, as the half angle of a cone, in radians: π
+    /// for every way.
+    pub spread: f32,
+    /// How fast they start, in units a second.
+    pub speed: Vec2,
+    /// How long they live, in seconds.
+    pub lifetime: Vec2,
+    /// What pulls them, in units a second squared, in the world.
+    pub gravity: Vec3,
+    /// How fast the air slows them: the share of their speed lost each second.
+    pub drag: f32,
+    /// Their size, as the width of the quad, at birth (`x`) and at death (`y`).
+    pub size: Vec2,
+    /// How much sizes vary, 0 to 1: 0.2 makes each 20% bigger or smaller at most.
+    pub size_jitter: f32,
+    /// How fast they turn, in radians a second.
+    pub spin: Vec2,
+    /// Their colour (and alpha) at birth.
+    pub color_start: Color,
+    /// Their colour (and alpha) at death; in between they blend.
+    pub color_end: Color,
+    /// What the colour is multiplied by, past 1 to glow with bloom.
+    pub intensity: f32,
+    /// Where [ParticleSettings::shape] is centred, from the emitter, in its space.
+    pub offset: Vec3,
+    /// A speed more, in a direction taken at random among all, from `x` to `y` units a
+    /// second.
+    pub scatter: Vec2,
+    /// A velocity more, each part from minus to plus this, in the emitter's space.
+    pub jitter: Vec3,
+    /// A speed more straight up the world's Y, from `x` to `y`.
+    pub lift: Vec2,
+    /// A speed more around the emitter's Y axis through its middle, from `x` to `y`: a
+    /// swirl, with [EmitShape::Ring] a vortex.
+    pub swirl: Vec2,
+    /// How hard they are pulled to the emitter's middle, in units a second squared; less
+    /// than 0 pushes them away.
+    pub pull: f32,
+    /// How hard they are pushed around the emitter's Y axis, in units a second squared.
+    pub whirl: f32,
+    /// How hard they are pushed from side to side, each in a rhythm of its own, in units
+    /// a second squared: embers, motes.
+    pub wander: f32,
+    /// How fast that side-to-side push turns, in radians a second, along the world's X
+    /// (`x`) and Z (`y`).
+    pub wander_rate: Vec2,
+    /// A particle that comes within this of the emitter's middle dies: 0 for never.
+    pub kill_within: f32,
+    /// A particle that goes farther than this from the emitter's middle dies: 0 for
+    /// never.
+    pub kill_beyond: f32,
+    /// Whether particles move at all: those that stay where they started make a trail
+    /// of where the emitter was.
+    pub moves: bool,
+    /// How the size changes over a particle's life.
+    pub growth: Growth,
+    /// Which way their quads lie.
+    pub facing: Facing,
+    /// With [Facing::Velocity], how much longer than its size a particle is for each unit
+    /// a second it goes: `size * (1 + speed * stretch)`.
+    pub stretch: f32,
+    /// With [Facing::Velocity], how wide a particle is, as a share of its size.
+    pub width: f32,
+    /// Their colour over their life, when it has keys, in place of
+    /// [ParticleSettings::color_start] and [ParticleSettings::color_end]; colours may be
+    /// brighter than 1.
+    pub colors: Gradient,
+}
+
+impl ParticleSettings {
+    /// A slow upward puff of white that fades.
+    pub fn new() -> ParticleSettings {
+        ParticleSettings {
+            rate: 20.0,
+            max: 1000,
+            shape: EmitShape::Point,
+            direction: Vec3::Y,
+            spread: 0.3,
+            speed: Vec2::new(1.0, 2.0),
+            lifetime: Vec2::new(1.0, 2.0),
+            gravity: Vec3::ZERO,
+            drag: 0.0,
+            size: Vec2::new(0.2, 0.4),
+            size_jitter: 0.0,
+            spin: Vec2::ZERO,
+            color_start: Color::white(),
+            color_end: Color::rgba(255, 255, 255, 0),
+            intensity: 1.0,
+            offset: Vec3::ZERO,
+            scatter: Vec2::ZERO,
+            jitter: Vec3::ZERO,
+            lift: Vec2::ZERO,
+            swirl: Vec2::ZERO,
+            pull: 0.0,
+            whirl: 0.0,
+            wander: 0.0,
+            wander_rate: Vec2::new(2.3, 1.9),
+            kill_within: 0.0,
+            kill_beyond: 0.0,
+            moves: true,
+            growth: Growth::Linear,
+            facing: Facing::Camera,
+            stretch: 0.0,
+            width: 1.0,
+            colors: Gradient::new(),
+        }
+    }
+
+    /// Its colour at `t`, from 0 at birth to 1 at death, in linear light with alpha and
+    /// times [ParticleSettings::intensity].
+    pub fn color_at(&self, t: f32) -> Vec4 {
+        let c = if self.colors.is_empty() {
+            let (c0, c1) = (self.color_start.linear(), self.color_end.linear());
+            let (a0, a1) = (self.color_start.alpha(), self.color_end.alpha());
+            let rgb = c0.lerp(c1, t);
+            Vec4::new(rgb.x, rgb.y, rgb.z, a0 + (a1 - a0) * t)
+        } else {
+            self.colors.at(t)
+        };
+        Vec4::new(c.x * self.intensity, c.y * self.intensity, c.z * self.intensity, c.w)
+    }
+
+    /// The size of a particle whose own is `size` (and whose `scale` is 1) at `t`.
+    pub fn size_at(&self, size: f32, t: f32) -> f32 {
+        match self.growth {
+            Growth::Linear => self.size.x + (self.size.y - self.size.x) * t,
+            Growth::Envelope(_, _, _) => size * self.growth.factor(t),
+        }
+    }
+}
+
+#[copy]
+struct Particle {
+    position: Vec3,
+    velocity: Vec3,
+    age: f32,
+    life: f32,
+    angle: f32,
+    spin: f32,
+    scale: f32,
+    size: f32,
+    phase: f32,
+}
+
+/// Particles from one place: started steadily while [Emitter::emitting] (spray from a
+/// sled, smoke) and in bursts with [Emitter::burst] (a crash). Call [Emitter::update] each
+/// frame and draw it through a [Particles].
+pub struct Emitter {
+    /// How its particles start and live; change it at any time.
+    pub settings: ParticleSettings,
+    /// Where it is and which way it faces; particles already started stay in the world.
+    pub transform: Mat4,
+    /// Whether it starts particles at [ParticleSettings::rate].
+    pub emitting: bool,
+    /// What its particles' colours are multiplied by, in linear light with alpha.
+    pub tint: Vec4,
+    particles: Vec<Particle>,
+    pending: f32,
+    rng: Rng,
+    time: f32,
+    // particles still to start of a burst spread over time, and how many a second
+    spreading: f32,
+    spread_rate: f32,
+}
+
+impl Emitter {
+    /// An emitter at the origin, emitting, with no particles yet; `seed` makes its
+    /// randomness repeat.
+    pub fn new(settings: ParticleSettings, seed: u64) -> Emitter {
+        Emitter { settings, transform: Mat4::IDENTITY, emitting: true, tint: Vec4::ONE, particles: Vec::new(), pending: 0.0, rng: Rng::new(seed), time: 0.0, spreading: 0.0, spread_rate: 0.0 }
+    }
+
+    /// Starts new particles, moves and ages the living, and lets the dead go, for a frame
+    /// of `dt` seconds.
+    pub fn update(&mut self, dt: f32) {
+        let s = self.settings;
+        self.time += dt;
+        if self.emitting && s.rate > 0.0 {
+            self.pending += s.rate * dt;
+            while self.pending >= 1.0 {
+                self.pending -= 1.0;
+                self.spawn();
+            }
+        } else {
+            self.pending = 0.0;
+        }
+        if self.spreading > 0.0 {
+            let now = (self.spread_rate * dt).min(self.spreading);
+            let before = self.spreading.ceil();
+            self.spreading -= now;
+            let started = before - self.spreading.ceil();
+            for _ in 0..(started as u32) {
+                self.spawn();
+            }
+        }
+        let keep = (1.0 - s.drag * dt).max(0.0);
+        let middle = self.transform.transform_point3(Vec3::ZERO);
+        let axis = self.transform.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+        let (within, beyond) = (s.kill_within * s.kill_within, s.kill_beyond * s.kill_beyond);
+        let mut i = 0;
+        while i < self.particles.len() {
+            let mut p = self.particles[i];
+            p.age += dt;
+            if p.age >= p.life {
+                let _ = self.particles.swap_remove(i);
+                continue;
+            }
+            if s.moves {
+                let mut push = s.gravity;
+                let out = p.position - middle;
+                if s.pull != 0.0 {
+                    push = push - out.normalize_or_zero() * s.pull;
+                }
+                if s.whirl != 0.0 {
+                    push = push + axis.cross(out).normalize_or_zero() * s.whirl;
+                }
+                if s.wander != 0.0 {
+                    let a = (self.time + p.phase) * s.wander_rate.x;
+                    let b = (self.time + p.phase) * s.wander_rate.y;
+                    push = push + Vec3::new(a.sin(), 0.0, b.cos()) * s.wander;
+                }
+                p.velocity = p.velocity * keep + push * dt;
+                p.position = p.position + p.velocity * dt;
+            }
+            p.angle += p.spin * dt;
+            let away = (p.position - middle).length_squared();
+            if (within > 0.0 && away <= within) || (beyond > 0.0 && away >= beyond) {
+                let _ = self.particles.swap_remove(i);
+                continue;
+            }
+            self.particles[i] = p;
+            i += 1;
+        }
+    }
+
+    /// Starts `count` particles at once.
+    pub fn burst(&mut self, count: u32) {
+        for _ in 0..count {
+            self.spawn();
+        }
+    }
+
+    /// Starts `count` particles evenly over the next `seconds`, as a burst drawn out: a
+    /// spell drawing its sparks in.
+    pub fn burst_over(&mut self, count: u32, seconds: f32) {
+        if seconds <= 0.0 {
+            self.burst(count);
+            return;
+        }
+        self.spreading += count as f32;
+        self.spread_rate = self.spreading / seconds;
+    }
+
+    /// Starts one particle at `position` in the world, going at `velocity`, which lives,
+    /// grows and turns as the settings say: for particles a game places itself, such as
+    /// sparks around a ring that turns.
+    pub fn emit(&mut self, position: Vec3, velocity: Vec3) {
+        if self.particles.len() >= self.settings.max {
+            return;
+        }
+        let mut p = self.born();
+        p.position = position;
+        p.velocity = velocity;
+        self.particles.push(p);
+    }
+
+    /// Lets every particle go.
+    pub fn clear(&mut self) {
+        self.particles.clear();
+        self.spreading = 0.0;
+    }
+
+    /// How many particles are alive.
+    pub fn len(&self) -> usize {
+        self.particles.len()
+    }
+
+    /// Whether no particle is alive.
+    pub fn is_empty(&self) -> bool {
+        self.particles.is_empty()
+    }
+
+    /// Where particle `index` is, of the [Emitter::len] alive.
+    pub fn position(&self, index: usize) -> Vec3 {
+        self.particles[index].position
+    }
+
+    /// How fast and which way particle `index` goes.
+    pub fn velocity(&self, index: usize) -> Vec3 {
+        self.particles[index].velocity
+    }
+
+    /// How far through its life particle `index` is, from 0 to 1.
+    pub fn age(&self, index: usize) -> f32 {
+        let p = self.particles[index];
+        p.age / p.life
+    }
+
+    // a particle with its life, turn, spin and size taken, at the emitter, still
+    fn born(&mut self) -> Particle {
+        let s = self.settings;
+        let jitter = s.size_jitter.clamp(0.0, 1.0);
+        Particle {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            age: 0.0,
+            life: self.rng.range_f32(s.lifetime.x, s.lifetime.y.max(s.lifetime.x)).max(0.001),
+            angle: self.rng.range_f32(0.0, 6.2831855),
+            spin: self.rng.range_f32(s.spin.x, s.spin.y.max(s.spin.x)),
+            scale: 1.0 + self.rng.range_f32(-jitter, jitter),
+            size: self.rng.range_f32(s.size.x.min(s.size.y), s.size.y.max(s.size.x)),
+            phase: self.rng.range_f32(0.0, 100.0),
+        }
+    }
+
+    fn spawn(&mut self) {
+        let s = self.settings;
+        if self.particles.len() >= s.max {
+            return;
+        }
+        let local = s.offset + match s.shape {
+            EmitShape::Point => Vec3::ZERO,
+            EmitShape::Sphere(r) => self.in_ball() * r,
+            EmitShape::Box(h) => Vec3::new(self.rng.range_f32(-h.x, h.x), self.rng.range_f32(-h.y, h.y), self.rng.range_f32(-h.z, h.z)),
+            EmitShape::Disc(r) => {
+                let a = self.rng.range_f32(0.0, 6.2831855);
+                let d = r * self.rng.range_f32(0.0, 1.0).sqrt();
+                Vec3::new(a.cos() * d, 0.0, a.sin() * d)
+            }
+            EmitShape::Ring(r) => {
+                let a = self.rng.range_f32(0.0, 6.2831855);
+                Vec3::new(a.cos() * r, 0.0, a.sin() * r)
+            }
+        };
+        // a direction in the cone around `direction`
+        let axis = s.direction.normalize_or(Vec3::Y);
+        let cos_t = 1.0 - self.rng.range_f32(0.0, 1.0) * (1.0 - s.spread.clamp(0.0, 3.1415927).cos());
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let phi = self.rng.range_f32(0.0, 6.2831855);
+        let dir = Quat::from_rotation_arc(Vec3::Z, axis) * Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+        let speed = self.rng.range_f32(s.speed.x, s.speed.y.max(s.speed.x));
+        let mut more = Vec3::ZERO;
+        if s.jitter != Vec3::ZERO {
+            more = more + Vec3::new(self.rng.range_f32(-s.jitter.x, s.jitter.x), self.rng.range_f32(-s.jitter.y, s.jitter.y), self.rng.range_f32(-s.jitter.z, s.jitter.z));
+        }
+        if s.swirl != Vec2::ZERO {
+            let around = Vec3::Y.cross(local).normalize_or_zero();
+            more = more + around * self.rng.range_f32(s.swirl.x, s.swirl.y.max(s.swirl.x));
+        }
+        let mut world = self.transform.transform_vector3(dir).normalize_or_zero() * speed + self.transform.transform_vector3(more);
+        if s.scatter != Vec2::ZERO {
+            world = world + self.in_ball().normalize_or(Vec3::Y) * self.rng.range_f32(s.scatter.x, s.scatter.y.max(s.scatter.x));
+        }
+        if s.lift != Vec2::ZERO {
+            world = world + Vec3::Y * self.rng.range_f32(s.lift.x, s.lift.y.max(s.lift.x));
+        }
+        let mut p = self.born();
+        p.position = self.transform.transform_point3(local);
+        p.velocity = world;
+        self.particles.push(p);
+    }
+
+    fn in_ball(&mut self) -> Vec3 {
+        loop {
+            let v = Vec3::new(self.rng.range_f32(-1.0, 1.0), self.rng.range_f32(-1.0, 1.0), self.rng.range_f32(-1.0, 1.0));
+            if v.length_squared() <= 1.0 {
+                return v;
+            }
+        }
+    }
+}
+
+/// Snow (or rain, or dust) falling in a box that follows the camera: flakes that leave
+/// one side come back on the other, so a few thousand fill the view wherever it goes. Call
+/// [Snowfall::update] each frame with the camera's position and draw it through a
+/// [Particles].
+pub struct Snowfall {
+    /// The size of the box, centred on the camera.
+    pub extent: Vec3,
+    /// How fast flakes fall, in units a second; each varies around it.
+    pub fall_speed: f32,
+    /// How the wind carries them, in units a second.
+    pub wind: Vec3,
+    /// How far they drift from side to side.
+    pub sway: f32,
+    /// Their size; each varies around it.
+    pub size: f32,
+    /// Their colour; its alpha is how opaque they are.
+    pub color: Color,
+    flakes: Vec<Vec3>,
+    phases: Vec<f32>,
+    time: f32,
+    eye: Vec3,
+}
+
+impl Snowfall {
+    /// `count` flakes spread through a box of size `extent` around the origin; `seed`
+    /// makes where they are repeat.
+    pub fn new(count: usize, extent: Vec3, seed: u64) -> Snowfall {
+        let mut rng = Rng::new(seed);
+        let mut flakes: Vec<Vec3> = Vec::with_capacity(count);
+        let mut phases: Vec<f32> = Vec::with_capacity(count);
+        let h = extent * 0.5;
+        for _ in 0..count {
+            flakes.push(Vec3::new(rng.range_f32(-h.x, h.x), rng.range_f32(-h.y, h.y), rng.range_f32(-h.z, h.z)));
+            phases.push(rng.range_f32(0.0, 6.2831855));
+        }
+        Snowfall { extent, fall_speed: 1.5, wind: Vec3::ZERO, sway: 0.3, size: 0.06, color: Color::white(), flakes, phases, time: 0.0, eye: Vec3::ZERO }
+    }
+
+    /// Moves the flakes on by `dt` seconds and keeps them in the box around `eye`, the
+    /// camera's position.
+    pub fn update(&mut self, dt: f32, eye: Vec3) {
+        self.time += dt;
+        self.eye = eye;
+        let extent = self.extent.max(Vec3::splat(0.01));
+        let half = extent * 0.5;
+        for i in 0..self.flakes.len() {
+            let k = self.phases[i] * 0.15915494;
+            let speed = self.fall_speed * (0.7 + 0.6 * fract(k * 7.3));
+            let p = self.flakes[i] + (self.wind - Vec3::new(0.0, speed, 0.0)) * dt;
+            let rel = p - eye + half;
+            self.flakes[i] = eye - half + (rel - extent * (rel / extent).floor());
+        }
+    }
+
+    /// How many flakes there are.
+    pub fn len(&self) -> usize {
+        self.flakes.len()
+    }
+
+    /// Whether there are no flakes.
+    pub fn is_empty(&self) -> bool {
+        self.flakes.is_empty()
+    }
+
+    /// Where flake `index` is, drifting from side to side.
+    pub fn position(&self, index: usize) -> Vec3 {
+        let ph = self.phases[index];
+        self.flakes[index] + Vec3::new((self.time * 1.3 + ph).sin(), 0.0, (self.time * 1.1 + ph * 1.7).cos()) * self.sway
+    }
+}
+
+fn fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+fn smooth(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+// a colour in linear light that may be brighter than 1 as one a vertex can hold and what
+// it is multiplied by
+fn split_bright(c: Vec4) -> (Color, f32) {
+    let peak = c.x.max(c.y).max(c.z).max(1.0);
+    (Color::from_linear(Vec3::new(c.x / peak, c.y / peak, c.z / peak), c.w.clamp(0.0, 1.0)), peak)
+}
+
+/// A ribbon behind something that moves: where it was over the last
+/// [Trail::life] seconds, a point every `1 / rate` seconds, drawn by [Particles::add_trail]
+/// as a strip coloured by age. Call [Trail::update] each frame with where the thing is.
+///
+/// ```ebe no_run
+/// # use core::math3d::{Vec3, Vec4};
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::shader::Library;
+/// # struct Spell { position: Vec3 }
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let mut library = Library::new();
+/// # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+/// # let mut glows = Particles::new(app.gpu(), &mut renderer, &mut library, "glows", None, true)?;
+/// # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+/// # let spell = Spell { position: Vec3::new(0.0, 1.0, 0.0) };
+/// # let dt = frame.dt;
+/// let mut trail = Trail::new(0.2, 0.07);
+/// trail.colors = Gradient::between(Vec4::new(3.0, 2.0, 4.0, 0.9), Vec4::new(1.5, 1.0, 2.0, 0.0));
+/// // each frame
+/// trail.update(dt, spell.position);
+/// glows.add_trail(&view, &trail);
+/// ```
+pub struct Trail {
+    /// How long a point stays, in seconds.
+    pub life: f32,
+    /// How wide the strip is.
+    pub width: f32,
+    /// Points kept a second.
+    pub rate: f32,
+    /// Its colour by age, from 0 (new) to 1 (gone), in linear light with alpha; white
+    /// without keys.
+    pub colors: Gradient,
+    /// What the colours are multiplied by.
+    pub intensity: f32,
+    /// Whether it takes new points; one that does not fades away.
+    pub emitting: bool,
+    points: Vec<Vec3>,
+    ages: Vec<f32>,
+    pending: f32,
+}
+
+impl Trail {
+    /// A trail whose points last `life` seconds, `width` wide, 60 points a second, white.
+    pub fn new(life: f32, width: f32) -> Trail {
+        Trail { life, width, rate: 60.0, colors: Gradient::new(), intensity: 1.0, emitting: true, points: Vec::new(), ages: Vec::new(), pending: 0.0 }
+    }
+
+    /// Ages the points by `dt` seconds, lets the oldest go, and follows `head`, where the
+    /// thing is now.
+    pub fn update(&mut self, dt: f32, head: Vec3) {
+        for a in self.ages.iter_mut() {
+            *a += dt;
+        }
+        // the last point is the head, which moves with the thing until the next is kept
+        if self.emitting {
+            self.pending += self.rate * dt;
+            if self.points.len() == 0 {
+                self.points.push(head);
+                self.ages.push(0.0);
+                self.pending = 0.0;
+            }
+            let last = self.points.len() - 1;
+            if self.pending >= 1.0 {
+                self.pending -= self.pending.floor();
+                self.points.push(head);
+                self.ages.push(0.0);
+            } else {
+                self.points[last] = head;
+                self.ages[last] = 0.0;
+            }
+        }
+        let mut gone = 0;
+        while gone < self.ages.len() && self.ages[gone] >= self.life {
+            gone += 1;
+        }
+        if gone > 0 {
+            let _ = self.points.drain(0..gone);
+            let _ = self.ages.drain(0..gone);
+        }
+    }
+
+    /// The points it has, oldest first.
+    pub fn points(&self) -> [Vec3] {
+        self.points.as_slice()
+    }
+
+    /// Lets every point go.
+    pub fn clear(&mut self) {
+        self.points.clear();
+        self.ages.clear();
+        self.pending = 0.0;
+    }
+}
+
+/// The built-in kind `particles` ([Renderer::particles]): a picture tinted by the
+/// vertex's colour, as bright as the quad's first number says ([QuadBatch::set_data]). It
+/// has no values, and one texture.
+pub const PARTICLES_WGSL: str = "
+@group(2) @binding(1) var particle_image: texture_2d<f32>;
+@group(2) @binding(2) var particle_sampler: sampler;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let texel = textureSample(particle_image, particle_sampler, in.uv);
+    s.color = in.color.rgb * texel.rgb * in.uv1.x;
+    s.alpha = in.color.a * texel.a;
+    return s;
+}
+";
+
+/// A soft round dot, white, fading to nothing at its edge: what particles are drawn with
+/// when they have no picture of their own. `size` texels wide and high.
+pub fn soft_dot(gpu: &Gpu, size: u32) -> Texture {
+    let n = size.max(2);
+    let mut texels: Vec<u8> = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = ((x as f32 + 0.5) / n as f32 - 0.5, (y as f32 + 0.5) / n as f32 - 0.5);
+            // all of it within 0.15 of the middle, none of it past 0.5
+            let t = ((0.5 - (u * u + v * v).sqrt()) / 0.35).clamp(0.0, 1.0);
+            let alpha = t * t * (3.0 - 2.0 * t);
+            texels.extend_from_slice([255u8, 255, 255, (alpha * 255.0 + 0.5) as u8].as_slice());
+        }
+    }
+    gpu.texture_from_rgba("soft dot", n, n, texels.as_slice(), false, true)
+}
+
+impl Renderer {
+    /// The built-in kind `particles`: see [PARTICLES_WGSL]. Made the first time it is
+    /// asked for, so ask before the frames begin.
+    pub fn particles(&mut self, gpu: &Gpu, library: &mut Library) -> Result<KindId, Error> {
+        match self.particles {
+            Some(index) => return Ok(KindId { index }),
+            None => {}
+        }
+        if !library.has("particles") {
+            library.add("particles", PARTICLES_WGSL);
+        }
+        let kind = self.kind(gpu, library, &KindDesc::new("particles").with(0, 1))?;
+        self.particles = Some(kind.index);
+        Ok(kind)
+    }
+}
+
+impl Lighting {
+    /// About how much light falls on a small thing in the open: the light from everywhere,
+    /// the sky's, and half the sun's. What [Particles::light] is set to for smoke and snow
+    /// that are lit as the scene is.
+    pub fn around(&self) -> Vec3 {
+        let sky = (self.sky.zenith.linear() + self.sky.horizon.linear()) * 0.5 * self.sky.ambient;
+        let sun = match self.sun {
+            Some(sun) => sun.color.linear() * sun.intensity * 0.5,
+            None => Vec3::ZERO,
+        };
+        self.ambient + sky + sun
+    }
+}
+
+/// What draws particles of one look: a picture (or a soft round dot), mixed over the
+/// scene by its alpha (smoke, snow) or added to it as light (sparks, glows). Each frame
+/// it is cleared, takes the particles of any number of emitters and snowfalls as quads
+/// that face the camera, and is drawn as one mesh.
+///
+/// ```ebe no_run
+/// # use core::math3d::Vec3;
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::shader::Library;
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let mut library = Library::new();
+/// # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+/// # let mut list = DrawList::new();
+/// # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+/// # let settings = ParticleSettings::new();
+/// # let dt = frame.dt;
+/// let mut sparks = Particles::new(app.gpu(), &mut renderer, &mut library, "sparks", None, true)?;
+/// let mut fire = Emitter::new(settings, 7);
+/// // each frame
+/// fire.update(dt);
+/// sparks.clear();
+/// sparks.add(&view, &fire);
+/// sparks.draw(app.gpu(), &mut list);
+/// ```
+pub struct Particles {
+    batch: QuadBatch,
+    material: Material,
+    /// What the particles' colours are multiplied by, in linear light: white for those
+    /// that are their own light, [Lighting::around] for those lit as the scene is.
+    pub light: Vec3,
+}
+
+impl Particles {
+    /// Particles that show `texture` (in sRGB with alpha), or a soft round dot without
+    /// one; `additive` adds their light to the scene instead of laying them over it.
+    /// `label` names the mesh. Make it before the frames begin: the first one makes the
+    /// renderer's kind `particles`.
+    pub fn new(gpu: &Gpu, renderer: &mut Renderer, library: &mut Library, label: str, texture: Option<&Texture>, additive: bool) -> Result<Particles, Error> {
+        let kind = renderer.particles(gpu, library)?;
+        let queue = if additive { Queue::Additive } else { Queue::Transparent };
+        let desc = MaterialDesc::new(kind).with_queue(queue).with_cull(Cull::None).without_shadows();
+        let material = match texture {
+            Some(texture) => renderer.material(gpu, &desc.with_texture(0, texture.view(), &renderer.sampler)),
+            None => {
+                let dot = soft_dot(gpu, 64);
+                renderer.material(gpu, &desc.with_texture(0, dot.view(), &renderer.sampler))
+            }
+        };
+        Ok(Particles { batch: QuadBatch::new(label), material, light: Vec3::ONE })
+    }
+
+    /// Forgets the particles taken: at the start of each frame.
+    pub fn clear(&mut self) {
+        self.batch.clear();
+    }
+
+    /// How many particles it has taken since [Particles::clear].
+    pub fn len(&self) -> usize {
+        self.batch.len()
+    }
+
+    /// Whether it has taken none.
+    pub fn is_empty(&self) -> bool {
+        self.batch.is_empty()
+    }
+
+    /// The material they are drawn with.
+    pub fn material(&self) -> &Material {
+        &self.material
+    }
+
+    /// Takes the particles of `emitter`, facing the camera of `view` or lying along the
+    /// way they go ([ParticleSettings::facing]).
+    pub fn add(&mut self, view: &View, emitter: &Emitter) {
+        let s = emitter.settings;
+        let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+        for p in emitter.particles.iter() {
+            let t = p.age / p.life;
+            let size = s.size_at(p.size, t) * p.scale;
+            if size <= 0.0 {
+                continue;
+            }
+            let c = s.color_at(t) * emitter.tint;
+            let (color, bright) = split_bright(c);
+            self.batch.set_data(Vec2::new(bright, 0.0));
+            match s.facing {
+                Facing::Camera => self.batch.billboard(view, p.position, Vec2::new(size, size), p.angle, whole, color),
+                Facing::Velocity => {
+                    let speed = p.velocity.length();
+                    let along = if speed > 0.0001 { p.velocity * (1.0 / speed) } else { view.up };
+                    let eye = (view.position - p.position).normalize_or(view.right.cross(view.up));
+                    let side = along.cross(eye).normalize_or(view.right);
+                    let length = size * (1.0 + speed * s.stretch);
+                    self.batch.push_along(p.position, along, side, Vec2::new(length, size * s.width), whole, color);
+                }
+            }
+        }
+        self.batch.set_data(Vec2::ZERO);
+    }
+
+    /// Takes `trail` as a strip that faces the camera of `view` as well as it can, from
+    /// its oldest point to its head, coloured by each point's age.
+    pub fn add_trail(&mut self, view: &View, trail: &Trail) {
+        let n = trail.points.len();
+        if n < 2 {
+            return;
+        }
+        let mut colors: Vec<Vec4> = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (trail.ages[i] / trail.life.max(0.0001)).clamp(0.0, 1.0);
+            let c = if trail.colors.is_empty() { Vec4::ONE } else { trail.colors.at(t) };
+            colors.push(Vec4::new(c.x * trail.intensity, c.y * trail.intensity, c.z * trail.intensity, c.w));
+        }
+        self.strip(view, trail.points.as_slice(), trail.width, colors.as_slice());
+    }
+
+    /// Takes a strip through `points`, `width` wide, facing the camera of `view` as well
+    /// as it can, each point of the colour in `colors` at its place (linear light with
+    /// alpha, brighter than 1 to glow; one colour for all, or one a point): a bolt of
+    /// lightning, a beam.
+    pub fn add_strip(&mut self, view: &View, points: [Vec3], width: f32, colors: [Vec4]) {
+        if points.len() < 2 || colors.len() == 0 {
+            return;
+        }
+        let mut each: Vec<Vec4> = Vec::with_capacity(points.len());
+        for i in 0..points.len() {
+            each.push(if colors.len() == points.len() { colors[i] } else { colors[0] });
+        }
+        self.strip(view, points, width, each.as_slice());
+    }
+
+    fn strip(&mut self, view: &View, points: [Vec3], width: f32, colors: [Vec4]) {
+        let n = points.len();
+        let half = width * 0.5;
+        let mut sides: Vec<Vec3> = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b) = (points[if i == 0 { 0 } else { i - 1 }], points[if i + 1 == n { i } else { i + 1 }]);
+            let along = (b - a).normalize_or(view.up);
+            let eye = (view.position - points[i]).normalize_or(view.right.cross(view.up));
+            sides.push(along.cross(eye).normalize_or(view.right) * half);
+        }
+        for i in 0..n - 1 {
+            let (a, b) = (points[i], points[i + 1]);
+            let (ca, ba) = split_bright(colors[i]);
+            let (cb, bb) = split_bright(colors[i + 1]);
+            let normal = (view.position - (a + b) * 0.5).normalize_or(view.right.cross(view.up));
+            let (u0, u1) = (i as f32 / (n - 1) as f32, (i + 1) as f32 / (n - 1) as f32);
+            self.batch.quad_with([a + sides[i], a - sides[i], b - sides[i + 1], b + sides[i + 1]], normal, [Vec2::new(u0, 0.0), Vec2::new(u0, 1.0), Vec2::new(u1, 1.0), Vec2::new(u1, 0.0)], [ca, ca, cb, cb], [Vec2::new(ba, 0.0), Vec2::new(ba, 0.0), Vec2::new(bb, 0.0), Vec2::new(bb, 0.0)]);
+        }
+    }
+
+    /// Takes the flakes of `snow`, facing the camera of `view`; they fade near the walls
+    /// of their box, so that they do not pop in and out.
+    pub fn add_snow(&mut self, view: &View, snow: &Snowfall) {
+        let half = snow.extent.max(Vec3::splat(0.01)) * 0.5;
+        let alpha = snow.color.alpha();
+        self.batch.set_data(Vec2::new(1.0, 0.0));
+        for i in 0..snow.flakes.len() {
+            let ph = snow.phases[i];
+            let k = ph * 0.15915494;
+            let edge = ((snow.flakes[i] - snow.eye).abs() / half).max_element();
+            let fade = ((1.0 - edge) * 5.0).clamp(0.0, 1.0);
+            if fade <= 0.0 {
+                continue;
+            }
+            let size = snow.size * (0.6 + 0.8 * fract(k * 3.1));
+            self.batch.billboard(view, snow.position(i), Vec2::new(size, size), ph, Rect::new(0.0, 0.0, 1.0, 1.0), snow.color.with_alpha(alpha * fade));
+        }
+    }
+
+    /// Sends the particles taken to the GPU and draws them into `list`: once a frame,
+    /// after the last was taken.
+    pub fn draw(&mut self, gpu: &Gpu, list: &mut DrawList) {
+        if self.batch.is_empty() {
+            return;
+        }
+        self.batch.upload(gpu);
+        match self.batch.mesh() {
+            Some(mesh) => list.draw_instance(mesh, &self.material, Instance::new(Mat4::IDENTITY).with_tint(Vec4::new(self.light.x, self.light.y, self.light.z, 1.0))),
+            None => {}
+        }
+    }
+}

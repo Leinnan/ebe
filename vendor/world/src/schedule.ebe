@@ -1,0 +1,697 @@
+// Schedules: systems, which are closures over the world, run in an order their sets and
+// constraints say, when their conditions say yes; systems that say what they touch are
+// checked, compared for missing order, and, with a pool, run side by side.
+
+use core::sync::Arc;
+use core::thread::Pool;
+
+/// A system: anything that changes a world, a closure or a function `fn(&mut World)`.
+pub type System = |&mut World| -> ();
+
+/// A run condition: whether a system, or every system of a set, runs this time.
+pub type Condition = |&mut World| -> bool;
+
+/// One system of a schedule, from [Schedule::add], with what decides when it runs. Its
+/// methods say more about it and give it back, to chain:
+/// `schedule.add("move", movement).in_set("simulation").after("input").run_if(running())`.
+pub struct SystemConfig {
+    name: String,
+    set: String,
+    run: System,
+    conditions: Vec<Condition>,
+    after: Vec<String>,
+    before: Vec<String>,
+    last_run: u64,
+    access: SystemAccess,
+    par: Option<Box<dyn ParSystem>>,
+}
+
+impl SystemConfig {
+    /// Put the system in a set: it runs where the set does, and only when the set's
+    /// conditions say yes.
+    pub fn in_set(&mut self, set: str) -> &mut SystemConfig {
+        self.set = String::from(set);
+        self
+    }
+
+    /// Run after the system or every system of the set named `other`.
+    pub fn after(&mut self, other: str) -> &mut SystemConfig {
+        self.after.push(String::from(other));
+        self
+    }
+
+    /// Run before the system or every system of the set named `other`.
+    pub fn before(&mut self, other: str) -> &mut SystemConfig {
+        self.before.push(String::from(other));
+        self
+    }
+
+    /// Run only when `condition` says yes; with several, when all do.
+    pub fn run_if(&mut self, condition: Condition) -> &mut SystemConfig {
+        self.conditions.push(condition);
+        self
+    }
+
+    /// Say that the system reads `T`s. Once a system says what it touches, reading or
+    /// writing anything else panics while it runs (structural changes aside), and
+    /// [Schedule::ambiguities] compares it with the others. A parallel system
+    /// ([Schedule::add_par]) may then read `T` through its [ParWorld].
+    pub fn reads<T>(&mut self) -> &mut SystemConfig {
+        self.access.read(type_id::<T>(), type_name::<T>());
+        if let Some(par) = &mut self.par {
+            par.allow_read(type_id::<T>(), type_name::<T>());
+        }
+        self
+    }
+
+    /// Say that the system writes (and reads) `T`s. A parallel system writes only the
+    /// components its query writes.
+    pub fn writes<T>(&mut self) -> &mut SystemConfig {
+        if self.par.is_some() {
+            panic("the parallel system `{}` writes only the components of its query", self.name);
+        }
+        self.access.write(type_id::<T>(), type_name::<T>());
+        self
+    }
+
+    /// Say that the system reads the resource `T`.
+    pub fn reads_resource<T>(&mut self) -> &mut SystemConfig {
+        self.access.read_resource(type_id::<T>(), type_name::<T>());
+        self
+    }
+
+    /// Say that the system writes (and reads) the resource `T`. A parallel system only
+    /// reads resources.
+    pub fn writes_resource<T>(&mut self) -> &mut SystemConfig {
+        if self.par.is_some() {
+            panic("the parallel system `{}` only reads resources", self.name);
+        }
+        self.access.write_resource(type_id::<T>(), type_name::<T>());
+        self
+    }
+
+    /// Say that the system touches the world as a whole: it conflicts with every other
+    /// system, and nothing it touches is checked.
+    pub fn exclusive(&mut self) -> &mut SystemConfig {
+        if self.par.is_some() {
+            panic("the parallel system `{}` cannot be exclusive", self.name);
+        }
+        self.access.exclusive = true;
+        self.access.declared = true;
+        self
+    }
+}
+
+/// Two systems whose order matters, since one writes what the other touches, but that no
+/// `before`, `after`, set or chain puts in an order: from [Schedule::ambiguities].
+pub struct Ambiguity {
+    /// The system added first.
+    pub first: String,
+    /// The other.
+    pub second: String,
+    /// The types both touch where at least one writes.
+    pub conflicts: Vec<String>,
+}
+
+/// A set of systems, from [Schedule::set]: an order and conditions for all of them.
+pub struct SetConfig {
+    name: String,
+    conditions: Vec<Condition>,
+    after: Vec<String>,
+    before: Vec<String>,
+}
+
+impl SetConfig {
+    /// Run the set's systems after the system or every system of the set named `other`.
+    pub fn after(&mut self, other: str) -> &mut SetConfig {
+        self.after.push(String::from(other));
+        self
+    }
+
+    /// Run the set's systems before the system or every system of the set named `other`.
+    pub fn before(&mut self, other: str) -> &mut SetConfig {
+        self.before.push(String::from(other));
+        self
+    }
+
+    /// Run the set's systems only when `condition` says yes. It is asked once each time the
+    /// schedule runs, before the first of them.
+    pub fn run_if(&mut self, condition: Condition) -> &mut SetConfig {
+        self.conditions.push(condition);
+        self
+    }
+}
+
+/// Systems to run together, in an order: the order they were added in, changed by what
+/// [SystemConfig::after], [SystemConfig::before], [SetConfig::after], [SetConfig::before]
+/// and [Schedule::chain] ask for. A cycle among them is a panic that names it.
+///
+/// Running a schedule runs each system whose conditions say yes, and after each makes the
+/// changes it deferred ([World::apply_deferred]), so the next system sees them. Each system
+/// runs at a change tick of its own, which is what [World::is_changed] compares with.
+///
+/// ```
+/// use world::{Schedule, World};
+///
+/// let mut schedule = Schedule::new();
+/// schedule.add("draw", |w| println("{}", w.resource::<i32>()));
+/// schedule.add("count", |w| *w.resource_mut::<i32>() += 1).before("draw");
+/// let mut world = World::new();
+/// world.insert_resource(0i32);
+/// schedule.run(&mut world);
+/// // Output:
+/// // 1
+/// ```
+pub struct Schedule {
+    systems: Vec<SystemConfig>,
+    sets: Vec<SetConfig>,
+    order: Vec<usize>,
+    /// `earlier[n][m]`: system `m` has to run before system `n`, directly or through
+    /// others.
+    earlier: Vec<Vec<bool>>,
+    sorted: bool,
+    pool: Option<Arc<Pool>>,
+    deferred_at_end: bool,
+}
+
+impl Schedule {
+    /// A schedule with no systems.
+    pub fn new() -> Schedule {
+        Schedule { systems: Vec::new(), sets: Vec::new(), order: Vec::new(), earlier: Vec::new(), sorted: true, pool: None, deferred_at_end: false }
+    }
+
+    /// Add a system named `name`, which no other system of the schedule may be named.
+    pub fn add(&mut self, name: str, system: System) -> &mut SystemConfig {
+        self.push_system(name, system, None)
+    }
+
+    fn push_system(&mut self, name: str, system: System, par: Option<Box<dyn ParSystem>>) -> &mut SystemConfig {
+        for other in &self.systems {
+            if other.name.as_str() == name {
+                panic("the schedule has a system named `{}` already", name);
+            }
+        }
+        let mut access = SystemAccess::new();
+        if let Some(par) = &par {
+            par.describe(&mut access);
+        }
+        let config = SystemConfig {
+            name: String::from(name),
+            set: String::new(),
+            run: system,
+            conditions: Vec::new(),
+            after: Vec::new(),
+            before: Vec::new(),
+            last_run: 0,
+            access,
+            par,
+        };
+        self.systems.push(config);
+        self.sorted = false;
+        let last = self.systems.len() - 1;
+        &mut self.systems[last]
+    }
+
+    /// Add a system that visits the rows of `query` with `visit`, as [Query::for_each]
+    /// does. It says what it touches from the query's terms; other components and the
+    /// resources it reaches through the [QueryWorld] are declared with
+    /// [SystemConfig::reads] and the others.
+    pub fn add_query<D: QueryData>(&mut self, name: str, query: Query<D>, visit: |&mut QueryWorld, Entity, D::Item| -> ()) -> &mut SystemConfig {
+        let mut access = SystemAccess::new();
+        let terms = query.terms();
+        access.add_terms(terms.as_slice());
+        let system = |w: &mut World| {
+            let row = &visit;
+            query.for_each(w, |qw: &mut QueryWorld, e: Entity, item: D::Item| { row(qw, e, item); });
+        };
+        let config = self.push_system(name, system, None);
+        config.access = access;
+        config.access.declared = true;
+        config
+    }
+
+    /// Add a system that visits the rows of `query` in parallel, as
+    /// [Query::par_for_each] does. With a pool ([Schedule::set_pool]), parallel systems
+    /// next to each other in the order that touch nothing the others write run side by
+    /// side as well, and their queued changes are made after the last of them, in the
+    /// order the systems were put in. Without one, they run one after another on this
+    /// thread.
+    pub fn add_par<D: QueryData>(&mut self, name: str, query: Query<D>, visit: sync |&mut ParWorld, Entity, D::Item| -> ()) -> &mut SystemConfig {
+        let par: Box<dyn ParSystem> = Box::new(QuerySystem { query, visit: erase(visit), reads: Vec::new(), run: ParRun::<D>::new() });
+        let config = self.push_system(name, |_w: &mut World| {}, Some(par));
+        config.access.declared = true;
+        config
+    }
+
+    /// Take the system named `name` out of the schedule; `false` when there is none.
+    /// Constraints that named it no longer order anything.
+    pub fn remove(&mut self, name: str) -> bool {
+        let mut i = 0;
+        while i < self.systems.len() {
+            if self.systems[i].name.as_str() == name {
+                self.systems.remove(i);
+                self.sorted = false;
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Run parallel systems ([Schedule::add_par]) on `pool` and this thread; `None` runs
+    /// them on this thread only.
+    pub fn set_pool(&mut self, pool: Option<Arc<Pool>>) {
+        self.pool = pool;
+    }
+
+    /// Make the changes systems defer once, after the last system, instead of after each:
+    /// fewer pauses, but a system does not see what the systems before it deferred.
+    pub fn set_deferred_at_end(&mut self, at_end: bool) {
+        self.deferred_at_end = at_end;
+    }
+
+    /// The pairs of systems that touch what the other writes but are in no order: what
+    /// may differ from run to run once systems run side by side, or when systems are added
+    /// in another order. Only systems that say what they touch are compared.
+    pub fn ambiguities(&mut self) -> Vec<Ambiguity> {
+        self.sort();
+        let mut found: Vec<Ambiguity> = Vec::new();
+        let n = self.systems.len();
+        for a in 0..n {
+            for b in (a + 1)..n {
+                let (x, y) = (&self.systems[a], &self.systems[b]);
+                if !x.access.declared || !y.access.declared {
+                    continue;
+                }
+                if self.earlier[a][b] || self.earlier[b][a] {
+                    continue;
+                }
+                let conflicts = x.access.conflicts(&y.access);
+                if !conflicts.is_empty() {
+                    let mut names: Vec<String> = Vec::new();
+                    for c in &conflicts {
+                        names.push(String::from(*c));
+                    }
+                    found.push(Ambiguity { first: x.name.clone(), second: y.name.clone(), conflicts: names });
+                }
+            }
+        }
+        found
+    }
+
+    /// The set named `name`, made when there is none yet, to give an order or conditions.
+    pub fn set(&mut self, name: str) -> &mut SetConfig {
+        self.sorted = false;
+        let mut i = 0;
+        while i < self.sets.len() {
+            if self.sets[i].name.as_str() == name {
+                return &mut self.sets[i];
+            }
+            i += 1;
+        }
+        let config = SetConfig { name: String::from(name), conditions: Vec::new(), after: Vec::new(), before: Vec::new() };
+        self.sets.push(config);
+        &mut self.sets[self.sets.len() - 1]
+    }
+
+    /// The system named `name`, to say more about it.
+    pub fn system(&mut self, name: str) -> Option<&mut SystemConfig> {
+        self.sorted = false;
+        let mut i = 0;
+        while i < self.systems.len() {
+            if self.systems[i].name.as_str() == name {
+                return Some(&mut self.systems[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Run the systems or sets named in `names` one after another, in that order.
+    pub fn chain(&mut self, names: [str]) {
+        self.sorted = false;
+        let mut i = 1;
+        while i < names.len() {
+            let set = self.set(names[i]);
+            set.after.push(String::from(names[i - 1]));
+            i += 1;
+        }
+    }
+
+    /// How many systems there are.
+    pub fn len(&self) -> usize {
+        self.systems.len()
+    }
+
+    /// The names of the systems in the order they run.
+    pub fn order(&mut self) -> Vec<str> {
+        self.sort();
+        let mut names: Vec<str> = Vec::new();
+        for i in &self.order {
+            names.push(self.systems[*i].name.as_str());
+        }
+        names
+    }
+
+    /// Whether `name` names system `i`, or the set it is in.
+    fn names(&self, i: usize, name: str) -> bool {
+        let system = &self.systems[i];
+        system.name.as_str() == name || (!system.set.is_empty() && system.set.as_str() == name)
+    }
+
+    /// The systems `name` stands for: the system of that name, or those of the set.
+    fn members(&self, name: str) -> Vec<usize> {
+        let mut found: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < self.systems.len() {
+            if self.names(i, name) {
+                found.push(i);
+            }
+            i += 1;
+        }
+        found
+    }
+
+    /// Put the systems in order: each after what it has to follow, otherwise in the order
+    /// they were added.
+    fn sort(&mut self) {
+        if self.sorted {
+            return;
+        }
+        let n = self.systems.len();
+        // edges[a] holds the systems that run after a
+        let mut edges: Vec<Vec<usize>> = Vec::new();
+        let mut waiting: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            edges.push(Vec::new());
+            waiting.push(0);
+            i += 1;
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        // what systems say of themselves
+        i = 0;
+        while i < n {
+            for other in &self.systems[i].after {
+                for first in self.members(other.as_str()) {
+                    pairs.push((first, i));
+                }
+            }
+            for other in &self.systems[i].before {
+                for then in self.members(other.as_str()) {
+                    pairs.push((i, then));
+                }
+            }
+            i += 1;
+        }
+        // what sets say of their systems; a chained system is a set of one
+        for set in &self.sets {
+            let mine = self.members(set.name.as_str());
+            for other in &set.after {
+                for first in self.members(other.as_str()) {
+                    for then in &mine {
+                        pairs.push((first, *then));
+                    }
+                }
+            }
+            for other in &set.before {
+                for then in self.members(other.as_str()) {
+                    for first in &mine {
+                        pairs.push((*first, then));
+                    }
+                }
+            }
+        }
+        for pair in &pairs {
+            if pair._0 != pair._1 && !edges[pair._0].contains(&pair._1) {
+                edges[pair._0].push(pair._1);
+                waiting[pair._1] += 1;
+            }
+        }
+        // Kahn's algorithm, always taking the earliest added system that can run
+        let mut order: Vec<usize> = Vec::new();
+        let mut done: Vec<bool> = Vec::new();
+        i = 0;
+        while i < n {
+            done.push(false);
+            i += 1;
+        }
+        while order.len() < n {
+            let mut next = n;
+            i = 0;
+            while i < n {
+                if !done[i] && waiting[i] == 0 {
+                    next = i;
+                    break;
+                }
+                i += 1;
+            }
+            if next == n {
+                let mut stuck: Vec<str> = Vec::new();
+                i = 0;
+                while i < n {
+                    if !done[i] {
+                        stuck.push(self.systems[i].name.as_str());
+                    }
+                    i += 1;
+                }
+                panic("the order of these systems goes round in a cycle: {}", ", ".join(stuck.as_slice()));
+            }
+            done[next] = true;
+            order.push(next);
+            for then in &edges[next] {
+                waiting[*then] -= 1;
+            }
+        }
+        // what has to run before each system, through any chain of constraints
+        let mut earlier: Vec<Vec<bool>> = Vec::new();
+        i = 0;
+        while i < n {
+            let mut row: Vec<bool> = Vec::new();
+            row.resize(n, false);
+            earlier.push(row);
+            i += 1;
+        }
+        for first in &order {
+            for then in &edges[*first] {
+                earlier[*then][*first] = true;
+                let mut m = 0;
+                while m < n {
+                    if earlier[*first][m] {
+                        earlier[*then][m] = true;
+                    }
+                    m += 1;
+                }
+            }
+        }
+        self.earlier = earlier;
+        self.order = order;
+        self.sorted = true;
+    }
+
+    /// Run the systems once, in order.
+    pub fn run(&mut self, world: &mut World) {
+        world.check_structural();
+        let enclosing_last_run = world.last_run;
+        world.schedule_depth += 1;
+        defer {
+            world.schedule_depth -= 1;
+            world.last_run = enclosing_last_run;
+            world.checked = None;
+            world.running = "";
+        }
+        self.sort();
+        // a set's conditions are asked once a run: 0 not yet, 1 yes, 2 no
+        let mut answers: Vec<u8> = Vec::new();
+        for _ in &self.sets {
+            answers.push(0);
+        }
+        let mut k = 0;
+        while k < self.order.len() {
+            let i = self.order[k];
+            if self.systems[i].par.is_some() {
+                k = self.run_parallel(world, k, &mut answers);
+                continue;
+            }
+            k += 1;
+            world.begin_system(self.systems[i].last_run);
+            if !self.allowed(world, i, &mut answers) {
+                continue;
+            }
+            let name = self.systems[i].name.as_str();
+            world.begin_system_span(name);
+            let access = &self.systems[i].access;
+            if access.declared && !access.exclusive {
+                world.checked = Some(access as *SystemAccess);
+            }
+            let outer = world.running;
+            world.running = name;
+            (self.systems[i].run)(world);
+            world.running = outer;
+            world.checked = None;
+            if !self.deferred_at_end {
+                world.apply_deferred();
+            }
+            world.end_system_span(name);
+            self.systems[i].last_run = world.change_tick();
+        }
+        if self.deferred_at_end {
+            world.apply_deferred();
+        }
+    }
+
+    /// Whether the conditions of system `i` and of its set say yes.
+    fn allowed(&self, world: &mut World, i: usize, answers: &mut Vec<u8>) -> bool {
+        if !self.systems[i].set.is_empty() {
+            let mut s = 0;
+            while s < self.sets.len() {
+                if self.sets[s].name.as_str() == self.systems[i].set.as_str() {
+                    if answers[s] == 0 {
+                        answers[s] = 1;
+                        for condition in &self.sets[s].conditions {
+                            if !condition(world) {
+                                answers[s] = 2;
+                                break;
+                            }
+                        }
+                    }
+                    if answers[s] != 1 {
+                        return false;
+                    }
+                }
+                s += 1;
+            }
+        }
+        for condition in &self.systems[i].conditions {
+            if !condition(world) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Run the parallel system at position `k` of the order, with the parallel systems
+    /// after it that can run beside it; the position after the last one run.
+    fn run_parallel(&mut self, world: &mut World, k: usize, answers: &mut Vec<u8>) -> usize {
+        // the batch: following parallel systems in no order with, and touching nothing
+        // written by, those before them in it
+        let mut batch: Vec<usize> = Vec::new();
+        batch.push(self.order[k]);
+        let mut next = k + 1;
+        if self.pool.is_some() {
+            while next < self.order.len() {
+                let candidate = self.order[next];
+                if self.systems[candidate].par.is_none() {
+                    break;
+                }
+                let mut fits = true;
+                for member in &batch {
+                    if self.earlier[candidate][*member] || !self.systems[candidate].access.conflicts(&self.systems[*member].access).is_empty() {
+                        fits = false;
+                        break;
+                    }
+                }
+                if !fits {
+                    break;
+                }
+                batch.push(candidate);
+                next += 1;
+            }
+        }
+        let threads = match &self.pool {
+            Some(pool) => pool.threads() + 1,
+            None => 1,
+        };
+        // plan each on this thread, at a change tick of its own
+        let mut running: Vec<(usize, u64)> = Vec::new();
+        let mut jobs: Vec<(usize, usize)> = Vec::new();
+        for i in &batch {
+            let i = *i;
+            world.begin_system(self.systems[i].last_run);
+            if !self.allowed(world, i, answers) {
+                continue;
+            }
+            world.begin_system_span(self.systems[i].name.as_str());
+            let chunks = self.systems[i].par.as_mut().unwrap().prepare(world, threads);
+            for c in 0..chunks {
+                jobs.push((i, c));
+            }
+            running.push((i, world.change_tick()));
+        }
+        if !jobs.is_empty() {
+            let systems = Shared { ptr: &self.systems as *Vec<SystemConfig> };
+            let shared = &systems;
+            let run: sync |&(usize, usize)| = |job: &(usize, usize)| {
+                let system = unchecked { &(&*shared.ptr)[job._0] };
+                system.par.as_ref().unwrap().run_chunk(job._1);
+            };
+            match &self.pool {
+                Some(pool) if jobs.len() > 1 => pool.for_each(jobs.as_slice(), run),
+                _ => {
+                    for job in &jobs {
+                        run(job);
+                    }
+                }
+            }
+        }
+        for entry in &running {
+            self.systems[entry._0].par.as_mut().unwrap().finish(world);
+            self.systems[entry._0].last_run = entry._1;
+        }
+        if !self.deferred_at_end {
+            world.apply_deferred();
+        }
+        for entry in &running {
+            world.end_system_span(self.systems[entry._0].name.as_str());
+        }
+        next
+    }
+}
+
+// Run conditions.
+
+/// Yes when the world has a `T`.
+pub fn resource_exists<T>() -> Condition {
+    |w: &mut World| w.has_resource::<T>()
+}
+
+/// Yes when the world's `T` was added or changed since the system last ran.
+pub fn resource_changed<T>() -> Condition {
+    |w: &mut World| w.resource_changed::<T>()
+}
+
+/// Yes when the world's `T` was added since the system last ran.
+pub fn resource_added<T>() -> Condition {
+    |w: &mut World| w.resource_added::<T>()
+}
+
+/// Yes when a message of type `T` was sent since the system last looked.
+pub fn on_message<T>() -> Condition {
+    let mut cursor = Cursor::new();
+    |w: &mut World| w.read::<T>(&mut cursor).count() > 0
+}
+
+/// Yes the first time it is asked, and never again.
+pub fn run_once() -> Condition {
+    let mut ran = false;
+    |_world: &mut World| {
+        let first = !ran;
+        ran = true;
+        first
+    }
+}
+
+/// Yes when `condition` says no.
+pub fn not(condition: Condition) -> Condition {
+    |w: &mut World| !condition(w)
+}
+
+/// Yes when both say yes; `b` is not asked when `a` says no.
+pub fn and(a: Condition, b: Condition) -> Condition {
+    |w: &mut World| a(w) && b(w)
+}
+
+/// Yes when either says yes; `b` is not asked when `a` says yes.
+pub fn or(a: Condition, b: Condition) -> Condition {
+    |w: &mut World| a(w) || b(w)
+}

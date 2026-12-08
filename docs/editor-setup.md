@@ -95,9 +95,10 @@ Any editor supporting the Language Server Protocol (Neovim, Helix, Emacs) can co
 | Quick fixes | Supported | Code actions for diagnostics: import a name or a trait (`use core::Cell;`), add `mut`, remove a `mut` that is not needed, name an unused variable `_x` (`Point { x: _x }` in a field pattern), remove an unused import, add the missing arms of a `match` as `todo()`, and fetch git dependencies that are not fetched yet (the `ebe.fetch` command). |
 | Hover | Supported | Displays inferred types and item signatures. |
 | Go-to-definition | Supported | Navigates across local packages, `[dependencies]`, and embedded `core/` sources. |
+| Go-to-type-definition | Supported | Jumps from an inferred value, including a local binding, to its declared type. |
 | Semantic tokens | Supported | Compiler-accurate token classification. |
 | Document formatting | Supported | Powered by `ebe-fmt`. |
-| Completion | Supported | Members after `.` (also in a buffer that does not parse yet), items after `::`, and the variables, items, imports and keywords in scope. |
+| Completion | Supported | Members after `.` (also in a buffer that does not parse yet), items after `::`, and the variables, items, imports and keywords in scope. Typing at least two characters of a name in a project source file can also suggest public items from available packages and insert their `use`. |
 | Signature help | Supported | The function being called and the argument the cursor is at. |
 | Inlay hints | Supported | The type of a variable whose type is not written (`let names: Vec<str>`), and the name of the parameter an argument is for when the argument does not say it: not for an argument named like its parameter (`width` or `size.width` for `width`), a parameter of one letter or starting with `_`, or the only argument of a method. |
 | Document symbols | Supported | The outline of a file: functions, methods, constants, traits, structs with their fields, enums with their variants. |
@@ -106,7 +107,8 @@ Any editor supporting the Language Server Protocol (Neovim, Helix, Emacs) can co
 | Go to implementation | Supported | From a trait to its impls, from a method a trait declares to the methods of its impls, from a type to the impls of traits for it. |
 | Document highlight | Supported | Every place in the file the symbol at the cursor is written, its declaration marked as a write. |
 | Folding and selection ranges | Supported | Folding for blocks and lists over several lines, the `use` lines at the top and runs of comments; "expand selection" steps out through the syntax tree. |
-| Rename | Supported | Updates resolved project references and rejects name collisions, changes in binding, and new errors. References that are already unresolved may be missed. Names from `core` or a dependency cannot be renamed. |
+| Rename | Supported | Clients with prepare-rename support can check whether the selected symbol can be renamed before prompting for a new name. Updates resolved project references and rejects name collisions, changes in binding, and new errors. References that are already unresolved may be missed. Names from `core` or a dependency cannot be renamed. |
+| Organize imports | Supported | Sorts contiguous groups of `use` statements and preserves commented and attributed imports. |
 
 ## Formatting (`ebe fmt`)
 

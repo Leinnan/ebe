@@ -1,0 +1,57 @@
+// Phase 4 tests: optional Game lifecycle harness (fixed timestep, suppress_draw, headless
+// execution) and AppDesc new defaults.
+
+use core::math3d::Vec4;
+use ebegine::app::{AppDesc, Frame};
+use ebegine::game::{Game, GameConfig, GameCtx, GameTime, run_game};
+use ebegine::gpu::{ColorAttachment, PassDesc};
+
+struct CounterGame {
+    inited: bool,
+    updates: u32,
+    draws: u32,
+    suppress_even: bool,
+}
+
+impl Game for CounterGame {
+    fn init(&mut self, _ctx: &mut GameCtx) -> Result<(), String> {
+        self.inited = true;
+        Ok(())
+    }
+
+    fn update(&mut self, ctx: &mut GameCtx, _time: GameTime) {
+        self.updates += 1;
+        if self.suppress_even && self.updates % 2 == 0 {
+            ctx.suppress_draw();
+        }
+    }
+
+    fn draw(&mut self, _ctx: &mut GameCtx, frame: &Frame, _time: GameTime) {
+        self.draws += 1;
+        let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), Vec4::new(0.1, 0.2, 0.3, 1.0))].as_slice()));
+        let _ = pass;
+    }
+}
+
+#[test]
+fn game_harness_runs_lifecycle_and_respects_suppress_draw() {
+    let mut game = CounterGame { inited: false, updates: 0, draws: 0, suppress_even: true };
+    let desc = AppDesc::headless(32, 32);
+    let cfg = GameConfig { audio: false, max_frames: Some(4), ..GameConfig::variable() };
+    run_game(&desc, &cfg, &mut game).unwrap();
+    assert(game.inited);
+    assert_eq(game.updates, 4);
+    // Frames 2 and 4 suppressed draw -> only 2 draws occurred
+    assert_eq(game.draws, 2);
+}
+
+#[test]
+fn game_harness_fixed_timestep_executes_cleanly() {
+    let mut game = CounterGame { inited: false, updates: 0, draws: 0, suppress_even: false };
+    let desc = AppDesc::headless(16, 16);
+    let cfg = GameConfig { audio: false, max_frames: Some(3), ..GameConfig::fixed_60() };
+    run_game(&desc, &cfg, &mut game).unwrap();
+    assert(game.inited);
+    assert_eq(game.draws, 3);
+    assert(game.updates >= 1);
+}

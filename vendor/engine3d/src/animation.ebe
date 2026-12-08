@@ -1,0 +1,385 @@
+// Skeletal animation: clips played and blended into a pose, procedural layers on top of it, and
+// the pose sent to a model for skinning.
+
+use core::math3d::{Quat, Transform, Vec3};
+use raylib;
+use raylib::{Model, ModelAnimation};
+
+/// The frames per second raylib samples glTF clips at.
+pub const CLIP_FPS: f32 = 60.0;
+
+/// Where each bone of a skeleton is, in the model's own space: what clips are played into,
+/// what procedural layers turn, and what [Pose::apply] sends to the model to skin it.
+///
+/// A frame of a seated rider: play the clip, lean the spine, reach for the handles.
+///
+/// ```no_run
+/// # use core::math3d::{Mat4, Quat, Vec3};
+/// # use raylib::Model;
+/// # fn ride(renderer: &Renderer, animator: &mut Animator, mut pose: Pose, mut rider: Model, materials: Vec<PbrMaterial>, transform: Mat4, dt: f32, lean: f32, spine: usize, shoulder: usize, elbow: usize, hand: usize, handle: Vec3, elbow_hint: Vec3) {
+/// animator.update(dt);
+/// animator.sample(&mut pose);
+/// pose.rotate_local(spine, Quat::from_rotation_x(lean));
+/// pose.two_bone_ik(shoulder, elbow, hand, handle, elbow_hint);
+/// pose.apply(&mut rider);
+/// renderer.draw_model(&rider, materials.as_slice(), transform);
+/// # }
+/// ```
+pub struct Pose {
+    bones: Vec<Transform>,
+    parents: Vec<i32>,
+    moved: Vec<bool>,
+}
+
+impl Pose {
+    /// The bind pose of `model`'s skeleton: as it was modelled.
+    pub fn new(model: &Model) -> Pose {
+        let n = model.bone_count();
+        let mut bones = Vec::with_capacity(n as usize);
+        let mut parents = Vec::with_capacity(n as usize);
+        let mut moved = Vec::with_capacity(n as usize);
+        for bone in 0..n {
+            bones.push(model.bind_pose(bone).to_math3d());
+            parents.push(model.bone_parent(bone));
+            moved.push(false);
+        }
+        Pose { bones, parents, moved }
+    }
+
+    /// Puts every bone back as `model` was modelled.
+    pub fn reset(&mut self, model: &Model) {
+        for bone in 0..self.bones.len().min(model.bone_count() as usize) {
+            self.bones[bone] = model.bind_pose(bone as i32).to_math3d();
+        }
+    }
+
+    /// Takes the pose `model` is in now, as a clip played by raylib leaves it.
+    pub fn read(&mut self, model: &Model) {
+        for bone in 0..self.bones.len().min(model.bone_count() as usize) {
+            self.bones[bone] = model.pose(bone as i32).to_math3d();
+        }
+    }
+
+    /// How many bones there are.
+    pub fn len(&self) -> usize {
+        self.bones.len()
+    }
+
+    /// Whether there are no bones.
+    pub fn is_empty(&self) -> bool {
+        self.bones.is_empty()
+    }
+
+    /// Where bone `bone` is, in the model's space.
+    pub fn bone(&self, bone: usize) -> Transform {
+        self.bones[bone]
+    }
+
+    /// Where the joint of bone `bone` is, in the model's space.
+    pub fn position(&self, bone: usize) -> Vec3 {
+        self.bones[bone].translation
+    }
+
+    /// The bone `bone` hangs from; `None` for a root.
+    pub fn parent(&self, bone: usize) -> Option<usize> {
+        let p = self.parents[bone];
+        if p < 0 { None } else { Some(p as usize) }
+    }
+
+    /// Puts bone `bone` at `transform`, in the model's space; the bones that hang from it stay
+    /// where they are.
+    pub fn set_bone(&mut self, bone: usize, transform: Transform) {
+        self.bones[bone] = transform;
+    }
+
+    /// Sets the pose to `frame` of `clip`, between its keyframes. A looping clip wraps around;
+    /// one that does not holds its last frame.
+    pub fn sample(&mut self, clip: ModelAnimation, frame: f32, looping: bool) {
+        self.blend_clip(clip, frame, looping, 1.0);
+    }
+
+    /// Moves the pose the fraction `weight` of the way to `frame` of `clip`: 0 leaves it, 1
+    /// takes the clip's. Layer clips by sampling one and blending the next.
+    pub fn blend_clip(&mut self, clip: ModelAnimation, frame: f32, looping: bool, weight: f32) {
+        if clip.keyframe_count <= 0 || weight <= 0.0 {
+            return;
+        }
+        let (a, b, t) = keyframes(clip, frame, looping);
+        let count = self.bones.len().min(clip.bone_count as usize);
+        for bone in 0..count {
+            let pose = mix(clip.keyframe(a, bone as i32).to_math3d(), clip.keyframe(b, bone as i32).to_math3d(), t);
+            self.bones[bone] = if weight >= 1.0 { pose } else { mix(self.bones[bone], pose, weight) };
+        }
+    }
+
+    /// Moves the pose the fraction `weight` of the way to `other`, a pose of the same skeleton.
+    pub fn blend(&mut self, other: &Pose, weight: f32) {
+        let count = self.bones.len().min(other.bones.len());
+        for bone in 0..count {
+            self.bones[bone] = mix(self.bones[bone], other.bones[bone], weight);
+        }
+    }
+
+    /// Turns bone `bone` by `rotation`, given in the model's space, about its joint; the bones
+    /// that hang from it turn with it.
+    pub fn rotate_about(&mut self, bone: usize, rotation: Quat) {
+        let pivot = self.bones[bone].translation;
+        for i in 0..self.moved.len() {
+            self.moved[i] = false;
+        }
+        self.moved[bone] = true;
+        for i in bone..self.bones.len() {
+            let p = self.parents[i];
+            if i != bone && !(p >= 0 && self.moved[p as usize]) {
+                continue;
+            }
+            self.moved[i] = true;
+            let t = self.bones[i];
+            self.bones[i] = Transform { translation: pivot + rotation * (t.translation - pivot), rotation: (rotation * t.rotation).normalize(), scale: t.scale };
+        }
+    }
+
+    /// Turns bone `bone` by `rotation`, given in its parent's space, as turning it relative to
+    /// its parent would; the bones that hang from it turn with it. For a root, the parent's
+    /// space is the model's.
+    pub fn rotate_local(&mut self, bone: usize, rotation: Quat) {
+        let world = match self.parent(bone) {
+            Some(p) => {
+                let r = self.bones[p].rotation;
+                r * rotation * r.inverse()
+            }
+            None => rotation,
+        };
+        self.rotate_about(bone, world);
+    }
+
+    /// Turns bone `bone` about its joint until it faces `rotation` in the model's space; the
+    /// bones that hang from it turn with it.
+    pub fn set_rotation(&mut self, bone: usize, rotation: Quat) {
+        let turn = rotation * self.bones[bone].rotation.inverse();
+        self.rotate_about(bone, turn);
+    }
+
+    /// Bends the limb whose joints are the bones `root`, `mid` and `end`, each hanging from the
+    /// one before, so `end` reaches `target`, the middle joint bending toward `pole`, both in
+    /// the model's space: [two_bone_ik] applied to the skeleton. `end` keeps the turn it had
+    /// relative to `mid`; follow with [Pose::set_rotation] to plant a foot or a hand.
+    pub fn two_bone_ik(&mut self, root: usize, mid: usize, end: usize, target: Vec3, pole: Vec3) {
+        let (first, _) = two_bone_ik(self.position(root), self.position(mid), self.position(end), target, pole);
+        self.rotate_about(root, first);
+        // the second turn from where the first left the limb, so rounding does not add up
+        let (_, second) = two_bone_ik(self.position(root), self.position(mid), self.position(end), target, pole);
+        self.rotate_about(mid, second);
+    }
+
+    /// Turns the bones of `chain`, each hanging from the one before, so the last one's joint
+    /// reaches `target` in the model's space, by [fabrik]; whether it got within `tolerance`.
+    /// Each bone turns the shortest way to face where the next is now.
+    pub fn fabrik(&mut self, chain: [usize], target: Vec3, tolerance: f32, max_iterations: u32) -> bool {
+        let mut joints = Vec::with_capacity(chain.len());
+        for bone in chain.iter() {
+            joints.push(self.position(*bone));
+        }
+        let reached = fabrik(joints.as_mut_slice(), target, tolerance, max_iterations);
+        for i in 0..chain.len() - 1 {
+            let from = self.position(chain[i + 1]) - self.position(chain[i]);
+            let to = joints[i + 1] - self.position(chain[i]);
+            self.rotate_about(chain[i], arc(from, to));
+        }
+        reached
+    }
+
+    /// Sends the pose to `model` and works out its bone matrices, ready to draw skinned by
+    /// [Renderer::draw_model] or any skinning shader. A model of more than [MAX_BONES] bones
+    /// is skinned here, on the CPU, as the renderer cannot.
+    pub fn apply(&self, model: &mut Model) {
+        let count = self.bones.len().min(model.bone_count() as usize);
+        for bone in 0..count {
+            model.set_pose(bone as i32, raylib::Transform::from_math3d(self.bones[bone]));
+        }
+        model.update_bone_matrices();
+        if model.bone_count() as usize > MAX_BONES {
+            model.skin_on_cpu();
+        }
+    }
+}
+
+#[copy]
+struct Track {
+    clip: usize,
+    time: f32,
+    looping: bool,
+}
+
+/// Plays the clips of a model: one at a time, with a crossfade from one to the next. Each frame
+/// [Animator::update] moves time on and [Animator::sample] writes the pose, to change further
+/// before [Pose::apply].
+///
+/// ```no_run
+/// let clips = raylib::load_model_animations("rider.glb").unwrap();
+/// let mut animator = Animator::new(clips.as_slice());
+/// let push = animator.find("push").unwrap();
+/// // when the rider starts pushing
+/// animator.crossfade(push, 0.25, true);
+/// ```
+pub struct Animator {
+    clips: Vec<ModelAnimation>,
+    /// The frames per second the clips are sampled at: [CLIP_FPS] for glTF files.
+    pub fps: f32,
+    /// How fast time goes for the clips: 1 as they were made, 0 holds the frame.
+    pub speed: f32,
+    current: Track,
+    previous: Option<Track>,
+    fade: f32,
+    fade_time: f32,
+}
+
+impl Animator {
+    /// An animator of `clips`, the first one playing and looping. The clips stay the caller's
+    /// to unload, after the animator's last use.
+    pub fn new(clips: [ModelAnimation]) -> Animator {
+        let mut own = Vec::with_capacity(clips.len());
+        for c in clips.iter() {
+            own.push(*c);
+        }
+        Animator { clips: own, fps: CLIP_FPS, speed: 1.0, current: Track { clip: 0, time: 0.0, looping: true }, previous: None, fade: 0.0, fade_time: 0.0 }
+    }
+
+    /// The index of the clip named `name`.
+    pub fn find(&self, name: str) -> Option<usize> {
+        for i in 0..self.clips.len() {
+            if self.clips[i].name().as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// How many clips there are.
+    pub fn clip_count(&self) -> usize {
+        self.clips.len()
+    }
+
+    /// Clip `clip`.
+    pub fn clip_at(&self, clip: usize) -> ModelAnimation {
+        self.clips[clip]
+    }
+
+    /// How long clip `clip` lasts, in seconds.
+    pub fn duration(&self, clip: usize) -> f32 {
+        ((self.clips[clip].keyframe_count - 1).max(0) as f32) / self.fps
+    }
+
+    /// Starts clip `clip` from its start at once, ending any crossfade.
+    pub fn play(&mut self, clip: usize, looping: bool) {
+        self.current = Track { clip, time: 0.0, looping };
+        self.previous = None;
+    }
+
+    /// Fades from what is playing to clip `clip`, from its start, over `seconds`. Asking for
+    /// the clip that is playing changes nothing but whether it loops.
+    pub fn crossfade(&mut self, clip: usize, seconds: f32, looping: bool) {
+        if clip == self.current.clip {
+            self.current.looping = looping;
+            return;
+        }
+        if seconds <= 0.0 {
+            self.play(clip, looping);
+            return;
+        }
+        self.previous = Some(self.current);
+        self.current = Track { clip, time: 0.0, looping };
+        self.fade = 0.0;
+        self.fade_time = seconds;
+    }
+
+    /// Moves time on by `dt` seconds.
+    pub fn update(&mut self, dt: f32) {
+        let step = dt * self.speed;
+        self.current = self.advance(self.current, step);
+        if let Some(p) = self.previous {
+            self.fade += dt;
+            self.previous = if self.fade >= self.fade_time { None } else { Some(self.advance(p, step)) };
+        }
+    }
+
+    fn advance(&self, track: Track, step: f32) -> Track {
+        if self.clips.is_empty() {
+            return track;
+        }
+        let length = self.duration(track.clip);
+        let mut time = track.time + step;
+        if track.looping && length > 0.0 {
+            time = time - (time / length).floor() * length;
+        } else {
+            time = time.clamp(0.0, length);
+        }
+        Track { time, ..track }
+    }
+
+    /// The clip playing, or being faded to.
+    pub fn clip(&self) -> usize {
+        self.current.clip
+    }
+
+    /// How far into its clip the playing clip is, in seconds.
+    pub fn time(&self) -> f32 {
+        self.current.time
+    }
+
+    /// Jumps the playing clip to `seconds` in.
+    pub fn set_time(&mut self, seconds: f32) {
+        self.current = self.advance(Track { time: 0.0, ..self.current }, seconds);
+    }
+
+    /// Whether a clip that does not loop has reached its end.
+    pub fn is_finished(&self) -> bool {
+        !self.current.looping && !self.clips.is_empty() && self.current.time >= self.duration(self.current.clip)
+    }
+
+    /// How far the crossfade has got, from 0 to 1; 1 with none going on.
+    pub fn blend(&self) -> f32 {
+        match self.previous {
+            Some(_) => (self.fade / self.fade_time).clamp(0.0, 1.0),
+            None => 1.0,
+        }
+    }
+
+    /// Writes the pose of what is playing into `pose`: the clip, or the two of a crossfade
+    /// mixed, eased in and out.
+    pub fn sample(&self, pose: &mut Pose) {
+        if self.clips.is_empty() {
+            return;
+        }
+        match self.previous {
+            Some(p) => {
+                let t = self.blend();
+                pose.sample(self.clips[p.clip], p.time * self.fps, p.looping);
+                pose.blend_clip(self.clips[self.current.clip], self.current.time * self.fps, self.current.looping, t * t * (3.0 - 2.0 * t));
+            }
+            None => pose.sample(self.clips[self.current.clip], self.current.time * self.fps, self.current.looping),
+        }
+    }
+}
+
+/// The keyframes of `clip` around `frame` and how far between them it is.
+fn keyframes(clip: ModelAnimation, frame: f32, looping: bool) -> (i32, i32, f32) {
+    let count = clip.keyframe_count;
+    if !looping {
+        let last = (count - 1) as f32;
+        let f = frame.clamp(0.0, last);
+        let a = f.floor() as i32;
+        return (a, (a + 1).min(count - 1), f - a as f32);
+    }
+    let whole = frame.floor();
+    let mut a = (whole as i32) % count;
+    if a < 0 {
+        a += count;
+    }
+    (a, (a + 1) % count, (frame - whole).clamp(0.0, 1.0))
+}
+
+/// The transform `t` of the way from `a` to `b`.
+fn mix(a: Transform, b: Transform, t: f32) -> Transform {
+    Transform { translation: a.translation.lerp(b.translation, t), rotation: a.rotation.slerp(b.rotation, t), scale: a.scale.lerp(b.scale, t) }
+}

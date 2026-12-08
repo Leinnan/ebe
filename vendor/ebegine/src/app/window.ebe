@@ -1,0 +1,240 @@
+//! Multi-window support ([SecondaryWindow]): popout OS windows (or headless offscreen
+//! windows in tests) that share the primary [App]'s [gpu::Gpu] device, textures, meshes, and
+//! pipelines (Godot multi-`Window` parity).
+
+use ebegine::gpu;
+use ebegine::gpu::{Encoder, Format, Gpu, Screen, ScreenFrame, Texture, TextureDesc, TextureView};
+use sdl3;
+use sdl3::{Event, Window};
+
+/// One frame acquired for a [SecondaryWindow].
+pub struct SecondaryFrame {
+    encoder: Encoder,
+    screen: Option<ScreenFrame>,
+    offscreen: Option<TextureView>,
+    width: u32,
+    height: u32,
+}
+
+impl SecondaryFrame {
+    /// Command encoder for recording passes into this window.
+    pub fn encoder(&self) -> &Encoder {
+        &self.encoder
+    }
+
+    /// Texture view to attach to render passes drawing into this window.
+    pub fn view(&self) -> &TextureView {
+        match &self.screen {
+            Some(s) => s.view(),
+            None => match &self.offscreen {
+                Some(v) => v,
+                None => panic("SecondaryFrame has no target view"),
+            },
+        }
+    }
+
+    /// Width of this frame in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height of this frame in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+/// An additional OS window (or headless target) sharing the main [App]'s [gpu::Gpu] device.
+pub struct SecondaryWindow {
+    window: Option<Window>,
+    window_id: u32,
+    screen: Option<Screen>,
+    offscreen: Option<Texture>,
+    format: Format,
+    width: u32,
+    height: u32,
+    open: bool,
+}
+
+impl SecondaryWindow {
+    fn open_native(gpu: &Gpu, title: str, width: i32, height: i32, resizable: bool, srgb: bool, vsync: bool) -> Result<SecondaryWindow, Error> {
+        let mut flags = gpu::window_flags() | sdl3::WINDOW_HIGH_PIXEL_DENSITY;
+        if resizable {
+            flags = flags | sdl3::WINDOW_RESIZABLE;
+        }
+        let win = match Window::new(title, width.max(1), height.max(1), flags) {
+            Ok(w) => w,
+            Err(why) => return Err(Error::Window(why)),
+        };
+        let mut scr = match gpu.create_screen(win, srgb) {
+            Ok(s) => s,
+            Err(e) => {
+                win.destroy();
+                return Err(Error::Gpu(e));
+            }
+        };
+        scr.set_vsync(vsync);
+        let fmt = scr.format();
+        let (pw, ph) = scr.size();
+        Ok(SecondaryWindow {
+            window: Some(win),
+            window_id: win.id(),
+            screen: Some(scr),
+            offscreen: None,
+            format: fmt,
+            width: pw.max(1),
+            height: ph.max(1),
+            open: true,
+        })
+    }
+
+    fn open_headless(format: Format, width: u32, height: u32, synthetic_id: u32) -> SecondaryWindow {
+        SecondaryWindow {
+            window: None,
+            window_id: synthetic_id,
+            screen: None,
+            offscreen: None,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            open: true,
+        }
+    }
+
+    /// SDL window ID (or synthetic ID in headless mode).
+    pub fn id(&self) -> u32 {
+        self.window_id
+    }
+
+    /// Current framebuffer pixel dimensions `(width, height)`.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Target colour format for pipelines drawing into this window.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// True while this window has not been closed.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Updates this window's title.
+    pub fn set_title(&self, title: str) {
+        if let Some(w) = self.window {
+            w.set_title(title);
+        }
+    }
+
+    /// Resizes this window.
+    pub fn set_size(&mut self, width: i32, height: i32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if let Some(win) = self.window {
+            win.set_size(w, h);
+        } else {
+            self.width = w as u32;
+            self.height = h as u32;
+        }
+    }
+
+    /// Processes window events from `app.events()` (closing this secondary window when its
+    /// close button is clicked without quitting the main app).
+    pub fn poll_events(&mut self, app: &App) {
+        if !self.open {
+            return;
+        }
+        for ev in app.events().iter() {
+            match ev {
+                Event::Window { kind, window_id, .. } => {
+                    if *window_id == self.window_id && *kind == sdl3::EVENT_WINDOW_CLOSE_REQUESTED {
+                        self.close();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Acquires a [SecondaryFrame] to record passes into, or `None` if the window is closed.
+    pub fn begin_frame(&mut self, gpu: &Gpu) -> Option<SecondaryFrame> {
+        if !self.open {
+            return None;
+        }
+        let mut on_screen: Option<ScreenFrame> = None;
+        if let Some(scr) = &mut self.screen {
+            on_screen = scr.acquire();
+            let (w, h) = scr.size();
+            self.width = w.max(1);
+            self.height = h.max(1);
+        }
+        let offscreen = if on_screen.is_some() {
+            None
+        } else {
+            let fits = match &self.offscreen {
+                Some(t) => t.width() == self.width && t.height() == self.height,
+                None => false,
+            };
+            if !fits {
+                self.offscreen = Some(gpu.texture(&TextureDesc { label: "secondary window", ..TextureDesc::target(self.width, self.height, self.format) }));
+            }
+            match &self.offscreen {
+                Some(t) => Some(t.view().clone()),
+                None => None,
+            }
+        };
+        Some(SecondaryFrame {
+            encoder: gpu.encoder("secondary"),
+            screen: on_screen,
+            offscreen,
+            width: self.width,
+            height: self.height,
+        })
+    }
+
+    /// Submits and presents `frame` to this secondary window.
+    pub fn finish_frame(&mut self, gpu: &Gpu, frame: SecondaryFrame) {
+        let SecondaryFrame { encoder, screen: on_screen, offscreen, width: _, height: _ } = frame;
+        gpu.submit(encoder);
+        match on_screen {
+            Some(shown) => {
+                if let Some(scr) = &mut self.screen {
+                    scr.present(shown);
+                }
+            }
+            None => {
+                let _ = offscreen;
+            }
+        }
+    }
+
+    /// Reads back the last offscreen rendered pixels (for headless secondary window tests).
+    pub fn captured_texture(&self) -> Option<&Texture> {
+        match &self.offscreen {
+            Some(t) => Some(t),
+            None => None,
+        }
+    }
+
+    /// Closes this window and releases its swapchain surface immediately.
+    pub fn close(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        self.offscreen = None;
+        self.screen = None;
+        if let Some(win) = self.window.take() {
+            win.destroy();
+        }
+    }
+}
+
+impl Drop for SecondaryWindow {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

@@ -1,0 +1,578 @@
+// Lua values on the Ebe side: plain values copied out, tables and functions held by a
+// reference in the state's registry.
+
+/// A Lua value. Numbers, booleans and strings are copied out of the state; a table, a
+/// function and anything else are held in it until the last copy of the [Table],
+/// [Function] or [Opaque] is dropped.
+pub enum Value {
+    /// Nil.
+    Nil,
+    /// A boolean.
+    Bool(bool),
+    /// An integer.
+    Int(i64),
+    /// A float.
+    Float(f64),
+    /// A string, its bytes taken as UTF-8 (what is not becomes U+FFFD).
+    Str(String),
+    /// A table, held in the state.
+    Table(Table),
+    /// A function, held in the state.
+    Function(Function),
+    /// A handle of the program, as [Lua::handle] made it.
+    Handle(Handle),
+    /// A coroutine, or a value of a kind Ebe does not read.
+    Other(Opaque),
+}
+
+impl Value {
+    /// `Value::Str` of `text`.
+    pub fn str(text: str) -> Value {
+        Value::Str(String::from(text))
+    }
+
+    /// Whether it is nil.
+    pub fn is_nil(&self) -> bool {
+        match self {
+            Value::Nil => true,
+            _ => false,
+        }
+    }
+
+    /// What Lua's `type` calls it: `"nil"`, `"number"`, `"table"`, ...
+    pub fn type_name(&self) -> str {
+        match self {
+            Value::Nil => "nil",
+            Value::Bool(_) => "boolean",
+            Value::Int(_) => "number",
+            Value::Float(_) => "number",
+            Value::Str(_) => "string",
+            Value::Table(_) => "table",
+            Value::Function(_) => "function",
+            Value::Handle(_) => "userdata",
+            Value::Other(_) => "other",
+        }
+    }
+
+    /// The integer: an integer, or a float with no fraction.
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            Value::Float(f) => {
+                let whole = *f as i64;
+                if whole as f64 == *f { Some(whole) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// The number, of either kind.
+    pub fn as_number(&self) -> Option<f64> {
+        match self {
+            Value::Int(n) => Some(*n as f64),
+            Value::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    /// The string.
+    pub fn as_str(&self) -> Option<str> {
+        match self {
+            Value::Str(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The boolean.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The table.
+    pub fn as_table(&self) -> Option<&Table> {
+        match self {
+            Value::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The function.
+    pub fn as_function(&self) -> Option<&Function> {
+        match self {
+            Value::Function(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The handle.
+    pub fn as_handle(&self) -> Option<Handle> {
+        match self {
+            Value::Handle(h) => Some(*h),
+            _ => None,
+        }
+    }
+
+    /// Whether Lua takes it for true in a condition: everything but nil and false.
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Value::Nil => false,
+            Value::Bool(b) => *b,
+            _ => true,
+        }
+    }
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Value {
+        match self {
+            Value::Nil => Value::Nil,
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(f) => Value::Float(*f),
+            Value::Str(text) => Value::Str(text.clone()),
+            Value::Table(t) => Value::Table(t.clone()),
+            Value::Function(f) => Value::Function(f.clone()),
+            Value::Handle(h) => Value::Handle(*h),
+            Value::Other(o) => Value::Other(o.clone()),
+        }
+    }
+}
+
+impl Fmt for Value {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            Value::Nil => out.push_str("nil"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Int(n) => out.push_str(format("{}", n).as_str()),
+            Value::Float(f) => out.push_str(format("{}", f).as_str()),
+            Value::Str(text) => out.push_str(format("{:?}", text).as_str()),
+            Value::Table(_) => out.push_str("table"),
+            Value::Function(_) => out.push_str("function"),
+            Value::Handle(h) => out.push_str(format("handle({}, {})", h.kind.index, h.id).as_str()),
+            Value::Other(_) => out.push_str("other"),
+        }
+    }
+}
+
+/// A value held in the state's registry, until this is dropped.
+struct Ref {
+    lua: Lua,
+    id: i32,
+}
+
+impl Ref {
+    /// The value on top of the stack, popped and kept.
+    unchecked fn pop(lua: Lua) -> Ref {
+        let id = ebe_lua_ref(lua.raw());
+        (*lua.inner).holders += 1;
+        Ref { lua, id }
+    }
+
+    /// Push the value.
+    unchecked fn push(&self) {
+        ebe_lua_registry_get(self.lua.raw(), self.id);
+    }
+}
+
+impl Clone for Ref {
+    fn clone(&self) -> Ref {
+        unchecked {
+            self.push();
+            Ref::pop(self.lua)
+        }
+    }
+}
+
+impl Drop for Ref {
+    fn drop(&mut self) {
+        unchecked {
+            let inner = self.lua.inner;
+            if (*inner).open {
+                ebe_lua_unref((*inner).l, self.id);
+            }
+            release(inner);
+        }
+    }
+}
+
+/// A Lua table. [Table::get] and [Table::set] work as a script's `t[k]` does, metamethods
+/// and all; the `raw_` ones leave metatables out.
+pub struct Table {
+    r: Ref,
+}
+
+impl Clone for Table {
+    fn clone(&self) -> Table {
+        Table { r: self.r.clone() }
+    }
+}
+
+impl Table {
+    /// The state the table is in.
+    pub fn lua(&self) -> Lua {
+        self.r.lua
+    }
+
+    /// `t[key]`.
+    pub fn get(&self, key: Value) -> Result<Value, Error> {
+        let lua = self.r.lua;
+        let l = lua.raw();
+        unchecked {
+            lua_checkstack(l, 6);
+            self.r.push();
+            push_value(lua, l, &key);
+            let status = ebe_lua_get(l, -2);
+            if status != OK {
+                let error = lua.pop_error(status);
+                ebe_lua_pop(l, 1);
+                return Err(error);
+            }
+            let value = value_at(lua, l, -1);
+            ebe_lua_pop(l, 2);
+            Ok(value)
+        }
+    }
+
+    /// `t[key] = value`.
+    pub fn set(&self, key: Value, value: Value) -> Result<(), Error> {
+        let lua = self.r.lua;
+        let l = lua.raw();
+        unchecked {
+            lua_checkstack(l, 6);
+            self.r.push();
+            push_value(lua, l, &key);
+            push_value(lua, l, &value);
+            let status = ebe_lua_set(l, -3);
+            if status != OK {
+                let error = lua.pop_error(status);
+                ebe_lua_pop(l, 1);
+                return Err(error);
+            }
+            ebe_lua_pop(l, 1);
+            Ok(())
+        }
+    }
+
+    /// `t[key]` without metatables: nil for a nil or NaN key.
+    pub fn raw_get(&self, key: Value) -> Value {
+        if !usable_key(&key) {
+            return Value::Nil;
+        }
+        let lua = self.r.lua;
+        let l = lua.raw();
+        unchecked {
+            lua_checkstack(l, 4);
+            self.r.push();
+            push_value(lua, l, &key);
+            lua_rawget(l, -2);
+            let value = value_at(lua, l, -1);
+            ebe_lua_pop(l, 2);
+            value
+        }
+    }
+
+    /// `t[key] = value` without metatables; a nil or NaN key is not stored, as Lua cannot.
+    pub fn raw_set(&self, key: Value, value: Value) {
+        if !usable_key(&key) {
+            return;
+        }
+        let lua = self.r.lua;
+        let l = lua.raw();
+        unchecked {
+            lua_checkstack(l, 4);
+            self.r.push();
+            push_value(lua, l, &key);
+            push_value(lua, l, &value);
+            lua_rawset(l, -3);
+            ebe_lua_pop(l, 1);
+        }
+    }
+
+    /// `t[name]`, metamethods and all.
+    pub fn field(&self, name: str) -> Result<Value, Error> {
+        self.get(Value::str(name))
+    }
+
+    /// `t[name] = value`, metamethods and all.
+    pub fn set_field(&self, name: str, value: Value) -> Result<(), Error> {
+        self.set(Value::str(name), value)
+    }
+
+    /// `t[index]` without metatables.
+    pub fn at(&self, index: i64) -> Value {
+        let lua = self.r.lua;
+        let l = lua.raw();
+        unchecked {
+            lua_checkstack(l, 3);
+            self.r.push();
+            lua_rawgeti(l, -1, index);
+            let value = value_at(lua, l, -1);
+            ebe_lua_pop(l, 2);
+            value
+        }
+    }
+
+    /// `t[index] = value` without metatables.
+    pub fn set_at(&self, index: i64, value: Value) {
+        let lua = self.r.lua;
+        let l = lua.raw();
+        unchecked {
+            lua_checkstack(l, 3);
+            self.r.push();
+            push_value(lua, l, &value);
+            lua_rawseti(l, -2, index);
+            ebe_lua_pop(l, 1);
+        }
+    }
+
+    /// `t[#t + 1] = value`.
+    pub fn push(&self, value: Value) {
+        let next = self.len() as i64 + 1;
+        self.set_at(next, value);
+    }
+
+    /// `#t` without metatables: where the sequence from 1 ends.
+    pub fn len(&self) -> usize {
+        let l = self.r.lua.raw();
+        unchecked {
+            self.r.push();
+            let n = lua_rawlen(l, -1);
+            ebe_lua_pop(l, 1);
+            n as usize
+        }
+    }
+
+    /// The elements from `t[1]` up to `t[#t]`.
+    pub fn list(&self) -> Vec<Value> {
+        let n = self.len();
+        let mut out: Vec<Value> = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(self.at(i as i64 + 1));
+        }
+        out
+    }
+
+    /// Every key with its value, in the order `next` gives them, without metatables.
+    pub fn pairs(&self) -> Vec<(Value, Value)> {
+        let lua = self.r.lua;
+        let l = lua.raw();
+        let mut out: Vec<(Value, Value)> = Vec::new();
+        unchecked {
+            lua_checkstack(l, 4);
+            self.r.push();
+            lua_pushnil(l);
+            while lua_next(l, -2) != 0 {
+                let key = value_at(lua, l, -2);
+                let value = value_at(lua, l, -1);
+                out.push((key, value));
+                ebe_lua_pop(l, 1);
+            }
+            ebe_lua_pop(l, 1);
+        }
+        out
+    }
+
+    /// Put `f` in the table under `name`.
+    pub fn set_function(&self, name: str, f: |&mut Call| -> Result<i32, String>) {
+        let function = self.r.lua.function(f);
+        self.raw_set(Value::str(name), Value::Function(function));
+    }
+
+    /// Whether `other` is the same table.
+    pub fn is(&self, other: &Table) -> bool {
+        let l = self.r.lua.raw();
+        unchecked {
+            self.r.push();
+            other.r.push();
+            let same = lua_rawequal(l, -1, -2) != 0;
+            ebe_lua_pop(l, 2);
+            same
+        }
+    }
+}
+
+fn usable_key(key: &Value) -> bool {
+    match key {
+        Value::Nil => false,
+        Value::Float(f) => *f == *f,
+        _ => true,
+    }
+}
+
+/// A Lua function: one a script made or one Ebe registered.
+pub struct Function {
+    r: Ref,
+}
+
+impl Clone for Function {
+    fn clone(&self) -> Function {
+        Function { r: self.r.clone() }
+    }
+}
+
+impl Function {
+    /// Call it with `args`, protected: what it returns, or the error it raised with a
+    /// traceback.
+    pub fn call(&self, args: Vec<Value>) -> Result<Vec<Value>, Error> {
+        let lua = self.r.lua;
+        let l = lua.raw();
+        unchecked {
+            let base = lua_gettop(l);
+            if lua_checkstack(l, args.len() as i32 + 4) == 0 {
+                return Err(Error::new(String::from("too many arguments for the Lua stack")));
+            }
+            self.r.push();
+            for arg in args.iter() {
+                push_value(lua, l, arg);
+            }
+            let inner = lua.inner;
+            if (*inner).depth == 0 {
+                ebe_lua_refill(l);
+            }
+            (*inner).depth += 1;
+            let status = ebe_lua_pcall(l, args.len() as i32, MULTRET);
+            (*inner).depth -= 1;
+            if status != OK {
+                let error = lua.pop_error(status);
+                lua_settop(l, base);
+                return Err(error);
+            }
+            let top = lua_gettop(l);
+            let mut out: Vec<Value> = Vec::with_capacity((top - base) as usize);
+            let mut at = base + 1;
+            while at <= top {
+                out.push(value_at(lua, l, at));
+                at += 1;
+            }
+            lua_settop(l, base);
+            Ok(out)
+        }
+    }
+
+    /// Call it with `args`: its first result, nil if it returned none.
+    pub fn call_one(&self, args: Vec<Value>) -> Result<Value, Error> {
+        let mut results = self.call(args)?;
+        if results.len() == 0 { Ok(Value::Nil) } else { Ok(results.remove(0)) }
+    }
+}
+
+/// A value Ebe holds without reading it: a coroutine, a light userdata, a userdata that is
+/// not a handle. It can be handed back to Lua as it is.
+pub struct Opaque {
+    r: Ref,
+}
+
+impl Clone for Opaque {
+    fn clone(&self) -> Opaque {
+        Opaque { r: self.r.clone() }
+    }
+}
+
+/// What sort of failure an [Error] is.
+#[copy]
+pub enum ErrorKind {
+    /// The code does not compile.
+    Syntax,
+    /// A script raised an error, or failed while running.
+    Runtime,
+    /// The state ran out of memory.
+    Memory,
+}
+
+/// A script that would not compile or that failed: Lua's message, which says where, and for
+/// a failed call a traceback after it.
+pub struct Error {
+    /// What sort of failure it is.
+    pub kind: ErrorKind,
+    /// Lua's message, with the traceback of a failed call after it.
+    pub message: String,
+}
+
+impl Error {
+    fn new(message: String) -> Error {
+        Error { kind: ErrorKind::Runtime, message }
+    }
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.message.as_str());
+    }
+}
+
+/// The string at `index`, never a number turned into one.
+unchecked fn string_at(l: *u8, index: i32) -> Option<String> {
+    let mut len: usize = 0;
+    let bytes = ebe_lua_string(l, index, &mut len as *usize);
+    if bytes.is_null() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(slice_from_raw(bytes, len)))
+}
+
+/// The value at `index` of the stack.
+unchecked fn value_at(lua: Lua, l: *u8, index: i32) -> Value {
+    match lua_type(l, index) {
+        TNIL => Value::Nil,
+        TNONE => Value::Nil,
+        TBOOLEAN => Value::Bool(lua_toboolean(l, index) != 0),
+        TNUMBER => {
+            if lua_isinteger(l, index) != 0 {
+                let mut is_integer: i32 = 0;
+                Value::Int(ebe_lua_to_integer(l, index, &mut is_integer as *i32))
+            } else {
+                Value::Float(ebe_lua_to_number(l, index))
+            }
+        }
+        TSTRING => match string_at(l, index) {
+            Some(text) => Value::Str(text),
+            None => Value::Nil,
+        },
+        TTABLE => {
+            lua_pushvalue(l, index);
+            Value::Table(Table { r: Ref::pop(lua) })
+        }
+        TFUNCTION => {
+            lua_pushvalue(l, index);
+            Value::Function(Function { r: Ref::pop(lua) })
+        }
+        TUSERDATA => match lua.handle_at(l, index) {
+            Some(handle) => Value::Handle(handle),
+            None => {
+                lua_pushvalue(l, index);
+                Value::Other(Opaque { r: Ref::pop(lua) })
+            }
+        },
+        _ => {
+            lua_pushvalue(l, index);
+            Value::Other(Opaque { r: Ref::pop(lua) })
+        }
+    }
+}
+
+/// Push `value`; a table, a function or an opaque value of another state is a mistake.
+unchecked fn push_value(lua: Lua, l: *u8, value: &Value) {
+    match value {
+        Value::Nil => lua_pushnil(l),
+        Value::Bool(b) => lua_pushboolean(l, if *b { 1 } else { 0 }),
+        Value::Int(n) => lua_pushinteger(l, *n),
+        Value::Float(f) => lua_pushnumber(l, *f),
+        Value::Str(text) => {
+            lua_pushlstring(l, text.as_str().ptr(), text.len());
+        }
+        Value::Table(t) => push_ref(lua, &t.r),
+        Value::Function(f) => push_ref(lua, &f.r),
+        Value::Other(o) => push_ref(lua, &o.r),
+        Value::Handle(h) => lua.push_handle(l, *h),
+    }
+}
+
+unchecked fn push_ref(lua: Lua, r: &Ref) {
+    if r.lua.inner != lua.inner {
+        panic("a Lua value was handed to another state");
+    }
+    r.push();
+}

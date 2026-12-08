@@ -1,4 +1,5 @@
-//! `vendor/gamekit`, the pieces a small game on raylib needs, and `examples/torches`.
+//! `vendor/gamekit`, the pieces a small game on raylib needs, `vendor/gamekit/examples/torches` and
+//! `vendor/gamekit/examples/hud`.
 //!
 //! Programs are compiled from copies in temporary directories, so these tests never touch the
 //! packages' or the example's `.ebe` directories.
@@ -36,8 +37,18 @@ fn problems(ws: &Workspace) -> Vec<String> {
 /// The package and the example type-check. This needs no C compiler and no display.
 #[test]
 fn the_package_and_the_example_check_cleanly() {
-    let main = std::fs::read_to_string(repo("examples/torches/src/main.ebe")).unwrap();
+    let main = std::fs::read_to_string(repo("vendor/gamekit/examples/torches/main.ebe")).unwrap();
     let ws = Workspace::with_manifest(&manifest("torches"), &[("src/main.ebe", &main)]);
+    let problems = problems(&ws);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// `vendor/gamekit/examples/hud` type-checks: shapes, layout, a grid menu, a minimap and the mixer.
+#[test]
+fn the_hud_example_checks_cleanly() {
+    let main = std::fs::read_to_string(repo("vendor/gamekit/examples/hud/main.ebe")).unwrap();
+    let sounds = std::fs::read_to_string(repo("vendor/gamekit/examples/hud/sounds.ebe")).unwrap();
+    let ws = Workspace::with_manifest(&manifest("hud"), &[("src/main.ebe", &main), ("src/sounds.ebe", &sounds)]);
     let problems = problems(&ws);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

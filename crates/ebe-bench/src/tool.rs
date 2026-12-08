@@ -44,7 +44,7 @@ pub struct Variant {
     pub summary: &'static str,
 }
 
-pub const VARIANTS: [Variant; 8] = [
+pub const VARIANTS: [Variant; 9] = [
     Variant {
         id: "ebe-check",
         lang: Lang::Ebe,
@@ -70,7 +70,16 @@ pub const VARIANTS: [Variant; 8] = [
         args: &["build"],
         env: &[],
         llvm: false,
-        summary: "`ebe build`, the default: Cranelift",
+        summary: "`ebe build`, the default: Cranelift, with debug info",
+    },
+    Variant {
+        id: "ebe-cranelift-nodebug",
+        lang: Lang::Ebe,
+        action: Action::Build,
+        args: &["build"],
+        env: &[("EBE_DEBUG_INFO", "0")],
+        llvm: false,
+        summary: "`ebe build` with `EBE_DEBUG_INFO=0`: Cranelift without debug info",
     },
     Variant {
         id: "ebe-llvm-dev",
@@ -88,7 +97,7 @@ pub const VARIANTS: [Variant; 8] = [
         args: &["build", "--offline"],
         env: &[("CARGO_PROFILE_DEV_DEBUG", "0")],
         llvm: false,
-        summary: "`cargo build` without debug info, which Ebe does not emit either",
+        summary: "`cargo build` with `CARGO_PROFILE_DEV_DEBUG=0`: no debug info",
     },
     Variant {
         id: "cargo-dev",
@@ -122,7 +131,7 @@ pub const VARIANTS: [Variant; 8] = [
 /// Which Ebe variant is set against which cargo variant, with a short name for the pairing.
 pub const PAIRS: [(&str, &str, &str); 5] = [
     ("ebe-check", "cargo-check", "check"),
-    ("ebe-cranelift", "cargo-dev-nodebug", "Cranelift : dev-nodebug"),
+    ("ebe-cranelift-nodebug", "cargo-dev-nodebug", "Cranelift nodebug : dev-nodebug"),
     ("ebe-cranelift", "cargo-dev", "Cranelift : dev"),
     ("ebe-llvm-dev", "cargo-dev-nodebug", "LLVM dev : dev-nodebug"),
     ("ebe-llvm-release", "cargo-release", "LLVM release : release"),
@@ -146,6 +155,8 @@ impl Tools {
         cmd.args(args).current_dir(dir);
         // A daemon left behind by an interrupted run goes away by itself soon after.
         cmd.env("EBE_DAEMON_IDLE_SECS", "300");
+        // Measure the compiler, not the machine-wide cache across repeated cold builds.
+        cmd.env("EBE_SHARED_CACHE", "0");
         cmd
     }
 

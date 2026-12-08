@@ -1,0 +1,303 @@
+//! Snapshots: the server's [Replicator] writes the states of the bodies it names, a
+//! client's [Mirror] reads them into its own world.
+
+use box3d::{Body, BodyState};
+use netcode::{CodecError, InterpolationClock, Reader, SnapshotBuffer, Tick, Writer};
+
+/// The number server and clients both call a replicated body by.
+pub type NetId = u32;
+
+/// The bytes a snapshot message starts with besides the caller's header: its tick, and how
+/// many bodies it holds.
+const SNAPSHOT_HEADER: usize = 4 + 2;
+
+/// The most bytes one body takes in a snapshot: its id, as a varint, and its state.
+const MOST_PER_BODY: usize = 5 + 1 + 12 + 4 + 6 * 4;
+
+/// The server's list of replicated bodies, and the snapshots of them it sends.
+///
+/// ```no_run
+/// # use box3d::{BodyDef, Vec3, World, WorldDef};
+/// # use netcode::{Config, Delivery, Server, UdpTransport};
+/// # const MSG_SNAPSHOT: u8 = 2;
+/// # let world = World::new(&WorldDef::new()).unwrap();
+/// # let body = world.create_body(&BodyDef::dynamic(Vec3::new(0.0, 1.0, 0.0)));
+/// # let mut replicator = Replicator::new(StateFormat::DEFAULT);
+/// # let mut server = Server::new(Box::new(UdpTransport::bind("0.0.0.0", 7777)?), Config::named("my-game/1"));
+/// # let tick: u32 = 30;
+/// let sled = replicator.add(body);           // tell clients to make a sled with this id
+/// // ..
+/// if tick % 3 == 0 {
+///     for message in replicator.snapshots(tick, [MSG_SNAPSHOT].as_slice(), server.max_unreliable()).iter() {
+///         server.broadcast(Delivery::Unreliable, message.as_slice())?;
+///     }
+/// }
+/// ```
+pub struct Replicator {
+    format: StateFormat,
+    bodies: Vec<(NetId, Body)>,
+    next_id: NetId,
+}
+
+impl Replicator {
+    /// A replicator writing states in `format`.
+    pub fn new(format: StateFormat) -> Replicator {
+        Replicator { format, bodies: Vec::new(), next_id: 1 }
+    }
+
+    /// The format states are written in.
+    pub fn format(&self) -> StateFormat {
+        self.format
+    }
+
+    /// Replicate `body`, under a new id.
+    pub fn add(&mut self, body: Body) -> NetId {
+        while self.position(self.next_id).is_some() {
+            self.next_id += 1;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.bodies.push((id, body));
+        id
+    }
+
+    /// Replicate `body` under `id`, chosen by the game; a body that had it before is
+    /// replicated no more.
+    pub fn add_with_id(&mut self, id: NetId, body: Body) {
+        match self.position(id) {
+            Some(i) => self.bodies[i] = (id, body),
+            None => self.bodies.push((id, body)),
+        }
+    }
+
+    /// Stop replicating the body `id`, and give it back.
+    pub fn remove(&mut self, id: NetId) -> Option<Body> {
+        match self.position(id) {
+            Some(i) => Some(self.bodies.remove(i).1),
+            None => None,
+        }
+    }
+
+    fn position(&self, id: NetId) -> Option<usize> {
+        for i in 0..self.bodies.len() {
+            if self.bodies[i].0 == id {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The body `id`.
+    pub fn body(&self, id: NetId) -> Option<Body> {
+        match self.position(id) {
+            Some(i) => Some(self.bodies[i].1),
+            None => None,
+        }
+    }
+
+    /// The ids of the bodies replicated, in the order they were added.
+    pub fn ids(&self) -> Vec<NetId> {
+        let mut out = Vec::with_capacity(self.bodies.len());
+        for b in self.bodies.iter() {
+            out.push(b.0);
+        }
+        out
+    }
+
+    /// The states of every body on `tick`, in as many messages as it takes for each to be
+    /// at most `max_bytes` (the client's [Server::max_unreliable] for unreliable delivery).
+    /// Each message starts with `header`, which the game reads back before passing the rest
+    /// to [Mirror::read_snapshot]. An empty list of bodies still makes one message.
+    pub fn snapshots(&self, tick: Tick, header: [u8], max_bytes: usize) -> Vec<Vec<u8>> {
+        let room = max_bytes.max(header.len() + SNAPSHOT_HEADER + MOST_PER_BODY);
+        let mut out = Vec::new();
+        let mut i = 0;
+        loop {
+            let mut body = Writer::with_capacity(room);
+            let mut count = 0u16;
+            while i < self.bodies.len() && header.len() + SNAPSHOT_HEADER + body.len() + MOST_PER_BODY <= room {
+                let (id, b) = self.bodies[i];
+                body.write_varint(id as u64);
+                write_state(&mut body, &b.capture_state(), &self.format);
+                count += 1;
+                i += 1;
+            }
+            let mut w = Writer::with_capacity(header.len() + SNAPSHOT_HEADER + body.len());
+            w.write_raw(header);
+            w.write_u32(tick);
+            w.write_u16(count);
+            w.write_raw(body.bytes());
+            out.push(w.into_bytes());
+            if i >= self.bodies.len() {
+                return out;
+            }
+        }
+    }
+
+    /// Give every body the state clients read for it, rounded as [write_state] rounds it,
+    /// so the server goes on from where clients think it is. Call it after a snapshot.
+    pub fn quantize_bodies(&self) {
+        for (_, body) in self.bodies.iter() {
+            let state = quantize(&body.capture_state(), &self.format);
+            body.apply_state(&state);
+        }
+    }
+}
+
+/// How a client treats a body it mirrors.
+#[copy]
+pub enum Role {
+    /// Simulated by the client ahead of the server, from its own inputs, and rolled back
+    /// when the server disagrees: the player's own body.
+    Predicted,
+    /// Shown where the server had it a moment ago, blended between snapshots: everything
+    /// the client does not control.
+    Interpolated,
+}
+
+struct Mirrored {
+    id: NetId,
+    body: Body,
+    role: Role,
+    buffer: SnapshotBuffer<BodyState>,
+}
+
+/// What [Mirror::read_snapshot] read.
+pub struct Snapshot {
+    /// The server's tick the states are from.
+    pub tick: Tick,
+    /// The server's states of the bodies the client predicts, for [Rewinder::confirm].
+    pub predicted: Vec<(Body, BodyState)>,
+    /// Ids in the snapshot the client has no body for yet.
+    pub unknown: Vec<NetId>,
+}
+
+/// A client's bodies that stand for the server's, by [NetId].
+///
+/// Each frame, [Mirror::place_interpolated] puts the [Role::Interpolated] bodies where the
+/// server had them [InterpolationClock::delay] seconds ago. Make them kinematic, so that
+/// the client's own bodies run into them but cannot push them.
+pub struct Mirror {
+    format: StateFormat,
+    step: f64,
+    bodies: Vec<Mirrored>,
+    clock: InterpolationClock,
+    newest: Option<Tick>,
+}
+
+impl Mirror {
+    /// A mirror of a server whose ticks are `step` seconds and which writes states in
+    /// `format`, showing interpolated bodies `delay` seconds in the past (see
+    /// [InterpolationClock::delay_for]).
+    pub fn new(format: StateFormat, step: f64, delay: f64) -> Mirror {
+        Mirror { format, step, bodies: Vec::new(), clock: InterpolationClock::new(step, delay), newest: None }
+    }
+
+    /// Mirror the server's body `id` with `body`, in `role`. A body that had the id before
+    /// is mirrored no more.
+    pub fn add(&mut self, id: NetId, body: Body, role: Role) {
+        let entry = Mirrored { id, body, role, buffer: SnapshotBuffer::new(self.step) };
+        match self.position(id) {
+            Some(i) => self.bodies[i] = entry,
+            None => self.bodies.push(entry),
+        }
+    }
+
+    /// Stop mirroring `id`, and give its body back.
+    pub fn remove(&mut self, id: NetId) -> Option<Body> {
+        match self.position(id) {
+            Some(i) => Some(self.bodies.remove(i).body),
+            None => None,
+        }
+    }
+
+    fn position(&self, id: NetId) -> Option<usize> {
+        for i in 0..self.bodies.len() {
+            if self.bodies[i].id == id {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The body mirroring `id`.
+    pub fn body(&self, id: NetId) -> Option<Body> {
+        match self.position(id) {
+            Some(i) => Some(self.bodies[i].body),
+            None => None,
+        }
+    }
+
+    /// How the body `id` is treated.
+    pub fn role(&self, id: NetId) -> Option<Role> {
+        match self.position(id) {
+            Some(i) => Some(self.bodies[i].role),
+            None => None,
+        }
+    }
+
+    /// Treat the body `id` another way from now on.
+    pub fn set_role(&mut self, id: NetId, role: Role) {
+        if let Some(i) = self.position(id) {
+            self.bodies[i].role = role;
+            self.bodies[i].buffer.clear();
+        }
+    }
+
+    /// The clock that says which moment interpolated bodies show.
+    pub fn clock(&mut self) -> &mut InterpolationClock {
+        &mut self.clock
+    }
+
+    /// The newest server tick a snapshot came for.
+    pub fn newest(&self) -> Option<Tick> {
+        self.newest
+    }
+
+    /// Read a snapshot [Replicator::snapshots] wrote (after the header), which arrived at
+    /// local time `now`.
+    pub fn read_snapshot(&mut self, r: &mut Reader, now: f64) -> Result<Snapshot, CodecError> {
+        let tick = r.read_u32()?;
+        let count = r.read_u16()?;
+        let mut snapshot = Snapshot { tick, predicted: Vec::new(), unknown: Vec::new() };
+        for _ in 0..count {
+            let id = r.read_varint()?;
+            let state = read_state(r, &self.format)?;
+            if id > 0xffff_ffff {
+                return Err(CodecError::Invalid("net id out of range".to_string()));
+            }
+            match self.position(id as NetId) {
+                Some(i) => {
+                    let m = &mut self.bodies[i];
+                    match m.role {
+                        Role::Predicted => snapshot.predicted.push((m.body, state)),
+                        Role::Interpolated => m.buffer.push(tick, state),
+                    }
+                }
+                None => snapshot.unknown.push(id as NetId),
+            }
+        }
+        self.clock.observe(tick, now);
+        self.newest = match self.newest {
+            Some(t) if t >= tick => Some(t),
+            _ => Some(tick),
+        };
+        Ok(snapshot)
+    }
+
+    /// Put every interpolated body where the server had it at the moment the clock shows at
+    /// local time `now`.
+    pub fn place_interpolated(&mut self, now: f64) {
+        if !self.clock.is_known() {
+            return;
+        }
+        let tick = self.clock.render_tick(now);
+        for m in self.bodies.iter_mut() {
+            if let Role::Interpolated = m.role {
+                if let Some(state) = m.buffer.sample(tick) {
+                    m.body.apply_state(&state);
+                }
+            }
+        }
+    }
+}

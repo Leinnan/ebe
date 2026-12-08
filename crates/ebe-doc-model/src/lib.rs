@@ -2,6 +2,8 @@
 //! and links, shared between the compiler engine, daemon IPC and the `ebe-doc` renderer
 //! without pulling compiler internals into documentation rendering.
 
+pub mod examples;
+
 use serde::{Deserialize, Serialize};
 
 /// Which packages `ebe doc` describes.
@@ -24,6 +26,10 @@ pub enum DocScope {
 impl DocScope {
     /// Whether the package a file (by its logical path) belongs to is described.
     pub fn wants(self, file: &str) -> bool {
+        // the programs of `examples/` are described as examples, not as packages
+        if file.starts_with("examples/") {
+            return false;
+        }
         match self {
             DocScope::Project => file.starts_with("src/"),
             DocScope::WithDependencies => !file.starts_with("core/"),
@@ -45,6 +51,10 @@ pub struct Docs {
     pub libraries: Vec<DocLibrary>,
     /// The project's packages by path, the root package (`""`) first.
     pub packages: Vec<DocPackage>,
+    /// What could not be done while describing them, such as an example file a doc comment
+    /// shows that is not there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The project, the core library, or a dependency: what a package belongs to.
@@ -62,6 +72,31 @@ pub struct DocLibrary {
     /// The dependencies its manifest names.
     #[serde(default)]
     pub deps: Vec<String>,
+    /// The programs of its `examples/` folder, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<DocExample>,
+}
+
+/// A program of a library's `examples/` folder: `examples/<name>.ebe`, or a directory
+/// `examples/<name>/` with its `main` in `main.ebe`. `ebe run --example <name>` runs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocExample {
+    pub name: String,
+    /// What it shows: the `//!` comment its main file starts with.
+    pub doc: Option<String>,
+    /// Its files, the one with `main` first, as they are shown: without the `//!` comment
+    /// and the `// Output:` comment of the main file, and without region markers.
+    pub files: Vec<DocExampleFile>,
+    /// What it prints, from the `// Output:` comment its main file ends with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocExampleFile {
+    /// From the library's directory: `vendor/raylib/examples/flappy.ebe`, `vendor/engine3d/examples/sled/main.ebe`.
+    pub path: String,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +139,8 @@ pub enum DocKind {
     Fn,
     Const,
     Static,
+    /// `type Name = Type;`
+    Type,
 }
 
 impl DocKind {
@@ -122,6 +159,7 @@ impl DocKind {
             DocKind::Fn => "fn",
             DocKind::Const => "const",
             DocKind::Static => "static",
+            DocKind::Type => "type",
         }
     }
 }
@@ -146,6 +184,9 @@ pub struct DocItem {
     /// A method of a trait that has a body, which an impl need not write.
     #[serde(default, skip_serializing_if = "is_false")]
     pub provided: bool,
+    /// `#[deprecated]`, with its note (empty when it gives none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<String>,
     /// The systems it is there on, when descriptions made on several were merged and some
     /// lack it: `linux-x86_64`. Empty when it is there on all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

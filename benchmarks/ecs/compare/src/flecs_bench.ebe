@@ -1,0 +1,234 @@
+use core::time::Instant;
+use flecs;
+
+struct Types {
+    position: flecs::Component<Position>,
+    velocity: flecs::Component<Velocity>,
+    mass: flecs::Component<Mass>,
+    selected: flecs::Tag,
+    hidden: flecs::Tag,
+    toggle: flecs::Tag,
+}
+
+fn populate_flecs(rows: [Input]) -> (flecs::World, Types, Vec<flecs::Entity>) {
+    let mut world = flecs::World::new().unwrap();
+    let types = Types {
+        position: unchecked { world.component::<Position>().unwrap() },
+        velocity: unchecked { world.component::<Velocity>().unwrap() },
+        mass: unchecked { world.component::<Mass>().unwrap() },
+        selected: world.tag::<Selected>().unwrap(),
+        hidden: world.tag::<Hidden>().unwrap(),
+        toggle: world.tag::<Toggle>().unwrap(),
+    };
+    let tags = [
+        world.tag::<A>().unwrap(),
+        world.tag::<B>().unwrap(),
+        world.tag::<C>().unwrap(),
+        world.tag::<D>().unwrap(),
+        world.tag::<E>().unwrap(),
+    ];
+    let mut entities = Vec::with_capacity(rows.len());
+    for r in rows {
+        let entity = world.spawn().unwrap();
+        world.set(entity, types.position, r.position).unwrap();
+        world.set(entity, types.velocity, r.velocity).unwrap();
+        world.set(entity, types.mass, r.mass).unwrap();
+        if r.selected {
+            world.add_tag(entity, types.selected).unwrap();
+        }
+        if r.hidden {
+            world.add_tag(entity, types.hidden).unwrap();
+        }
+        for i in 0..tags.len() {
+            if r.mask & (1usize << i) != 0 {
+                world.add_tag(entity, tags[i]).unwrap();
+            }
+        }
+        entities.push(entity);
+    }
+    (world, types, entities)
+}
+
+fn run_flecs(work: Work, rows: [Input]) -> Sample {
+    let (mut world, types, entities) = populate_flecs(rows);
+    match work {
+        Work::Single => scan_flecs(&mut world, &types, false),
+        Work::DenseRows => dense_rows_flecs(&mut world, &types),
+        Work::DenseBatch => dense_batch_flecs(&mut world, &types),
+        Work::Join3 => join_flecs(&mut world, &types),
+        Work::Selective => scan_flecs(&mut world, &types, true),
+        Work::SmallQueries => small_flecs(&mut world, &types),
+        Work::Toggle => toggle_flecs(&mut world, &types, entities.as_slice()),
+        Work::Churn => churn_flecs(&mut world, &types),
+        Work::Parallel(threads) => system_flecs(&mut world, &types, threads),
+    }
+}
+
+fn scan_flecs(world: &mut flecs::World, types: &Types, selective: bool) -> Sample {
+    let terms = [types.position.read(), types.selected.with()];
+    let count = if selective { 2 } else { 1 };
+    let query = world.query(terms.as_slice().split_at(count)._0, flecs::Cache::Cached).unwrap();
+    let passes = if selective { SELECTIVE_PASSES } else { PASSES };
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..passes {
+        world.for_each_batch(query, |batch| {
+            let positions = unchecked { batch.read::<Position>(0) };
+            let mut sum = 0u64;
+            for p in &positions {
+                sum += p.x as u64;
+            }
+            *total += sum;
+        }).unwrap();
+    }
+    sample(start, check)
+}
+
+fn dense_rows_flecs(world: &mut flecs::World, types: &Types) -> Sample {
+    let query = world.query([types.position.write(), types.velocity.read()].as_slice(), flecs::Cache::Cached).unwrap();
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..PASSES {
+        world.for_each_row(query, |_entity, batch, i| {
+            unchecked {
+                let positions = batch.write::<Position>(0);
+                let velocities = batch.read::<Velocity>(1);
+                positions[i].x += velocities[i].x;
+                *total += positions[i].x as u64;
+            }
+        }).unwrap();
+    }
+    sample(start, check)
+}
+
+fn dense_batch_flecs(world: &mut flecs::World, types: &Types) -> Sample {
+    let query = world.query([types.position.write(), types.velocity.read()].as_slice(), flecs::Cache::Cached).unwrap();
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..PASSES {
+        world.for_each_batch(query, |batch| {
+            unchecked {
+                let positions = batch.write::<Position>(0);
+                let velocities = batch.read::<Velocity>(1);
+                let mut sum = 0u64;
+                for i in 0..positions.len() {
+                    positions[i].x += velocities[i].x;
+                    sum += positions[i].x as u64;
+                }
+                *total += sum;
+            }
+        }).unwrap();
+    }
+    sample(start, check)
+}
+
+fn join_flecs(world: &mut flecs::World, types: &Types) -> Sample {
+    let terms = [types.position.write(), types.velocity.read(), types.mass.read()];
+    let query = world.query(terms.as_slice(), flecs::Cache::Cached).unwrap();
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..PASSES {
+        world.for_each_batch(query, |batch| {
+            unchecked {
+                let positions = batch.write::<Position>(0);
+                let velocities = batch.read::<Velocity>(1);
+                let masses = batch.read::<Mass>(2);
+                let mut sum = 0u64;
+                for i in 0..positions.len() {
+                    positions[i].x += velocities[i].x * masses[i].x;
+                    sum += positions[i].x as u64;
+                }
+                *total += sum;
+            }
+        }).unwrap();
+    }
+    sample(start, check)
+}
+
+fn small_flecs(world: &mut flecs::World, types: &Types) -> Sample {
+    let terms = [types.position.write(), types.velocity.read(), types.selected.with(), types.hidden.without()];
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..SMALL_PASSES {
+        let query = world.query(terms.as_slice(), flecs::Cache::Uncached).unwrap();
+        world.for_each_row(query, |_entity, batch, i| {
+            unchecked {
+                let p = batch.write::<Position>(0);
+                let v = batch.read::<Velocity>(1);
+                p[i].x += v[i].x;
+                *total += p[i].x as u64;
+            }
+        }).unwrap();
+        world.remove_query(query).unwrap();
+    }
+    sample(start, check)
+}
+
+fn toggle_flecs(world: &mut flecs::World, types: &Types, entities: [flecs::Entity]) -> Sample {
+    let query = world.query([types.toggle.with()].as_slice(), flecs::Cache::Cached).unwrap();
+    let mut check = 0u64;
+    let start = Instant::now();
+    for _ in 0..TOGGLE_PASSES {
+        for entity in &entities {
+            world.add_tag(*entity, types.toggle).unwrap();
+        }
+        check += world.count(query).unwrap() as u64;
+        for entity in &entities {
+            world.remove_tag(*entity, types.toggle).unwrap();
+        }
+    }
+    let result = sample(start, check);
+    assert_eq(world.count(query).unwrap(), 0);
+    result
+}
+
+fn churn_flecs(world: &mut flecs::World, types: &Types) -> Sample {
+    let mut check = 0u64;
+    let mut last = None;
+    let start = Instant::now();
+    for i in 0..ENTITIES {
+        let entity = world.spawn().unwrap();
+        world.set(entity, types.position, Position { x: i as u32 }).unwrap();
+        check += world.get(entity, types.position).unwrap().x as u64;
+        world.despawn(entity).unwrap();
+        last = Some(entity);
+    }
+    let result = sample(start, check);
+    assert(!world.is_alive(last.unwrap()));
+    result
+}
+
+fn move_flecs(batch: &flecs::Batch) {
+    unchecked {
+        let positions = batch.write::<Position>(0);
+        let velocities = batch.read::<Velocity>(1);
+        for i in 0..positions.len() {
+            positions[i].x = movement(positions[i].x, velocities[i].x);
+        }
+    }
+}
+
+fn system_flecs(world: &mut flecs::World, types: &Types, threads: i32) -> Sample {
+    world.set_threads(threads).unwrap();
+    world.add_system([types.position.write(), types.velocity.read()].as_slice(), true, move_flecs).unwrap();
+    let start = Instant::now();
+    for _ in 0..SYSTEM_PASSES {
+        world.progress(1.0 / 60.0).unwrap();
+    }
+    let nanos = start.elapsed().as_nanos();
+    let mut check = 0u64;
+    let total = &mut check;
+    let query = world.query([types.position.read()].as_slice(), flecs::Cache::Cached).unwrap();
+    world.for_each_batch(query, |batch| {
+        let positions = unchecked { batch.read::<Position>(0) };
+        for p in &positions {
+            *total += p.x as u64;
+        }
+    }).unwrap();
+    Sample { nanos, checksum: check }
+}

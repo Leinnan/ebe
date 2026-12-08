@@ -1,0 +1,112 @@
+// Tests of the translation tables.
+
+/// A CSV table with spaces after the commas, a context column, quoted cells.
+const TABLE: str = "key,Context, en, pl
+color_title,, Choose a color, Wybierz kolor
+play,menu button, Play, Graj
+color_description,,\"Changes the border, leaving the background intact.\",\"Zmienia obramowanie, zachowując tło.\"
+only_en,, Only English,
+found,, {who} found {n},{who} znalazł {n}
+windows_one,, {n} window, {n} okno
+windows_other,, {n} windows,
+windows_few,,, {n} okna
+windows_many,,, {n} okien
+";
+
+fn catalog() -> Catalog {
+    Catalog::from_csv(TABLE).unwrap()
+}
+
+#[test]
+fn columns_named_by_a_language_hold_its_texts() {
+    let c = catalog();
+    assert_eq(c.locales().len(), 2);
+    assert_eq(c.locales()[0].code(), "en");
+    assert_eq(c.keys().len(), 9);
+    let pl = Locale::lang("pl");
+    assert_eq(c.get("play", &pl).unwrap(), "Graj");
+    assert_eq(c.get("color_title", &Locale::lang("en")).unwrap(), "Choose a color");
+    assert_eq(c.get("color_description", &pl).unwrap(), "Zmienia obramowanie, zachowując tło.");
+    // an empty cell is no text, not an empty one
+    assert(c.get("only_en", &pl).is_none());
+    assert(c.contains_key("only_en") && !c.contains_key("Context"));
+}
+
+#[test]
+fn a_translator_falls_back_to_the_first_language_then_to_the_key() {
+    let mut t = Translator::new(catalog(), Locale::parse("pl_PL").unwrap());
+    assert_eq(t.t("play"), "Graj");
+    assert_eq(t.t("only_en"), "Only English");
+    assert_eq(t.t("no_such_key"), "no_such_key");
+    assert_eq(t.missing().len(), 1);
+    assert_eq(t.missing()[0].as_str(), "no_such_key");
+    t.set_locale(Locale::lang("de"));
+    assert_eq(t.t("play"), "Play");
+}
+
+#[test]
+fn slots_are_filled_by_name() {
+    let mut t = Translator::new(catalog(), Locale::lang("pl"));
+    assert_eq(t.t_args("found", [("who", "Leon"), ("n", "12")].as_slice()), "Leon znalazł 12");
+    assert_eq(fill("{a}{b} {c}", [("a", "1"), ("b", "2")].as_slice()), "12 {c}");
+    assert_eq(fill("{{a}}", [("a", "x")].as_slice()), "{x}");
+}
+
+#[test]
+fn counts_pick_their_plural_form() {
+    let mut pl = Translator::new(catalog(), Locale::lang("pl"));
+    assert_eq(pl.t_n("windows", 1, [].as_slice()), "1 okno");
+    assert_eq(pl.t_n("windows", 3, [].as_slice()), "3 okna");
+    assert_eq(pl.t_n("windows", 12, [].as_slice()), "12 okien");
+    assert_eq(pl.t_n("windows", 22, [].as_slice()), "22 okna");
+    assert_eq(pl.t_n("windows", 25, [].as_slice()), "25 okien");
+    let mut en = Translator::new(catalog(), Locale::lang("en"));
+    assert_eq(en.t_n("windows", 1, [].as_slice()), "1 window");
+    assert_eq(en.t_n("windows", 5, [].as_slice()), "5 windows");
+    assert_eq(en.t_n("coins", 5, [].as_slice()), "coins 5");
+    assert_eq(plural_category("ru", 21), "one");
+    assert_eq(plural_category("ru", 11), "many");
+    assert_eq(plural_category("pl", 0), "many");
+    assert_eq(plural_category("fr", 0), "other");
+}
+
+#[test]
+fn a_later_table_overrides_and_adds() {
+    let mut c = catalog();
+    c.merge_csv("key,en,de\nplay,Start,Spielen\nnew,New,\n").unwrap();
+    assert_eq(c.get("play", &Locale::lang("en")).unwrap(), "Start");
+    assert_eq(c.get("play", &Locale::lang("pl")).unwrap(), "Graj");
+    assert_eq(c.get("play", &Locale::lang("de")).unwrap(), "Spielen");
+    assert(c.get("new", &Locale::lang("pl")).is_none());
+    c.set("play", &Locale::lang("pl"), Some("Zagraj"));
+    assert_eq(c.get("play", &Locale::lang("pl")).unwrap(), "Zagraj");
+}
+
+#[test]
+fn locales_parse_with_a_region_and_fall_back_to_the_language() {
+    let br = Locale::parse(" PT-br ").unwrap();
+    assert_eq(br.code(), "pt-br");
+    assert_eq(br.without_region().code(), "pt");
+    assert(Locale::parse("english").is_none());
+    assert(Locale::parse("e1").is_none());
+    assert(Locale::parse("en-").is_none());
+    let c = catalog();
+    assert(c.supports(&Locale::parse("pl-PL").unwrap()));
+    assert(!c.supports(&Locale::lang("de")));
+    assert(c.system_locale().is_some());
+}
+
+#[test]
+fn bad_tables_are_errors() {
+    match Catalog::from_csv("key,Context\na,b\n") {
+        Err(Error::NoLocales) => {}
+        _ => panic("expected NoLocales"),
+    }
+    match Catalog::from_csv("key,en\na,1\nb,2\na,3\n") {
+        Err(Error::DuplicateKey(key, line)) => {
+            assert_eq(key.as_str(), "a");
+            assert_eq(line, 4);
+        }
+        _ => panic("expected DuplicateKey"),
+    }
+}

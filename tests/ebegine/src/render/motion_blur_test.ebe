@@ -1,0 +1,171 @@
+// What a camera's shutter does: how long a trail is, and what moves in a view smeared
+// along the way it went, over what is behind it and not over what is in front.
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::gpu::{Format, Texture, Tier};
+use ebegine::post;
+use ebegine::post::{MotionBlur, MotionBlurSettings};
+use ebegine::render;
+use ebegine::render::{DrawList, FrameGraph, Instance, Lighting, SceneSettings, SceneTargets, ViewId};
+
+#[test]
+fn a_trail_is_half_the_way_a_thing_went_while_the_shutter_was_open() {
+    let settings = MotionBlurSettings::new().with_most(1.0);
+    // an eighth of a picture 64 wide is 8 pixels; with the shutter open half the frame
+    // that is 4 pixels of trail, 2 to each side
+    let trail = post::trail_of(Vec2::new(0.125, 0.0), 64, 64, &settings);
+    assert((trail.x - 2.0).abs() < 0.0001 && trail.y == 0.0);
+    // open the whole frame, twice as long; and down is down
+    let trail = post::trail_of(Vec2::new(0.0, 0.125), 64, 64, &settings.with_shutter(1.0));
+    assert(trail.x == 0.0 && (trail.y - 4.0).abs() < 0.0001);
+    // never longer than asked: a twentieth of 64 is 3.2 pixels, the way it went kept
+    let trail = post::trail_of(Vec2::new(0.5, 0.5), 64, 64, &settings.with_most(0.05));
+    assert((trail.length() - 3.2).abs() < 0.001 && (trail.x - trail.y).abs() < 0.0001);
+    // a closed shutter leaves none
+    assert_eq(post::trail_of(Vec2::new(0.5, 0.0), 64, 64, &settings.with_shutter(0.0)).length(), 0.0);
+}
+
+/// What smears the views of a stage.
+fn smearer(stage: &mut Stage) -> MotionBlur {
+    match MotionBlur::new(&stage.gpu, &mut stage.library) {
+        Ok(smear) => smear,
+        Err(error) => panic("nothing to smear with: {}", error.message()),
+    }
+}
+
+/// The shutter of the tests: open the whole frame, trails up to a fifth of the picture.
+fn long_shutter() -> MotionBlurSettings {
+    MotionBlurSettings::new().with_shutter(1.0).with_most(0.2).with_samples(16)
+}
+
+/// One frame of three plates: a red one with a key at `moving`, a green one that stands
+/// still beside it, and a red one with a key at `behind` with a still green one in front
+/// of it; the scene as drawn, and what came of it through `shutter`.
+fn shot(stage: &mut Stage, smear: &mut MotionBlur, graph: &mut FrameGraph, moving: Vec3, behind: Vec3, shutter: &MotionBlurSettings, samples: u32) -> (SceneTargets, Texture) {
+    let plate = plate(stage, 0.5);
+    let (red, green) = (red(stage), green(stage));
+    let mut list = DrawList::new();
+    list.draw_instance(&plate, &red, Instance::at(moving).with_key(1));
+    list.draw_instance(&plate, &green, Instance::at(Vec3::new(0.5, 0.5, 0.0)));
+    list.draw_instance(&plate, &red, Instance::at(behind).with_key(2));
+    list.draw_instance(&plate, &green, Instance::at(Vec3::new(0.0, -0.5, 1.0)));
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, ..SceneSettings::new().multisampled(samples) };
+    let view = front();
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, &view, &Lighting::new(), &list, &settings);
+    let smeared = smear.blur(&stage.gpu, &encoder, graph, ViewId::MAIN, &scene.color, &scene, &view, shutter);
+    stage.gpu.submit(encoder);
+    (scene, smeared)
+}
+
+/// The red and the green of every texel of a 64 by 64 target of half floats, rows from the
+/// top.
+fn smear_texels(stage: &Stage, texture: &Texture) -> Vec<(f32, f32)> {
+    let bytes = stage.gpu.read_texture(texture, 0, 0).unwrap();
+    let texel = bytes.len() / (64 * 64);
+    let mut found: Vec<(f32, f32)> = Vec::new();
+    for i in 0..64 * 64 {
+        let at = i * texel;
+        found.push((render::half_to_f32(bytes[at] as u16 | (bytes[at + 1] as u16) << 8), render::half_to_f32(bytes[at + 2] as u16 | (bytes[at + 3] as u16) << 8)));
+    }
+    found
+}
+
+/// How many texels of the row `y` from `from` to `to` are partly red.
+fn partly_red_across(texels: [(f32, f32)], y: usize, from: usize, to: usize) -> i32 {
+    let mut count = 0;
+    for x in from..to {
+        let red = texels[y * 64 + x].0;
+        if red > 0.05 && red < 0.95 {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// How many texels of the column `x` from `from` to `to` are partly red.
+fn partly_red_down(texels: [(f32, f32)], x: usize, from: usize, to: usize) -> i32 {
+    let mut count = 0;
+    for y in from..to {
+        let red = texels[y * 64 + x].0;
+        if red > 0.05 && red < 0.95 {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[test]
+fn what_moves_is_smeared_along_the_way_it_went() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut smear = smearer(&mut stage);
+    let mut graph = FrameGraph::new();
+    let shutter = long_shutter();
+    // the red plate from the left of the top half to the middle: 16 pixels to the right,
+    // a trail of 8 to each side; the one under it moves 12 to the right, mostly behind the
+    // green plate in front, a quarter of it still seen to its left
+    let (from, to) = (Vec3::new(-0.75, 0.5, 0.0), Vec3::new(-0.25, 0.5, 0.0));
+    let (under_from, under_to) = (Vec3::new(-0.5, -0.5, 0.0), Vec3::new(-0.125, -0.5, 0.0));
+    let _ = shot(&mut stage, &mut smear, &mut graph, from, under_from, &shutter, 1);
+    let (scene, smeared) = shot(&mut stage, &mut smear, &mut graph, to, under_to, &shutter, 1);
+    assert(graph.has("motion tiles") && graph.has("motion tiles around") && graph.has("motion blur"));
+    let (drawn, found) = (smear_texels(&stage, &scene.color), smear_texels(&stage, &smeared));
+    // as drawn the plate's sides are sharp; smeared, they spread to the left and right
+    assert(partly_red_across(drawn.as_slice(), 16, 0, 40) <= 1);
+    let (across, down) = (partly_red_across(found.as_slice(), 16, 0, 40), partly_red_down(found.as_slice(), 24, 0, 32));
+    println("the moving plate: {} texels partly red across, {} down", across, down);
+    assert(across >= 8 && down <= 1);
+    // the green plate beside it stood still and stays as it was, but for the red trail
+    // that reaches over its left edge
+    assert(found[16 * 64 + 50].1 > 0.95 && found[16 * 64 + 50].0 < 0.05);
+    // the red plate that moved behind the green one smears beside it, not over it
+    let middle = found[48 * 64 + 32];
+    println("behind the still green plate: {} {}", middle.0, middle.1);
+    assert(middle.1 > 0.95 && middle.0 < 0.05);
+    assert(partly_red_across(found.as_slice(), 48, 0, 23) >= 3);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_stands_still_is_not_smeared() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut smear = smearer(&mut stage);
+    let mut graph = FrameGraph::new();
+    let (here, under) = (Vec3::new(-0.25, 0.5, 0.0), Vec3::new(0.0, -0.5, 0.0));
+    let _ = shot(&mut stage, &mut smear, &mut graph, here, under, &long_shutter(), 1);
+    let (scene, smeared) = shot(&mut stage, &mut smear, &mut graph, here, under, &long_shutter(), 1);
+    assert(smeared.view().id() != scene.color.view().id());
+    let (drawn, found) = (smear_texels(&stage, &scene.color), smear_texels(&stage, &smeared));
+    for i in 0..64 * 64 {
+        assert((drawn[i].0 - found[i].0).abs() < 0.002 && (drawn[i].1 - found[i].1).abs() < 0.002);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_shutter_needs_the_motion_of_a_prepass() {
+    let mut stage = stage(Format::Rgba8);
+    let mut smear = smearer(&mut stage);
+    let mut graph = FrameGraph::new();
+    let (here, under) = (Vec3::new(-0.25, 0.5, 0.0), Vec3::new(0.0, -0.5, 0.0));
+    // four samples a texel are drawn without a prepass on every tier: the light comes back
+    let (scene, smeared) = shot(&mut stage, &mut smear, &mut graph, here, under, &long_shutter(), 4);
+    assert(scene.motion.is_none());
+    assert_eq(smeared.view().id(), scene.color.view().id());
+    assert(!graph.has("motion blur"));
+    // as it does through a shutter that is not open
+    if stage.gpu.tier().at_least(Tier::High) {
+        let (scene, smeared) = shot(&mut stage, &mut smear, &mut graph, here, under, &long_shutter().with_shutter(0.0), 1);
+        assert(scene.motion.is_some());
+        assert_eq(smeared.view().id(), scene.color.view().id());
+    }
+    assert(clean(&mut stage));
+}

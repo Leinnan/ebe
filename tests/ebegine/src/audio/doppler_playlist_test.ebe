@@ -1,0 +1,77 @@
+// Phase 5 audio tests: 3D Doppler pitch shifting, music pause/resume/seek/duration,
+// Playlist sequencing and stream pitch/pan/3D.
+
+use core::math3d::Vec3;
+use ebegine::audio::{Bus, Listener, Mixer, Play, Playlist, RepeatMode, doppler_ratio, wav_bytes};
+
+fn sine_wav(seconds: f32, freq: f32) -> Vec<u8> {
+    let rate = 24000u32;
+    let count = (seconds * rate as f32) as usize;
+    let mut samples: Vec<f32> = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f32 / rate as f32;
+        samples.push((t * freq * 6.2831853).sin() * 0.5);
+    }
+    wav_bytes(samples.as_slice(), rate)
+}
+
+#[test]
+fn doppler_raises_pitch_when_approaching_and_lowers_when_receding() {
+    let listener = Listener::new();
+    // Sound at +10 on X moving towards listener (-34.33 m/s) -> higher pitch (> 1.0)
+    let approaching = doppler_ratio(listener, Vec3::new(10.0, 0.0, 0.0), Vec3::new(-34.33, 0.0, 0.0), 1.0, 343.3);
+    assert(approaching > 1.09 && approaching < 1.13);
+    // Sound at +10 on X moving away (+34.33 m/s) -> lower pitch (< 1.0)
+    let receding = doppler_ratio(listener, Vec3::new(10.0, 0.0, 0.0), Vec3::new(34.33, 0.0, 0.0), 1.0, 343.3);
+    assert(receding > 0.89 && receding < 0.92);
+    // Disabled doppler returns 1.0
+    assert_eq(doppler_ratio(listener, Vec3::new(10.0, 0.0, 0.0), Vec3::new(-100.0, 0.0, 0.0), 0.0, 343.3), 1.0);
+}
+
+#[test]
+fn music_pause_resume_seek_duration_and_playlist_work() {
+    let mut mixer = Mixer::silent().unwrap();
+    mixer.doppler_scale = 1.0;
+    let wav1 = sine_wav(0.5, 440.0);
+    let wav2 = sine_wav(0.5, 880.0);
+    let m1 = mixer.load_music(wav1.as_slice()).unwrap();
+    let m2 = mixer.load_music(wav2.as_slice()).unwrap();
+
+    let dur = mixer.music_duration(m1).unwrap();
+    assert(dur > 0.45 && dur < 0.55);
+
+    let mut playlist = Playlist::new();
+    playlist.crossfade = 0.0;
+    playlist.set_repeat(RepeatMode::All);
+    playlist.push(m1);
+    playlist.push(m2);
+    playlist.play(&mut mixer, 0);
+    assert_eq(playlist.current().unwrap().index, m1.index);
+
+    // Seek forward and pause/resume
+    assert(mixer.seek_music(0.25));
+    let pos = mixer.music_position().unwrap();
+    assert(pos >= 0.2 && pos <= 0.3);
+    mixer.pause_music();
+    assert(mixer.is_music_paused());
+    mixer.update(0.1);
+    mixer.resume_music();
+    assert(!mixer.is_music_paused());
+
+    // Advance past end of track 1 so playlist moves to track 2
+    mixer.update(0.4);
+    playlist.update(&mut mixer);
+    assert_eq(playlist.current().unwrap().index, m2.index);
+
+    // Stream pitch/pan/3D and voice velocity work cleanly without error
+    let s = mixer.open_stream(24000, 1, Bus::Effects).unwrap();
+    mixer.set_stream_pitch(s, 1.5);
+    mixer.set_stream_pan(s, -0.5);
+    mixer.set_stream_position(s, Some(Vec3::new(3.0, 0.0, 0.0)));
+    let sfx = mixer.load_sound(wav1.as_slice()).unwrap();
+    let v = mixer.play_with(sfx, Play::new().at(Vec3::new(5.0, 0.0, 0.0)).with_velocity(Vec3::new(-20.0, 0.0, 0.0)));
+    mixer.set_velocity(v, Vec3::new(10.0, 0.0, 0.0));
+    mixer.update(0.05);
+    mixer.close_stream(s);
+    mixer.unload();
+}

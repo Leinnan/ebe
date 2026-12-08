@@ -1,0 +1,166 @@
+//! The part of Tracy's C API (`tracy/TracyC.h` of Tracy 0.15.0) that the parent package
+//! uses, under shorter names: `emit_zone_begin` is `___tracy_emit_zone_begin`. Every function
+//! is called in `unchecked`.
+//!
+//! The rules of the C library apply as they are:
+//!
+//! - **Names that stay.** The name of a plot, a named frame or a memory pool, and every
+//!   string of a [SourceLocation], is a NUL-terminated string that has to live as long as
+//!   the program: Tracy keeps the pointer, and tells plots and frames apart by it, so the same
+//!   name is passed through the same pointer every time.
+//! - **Copied text.** Zone text and names, messages, app info and thread names are copied
+//!   when the call is made; those taking a size need no NUL.
+//! - **Zones.** A zone is ended on the thread that began it, in the reverse order of
+//!   beginning: zones nest.
+//! - **Frame images.** RGBA pixels, width and height multiples of 4, copied by the call.
+
+/// Where a zone is in the source, for `emit_zone_begin`: `struct
+/// ___tracy_source_location_data`. It has to live as long as the program, like its strings.
+#[copy]
+pub struct SourceLocation {
+    /// The zone's name, or null for the function's.
+    pub name: *u8,
+    /// The function the zone is in.
+    pub function: *u8,
+    /// The source file.
+    pub file: *u8,
+    /// The line in `file`.
+    pub line: u32,
+    /// `0xRRGGBB`, or 0 for Tracy's choice.
+    pub color: u32,
+}
+
+/// A zone that has begun: `TracyCZoneCtx`, passed back to the calls about that zone.
+#[copy]
+pub struct ZoneCtx {
+    /// The zone's number.
+    pub id: u32,
+    /// Whether the zone is being recorded (nonzero).
+    pub active: i32,
+}
+
+/// The values of a plot are numbers (`TracyPlotFormatNumber`).
+pub const PLOT_FORMAT_NUMBER: i32 = 0;
+/// The values of a plot are numbers of bytes.
+pub const PLOT_FORMAT_MEMORY: i32 = 1;
+/// The values of a plot are percentages.
+pub const PLOT_FORMAT_PERCENTAGE: i32 = 2;
+/// The values of a plot are watts.
+pub const PLOT_FORMAT_WATT: i32 = 3;
+
+/// A message that traces what the program does (`TracyMessageSeverityTrace`).
+pub const SEVERITY_TRACE: i8 = 0;
+/// A message with details for an investigation.
+pub const SEVERITY_DEBUG: i8 = 1;
+/// A message about what the program is expected to do; what `TracyCMessage` sends.
+pub const SEVERITY_INFO: i8 = 2;
+/// A message about a situation that may be dangerous.
+pub const SEVERITY_WARNING: i8 = 3;
+/// A message about something that went wrong, after which the program goes on.
+pub const SEVERITY_ERROR: i8 = 4;
+/// A message about something the program will not survive.
+pub const SEVERITY_FATAL: i8 = 5;
+
+extern "C" {
+    // the profiler
+    /// Nonzero while a Tracy GUI is connected.
+    #[link_name("___tracy_connected")]
+    pub fn connected() -> i32;
+    /// Name the calling thread in the profiler, and for the system where it can be named.
+    #[link_name("___tracy_set_thread_name")]
+    pub fn set_thread_name(name: *u8);
+    /// Describe the program: text shown in the GUI's trace information.
+    #[link_name("___tracy_emit_message_appinfo")]
+    pub fn emit_message_appinfo(text: *u8, size: usize);
+
+    // zones
+    /// A source location that Tracy copies, for `emit_zone_begin_alloc`: no strings that
+    /// have to stay, and the function's name stands for the zone's.
+    #[link_name("___tracy_alloc_srcloc")]
+    pub fn alloc_srcloc(line: u32, source: *u8, source_size: usize, function: *u8, function_size: usize, color: u32) -> u64;
+    /// A source location that Tracy copies, with a zone name, for `emit_zone_begin_alloc`.
+    #[link_name("___tracy_alloc_srcloc_name")]
+    pub fn alloc_srcloc_name(line: u32, source: *u8, source_size: usize, function: *u8, function_size: usize, name: *u8, name_size: usize, color: u32) -> u64;
+    /// Begin a zone at a source location that lives as long as the program. `active` 0
+    /// records nothing.
+    #[link_name("___tracy_emit_zone_begin")]
+    pub fn emit_zone_begin(srcloc: *SourceLocation, active: i32) -> ZoneCtx;
+    /// Begin a zone at a source location that lives as long as the program, with the
+    /// `depth` innermost frames of the call stack.
+    #[link_name("___tracy_emit_zone_begin_callstack")]
+    pub fn emit_zone_begin_callstack(srcloc: *SourceLocation, depth: i32, active: i32) -> ZoneCtx;
+    /// Begin a zone at a source location from `alloc_srcloc` or `alloc_srcloc_name`, which the
+    /// call takes over.
+    #[link_name("___tracy_emit_zone_begin_alloc")]
+    pub fn emit_zone_begin_alloc(srcloc: u64, active: i32) -> ZoneCtx;
+    /// Begin a zone at a source location from `alloc_srcloc`, with the `depth` innermost
+    /// frames of the call stack.
+    #[link_name("___tracy_emit_zone_begin_alloc_callstack")]
+    pub fn emit_zone_begin_alloc_callstack(srcloc: u64, depth: i32, active: i32) -> ZoneCtx;
+    /// End a zone.
+    #[link_name("___tracy_emit_zone_end")]
+    pub fn emit_zone_end(ctx: ZoneCtx);
+    /// Add text to a zone; text added before is kept, on a line of its own.
+    #[link_name("___tracy_emit_zone_text")]
+    pub fn emit_zone_text(ctx: ZoneCtx, text: *u8, size: usize);
+    /// Give a zone a name of its own, in place of its source location's.
+    #[link_name("___tracy_emit_zone_name")]
+    pub fn emit_zone_name(ctx: ZoneCtx, text: *u8, size: usize);
+    /// Give a zone a colour, `0xRRGGBB`.
+    #[link_name("___tracy_emit_zone_color")]
+    pub fn emit_zone_color(ctx: ZoneCtx, color: u32);
+    /// Attach a number to a zone.
+    #[link_name("___tracy_emit_zone_value")]
+    pub fn emit_zone_value(ctx: ZoneCtx, value: u64);
+
+    // frames
+    /// Mark the end of a frame: of the main one for a null name, of the named set of frames
+    /// otherwise.
+    #[link_name("___tracy_emit_frame_mark")]
+    pub fn emit_frame_mark(name: *u8);
+    /// Begin a frame of a named set whose frames are not back to back.
+    #[link_name("___tracy_emit_frame_mark_start")]
+    pub fn emit_frame_mark_start(name: *u8);
+    /// End the frame begun with `emit_frame_mark_start` and the same name.
+    #[link_name("___tracy_emit_frame_mark_end")]
+    pub fn emit_frame_mark_end(name: *u8);
+    /// A picture of the frame: `w * h` RGBA pixels, for the frame `offset` frames back,
+    /// upside down for `flip` nonzero.
+    #[link_name("___tracy_emit_frame_image")]
+    pub fn emit_frame_image(image: *u8, w: u16, h: u16, offset: u8, flip: i32);
+
+    // plots
+    /// Add a value to a plot.
+    #[link_name("___tracy_emit_plot")]
+    pub fn emit_plot(name: *u8, value: f64);
+    /// Add a value to a plot of integers.
+    #[link_name("___tracy_emit_plot_int")]
+    pub fn emit_plot_int(name: *u8, value: i64);
+    /// Configure a plot: a `PLOT_FORMAT_*`, steps between values (nonzero) rather than
+    /// lines, the area under it filled (nonzero), and its colour, `0xRRGGBB` or 0.
+    #[link_name("___tracy_emit_plot_config")]
+    pub fn emit_plot_config(name: *u8, format: i32, step: i32, fill: i32, color: u32);
+
+    // messages
+    /// Send a message, with a `SEVERITY_*`, a colour (`0xRRGGBB`, 0 for none) and the
+    /// `callstack_depth` innermost frames of the call stack (0 for none).
+    #[link_name("___tracy_emit_logString")]
+    pub fn emit_log_string(severity: i8, color: i32, callstack_depth: i32, size: usize, text: *u8);
+
+    // memory
+    /// Record that `size` bytes were allocated at `ptr`.
+    #[link_name("___tracy_emit_memory_alloc")]
+    pub fn emit_memory_alloc(ptr: *u8, size: usize);
+    /// Record that the allocation at `ptr` was freed.
+    #[link_name("___tracy_emit_memory_free")]
+    pub fn emit_memory_free(ptr: *u8);
+    /// Record an allocation of a named pool.
+    #[link_name("___tracy_emit_memory_alloc_named")]
+    pub fn emit_memory_alloc_named(ptr: *u8, size: usize, name: *u8);
+    /// Record that an allocation of a named pool was freed.
+    #[link_name("___tracy_emit_memory_free_named")]
+    pub fn emit_memory_free_named(ptr: *u8, name: *u8);
+    /// Record that every allocation of a named pool was freed at once.
+    #[link_name("___tracy_emit_memory_discard")]
+    pub fn emit_memory_discard(name: *u8);
+}

@@ -1,0 +1,122 @@
+// Drawing a cloth: its mesh with the vertices where the points are.
+
+use core::math3d::{Mat4, Vec2, Vec3};
+use ebegine::gpu::Gpu;
+use ebegine::render::{DynamicMesh, Mesh, MeshBuilder};
+
+/// A sheet of `columns` by `rows` vertices, `step_x` apart along a row and `step_y` from one
+/// row to the next, from the origin, its texture coordinates from 0 to 1 across it and its
+/// triangles facing the way of `step_x.cross(step_y)`: vertex `row * columns + column`. The
+/// first row is the one to pin to hang it.
+pub fn sheet(columns: usize, rows: usize, step_x: Vec3, step_y: Vec3) -> MeshBuilder {
+    let mut builder = MeshBuilder::new();
+    let normal = step_x.cross(step_y).normalize_or_zero();
+    for y in 0..rows {
+        for x in 0..columns {
+            let uv = Vec2::new(x as f32 / (columns.max(2) - 1) as f32, y as f32 / (rows.max(2) - 1) as f32);
+            builder.vertex(step_x * x as f32 + step_y * y as f32, normal, uv);
+        }
+    }
+    for y in 0..rows - 1 {
+        for x in 0..columns - 1 {
+            let a = (y * columns + x) as u32;
+            let (b, c, d) = (a + columns as u32, a + columns as u32 + 1, a + 1);
+            // the quad's sides first in each triangle, its diagonal last
+            builder.triangle(b, a, d);
+            builder.triangle(d, c, b);
+        }
+    }
+    builder
+}
+
+/// A cloth's mesh on the CPU: the mesh it was made of with the vertices moved where the
+/// points are, its normals and tangents worked out again, and with `lining` the other side
+/// too, facing the other way, so the cloth is seen from behind lit as its back.
+pub struct ClothShape {
+    /// The shape: the mesh's vertices, then the lining's.
+    pub builder: MeshBuilder,
+    /// Whether it has a lining.
+    pub lining: bool,
+    count: usize,
+}
+
+impl ClothShape {
+    /// The shape of `builder`, with a lining or not. Tangents are worked out when
+    /// `builder` has `MeshBuilder::use_tangents` set.
+    pub fn new(builder: &MeshBuilder, lining: bool) -> ClothShape {
+        let mut shape = builder.clone();
+        let count = builder.positions.len();
+        shape.joints = Vec::new();
+        shape.weights = Vec::new();
+        shape.morphs = Vec::new();
+        shape.tangents = Vec::new();
+        if shape.uvs1.len() != count {
+            shape.uvs1 = Vec::new();
+        }
+        if lining {
+            for v in 0..count {
+                shape.positions.push(builder.positions[v]);
+                shape.normals.push(builder.normals[v] * -1.0);
+                shape.uvs.push(builder.uvs[v]);
+                shape.colors.push(builder.colors[v]);
+                if shape.uvs1.len() == count + v {
+                    shape.uvs1.push(builder.uvs1[v]);
+                }
+            }
+            let mut t = 0;
+            while t + 2 < builder.indices.len() {
+                let (a, b, c) = (builder.indices[t], builder.indices[t + 1], builder.indices[t + 2]);
+                shape.indices.push(c + count as u32);
+                shape.indices.push(b + count as u32);
+                shape.indices.push(a + count as u32);
+                t += 3;
+            }
+        }
+        ClothShape { builder: shape, lining, count }
+    }
+
+    /// Puts the vertices where `cloth`'s points are, in the space `transform` puts in the
+    /// world (draw the mesh at `transform`), and works out the normals and tangents.
+    pub fn update(&mut self, cloth: &Cloth, transform: Mat4) {
+        let positions = cloth.vertex_positions(transform);
+        let count = self.count.min(positions.len());
+        for v in 0..count {
+            self.builder.positions[v] = positions[v];
+            if self.lining {
+                self.builder.positions[v + self.count] = positions[v];
+            }
+        }
+        // the lining's triangles turn the other way: its normals come out opposite
+        self.builder.compute_normals();
+        if self.builder.use_tangents {
+            self.builder.compute_tangents();
+        }
+    }
+}
+
+/// A cloth's mesh on the GPU: a [ClothShape] sent as a `DynamicMesh` each frame.
+pub struct ClothMesh {
+    /// The shape last sent.
+    pub shape: ClothShape,
+    mesh: DynamicMesh,
+}
+
+impl ClothMesh {
+    /// The mesh of `builder`, with a lining or not.
+    pub fn new(gpu: &Gpu, label: str, builder: &MeshBuilder, lining: bool) -> ClothMesh {
+        let shape = ClothShape::new(builder, lining);
+        let mesh = DynamicMesh::new(gpu, label, shape.builder.positions.len(), shape.builder.triangle_count());
+        ClothMesh { shape, mesh }
+    }
+
+    /// Sends the shape of `cloth` drawn at `transform`.
+    pub fn update(&mut self, gpu: &Gpu, cloth: &Cloth, transform: Mat4) {
+        self.shape.update(cloth, transform);
+        self.mesh.update(gpu, &self.shape.builder);
+    }
+
+    /// The mesh to draw at the transform last updated with.
+    pub fn mesh(&self) -> &Mesh {
+        self.mesh.mesh()
+    }
+}

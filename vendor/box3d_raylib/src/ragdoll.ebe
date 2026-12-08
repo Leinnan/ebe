@@ -1,0 +1,53 @@
+//! Ragdolls of raylib models: a model's skeleton for `box3d_ragdoll`, and its pose both ways.
+
+use box3d_ragdoll::{BlueprintError, SkeletonDef};
+use box3d;
+use raylib;
+use raylib::{Model, Vector3};
+
+/// A Box3D transform as raylib's, with a scale of 1.
+pub fn raylib_transform(t: box3d::Transform) -> raylib::Transform {
+    raylib::Transform { translation: vector3(t.p), rotation: quaternion(t.q), scale: Vector3::new(1.0, 1.0, 1.0) }
+}
+
+/// A raylib transform as Box3D's, dropping its scale.
+pub fn box3d_transform(t: raylib::Transform) -> box3d::Transform {
+    box3d::Transform { p: vec3(t.translation), q: quat(t.rotation).normalize() }
+}
+
+/// The skeleton of `model` (its bones' names, parents and bind poses, in the model's frame),
+/// to bind a ragdoll profile to.
+pub fn skeleton_of(model: &Model) -> Result<SkeletonDef, BlueprintError> {
+    let mut names = Vec::new();
+    let mut parents = Vec::new();
+    let mut bind = Vec::new();
+    for b in 0..model.bone_count() {
+        names.push(model.bone_name(b));
+        parents.push(model.bone_parent(b));
+        bind.push(box3d_transform(model.bind_pose(b)));
+    }
+    SkeletonDef::new(names, parents, bind)
+}
+
+/// The pose `model` is in now, one transform a bone in the model's frame: what a ragdoll is
+/// activated from and animated with.
+pub fn model_pose(model: &Model) -> Vec<box3d::Transform> {
+    let mut pose = Vec::new();
+    for b in 0..model.bone_count() {
+        pose.push(box3d_transform(model.pose(b)));
+    }
+    pose
+}
+
+/// Put `model` in `pose` (one transform a bone in the model's frame, as
+/// `Ragdoll::model_pose` gives), keeping each bone's scale, and update its bone matrices.
+/// Skin it on the CPU afterwards (`Model::skin_on_cpu`) for raylib's default shader.
+pub fn set_model_pose(model: &mut Model, pose: [box3d::Transform]) {
+    let count = model.bone_count().min(pose.len() as i32);
+    for b in 0..count {
+        let scale = model.pose(b).scale;
+        let t = pose[b as usize];
+        model.set_pose(b, raylib::Transform { translation: vector3(t.p), rotation: quaternion(t.q), scale });
+    }
+    model.update_bone_matrices();
+}

@@ -66,6 +66,18 @@ pub fn update_camera(camera: &mut Camera3D, mode: i32) {
     }
 }
 
+/// The view matrix in use: inside [begin_mode_3d], the camera's. With
+/// [current_projection_matrix] it gives the matrix a shadow map is looked up with:
+/// `current_view_matrix() * current_projection_matrix()`.
+pub fn current_view_matrix() -> Matrix {
+    unchecked { rlGetMatrixModelview() }
+}
+
+/// The projection matrix in use: inside [begin_mode_3d], the camera's.
+pub fn current_projection_matrix() -> Matrix {
+    unchecked { rlGetMatrixProjection() }
+}
+
 /// Where on the screen a point of the world is.
 pub fn world_to_screen(position: Vector3, camera: Camera3D) -> Vector2 {
     unchecked { GetWorldToScreen(position, camera) }
@@ -189,6 +201,9 @@ impl Mesh {
     /// `normals`, two for `texcoords`, four bytes for `colors` (each may be empty but
     /// `vertices`), and three indices a triangle (or none: every three vertices are one).
     /// The data is copied into memory raylib owns; call `upload_mesh` before drawing it.
+    ///
+    /// Indices are 16 bits, as raylib keeps them (`unsigned short`), so an indexed mesh can
+    /// reach vertex 65,535 at most: split a bigger one into several meshes.
     pub fn from_buffers(vertices: [f32], texcoords: [f32], normals: [f32], colors: [u8], indices: [u16]) -> Mesh {
         let vertex_count = (vertices.len() / 3) as i32;
         let triangle_count = if indices.len() > 0 { indices.len() / 3 } else { vertices.len() / 9 };
@@ -262,6 +277,264 @@ fn copy_indices(items: [u16]) -> *u16 {
 pub fn upload_mesh(mesh: &mut Mesh, dynamic: bool) {
     unchecked {
         UploadMesh(mesh as *Mesh, dynamic);
+    }
+}
+
+/// The buffer of a mesh's vertex positions (three floats a vertex), for [update_mesh_buffer].
+pub const MESH_BUFFER_POSITIONS: i32 = 0;
+/// The buffer of a mesh's texture coordinates (two floats a vertex).
+pub const MESH_BUFFER_TEXCOORDS: i32 = 1;
+/// The buffer of a mesh's normals (three floats a vertex).
+pub const MESH_BUFFER_NORMALS: i32 = 2;
+/// The buffer of a mesh's vertex colours (four bytes a vertex).
+pub const MESH_BUFFER_COLORS: i32 = 3;
+/// The buffer of a mesh's tangents (four floats a vertex).
+pub const MESH_BUFFER_TANGENTS: i32 = 4;
+/// The buffer of a mesh's second texture coordinates (two floats a vertex).
+pub const MESH_BUFFER_TEXCOORDS2: i32 = 5;
+
+/// Replace part of one of an uploaded mesh's vertex buffers on the GPU with `data`, from
+/// `offset` bytes in: `MESH_BUFFER_POSITIONS`, `MESH_BUFFER_NORMALS`, ... A buffer keeps the size
+/// it was uploaded with, so a mesh that changes is made with room for its largest shape and
+/// uploaded with `dynamic` set. The mesh's own copy of its buffers (`vertex_data()`, ...) is not
+/// changed. It panics when the buffer is not there or `data` does not fit in it.
+pub fn update_mesh_buffer(mesh: Mesh, buffer: i32, data: [u8], offset: i32) {
+    let (id, size) = mesh_buffer(mesh, buffer);
+    if offset < 0 || offset as usize + data.len() > size {
+        panic("{} bytes from byte {} do not fit in the mesh buffer of {} bytes", data.len(), offset, size);
+    }
+    unchecked {
+        rlUpdateVertexBuffer(id, data.ptr(), data.len() as i32, offset);
+    }
+}
+
+/// Replace part of one of an uploaded mesh's float buffers with `data`, from float `first` on:
+/// how a changing mesh sends its new positions or normals. As [update_mesh_buffer], it panics
+/// when `data` does not fit.
+///
+/// ```no_run
+/// # fn raise(mesh: Mesh, height: f32) {
+/// let positions = mesh.vertex_data();
+/// positions[1] = height;                     // y of vertex 0
+/// raylib::update_mesh_buffer_f32(mesh, raylib::MESH_BUFFER_POSITIONS, positions, 0);
+/// # }
+/// ```
+pub fn update_mesh_buffer_f32(mesh: Mesh, buffer: i32, data: [f32], first: i32) {
+    let (id, size) = mesh_buffer(mesh, buffer);
+    if buffer == MESH_BUFFER_COLORS {
+        panic("the colour buffer holds bytes: use update_mesh_buffer");
+    }
+    if first < 0 || (first as usize + data.len()) * 4 > size {
+        panic("{} floats from float {} do not fit in the mesh buffer of {} bytes", data.len(), first, size);
+    }
+    unchecked {
+        rlUpdateVertexBuffer(id, data.ptr() as *u8, (data.len() * 4) as i32, first * 4);
+    }
+}
+
+/// Replace part of an uploaded indexed mesh's indices on the GPU, from index `first` on. As with
+/// vertices, the index buffer keeps its uploaded size; lower `mesh.triangle_count` on the
+/// mesh drawn to draw only the first triangles. It panics for a mesh without indices or when
+/// `indices` does not fit.
+pub fn update_mesh_indices(mesh: Mesh, indices: [u16], first: i32) {
+    if unchecked { mesh.indices.is_null() || mesh.vbo_id.is_null() } {
+        panic("update_mesh_indices takes an uploaded mesh with indices");
+    }
+    let size = mesh.triangle_count as usize * 3;
+    if first < 0 || first as usize + indices.len() > size {
+        panic("{} indices from index {} do not fit in the mesh's {}", indices.len(), first, size);
+    }
+    unchecked {
+        let id = mesh.vbo_id.add(RL_DEFAULT_SHADER_ATTRIB_LOCATION_INDICES as usize).read();
+        rlUpdateVertexBufferElements(id, indices.ptr() as *u8, (indices.len() * 2) as i32, first * 2);
+    }
+}
+
+/// The GPU buffer behind one of a mesh's vertex attributes and its size in bytes.
+fn mesh_buffer(mesh: Mesh, buffer: i32) -> (u32, usize) {
+    if buffer < MESH_BUFFER_POSITIONS || buffer > MESH_BUFFER_TEXCOORDS2 {
+        panic("{} is not a mesh buffer: use MESH_BUFFER_POSITIONS to MESH_BUFFER_TEXCOORDS2", buffer);
+    }
+    let id = if unchecked { mesh.vbo_id.is_null() } { 0 } else { unchecked { mesh.vbo_id.add(buffer as usize).read() } };
+    if id == 0 {
+        panic("the mesh has no buffer {} on the GPU: upload it, with that data, first", buffer);
+    }
+    let per_vertex = if buffer == MESH_BUFFER_TEXCOORDS || buffer == MESH_BUFFER_TEXCOORDS2 {
+        8
+    } else if buffer == MESH_BUFFER_COLORS {
+        4
+    } else if buffer == MESH_BUFFER_TANGENTS {
+        16
+    } else {
+        12
+    };
+    (id, mesh.vertex_count as usize * per_vertex)
+}
+
+impl Mesh {
+    /// The mesh's own copy of its vertex positions, three floats a vertex, to change in place
+    /// (then send them with [update_mesh_buffer_f32]); empty when it has none.
+    pub fn vertex_data(&self) -> [mut f32] {
+        view_floats(self.vertices, self.vertex_count as usize * 3)
+    }
+
+    /// The mesh's normals, three floats a vertex; empty when it has none.
+    pub fn normal_data(&self) -> [mut f32] {
+        view_floats(self.normals, self.vertex_count as usize * 3)
+    }
+
+    /// The mesh's texture coordinates, two floats a vertex; empty when it has none.
+    pub fn texcoord_data(&self) -> [mut f32] {
+        view_floats(self.texcoords, self.vertex_count as usize * 2)
+    }
+
+    /// The mesh's tangents, four floats a vertex; empty when it has none.
+    pub fn tangent_data(&self) -> [mut f32] {
+        view_floats(self.tangents, self.vertex_count as usize * 4)
+    }
+
+    /// The mesh's vertex colours, four bytes (red, green, blue, alpha) a vertex; empty when it
+    /// has none.
+    pub fn color_data(&self) -> [mut u8] {
+        if unchecked { self.colors.is_null() } {
+            return unchecked { slice_from_raw_mut(self.colors, 0) };
+        }
+        unchecked { slice_from_raw_mut(self.colors, self.vertex_count as usize * 4) }
+    }
+
+    /// The mesh's indices, three a triangle; empty for a mesh without them.
+    pub fn index_data(&self) -> [mut u16] {
+        if unchecked { self.indices.is_null() } {
+            return unchecked { slice_from_raw_mut(self.indices, 0) };
+        }
+        unchecked { slice_from_raw_mut(self.indices, self.triangle_count as usize * 3) }
+    }
+}
+
+fn view_floats(data: *f32, len: usize) -> [mut f32] {
+    if unchecked { data.is_null() } {
+        return unchecked { slice_from_raw_mut(data, 0) };
+    }
+    unchecked { slice_from_raw_mut(data, len) }
+}
+
+/// Compute a mesh's tangents from its positions, normals and texture coordinates, as normal
+/// maps need; a shader reads them as `in vec4 vertexTangent`, with the bitangent's sign in `w`.
+/// An uploaded mesh gets them on the GPU too. A mesh without normals or texture coordinates is
+/// left as it is.
+pub fn gen_mesh_tangents(mesh: &mut Mesh) {
+    unchecked {
+        GenMeshTangents(mesh as *Mesh);
+    }
+}
+
+/// Draw a mesh many times in one draw call, once for each matrix of `transforms`. The
+/// material's shader places each copy: raylib passes the matrices as the vertex attribute
+/// `instanceTransform` and leaves the model matrix out of `mvp`. A shader for it:
+///
+/// ```glsl
+/// in vec3 vertexPosition;
+/// in vec3 vertexNormal;
+/// in mat4 instanceTransform;
+/// uniform mat4 mvp;
+/// out vec3 fragNormal;
+///
+/// void main() {
+///     fragNormal = mat3(instanceTransform) * vertexNormal;
+///     gl_Position = mvp * instanceTransform * vec4(vertexPosition, 1.0);
+/// }
+/// ```
+///
+/// `instanceTransform` takes four attribute locations, 9 to 12. With a shader that has no
+/// such attribute every copy is drawn at the origin.
+pub fn draw_mesh_instanced(mesh: Mesh, material: Material, transforms: [Matrix]) {
+    if transforms.len() == 0 {
+        return;
+    }
+    unchecked {
+        DrawMeshInstanced(mesh, material, transforms.ptr(), transforms.len() as i32);
+    }
+}
+
+/// A vertex buffer added to an uploaded mesh, which feeds a shader attribute of the program's
+/// own; made by [load_mesh_attribute] or [load_mesh_instance_attribute].
+#[copy]
+pub struct MeshAttribute {
+    /// The OpenGL buffer.
+    pub vbo_id: u32,
+    /// The shader attribute location it feeds.
+    pub location: i32,
+    /// Floats a vertex (or an instance).
+    pub components: i32,
+    /// How many vertices (or instances) it holds.
+    pub count: i32,
+}
+
+/// Add a buffer of floats to an uploaded mesh, `components` (1 to 4) a vertex, fed to the shader
+/// attribute at `location` whenever the mesh is drawn, as wind weights or a second colour.
+/// Locations 0 to 8 are raylib's own buffers and 9 to 12 the `instanceTransform` of
+/// [draw_mesh_instanced]; WebGL 2 promises 16, so 13 to 15 are left for the program (9 to 15 for
+/// a mesh never drawn instanced). Pin the attribute there in the shader:
+///
+/// ```glsl
+/// layout(location = 13) in float windWeight;
+/// ```
+///
+/// It panics unless `data` holds `components` floats for every vertex. Free it with
+/// [unload_mesh_attribute] before the mesh.
+pub fn load_mesh_attribute(mesh: Mesh, location: i32, components: i32, data: [f32], dynamic: bool) -> MeshAttribute {
+    load_attribute(mesh, location, components, data, dynamic, mesh.vertex_count, 0)
+}
+
+/// Add a buffer of floats to an uploaded mesh with one value for each copy of
+/// [draw_mesh_instanced] instead of each vertex, as a colour for every instance. As
+/// [load_mesh_attribute], with `data` holding `components` floats for each of `instances`.
+pub fn load_mesh_instance_attribute(mesh: Mesh, location: i32, components: i32, data: [f32], instances: i32, dynamic: bool) -> MeshAttribute {
+    load_attribute(mesh, location, components, data, dynamic, instances, 1)
+}
+
+fn load_attribute(mesh: Mesh, location: i32, components: i32, data: [f32], dynamic: bool, count: i32, divisor: i32) -> MeshAttribute {
+    if mesh.vao_id == 0 {
+        panic("a mesh attribute is added to an uploaded mesh");
+    }
+    if components < 1 || components > 4 || location < 0 || location > 15 {
+        panic("a mesh attribute has 1 to 4 components and a location from 0 to 15");
+    }
+    if data.len() != (components * count) as usize {
+        panic("the attribute takes {} floats, {} for each of {}, not {}", components * count, components, count, data.len());
+    }
+    unchecked {
+        rlEnableVertexArray(mesh.vao_id);
+        let id = rlLoadVertexBuffer(data.ptr() as *u8, (data.len() * 4) as i32, dynamic);
+        rlSetVertexAttribute(location as u32, components, RL_FLOAT, false, 0, 0);
+        rlEnableVertexAttribute(location as u32);
+        if divisor > 0 {
+            rlSetVertexAttributeDivisor(location as u32, divisor);
+        }
+        rlDisableVertexArray();
+        rlDisableVertexBuffer();
+        MeshAttribute { vbo_id: id, location, components, count }
+    }
+}
+
+/// Replace part of a mesh attribute's values on the GPU, from vertex (or instance) `first` on.
+/// It panics when `data` does not fit.
+pub fn update_mesh_attribute(attribute: MeshAttribute, data: [f32], first: i32) {
+    let size = (attribute.components * attribute.count) as usize;
+    let start = (first * attribute.components) as usize;
+    if first < 0 || start + data.len() > size {
+        panic("{} floats from item {} do not fit in the attribute's {}", data.len(), first, size);
+    }
+    unchecked {
+        rlUpdateVertexBuffer(attribute.vbo_id, data.ptr() as *u8, (data.len() * 4) as i32, (start * 4) as i32);
+    }
+}
+
+/// Free a mesh attribute's buffer. The mesh still feeds the location, from nothing, until it is
+/// unloaded too, so unload the attribute with its mesh.
+pub fn unload_mesh_attribute(attribute: MeshAttribute) {
+    unchecked {
+        rlUnloadVertexBuffer(attribute.vbo_id);
     }
 }
 

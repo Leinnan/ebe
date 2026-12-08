@@ -1,0 +1,84 @@
+// Writing PNG files in Ebe: RGBA, 8 bits a channel, each row filtered the way that leaves
+// the smallest bytes, deflated with core::compress.
+
+use core::compress;
+
+fn chunk(out: &mut Vec<u8>, kind: str, data: [u8]) {
+    out.extend_from_slice((data.len() as u32).to_be_bytes().as_slice());
+    let mut body: Vec<u8> = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(kind.bytes());
+    body.extend_from_slice(data);
+    out.extend_from_slice(body.as_slice());
+    out.extend_from_slice(compress::crc32(body.as_slice()).to_be_bytes().as_slice());
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i32 + b as i32 - c as i32;
+    let (pa, pb, pc) = ((p - a as i32).abs(), (p - b as i32).abs(), (p - c as i32).abs());
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// A PNG file of the RGBA picture `rgba`, `width` by `height`, rows from the top,
+/// deflated at `level` (0 to 9; 6 is zlib's usual). For files written without SDL;
+/// `gfx_core::Image::save_png` writes one through SDL_image.
+pub fn png_of(width: u32, height: u32, rgba: [u8], level: u32) -> Vec<u8> {
+    let (w, h) = (width.max(1) as usize, height.max(1) as usize);
+    let row = w * 4;
+    if rgba.len() < row * h {
+        panic("the RGBA bytes are fewer than the picture's sides ask for");
+    }
+    let mut filtered: Vec<u8> = Vec::with_capacity((row + 1) * h);
+    let mut candidate: Vec<u8> = Vec::with_capacity(row);
+    let mut best: Vec<u8> = Vec::with_capacity(row);
+    for y in 0..h {
+        let line = rgba[y * row..y * row + row];
+        let mut best_kind = 0u8;
+        let mut best_cost = u64::MAX;
+        for kind in 0..5 {
+            candidate.clear();
+            let mut cost = 0u64;
+            for i in 0..row {
+                let left = if i >= 4 { line[i - 4] } else { 0 };
+                let up = if y > 0 { rgba[(y - 1) * row + i] } else { 0 };
+                let corner = if y > 0 && i >= 4 { rgba[(y - 1) * row + i - 4] } else { 0 };
+                let predicted = match kind {
+                    0 => 0u8,
+                    1 => left,
+                    2 => up,
+                    3 => ((left as u32 + up as u32) / 2) as u8,
+                    _ => paeth(left, up, corner),
+                };
+                let value = line[i].wrapping_sub(predicted);
+                candidate.push(value);
+                // the usual guess: small differences either way compress best
+                cost += (value as i8 as i32).abs() as u64;
+            }
+            if cost < best_cost {
+                best_cost = cost;
+                best_kind = kind as u8;
+                best.clear();
+                best.extend_from_slice(candidate.as_slice());
+            }
+        }
+        filtered.push(best_kind);
+        filtered.extend_from_slice(best.as_slice());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice([137u8, 80, 78, 71, 13, 10, 26, 10].as_slice());
+    let mut header: Vec<u8> = Vec::new();
+    header.extend_from_slice((w as u32).to_be_bytes().as_slice());
+    header.extend_from_slice((h as u32).to_be_bytes().as_slice());
+    // 8 bits a channel, RGBA, deflate, filtered rows, not interlaced
+    header.extend_from_slice([8u8, 6, 0, 0, 0].as_slice());
+    chunk(&mut out, "IHDR", header.as_slice());
+    chunk(&mut out, "IDAT", compress::zlib_compress(filtered.as_slice(), level.min(9)).as_slice());
+    let none: Vec<u8> = Vec::new();
+    chunk(&mut out, "IEND", none.as_slice());
+    out
+}

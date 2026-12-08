@@ -1,0 +1,137 @@
+//! What loading costs. With the environment variable `EBEGINE_LOAD_LOG` set to `1`, the
+//! engine writes to standard error how many milliseconds each texture, model, shader and
+//! pipeline took as it makes them, and keeps a total for each sort of work; set to
+//! `totals` it keeps the totals without the lines. [load_totals] gives the totals and
+//! [print_load_totals] writes them. A game times its own steps with [LoadTimer] the same
+//! way. Without the variable a timer costs one check and nothing is kept.
+//!
+//! ```ebe
+//! # fn decode(bytes: [u8]) -> Vec<u8> { bytes.to_vec() }
+//! # let (bytes, path) = ([0u8, 1, 2].as_slice(), "hero.png");
+//! let timer = LoadTimer::start();
+//! let image = decode(bytes);
+//! timer.done("decode", path);
+//! // ...
+//! print_load_totals("race");
+//! ```
+
+use core::sync::Mutex;
+use core::time::Instant;
+
+static LOAD_LOG: u32 = load_log_mode();
+static LOAD_TOTALS: Mutex<Vec<LoadTotal>> = Mutex::new(Vec::new());
+
+// 0 off, 1 lines and totals, 2 totals alone
+fn load_log_mode() -> u32 {
+    match core::env::var("EBEGINE_LOAD_LOG") {
+        Some(value) => {
+            if value.as_str() == "totals" {
+                2
+            } else if value.len() == 0 || value.as_str() == "0" {
+                0
+            } else {
+                1
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Whether loading is being timed (`EBEGINE_LOAD_LOG` is set).
+pub fn load_log_on() -> bool {
+    LOAD_LOG != 0
+}
+
+/// The milliseconds one sort of work took while loading, all told, and how many times it
+/// was done.
+pub struct LoadTotal {
+    /// The sort of work: "texture", "model", "shaders" and the like.
+    pub sort: String,
+    /// Milliseconds, all told.
+    pub ms: f64,
+    /// How many times it was done.
+    pub count: u32,
+}
+
+impl Clone for LoadTotal {
+    fn clone(&self) -> LoadTotal {
+        LoadTotal { sort: self.sort.clone(), ms: self.ms, count: self.count }
+    }
+}
+
+/// A stopwatch for one piece of loading, which [LoadTimer::done] logs and adds to the
+/// totals. It reads the clock only while loading is timed.
+#[copy]
+pub struct LoadTimer {
+    started: Option<Instant>,
+}
+
+impl LoadTimer {
+    /// A timer that starts now.
+    pub fn start() -> LoadTimer {
+        LoadTimer { started: if LOAD_LOG != 0 { Some(Instant::now()) } else { None } }
+    }
+
+    /// The milliseconds since the timer started; zero when loading is not timed.
+    pub fn ms(&self) -> f64 {
+        match self.started {
+            Some(started) => started.elapsed().as_secs_f64() * 1000.0,
+            None => 0.0,
+        }
+    }
+
+    /// Says that the work of sort `sort` on `label` (a file, a name) is done: writes the
+    /// line and adds the time to the sort's total.
+    pub fn done(&self, sort: str, label: str) {
+        if self.started.is_some() {
+            load_note(sort, label, self.ms());
+        }
+    }
+}
+
+/// Adds `ms` milliseconds of work of sort `sort` on `label`, timed elsewhere, as
+/// [LoadTimer::done] does.
+pub fn load_note(sort: str, label: str, ms: f64) {
+    if LOAD_LOG == 0 {
+        return;
+    }
+    if LOAD_LOG == 1 {
+        eprintln("load: {} {} {:.1} ms", sort, label, ms);
+    }
+    let mut totals = LOAD_TOTALS.lock();
+    for total in totals.iter_mut() {
+        if total.sort.as_str() == sort {
+            total.ms += ms;
+            total.count += 1;
+            return;
+        }
+    }
+    totals.push(LoadTotal { sort: String::from(sort), ms, count: 1 });
+}
+
+/// The totals of each sort of work since the program began or [reset_load_totals], in the
+/// order the sorts were first met. Empty when loading is not timed.
+pub fn load_totals() -> Vec<LoadTotal> {
+    let totals = LOAD_TOTALS.lock();
+    (*totals).clone()
+}
+
+/// Forgets the totals, so that the next ones count from now: before loading a level, say.
+pub fn reset_load_totals() {
+    LOAD_TOTALS.lock().clear();
+}
+
+/// Writes the totals to standard error under `heading`, the largest first, and forgets
+/// them. Writes nothing when loading is not timed.
+pub fn print_load_totals(heading: str) {
+    if LOAD_LOG == 0 {
+        return;
+    }
+    let mut totals = load_totals();
+    reset_load_totals();
+    totals.sort_by(|a, b| if a.ms > b.ms { core::Ordering::Less } else if a.ms < b.ms { core::Ordering::Greater } else { core::Ordering::Equal });
+    eprintln("load totals: {} (sorts overlap: a model counts its textures too)", heading);
+    for total in totals.iter() {
+        eprintln("load totals:   {:<14} {:>8.1} ms  x{}", total.sort, total.ms, total.count);
+    }
+}

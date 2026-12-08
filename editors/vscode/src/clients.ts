@@ -124,8 +124,29 @@ function createTraceChannel(): vscode.LogOutputChannel {
   };
 }
 
+export interface LspPin {
+  target?: string;
+  features?: string[];
+  noDefaultFeatures?: boolean;
+}
+
+interface ActiveConfiguration {
+  label: string;
+  mode: "follow" | "pinned";
+  configuration: LspPin;
+}
+
+interface ProjectClient {
+  root: string;
+  client: LanguageClient;
+  arguments: string[];
+  configuration?: ActiveConfiguration;
+}
+
 export class ClientManager implements vscode.Disposable {
-  private readonly clients = new Map<string, { root: string; client: LanguageClient }>();
+  private readonly clients = new Map<string, ProjectClient>();
+  private readonly sessionPins = new Map<string, LspPin | null>();
+  private configurationUpdate = Promise.resolve();
   private readonly starting = new Map<string, Promise<LanguageClient | undefined>>();
   private readonly warnedNoRoot = new Set<string>();
   private readonly stateEmitter = new vscode.EventEmitter<void>();
@@ -144,6 +165,58 @@ export class ClientManager implements vscode.Disposable {
   /** The client serving `root`, if one is running. */
   get(root: string): LanguageClient | undefined {
     return this.clients.get(this.key(root))?.client;
+  }
+
+  configuration(root: string): ActiveConfiguration | undefined {
+    return this.clients.get(this.key(root))?.configuration;
+  }
+
+  private argumentsFor(root: string): string[] {
+    const key = this.key(root);
+    const pin = this.sessionPins.has(key)
+      ? this.sessionPins.get(key)
+      : vscode.workspace.getConfiguration("ebe", vscode.Uri.file(root)).get<LspPin | null>("lsp.configuration");
+    const args = ["lsp"];
+    if (pin) {
+      args.push("--target", pin.target?.trim() || "host");
+      const features = [...new Set((pin.features ?? []).flatMap((value) => value.split(/[ ,]+/)).filter(Boolean))].sort();
+      if (features.length) {
+        args.push("--features", features.join(","));
+      }
+      if (pin.noDefaultFeatures) {
+        args.push("--no-default-features");
+      }
+    }
+    return args;
+  }
+
+  async setConfiguration(root: string, pin: LspPin | null): Promise<void> {
+    const uri = vscode.Uri.file(root);
+    if (vscode.workspace.getWorkspaceFolder(uri)) {
+      await vscode.workspace.getConfiguration("ebe", uri).update(
+        "lsp.configuration",
+        pin,
+        vscode.ConfigurationTarget.WorkspaceFolder,
+      );
+    } else {
+      this.sessionPins.set(this.key(root), pin);
+    }
+    await this.refreshConfiguration();
+    await this.start(root);
+  }
+
+  refreshConfiguration(): Promise<void> {
+    this.configurationUpdate = this.configurationUpdate.catch(() => undefined).then(async () => {
+      await Promise.all(this.starting.values());
+      const changed = [...this.clients.values()].filter((entry) =>
+        JSON.stringify(entry.arguments) !== JSON.stringify(this.argumentsFor(entry.root)),
+      );
+      for (const { root } of changed) {
+        await this.stop(root);
+        await this.start(root);
+      }
+    });
+    return this.configurationUpdate;
   }
 
   roots(): string[] {
@@ -201,10 +274,11 @@ export class ClientManager implements vscode.Disposable {
     if (trace !== "off" && !this.traceChannel) {
       this.traceChannel = createTraceChannel();
     }
+    const args = this.argumentsFor(root);
     const serverOptions: ServerOptions = {
       command: ebe,
       // no `transport`: with one, the client would append `--stdio`, which `ebe lsp` rejects
-      args: ["lsp"],
+      args,
       options: { cwd: root, env: process.env },
     };
     const clientOptions: LanguageClientOptions = {
@@ -217,9 +291,19 @@ export class ClientManager implements vscode.Disposable {
     };
     const name = path.basename(root);
     const client = new LanguageClient(`ebe:${root}`, `Ebe (${name})`, serverOptions, clientOptions);
-    client.onDidChangeState(() => this.stateEmitter.fire());
-    this.clients.set(this.key(root), { root, client });
-    this.output.info(`starting \`${ebe} lsp\` in ${root}`);
+    const entry: ProjectClient = { root, client, arguments: args };
+    client.onDidChangeState(({ newState }) => {
+      if (newState === State.Stopped) {
+        entry.configuration = undefined;
+      }
+      this.stateEmitter.fire();
+    });
+    client.onNotification("ebe/lspConfiguration", (configuration: ActiveConfiguration) => {
+      entry.configuration = configuration;
+      this.stateEmitter.fire();
+    });
+    this.clients.set(this.key(root), entry);
+    this.output.info(`starting \`${ebe} ${args.join(" ")}\` in ${root}`);
     try {
       await client.start();
       if (trace !== "off") {

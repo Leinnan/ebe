@@ -1,0 +1,891 @@
+//! A small entity store for games, after Bevy's ECS: a [World] of [Entity]s, each with
+//! components of any types, plus resources (one value of a type for the whole world),
+//! messages, relationships, observers, and changes put off until it is safe to make them.
+//!
+//! - **Entities and components.** [World::spawn] makes an entity and [World::insert] gives
+//!   it a component; [World::spawn_with] and [World::insert_bundle] give a [Bundle] of
+//!   several, and [World::require] adds components that others need. Use
+//!   [World::with_component] to read, [World::edit_component] to edit, and [World::remove]
+//!   and [World::despawn] to take components or entities away.
+//! - **Queries.** [Query] visits entities with [Read], [Write], [Ref], [Opt] or [Has] terms
+//!   for up to sixteen component types. [Query::with], [Query::without], [Query::any_of],
+//!   [Query::changed] and the others narrow the results; [Query::get] visits one entity,
+//!   and [Query::for_each_slice] visits rows as slices. Writable terms use [Mut] to track
+//!   changes.
+//! - **Groups.** [World::group] keeps the tables of some component types in step, so
+//!   queries over them need no lookups and can take slices; [World::sort] orders a table.
+//! - **Resources.** [World::insert_resource], [World::resource] and
+//!   [World::resource_mut]: settings, the score, the clock.
+//! - **Messages.** [World::send] and [World::read] with a [Cursor]: something happened,
+//!   for whoever wants to know. See [Messages].
+//! - **Relationships.** A [Relationship] component names a target entity and is kept in
+//!   step with the target's list of sources ([World::relate]); [ChildOf] and [Children]
+//!   are the hierarchy, and [propagate] carries transforms down it.
+//! - **Observers and hooks.** [World::observe] runs a closure the moment an event is
+//!   triggered ([World::trigger], [World::trigger_on], [World::trigger_propagating]);
+//!   [World::on_add], [World::on_insert], [World::on_replace], [World::on_remove] and
+//!   [World::on_despawn] run closures when components come and go, and observers hear the
+//!   same with [World::observe_add] and the others. [Disabled] entities are left out of
+//!   queries.
+//! - **Deferred changes.** [World::defer_change], [World::defer_insert], [World::defer_remove]
+//!   and [World::defer_despawn] keep changes that would move components, as despawning
+//!   while a query goes would, until [World::apply_deferred]; [World::spawn_deferred]
+//!   reserves an entity for them.
+//! - **Systems.** A system is a closure or a function over the world. A [Schedule] runs
+//!   systems in an order that sets, `before`, `after` and `chain` give, when their run
+//!   conditions say yes ([resource_exists], [in_state], [on_message], [not] and others).
+//!   Systems can say what they touch, which is checked and compared
+//!   ([Schedule::ambiguities]). A [Runner] runs the schedules of a frame at their [Stage]s,
+//!   a fixed-rate clock ([Time]) and [State]s with systems to run on the way in and out.
+//! - **Threads.** [Query::par_for_each] and [Schedule::add_par] visit rows on the threads
+//!   of a pool, with changes queued through a [ParWorld] and made in row order.
+//! - **Change detection.** Each system sees what changed since it last ran:
+//!   [Query::changed], [Query::added], [Mut::is_changed], [Ref] and [World::removed].
+//! - **Registry.** [World::register] lets tools, saves and the network reach `#[reflect]`
+//!   components by description ([World::with_reflected]); [World::save] and [World::load] write
+//!   and read entities as MessagePack, mapping the entities inside them ([map_entities]).
+//!
+//! ```
+//! use world::{Query, Read, World, Write};
+//!
+//! struct Position { x: f32, y: f32 }
+//! struct Velocity { x: f32, y: f32 }
+//! struct Frozen {}
+//!
+//! let mut world = World::new();
+//! let ball = world.spawn_with((Position { x: 0.0, y: 0.0 }, Velocity { x: 1.0, y: 2.0 }));
+//! let ice = world.spawn_with((Position { x: 5.0, y: 5.0 }, Velocity { x: 1.0, y: 0.0 }, Frozen {}));
+//! Query::<(Write<Position>, Read<Velocity>)>::new().without::<Frozen>().for_each(&mut world, |_world, _entity, row| {
+//!     let (p, v) = row;
+//!     p.x += v.x;
+//!     p.y += v.y;
+//! });
+//! assert(world.component::<Position>(ball).unwrap().y == 2.0);
+//! assert(world.component::<Position>(ice).unwrap().y == 5.0);
+//! ```
+//!
+//! A component type is any type: a table for it is made the first time an entity gets one.
+//! Each table keeps its components together, and finds an entity's through a sparse index,
+//! so getting one and checking for one take constant time, and a query goes through the
+//! smallest table it names, or through a group.
+
+/// Entities, their components and the world's resources.
+pub struct World {
+    entities: Entities,
+    /// The tables, by column number; `column_ids` finds a type's column.
+    columns: Vec<Box<dyn Column>>,
+    column_ids: Map<u64, u32>,
+    /// The column of [Disabled], which every query without `with_disabled` looks at, or
+    /// `u32::MAX` while there is none.
+    disabled_column: u32,
+    resources: Map<u64, Box<dyn Resource>>,
+    deferred: Vec<|&mut World| -> ()>,
+    applying_deferred: bool,
+    message_updates: Vec<|&mut World| -> ()>,
+    tick: u64,
+    last_run: u64,
+    registry: Registry,
+    watchers: Watchers,
+    spans: Option<SystemSpans>,
+    visits: core::Cell<usize>,
+    schedule_depth: usize,
+    component_transitions: Vec<(Entity, u64)>,
+    despawning: Vec<Entity>,
+    despawn_notified: Vec<(Entity, u64)>,
+    relation_edit: bool,
+    requires: Map<u64, Vec<|&mut World, Entity| -> ()>>,
+    groups: Vec<Group>,
+    relations: Vec<RelationInfo>,
+    checked: Option<*SystemAccess>,
+    /// The name of the system a schedule is running, for panics; empty outside one.
+    running: str,
+}
+
+/// Calls made around each system a [Schedule] runs: `begin` with the system's name before it
+/// runs, `end` with it after (its deferred changes applied). A profiler's spans
+/// ([World::set_system_spans]).
+pub struct SystemSpans {
+    /// Called with the system's name before it runs.
+    pub begin: |str| -> (),
+    /// Called with the system's name after it ran and its deferred changes were applied.
+    pub end: |str| -> (),
+}
+
+/// A resource whatever its type, as the world keeps it.
+trait Resource {
+    fn slot(&mut self) -> *u8;
+    fn type_name(&self) -> str;
+}
+
+/// One resource and the ticks it was added and last changed at.
+struct Slot<T> {
+    value: Option<T>,
+    added: u64,
+    changed: u64,
+}
+
+impl<T> Resource for Slot<T> {
+    fn slot(&mut self) -> *u8 {
+        self as *Slot<T> as *u8
+    }
+
+    fn type_name(&self) -> str {
+        type_name::<T>()
+    }
+}
+
+// A visit borrows columns in place. Dropping its guard releases the world's structural lock.
+struct VisitScope {
+    depth: *core::Cell<usize>,
+}
+
+impl Drop for VisitScope {
+    fn drop(&mut self) {
+        let depth = unchecked { &*self.depth };
+        depth.set(depth.get() - 1);
+    }
+}
+
+impl World {
+    /// An empty world.
+    pub fn new() -> World {
+        let mut world = World {
+            entities: Entities::new(),
+            columns: Vec::new(),
+            column_ids: Map::new(),
+            disabled_column: u32::MAX,
+            resources: Map::new(),
+            deferred: Vec::new(),
+            applying_deferred: false,
+            message_updates: Vec::new(),
+            tick: 1,
+            last_run: 0,
+            registry: Registry::new(),
+            watchers: Watchers::new(),
+            spans: None,
+            visits: core::Cell::new(0),
+            schedule_depth: 0,
+            component_transitions: Vec::new(),
+            despawning: Vec::new(),
+            despawn_notified: Vec::new(),
+            relation_edit: false,
+            requires: Map::new(),
+            groups: Vec::new(),
+            relations: Vec::new(),
+            checked: None,
+            running: "",
+        };
+        world.register::<Disabled>();
+        world.register::<ChildOf>();
+        world.register::<Children>();
+        world.register::<Name>();
+        world.relationship::<ChildOf>();
+        world
+    }
+
+    // Spans.
+
+    /// Has `spans` called around every system the schedules run from now on (a profiler's
+    /// zones, such as Tracy's); `None` stops. Nothing is called while there are none.
+    pub fn set_system_spans(&mut self, spans: Option<SystemSpans>) {
+        self.spans = spans;
+    }
+
+    /// Whether [World::set_system_spans] gave spans.
+    pub fn has_system_spans(&self) -> bool {
+        self.spans.is_some()
+    }
+
+    /// The span of the system `name` begins ([Schedule] calls it).
+    pub fn begin_system_span(&self, name: str) {
+        if let Some(spans) = &self.spans {
+            (spans.begin)(name);
+        }
+    }
+
+    /// The span of the system `name` ends ([Schedule] calls it).
+    pub fn end_system_span(&self, name: str) {
+        if let Some(spans) = &self.spans {
+            (spans.end)(name);
+        }
+    }
+
+    // Change ticks.
+
+    /// The change tick: what a component or resource changed now is marked with. Each
+    /// system a [Schedule] runs has a tick of its own.
+    pub fn change_tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// The change tick the running system last ran at: what is changed after it counts as
+    /// changed for this system. 0 outside a schedule, so everything counts.
+    pub fn last_run(&self) -> u64 {
+        self.last_run
+    }
+
+    /// Start a system that last ran at `last_run`: a new change tick for what it changes.
+    pub fn begin_system(&mut self, last_run: u64) {
+        self.check_structural();
+        self.tick += 1;
+        self.last_run = last_run;
+    }
+
+    // Entities.
+
+    /// A new entity, with no components.
+    pub fn spawn(&mut self) -> Entity {
+        self.check_structural();
+        let tick = self.write_tick();
+        self.entities.alloc(tick)
+    }
+
+    /// An entity that becomes alive, with no components, at the next
+    /// [World::apply_deferred]: an entity to give components with [World::defer_insert],
+    /// or to name in other deferred changes, from inside a query
+    /// ([QueryWorld::spawn]). Until then it is not alive.
+    pub fn spawn_deferred(&mut self) -> Entity {
+        self.entities.reserve()
+    }
+
+    /// Take an entity and all its components away, and its children with theirs (see
+    /// [World::set_parent]); `false` when it was not alive.
+    pub fn despawn(&mut self, entity: Entity) -> bool {
+        self.check_structural();
+        if !self.entities.contains(entity) {
+            return false;
+        }
+        if self.despawning.contains(&entity) || self.component_transitions.iter().any(|entry: &(Entity, u64)| -> bool { entry._0 == entity }) {
+            panic("cannot despawn {} during its lifecycle transition", entity);
+        }
+        if self.relation_edit && self.in_relation(entity) {
+            panic("cannot despawn a linked entity during a hierarchy edit");
+        }
+        self.despawning.push(entity);
+        defer { self.despawning.pop(); }
+        defer {
+            if !self.despawn_notified.is_empty() {
+                self.despawn_notified.retain(|entry: &(Entity, u64)| -> bool { entry._0 != entity });
+            }
+        }
+        self.trigger_despawned(entity);
+        self.run_despawn_hooks(entity);
+        self.despawn_related(entity);
+        let index = entity.index as usize;
+        let mut components = core::replace(&mut self.entities.components[index], Vec::new());
+        while let Some(column) = components.pop() {
+            self.leave_group(entity, column);
+            self.columns[column as usize].discard(entity.index);
+        }
+        self.entities.components[index] = components;
+        self.forget_observers(entity);
+        self.entities.free(entity);
+        true
+    }
+
+    /// Whether the entity is alive: spawned and not despawned.
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        self.entities.contains(entity)
+    }
+
+    /// How many entities are alive.
+    pub fn len(&self) -> usize {
+        self.entities.live
+    }
+
+    /// Every entity alive, in the order of their slots.
+    pub fn entities(&self) -> Vec<Entity> {
+        let mut all: Vec<Entity> = Vec::with_capacity(self.entities.live);
+        let mut i = 0u32;
+        while (i as usize) < self.entities.alive.len() {
+            if let Some(e) = self.entities.at(i) {
+                all.push(e);
+            }
+            i += 1;
+        }
+        all
+    }
+
+    /// The entity alive in slot `index`, as [Entity::index] gives it.
+    pub fn entity_at(&self, index: u32) -> Option<Entity> {
+        self.entities.at(index)
+    }
+
+    /// The change tick `entity` was spawned at, while it is alive.
+    pub fn spawned_tick(&self, entity: Entity) -> Option<u64> {
+        if self.entities.contains(entity) { Some(self.entities.spawned[entity.index as usize]) } else { None }
+    }
+
+    /// Whether `entity` was spawned since the running system last ran.
+    pub fn is_spawned(&self, entity: Entity) -> bool {
+        self.spawned_tick(entity).is_some_and(|tick| *tick > self.last_run)
+    }
+
+    // Components.
+
+    /// The column of the component type numbered `id`, if some entity has had one.
+    #[inline]
+    fn column_of(&self, id: u64) -> Option<u32> {
+        match self.column_ids.get(&id) {
+            Some(column) => Some(*column),
+            None => None,
+        }
+    }
+
+    /// The column of `T`, made when there is none yet.
+    #[inline]
+    fn column<T>(&mut self) -> u32 {
+        let id = type_id::<T>();
+        match self.column_of(id) {
+            Some(column) => column,
+            None => {
+                let column = self.columns.len() as u32;
+                let table: Box<dyn Column> = Box::new(Table::<T>::new());
+                self.columns.push(table);
+                self.column_ids.insert(id, column);
+                if id == type_id::<Disabled>() {
+                    self.disabled_column = column;
+                }
+                column
+            }
+        }
+    }
+
+    /// The table in `column`, which holds `T`s.
+    #[inline]
+    fn table_at<T>(&self, column: u32) -> &mut Table<T> {
+        let table = unchecked { self.columns.as_slice().get_unchecked(column as usize) }.ptr();
+        unchecked { &mut *(table as *Table<T>) }
+    }
+
+    /// The table of `T`, made when there is none yet.
+    fn table<T>(&mut self) -> &mut Table<T> {
+        let column = self.column::<T>();
+        self.table_at::<T>(column)
+    }
+
+    /// The table of `T`, when there is one.
+    fn table_if<T>(&self) -> Option<&mut Table<T>> {
+        let column = self.column_of(type_id::<T>())?;
+        Some(self.table_at::<T>(column))
+    }
+
+    /// Give `entity` a component, or a new value of one it has; the old value comes back.
+    /// Panics when the entity is not alive.
+    pub fn insert<T>(&mut self, entity: Entity, value: T) -> Option<T> {
+        self.insert_component(entity, value)
+    }
+
+    fn insert_component<T>(&mut self, entity: Entity, value: T) -> Option<T> {
+        let (column, old) = self.put_checked(entity, value);
+        let added = old.is_none();
+        let flags = self.columns[column as usize].flags();
+        if (flags & (REQUIRES | HOOKED)) != 0 {
+            if added && (flags & REQUIRES) != 0 {
+                self.add_required(type_id::<T>(), entity);
+            }
+            if (flags & HOOKED) != 0 {
+                self.notify_insert(type_id::<T>(), entity, added);
+            }
+        }
+        old
+    }
+
+    /// Store a component after the checks every insert makes. Only the replace hooks run
+    /// (before a component the entity has is replaced); the others are the caller's.
+    fn put_checked<T>(&mut self, entity: Entity, value: T) -> (u32, Option<T>) {
+        let column = self.prepare_put::<T>(entity);
+        if (self.columns[column as usize].flags() & HOOKED) != 0 && self.table_at::<T>(column).slot_of(entity) != ABSENT {
+            self.notify_replace(type_id::<T>(), entity);
+        }
+        let tick = self.write_tick();
+        let old = self.put_at(column, entity, value, tick);
+        (column, old)
+    }
+
+    /// The checks every insert makes; the column of `T`.
+    fn prepare_put<T>(&mut self, entity: Entity) -> u32 {
+        self.check_structural();
+        if !self.entities.contains(entity) {
+            panic("cannot give `{}` to {}, which is not alive", type_name::<T>(), entity);
+        }
+        if !self.component_transitions.is_empty() {
+            self.check_transition(entity, type_id::<T>());
+        }
+        if !self.despawning.is_empty() && self.despawning.contains(&entity) {
+            panic("cannot give `{}` to {} during despawn", type_name::<T>(), entity);
+        }
+        let column = self.column::<T>();
+        if (self.columns[column as usize].flags() & RELATION) != 0 {
+            panic("use set_parent or remove_parent (relate or unrelate) to change `{}`", type_name::<T>());
+        }
+        column
+    }
+
+    // Every storage path, including hierarchy edits, goes through these membership updates.
+    fn put<T>(&mut self, entity: Entity, value: T, tick: u64) -> Option<T> {
+        let column = self.column::<T>();
+        self.put_at(column, entity, value, tick)
+    }
+
+    fn put_at<T>(&mut self, column: u32, entity: Entity, value: T, tick: u64) -> Option<T> {
+        let table = self.table_at::<T>(column);
+        let old = table.insert(entity, value, tick);
+        if old.is_none() {
+            self.entities.components[entity.index as usize].push(column);
+            if table.group != NO_GROUP {
+                self.enter_group(entity, table.group);
+            }
+        }
+        old
+    }
+
+    fn take<T>(&mut self, entity: Entity) -> Option<T> {
+        let column = self.column_of(type_id::<T>())?;
+        let table = self.table_at::<T>(column);
+        if table.slot_of(entity) == ABSENT {
+            return None;
+        }
+        self.leave_group(entity, column);
+        let old = table.take(entity.index);
+        self.entities.components[entity.index as usize].retain(|c: &u32| -> bool { *c != column });
+        old
+    }
+
+    fn notify_insert(&mut self, kind: u64, entity: Entity, added: bool) {
+        if !self.watchers.hooks.contains_key(&kind) {
+            return;
+        }
+        self.component_transitions.push((entity, kind));
+        defer { self.component_transitions.pop(); }
+        if added {
+            self.run_hooks(kind, HOOK_ADD, entity);
+        }
+        self.run_hooks(kind, HOOK_INSERT, entity);
+    }
+
+    /// Run the replace hooks of `kind` on `entity`, which is about to lose its component or
+    /// have it replaced.
+    fn notify_replace(&mut self, kind: u64, entity: Entity) {
+        self.component_transitions.push((entity, kind));
+        defer { self.component_transitions.pop(); }
+        self.run_hooks(kind, HOOK_REPLACE, entity);
+    }
+
+    /// Take a component away from `entity`, and have it.
+    pub fn remove<T>(&mut self, entity: Entity) -> Option<T> {
+        self.remove_component::<T>(entity)
+    }
+
+    fn remove_component<T>(&mut self, entity: Entity) -> Option<T> {
+        self.check_structural();
+        let kind = type_id::<T>();
+        if !self.component_transitions.is_empty() {
+            self.check_transition(entity, kind);
+        }
+        let column = self.column_of(kind)?;
+        let flags = self.columns[column as usize].flags();
+        if (flags & RELATION) != 0 {
+            panic("use set_parent or remove_parent (relate or unrelate) to change `{}`", type_name::<T>());
+        }
+        if self.table_at::<T>(column).slot_of(entity) == ABSENT {
+            return None;
+        }
+        if (flags & HOOKED) != 0 {
+            self.notify_remove(kind, entity);
+        }
+        self.take::<T>(entity)
+    }
+
+    fn notify_remove(&mut self, kind: u64, entity: Entity) {
+        if !self.watchers.hooks.contains_key(&kind) {
+            return;
+        }
+        let transition = (entity, kind);
+        if !self.despawning.is_empty() && self.despawning.contains(&entity) {
+            if self.despawn_notified.contains(&transition) {
+                return;
+            }
+            self.despawn_notified.push(transition);
+        }
+        self.component_transitions.push(transition);
+        defer { self.component_transitions.pop(); }
+        self.run_hooks(kind, HOOK_REPLACE, entity);
+        self.run_hooks(kind, HOOK_REMOVE, entity);
+    }
+
+    fn check_transition(&self, entity: Entity, kind: u64) {
+        if self.component_transitions.contains(&(entity, kind)) {
+            panic("cannot change component `{}` on {} during its lifecycle transition", self.component_type_name(kind).unwrap_or("unknown"), entity);
+        }
+    }
+
+    /// Whether `entity` has a `T`.
+    pub fn has<T>(&self, entity: Entity) -> bool {
+        match self.table_if::<T>() {
+            Some(table) => table.slot_of(entity) != ABSENT,
+            None => false,
+        }
+    }
+
+    /// Read a component during `visit`. Return an owned value if you need it afterwards.
+    pub fn with_component<T, R>(&self, entity: Entity, visit: |&T| -> R) -> Option<R> {
+        let view = self.table_view(type_id::<T>())?;
+        let slot = view.slot_of(entity);
+        if slot == ABSENT {
+            return None;
+        }
+        let access = Access::of::<T>(false, REQUIRED);
+        self.check_declared(&access);
+        view.check_access(&access, self.running);
+        let _scope = self.visit_scope();
+        view.acquire(false);
+        defer view.release(false);
+        let table = unchecked { &*(view.table as *Table<T>) };
+        Some(visit(&table.values[slot as usize]))
+    }
+
+    /// Clone a component into an owned value, if this entity has one.
+    pub fn component<T: Clone>(&self, entity: Entity) -> Option<T> {
+        self.with_component::<T, T>(entity, |value: &T| -> T { value.clone() })
+    }
+
+    /// Edit a component during `visit`. The edit handle can only be used inside the callback.
+    pub fn edit_component<T, R>(&mut self, entity: Entity, visit: |&mut Mut<T>| -> R) -> Option<R> {
+        let column = self.column_of(type_id::<T>())?;
+        if (self.columns[column as usize].flags() & RELATION) != 0 {
+            panic("use set_parent or remove_parent (relate or unrelate) to change `{}`", type_name::<T>());
+        }
+        let view = self.columns[column as usize].view();
+        let slot = view.slot_of(entity);
+        if slot == ABSENT {
+            return None;
+        }
+        let access = Access::of::<T>(true, REQUIRED);
+        self.check_declared(&access);
+        view.check_access(&access, self.running);
+        let tick = self.write_tick();
+        let _scope = self.visit_scope();
+        view.acquire(true);
+        defer view.release(true);
+        let table = unchecked { &mut *(view.table as *Table<T>) };
+        let mut ticks = Ticks { tick, last_run: self.last_run, wrote: false };
+        let mut value = Mut::at(table, slot as usize, &mut ticks as *Ticks);
+        let result = visit(&mut value);
+        if ticks.wrote {
+            table.max_changed = table.max_changed.max(tick);
+        }
+        Some(result)
+    }
+
+    /// Whether the `T` of `entity` was added or changed since the running system last ran.
+    pub fn is_changed<T>(&self, entity: Entity) -> bool {
+        match self.table_if::<T>() {
+            Some(table) => table.changed_after(table.slot_of(entity), self.last_run),
+            None => false,
+        }
+    }
+
+    /// Whether the `T` of `entity` was added since the running system last ran.
+    pub fn is_added<T>(&self, entity: Entity) -> bool {
+        match self.table_if::<T>() {
+            Some(table) => table.added_after(table.slot_of(entity), self.last_run),
+            None => false,
+        }
+    }
+
+    /// The entities that lost their `T`, by [World::remove] or by being despawned, which
+    /// `cursor` has not been given yet. They are kept for two calls of
+    /// [World::update_messages], as messages are; a world that never calls it (no
+    /// [Runner] drives it) keeps them all.
+    pub fn removed<T>(&mut self, cursor: &mut Cursor) -> MessageIter<Entity> {
+        self.table::<T>().removed.read(cursor)
+    }
+
+    /// How many entities have a `T`.
+    pub fn count<T>(&self) -> usize {
+        match self.table_if::<T>() {
+            Some(table) => table.values.len(),
+            None => 0,
+        }
+    }
+
+    /// The entity with a `T`, if exactly one exists (including disabled entities).
+    pub fn single_entity<T>(&self) -> Option<Entity> {
+        let table = self.table_if::<T>()?;
+        if table.entities.len() == 1 { Some(table.entities[0]) } else { None }
+    }
+
+    /// The names of the component types `entity` has, for a debugging tool.
+    pub fn component_names(&self, entity: Entity) -> Vec<str> {
+        let mut names: Vec<str> = Vec::new();
+        if !self.entities.contains(entity) {
+            return names;
+        }
+        for column in &self.entities.components[entity.index as usize] {
+            names.push(self.columns[*column as usize].type_name());
+        }
+        names.sort();
+        names
+    }
+
+    // Component access scopes.
+
+    fn table_view(&self, id: u64) -> Option<TableView> {
+        let column = self.column_of(id)?;
+        Some(self.columns[column as usize].view())
+    }
+
+    fn visit_scope(&self) -> VisitScope {
+        self.visits.set(self.visits.get() + 1);
+        VisitScope { depth: &self.visits as *core::Cell<usize> }
+    }
+
+    fn check_structural(&self) {
+        if self.visits.get() != 0 {
+            panic("cannot change world structure during scoped component access; defer the change");
+        }
+    }
+
+    fn write_tick(&mut self) -> u64 {
+        if self.schedule_depth == 0 {
+            self.tick += 1;
+        }
+        self.tick
+    }
+
+    // Resources.
+
+    fn slot<T>(&self) -> Option<&mut Slot<T>> {
+        match self.resources.get(&type_id::<T>()) {
+            Some(resource) => {
+                let resource = unchecked { &mut *(resource as *Box<dyn Resource>) };
+                let slot = resource.slot();
+                Some(unchecked { &mut *(slot as *Slot<T>) })
+            }
+            None => None,
+        }
+    }
+
+    /// Make `value` the world's `T`; the one it had comes back.
+    pub fn insert_resource<T>(&mut self, value: T) -> Option<T> {
+        let tick = self.write_tick();
+        if let Some(slot) = self.slot::<T>() {
+            slot.changed = tick;
+            return core::replace(&mut slot.value, Some(value));
+        }
+        let resource: Box<dyn Resource> = Box::new(Slot { value: Some(value), added: tick, changed: tick });
+        self.resources.insert(type_id::<T>(), resource);
+        None
+    }
+
+    /// Take the world's `T` away, and have it.
+    pub fn remove_resource<T>(&mut self) -> Option<T> {
+        let value = match self.slot::<T>() {
+            Some(slot) => slot.value.take(),
+            None => return None,
+        };
+        self.resources.remove(&type_id::<T>());
+        value
+    }
+
+    /// Whether the world has a `T`.
+    pub fn has_resource<T>(&self) -> bool {
+        self.resources.contains_key(&type_id::<T>())
+    }
+
+    /// The world's `T`. Panics when it has none.
+    pub fn resource<T>(&self) -> &T {
+        match self.get_resource::<T>() {
+            Some(value) => value,
+            None => panic("the world has no `{}`", type_name::<T>()),
+        }
+    }
+
+    /// The world's `T`, to change. Panics when it has none. It counts as changed; use
+    /// [World::edit_resource] to mark it only when it is written.
+    pub fn resource_mut<T>(&mut self) -> &mut T {
+        match self.get_resource_mut::<T>() {
+            Some(value) => value,
+            None => panic("the world has no `{}`", type_name::<T>()),
+        }
+    }
+
+    /// The world's `T`, if it has one.
+    pub fn get_resource<T>(&self) -> Option<&T> {
+        self.check_declared_resource::<T>(false);
+        let slot = self.slot::<T>()?;
+        slot.value.as_ref()
+    }
+
+    /// The world's `T`, to change, if it has one. It counts as changed.
+    pub fn get_resource_mut<T>(&mut self) -> Option<&mut T> {
+        self.check_declared_resource::<T>(true);
+        let tick = self.write_tick();
+        let slot = self.slot::<T>()?;
+        slot.changed = tick;
+        slot.value.as_mut()
+    }
+
+    /// Edit the world's `T` during `visit`, through a [Mut] that marks it changed only when
+    /// it is written; `None` when the world has none.
+    pub fn edit_resource<T, R>(&mut self, visit: |&mut Mut<T>| -> R) -> Option<R> {
+        self.check_declared_resource::<T>(true);
+        let tick = self.write_tick();
+        let slot = self.slot::<T>()?;
+        let value = match slot.value.as_mut() {
+            Some(value) => value as *T,
+            None => return None,
+        };
+        let mut ticks = Ticks { tick, last_run: self.last_run, wrote: false };
+        let mut handle = Mut { value, changed: &mut slot.changed as *u64, added: &mut slot.added as *u64, ticks: &mut ticks as *Ticks };
+        Some(visit(&mut handle))
+    }
+
+    /// Whether the world's `T` was added or changed since the running system last ran.
+    pub fn resource_changed<T>(&self) -> bool {
+        match self.slot::<T>() {
+            Some(slot) => slot.changed > self.last_run,
+            None => false,
+        }
+    }
+
+    /// Whether the world's `T` was added since the running system last ran.
+    pub fn resource_added<T>(&self) -> bool {
+        match self.slot::<T>() {
+            Some(slot) => slot.added > self.last_run,
+            None => false,
+        }
+    }
+
+    /// The world's `T`, which `make` makes when there is none yet.
+    pub fn resource_or_insert_with<T>(&mut self, make: || -> T) -> &mut T {
+        if !self.has_resource::<T>() {
+            self.insert_resource(make());
+        }
+        self.resource_mut::<T>()
+    }
+
+    // Messages.
+
+    /// The messages of type `T`, which the world starts to keep, and to update with
+    /// [World::update_messages], the first time they are asked for. Sending and reading do
+    /// not count as changing the resource.
+    pub fn messages<T>(&mut self) -> &mut Messages<T> {
+        if !self.has_resource::<Messages<T>>() {
+            self.insert_resource(Messages::<T>::new());
+            self.message_updates.push(|w: &mut World| w.messages::<T>().update());
+        }
+        self.slot::<Messages<T>>().unwrap().value.as_mut().unwrap()
+    }
+
+    /// Send a message.
+    pub fn send<T>(&mut self, message: T) {
+        self.messages::<T>().send(message);
+    }
+
+    /// The messages of type `T` that `cursor` has not been given yet.
+    pub fn read<T>(&mut self, cursor: &mut Cursor) -> MessageIter<T> {
+        self.messages::<T>().read(cursor)
+    }
+
+    /// Update the messages of every type: what was sent before the last update is dropped.
+    /// Once a frame. This also forgets the removals [World::removed] reports, so a world
+    /// that is not driven by a [Runner] calls it itself.
+    pub fn update_messages(&mut self) {
+        for column in self.columns.iter_mut() {
+            column.update_removed();
+        }
+        let updates = core::replace(&mut self.message_updates, Vec::new());
+        for update in &updates {
+            update(self);
+        }
+        let mut updates = updates;
+        updates.append(&mut self.message_updates);
+        self.message_updates = updates;
+    }
+
+    // Deferred changes.
+
+    /// Run `change` at the next [World::apply_deferred], when no query is going.
+    pub fn defer_change(&mut self, change: |&mut World| -> ()) {
+        self.deferred.push(change);
+    }
+
+    /// Give `entity` a component at the next [World::apply_deferred], if it is still alive
+    /// then.
+    pub fn defer_insert<T>(&mut self, entity: Entity, value: T) {
+        let mut value = Some(value);
+        let change = |w: &mut World| {
+            if let Some(value) = value.take() {
+                if w.is_alive(entity) {
+                    w.insert(entity, value);
+                }
+            }
+        };
+        self.deferred.push(change);
+    }
+
+    /// Give `entity` the components of `bundle` at the next [World::apply_deferred], if it is
+    /// still alive then.
+    pub fn defer_insert_bundle<B: Bundle>(&mut self, entity: Entity, bundle: B) {
+        let mut bundle = Some(bundle);
+        let change = |w: &mut World| {
+            if let Some(bundle) = bundle.take() {
+                if w.is_alive(entity) {
+                    w.insert_bundle(entity, bundle);
+                }
+            }
+        };
+        self.deferred.push(change);
+    }
+
+    /// Take a component away from `entity` at the next [World::apply_deferred].
+    pub fn defer_remove<T>(&mut self, entity: Entity) {
+        let change = |w: &mut World| {
+            w.remove::<T>(entity);
+        };
+        self.deferred.push(change);
+    }
+
+    /// Despawn `entity` at the next [World::apply_deferred].
+    pub fn defer_despawn(&mut self, entity: Entity) {
+        let change = |w: &mut World| {
+            w.despawn(entity);
+        };
+        self.deferred.push(change);
+    }
+
+    /// Make the deferred changes, in the order they were asked for, and those they ask for
+    /// in turn. Entities from [World::spawn_deferred] become alive first.
+    pub fn apply_deferred(&mut self) {
+        self.check_structural();
+        if self.applying_deferred {
+            return;
+        }
+        if !self.entities.reserved.is_empty() {
+            let tick = self.write_tick();
+            self.entities.flush(tick);
+        }
+        if self.deferred.is_empty() {
+            return;
+        }
+        self.applying_deferred = true;
+        defer { self.applying_deferred = false; }
+        while !self.deferred.is_empty() {
+            let changes = core::replace(&mut self.deferred, Vec::new());
+            for change in &changes {
+                change(self);
+            }
+            if !self.entities.reserved.is_empty() {
+                let tick = self.write_tick();
+                self.entities.flush(tick);
+            }
+        }
+    }
+
+    /// How many changes are waiting for [World::apply_deferred].
+    pub fn deferred_len(&self) -> usize {
+        self.deferred.len()
+    }
+}

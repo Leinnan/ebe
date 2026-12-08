@@ -1,0 +1,293 @@
+//! Named WGSL `std140` uniform buffer packing (MonoGame `EffectParameter` ergonomics):
+//! defines a uniform struct's fields once, computes exact WGSL alignment and byte offsets,
+//! optionally emits the matching WGSL struct declaration, and sets parameters by name.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use gfx_core::Color;
+
+/// Field types supported in a WGSL uniform struct ([UniformLayout]).
+#[copy]
+pub enum UniformType {
+    /// A 32-bit floating-point scalar.
+    F32,
+    /// A signed 32-bit integer scalar.
+    I32,
+    /// An unsigned 32-bit integer scalar.
+    U32,
+    /// Two 32-bit floating-point components.
+    Vec2,
+    /// Three 32-bit floating-point components.
+    Vec3,
+    /// Four 32-bit floating-point components.
+    Vec4,
+    /// A 4×4 matrix of 32-bit floating-point components.
+    Mat4,
+}
+
+impl UniformType {
+    fn align(self) -> usize {
+        match self {
+            UniformType::F32 => 4,
+            UniformType::I32 => 4,
+            UniformType::U32 => 4,
+            UniformType::Vec2 => 8,
+            UniformType::Vec3 => 16,
+            UniformType::Vec4 => 16,
+            UniformType::Mat4 => 16,
+        }
+    }
+
+    fn size(self) -> usize {
+        match self {
+            UniformType::F32 => 4,
+            UniformType::I32 => 4,
+            UniformType::U32 => 4,
+            UniformType::Vec2 => 8,
+            UniformType::Vec3 => 12,
+            UniformType::Vec4 => 16,
+            UniformType::Mat4 => 64,
+        }
+    }
+
+    fn wgsl_name(self) -> str {
+        match self {
+            UniformType::F32 => "f32",
+            UniformType::I32 => "i32",
+            UniformType::U32 => "u32",
+            UniformType::Vec2 => "vec2f",
+            UniformType::Vec3 => "vec3f",
+            UniformType::Vec4 => "vec4f",
+            UniformType::Mat4 => "mat4x4f",
+        }
+    }
+}
+
+struct UniformField {
+    name: String,
+    kind: UniformType,
+    offset: usize,
+}
+
+/// Describes the WGSL `std140` memory layout of a uniform struct.
+pub struct UniformLayout {
+    fields: Vec<UniformField>,
+    cursor: usize,
+    max_align: usize,
+}
+
+fn align_up(v: usize, align: usize) -> usize {
+    (v + align - 1) / align * align
+}
+
+impl UniformLayout {
+    /// An empty uniform layout.
+    pub fn new() -> UniformLayout {
+        UniformLayout { fields: Vec::new(), cursor: 0, max_align: 16 }
+    }
+
+    /// Appends a field of `kind` named `name` at the next valid WGSL offset.
+    pub fn field(mut self, name: str, kind: UniformType) -> UniformLayout {
+        let a = kind.align();
+        if a > self.max_align {
+            self.max_align = a;
+        }
+        let offset = align_up(self.cursor, a);
+        self.cursor = offset + kind.size();
+        self.fields.push(UniformField { name: String::from(name), kind, offset });
+        self
+    }
+
+    /// Appends an `f32` field.
+    pub fn f32(self, name: str) -> UniformLayout {
+        self.field(name, UniformType::F32)
+    }
+
+    /// Appends an `i32` field.
+    pub fn i32(self, name: str) -> UniformLayout {
+        self.field(name, UniformType::I32)
+    }
+
+    /// Appends a `u32` field.
+    pub fn u32(self, name: str) -> UniformLayout {
+        self.field(name, UniformType::U32)
+    }
+
+    /// Appends a `vec2f` field.
+    pub fn vec2(self, name: str) -> UniformLayout {
+        self.field(name, UniformType::Vec2)
+    }
+
+    /// Appends a `vec3f` field.
+    pub fn vec3(self, name: str) -> UniformLayout {
+        self.field(name, UniformType::Vec3)
+    }
+
+    /// Appends a `vec4f` field.
+    pub fn vec4(self, name: str) -> UniformLayout {
+        self.field(name, UniformType::Vec4)
+    }
+
+    /// Appends a `mat4x4f` field.
+    pub fn mat4(self, name: str) -> UniformLayout {
+        self.field(name, UniformType::Mat4)
+    }
+
+    /// Total byte size of the uniform struct, rounded up to a 16-byte WGSL uniform boundary.
+    pub fn size(&self) -> u64 {
+        align_up(self.cursor.max(16), self.max_align) as u64
+    }
+
+    /// Byte offset of `name`, if present.
+    pub fn offset_of(&self, name: str) -> Option<usize> {
+        for f in self.fields.iter() {
+            if f.name.as_str() == name {
+                return Some(f.offset);
+            }
+        }
+        None
+    }
+
+    /// Generates the matching WGSL `struct <struct_name> { ... }` declaration so CPU and
+    /// shader layouts never drift out of sync.
+    pub fn wgsl_struct(&self, struct_name: str) -> String {
+        let mut out = format("struct {} {{\n", struct_name);
+        for f in self.fields.iter() {
+            out.push_str(format("    {}: {},\n", f.name, f.kind.wgsl_name()).as_str());
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    /// Allocates a zero-initialised [UniformParams] buffer with this layout.
+    pub fn params(&self) -> UniformParams {
+        let total = self.size() as usize;
+        let mut data: Vec<u8> = Vec::new();
+        data.resize(total, 0);
+        let mut fields: Vec<UniformField> = Vec::with_capacity(self.fields.len());
+        for f in self.fields.iter() {
+            fields.push(UniformField { name: f.name.clone(), kind: f.kind, offset: f.offset });
+        }
+        UniformParams { fields, data }
+    }
+}
+
+/// A named-parameter uniform byte buffer ready for `MaterialDesc::with_params`,
+/// `Scene2d::set_params`, or `Draw2d::set_effect_params`.
+pub struct UniformParams {
+    fields: Vec<UniformField>,
+    data: Vec<u8>,
+}
+
+impl UniformParams {
+    /// Raw WGSL-aligned bytes to upload to the GPU.
+    pub fn bytes(&self) -> [u8] {
+        self.data.as_slice()
+    }
+
+    /// Byte size of the buffer.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn write_at(&mut self, offset: usize, src: [u8]) {
+        let dst = self.data.as_mut_slice();
+        let mut i = 0;
+        while i < src.len() && offset + i < dst.len() {
+            dst[offset + i] = src[i];
+            i += 1;
+        }
+    }
+
+    fn find(&self, name: str) -> Option<(usize, UniformType)> {
+        for f in self.fields.iter() {
+            if f.name.as_str() == name {
+                return Some((f.offset, f.kind));
+            }
+        }
+        None
+    }
+
+    /// Sets an `f32` field by name. Returns false if missing or wrong type.
+    pub fn set_f32(&mut self, name: str, value: f32) -> bool {
+        match self.find(name) {
+            Some((off, UniformType::F32)) => {
+                self.write_at(off, gpu::bytes_of([value].as_slice()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets an `i32` field by name.
+    pub fn set_i32(&mut self, name: str, value: i32) -> bool {
+        match self.find(name) {
+            Some((off, UniformType::I32)) => {
+                self.write_at(off, gpu::bytes_of([value].as_slice()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets a `u32` field by name.
+    pub fn set_u32(&mut self, name: str, value: u32) -> bool {
+        match self.find(name) {
+            Some((off, UniformType::U32)) => {
+                self.write_at(off, gpu::bytes_of([value].as_slice()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets a `vec2f` field by name.
+    pub fn set_vec2(&mut self, name: str, v: Vec2) -> bool {
+        match self.find(name) {
+            Some((off, UniformType::Vec2)) => {
+                self.write_at(off, gpu::bytes_of([v.x, v.y].as_slice()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets a `vec3f` field by name.
+    pub fn set_vec3(&mut self, name: str, v: Vec3) -> bool {
+        match self.find(name) {
+            Some((off, UniformType::Vec3)) => {
+                self.write_at(off, gpu::bytes_of([v.x, v.y, v.z].as_slice()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets a `vec4f` field by name.
+    pub fn set_vec4(&mut self, name: str, v: Vec4) -> bool {
+        match self.find(name) {
+            Some((off, UniformType::Vec4)) => {
+                self.write_at(off, gpu::bytes_of([v.x, v.y, v.z, v.w].as_slice()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets a `vec4f` field from an sRGB [gfx_core::Color], converting it to linear light.
+    pub fn set_color(&mut self, name: str, color: Color) -> bool {
+        self.set_vec4(name, gpu::linear(color))
+    }
+
+    /// Sets a `mat4x4f` field by name.
+    pub fn set_mat4(&mut self, name: str, m: Mat4) -> bool {
+        match self.find(name) {
+            Some((off, UniformType::Mat4)) => {
+                let cols = m.to_cols_array();
+                self.write_at(off, gpu::bytes_of(cols.as_slice()));
+                true
+            }
+            _ => false,
+        }
+    }
+}

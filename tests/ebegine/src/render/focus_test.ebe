@@ -1,0 +1,197 @@
+// What a lens does: how wide the circle a point is drawn as is, and a view drawn sharp at
+// one distance and blurred before and behind it.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Texture, Tier};
+use ebegine::post;
+use ebegine::post::{Focus, FocusSettings};
+use ebegine::render;
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, SceneSettings, SceneTargets, View, ViewId, Viewport};
+
+fn lens_near(value: f32, want: f32, by: f32) -> bool {
+    (value - want).abs() <= by
+}
+
+/// A camera at the origin looking down -Z with a quarter turn of view, so that what is
+/// `d` away fills from -d to d.
+fn lens_view() -> View {
+    Camera::perspective(f32::FRAC_PI_2).looking_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::Y).with_range(0.1, 100.0).seen_in(Viewport::new(64, 64))
+}
+
+#[test]
+fn a_point_is_drawn_as_a_circle_the_wider_the_further_it_is_from_what_is_sharp() {
+    let view = lens_view();
+    // a quarter turn of view: the lens is half as long as the film is tall
+    assert(lens_near(post::lens_length(&view, 0.024), 0.012, 0.00001));
+    let lens = FocusSettings::new(4.0).with_most(1.0);
+    // sharp at its distance, wider behind, and the other way before it
+    assert(lens_near(post::circle_of(4.0, &view, &lens), 0.0, 0.000001));
+    let (behind, far_behind, before) = (post::circle_of(8.0, &view, &lens), post::circle_of(1000.0, &view, &lens), post::circle_of(2.0, &view, &lens));
+    println("behind {}, far behind {}, before {}", behind, far_behind, before);
+    assert(behind > 0.0 && far_behind > behind && before < 0.0);
+    // what is endlessly far is drawn as wide as what is half as far as what is sharp,
+    // the other way
+    assert(lens_near(far_behind, -before, before.abs() * 0.01));
+    // twice as wide a lens (half the stop), twice as wide a circle; a bigger film, wider
+    assert(lens_near(post::circle_of(8.0, &view, &lens.with_stop(1.4)), behind * 2.0, behind * 0.001));
+    assert(post::circle_of(8.0, &view, &lens.with_film(0.048)) > behind * 1.9);
+    // never wider than asked
+    assert_eq(post::circle_of(0.01, &view, &lens.with_most(0.01)), -0.01);
+    // and a camera without perspective has no lens
+    let flat = Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    assert_eq(post::lens_length(&flat, 0.024), 0.0);
+    assert_eq(post::circle_of(100.0, &flat, &lens), 0.0);
+}
+
+/// The lens of the tests: a film a unit tall and the lens wide open, for blur that shows in
+/// a picture 64 texels wide.
+fn wide_lens(distance: f32) -> FocusSettings {
+    FocusSettings::new(distance).with_film(1.0).with_stop(0.5).with_most(0.1)
+}
+
+/// A red plate 2 in front of the camera over the left of the picture, its right edge at
+/// texel 20, and a green one 20 away over the bottom half, its right edge at texel 40.
+fn near_and_far(stage: &Stage) -> DrawList {
+    let mut list = DrawList::new();
+    let plate = plate(stage, 1.0);
+    list.draw(&plate, &red(stage), Mat4::from_translation(Vec3::new(-2.375, 0.0, -2.0)) * Mat4::from_scale(Vec3::new(3.25, 4.5, 1.0)));
+    list.draw(&plate, &green(stage), Mat4::from_translation(Vec3::new(-17.5, -10.0, -20.0)) * Mat4::from_scale(Vec3::new(45.0, 20.0, 1.0)));
+    list
+}
+
+/// One frame of the plates through `lens`: the scene as drawn, and what came of it.
+fn through(stage: &mut Stage, focus: &mut Focus, graph: &mut FrameGraph, list: &DrawList, lens: &FocusSettings, samples: u32) -> (SceneTargets, Texture) {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, ..SceneSettings::new().multisampled(samples) };
+    let view = lens_view();
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, &view, &Lighting::new(), list, &settings);
+    let blurred = focus.blur(&stage.gpu, &encoder, graph, ViewId::MAIN, &scene.color, &scene, &view, lens);
+    stage.gpu.submit(encoder);
+    (scene, blurred)
+}
+
+/// The red and the green of a row of a 64 by 64 target of half floats.
+fn row_of(stage: &Stage, texture: &Texture, y: usize) -> Vec<(f32, f32)> {
+    let bytes = stage.gpu.read_texture(texture, 0, 0).unwrap();
+    let texel = bytes.len() / (64 * 64);
+    let mut found: Vec<(f32, f32)> = Vec::new();
+    for x in 0..64 {
+        let at = (y * 64 + x) * texel;
+        let red = render::half_to_f32(bytes[at] as u16 | (bytes[at + 1] as u16) << 8);
+        let green = render::half_to_f32(bytes[at + 2] as u16 | (bytes[at + 3] as u16) << 8);
+        found.push((red, green));
+    }
+    found
+}
+
+/// How many of `values` from the `from`th on are neither nothing nor whole.
+fn partly(values: [f32], from: usize) -> i32 {
+    let mut count = 0;
+    for x in from..values.len() {
+        if values[x] > 0.05 && values[x] < 0.95 {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn reds_of(row: [(f32, f32)]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    for one in row.iter() {
+        out.push(one.0);
+    }
+    out
+}
+
+fn greens_of(row: [(f32, f32)]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    for one in row.iter() {
+        out.push(one.1);
+    }
+    out
+}
+
+fn focuser(stage: &mut Stage) -> Focus {
+    match Focus::new(&stage.gpu, &mut stage.library) {
+        Ok(focus) => focus,
+        Err(error) => panic("no focus: {}", error.message()),
+    }
+}
+
+#[test]
+fn what_is_near_is_sharp_and_what_is_far_blurred_when_the_lens_is_set_near() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut focus = focuser(&mut stage);
+    let list = near_and_far(&stage);
+    let mut graph = FrameGraph::new();
+    let (scene, blurred) = through(&mut stage, &mut focus, &mut graph, &list, &wide_lens(2.0), 1);
+    assert(graph.has("focus circles") && graph.has("focus gathered") && graph.has("focus smoothed") && graph.has("focus"));
+    assert(blurred.view().id() != scene.color.view().id());
+    // as drawn: every edge sharp
+    let (drawn_top, drawn_bottom) = (row_of(&stage, &scene.color, 16), row_of(&stage, &scene.color, 48));
+    assert(partly(reds_of(drawn_top.as_slice()).as_slice(), 0) <= 1 && partly(greens_of(drawn_bottom.as_slice()).as_slice(), 30) <= 1);
+    let (top, bottom) = (row_of(&stage, &blurred, 16), row_of(&stage, &blurred, 48));
+    // the green's own edge, away from where the red meets it
+    let (red_edge, green_edge) = (partly(reds_of(top.as_slice()).as_slice(), 0), partly(greens_of(bottom.as_slice()).as_slice(), 30));
+    println("near in focus: {} texels part red, {} part green", red_edge, green_edge);
+    // the near plate's edge stays sharp, the far one's spreads
+    assert(red_edge <= 3 && green_edge >= 4);
+    // and nothing far bleeds over the near plate: it is as red as it was by its edge
+    assert(lens_near(bottom[18].0, 1.0, 0.05) && bottom[18].1 < 0.05);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_is_near_spreads_over_what_is_far_when_the_lens_is_set_far() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut focus = focuser(&mut stage);
+    let list = near_and_far(&stage);
+    let mut graph = FrameGraph::new();
+    let (_, blurred) = through(&mut stage, &mut focus, &mut graph, &list, &wide_lens(20.0), 1);
+    let (top, bottom) = (row_of(&stage, &blurred, 16), row_of(&stage, &blurred, 48));
+    // the green's own edge, away from where the red meets it
+    let (red_edge, green_edge) = (partly(reds_of(top.as_slice()).as_slice(), 0), partly(greens_of(bottom.as_slice()).as_slice(), 30));
+    println("far in focus: {} texels part red, {} part green", red_edge, green_edge);
+    // the far plate's edge stays sharp, the near one's spreads
+    assert(green_edge <= 3 && red_edge >= 4);
+    // over the sharp green beside it too, as a near thing out of focus is seen past
+    let mut reddened = 0;
+    for x in 20..32 {
+        if bottom[x].0 > 0.05 {
+            reddened += 1;
+        }
+    }
+    println("{} green texels reddened, the first {} {}", reddened, bottom[20].0, bottom[20].1);
+    assert(reddened >= 2);
+    // the green away from the red is as it was
+    assert(lens_near(bottom[36].1, 1.0, 0.05) && bottom[36].0 < 0.05);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_lens_needs_the_depth_of_a_prepass() {
+    let mut stage = stage(Format::Rgba8);
+    let mut focus = focuser(&mut stage);
+    let list = near_and_far(&stage);
+    let mut graph = FrameGraph::new();
+    // four samples a texel are drawn without a prepass on every tier: the light comes back
+    let (scene, blurred) = through(&mut stage, &mut focus, &mut graph, &list, &wide_lens(2.0), 4);
+    assert(scene.motion.is_none());
+    assert_eq(blurred.view().id(), scene.color.view().id());
+    assert(!graph.has("focus"));
+    // as it does through a lens that blurs nothing
+    if stage.gpu.tier().at_least(Tier::High) {
+        let (scene, blurred) = through(&mut stage, &mut focus, &mut graph, &list, &wide_lens(2.0).with_most(0.0), 1);
+        assert(scene.motion.is_some());
+        assert_eq(blurred.view().id(), scene.color.view().id());
+    }
+    assert(clean(&mut stage));
+}

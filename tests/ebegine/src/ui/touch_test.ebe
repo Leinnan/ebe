@@ -1,0 +1,317 @@
+// The retained UI under a finger and under a mouse that scrolls by dragging: views dragged
+// along, the pointer that is on nothing once a finger is lifted, the focus that looks
+// hovered only when the keyboard put it there, and what a screen reader would be told.
+
+use ebegine::input::{TouchPhase, KEY_DOWN, KEY_TAB};
+use ebegine::kit::Ease;
+use ebegine::layout::NodeId;
+use ebegine::ui::{Event, Look, Paint, Role, TextStyle, UiEvent};
+use gfx_core::Color;
+use sdl3::Event as Sdl;
+
+/// A scroll view 200 by 100 in the corner with 20 buttons 30 high in it.
+fn touch_scroller(s: &mut Stage) -> (NodeId, Vec<NodeId>) {
+    let col = column(s);
+    let view = s.tree.scroll_view(col, css("width: 200px; height: 100px; flex-direction: column"));
+    let mut buttons: Vec<NodeId> = Vec::new();
+    for _ in 0..20 {
+        buttons.push(s.tree.button(view, css("width: 180px; height: 30px; flex-shrink: 0"), "Line"));
+    }
+    s.idle();
+    (view, buttons)
+}
+
+/// One frame with the mouse button held at `x`, `y` after moving there.
+fn touch_hold_at(s: &mut Stage, x: f32, y: f32) -> Vec<UiEvent> {
+    s.input.begin_frame(800, 600, 1.0);
+    s.input.feed(&Sdl::MouseMotion { x, y, xrel: 0.0, yrel: 0.0, buttons: 1, window_id: 1 });
+    s.step()
+}
+
+/// A finger coming down, staying or leaving at `x`, `y`, with the mouse events SDL makes of
+/// it.
+fn touch_finger(s: &mut Stage, phase: TouchPhase, x: f32, y: f32) -> Vec<UiEvent> {
+    s.input.begin_frame(800, 600, 1.0);
+    s.input.feed_touch(7, phase, x / 800.0, y / 600.0);
+    match phase {
+        TouchPhase::Began => {
+            s.input.feed(&Sdl::MouseMotion { x, y, xrel: 0.0, yrel: 0.0, buttons: 0, window_id: 1 });
+            s.input.feed(&Sdl::MouseButtonDown { button: 1, x, y, clicks: 1, window_id: 1 });
+        }
+        TouchPhase::Moved => s.input.feed(&Sdl::MouseMotion { x, y, xrel: 0.0, yrel: 0.0, buttons: 1, window_id: 1 }),
+        TouchPhase::Ended => s.input.feed(&Sdl::MouseButtonUp { button: 1, x, y, window_id: 1 }),
+    }
+    s.step()
+}
+
+#[test]
+fn a_mouse_drags_a_scroll_view_only_when_asked_to() {
+    let mut s = Stage::new();
+    let (view, buttons) = touch_scroller(&mut s);
+    let at = center(&s.tree, buttons[1]);
+    // as it was: a press dragged off its button scrolls nothing
+    s.down(at.x, at.y);
+    touch_hold_at(&mut s, at.x, at.y - 40.0);
+    assert_eq(s.tree.layout.scroll(view).1, 0.0);
+    assert(!s.tree.is_panning());
+    s.up(at.x, at.y - 40.0);
+
+    s.tree.set_drag_scroll(true);
+    s.move_to(at.x, at.y);
+    let pressed = s.down(at.x, at.y);
+    assert(has(&pressed, buttons[1], Event::Pressed));
+    // a few units are still a press
+    touch_hold_at(&mut s, at.x, at.y - 5.0);
+    assert(s.tree.is_pressed(buttons[1]) && !s.tree.is_panning());
+    assert_eq(s.tree.layout.scroll(view).1, 0.0);
+    // further, the view follows and the button is let go of
+    touch_hold_at(&mut s, at.x, at.y - 40.0);
+    assert(s.tree.is_panning());
+    assert(!s.tree.is_pressed(buttons[1]));
+    assert((s.tree.layout.scroll(view).1 - 40.0).abs() < 0.01, "{}", s.tree.layout.scroll(view).1);
+    touch_hold_at(&mut s, at.x, at.y - 60.0);
+    assert((s.tree.layout.scroll(view).1 - 60.0).abs() < 0.01);
+    assert(s.tree.hovered().is_none(), "nothing is hovered while it scrolls");
+    // let go: nothing was clicked
+    let released = s.up(at.x, at.y - 60.0);
+    for b in buttons.iter() {
+        assert(!has(&released, *b, Event::Clicked));
+    }
+    assert(!s.tree.is_panning());
+    // back the other way it stops at the top
+    s.down(at.x, at.y);
+    touch_hold_at(&mut s, at.x, at.y + 500.0);
+    assert_eq(s.tree.layout.scroll(view).1, 0.0);
+    s.up(at.x, at.y + 500.0);
+}
+
+#[test]
+fn a_scroll_view_glides_on_after_a_drag_unless_motion_is_reduced() {
+    let mut s = Stage::new();
+    let (view, buttons) = touch_scroller(&mut s);
+    s.tree.set_drag_scroll(true);
+    let at = center(&s.tree, buttons[2]);
+    let drag = |s: &mut Stage| {
+        s.down(at.x, at.y);
+        for k in 1..6 {
+            touch_hold_at(s, at.x, at.y - 12.0 * k as f32);
+        }
+        s.up(at.x, at.y - 60.0);
+    };
+    drag(&mut s);
+    // the frame it is let go in is the glide's first
+    let let_go = s.tree.layout.scroll(view).1;
+    assert(let_go > 60.0 && let_go < 75.0, "{}", let_go);
+    for _ in 0..10 {
+        s.idle();
+    }
+    let glided = s.tree.layout.scroll(view).1;
+    assert(glided > let_go + 20.0, "it glides on: {} after {}", glided, let_go);
+    for _ in 0..240 {
+        s.idle();
+    }
+    let rest = s.tree.layout.scroll(view).1;
+    s.idle();
+    assert_eq(s.tree.layout.scroll(view).1, rest, "and comes to rest");
+    assert(rest < s.tree.layout.max_scroll(view).1);
+
+    // a press stops a glide where it is
+    s.tree.layout.set_scroll(view, 0.0, 0.0);
+    drag(&mut s);
+    s.idle();
+    let moving = s.tree.layout.scroll(view).1;
+    s.down(at.x + 150.0, at.y + 300.0);
+    s.up(at.x + 150.0, at.y + 300.0);
+    s.idle();
+    assert_eq(s.tree.layout.scroll(view).1, moving);
+
+    s.tree.layout.set_scroll(view, 0.0, 0.0);
+    s.tree.set_reduce_motion(true);
+    drag(&mut s);
+    for _ in 0..10 {
+        s.idle();
+    }
+    assert((s.tree.layout.scroll(view).1 - 60.0).abs() < 0.01, "no glide under reduced motion");
+}
+
+#[test]
+fn sliders_and_draggable_nodes_keep_their_own_drags() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let view = s.tree.scroll_view(col, css("width: 200px; height: 100px; flex-direction: column"));
+    let slider = s.tree.slider(view, css("width: 180px; height: 24px; flex-shrink: 0"), 0.0, 1.0, 0.0);
+    let item = s.tree.panel(view, css("width: 180px; height: 30px; flex-shrink: 0"), Paint::flat(Color::white()));
+    s.tree.set_blocks(item, true);
+    s.tree.set_draggable(item, true);
+    s.tree.panel(view, css("width: 180px; height: 300px; flex-shrink: 0"), Paint::none());
+    s.tree.set_drag_scroll(true);
+    s.idle();
+    let on_slider = center(&s.tree, slider);
+    s.down(on_slider.x, on_slider.y);
+    touch_hold_at(&mut s, on_slider.x + 40.0, on_slider.y + 30.0);
+    assert(!s.tree.is_panning());
+    assert(s.tree.value(slider) > 0.5);
+    s.up(on_slider.x + 40.0, on_slider.y + 30.0);
+    let on_item = center(&s.tree, item);
+    s.move_to(on_item.x, on_item.y);
+    s.down(on_item.x, on_item.y);
+    let dragged = touch_hold_at(&mut s, on_item.x, on_item.y + 30.0);
+    assert(has(&dragged, item, Event::DragStarted));
+    assert(!s.tree.is_panning());
+    assert_eq(s.tree.layout.scroll(view).1, 0.0);
+    s.up(on_item.x, on_item.y + 30.0);
+}
+
+#[test]
+fn a_finger_scrolls_taps_and_leaves_nothing_hovered() {
+    let mut s = Stage::new();
+    let (view, buttons) = touch_scroller(&mut s);
+    let at = center(&s.tree, buttons[1]);
+    // a tap is a click, and once the finger is gone the button is not hovered
+    let down = touch_finger(&mut s, TouchPhase::Began, at.x, at.y);
+    assert(has(&down, buttons[1], Event::Pressed));
+    assert(s.tree.is_hovered(buttons[1]));
+    let up = touch_finger(&mut s, TouchPhase::Ended, at.x, at.y);
+    assert(has(&up, buttons[1], Event::Clicked));
+    let after = s.idle();
+    assert(has(&after, buttons[1], Event::Unhovered));
+    assert(s.tree.hovered().is_none());
+    assert(!s.tree.wants_pointer());
+    // a finger scrolls without being asked to
+    touch_finger(&mut s, TouchPhase::Began, at.x, at.y);
+    touch_finger(&mut s, TouchPhase::Moved, at.x, at.y - 30.0);
+    assert(s.tree.is_panning());
+    assert((s.tree.layout.scroll(view).1 - 30.0).abs() < 0.01);
+    let lifted = touch_finger(&mut s, TouchPhase::Ended, at.x, at.y - 30.0);
+    assert(!has(&lifted, buttons[1], Event::Clicked) && !has(&lifted, buttons[0], Event::Clicked));
+    // a mouse that moves is a pointer again
+    s.idle();
+    s.move_to(at.x, at.y + 1.0);
+    let back = s.move_to(at.x, at.y);
+    assert(s.tree.hovered().is_some(), "{}", back.len());
+}
+
+#[test]
+fn the_focus_looks_hovered_only_while_the_keys_move_it() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let paint = Paint::flat(Color::rgb(0, 0, 255)).with_hover(Look::flat(Color::rgb(0, 255, 0)));
+    let a = s.tree.button_with(col, css("width: 100px; height: 30px"), paint);
+    let b = s.tree.button_with(col, css("width: 100px; height: 30px"), paint);
+    s.tree.set_state_scale(a, 1.5, 1.0);
+    s.tree.set_state_scale(b, 1.5, 1.0);
+    s.tree.set_transition(a, 0.05, Ease::Linear);
+    s.tree.set_transition(b, 0.05, Ease::Linear);
+    s.idle();
+    let wide = |s: &Stage, n: NodeId| -> bool { s.tree.drawn_rect(n).width > 140.0 };
+    let settle = |s: &mut Stage| {
+        for _ in 0..10 {
+            s.idle();
+        }
+    };
+    assert(s.tree.focus_shown());
+    // a click focuses the button, and it does not stay lit once the pointer is off it
+    let at = center(&s.tree, a);
+    s.click(at.x, at.y);
+    assert(s.tree.focused() == Some(a));
+    assert(!s.tree.focus_shown());
+    s.move_to(500.0, 500.0);
+    settle(&mut s);
+    assert(!wide(&s, a), "a pressed button goes back to rest");
+    // the keyboard shows where the focus is
+    s.key(KEY_DOWN);
+    settle(&mut s);
+    assert(s.tree.focus_shown());
+    assert(s.tree.focused() == Some(b));
+    assert(wide(&s, b) && !wide(&s, a));
+    s.key(KEY_TAB);
+    settle(&mut s);
+    assert(wide(&s, a) && !wide(&s, b));
+    // a game for fingers starts with it off: a focus given in code does not light anything
+    s.tree.set_focus_shown(false);
+    s.tree.focus(Some(b));
+    settle(&mut s);
+    assert(!wide(&s, a) && !wide(&s, b));
+    s.tree.set_focus_shown(true);
+    settle(&mut s);
+    assert(wide(&s, b));
+}
+
+#[test]
+fn a_press_fades_in_its_own_time() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let button = s.tree.button_with(col, css("width: 100px; height: 30px"), Paint::flat(Color::white()));
+    s.tree.set_state_scale(button, 1.0, 0.5);
+    s.tree.set_transition(button, 1.0, Ease::Linear);
+    s.idle();
+    let at = center(&s.tree, button);
+    s.move_to(at.x, at.y);
+    s.down(at.x, at.y);
+    for _ in 0..5 {
+        touch_hold_at(&mut s, at.x, at.y);
+    }
+    // a tenth of a second of a one-second transition
+    let slow = s.tree.drawn_rect(button).width;
+    assert(slow > 93.0 && slow < 97.0, "{}", slow);
+    s.up(at.x, at.y);
+    s.tree.set_press_transition(button, 0.05);
+    for _ in 0..80 {
+        s.idle();
+    }
+    s.down(at.x, at.y);
+    for _ in 0..5 {
+        touch_hold_at(&mut s, at.x, at.y);
+    }
+    assert((s.tree.drawn_rect(button).width - 50.0).abs() < 0.5, "the press is there in a twentieth: {}", s.tree.drawn_rect(button).width);
+    // letting go takes the transition's second, as the hover does
+    s.up(at.x, at.y);
+    for _ in 0..5 {
+        s.idle();
+    }
+    let back = s.tree.drawn_rect(button).width;
+    assert(back > 50.0 && back < 60.0, "a tenth of the way back: {}", back);
+}
+
+#[test]
+fn a_screen_reader_is_told_the_widgets_with_their_names() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let title = s.tree.label(col, css("width: 200px"), "Settings", TextStyle::new(18.0, Color::white()));
+    let play = s.tree.button(col, css("width: 100px; height: 30px"), "Play");
+    let music = s.tree.checkbox(col, "Music", true);
+    let volume = s.tree.slider(col, css("width: 100px; height: 20px"), 0.0, 1.0, 0.25);
+    s.tree.set_label(volume, Some("Volume"));
+    let close = s.tree.button_with(col, css("width: 30px; height: 30px"), Paint::flat(Color::white()));
+    s.tree.set_label(close, Some("Close"));
+    let hidden = s.tree.button(col, css("width: 100px; height: 30px; display: none"), "Hidden");
+    let decoration = s.tree.panel(col, css("width: 100px; height: 4px"), Paint::flat(Color::white()));
+    s.tree.set_disabled(play, true);
+    s.tree.focus(Some(music));
+    s.idle();
+    let told = s.tree.accessible();
+    let mut names = String::new();
+    for a in told.iter() {
+        assert(a.node != hidden && a.node != decoration);
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(format("{:?} {}", a.role, a.label).as_str());
+    }
+    assert_eq(names.as_str(), "Label Settings, Button Play, Toggle Music, Slider Volume, Button Close");
+    assert(told[0].node == title && told[1].disabled && !told[2].disabled);
+    assert(told[2].on && told[2].focused && !told[1].focused);
+    assert_eq(told[3].value, 0.25);
+    assert_eq(told[1].rect, s.tree.rect(play));
+    assert_eq(s.tree.label_of(play).as_str(), "Play");
+    assert(s.tree.role(close) == Role::Button);
+    s.tree.set_role(title, Some(Role::None));
+    assert_eq(s.tree.accessible().len(), 4);
+    // only the modal scope is told
+    let modal = s.tree.panel(s.tree.screen(), css("width: 100px; height: 100px"), Paint::none());
+    let ok = s.tree.button(modal, css("width: 50px; height: 20px"), "OK");
+    s.tree.push_modal(modal);
+    s.idle();
+    let scoped = s.tree.accessible();
+    assert(scoped.len() == 1 && scoped[0].node == ok);
+}

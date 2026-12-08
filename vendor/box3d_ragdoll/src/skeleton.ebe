@@ -1,0 +1,436 @@
+//! A skeleton's bind pose, and a profile bound to it once: a [RagdollBlueprint] says which
+//! bone gets which body, which body each is jointed to, and where the joints are.
+
+use box3d::{Quat, Transform, Vec3};
+
+/// A skeleton: its bones' names, their parents and their bind pose in the model's frame.
+pub struct SkeletonDef {
+    names: Vec<String>,
+    parents: Vec<i32>,
+    bind: Vec<Transform>,
+    order: Vec<usize>,
+}
+
+/// What is wrong with a skeleton, or with binding a profile to one.
+#[reflect]
+pub enum BlueprintError {
+    /// The names, parents and poses are not as many.
+    Lengths,
+    /// This bone's parent is not a bone of the skeleton.
+    Parent(String),
+    /// The parents of this bone lead back to it.
+    Cycle(String),
+    /// The profile is not right.
+    Profile(ProfileError),
+    /// The skeleton has no bone of this name, which the profile gives a body.
+    Unbound(String),
+}
+
+impl Fmt for BlueprintError {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            BlueprintError::Lengths => format_into(out, "the names, parents and bind poses are not as many"),
+            BlueprintError::Parent(b) => format_into(out, "bone {}: its parent is not in the skeleton", b),
+            BlueprintError::Cycle(b) => format_into(out, "bone {}: its parents lead back to it", b),
+            BlueprintError::Profile(e) => format_into(out, "{}", e),
+            BlueprintError::Unbound(b) => format_into(out, "the skeleton has no bone {}", b),
+        }
+    }
+}
+
+impl SkeletonDef {
+    /// A skeleton of bones named `names`, whose parents are `parents` (an index into the
+    /// bones, or -1 for a root) and whose bind poses in the model's frame are `bind`.
+    pub fn new(names: Vec<String>, parents: Vec<i32>, bind: Vec<Transform>) -> Result<SkeletonDef, BlueprintError> {
+        let n = names.len();
+        if parents.len() != n || bind.len() != n {
+            return Err(BlueprintError::Lengths);
+        }
+        for i in 0..n {
+            if parents[i] < -1 || parents[i] >= n as i32 {
+                return Err(BlueprintError::Parent(names[i].clone()));
+            }
+        }
+        // parents first, by walking up from each bone
+        let mut order = Vec::new();
+        let mut placed = Vec::new();
+        for _ in 0..n {
+            placed.push(false);
+        }
+        for start in 0..n {
+            let mut chain = Vec::new();
+            let mut b = start as i32;
+            while b >= 0 && !placed[b as usize] {
+                if chain.contains(&(b as usize)) || chain.len() > n {
+                    return Err(BlueprintError::Cycle(names[start].clone()));
+                }
+                chain.push(b as usize);
+                b = parents[b as usize];
+            }
+            let mut k = chain.len();
+            while k > 0 {
+                k -= 1;
+                placed[chain[k]] = true;
+                order.push(chain[k]);
+            }
+        }
+        Ok(SkeletonDef { names, parents, bind, order })
+    }
+
+    /// A skeleton whose bind poses `local` are each in its parent's frame (the root's in the
+    /// model's).
+    pub fn from_local(names: Vec<String>, parents: Vec<i32>, local: Vec<Transform>) -> Result<SkeletonDef, BlueprintError> {
+        let mut skeleton = SkeletonDef::new(names, parents, local.clone())?;
+        let order = skeleton.order.clone();
+        for b in order {
+            let p = skeleton.parents[b];
+            if p >= 0 {
+                skeleton.bind[b] = skeleton.bind[p as usize] * local[b];
+            }
+        }
+        Ok(skeleton)
+    }
+
+    /// How many bones.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// The name of bone `bone`.
+    pub fn name(&self, bone: usize) -> str {
+        self.names[bone].as_str()
+    }
+
+    /// The parent of bone `bone`, if it has one.
+    pub fn parent(&self, bone: usize) -> Option<usize> {
+        let p = self.parents[bone];
+        if p < 0 { None } else { Some(p as usize) }
+    }
+
+    /// The bind pose of bone `bone`, in the model's frame.
+    pub fn bind(&self, bone: usize) -> Transform {
+        self.bind[bone]
+    }
+
+    /// The bind pose of every bone, in the model's frame.
+    pub fn bind_pose(&self) -> Vec<Transform> {
+        self.bind.clone()
+    }
+
+    /// The bones, each after its parent.
+    pub fn order(&self) -> [usize] {
+        self.order.as_slice()
+    }
+
+    /// The bone named `name`.
+    pub fn find(&self, name: str) -> Option<usize> {
+        for (i, n) in self.names.iter().enumerate() {
+            if n.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The first bone whose parent is `bone`.
+    pub fn first_child(&self, bone: usize) -> Option<usize> {
+        for (i, p) in self.parents.iter().enumerate() {
+            if *p == bone as i32 {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The pose `model` (in the model's frame) with each bone in its parent's frame instead.
+    pub fn to_local(&self, model: [Transform]) -> Vec<Transform> {
+        let mut local = Vec::new();
+        for b in 0..self.len() {
+            local.push(match self.parent(b) {
+                Some(p) => model[p].inv_mul(model[b]),
+                None => model[b],
+            });
+        }
+        local
+    }
+
+    /// The pose `local` (each bone in its parent's frame) in the model's frame instead.
+    pub fn to_model(&self, local: [Transform]) -> Vec<Transform> {
+        let mut model = Vec::new();
+        for b in 0..self.len() {
+            model.push(local[b]);
+        }
+        for b in self.order.clone() {
+            if let Some(p) = self.parent(b) {
+                model[b] = model[p] * local[b];
+            }
+        }
+        model
+    }
+}
+
+/// How a profile's bones are matched with a skeleton's.
+#[copy]
+#[reflect]
+pub enum BoneBinding {
+    /// The profile's bone `i` is the skeleton's bone `i`; names that differ are noted.
+    ByIndex,
+    /// By name, compared after [normalized_bone_name].
+    ByName,
+}
+
+/// `name` for comparing bone names: lower case, without a `namespace:` before it (as
+/// Mixamo's `mixamorig:`) or the prefixes `hb_` and `hrsb_`, and with `.` as `_`.
+pub fn normalized_bone_name(name: str) -> String {
+    let mut s = name.to_lower();
+    if let Some(i) = s.as_str().rfind(':') {
+        s = s.as_str()[i + 1..].to_string();
+    }
+    for prefix in ["hrsb_", "hb_"] {
+        if let Some(rest) = s.as_str().strip_prefix(prefix) {
+            s = rest.to_string();
+        }
+    }
+    s.as_str().replace(".", "_")
+}
+
+/// Where a joint is: its anchor and its frame on each body, in the body's frame, and the
+/// Box3D joint its limits became.
+#[copy]
+#[reflect]
+pub struct JointBlueprint {
+    /// The anchor on the parent's body (at the child bone's origin).
+    pub anchor_a: Vec3,
+    /// The anchor on the child's body.
+    pub anchor_b: Vec3,
+    /// The joint's frame on the parent's body.
+    pub basis_a: Quat,
+    /// The joint's frame on the child's body; at the bind pose both are the same frame.
+    pub basis_b: Quat,
+    /// The profile's limits, with the axes it found filled in.
+    pub limits: JointLimits,
+    /// The limits as a Box3D joint.
+    pub mapped: MappedJoint,
+}
+
+impl JointBlueprint {
+    /// The joint rotation (the child's joint frame in the parent's) when the parent's body is
+    /// turned by `parent` and the child's by `child`.
+    pub fn rotation(self, parent: Quat, child: Quat) -> Quat {
+        (parent * self.basis_a).conjugate() * (child * self.basis_b)
+    }
+
+    /// The joint's angles when the bodies are turned so.
+    pub fn angles(self, parent: Quat, child: Quat) -> JointAngles {
+        JointAngles::of(self.rotation(parent, child))
+    }
+}
+
+/// A bone that gets a body.
+#[reflect]
+pub struct BodyBlueprint {
+    /// The skeleton's bone.
+    pub bone: usize,
+    /// Its name, from the profile.
+    pub name: String,
+    /// The body's mass in kilograms.
+    pub mass: f32,
+    /// Its shapes, in the bone's frame.
+    pub shapes: Vec<BoneShape>,
+    /// The body it is jointed to, an index into [RagdollBlueprint::bodies]; none for the root.
+    pub parent: Option<usize>,
+    /// The joint to the parent's body.
+    pub joint: Option<JointBlueprint>,
+    /// How strongly a powered ragdoll's joint follows the animation.
+    pub strength: f32,
+}
+
+/// A profile bound to a skeleton: the bodies in the order to make them (each after the body
+/// it is jointed to), and the joints between them at the bind pose. Made once per skeleton
+/// and shared by every ragdoll of it.
+pub struct RagdollBlueprint {
+    /// The profile.
+    pub profile: RagdollProfile,
+    /// The skeleton.
+    pub skeleton: SkeletonDef,
+    /// For each bone of the skeleton, its body, an index into `bodies`.
+    pub body_of_bone: Vec<Option<usize>>,
+    /// The bodies, each after the body it is jointed to.
+    pub bodies: Vec<BodyBlueprint>,
+    /// What did not match, worth logging: profile bones the skeleton does not have, and names
+    /// that differ when bound by index.
+    pub notes: Vec<String>,
+}
+
+impl RagdollBlueprint {
+    /// `profile` bound to `skeleton`, its bones matched by `binding`.
+    pub fn new(profile: &RagdollProfile, skeleton: SkeletonDef, binding: BoneBinding) -> Result<RagdollBlueprint, BlueprintError> {
+        if let Err(e) = profile.validate() {
+            return Err(BlueprintError::Profile(e));
+        }
+        let n = skeleton.len();
+        let mut notes = Vec::new();
+
+        // the profile's bone for each skeleton bone
+        let mut profile_of_bone: Vec<Option<usize>> = Vec::new();
+        for _ in 0..n {
+            profile_of_bone.push(None);
+        }
+        match binding {
+            BoneBinding::ByIndex => {
+                for (i, bone) in profile.bones.iter().enumerate() {
+                    if i >= n {
+                        if bone.is_physical() {
+                            return Err(BlueprintError::Unbound(bone.name.clone()));
+                        }
+                        notes.push(format("bone {} is past the skeleton's {} bones", bone.name, n));
+                        continue;
+                    }
+                    if normalized_bone_name(bone.name.as_str()) != normalized_bone_name(skeleton.name(i)) {
+                        notes.push(format("bone {} is {} in the skeleton", bone.name, skeleton.name(i)));
+                    }
+                    profile_of_bone[i] = Some(i);
+                }
+            }
+            BoneBinding::ByName => {
+                let mut names = Vec::new();
+                for b in 0..n {
+                    names.push(normalized_bone_name(skeleton.name(b)));
+                }
+                for (i, bone) in profile.bones.iter().enumerate() {
+                    let wanted = normalized_bone_name(bone.name.as_str());
+                    let mut found = None;
+                    for b in 0..n {
+                        if names[b] == wanted {
+                            found = Some(b);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(b) => profile_of_bone[b] = Some(i),
+                        None => {
+                            if bone.is_physical() {
+                                return Err(BlueprintError::Unbound(bone.name.clone()));
+                            }
+                            notes.push(format("the skeleton has no bone {}", bone.name));
+                        }
+                    }
+                }
+            }
+        }
+
+        // the bodies, parents first
+        let mut body_of_bone: Vec<Option<usize>> = Vec::new();
+        for _ in 0..n {
+            body_of_bone.push(None);
+        }
+        let mut bodies: Vec<BodyBlueprint> = Vec::new();
+        for b in skeleton.order.clone() {
+            let Some(pi) = profile_of_bone[b] else { continue };
+            let bone = &profile.bones[pi];
+            if !bone.is_physical() {
+                continue;
+            }
+            // the body it is jointed to: the named parent's, else the nearest ancestor's
+            let mut parent_body = None;
+            let mut up = match &bone.parent {
+                Some(name) => {
+                    let mut at = None;
+                    for k in 0..n {
+                        if let Some(q) = profile_of_bone[k] {
+                            if profile.bones[q].name == *name {
+                                at = Some(k);
+                            }
+                        }
+                    }
+                    at
+                }
+                None => skeleton.parent(b),
+            };
+            while let Some(a) = up {
+                if let Some(body) = body_of_bone[a] {
+                    parent_body = Some(body);
+                    break;
+                }
+                up = skeleton.parent(a);
+            }
+            let joint = match parent_body {
+                Some(pb) => Some(joint_blueprint(&skeleton, bone, b, bodies[pb].bone)),
+                None => None,
+            };
+            body_of_bone[b] = Some(bodies.len());
+            bodies.push(BodyBlueprint {
+                bone: b,
+                name: bone.name.clone(),
+                mass: bone.mass,
+                shapes: bone.shapes.clone(),
+                parent: parent_body,
+                joint,
+                strength: bone.strength,
+            });
+        }
+        Ok(RagdollBlueprint { profile: profile.clone(), skeleton, body_of_bone, bodies, notes })
+    }
+
+    /// The mass of every body, in kilograms.
+    pub fn total_mass(&self) -> f32 {
+        let mut m = 0.0;
+        for body in &self.bodies {
+            m += body.mass;
+        }
+        m
+    }
+
+    /// The body of the bone named `name` (as the profile calls it), an index into `bodies`.
+    pub fn body_named(&self, name: str) -> Option<usize> {
+        for (i, body) in self.bodies.iter().enumerate() {
+            if body.name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+/// The joint of `bone`, the skeleton's bone `child`, to the body of the skeleton's bone
+/// `parent`.
+fn joint_blueprint(skeleton: &SkeletonDef, bone: &BoneProfile, child: usize, parent: usize) -> JointBlueprint {
+    let child_bind = skeleton.bind(child);
+    let parent_bind = skeleton.bind(parent);
+    let mut limits = match bone.joint {
+        Some(l) => l,
+        None => JointLimits::free(),
+    };
+    // the twist axis: given, along the first shape, toward the first child, or the bone's x
+    let twist = match limits.twist_axis {
+        Some(axis) => axis.normalize(),
+        None => {
+            let mut axis = Vec3::zero();
+            if !bone.shapes.is_empty() {
+                let (a, b) = bone.shapes[0].geometry.segment();
+                let along = if (b - a).length() > 1.0e-5 { b - a } else { (a + b) * 0.5 };
+                axis = child_bind.q.rotate(along);
+            }
+            if axis.length() < 1.0e-5 {
+                if let Some(c) = skeleton.first_child(child) {
+                    axis = skeleton.bind(c).p - child_bind.p;
+                }
+            }
+            if axis.length() < 1.0e-5 {
+                axis = child_bind.q.rotate(Vec3::x_axis());
+            }
+            axis.normalize()
+        }
+    };
+    let frame = joint_frame(twist, limits.tilt_axis);
+    limits.twist_axis = Some(twist);
+    limits.tilt_axis = Some(frame.rotate(Vec3::y_axis()));
+    JointBlueprint {
+        anchor_a: parent_bind.inv_apply(child_bind.p),
+        anchor_b: Vec3::zero(),
+        basis_a: parent_bind.q.conjugate() * frame,
+        basis_b: child_bind.q.conjugate() * frame,
+        limits,
+        mapped: map_limits(&limits),
+    }
+}

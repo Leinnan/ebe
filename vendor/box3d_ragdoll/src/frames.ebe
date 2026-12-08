@@ -1,0 +1,160 @@
+//! Joint frames and the angles of a joint in its frame, and the rotation helpers the rest of
+//! the package uses.
+
+use box3d::{Quat, Vec3};
+
+/// The frame of a joint whose x axis is `twist_axis` and whose y axis is `tilt_hint` made
+/// square to it (any square direction without one, or when the two are parallel); z is
+/// x cross y. Both are directions in the same frame, and so is the result.
+pub fn joint_frame(twist_axis: Vec3, tilt_hint: Option<Vec3>) -> Quat {
+    let x = twist_axis.normalize();
+    let mut y = Vec3::zero();
+    if let Some(hint) = tilt_hint {
+        y = hint - x * x.dot(hint);
+    }
+    if y.length_squared() < 1.0e-8 {
+        y = any_perpendicular(x);
+    }
+    let y = y.normalize();
+    let z = x.cross(y);
+    quat_from_axes(x, y, z)
+}
+
+/// A direction of length 1 square to `v`, which has length 1.
+pub fn any_perpendicular(v: Vec3) -> Vec3 {
+    let other = if v.x.abs() < 0.57 { Vec3::x_axis() } else { Vec3::y_axis() };
+    v.cross(other).normalize()
+}
+
+/// The rotation that turns the x, y and z axes to `x`, `y` and `z`, a right-handed set of
+/// directions square to each other.
+pub fn quat_from_axes(x: Vec3, y: Vec3, z: Vec3) -> Quat {
+    // Shepperd's method on the matrix whose columns are x, y and z
+    let trace = x.x + y.y + z.z;
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        Quat { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: 0.25 * s }
+    } else if x.x > y.y && x.x > z.z {
+        let s = (1.0 + x.x - y.y - z.z).sqrt() * 2.0;
+        Quat { x: 0.25 * s, y: (y.x + x.y) / s, z: (z.x + x.z) / s, w: (y.z - z.y) / s }
+    } else if y.y > z.z {
+        let s = (1.0 + y.y - x.x - z.z).sqrt() * 2.0;
+        Quat { x: (y.x + x.y) / s, y: 0.25 * s, z: (z.y + y.z) / s, w: (z.x - x.z) / s }
+    } else {
+        let s = (1.0 + z.z - x.x - y.y).sqrt() * 2.0;
+        Quat { x: (z.x + x.z) / s, y: (z.y + y.z) / s, z: 0.25 * s, w: (x.y - y.x) / s }
+    };
+    q.normalize()
+}
+
+/// `angle` brought into -pi to pi.
+pub fn wrap_angle(angle: f32) -> f32 {
+    let mut a = angle;
+    while a > f32::PI {
+        a -= 2.0 * f32::PI;
+    }
+    while a < -f32::PI {
+        a += 2.0 * f32::PI;
+    }
+    a
+}
+
+/// The angle by which `q` turns about the z axis, in -pi to pi, as Box3D measures a revolute
+/// joint's angle and a spherical joint's twist.
+pub fn twist_about_z(q: Quat) -> f32 {
+    let t = if q.w < 0.0 { (-q.z).atan2(-q.w) } else { q.z.atan2(q.w) };
+    2.0 * t
+}
+
+/// The angle between the z axes of the frames `q` turns them, as Box3D measures a spherical
+/// joint's swing for its cone.
+pub fn swing_from_z(q: Quat) -> f32 {
+    let x = (q.z * q.z + q.w * q.w).sqrt();
+    let y = (q.x * q.x + q.y * q.y).sqrt();
+    2.0 * y.atan2(x)
+}
+
+/// The rotation `t` of the way from `a` to `b`, by the shorter way round, at an even speed.
+pub fn slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let mut d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    let mut b = b;
+    if d < 0.0 {
+        d = -d;
+        b = Quat { x: -b.x, y: -b.y, z: -b.z, w: -b.w };
+    }
+    if d > 0.9995 {
+        return a.nlerp(b, t);
+    }
+    let theta = d.min(1.0).acos();
+    let s = theta.sin();
+    let wa = ((1.0 - t) * theta).sin() / s;
+    let wb = (t * theta).sin() / s;
+    Quat { x: wa * a.x + wb * b.x, y: wa * a.y + wb * b.y, z: wa * a.z + wb * b.z, w: wa * a.w + wb * b.w }.normalize()
+}
+
+/// The angle of the rotation `q`, from 0 to pi.
+pub fn rotation_angle(q: Quat) -> f32 {
+    let v = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+    2.0 * v.atan2(q.w.abs())
+}
+
+/// The rotation `q` as an axis times its angle (the angular velocity that turns by it in one
+/// second), by the shorter way round.
+pub fn rotation_vector(q: Quat) -> Vec3 {
+    let q = if q.w < 0.0 { Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } } else { q };
+    let v = Vec3::new(q.x, q.y, q.z);
+    let s = v.length();
+    if s < 1.0e-9 {
+        return v * 2.0;
+    }
+    v * (2.0 * s.atan2(q.w) / s)
+}
+
+/// The angles of a joint in its frame (see [JointLimits]): where the rotation sends the x
+/// axis (swing toward z, tilt toward y), then the twist about the turned x axis.
+#[copy]
+#[reflect]
+pub struct JointAngles {
+    /// The turn about the x axis, after the swing and tilt.
+    pub twist: f32,
+    /// The turn of the x axis toward z.
+    pub swing: f32,
+    /// The turn of the x axis toward y.
+    pub tilt: f32,
+}
+
+impl JointAngles {
+    /// The angles of `rotation`, the child's joint frame in the parent's.
+    pub fn of(rotation: Quat) -> JointAngles {
+        let t = rotation.rotate(Vec3::x_axis());
+        let swing = t.z.atan2(t.x);
+        let tilt = t.y.clamp(-1.0, 1.0).asin();
+        let arc = Quat::from_to(Vec3::x_axis(), t);
+        let rest = arc.conjugate() * rotation;
+        let twist = if rest.w < 0.0 { 2.0 * (-rest.x).atan2(-rest.w) } else { 2.0 * rest.x.atan2(rest.w) };
+        JointAngles { twist: wrap_angle(twist), swing, tilt }
+    }
+
+    /// The rotation of these angles, the inverse of [JointAngles::of].
+    pub fn rotation(self) -> Quat {
+        let (st, ct) = self.tilt.sin_cos();
+        let (ss, cs) = self.swing.sin_cos();
+        let t = Vec3::new(ct * cs, st, ct * ss);
+        Quat::from_to(Vec3::x_axis(), t) * Quat::from_axis_angle(Vec3::x_axis(), self.twist)
+    }
+
+    /// Whether every angle is within `limits`, give or take `slack` radians.
+    pub fn within(self, limits: &JointLimits, slack: f32) -> bool {
+        limits.twist.excess(self.twist) <= slack && limits.swing.excess(self.swing) <= slack && limits.tilt.excess(self.tilt) <= slack
+    }
+
+    /// The largest of how far each angle is outside `limits`, in radians.
+    pub fn excess(self, limits: &JointLimits) -> f32 {
+        limits.twist.excess(self.twist).max(limits.swing.excess(self.swing)).max(limits.tilt.excess(self.tilt))
+    }
+
+    /// The angles moved into `limits`.
+    pub fn clamped(self, limits: &JointLimits) -> JointAngles {
+        JointAngles { twist: limits.twist.clamp(self.twist), swing: limits.swing.clamp(self.swing), tilt: limits.tilt.clamp(self.tilt) }
+    }
+}

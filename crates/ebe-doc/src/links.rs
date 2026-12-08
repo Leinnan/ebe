@@ -7,8 +7,9 @@
 //! address), and as a relative path of the Markdown files.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
-use ebe_doc_model::{DocKind, DocLink, DocPackage, Docs};
+use ebe_doc_model::{DocExample, DocKind, DocLibrary, DocLink, DocPackage, Docs};
 
 use crate::{dir_url, url};
 
@@ -17,6 +18,9 @@ use crate::{dir_url, url};
 pub(crate) enum Target {
     Package(String),
     Item { package: String, kind: DocKind, name: String },
+    /// A program of a library's `examples/`; its page sits below the library's top package,
+    /// whose path is the library's name (`""` for the project).
+    Example { library: String, name: String },
 }
 
 impl Target {
@@ -27,6 +31,7 @@ impl Target {
     pub(crate) fn package(&self) -> &str {
         match self {
             Target::Package(package) | Target::Item { package, .. } => package,
+            Target::Example { library, .. } => library,
         }
     }
 
@@ -37,6 +42,8 @@ impl Target {
             Target::Package(package) => package.clone(),
             Target::Item { package, kind, name } if package.is_empty() => format!("{}.{name}", kind.word()),
             Target::Item { package, kind, name } => format!("{package}/{}.{name}", kind.word()),
+            Target::Example { library, name } if library.is_empty() => format!("example.{name}"),
+            Target::Example { library, name } => format!("{library}/example.{name}"),
         }
     }
 
@@ -45,6 +52,7 @@ impl Target {
         match self {
             Target::Package(package) => format!("{}index.html", dir_url(package)),
             Target::Item { package, kind, name } => format!("{}{}", dir_url(package), url(&type_file(*kind, name))),
+            Target::Example { library, name } => format!("{}examples/{}.html", dir_url(library), url(name)),
         }
     }
 
@@ -56,6 +64,7 @@ impl Target {
             Target::Package(package) => format!("{package}.md"),
             Target::Item { package, kind, name } if package.is_empty() => format!("{}.{name}.md", kind.word()),
             Target::Item { package, kind, name } => format!("{package}/{}.{name}.md", kind.word()),
+            Target::Example { .. } => format!("{}.md", self.id()),
         }
     }
 }
@@ -108,6 +117,10 @@ pub(crate) struct Linker {
     /// Brackets are text, not links, while this is on: in the comments of generated
     /// bindings, which come from a C header and use brackets for other things.
     quiet: Cell<bool>,
+    /// The library of each package, by its path.
+    libraries: BTreeMap<String, String>,
+    /// The example each file of a library's `examples/` belongs to: (library, file) to it.
+    example_files: BTreeMap<(String, String), Address>,
 }
 
 /// What a package is called: the project's name for the root package, `a::b` below it.
@@ -170,6 +183,40 @@ pub(crate) fn places<'a>(docs: &Docs, package: &'a DocPackage) -> Vec<Place<'a>>
     out
 }
 
+/// The examples of a library, as places: `raylib::examples::flappy`, `examples::hello` for
+/// the project's own.
+pub(crate) fn example_places(library: &DocLibrary) -> Vec<Place<'_>> {
+    library
+        .examples
+        .iter()
+        .map(|example| Place {
+            name: example.name.clone(),
+            qualified: example_name(&library.name, &example.name),
+            kind: "example",
+            address: Address::page(example_target(&library.name, example)),
+            doc: example.doc.as_deref(),
+        })
+        .collect()
+}
+
+/// What an example of a library is called where it is looked up by name.
+pub(crate) fn example_name(library: &str, name: &str) -> String {
+    if library.is_empty() { format!("examples::{name}") } else { format!("{library}::examples::{name}") }
+}
+
+pub(crate) fn example_target(library: &str, example: &DocExample) -> Target {
+    Target::Example { library: library.to_string(), name: example.name.clone() }
+}
+
+/// What a library's page of examples runs them with: `ebe run --example <name>`, in its
+/// directory when it is a dependency.
+pub(crate) fn example_command(library: &DocLibrary, name: &str) -> String {
+    match library.dir.as_deref() {
+        Some(dir) if !dir.is_empty() && dir != "." => format!("cd {dir} && ebe run --example {name}"),
+        _ => format!("ebe run --example {name}"),
+    }
+}
+
 /// Whether `text` is written as a path: `Circle`, `shapes::Circle::area`.
 pub(crate) fn is_path(text: &str) -> bool {
     !text.is_empty()
@@ -214,7 +261,18 @@ impl Linker {
         for package in &docs.packages {
             targets.extend(places(docs, package).into_iter().map(|place| (place.qualified, place.address)));
         }
-        Linker { style, targets, warnings: RefCell::new(Vec::new()), quiet: Cell::new(false) }
+        let mut example_files = BTreeMap::new();
+        for library in &docs.libraries {
+            targets.extend(example_places(library).into_iter().map(|place| (place.qualified, place.address)));
+            for example in &library.examples {
+                for file in &example.files {
+                    let key = (library.name.clone(), file.path.clone());
+                    example_files.insert(key, Address::page(example_target(&library.name, example)));
+                }
+            }
+        }
+        let libraries = docs.packages.iter().map(|p| (p.path.clone(), p.library.clone())).collect();
+        Linker { style, targets, warnings: RefCell::new(Vec::new()), quiet: Cell::new(false), libraries, example_files }
     }
 
     pub(crate) fn style(&self) -> Style {
@@ -259,10 +317,25 @@ impl Linker {
         self.targets.iter().filter(|(q, _)| q.ends_with(&tail)).map(|(q, a)| (q.as_str(), a)).collect()
     }
 
+    /// The thing called exactly `qualified`.
+    pub(crate) fn exact(&self, qualified: &str) -> Option<&Address> {
+        self.targets.iter().find(|(q, _)| q == qualified).map(|(_, address)| address)
+    }
+
+    /// The example of the library of package `package` that the file `file` (`examples/x.ebe`,
+    /// from the library's directory) belongs to.
+    pub(crate) fn example_of_file(&self, package: &str, file: &str) -> Option<&Address> {
+        // a package without a description of its own is the top package of a library
+        let library = self.libraries.get(package).map(String::as_str).unwrap_or(package);
+        self.example_files.get(&(library.to_string(), file.trim_start_matches("./").to_string()))
+    }
+
     /// How a page `from` writes the way to `address`.
     pub(crate) fn address(&self, from: From<'_>, address: &Address) -> String {
         let anchor = address.anchor.as_ref().map(|a| format!("#{}", url(a))).unwrap_or_default();
         match self.style {
+            // a page below its package's directory, as an example's, says which file it is
+            Style::Html if !from.file.is_empty() => format!("{}{}{anchor}", up(dir_of(from.file)), address.target.html_file()),
             Style::Html => format!("{}{}{anchor}", up(from.package), address.target.html_file()),
             Style::Id => format!("ebe:{}", address.id()),
             Style::Markdown | Style::Plain => relative(dir_of(from.file), &address.target.md_file()),

@@ -1,0 +1,163 @@
+// Yarn's values, where variables are kept, and errors.
+
+use core::Map;
+
+/// A Yarn value: a number (an `f32`, as Yarn Spinner's), a string or a boolean.
+#[reflect]
+pub enum Value {
+    /// A number.
+    Number(f32),
+    /// A string.
+    Str(String),
+    /// A boolean.
+    Bool(bool),
+}
+
+impl Value {
+    /// `Value::Str` of `text`.
+    pub fn str(text: str) -> Value {
+        Value::Str(String::from(text))
+    }
+
+    /// The value as Yarn turns it into text: numbers as Rust writes an `f32` (`3`, `2.5`),
+    /// booleans as `true` and `false`.
+    pub fn to_text(&self) -> String {
+        match self {
+            Value::Number(n) => number_text(*n),
+            Value::Str(text) => text.clone(),
+            Value::Bool(b) => String::from(if *b { "true" } else { "false" }),
+        }
+    }
+
+    /// The value as a number: a string that is one, a boolean as 1 or 0.
+    pub fn to_number(&self) -> Result<f32, Error> {
+        match self {
+            Value::Number(n) => Ok(*n),
+            Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            Value::Str(text) => match text.as_str().trim().parse_float() {
+                Ok(f) => Ok(f as f32),
+                Err(_) => Err(Error::new(format("\"{}\" is not a number", text))),
+            },
+        }
+    }
+
+    /// The value as a boolean: a number that is not 0, the strings `true` and `false`.
+    pub fn to_bool(&self) -> Result<bool, Error> {
+        match self {
+            Value::Bool(b) => Ok(*b),
+            Value::Number(n) => Ok(*n != 0.0),
+            Value::Str(text) => {
+                if text.as_str() == "true" {
+                    Ok(true)
+                } else if text.as_str() == "false" {
+                    Ok(false)
+                } else {
+                    Err(Error::new(format("\"{}\" is not a boolean", text)))
+                }
+            }
+        }
+    }
+
+    /// What Yarn calls its type: `Number`, `String` or `Bool`.
+    pub fn type_name(&self) -> str {
+        match self {
+            Value::Number(_) => "Number",
+            Value::Str(_) => "String",
+            Value::Bool(_) => "Bool",
+        }
+    }
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Value {
+        match self {
+            Value::Number(n) => Value::Number(*n),
+            Value::Str(text) => Value::Str(text.clone()),
+            Value::Bool(b) => Value::Bool(*b),
+        }
+    }
+}
+
+impl Eq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Number(a), Value::Number(b)) => *a == *b,
+            (Value::Str(a), Value::Str(b)) => a.as_str() == b.as_str(),
+            (Value::Bool(a), Value::Bool(b)) => *a == *b,
+            _ => false,
+        }
+    }
+}
+
+impl Fmt for Value {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.to_text().as_str());
+    }
+}
+
+/// `n` as Rust's `Display` writes an `f32`: the shortest digits that read back as it, with
+/// no `.0` on a whole number.
+pub fn number_text(n: f32) -> String {
+    let text = format("{}", n);
+    if text.as_str().ends_with(".0") {
+        String::from(text.as_str().slice(0, text.len() - 2))
+    } else {
+        text
+    }
+}
+
+/// Where a dialogue keeps its variables (`$gold`): a game can keep them in its own state by
+/// implementing this; [MemoryStorage] keeps them in a map.
+pub trait Storage {
+    /// The value of variable `name` (with its `$`), if it has been set.
+    fn get(&self, name: str) -> Option<Value>;
+    /// Set variable `name`.
+    fn set(&mut self, name: str, value: Value);
+}
+
+/// Variables in a map: what a [Dialogue] keeps them in unless it is given a [Storage] of its
+/// own. `#[reflect]`, so a save can keep it as it is.
+#[reflect]
+pub struct MemoryStorage {
+    /// Each variable's value, by its name with its `$`.
+    pub values: Map<String, Value>,
+}
+
+impl MemoryStorage {
+    /// No variables set.
+    pub fn new() -> MemoryStorage {
+        MemoryStorage { values: Map::new() }
+    }
+}
+
+impl Storage for MemoryStorage {
+    fn get(&self, name: str) -> Option<Value> {
+        match self.values.get(&String::from(name)) {
+            Some(value) => Some(value.clone()),
+            None => None,
+        }
+    }
+
+    fn set(&mut self, name: str, value: Value) {
+        self.values.insert(String::from(name), value);
+    }
+}
+
+/// What went wrong loading or running a dialogue.
+pub struct Error {
+    /// What went wrong.
+    pub message: String,
+}
+
+impl Error {
+    /// An error saying `message`.
+    pub fn new(message: String) -> Error {
+        Error { message }
+    }
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.message.as_str());
+    }
+}

@@ -1,0 +1,247 @@
+// Inverse kinematics: turning the joints of a chain so its end reaches a point.
+
+use core::math3d::{Quat, Vec3};
+
+/// The two turns that bring the end of a two-bone limb (a thigh and a shin, an upper arm and a
+/// forearm) to `target`, bending the middle joint toward `pole`: where a knee or an elbow
+/// points. `root`, `mid` and `end` are where the joints are now. The first turn is about
+/// `root` and carries the rest of the limb; the second is about where the middle joint is
+/// after it. Both are in the space the points are given in. A target out of reach leaves the
+/// limb straight toward it; the bones keep their lengths.
+///
+/// ```ebe
+/// # use core::math3d::Vec3;
+/// # let (hip, knee, ankle) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+/// # let (foot_target, forward) = (Vec3::new(0.5, -1.2, 0.3), Vec3::Z);
+/// let (hip_turn, knee_turn) = two_bone_ik(hip, knee, ankle, foot_target, hip + forward);
+/// ```
+pub fn two_bone_ik(root: Vec3, mid: Vec3, end: Vec3, target: Vec3, pole: Vec3) -> (Quat, Quat) {
+    let a = (mid - root).length();
+    let b = (end - mid).length();
+    let to_target = target - root;
+    let reach = to_target.length();
+    if a < 1e-6 || b < 1e-6 || reach < 1e-6 {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    }
+    let dir = to_target / reach;
+    // keep a sliver of bend at full stretch, so the pole still decides the plane
+    let c = reach.clamp((a - b).abs() + 1e-4, a + b - 1e-4);
+    // the plane of the bend: toward the pole, else toward where the middle joint is now
+    let mut side = bend_side(pole - root, dir);
+    if side.length_squared() < 1e-12 {
+        side = bend_side(mid - root, dir);
+    }
+    if side.length_squared() < 1e-12 {
+        side = dir.any_orthonormal_vector();
+    }
+    let side = side.normalize();
+    let cos_a = ((a * a + c * c - b * b) / (2.0 * a * c)).clamp(-1.0, 1.0);
+    let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+    let new_mid = root + dir * (a * cos_a) + side * (a * sin_a);
+    let new_end = root + dir * c;
+    let first = arc(mid - root, new_mid - root);
+    let moved_end = root + first * (end - root);
+    let second = arc(moved_end - new_mid, new_end - new_mid);
+    (first, second)
+}
+
+/// The part of `v` across `dir`, a direction of length 1.
+fn bend_side(v: Vec3, dir: Vec3) -> Vec3 {
+    v - dir * v.dot(dir)
+}
+
+/// The shortest turn from the direction of `from` to that of `to`; none if either is zero.
+pub fn arc(from: Vec3, to: Vec3) -> Quat {
+    let (f, t) = (from.normalize_or_zero(), to.normalize_or_zero());
+    if f.length_squared() == 0.0 || t.length_squared() == 0.0 {
+        return Quat::IDENTITY;
+    }
+    Quat::from_rotation_arc(f, t)
+}
+
+/// Moves the joints of a chain, root first, so its last joint reaches `target`, keeping the
+/// distance between each pair of neighbours (FABRIK: forward and backward reaching). The root
+/// stays put. A target out of reach stretches the chain straight toward it. It stops once the
+/// end is within `tolerance` of the target, or after `max_iterations` passes; whether it got
+/// there.
+pub fn fabrik(joints: [mut Vec3], target: Vec3, tolerance: f32, max_iterations: u32) -> bool {
+    let n = joints.len();
+    if n < 2 {
+        return n == 1 && joints[0].distance(target) <= tolerance;
+    }
+    let mut lengths = Vec::with_capacity(n - 1);
+    let mut total = 0.0;
+    for i in 0..n - 1 {
+        let l = joints[i].distance(joints[i + 1]);
+        lengths.push(l);
+        total += l;
+    }
+    let root = joints[0];
+    if root.distance(target) >= total {
+        let dir = (target - root).normalize_or_zero();
+        for i in 0..n - 1 {
+            joints[i + 1] = joints[i] + dir * lengths[i];
+        }
+        return joints[n - 1].distance(target) <= tolerance;
+    }
+    for _ in 0..max_iterations {
+        if joints[n - 1].distance(target) <= tolerance {
+            return true;
+        }
+        // backward: pin the end to the target and pull each joint toward the one after it
+        joints[n - 1] = target;
+        let mut i = n - 1;
+        while i > 0 {
+            i -= 1;
+            joints[i] = toward(joints[i + 1], joints[i], lengths[i]);
+        }
+        // forward: pin the root back and push each joint from the one before it
+        joints[0] = root;
+        for i in 0..n - 1 {
+            joints[i + 1] = toward(joints[i], joints[i + 1], lengths[i]);
+        }
+    }
+    joints[n - 1].distance(target) <= tolerance
+}
+
+/// The point `length` from `from` in the direction of `to`; `to` itself if they meet.
+fn toward(from: Vec3, to: Vec3, length: f32) -> Vec3 {
+    let d = to - from;
+    let l = d.length();
+    if l < 1e-9 {
+        return to;
+    }
+    from + d * (length / l)
+}
+
+/// `target` drawn back toward `root` as it nears `span`, the full reach of a limb, so the
+/// limb straightens gradually. Near full reach the middle joint moves many times faster than
+/// the target, which reads as a pop; this eases over the last `softness` of the reach (0.05
+/// is a good start; 0 changes nothing).
+pub fn soft_reach(root: Vec3, target: Vec3, span: f32, softness: f32) -> Vec3 {
+    let soft = span * softness.clamp(0.0, 1.0);
+    let reach = target - root;
+    let distance = reach.length();
+    let hard = span - soft;
+    if soft <= 0.0 || distance <= hard {
+        return target;
+    }
+    root + reach / distance * (hard + soft * (1.0 - (-(distance - hard) / soft).exp()))
+}
+
+/// The pole that bends a limb the way it bends already: the middle joint's offset from the
+/// line from `root` to `end`, or `fallback` when the limb is straighter than `min_bend`.
+pub fn bend_pole(root: Vec3, mid: Vec3, end: Vec3, fallback: Vec3, min_bend: f32) -> Vec3 {
+    let axis = (end - root).normalize_or_zero();
+    let bend = (mid - root) - axis * (mid - root).dot(axis);
+    if bend.length() > min_bend { bend } else { fallback }
+}
+
+/// The rotations, in the space the points are in, of a limb's root and middle bones that
+/// move its joints from `mid` and `end` to `new_mid` and `new_end`: each the shortest swing
+/// put on top of the rotation it has (`root_rotation`, `mid_rotation`), so the twist an
+/// animation gave the bones stays.
+pub fn swing_two_bone(root: Vec3, mid: Vec3, end: Vec3, new_mid: Vec3, new_end: Vec3, root_rotation: Quat, mid_rotation: Quat) -> (Quat, Quat) {
+    let swing_root = arc(mid - root, new_mid - root);
+    let moved_end = root + swing_root * (end - root);
+    let swing_mid = arc(moved_end - new_mid, new_end - new_mid);
+    ((swing_root * root_rotation).normalize(), (swing_mid * swing_root * mid_rotation).normalize())
+}
+
+/// `weight` of `rotation`: none at 0, all of it at 1.
+pub fn partial(rotation: Quat, weight: f32) -> Quat {
+    Quat::IDENTITY.slerp(rotation, weight.clamp(0.0, 1.0))
+}
+
+/// The shortest turn from the direction of `from` toward that of `to`, of at most `max_angle`
+/// radians.
+pub fn limited_arc(from: Vec3, to: Vec3, max_angle: f32) -> Quat {
+    let rotation = arc(from, to);
+    let (axis, angle) = rotation.to_axis_angle();
+    if angle.abs() <= max_angle || !axis.is_finite() {
+        return rotation;
+    }
+    // the axis the angle is positive about
+    let axis = if angle < 0.0 { -axis } else { axis };
+    Quat::from_axis_angle(axis, max_angle)
+}
+
+/// How far a head (or an aim) may turn, in radians.
+#[copy]
+pub struct LookLimits {
+    /// Either side of forward.
+    pub yaw: f32,
+    /// Up.
+    pub pitch_up: f32,
+    /// Down.
+    pub pitch_down: f32,
+    /// Past `yaw`, over which a target behind fades out.
+    pub fade: f32,
+}
+
+/// Where a look in `direction` points in the frame of `forward` and `up` (perpendicular, of
+/// length 1): the yaw (toward the left, `up × forward`), the pitch (up), each kept within
+/// `limits`, and the weight left once a target past the yaw limit fades out.
+pub fn look_angles(direction: Vec3, forward: Vec3, up: Vec3, limits: LookLimits) -> (f32, f32, f32) {
+    let left = up.cross(forward);
+    let (f, l, u) = (direction.dot(forward), direction.dot(left), direction.dot(up));
+    let level = (f * f + l * l).sqrt();
+    if level < 1e-5 && u.abs() < 1e-5 {
+        return (0.0, 0.0, 0.0);
+    }
+    let yaw = l.atan2(f);
+    let pitch = u.atan2(level);
+    let weight = if limits.fade > 0.0 {
+        1.0 - ((yaw.abs() - limits.yaw) / limits.fade).clamp(0.0, 1.0)
+    } else if yaw.abs() > limits.yaw {
+        0.0
+    } else {
+        1.0
+    };
+    (yaw.clamp(-limits.yaw, limits.yaw), pitch.clamp(-limits.pitch_down, limits.pitch_up), weight)
+}
+
+/// The turn of a look by `yaw` and then `pitch` ([look_angles]) in the frame of `forward` and
+/// `up`.
+pub fn look_rotation(yaw: f32, pitch: f32, forward: Vec3, up: Vec3) -> Quat {
+    Quat::from_axis_angle(up, yaw) * Quat::from_axis_angle(forward.cross(up), pitch)
+}
+
+/// A critically damped spring: it follows its target without overshooting, the same at any
+/// frame rate and steady at any frequency, since each step is the exact solution. Feet and
+/// hips settle onto the ground with it.
+#[copy]
+pub struct Spring {
+    /// Where it is.
+    pub value: f32,
+    /// How fast it moves, a second.
+    pub velocity: f32,
+}
+
+impl Spring {
+    /// The longest frame a step takes, in seconds, so a hitch does not fling it.
+    pub const MAX_DT: f32 = 0.1;
+
+    /// A spring at rest at `value`.
+    pub fn new(value: f32) -> Spring {
+        Spring { value, velocity: 0.0 }
+    }
+
+    /// Moves toward `target` over `dt` seconds and gives where it is; `frequency`, in radians a
+    /// second, sets the speed: it settles in about `4 / frequency` seconds.
+    pub fn step(&mut self, target: f32, dt: f32, frequency: f32) -> f32 {
+        let dt = dt.clamp(0.0, Spring::MAX_DT);
+        let offset = self.value - target;
+        let slope = self.velocity + offset * frequency;
+        let decay = (-frequency * dt).exp();
+        self.value = target + (offset + slope * dt) * decay;
+        self.velocity = (self.velocity - slope * frequency * dt) * decay;
+        self.value
+    }
+}
+
+/// `current` moved toward `target` by at most `rate * dt`.
+pub fn approach(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    let step = rate * dt.max(0.0);
+    current + (target - current).clamp(-step, step)
+}

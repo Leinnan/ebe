@@ -1,0 +1,851 @@
+//! Mist that fills the air and is lit as the scene is: volumetric fog ([Mist]).
+//!
+//! [Fog] fades what is far into one colour. It knows nothing of where the light is: a
+//! lamp in fog has no glow around it, and no shafts fall between the columns of a hall.
+//! On [Tier::High], [Renderer::render_view] cuts what the camera sees into small cells
+//! (a cell for every eight pixels across and down, 64 deep, the thinner the nearer) and
+//! finds in a compute pass (`scene mist`) how thick the mist is in each and what light it
+//! scatters towards the camera: the sun's where the sun's shadow maps let it through, the
+//! lamps' of its cluster through theirs, and the light from all around, or the light a
+//! volume keeps for the place. A second pass (`scene mist gather`) adds the cells up from
+//! the camera outwards. Everything drawn then reads, for where it is, what the mist
+//! before it adds and how much it lets through; so does the sky.
+//!
+//! Each cell is looked at in one place a frame, another each frame, and joined with what
+//! the frame before found there ([Mist::blend]): the mist follows a light that moves a
+//! few frames late.
+//!
+//! ```ebe
+//! # use core::math3d::Vec3;
+//! let mut light = Lighting::day(Vec3::new(-0.4, -0.7, 0.3));
+//! light.mist = Mist::new(0.04).with_height(0.0, 0.3);
+//! light.mist_boxes.push(MistBox::clearing(Vec3::new(0.0, 2.0, 0.0), Vec3::new(4.0, 2.0, 4.0)));
+//! ```
+//!
+//! Below [Tier::High], and in a view drawn with [SceneSettings::mist] off, there is none:
+//! [Fog] is for every tier.
+
+use core::replace;
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Access, Bind, BindGroup, BindLayout, Buffer, BufferKind, ComputePipeline, ComputePipelineDesc, Encoder, Format, Gpu, LayoutEntry, Sample, Sampler, SamplerDesc, Texture, TextureDesc, TextureKind, TextureView};
+use ebegine::shader::Library;
+use gfx_core::Color;
+
+/// How many [MistBox]es count: the first of [Lighting::mist_boxes].
+pub const MAX_MIST_BOXES: usize = 8;
+
+/// Mist in all of the air ([Lighting::mist]), lit by the scene's lights and shadowed by
+/// what stands in them. Only on [Tier::High].
+#[copy]
+pub struct Mist {
+    /// How thick it is at `base` and below: the part of the light it takes in a unit of
+    /// the way, where that is small. 0 for none.
+    pub density: f32,
+    /// The height it is thickest up to.
+    pub base: f32,
+    /// How fast it thins above `base`: to a third in `1 / falloff` units. 0 for the same
+    /// at every height.
+    pub falloff: f32,
+    /// Its colour: of the light it takes, the part it scatters.
+    pub color: Color,
+    /// How much more of the light it scatters onwards than back, 0 to 0.95: with more, it
+    /// glows around a light that is looked towards, and shows less from behind.
+    pub forward: f32,
+    /// How bright it is, 1 as the lights make it.
+    pub brightness: f32,
+    /// How much of the light from all around lights it, 1 as it is.
+    pub ambient: f32,
+    /// How far from the camera it is drawn, in the world's units. What is further is
+    /// seen through as much mist as what is that far.
+    pub reach: f32,
+    /// How much of what is shown is the frame's own answer, 0 to 1: less is smoother, and
+    /// slower to follow a light that moves. 1 remembers nothing.
+    pub blend: f32,
+}
+
+impl Mist {
+    /// None.
+    pub fn none() -> Mist {
+        Mist { density: 0.0, base: 0.0, falloff: 0.0, color: Color::white(), forward: 0.6, brightness: 1.0, ambient: 1.0, reach: 64.0, blend: 0.1 }
+    }
+
+    /// White mist as thick as `density` at every height.
+    pub fn new(density: f32) -> Mist {
+        Mist { density, ..Mist::none() }
+    }
+
+    /// Thickest up to the height `base`, thinning above it as fast as `falloff` says.
+    pub fn with_height(self, base: f32, falloff: f32) -> Mist {
+        Mist { base, falloff, ..self }
+    }
+
+    /// Of the colour `color`.
+    pub fn with_color(self, color: Color) -> Mist {
+        Mist { color, ..self }
+    }
+
+    /// Drawn as far as `reach` from the camera.
+    pub fn with_reach(self, reach: f32) -> Mist {
+        Mist { reach, ..self }
+    }
+
+    /// Remembering nothing of the frames before: for a picture that is drawn once.
+    pub fn still(self) -> Mist {
+        Mist { blend: 1.0, ..self }
+    }
+}
+
+/// A box of the world with mist of its own in it ([Lighting::mist_boxes]): smoke in a
+/// room, a bank of fog in a hollow. Or one that clears the mist: a house in a foggy
+/// street. The boxes count in order, so a clearing box clears what the ones before it and
+/// [Lighting::mist] put there, and not what comes after it.
+#[copy]
+pub struct MistBox {
+    /// Its middle.
+    pub center: Vec3,
+    /// From its middle to its sides.
+    pub extent: Vec3,
+    /// How thick the mist it adds is, as [Mist::density]. Less than 0 for a box that
+    /// clears.
+    pub density: f32,
+    /// The colour of what it adds.
+    pub color: Color,
+    /// How far in from its sides it comes to its full thickness, in units.
+    pub fade: f32,
+}
+
+impl MistBox {
+    /// White mist as thick as `density` in the box around `center`.
+    pub fn new(center: Vec3, extent: Vec3, density: f32) -> MistBox {
+        MistBox { center, extent, density, color: Color::white(), fade: 0.5 }
+    }
+
+    /// A box without mist in it.
+    pub fn clearing(center: Vec3, extent: Vec3) -> MistBox {
+        MistBox { center, extent, density: -1.0, color: Color::white(), fade: 0.5 }
+    }
+
+    /// Of the colour `color`.
+    pub fn with_color(self, color: Color) -> MistBox {
+        MistBox { color, ..self }
+    }
+
+    /// Coming to its full thickness `fade` units in from its sides.
+    pub fn with_fade(self, fade: f32) -> MistBox {
+        MistBox { fade, ..self }
+    }
+}
+
+// Whether `mist` and `boxes` put anything in the air.
+fn any_mist(mist: &Mist, boxes: [MistBox]) -> bool {
+    if mist.reach <= 0.0 {
+        return false;
+    }
+    if mist.density > 0.0 {
+        return true;
+    }
+    for one in boxes.iter() {
+        if one.density > 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+// how many pixels a cell is across and down, and how many cells deep the mist is
+const MIST_CELL: u32 = 8;
+const MIST_SLICES: u32 = 64;
+// how many numbers the shader's Mist is
+const MIST_NUMBERS: usize = 68 + MAX_MIST_BOXES * 12;
+
+// The size of the cells of a view `width` by `height`: across, down and deep.
+fn mist_cells(width: u32, height: u32) -> (u32, u32, u32) {
+    (((width + MIST_CELL - 1) / MIST_CELL).max(1), ((height + MIST_CELL - 1) / MIST_CELL).max(1), MIST_SLICES)
+}
+
+// What a block of cells is made as: written by compute shaders, read by others.
+fn mist_target(width: u32, height: u32) -> TextureDesc {
+    let (across, down, deep) = mist_cells(width, height);
+    TextureDesc { storage: true, ..TextureDesc::volume(across, down, deep, Format::Rgba16Float) }
+}
+
+// How far from its camera a view's cells go: a cell `s` of the way through them, 0 to 1,
+// is the square of `s` times as far, so the nearer cells are the thinner. What the
+// scene's shaders find a place's cell by.
+fn mist_reach(view: &View, mist: &Mist) -> f32 {
+    mist.reach.min(view.far).max(view.near * 2.0).max(0.001)
+}
+
+// the way a view looks
+fn forward_of(view: &View) -> Vec3 {
+    let m = view.view_from_world;
+    -Vec3::new(m.x_axis.z, m.y_axis.z, m.z_axis.z)
+}
+
+// where a view was a frame ago, and how its cells were spread
+#[copy]
+struct MistBefore {
+    clip_from_world: Mat4,
+    eye: Vec3,
+    forward: Vec3,
+    reach: f32,
+}
+
+// the two bind groups of a view's passes, and what they were made of
+struct MistGroup {
+    ids: [u64; 8],
+    light: BindGroup,
+    gather: BindGroup,
+}
+
+// what is kept for one of a game's views
+struct MistView {
+    index: u32,
+    values: Buffer,
+    groups: Vec<MistGroup>,
+    before: Option<MistBefore>,
+}
+
+// what the mist is lit by: a scene's numbers and lamps, and the renderer's textures
+struct MistLight {
+    // which of the frame's lights it is
+    room: usize,
+    scene: &Buffer,
+    lights: &Buffer,
+    faces: &Buffer,
+    clusters: &Buffer,
+    sun_map: &TextureView,
+    atlas: &TextureView,
+    environment: &TextureView,
+    kept: &TextureView,
+    volumes: &Buffer,
+    tables: &TextureView,
+    shadow_sampler: &Sampler,
+}
+
+// What finds the mist of a view's cells and adds it up.
+struct MistMaker {
+    light_layout: BindLayout,
+    gather_layout: BindLayout,
+    light: ComputePipeline,
+    gather: ComputePipeline,
+    linear: Sampler,
+    views: Vec<MistView>,
+}
+
+impl MistMaker {
+    // its shaders are put together in `library`, which gets the module `mist`
+    fn new(gpu: &Gpu, library: &mut Library) -> Result<MistMaker, Error> {
+        let stage = gpu::COMPUTE;
+        let light_layout = gpu.bind_layout(
+            "mist",
+            [
+                LayoutEntry::uniform(0, stage),
+                LayoutEntry::uniform(1, stage),
+                LayoutEntry::StorageTexture { binding: 2, stages: stage, format: Format::Rgba16Float, kind: TextureKind::D3, access: Access::Write },
+                LayoutEntry::Texture { binding: 3, sampler: 4, stages: stage, kind: TextureKind::D3, shadow: false },
+                LayoutEntry::Texture { binding: 5, sampler: 6, stages: stage, kind: TextureKind::Array, shadow: true },
+                LayoutEntry::TextureOnly { binding: 7, stages: stage, kind: TextureKind::D2, sample: Sample::Depth, multisampled: false },
+                LayoutEntry::storage(8, stage, true),
+                LayoutEntry::storage(9, stage, true),
+                LayoutEntry::storage(10, stage, true),
+                LayoutEntry::TextureOnly { binding: 11, stages: stage, kind: TextureKind::Cube, sample: Sample::Filtered, multisampled: false },
+                LayoutEntry::TextureOnly { binding: 12, stages: stage, kind: TextureKind::D3, sample: Sample::Filtered, multisampled: false },
+                LayoutEntry::storage(13, stage, true),
+                LayoutEntry::TextureOnly { binding: 14, stages: stage, kind: TextureKind::Array, sample: Sample::Filtered, multisampled: false },
+            ]
+                .as_slice(),
+        );
+        let gather_layout = gpu.bind_layout(
+            "mist gathered",
+            [
+                LayoutEntry::uniform(0, stage),
+                LayoutEntry::TextureOnly { binding: 20, stages: stage, kind: TextureKind::D3, sample: Sample::Float, multisampled: false },
+                LayoutEntry::StorageTexture { binding: 21, stages: stage, format: Format::Rgba16Float, kind: TextureKind::D3, access: Access::Write },
+            ]
+                .as_slice(),
+        );
+        if !library.has("mist") {
+            library.add("mist", MIST_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "mist", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let light = match gpu.compute_pipeline(&ComputePipelineDesc { label: "mist", entry: "cs_light", ..ComputePipelineDesc::new(&shader, [&light_layout].as_slice()) }) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let gather = match gpu.compute_pipeline(&ComputePipelineDesc { label: "mist gathered", entry: "cs_gather", ..ComputePipelineDesc::new(&shader, [&gather_layout].as_slice()) }) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        Ok(MistMaker { light_layout, gather_layout, light, gather, linear: gpu.sampler(&SamplerDesc { address: gpu::Address::Clamp, ..SamplerDesc::linear() }), views: Vec::new() })
+    }
+
+    // Finds the mist of the cells of the view number `index`, which is drawn as `view`
+    // has it (depth from 0 to 1, not moved by a part of a pixel), lit by `by`. In two
+    // passes: `name`, which finds what each cell scatters and takes and joins it to what
+    // is remembered, into `history.now`; and `name` with ` gather`, which adds the cells
+    // up from the camera outwards, into `gathered`.
+    fn make(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, index: u32, view: &View, frame: u64, mist: &Mist, boxes: [MistBox], by: &MistLight, history: &History, gathered: &Texture) {
+        let (across, down, deep) = (gathered.width(), gathered.height(), gathered.layers());
+        let reach = mist_reach(view, mist);
+        let (eye, forward) = (view.position, forward_of(view));
+        let mut at = self.views.len();
+        for place in 0..self.views.len() {
+            if self.views[place].index == index {
+                at = place;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            self.views.push(MistView { index, values: gpu.buffer("mist", BufferKind::Uniform, MIST_NUMBERS as u64 * 4), groups: Vec::new(), before: None });
+        }
+        let kept = &mut self.views[at];
+        let before = if history.fresh { None } else { kept.before };
+        let blend = mist.blend.clamp(0.01, 1.0);
+
+        let mut numbers: Vec<f32> = Vec::with_capacity(MIST_NUMBERS);
+        numbers.extend_from_slice(view.clip_from_world.inverse().to_cols_array().as_slice());
+        match before {
+            Some(before) => {
+                numbers.extend_from_slice(before.clip_from_world.to_cols_array().as_slice());
+                numbers.extend_from_slice([eye.x, eye.y, eye.z, view.near, forward.x, forward.y, forward.z, view.far].as_slice());
+                numbers.extend_from_slice([before.eye.x, before.eye.y, before.eye.z, 1.0, before.forward.x, before.forward.y, before.forward.z, 0.0].as_slice());
+            }
+            None => {
+                numbers.extend_from_slice(view.clip_from_world.to_cols_array().as_slice());
+                numbers.extend_from_slice([eye.x, eye.y, eye.z, view.near, forward.x, forward.y, forward.z, view.far].as_slice());
+                numbers.extend_from_slice([eye.x, eye.y, eye.z, 0.0, forward.x, forward.y, forward.z, 0.0].as_slice());
+            }
+        }
+        // each cell is looked at in another place along its depth each frame, 64 frames
+        // over; in its middle where nothing is remembered
+        let turn = (frame % 64) as f32 * 0.618034;
+        numbers.extend_from_slice([across as f32, down as f32, deep as f32, if blend < 1.0 { turn - turn.floor() } else { -1.0 }].as_slice());
+        let count = if boxes.len() < MAX_MIST_BOXES { boxes.len() } else { MAX_MIST_BOXES };
+        numbers.extend_from_slice([reach, 0.0, blend, count as f32].as_slice());
+        numbers.extend_from_slice([mist.density.max(0.0), mist.base, mist.falloff.max(0.0), mist.forward.clamp(-0.95, 0.95)].as_slice());
+        let color = mist.color.linear();
+        numbers.extend_from_slice([color.x, color.y, color.z, mist.ambient.max(0.0)].as_slice());
+        match before {
+            Some(before) => numbers.extend_from_slice([mist.brightness.max(0.0), 0.0, before.reach, 0.0].as_slice()),
+            None => numbers.extend_from_slice([mist.brightness.max(0.0), 0.0, reach, 0.0].as_slice()),
+        }
+        for place in 0..MAX_MIST_BOXES {
+            if place < count {
+                let one = boxes[place];
+                let color = one.color.linear();
+                numbers.extend_from_slice([one.center.x, one.center.y, one.center.z, one.fade.max(0.0001)].as_slice());
+                numbers.extend_from_slice([one.extent.x.abs(), one.extent.y.abs(), one.extent.z.abs(), one.density].as_slice());
+                numbers.extend_from_slice([color.x, color.y, color.z, 0.0].as_slice());
+            } else {
+                numbers.extend_from_slice([0.0f32; 12].as_slice());
+            }
+        }
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of(numbers.as_slice()));
+        kept.before = Some(MistBefore { clip_from_world: view.clip_from_world, eye, forward, reach });
+
+        let ids = [history.now.view().id(), history.before.view().id(), gathered.view().id(), by.sun_map.id(), by.atlas.id(), by.environment.id(), by.kept.id(), by.room as u64];
+        let mut place = kept.groups.len();
+        for one in 0..kept.groups.len() {
+            let has = &kept.groups[one].ids;
+            let mut same = true;
+            for i in 0..8 {
+                if has[i] != ids[i] {
+                    same = false;
+                }
+            }
+            if same {
+                place = one;
+                break;
+            }
+        }
+        if place == kept.groups.len() {
+            // two a light of the view, since what is remembered is one of two textures
+            // taking turns; more than a few are of targets that are gone
+            if kept.groups.len() >= 4 {
+                let _ = kept.groups.remove(0);
+            }
+            let light = gpu.bind_group(
+                "mist",
+                &self.light_layout,
+                [
+                    Bind::uniform(0, &kept.values),
+                    Bind::uniform(1, by.scene),
+                    Bind::view(2, history.now.view()),
+                    Bind::texture(3, history.before.view(), 4, &self.linear),
+                    Bind::texture(5, by.sun_map, 6, by.shadow_sampler),
+                    Bind::view(7, by.atlas),
+                    Bind::storage(8, by.lights),
+                    Bind::storage(9, by.faces),
+                    Bind::storage(10, by.clusters),
+                    Bind::view(11, by.environment),
+                    Bind::view(12, by.kept),
+                    Bind::storage(13, by.volumes),
+                    Bind::view(14, by.tables),
+                ]
+                    .as_slice(),
+            );
+            let gather = gpu.bind_group("mist gathered", &self.gather_layout, [Bind::uniform(0, &kept.values), Bind::view(20, history.now.view()), Bind::view(21, gathered.view())].as_slice());
+            kept.groups.push(MistGroup { ids, light, gather });
+            place = kept.groups.len() - 1;
+        }
+        {
+            let mut pass = graph.compute_pass(encoder, name);
+            pass.pipeline(&self.light);
+            pass.bind(0, &kept.groups[place].light);
+            pass.dispatch((across + 3) / 4, (down + 3) / 4, (deep + 3) / 4);
+            pass.end();
+        }
+        {
+            let mut pass = graph.compute_pass(encoder, format("{} gather", name).as_str());
+            pass.pipeline(&self.gather);
+            pass.bind(0, &kept.groups[place].gather);
+            pass.dispatch((across + 7) / 8, (down + 7) / 8, 1);
+            pass.end();
+        }
+    }
+}
+
+impl Renderer {
+    // Finds the mist that `view` sees, the view number `index` as it is drawn without
+    // being moved by a part of a pixel, lit as the light set last has it: in the passes
+    // `name` and `name` with ` gather`, into `gathered`.
+    fn find_mist(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, index: u32, view: &View, lighting: &Lighting, history: &History, gathered: &Texture) {
+        if self.lit == 0 {
+            return;
+        }
+        let mut maker = match replace(&mut self.mister, None) {
+            Some(maker) => maker,
+            None => return,
+        };
+        {
+            let room = &self.scenes[self.lit - 1];
+            let environment = match &self.environment {
+                Some(environment) => environment.texture().view(),
+                None => self.no_environment.view(),
+            };
+            let volumes = match (&self.irradiance, &self.no_volumes, &self.no_volume_values) {
+                (Some(set), _, _) => Some((set.light.view(), &set.values)),
+                (None, Some(light), Some(values)) => Some((light.view(), values)),
+                _ => None,
+            };
+            match (volumes, &self.tables) {
+                (Some((kept, values)), Some(tables)) => {
+                    let by = MistLight {
+                        room: self.lit - 1,
+                        scene: &room.buffer,
+                        lights: &room.more[0],
+                        faces: &room.more[1],
+                        clusters: &room.more[2],
+                        sun_map: self.sun_map.view(),
+                        atlas: self.atlas.view(),
+                        environment,
+                        kept,
+                        volumes: values,
+                        tables: tables.view(),
+                        shadow_sampler: &self.shadow_sampler,
+                    };
+                    maker.make(gpu, encoder, graph, name, index, view, self.frame, &lighting.mist, lighting.mist_boxes.as_slice(), &by, history, gathered);
+                }
+                _ => {}
+            }
+        }
+        self.mister = Some(maker);
+    }
+}
+
+/// The module `mist`: what the mist in each cell of a view scatters towards its camera
+/// and takes of the light that passes (`cs_light`), and the cells added up from the
+/// camera outwards (`cs_gather`), after Hillaire's "Physically Based and Unified
+/// Volumetric Rendering in Frostbite" (2015). It reads a scene's numbers, lamps and shadow
+/// maps as the module `scene` has them where lights are sorted into clusters.
+pub const MIST_WGSL: str = "
+// A box with mist of its own, or one that clears it.
+struct MistBox {
+    // its middle; w is how far in from its sides it comes to its full thickness
+    center: vec4f,
+    // from its middle to its sides; w is how thick, less than 0 for one that clears
+    extent: vec4f,
+    color: vec4f,
+}
+
+struct Mist {
+    // from the view's clip space, depth from 0 to 1, to the world
+    world_from_clip: mat4x4f,
+    // from the world to the view's clip space a frame ago
+    clip_before: mat4x4f,
+    // where the camera is; w is how far its near plane is
+    eye: vec4f,
+    // the way it looks; w is how far its far plane is
+    forward: vec4f,
+    // the same a frame ago; the first's w is 1 where something is remembered
+    eye_before: vec4f,
+    forward_before: vec4f,
+    // how many cells there are across, down and deep; w is what moves the place a cell is
+    // looked at in this frame, less than 0 for its middle
+    grid: vec4f,
+    // how far from the camera the cells go (x), how much of the frame's own answer is
+    // kept (z), and how many boxes there are (w)
+    span: vec4f,
+    // how thick the mist is (x) up to the height (y), how fast it thins above (z), and
+    // how much more it scatters onwards than back (w)
+    medium: vec4f,
+    // its colour; w is how much of the light from all around lights it
+    color: vec4f,
+    // how bright it is (x); and how far the cells went a frame ago (z)
+    more: vec4f,
+    boxes: array<MistBox, 8>,
+}
+
+// The lamps and the scene, as the module `scene` has them.
+struct PointLight {
+    position: vec4f,
+    color: vec4f,
+}
+struct Light {
+    position: vec4f,
+    color: vec4f,
+    direction: vec4f,
+    cone: vec4f,
+}
+struct Scene {
+    ambient: vec4f,
+    sky_zenith: vec4f,
+    sky_horizon: vec4f,
+    sky_ground: vec4f,
+    sun_direction: vec4f,
+    sun_color: vec4f,
+    cascade_splits: vec4f,
+    cascade_texels: vec4f,
+    cascades: array<mat4x4f, 4>,
+    sun_shadow: vec4f,
+    point_shadow: vec4f,
+    fog_color: vec4f,
+    fog: vec4f,
+    more: vec4f,
+    sh: array<vec4f, 9>,
+    lights: array<PointLight, 16>,
+    cluster_from_world: mat4x4f,
+    cluster_eye: vec4f,
+    cluster_forward: vec4f,
+    cluster_grid: vec4f,
+    atlas: vec4f,
+    soft: vec4f,
+    screen: vec4f,
+}
+struct ShadowFace {
+    clip_from_world: mat4x4f,
+    rect: vec4f,
+}
+struct Volume {
+    center: vec4f,
+    extent: vec4f,
+    counts: vec4f,
+    more: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> mist: Mist;
+@group(0) @binding(1) var<uniform> scene: Scene;
+// what each cell scatters towards the camera in a unit of the way, and in alpha what it
+// takes of the light that passes
+@group(0) @binding(2) var lit: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(3) var lit_before: texture_3d<f32>;
+@group(0) @binding(4) var lit_sampler: sampler;
+@group(0) @binding(5) var sun_shadow_map: texture_depth_2d_array;
+@group(0) @binding(6) var shadow_sampler: sampler_comparison;
+@group(0) @binding(7) var shadow_atlas: texture_depth_2d;
+@group(0) @binding(8) var<storage, read> lights: array<Light>;
+@group(0) @binding(9) var<storage, read> shadow_faces: array<ShadowFace>;
+@group(0) @binding(10) var<storage, read> clusters: array<u32>;
+@group(0) @binding(11) var environment_map: texture_cube<f32>;
+@group(0) @binding(12) var volume_light: texture_3d<f32>;
+@group(0) @binding(13) var<storage, read> volumes: array<Volume>;
+// from its fourth layer on, the pictures spots shine through
+@group(0) @binding(14) var tables: texture_2d_array<f32>;
+// for the pass that adds the cells up: what the first left, and where the sums go
+@group(0) @binding(20) var lit_now: texture_3d<f32>;
+@group(0) @binding(21) var gathered: texture_storage_3d<rgba16float, write>;
+
+// Where the point is that lies `depth` in front of the camera at `uv` of its picture.
+fn place_at(uv: vec2f, depth: f32) -> vec3f {
+    let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let a = mist.world_from_clip * vec4f(ndc, 0.0, 1.0);
+    let b = mist.world_from_clip * vec4f(ndc, 1.0, 1.0);
+    let near = a.xyz / a.w;
+    let far = b.xyz / b.w;
+    return near + (far - near) * ((depth - mist.eye.w) / (mist.forward.w - mist.eye.w));
+}
+
+// How far in front of the camera the mist is `s` of the way through its cells, 0 to 1:
+// the nearer cells are the thinner.
+fn depth_of(s: f32) -> f32 {
+    return mist.span.x * s * s;
+}
+
+// What the mist at `p` scatters of the light that reaches it, in a unit of the way, and
+// in alpha what it takes.
+fn medium_at(p: vec3f) -> vec4f {
+    let thick = mist.medium.x * exp(-max(p.y - mist.medium.y, 0.0) * mist.medium.z);
+    var sum = vec4f(mist.color.rgb * thick, thick);
+    let count = i32(mist.span.w);
+    for (var i = 0; i < count; i++) {
+        let one = mist.boxes[i];
+        let inside = one.extent.xyz - abs(p - one.center.xyz);
+        let least = min(inside.x, min(inside.y, inside.z));
+        if (least <= 0.0) {
+            continue;
+        }
+        let much = clamp(least / one.center.w, 0.0, 1.0);
+        if (one.extent.w < 0.0) {
+            sum *= 1.0 - much;
+        } else {
+            sum += vec4f(one.color.rgb, 1.0) * (one.extent.w * much);
+        }
+    }
+    return sum;
+}
+
+// How much more or less than evenly to every side light is scattered at the cosine `c`
+// from the way it was going (Henyey and Greenstein).
+fn phase(c: f32) -> f32 {
+    let g = mist.medium.w;
+    let d = max(1.0 + g * g - 2.0 * g * c, 0.0001);
+    return (1.0 - g * g) / (d * sqrt(d));
+}
+
+// How much of the sun reaches `p`, which is `depth` in front of the camera.
+fn sun_reaches(p: vec3f, depth: f32) -> f32 {
+    let count = i32(scene.sun_direction.w);
+    if (count == 0) {
+        return 1.0;
+    }
+    var c = count;
+    for (var i = 0; i < count; i++) {
+        if (depth <= scene.cascade_splits[i]) {
+            c = i;
+            break;
+        }
+    }
+    if (c >= count) {
+        return 1.0;
+    }
+    let lp = scene.cascades[c] * vec4f(p, 1.0);
+    let ndc = lp.xyz / lp.w;
+    if (ndc.z > 1.0) {
+        return 1.0;
+    }
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let reaches = textureSampleCompareLevel(sun_shadow_map, shadow_sampler, uv, c, ndc.z);
+    let last = scene.cascade_splits[count - 1];
+    return mix(reaches, 1.0, clamp((depth - last * 0.9) / (last * 0.1), 0.0, 1.0));
+}
+
+// What the picture a spot shines through lets out towards `l`, the way to the spot.
+fn cookie_of(lamp: Light, l: vec3f) -> vec3f {
+    let along = lamp.direction.xyz;
+    var up = vec3f(0.0, 1.0, 0.0);
+    if (abs(along.y) > 0.99) {
+        up = vec3f(0.0, 0.0, 1.0);
+    }
+    let right = normalize(cross(along, up));
+    let above = cross(right, along);
+    let ahead = max(dot(-l, along), 0.0001);
+    let at = vec2f(dot(-l, right), -dot(-l, above)) * (lamp.cone.w / ahead);
+    return textureSampleLevel(tables, lit_sampler, at * 0.5 + vec2f(0.5), i32(lamp.cone.z) + 2, 0.0).rgb;
+}
+
+// How much of a lamp reaches `p`: read from the one of its shadow maps that looks there.
+fn lamp_reaches(lamp: Light, p: vec3f) -> f32 {
+    var face = i32(lamp.color.w);
+    if (face < 0) {
+        return 1.0;
+    }
+    let d = p - lamp.position.xyz;
+    if (lamp.direction.w < 0.5) {
+        let a = abs(d);
+        if (a.x >= a.y && a.x >= a.z) {
+            face += select(1, 0, d.x > 0.0);
+        } else if (a.y >= a.z) {
+            face += select(3, 2, d.y > 0.0);
+        } else {
+            face += select(5, 4, d.z > 0.0);
+        }
+    }
+    let map = shadow_faces[face];
+    let clip = map.clip_from_world * vec4f(p, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    if (ndc.z > 1.0) {
+        return 1.0;
+    }
+    let lo = map.rect.xy + vec2f(scene.atlas.x * 0.5);
+    let hi = map.rect.xy + vec2f(map.rect.z - scene.atlas.x * 0.5);
+    let uv = map.rect.xy + vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * map.rect.z;
+    return textureSampleCompareLevel(shadow_atlas, shadow_sampler, clamp(uv, lo, hi), ndc.z);
+}
+
+// Which cluster of lamps the point `p` of the world is in: where its two words are.
+fn cluster_at(p: vec3f) -> u32 {
+    let clip = scene.cluster_from_world * vec4f(p, 1.0);
+    let w = max(clip.w, 0.0001);
+    let grid = scene.cluster_grid.xyz;
+    let x = clamp((clip.x / w * 0.5 + 0.5) * grid.x, 0.0, grid.x - 1.0);
+    let y = clamp((0.5 - clip.y / w * 0.5) * grid.y, 0.0, grid.y - 1.0);
+    let near = scene.cluster_eye.w;
+    let distance = max(dot(p - scene.cluster_eye.xyz, scene.cluster_forward.xyz), near);
+    let slice = clamp(log(distance / near) * scene.cluster_forward.w, 0.0, grid.z - 1.0);
+    return ((u32(slice) * u32(grid.y) + u32(y)) * u32(grid.x) + u32(x)) * 2u;
+}
+
+// The light that comes to `p` from all around, evened out over every side: what the
+// volumes around it keep, and where there are none the scene's own, its sky's and its
+// environment's.
+fn light_around(p: vec3f) -> vec3f {
+    var around = scene.ambient.rgb;
+    if (scene.ambient.w > 0.0) {
+        around += (scene.sky_zenith.rgb + scene.sky_horizon.rgb * 2.0 + scene.sky_ground.rgb) * (0.25 * scene.ambient.w);
+    }
+    if (scene.more.z > 0.0) {
+        var soft = scene.sh[0].rgb * 0.282095;
+        if (scene.sh[0].w > 0.5) {
+            let level = scene.sh[0].w - 1.0;
+            soft = (textureSampleLevel(environment_map, lit_sampler, vec3f(0.0, 1.0, 0.0), level).rgb + textureSampleLevel(environment_map, lit_sampler, vec3f(0.0, -1.0, 0.0), level).rgb) * 0.5;
+        }
+        around += max(soft, vec3f(0.0)) * scene.more.z;
+    }
+    var kept = vec4f(0.0);
+    let count = arrayLength(&volumes);
+    let size = vec3f(textureDimensions(volume_light));
+    for (var i = 0u; i < count; i++) {
+        let volume = volumes[i];
+        let outside = abs(p - volume.center.xyz) - volume.extent.xyz;
+        let beyond = max(max(outside.x, max(outside.y, outside.z)), 0.0);
+        if (beyond >= volume.center.w) {
+            continue;
+        }
+        let from_corner = (p - volume.center.xyz + volume.extent.xyz) / (2.0 * volume.extent.xyz);
+        let at = clamp(from_corner * volume.counts.xyz, vec3f(0.5), volume.counts.xyz - vec3f(0.5));
+        let u = at.x / size.x;
+        let w = (at.z + volume.counts.w) / size.z;
+        let red = textureSampleLevel(volume_light, lit_sampler, vec3f(u, at.y / size.y, w), 0.0).x;
+        let green = textureSampleLevel(volume_light, lit_sampler, vec3f(u, (at.y + volume.counts.y) / size.y, w), 0.0).x;
+        let blue = textureSampleLevel(volume_light, lit_sampler, vec3f(u, (at.y + 2.0 * volume.counts.y) / size.y, w), 0.0).x;
+        kept += vec4f(red, green, blue, 1.0) * (1.0 - beyond / volume.center.w);
+    }
+    if (kept.a > 1.0) {
+        kept = kept / kept.a;
+    }
+    return around * (1.0 - kept.a) + max(kept.rgb, vec3f(0.0));
+}
+
+@compute @workgroup_size(4, 4, 4) fn cs_light(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec3u(mist.grid.xyz);
+    if (id.x >= size.x || id.y >= size.y || id.z >= size.z) {
+        return;
+    }
+    let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(size.xy);
+    // a place along the cell's depth that differs from cell to cell and frame to frame
+    var along = 0.5;
+    if (mist.grid.w >= 0.0) {
+        let cell = vec2f(id.xy) + vec2f(f32(id.z) * 7.0, f32(id.z) * 3.0);
+        along = fract(fract(52.9829189 * fract(dot(cell, vec2f(0.06711056, 0.00583715)))) + mist.grid.w);
+    }
+    let depth = depth_of((f32(id.z) + along) / f32(size.z));
+    let p = place_at(uv, depth);
+    let medium = medium_at(p);
+    var light = vec3f(0.0);
+    if (medium.a > 0.0) {
+        // the way from the cell to the camera
+        let v = normalize(place_at(uv, mist.eye.w) - place_at(uv, mist.forward.w));
+        light = light_around(p) * mist.color.a;
+        // a light that gives a surface facing it the light `c` gives the mist a quarter
+        // of `c` to send on, evenly to every side
+        if (dot(scene.sun_color.rgb, scene.sun_color.rgb) > 0.0) {
+            light += scene.sun_color.rgb * (0.25 * phase(dot(-scene.sun_direction.xyz, v)) * sun_reaches(p, depth));
+        }
+        let cluster = cluster_at(p);
+        let first = clusters[cluster];
+        let lamps = clusters[cluster + 1u];
+        for (var i = 0u; i < lamps; i += 1u) {
+            let lamp = lights[clusters[first + i]];
+            let to_lamp = lamp.position.xyz - p;
+            let far = length(to_lamp);
+            if (far > lamp.position.w) {
+                continue;
+            }
+            let l = to_lamp / max(far, 0.0001);
+            let window = clamp(1.0 - pow(far / lamp.position.w, 4.0), 0.0, 1.0);
+            var falloff = window * window / (far * far + 1.0);
+            var through = vec3f(1.0);
+            if (lamp.direction.w > 1.5) {
+                // a rectangle that glows: to the mist, a point as bright as all of it
+                let facing = cross(lamp.direction.xyz, lamp.cone.xyz);
+                var towards = dot(facing, -l);
+                if (lamp.cone.w > 0.5) {
+                    towards = abs(towards);
+                }
+                falloff = window * window * max(towards, 0.0) * 4.0 / (3.14159265 * (far * far + 4.0 * length(facing)));
+            } else if (lamp.direction.w > 0.5) {
+                let t = clamp(dot(-l, lamp.direction.xyz) * lamp.cone.x + lamp.cone.y, 0.0, 1.0);
+                falloff *= t * t;
+                if (lamp.cone.z > 0.5 && falloff > 0.0) {
+                    through = cookie_of(lamp, l);
+                }
+            }
+            if (falloff <= 0.0) {
+                continue;
+            }
+            light += lamp.color.rgb * through * (falloff * 0.25 * phase(dot(-l, v)) * lamp_reaches(lamp, p));
+        }
+    }
+    var found = vec4f(medium.rgb * light * mist.more.x, medium.a);
+    if (mist.eye_before.w > 0.5 && mist.span.z < 1.0) {
+        // what the frame before found where the middle of the cell was then
+        let middle = place_at(uv, depth_of((f32(id.z) + 0.5) / f32(size.z)));
+        let clip = mist.clip_before * vec4f(middle, 1.0);
+        let deep = dot(middle - mist.eye_before.xyz, mist.forward_before.xyz);
+        if (clip.w > 0.0 && deep > 0.0) {
+            let at = clip.xy / clip.w * vec2f(0.5, -0.5) + vec2f(0.5);
+            let s = sqrt(deep / mist.more.z);
+            if (at.x >= 0.0 && at.x <= 1.0 && at.y >= 0.0 && at.y <= 1.0 && s <= 1.0) {
+                let edge = vec3f(0.5) / vec3f(size);
+                let was = textureSampleLevel(lit_before, lit_sampler, clamp(vec3f(at, s), edge, vec3f(1.0) - edge), 0.0);
+                found = mix(max(was, vec4f(0.0)), found, mist.span.z);
+            }
+        }
+    }
+    textureStore(lit, vec3i(id), found);
+}
+
+// Each cell becomes what all the mist from the camera to its far side adds to what is
+// seen through it, and in alpha how much of that it lets through.
+@compute @workgroup_size(8, 8, 1) fn cs_gather(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec3u(mist.grid.xyz);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    let uv = (vec2f(id.xy) + vec2f(0.5)) / vec2f(size.xy);
+    // how much longer the way through a cell is here than straight ahead
+    let slant = length(place_at(uv, mist.forward.w) - place_at(uv, mist.eye.w)) / (mist.forward.w - mist.eye.w);
+    var light = vec3f(0.0);
+    var through = 1.0;
+    var nearer = 0.0;
+    for (var k = 0u; k < size.z; k += 1u) {
+        let cell = textureLoad(lit_now, vec3i(vec2i(id.xy), i32(k)), 0);
+        let further = depth_of(f32(k + 1u) / f32(size.z));
+        let thick = max(cell.a, 0.000001);
+        let left = exp(-thick * (further - nearer) * slant);
+        light += cell.rgb * (through * (1.0 - left) / thick);
+        through *= left;
+        textureStore(gathered, vec3i(vec2i(id.xy), i32(k)), vec4f(light, through));
+        nearer = further;
+    }
+}
+";

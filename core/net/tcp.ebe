@@ -6,28 +6,40 @@ use core::time::{Duration, Instant};
 
 /// Bind a socket of `kind` to the first of `addresses` that takes it.
 fn bound(addresses: Vec<SocketAddr>, what: str, kind: i32) -> Result<Socket, Error> {
+    bound_with(addresses, what, kind, false)
+}
+
+/// Bind a socket of `kind` to the first of `addresses` that takes it, letting other sockets
+/// share the port when `shared`.
+fn bound_with(addresses: Vec<SocketAddr>, what: str, kind: i32, shared: bool) -> Result<Socket, Error> {
     first_working(addresses, what, |address| {
-            let family = address.family();
-            let socket = Socket::new(family, kind)?;
-            if kind == STREAM && REUSE_LISTENER_ADDRESS {
-                // a server that is started again right away gets its port back
-                socket.set_flag(SOL_SOCKET, SO_REUSEADDR, true)?;
-            }
-            if family == AF_INET6 && address.ip().is_unspecified() {
-                // `::` takes IPv4 connections too
-                let _ = socket.set_flag(IPPROTO_IPV6, IPV6_V6ONLY, false);
-            }
-            let mut raw = address.to_raw(family);
-            match socket.bind(&mut raw) {
-                Ok(_) => Ok(socket),
-                Err(e) => Err(Error { kind: e.kind, code: e.code, detail: format("{}", address) }),
-            }
-        })
+        let family = address.family();
+        let socket = Socket::new(family, kind)?;
+        if shared {
+            share_port(&socket)?;
+        } else if kind == STREAM && REUSE_LISTENER_ADDRESS {
+            // a server that is started again right away gets its port back
+            socket.set_flag(SOL_SOCKET, SO_REUSEADDR, true)?;
+        }
+        if family == AF_INET6 && address.ip().is_unspecified() {
+            // `::` takes IPv4 connections too
+            let _ = socket.set_flag(IPPROTO_IPV6, IPV6_V6ONLY, false);
+        }
+        let mut raw = address.to_raw(family);
+        match socket.bind(&mut raw) {
+            Ok(_) => Ok(socket),
+            Err(e) => Err(Error { kind: e.kind, code: e.code, detail: format("{}", address) }),
+        }
+    })
 }
 
 /// A socket that waits for TCP connections on a port.
 ///
-/// ```
+/// ```no_run
+/// use core::net::{TcpListener, TcpStream};
+/// use core::thread;
+///
+/// # fn serve(connection: TcpStream) {}
 /// let listener = TcpListener::bind("127.0.0.1", 8080)?;
 /// loop {
 ///     let connection = listener.accept()?;
@@ -137,12 +149,12 @@ impl TcpStream {
         let deadline = Instant::now() + limit;
         let what = format("{}:{}", host, port);
         first_working(resolve(host, port)?, what.as_str(), |address| {
-                let left = deadline.remaining();
-                if left.is_zero() {
-                    return Err(Error::new(ErrorKind::TimedOut, ""));
-                }
-                TcpStream::connect_addr_timeout(address, left)
-            })
+            let left = deadline.remaining();
+            if left.is_zero() {
+                return Err(Error::new(ErrorKind::TimedOut, ""));
+            }
+            TcpStream::connect_addr_timeout(address, left)
+        })
     }
 
     /// Connect to an address.

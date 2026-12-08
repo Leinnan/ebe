@@ -1,0 +1,419 @@
+// The small sizes, sides and spaces the algorithms pass about, and `Option<f32>` arithmetic
+// as taffy does it (a missing value is left alone, or wins, as each says).
+
+/// A width and a height.
+#[copy]
+#[reflect]
+pub struct Size {
+    /// Its width, in units of the layout.
+    pub width: f32,
+    /// Its height, in units of the layout.
+    pub height: f32,
+}
+
+impl Size {
+    /// `width` by `height`.
+    pub fn new(width: f32, height: f32) -> Size {
+        Size { width, height }
+    }
+
+    /// Nothing either way.
+    pub fn zero() -> Size {
+        Size { width: 0.0, height: 0.0 }
+    }
+
+    fn main(self, row: bool) -> f32 {
+        if row { self.width } else { self.height }
+    }
+
+    fn cross(self, row: bool) -> f32 {
+        if row { self.height } else { self.width }
+    }
+
+    fn set_main(&mut self, row: bool, v: f32) {
+        if row {
+            self.width = v;
+        } else {
+            self.height = v;
+        }
+    }
+
+    fn set_cross(&mut self, row: bool, v: f32) {
+        if row {
+            self.height = v;
+        } else {
+            self.width = v;
+        }
+    }
+}
+
+/// How much room there is on one axis: so many units, or as little or as much as the content
+/// asks for.
+#[copy]
+pub enum Space {
+    /// So many units.
+    Definite(f32),
+    /// As little as the content can take: its longest word, its widest child.
+    MinContent,
+    /// As much as the content asks for, without wrapping.
+    MaxContent,
+}
+
+impl Space {
+    /// The units, for `Definite`; `None` for the content's sizes.
+    pub fn option(self) -> Option<f32> {
+        match self {
+            Space::Definite(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn is_definite(self) -> bool {
+        match self {
+            Space::Definite(_) => true,
+            _ => false,
+        }
+    }
+
+    fn sub(self, v: f32) -> Space {
+        match self {
+            Space::Definite(s) => Space::Definite(s - v),
+            other => other,
+        }
+    }
+
+    fn set(self, v: Option<f32>) -> Space {
+        match v {
+            Some(s) => Space::Definite(s),
+            None => self,
+        }
+    }
+
+    fn clamp(self, lo: Option<f32>, hi: Option<f32>) -> Space {
+        match self {
+            Space::Definite(s) => Space::Definite(clampf(s, lo, hi)),
+            other => other,
+        }
+    }
+
+    fn max_value(self, v: f32) -> Space {
+        match self {
+            Space::Definite(s) => Space::Definite(s.max(v)),
+            other => other,
+        }
+    }
+}
+
+impl Eq for Space {
+    fn eq(&self, other: &Space) -> bool {
+        match (*self, *other) {
+            (Space::Definite(a), Space::Definite(b)) => a == b,
+            (Space::MinContent, Space::MinContent) => true,
+            (Space::MaxContent, Space::MaxContent) => true,
+            _ => false,
+        }
+    }
+}
+
+#[copy]
+struct SpaceSize {
+    width: Space,
+    height: Space,
+}
+
+impl SpaceSize {
+    fn max_content() -> SpaceSize {
+        SpaceSize { width: Space::MaxContent, height: Space::MaxContent }
+    }
+
+    fn min_content() -> SpaceSize {
+        SpaceSize { width: Space::MinContent, height: Space::MinContent }
+    }
+
+    fn main(self, row: bool) -> Space {
+        if row { self.width } else { self.height }
+    }
+
+    fn cross(self, row: bool) -> Space {
+        if row { self.height } else { self.width }
+    }
+
+    fn with_main(self, row: bool, v: Space) -> SpaceSize {
+        if row { SpaceSize { width: v, height: self.height } } else { SpaceSize { width: self.width, height: v } }
+    }
+
+    fn with_cross(self, row: bool, v: Space) -> SpaceSize {
+        if row { SpaceSize { width: self.width, height: v } } else { SpaceSize { width: v, height: self.height } }
+    }
+}
+
+#[copy]
+struct OSize {
+    width: Option<f32>,
+    height: Option<f32>,
+}
+
+impl OSize {
+    fn none() -> OSize {
+        OSize { width: None, height: None }
+    }
+
+    fn some(s: Size) -> OSize {
+        OSize { width: Some(s.width), height: Some(s.height) }
+    }
+
+    fn from_cross(row: bool, v: Option<f32>) -> OSize {
+        if row { OSize { width: None, height: v } } else { OSize { width: v, height: None } }
+    }
+
+    fn main(self, row: bool) -> Option<f32> {
+        if row { self.width } else { self.height }
+    }
+
+    fn cross(self, row: bool) -> Option<f32> {
+        if row { self.height } else { self.width }
+    }
+
+    fn set_main(&mut self, row: bool, v: Option<f32>) {
+        if row {
+            self.width = v;
+        } else {
+            self.height = v;
+        }
+    }
+
+    fn set_cross(&mut self, row: bool, v: Option<f32>) {
+        if row {
+            self.height = v;
+        } else {
+            self.width = v;
+        }
+    }
+
+    fn with_main(self, row: bool, v: Option<f32>) -> OSize {
+        let mut out = self;
+        out.set_main(row, v);
+        out
+    }
+
+    fn or(self, other: OSize) -> OSize {
+        OSize { width: or(self.width, other.width), height: or(self.height, other.height) }
+    }
+
+    fn sub(self, s: Size) -> OSize {
+        OSize { width: osub(self.width, s.width), height: osub(self.height, s.height) }
+    }
+
+    fn clamp(self, lo: OSize, hi: OSize) -> OSize {
+        OSize { width: oclamp(self.width, lo.width, hi.width), height: oclamp(self.height, lo.height, hi.height) }
+    }
+
+    fn max_size(self, s: Size) -> OSize {
+        OSize { width: omax(self.width, Some(s.width)), height: omax(self.height, Some(s.height)) }
+    }
+
+    // The side left out from the other through the ratio of width to height.
+    fn with_aspect(self, ratio: Option<f32>) -> OSize {
+        match ratio {
+            Some(r) => match (self.width, self.height) {
+                (Some(w), None) => OSize { width: Some(w), height: Some(w / r) },
+                (None, Some(h)) => OSize { width: Some(h * r), height: Some(h) },
+                _ => self,
+            },
+            None => self,
+        }
+    }
+}
+
+#[copy]
+struct Definite {
+    width: bool,
+    height: bool,
+}
+
+impl Definite {
+    fn both() -> Definite {
+        Definite { width: true, height: true }
+    }
+}
+
+/// Widths of the four sides of a box, resolved.
+#[copy]
+#[reflect]
+pub struct Sides {
+    /// The left side's width.
+    pub left: f32,
+    /// The right side's width.
+    pub right: f32,
+    /// The top side's width.
+    pub top: f32,
+    /// The bottom side's width.
+    pub bottom: f32,
+}
+
+impl Sides {
+    /// Every side 0.
+    pub fn zero() -> Sides {
+        Sides { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+    }
+
+    /// The left and right sides together.
+    pub fn horizontal(self) -> f32 {
+        self.left + self.right
+    }
+
+    /// The top and bottom sides together.
+    pub fn vertical(self) -> f32 {
+        self.top + self.bottom
+    }
+
+    fn add(self, o: Sides) -> Sides {
+        Sides { left: self.left + o.left, right: self.right + o.right, top: self.top + o.top, bottom: self.bottom + o.bottom }
+    }
+
+    fn main_start(self, row: bool) -> f32 {
+        if row { self.left } else { self.top }
+    }
+
+    fn main_end(self, row: bool) -> f32 {
+        if row { self.right } else { self.bottom }
+    }
+
+    fn cross_start(self, row: bool) -> f32 {
+        if row { self.top } else { self.left }
+    }
+
+    fn cross_end(self, row: bool) -> f32 {
+        if row { self.bottom } else { self.right }
+    }
+
+    fn main_sum(self, row: bool) -> f32 {
+        if row { self.horizontal() } else { self.vertical() }
+    }
+
+    fn cross_sum(self, row: bool) -> f32 {
+        if row { self.vertical() } else { self.horizontal() }
+    }
+}
+
+#[copy]
+struct OSides {
+    left: Option<f32>,
+    right: Option<f32>,
+    top: Option<f32>,
+    bottom: Option<f32>,
+}
+
+impl OSides {
+    fn main_start(self, row: bool) -> Option<f32> {
+        if row { self.left } else { self.top }
+    }
+
+    fn main_end(self, row: bool) -> Option<f32> {
+        if row { self.right } else { self.bottom }
+    }
+
+    fn cross_start(self, row: bool) -> Option<f32> {
+        if row { self.top } else { self.left }
+    }
+
+    fn cross_end(self, row: bool) -> Option<f32> {
+        if row { self.bottom } else { self.right }
+    }
+}
+
+#[copy]
+struct AutoSides {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl AutoSides {
+    fn main_start(self, row: bool) -> bool {
+        if row { self.left } else { self.top }
+    }
+
+    fn main_end(self, row: bool) -> bool {
+        if row { self.right } else { self.bottom }
+    }
+
+    fn cross_start(self, row: bool) -> bool {
+        if row { self.top } else { self.left }
+    }
+
+    fn cross_end(self, row: bool) -> bool {
+        if row { self.bottom } else { self.right }
+    }
+}
+
+fn or(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match a {
+        Some(_) => a,
+        None => b,
+    }
+}
+
+fn omin(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => a,
+    }
+}
+
+fn omax(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        _ => a,
+    }
+}
+
+fn oclamp(v: Option<f32>, lo: Option<f32>, hi: Option<f32>) -> Option<f32> {
+    match v {
+        Some(x) => Some(clampf(x, lo, hi)),
+        None => None,
+    }
+}
+
+fn oadd(a: Option<f32>, b: f32) -> Option<f32> {
+    match a {
+        Some(x) => Some(x + b),
+        None => None,
+    }
+}
+
+fn osub(a: Option<f32>, b: f32) -> Option<f32> {
+    match a {
+        Some(x) => Some(x - b),
+        None => None,
+    }
+}
+
+// `v` no more than `hi`, then no less than `lo`.
+fn clampf(v: f32, lo: Option<f32>, hi: Option<f32>) -> f32 {
+    let mut out = v;
+    match hi {
+        Some(h) => out = out.min(h),
+        None => {}
+    }
+    match lo {
+        Some(l) => out = out.max(l),
+        None => {}
+    }
+    out
+}
+
+fn maxf(v: f32, o: Option<f32>) -> f32 {
+    match o {
+        Some(x) => v.max(x),
+        None => v,
+    }
+}
+
+fn minf(v: f32, o: Option<f32>) -> f32 {
+    match o {
+        Some(x) => v.min(x),
+        None => v,
+    }
+}

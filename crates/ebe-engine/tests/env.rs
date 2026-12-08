@@ -44,3 +44,49 @@ exe Some({exe})
     );
     assert_eq!(out.stdout, expected);
 }
+
+/// The user's directories on Linux come from `user-dirs.dirs` in the config directory, which
+/// a test inside `core::env` cannot write (`core::fs` is built on `core::env`). On macOS
+/// they are fixed under the home directory; Windows asks the system, whatever `HOME` says.
+#[cfg(not(windows))]
+#[test]
+fn the_user_directories_follow_user_dirs_dirs() {
+    let out = run(
+        r#"
+use core::env;
+use core::fs;
+use core::io;
+use core::path::{Path, PathBuf};
+use core::process;
+
+/// `dir` without `home` in front, `-` for none.
+fn shown(dir: Option<PathBuf>, home: Path) -> String {
+    match dir {
+        Some(dir) => match dir.as_path().strip_prefix(home) {
+            Some(inside) => String::from(inside.as_str()),
+            None => dir.into_string(),
+        },
+        None => String::from("-"),
+    }
+}
+
+fn main() -> Result<(), io::Error> {
+    let home = env::temp_dir().join(format("ebe-user-dirs-{}", process::id()));
+    let config = home.join("config");
+    fs::create_dir_all(config.as_path())?;
+    fs::write(config.join("user-dirs.dirs"), "XDG_DOWNLOAD_DIR=\"$HOME/Incoming\"\nXDG_MUSIC_DIR=\"/srv/music\"\nXDG_DESKTOP_DIR=\"$HOME/\"\n".bytes())?;
+    unchecked {
+        env::set_var("HOME", home.as_str())?;
+        env::set_var("XDG_CONFIG_HOME", config.as_str())?;
+    }
+    let h = home.as_path();
+    println("{} {} {} {}", shown(env::download_dir(), h), shown(env::audio_dir(), h), shown(env::desktop_dir(), h), shown(env::video_dir(), h));
+    fs::remove_dir_all(home.as_path())?;
+    Ok(())
+}
+"#,
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let expected = if cfg!(target_os = "macos") { "Downloads Music Desktop Movies\n" } else { "Incoming /srv/music - -\n" };
+    assert_eq!(out.stdout, expected);
+}

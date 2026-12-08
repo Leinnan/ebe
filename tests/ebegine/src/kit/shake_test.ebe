@@ -1,0 +1,94 @@
+// Tests of the screen shake.
+/// A shake at full trauma that does not wear off, `seconds` in.
+
+use core::math3d::{Quat, Vec3};
+use ebegine::kit::Shake;
+
+fn shaking(seconds: f32) -> Shake {
+    let mut s = Shake::new(2.0, 0.3);
+    s.decay = 0.0;
+    s.add(1.0);
+    s.update(seconds);
+    s
+}
+
+#[test]
+fn shake_is_still_without_trauma() {
+    let mut s = Shake::new(2.0, 0.5);
+    s.update(0.3);
+    assert(s.is_still());
+    assert(s.offset().length() == 0.0);
+    assert(s.angle() == 0.0);
+    assert(s.offset_3d(Vec3::NEG_Z, Vec3::Y).length() == 0.0);
+    assert_eq(s.roll(Vec3::NEG_Z), Quat::IDENTITY);
+}
+
+#[test]
+fn trauma_is_kept_to_1_and_wears_off() {
+    let mut s = Shake::new(1.0, 0.1);
+    s.add(0.6);
+    s.add(0.9);
+    assert_eq(s.trauma, 1.0);
+    assert_eq(s.strength(), 1.0);
+    s.update(0.25);
+    assert_eq(s.trauma, 0.5);
+    assert_eq(s.strength(), 0.25);
+    assert(!s.is_still());
+    s.update(0.25);
+    assert(s.is_still());
+}
+
+#[test]
+fn shake_stays_within_its_limits() {
+    let mut s = Shake::new(3.0, 0.2);
+    s.decay = 0.0;
+    s.add(1.0);
+    let mut moved = false;
+    let mut rolled = false;
+    for _ in 0..500 {
+        s.update(0.013);
+        let o = s.offset();
+        assert(o.x.abs() <= 3.0001 && o.y.abs() <= 3.0001);
+        assert(s.angle().abs() <= 0.20001);
+        moved = moved || o.length() > 1.5;
+        rolled = rolled || s.angle().abs() > 0.1;
+    }
+    assert(moved && rolled);
+}
+
+#[test]
+fn shake_is_the_same_for_the_same_steps() {
+    let a = shaking(0.37);
+    let b = shaking(0.37);
+    assert_eq(a.offset(), b.offset());
+    assert_eq(a.angle(), b.angle());
+    assert(a.offset() != shaking(0.41).offset());
+}
+
+#[test]
+fn offset_3d_lies_across_the_view() {
+    let s = shaking(0.37);
+    let o = s.offset();
+    assert(o.length() > 0.0);
+    // looking down -Z with Y up, across the screen is X and up it is Y
+    assert(s.offset_3d(Vec3::NEG_Z, Vec3::Y).abs_diff_eq(Vec3::new(o.x, o.y, 0.0), 1e-6));
+    // any view: square to where the camera looks, and as long as the 2D offset
+    let forward = Vec3::new(1.0, -0.5, 2.0);
+    let w = s.offset_3d(forward, Vec3::Y);
+    assert(w.dot(forward.normalize()).abs() < 1e-5);
+    assert((w.length() - o.length()).abs() < 1e-5);
+    // no across or up when looking straight along up
+    assert(s.offset_3d(Vec3::Y, Vec3::Y).length() == 0.0);
+}
+
+#[test]
+fn roll_turns_about_forward_by_the_angle() {
+    let s = shaking(0.37);
+    assert(s.angle() != 0.0);
+    let up = s.roll(Vec3::NEG_Z) * Vec3::Y;
+    assert(up.z.abs() < 1e-6);
+    assert((up.angle_between(Vec3::Y) - s.angle().abs()).abs() < 1e-4);
+    // the same turn for a forward of any length
+    assert(s.roll(Vec3::new(0.0, 0.0, -7.0)).abs_diff_eq(s.roll(Vec3::NEG_Z), 1e-6));
+    assert_eq(s.roll(Vec3::ZERO), Quat::IDENTITY);
+}

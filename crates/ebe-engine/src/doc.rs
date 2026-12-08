@@ -6,16 +6,16 @@
 //! travels from the daemon to the command line as it is.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use ebe_doc_model::{
-    DocFile, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece, DocScope, DocSource, Docs,
-    prim_page,
+    DocExample, DocExampleFile, DocFile, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece,
+    DocScope, DocSource, Docs, prim_page,
 };
 use ebe_sema::item_tree::VariantKind;
 use ebe_sema::scope::{
-    AdtDef, AdtKind, Bound, Env, FieldDef, FnSig, HeadKey, ImplDef, PackageScope, TraitDef, VariantDef, head_key,
+    AdtDef, AdtKind, Bound, ConstSig, Env, FieldDef, FnSig, HeadKey, ImplDef, PackageScope, TraitDef, VariantDef, head_key,
     is_core_package,
 };
 use ebe_sema::ty::{DefId, FileId, TraitRef, Ty};
@@ -286,6 +286,23 @@ impl<'a> Builder<'a> {
         for tr in scope.traits.values().filter(|t| t.is_pub && !in_tests(t.id.file)) {
             items.push(self.trait_item(scope, tr));
         }
+        for alias in scope.aliases.values().filter(|a| a.is_pub && !in_tests(a.id.file)) {
+            let mut w = self.writer();
+            w.text(&format!("pub type {}", alias.name));
+            w.generics(&alias.generics);
+            w.text(" = ");
+            w.ty(&alias.ty, &alias.generics);
+            items.push(DocItem {
+                name: alias.name.clone(),
+                kind: DocKind::Type,
+                signature: w.finish(),
+                doc: doc_of(scope, alias.id),
+                source: self.source(scope, alias.id),
+                cfg: self.cfg(scope, alias.id),
+                deprecated: self.env.deprecated(alias.id).map(str::to_string),
+                ..DocItem::default()
+            });
+        }
         for (key, table) in &scope.prim_methods {
             if let Some(item) = self.prim(scope, key, table) {
                 items.push(item);
@@ -297,19 +314,7 @@ impl<'a> Builder<'a> {
                     items.push(self.function(scope, sig, true));
                 }
             } else if let Some(c) = scope.consts.get(id).filter(|c| c.is_pub) {
-                let mut w = self.writer();
-                w.text(&format!("pub const {}: ", c.name));
-                w.ty(&c.ty, &[]);
-                w.text(&format!(" = {}", c.value.display_text()));
-                items.push(DocItem {
-                    name: c.name.clone(),
-                    kind: DocKind::Const,
-                    signature: w.finish(),
-                    doc: doc_of(scope, c.id),
-                    source: self.source(scope, c.id),
-                    cfg: self.cfg(scope, c.id),
-                    ..DocItem::default()
-                });
+                items.push(self.constant(scope, c));
             } else if let Some(s) = scope.statics.get(id).filter(|s| s.is_pub) {
                 let mut w = self.writer();
                 if s.thread_local {
@@ -324,6 +329,7 @@ impl<'a> Builder<'a> {
                     doc: doc_of(scope, s.id),
                     source: self.source(scope, s.id),
                     cfg: self.cfg(scope, s.id),
+                    deprecated: self.env.deprecated(s.id).map(str::to_string),
                     ..DocItem::default()
                 });
             }
@@ -346,19 +352,45 @@ impl<'a> Builder<'a> {
             doc: doc_of(scope, sig.id),
             source: self.source(scope, sig.id),
             cfg: self.cfg(scope, sig.id),
+            deprecated: self.env.deprecated(sig.id).map(str::to_string),
             is_extern: sig.is_extern,
             provided: sig.trait_decl.is_some() && sig.has_body,
             ..DocItem::default()
         }
     }
 
+    fn constant(&self, scope: &PackageScope, c: &ConstSig) -> DocItem {
+        let mut w = self.writer();
+        w.text(&format!("pub const {}: ", c.name));
+        w.ty(&c.ty, &[]);
+        // a struct, enum, tuple or array value is shown where it is declared
+        if c.aggregate.is_none() {
+            w.text(&format!(" = {}", c.value.display_text()));
+        }
+        DocItem {
+            name: c.name.clone(),
+            kind: DocKind::Const,
+            signature: w.finish(),
+            doc: doc_of(scope, c.id),
+            source: self.source(scope, c.id),
+            cfg: self.cfg(scope, c.id),
+            deprecated: self.env.deprecated(c.id).map(str::to_string),
+            ..DocItem::default()
+        }
+    }
+
+    /// The public functions and constants of a type, in the order they are declared.
     fn methods(&self, scope: &PackageScope, ids: impl Iterator<Item = DefId>) -> Vec<DocItem> {
-        let mut sigs: Vec<&FnSig> = ids
-            .filter_map(|id| self.env.fn_sig(id))
-            .filter(|sig| sig.is_pub && sig.test.is_none() && !scope.test_files.contains(&sig.id.file))
-            .collect();
-        sigs.sort_by_key(|sig| self.env.def_order(sig.id));
-        sigs.into_iter().map(|sig| self.function(scope, sig, true)).collect()
+        let mut found: Vec<(DefId, DocItem)> = Vec::new();
+        for id in ids.filter(|id| !scope.test_files.contains(&id.file)) {
+            if let Some(sig) = self.env.fn_sig(id).filter(|sig| sig.is_pub && sig.test.is_none()) {
+                found.push((id, self.function(scope, sig, true)));
+            } else if let Some(c) = self.env.const_sig(id).filter(|c| c.is_pub) {
+                found.push((id, self.constant(scope, c)));
+            }
+        }
+        found.sort_by_key(|(id, _)| self.env.def_order(*id));
+        found.into_iter().map(|(_, item)| item).collect()
     }
 
     fn impls(&self, head: Option<HeadKey>) -> Vec<DocImpl> {
@@ -436,6 +468,7 @@ impl<'a> Builder<'a> {
             doc: adt.doc.clone(),
             source: self.source(scope, adt.id),
             cfg: self.cfg(scope, adt.id),
+            deprecated: self.env.deprecated(adt.id).map(str::to_string),
             fields,
             variants,
             methods,
@@ -474,6 +507,7 @@ impl<'a> Builder<'a> {
             doc: tr.doc.clone(),
             source: self.source(scope, tr.id),
             cfg: self.cfg(scope, tr.id),
+            deprecated: self.env.deprecated(tr.id).map(str::to_string),
             methods: sigs.iter().map(|sig| self.function(scope, sig, false)).collect(),
             implementors: self.impls_of.get(&tr.id).into_iter().flatten().map(|imp| self.impl_of(imp)).collect(),
             ..DocItem::default()
@@ -590,6 +624,104 @@ fn readme(dir: &Path) -> Option<String> {
     std::fs::read_to_string(dir.join("README.md")).ok()
 }
 
+/// The programs of the `examples/` folder of the library in `root`, by name: each file
+/// `examples/<name>.ebe`, each directory `examples/<name>/`, and each `[example.<name>]` of
+/// its manifest that names a package inside one of those directories.
+pub fn examples_of(root: &Path, manifest: &crate::workspace::Manifest) -> Vec<DocExample> {
+    let dir = root.join(ebe_sema::scope::EXAMPLES);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    // name -> the file (single) or directory of the example, from `examples/`
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for entry in entries.filter_map(Result::ok) {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if path.is_dir() {
+            found.insert(file.clone(), file);
+        } else if let Some(stem) = file.strip_suffix(".ebe").filter(|s| !s.ends_with("_test")) {
+            found.insert(stem.to_string(), file);
+        }
+    }
+    // the directories other examples start in, which are not part of the one around them
+    let packages: BTreeSet<String> =
+        manifest.example.values().map(|e| e.package_path()).filter(|p| !p.is_empty()).collect();
+    for (name, example) in &manifest.example {
+        let package = example.package_path();
+        if !package.is_empty() && dir.join(&package).is_dir() {
+            found.insert(name.clone(), package);
+        }
+    }
+    let mut out = Vec::new();
+    for (name, at) in found {
+        let mut paths = Vec::new();
+        if at.ends_with(".ebe") {
+            paths.push(at.clone());
+        } else {
+            collect_ebe_files(&dir, &at, &packages, &mut paths);
+        }
+        paths.sort();
+        let texts: Vec<(String, String)> = paths
+            .into_iter()
+            .filter_map(|p| Some((p.clone(), std::fs::read_to_string(dir.join(&p)).ok()?.replace("\r\n", "\n"))))
+            .collect();
+        // the file with `main`: the directory's `main.ebe`, or the first that declares it
+        let main = texts
+            .iter()
+            .position(|(p, _)| *p == at || *p == format!("{at}/main.ebe"))
+            .or_else(|| texts.iter().position(|(p, t)| Path::new(p).parent() == Some(Path::new(&at)) && t.contains("fn main(")))
+            .or_else(|| texts.iter().position(|(_, t)| t.contains("fn main(")));
+        let Some(main) = main else { continue };
+        let mut doc = None;
+        let mut output = None;
+        let mut files = Vec::new();
+        for (i, (path, text)) in texts.iter().enumerate() {
+            let mut source: String =
+                text.lines().filter(|l| !ebe_doc_model::examples::is_region_marker(l)).map(|l| format!("{l}\n")).collect();
+            if i == main {
+                doc = ebe_syntax::parse(text).tree().module_doc();
+                let (code, printed) = ebe_doc_model::examples::split_output(&source);
+                output = printed;
+                source = without_module_doc(&code);
+            }
+            let file = DocExampleFile { path: format!("{}/{path}", ebe_sema::scope::EXAMPLES), source };
+            if i == main {
+                files.insert(0, file);
+            } else {
+                files.push(file);
+            }
+        }
+        out.push(DocExample { name, doc, files, output });
+    }
+    out
+}
+
+/// The `.ebe` files of `examples/<at>` and the directories below it, but for those that are
+/// the packages of other examples, as paths from `examples/`.
+fn collect_ebe_files(examples: &Path, at: &str, skip: &BTreeSet<String>, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(examples.join(at)) else { return };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = format!("{at}/{name}");
+        if entry.path().is_dir() {
+            if !skip.contains(&path) {
+                collect_ebe_files(examples, &path, skip, out);
+            }
+        } else if name.ends_with(".ebe") && !name.ends_with("_test.ebe") {
+            out.push(path);
+        }
+    }
+}
+
+/// A file without the `//!` lines it starts with and the empty lines after them.
+fn without_module_doc(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let doc_end = lines.iter().position(|l| !l.trim_start().starts_with("//!")).unwrap_or(lines.len());
+    if doc_end == 0 {
+        return text.to_string();
+    }
+    let start = lines[doc_end..].iter().position(|l| !l.trim().is_empty()).map_or(lines.len(), |i| doc_end + i);
+    lines[start..].iter().map(|l| format!("{l}\n")).collect()
+}
+
 impl Session<'_> {
     /// Describe the packages `scope` names: the project's own (those of its `src/`), with
     /// those of its dependencies, the core library's, or all of them.
@@ -695,6 +827,7 @@ impl Session<'_> {
                 dir: None,
                 readme: readme(&self.engine.root),
                 deps: manifest.dependencies.keys().cloned().collect(),
+                examples: examples_of(&self.engine.root, manifest),
             });
         }
         if used("core") {
@@ -709,6 +842,7 @@ impl Session<'_> {
                 dir: Some(relative_dir(&root, &dep.root)),
                 readme: readme(&dep.root),
                 deps: dep.manifest.dependencies.keys().cloned().collect(),
+                examples: examples_of(&dep.root, &dep.manifest),
             });
         }
 
@@ -716,7 +850,58 @@ impl Session<'_> {
             DocScope::Core => ("core".to_string(), None),
             _ => (project, manifest.package.version.clone()),
         };
-        Docs { name, version, libraries, packages: out }
+        let mut docs = Docs { name, version, libraries, packages: out, warnings: Vec::new() };
+        self.expand_snippets(&mut docs);
+        docs
+    }
+
+    /// Puts the code of the files that doc comments show (`file="examples/blink.ebe"`) in
+    /// their blocks; a file or region that is not there is a warning.
+    fn expand_snippets(&self, docs: &mut Docs) {
+        let mut roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+        roots.insert(String::new(), self.engine.root.clone());
+        roots.insert("core".to_string(), self.ws.core.clone());
+        for dep in self.ws.deps.values() {
+            roots.insert(dep.name.clone(), dep.root.clone());
+        }
+        let mut warnings = Vec::new();
+        for package in &mut docs.packages {
+            let Some(root) = roots.get(&package.library).cloned() else { continue };
+            // named as the warnings about links name it
+            let at = if package.path.is_empty() {
+                "the root package".to_string()
+            } else {
+                format!("package `{}`", package.path.replace('/', "::"))
+            };
+            let read = |file: &str| std::fs::read_to_string(root.join(file)).map_err(|e| e.to_string());
+            let mut expand = |doc: &mut Option<String>| {
+                let Some(text) = doc.as_ref().filter(|t| t.contains("file=")) else { return };
+                let (expanded, problems) = ebe_doc_model::examples::expand_snippets(text, &read);
+                warnings.extend(problems.into_iter().map(|p| format!("{p}, in the documentation of {at}")));
+                *doc = Some(expanded);
+            };
+            expand(&mut package.doc);
+            for file in &mut package.files {
+                expand(&mut file.doc);
+            }
+            fn walk(item: &mut DocItem, expand: &mut dyn FnMut(&mut Option<String>)) {
+                expand(&mut item.doc);
+                for member in item.fields.iter_mut().chain(item.variants.iter_mut()) {
+                    expand(&mut member.doc);
+                    for field in &mut member.fields {
+                        expand(&mut field.doc);
+                    }
+                }
+                for method in &mut item.methods {
+                    walk(method, expand);
+                }
+            }
+            for item in &mut package.items {
+                walk(item, &mut expand);
+            }
+        }
+        warnings.dedup();
+        docs.warnings.extend(warnings);
     }
 }
 

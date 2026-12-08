@@ -1,0 +1,359 @@
+// The game's window on SDL with an OpenGL context (3.3 core, or ES 3.0 / WebGL 2 in the
+// browser), and the frame loop around it as raylib had it: [open_window], then
+// `while !window_should_close() { draw; end_frame(); }`. [end_frame] shows the frame, waits
+// for the target frame rate and reads the events into the input ([is_key_down], ..).
+//
+// One window a program, on the thread that opened it. In the browser the canvas fills the
+// page and follows its size, and swapping gives the browser its turn (with ASYNCIFY).
+
+use core::Cell;
+use sdl3;
+use sdl3::{Event, GlConfig, GlContext, Window};
+
+/// How [open_window] opens the window.
+#[copy]
+pub struct WindowOptions {
+    /// Whether the user can resize the window.
+    pub resizable: bool,
+    /// Wait for the display at each swap.
+    pub vsync: bool,
+    /// Samples of the window's own framebuffer (0 for none).
+    pub samples: i32,
+    /// All the pixels of high-density screens; without it the framebuffer has the window's
+    /// logical size, as raylib's had.
+    pub high_dpi: bool,
+}
+
+impl Default for WindowOptions {
+    fn default() -> WindowOptions {
+        WindowOptions { resizable: true, vsync: true, samples: 0, high_dpi: false }
+    }
+}
+
+/// Called with each raw event before the game sees it (ImGui's SDL backend).
+pub type EventHook = fn(*sdl3::sys::SDL_Event);
+
+#[copy]
+struct Platform {
+    window: Option<Window>,
+    context: Option<GlContext>,
+    should_close: bool,
+    target_fps: i32,
+    vsync: bool,
+    /// When the frame being drawn began ([end_frame] waits from it).
+    frame_start: u64,
+    borderless: bool,
+    hook: Option<EventHook>,
+}
+
+#[thread_local]
+static PLATFORM: Cell<Platform> = Cell::new(Platform { window: None, context: None, should_close: false, target_fps: 0, vsync: true, frame_start: 0, borderless: false, hook: None });
+
+fn platform() -> Platform {
+    PLATFORM.get()
+}
+
+fn set_platform(p: Platform) {
+    PLATFORM.set(p);
+}
+
+/// Opens the window, `width` by `height` logical pixels, with its GL context current.
+pub fn open_window(title: str, width: i32, height: i32, options: WindowOptions) -> Result<(), String> {
+    // fullscreen at once, not in a Space of its own with its animation (raylib's GLFW)
+    sdl3::set_hint(sdl3::HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+    sdl3::init(sdl3::INIT_VIDEO | sdl3::INIT_EVENTS)?;
+    let mut config = GlConfig::default();
+    config.samples = options.samples;
+    sdl3::gl_set_attributes(config);
+    let mut flags = sdl3::WINDOW_OPENGL | window_platform_flags();
+    if options.resizable {
+        flags = flags | sdl3::WINDOW_RESIZABLE;
+    }
+    if options.high_dpi {
+        flags = flags | sdl3::WINDOW_HIGH_PIXEL_DENSITY;
+    }
+    let window = match Window::new(title, width, height, flags) {
+        Ok(w) => w,
+        Err(e) => {
+            if options.samples <= 0 {
+                return Err(e);
+            }
+            // no multisampled framebuffer here: try without
+            config.samples = 0;
+            sdl3::gl_set_attributes(config);
+            Window::new(title, width, height, flags)?
+        }
+    };
+    let context = match GlContext::new(window) {
+        Ok(c) => c,
+        Err(e) => {
+            window.destroy();
+            return Err(format("OpenGL context: {}", e));
+        }
+    };
+    set_swap(options.vsync);
+    window.start_text_input();
+    let mut p = platform();
+    p.window = Some(window);
+    p.context = Some(context);
+    p.should_close = false;
+    p.vsync = options.vsync;
+    p.frame_start = sdl3::ticks_ns();
+    set_platform(p);
+    Ok(())
+}
+
+#[cfg(arch = "wasm32")]
+fn window_platform_flags() -> u64 {
+    sdl3::WINDOW_FILL_DOCUMENT
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn window_platform_flags() -> u64 {
+    0
+}
+
+#[cfg(arch = "wasm32")]
+fn set_swap(_vsync: bool) {
+    // the browser shows each frame at its own pace; SDL's swap interval would set the
+    // timing of an Emscripten main loop the game does not have
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn set_swap(vsync: bool) {
+    if vsync {
+        if !sdl3::gl_set_swap_interval(-1) {
+            sdl3::gl_set_swap_interval(1);
+        }
+    } else {
+        sdl3::gl_set_swap_interval(0);
+    }
+}
+
+/// Closes the window and releases its context.
+pub fn close_window() {
+    let mut p = platform();
+    if let Some(c) = p.context {
+        c.destroy();
+    }
+    if let Some(w) = p.window {
+        w.destroy();
+    }
+    p.window = None;
+    p.context = None;
+    set_platform(p);
+}
+
+/// Whether the window is open.
+pub fn is_window_ready() -> bool {
+    platform().window.is_some()
+}
+
+/// The window, while it is open.
+pub fn sdl_window() -> Option<Window> {
+    platform().window
+}
+
+/// The window's GL context, while it is open.
+pub fn gl_context() -> Option<GlContext> {
+    platform().context
+}
+
+/// Whether the user asked to close the window (or the program, with [request_close]).
+pub fn window_should_close() -> bool {
+    platform().should_close
+}
+
+/// Makes [window_should_close] true.
+pub fn request_close() {
+    let mut p = platform();
+    p.should_close = true;
+    set_platform(p);
+}
+
+/// Has `hook` see every raw event first (ImGui's SDL backend); `None` stops it.
+pub fn set_event_hook(hook: Option<EventHook>) {
+    let mut p = platform();
+    p.hook = hook;
+    set_platform(p);
+}
+
+/// Shows the frame, waits for the target frame rate ([set_target_fps]) and reads the events
+/// into the input for the next frame.
+pub fn end_frame() {
+    let mut p = platform();
+    if let Some(w) = p.window {
+        w.gl_swap();
+    }
+    if p.target_fps > 0 {
+        let frame = 1000000000 / (p.target_fps as u64);
+        let spent = sdl3::ticks_ns() - p.frame_start;
+        if spent < frame {
+            sdl3::delay_ns(frame - spent);
+        }
+    }
+    p.frame_start = sdl3::ticks_ns();
+    set_platform(p);
+    poll_events();
+}
+
+/// Reads the events waiting into the input (what [end_frame] does after the swap).
+pub fn poll_events() {
+    input_next_frame();
+    let hook = platform().hook;
+    let mut raw = sdl3::sys::SDL_Event { data: [0; 16] };
+    while sdl3::poll_raw(&mut raw) {
+        if let Some(h) = hook {
+            h(&raw as *sdl3::sys::SDL_Event);
+        }
+        let event = Event::from_raw(&raw);
+        match &event {
+            Event::Quit => request_close(),
+            Event::Window { kind, .. } => {
+                if *kind == sdl3::EVENT_WINDOW_CLOSE_REQUESTED {
+                    request_close();
+                }
+            }
+            _ => {}
+        }
+        input_feed(&event);
+    }
+}
+
+/// Paces [end_frame] to `fps` frames a second; 0 for no limit (vsync still holds).
+pub fn set_target_fps(fps: i32) {
+    let mut p = platform();
+    p.target_fps = fps.max(0);
+    set_platform(p);
+}
+
+/// Turns waiting for the display on or off.
+pub fn set_vsync(on: bool) {
+    let mut p = platform();
+    p.vsync = on;
+    set_platform(p);
+    if p.window.is_some() {
+        set_swap(on);
+    }
+}
+
+/// Whether swaps wait for the display.
+pub fn is_vsync() -> bool {
+    platform().vsync
+}
+
+/// The window's width in logical pixels (raylib's `GetScreenWidth`).
+pub fn screen_width() -> i32 {
+    match platform().window {
+        Some(w) => w.size().0,
+        None => 0,
+    }
+}
+
+/// The window's height in logical pixels.
+pub fn screen_height() -> i32 {
+    match platform().window {
+        Some(w) => w.size().1,
+        None => 0,
+    }
+}
+
+/// The framebuffer's width in pixels (raylib's `GetRenderWidth`).
+pub fn render_width() -> i32 {
+    match platform().window {
+        Some(w) => w.size_in_pixels().0,
+        None => 0,
+    }
+}
+
+/// The framebuffer's height in pixels.
+pub fn render_height() -> i32 {
+    match platform().window {
+        Some(w) => w.size_in_pixels().1,
+        None => 0,
+    }
+}
+
+/// The scale of the display the window is on (2 on most Retina screens).
+pub fn window_scale_dpi() -> f32 {
+    match platform().window {
+        Some(w) => w.display_scale(),
+        None => 1.0,
+    }
+}
+
+/// Makes the window `width` by `height` logical pixels (leaving fullscreen first).
+pub fn set_window_size(width: i32, height: i32) {
+    if let Some(w) = platform().window {
+        if w.is_fullscreen() {
+            w.set_fullscreen(false);
+            let mut p = platform();
+            p.borderless = false;
+            set_platform(p);
+        }
+        w.set_size(width, height);
+    }
+}
+
+/// Whether the window is fullscreen at the display's own mode ([toggle_fullscreen]).
+pub fn is_fullscreen() -> bool {
+    match platform().window {
+        Some(w) => w.is_fullscreen() && !platform().borderless,
+        None => false,
+    }
+}
+
+/// Whether the window covers the display without a border ([toggle_borderless_windowed]).
+pub fn is_borderless_windowed() -> bool {
+    match platform().window {
+        Some(w) => w.is_fullscreen() && platform().borderless,
+        None => false,
+    }
+}
+
+/// Fullscreen in the display's own mode, or back to a window.
+pub fn toggle_fullscreen() {
+    let p = platform();
+    if let Some(w) = p.window {
+        if w.is_fullscreen() {
+            w.set_fullscreen(false);
+        } else {
+            unchecked {
+                let display = sdl3::sys::SDL_GetDisplayForWindow(w.raw());
+                let mode = sdl3::sys::SDL_GetDesktopDisplayMode(display);
+                sdl3::sys::SDL_SetWindowFullscreenMode(w.raw(), mode);
+            }
+            w.set_fullscreen(true);
+        }
+        let mut p = platform();
+        p.borderless = false;
+        set_platform(p);
+    }
+}
+
+/// Covering the display without a border at the desktop's resolution, or back to a window.
+pub fn toggle_borderless_windowed() {
+    let p = platform();
+    if let Some(w) = p.window {
+        let to = !(w.is_fullscreen() && p.borderless);
+        if to {
+            unchecked {
+                sdl3::sys::SDL_SetWindowFullscreenMode(w.raw(), null::<sdl3::sys::SDL_DisplayMode>());
+            }
+        }
+        w.set_fullscreen(to);
+        let mut p = platform();
+        p.borderless = to;
+        set_platform(p);
+    }
+}
+
+/// What is on the clipboard, as text.
+pub fn clipboard_text() -> String {
+    sdl3::clipboard_text()
+}
+
+/// Puts `text` on the clipboard.
+pub fn set_clipboard_text(text: str) {
+    let _ = sdl3::set_clipboard_text(text);
+}

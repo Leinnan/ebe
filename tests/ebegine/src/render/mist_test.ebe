@@ -1,0 +1,231 @@
+// Mist that the lights light: what it hides and what it adds, where shadows fall through
+// it, and what boxes of it do.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Format, Tier};
+use ebegine::render::{DrawList, FrameGraph, Lighting, Material, MaterialDesc, Mist, MistBox, Pbr, PointLight, SceneSettings, View, ViewId};
+use gfx_core::Color;
+
+// a rough material that sends back next to nothing of the light
+fn soot(stage: &Stage) -> Material {
+    let black = Pbr::new(Color::rgb(0, 0, 0)).with_metal(0.0, 1.0);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(black.params().as_slice())).with_cull(Cull::None))
+}
+
+// one frame of the main view under `lighting`, as bytes, and whether the view had mist
+fn misty(stage: &mut Stage, graph: &mut FrameGraph, view: &View, lighting: &Lighting, list: &DrawList, settings: &SceneSettings) -> (Vec<u8>, bool) {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, view, lighting, list, settings);
+    stage.gpu.submit(encoder);
+    (stage.gpu.read_texture(&scene.color, 0, 0).unwrap(), scene.mist.is_some())
+}
+
+// bytes without a sky, drawn after a prepass or without one
+fn plainly(prepass: bool) -> SceneSettings {
+    SceneSettings { sky: false, prepass, ..SceneSettings::new().with_format(Format::Rgba8) }
+}
+
+// mist as thick as `density` that scatters evenly, eight units deep, drawn in one frame
+fn even_mist(density: f32) -> Mist {
+    Mist { forward: 0.0, ..Mist::new(density).with_reach(8.0).still() }
+}
+
+#[test]
+fn white_mist_in_even_light_hides_the_dark_and_leaves_what_is_as_bright_as_the_light() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut graph = FrameGraph::new();
+    let (half, white, black) = (plate(&stage, 1.0), chalk(&stage), soot(&stage));
+    // a white plate on the left and a black one on the right, five units from the camera
+    let mut list = DrawList::new();
+    list.draw(&half, &white, Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)));
+    list.draw(&half, &black, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)));
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.5, 0.5, 0.5);
+    let (clear, had) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let (lit, dark) = (at(clear.as_slice(), 16, 32), at(clear.as_slice(), 48, 32));
+    println("without mist: white {}, black {}", lit.0, dark.0);
+    assert(!had && !graph.has("scene mist") && within(lit.0, 128, 4) && dark.0 < 8);
+
+    // mist that takes a fifth of the light in a unit: of what is five units off, e^-1 is
+    // left, and what the mist scatters of light that is 0.5 from every side makes up
+    // the rest of 0.5
+    lighting.mist = even_mist(0.2);
+    for prepass in [true, false] {
+        let (hazy, had) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(prepass));
+        let (lit_in, dark_in) = (at(hazy.as_slice(), 16, 32), at(hazy.as_slice(), 48, 32));
+        println("in mist (prepass {}): white {}, black {}", prepass, lit_in.0, dark_in.0);
+        assert(had && graph.has("scene mist") && graph.has("scene mist lit"));
+        assert(within(lit_in.0, lit.0 as i32, 4));
+        assert(within(dark_in.0, 81 + (dark.0 as i32 * 37) / 100, 6));
+        assert(within(dark_in.1, dark_in.0 as i32, 2) && within(dark_in.2, dark_in.0 as i32, 2));
+    }
+    let mut passes = 0;
+    for name in graph.passes().iter() {
+        if name.as_str() == "scene mist" || name.as_str() == "scene mist gather" {
+            passes += 1;
+        }
+    }
+    assert_eq(passes, 2);
+
+    // twice as thick, and red: more of the dark is hidden, by red
+    lighting.mist = even_mist(0.4).with_color(Color::rgb(255, 0, 0));
+    let (red, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let dark_red = at(red.as_slice(), 48, 32);
+    println("in red mist: black {} {} {}", dark_red.0, dark_red.1, dark_red.2);
+    assert(within(dark_red.0, 110, 8) && dark_red.1 < 8 && dark_red.2 < 8);
+
+    // mist that thins with height: thick at the bottom of the picture, next to none at
+    // its top
+    lighting.mist = Mist { forward: 0.0, ..Mist::new(0.4).with_height(-1.0, 4.0).with_reach(8.0).still() };
+    let mut wall = DrawList::new();
+    wall.draw(&plate(&stage, 2.0), &black, Mat4::IDENTITY);
+    let (low, _) = misty(&mut stage, &mut graph, &front(), &lighting, &wall, &plainly(true));
+    let (top, bottom) = (at(low.as_slice(), 32, 2), at(low.as_slice(), 32, 61));
+    println("low mist: top {}, bottom {}", top.0, bottom.0);
+    assert(bottom.0 > 80 && top.0 < 20);
+
+    // the sky is seen through all of the mist there is: 8 units of it
+    lighting.mist = even_mist(0.2);
+    let (open, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &SceneSettings::new().with_format(Format::Rgba8));
+    let beyond = at(open.as_slice(), 32, 4);
+    println("the sky through mist: {}", beyond.0);
+    assert(within(beyond.0, 102, 8));
+
+    // a view that asks for none has none
+    let (unasked, had) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &SceneSettings { mist: false, ..plainly(true) });
+    assert(!had && close(at(unasked.as_slice(), 48, 32), dark));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn mist_remembers_the_frames_before_and_comes_to_the_same() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut graph = FrameGraph::new();
+    let (wide, black) = (plate(&stage, 2.0), soot(&stage));
+    let mut list = DrawList::new();
+    list.draw(&wide, &black, Mat4::IDENTITY);
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.5, 0.5, 0.5);
+    lighting.mist = even_mist(0.2);
+    let (still, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    // each frame looks at another place in every cell, and keeps a tenth of what it finds
+    lighting.mist = Mist { blend: 0.1, ..even_mist(0.2) };
+    let mut joined = still.clone();
+    for _ in 0..24 {
+        let (frame, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+        joined = frame;
+    }
+    let (once, many) = (at(still.as_slice(), 32, 32), at(joined.as_slice(), 32, 32));
+    println("in one frame {}, joined over many {}", once.0, many.0);
+    assert(within(many.0, once.0 as i32, 6));
+    // the light goes out: a frame later most of the mist's is still there, and then less
+    lighting.ambient = Vec3::ZERO;
+    let (after, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let left = at(after.as_slice(), 32, 32);
+    assert(left.0 > many.0 / 2 && left.0 < many.0);
+    for _ in 0..60 {
+        let (frame, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+        joined = frame;
+    }
+    assert(at(joined.as_slice(), 32, 32).0 < 6);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_sun_lights_mist_but_not_in_the_shadow_of_what_stands_in_its_way() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut graph = FrameGraph::new();
+    let (wide, half, white, black) = (plate(&stage, 2.0), plate(&stage, 1.0), chalk(&stage), soot(&stage));
+    let mut list = DrawList::new();
+    // a black wall behind, and a roof over the left half that the camera sees from its edge
+    list.draw(&wide, &black, Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)));
+    list.draw(&half, &white, Mat4::from_translation(Vec3::new(-0.5, 0.5, 0.0)) * Mat4::from_rotation_x(-f32::PI * 0.5));
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(0.0, -1.0, 0.0), 2.0, true));
+    // mist in a box under the height of the roof, 0.8 deep, and none elsewhere
+    lighting.mist = Mist { forward: 0.0, ..Mist::none().with_reach(8.0).still() };
+    lighting.mist_boxes.push(MistBox::new(Vec3::new(0.0, -0.25, 0.0), Vec3::new(1.0, 0.75, 0.4), 1.0).with_fade(0.01));
+    let (seen, had) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let (shaded, sunlit, above) = (at(seen.as_slice(), 16, 44), at(seen.as_slice(), 48, 44), at(seen.as_slice(), 48, 4));
+    println("mist under the roof {}, in the sun {}, and above the box {}", shaded.0, sunlit.0, above.0);
+    // a sun of 2 gives the mist a quarter of that to send each way: of 0.5, what 0.8
+    // of mist as thick as 1 does not let through
+    assert(had && within(sunlit.0, 70, 12) && shaded.0 < 10 && above.0 < 6);
+
+    // with more of the light scattered onwards, less comes sideways to the camera
+    lighting.mist = Mist { forward: 0.7, ..lighting.mist };
+    let (onwards, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let sideways = at(onwards.as_slice(), 48, 44);
+    println("scattered onwards: {}", sideways.0);
+    assert(sideways.0 > 4 && sideways.0 < sunlit.0 / 2);
+
+    // a sun without shadows lights it under the roof too
+    lighting.mist = Mist { forward: 0.0, ..lighting.mist };
+    lighting.sun = Some(sun_along(Vec3::new(0.0, -1.0, 0.0), 2.0, false));
+    let (unshaded, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    assert(within(at(unshaded.as_slice(), 16, 44).0, sunlit.0 as i32, 8));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_lamp_glows_in_mist_casts_shadows_through_it_and_a_box_clears_it() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut graph = FrameGraph::new();
+    let (wide, small, white, black) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage), soot(&stage));
+    let mut list = DrawList::new();
+    // a black wall behind, and a small plate in the middle that faces the lamp on the
+    // left: the camera sees it from its edge
+    list.draw(&wide, &black, Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)));
+    list.draw(&small, &white, Mat4::from_rotation_y(f32::PI * 0.5));
+    let mut lighting = Lighting::dark();
+    lighting.points.push(PointLight { shadows: true, ..PointLight::new(Vec3::new(-0.9, 0.0, 0.0), Color::white(), 6.0, 4.0) });
+    lighting.mist = Mist { forward: 0.0, ..Mist::none().with_reach(8.0).still() };
+    lighting.mist_boxes.push(MistBox::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.3), 1.0).with_fade(0.01));
+    let (seen, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    let (by_lamp, behind, beside) = (at(seen.as_slice(), 8, 32), at(seen.as_slice(), 48, 32), at(seen.as_slice(), 48, 6));
+    println("mist by the lamp {}, behind the plate {}, beside its shadow {}", by_lamp.0, behind.0, beside.0);
+    assert(beside.0 > 25 && by_lamp.0 > beside.0 + 40 && behind.0 < 8);
+
+    // without shadows the mist behind the plate is lit as well
+    lighting.points[0] = PointLight { shadows: false, ..lighting.points[0] };
+    let (unshaded, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    assert(at(unshaded.as_slice(), 48, 32).0 > beside.0);
+
+    // a box around the lamp that clears the mist: none there, the same elsewhere
+    lighting.mist_boxes.push(MistBox::clearing(Vec3::new(-0.75, 0.0, 0.0), Vec3::new(0.2, 0.2, 1.0)).with_fade(0.01));
+    let (cleared, _) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    println("with the mist cleared by the lamp {}", at(cleared.as_slice(), 8, 32).0);
+    assert(at(cleared.as_slice(), 8, 32).0 < 8);
+    assert(close(at(cleared.as_slice(), 48, 6), at(unshaded.as_slice(), 48, 6)));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn below_the_high_tier_there_is_no_mist() {
+    let mut stage = stage_at(Tier::Baseline);
+    let mut graph = FrameGraph::new();
+    let (half, black) = (plate(&stage, 1.0), soot(&stage));
+    let mut list = DrawList::new();
+    list.draw(&half, &black, Mat4::IDENTITY);
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.5, 0.5, 0.5);
+    lighting.mist = even_mist(0.2);
+    let (seen, had) = misty(&mut stage, &mut graph, &front(), &lighting, &list, &plainly(true));
+    assert(!had && !graph.has("scene mist") && at(seen.as_slice(), 32, 32).0 < 8);
+    assert(clean(&mut stage));
+}

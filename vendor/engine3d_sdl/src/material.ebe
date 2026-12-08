@@ -1,0 +1,127 @@
+//! What a mesh is drawn with when the [Renderer] does not light it: a [Material] is a program
+//! with the uniforms raylib's shaders read (`matModel`, `matNormal`, `matView`,
+//! `matProjection`, `mvp`, `colDiffuse`) and a texture on unit 0 (`texture0`, or the
+//! program's `albedoMap`).
+
+use core::Cell;
+use core::math3d::Mat4;
+use gfx_core::Color;
+use gl;
+use gl::{Program, Texture};
+
+/// Where a program reads the uniforms every draw sets; -1 for those it has not.
+#[copy]
+pub struct StdLocs {
+    model: i32,
+    normal: i32,
+    view: i32,
+    projection: i32,
+    mvp: i32,
+    color: i32,
+}
+
+impl StdLocs {
+    /// The locations in `program`.
+    pub fn of(program: Program) -> StdLocs {
+        let locs = StdLocs {
+            model: program.location("matModel"),
+            normal: program.location("matNormal"),
+            view: program.location("matView"),
+            projection: program.location("matProjection"),
+            mvp: program.location("mvp"),
+            color: program.location("colDiffuse"),
+        };
+        // the base colour's texture is on unit 0, whatever the program calls it
+        for name in ["texture0", "albedoMap"].iter() {
+            let l = program.location(*name);
+            if l >= 0 {
+                program.set_i32(l, 0);
+            }
+        }
+        locs
+    }
+
+    /// Binds `program` and sets the matrices for a mesh placed by `model`, seen through the
+    /// camera [Camera::begin] set, and `colDiffuse` to `color`.
+    pub fn apply(self, program: Program, model: Mat4, color: Color) {
+        program.bind();
+        let (view, projection) = camera_matrices();
+        if self.model >= 0 {
+            program.set_mat4s(self.model, model.to_cols_array().as_slice());
+        }
+        if self.normal >= 0 {
+            program.set_mat4s(self.normal, model.inverse().transpose().to_cols_array().as_slice());
+        }
+        if self.view >= 0 {
+            program.set_mat4s(self.view, view.to_cols_array().as_slice());
+        }
+        if self.projection >= 0 {
+            program.set_mat4s(self.projection, projection.to_cols_array().as_slice());
+        }
+        if self.mvp >= 0 {
+            program.set_mat4s(self.mvp, (projection * view * model).to_cols_array().as_slice());
+        }
+        if self.color >= 0 {
+            program.set_vec4(self.color, color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0, color.a as f32 / 255.0);
+        }
+    }
+}
+
+/// A program, the colour its `colDiffuse` gets and the texture on unit 0: what a mesh is
+/// drawn with outside the [Renderer]'s lighting, as raylib's `Material` was.
+#[copy]
+pub struct Material {
+    /// The program.
+    pub program: Program,
+    /// `colDiffuse`, white unless set.
+    pub color: Color,
+    /// The texture on unit 0; [Texture::none] binds a white one.
+    pub texture: Texture,
+    locs: StdLocs,
+}
+
+impl Material {
+    /// `program`, white, with no texture.
+    pub fn new(program: Program) -> Material {
+        Material { program, color: Color::white(), texture: Texture::none(), locs: StdLocs::of(program) }
+    }
+
+    /// The material with `color` as its `colDiffuse`.
+    pub fn with_color(self, color: Color) -> Material {
+        Material { color, ..self }
+    }
+
+    /// The material with `texture` on unit 0.
+    pub fn with_texture(self, texture: Texture) -> Material {
+        Material { texture, ..self }
+    }
+
+    /// Where its program reads `name`.
+    pub fn location(&self, name: str) -> i32 {
+        self.program.location(name)
+    }
+
+    /// Binds the program and its texture and sets the uniforms for a mesh placed by `model`.
+    pub fn apply(&self, model: Mat4) {
+        self.locs.apply(self.program, model, self.color);
+        if self.texture.is_none() {
+            white_texture().bind(0);
+        } else {
+            self.texture.bind(0);
+        }
+    }
+}
+
+#[thread_local]
+static WHITE: Cell<Texture> = Cell::new(Texture { id: 0, width: 0, height: 0, depth: 0, mipmaps: 0, format: gl::Format::Rgba8, target: 0 });
+
+/// A white pixel, made the first time it is asked for, for samplers given no texture.
+pub fn white_texture() -> Texture {
+    let w = WHITE.get();
+    if w.id != 0 {
+        return w;
+    }
+    let t = Texture::white();
+    WHITE.set(t);
+    t
+}

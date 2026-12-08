@@ -1,0 +1,152 @@
+// Tests of inflate against data compressed by zlib (Python's zlib and gzip modules).
+
+use core::encoding::base64_decode;
+
+// made with Python: raw DEFLATE at level 0 (a stored block), with Z_FIXED (fixed codes) and at
+// level 9 (dynamic codes), a zlib stream at level 6, and a gzip file of two members
+const STORED: str = "ARIA7f9oZWxsbyBzdG9yZWQgd29ybGQ=";
+const FIXED: str = "S0xKToQhhbTMitQUheT8lNRiHWSOIgA=";
+const DYNAMIC: str = "ndtdchxFEEXhd1bRS6h7qyqrkt3wI8BYtsDG2LB6gtfpiejOs4AMhTpOSDP5db6++/hytO+Pv357Of788u6n98ePn96+fjx+eft2/P7lwx+fj7e/Xz4d7Xj94d9/jp/ffv383ev/I7ocWY8jvhzR40i/HNmPI+NyxI8j83IkH0ficqQ/jqzrX//0lPflzHgcyesfc3rMug5gnmauC9DpSeu6gTjNdFDnqOepWe9TUQ9Uq16odj1RZb1RNxCpVa/UBpm61zP1AJl61jN11DP1An9Fdz1TZz3T3uqZdtUz7a5n2jvItI96pn2CTHvUM+0LZNp3PdOe9UxHq2c6VM90GPy77/VMx6hnOmY90xEg07HqmY4NMh1Zz3Q2kOlUPdPpeqaz1zOdo57pnPVMZ4CPpaue6dz1TGeCTKPVMw2BTMP1TKODTGPUM41ZzzSinmmseqax65lG1jNdrZ7pEvj+ZJDp6vVM1wCZrlnPdAXIdK16pmvXM11Zz3S3eqZb9Uy365nuXs90j3qme5Lv+VHPdC+Q6d71THeCTLPVM03VM03XM81ezzRHPdOc9Uwz6pnmqmeaG2SaWc9UraGNlMBKqpnspFoHS6k2wFaqTbCWagH2Um2BxVTbYDPVEqymbiwc+3lIIFndWDmem72xc3zS7I2t45M16iTN3lg8npu9sXl88vw2aPbG7vH8+G4sH8/N3lg+PtlCGzR7Y/t4bvbO+vH8zG/sH8/N3lhAPmn2xgry3OydHeSTp55k+U9sqgOdUgc+pQ6ESh0YlTpQKnXgVOpEqtSBVakjrRqEqwbyqkHAaiCxImQ1iFkNglaDqNUgbDWAW2kSuNIEcqVJ6EoT2JUmwStNoFeagK80F2FWAFiaQLAUgLAUwLAUALEURLEUgLEUxLEUALIURLIUgLIUwLK0AGZpAc3SMnk5AHiWFgAtLSBaWoS0tIBpaRHU0gKqpU1YSxu4ljaALW0gW9qAtrSBbWkHeaMF6JY24C1t4ltKAFxKIlxKQFxKYlxKgFxKoFxKwFxK4FxKAF1KIF1ugLrcRN7DItjlBrTLjXCXG/AuNwJebkC83AB5uQHzsgB6WUC9LMBeFnAvC8CXNdHLg4C+LGJfFsAvi+iXDfjLBv5lAwCzgYDZgMBsYGA2QDAbKJhNGMwGDube0CuvwMHciYO5AwdzBw7mDhzMHTiYO3Awd+Bg7sDBPICDeRAH8wAO5kEczGOQ97SJg3kAB/MADuYBHMwDOJgncDBP4GCewME8gYN5EgfzBA7mSRzMEziY50bHBUmuC4CDOciVVgAHcwAHcwAHcwAHcwAHcxAHcwAHcxAH8wIO5kUczAs4mFcnJzHAwbyAg3kBB/MCDuYFHMyL3G9tdMC1yQXXRidcm9xwbXTEtckV1yZnXBvdcZFDrg0czAkczAkczAkczEkczAkczEkczAkczEkczAkczFlzsP8A";
+const ZLIB: str = "eJyd21mOJEUUBdF/VhFLSPeY2Q1DAQ1FF/QA3awe8YfSnnRNbwEuxNVRRLZ51Ou79y/L49vl0y8vy5+f3/3w2/L9h7e/3y8/vX1Zfv38+x8fl7e/Xj4sj+X1u3++Lj++/fzxm9f/jox45Hw+MuOR8XxkjUeu5yNbPDKfj+zxyP185IhH1ucjZ/7fx8pXPLM9H7nzfwYzjwxgx5ksYGDpkQ0cOJMRUGdWAJ4jM+Bw2QGAjgyBu2UIIDqyBBidGQKRziwBSqd4GGDtmSWA6cwSyHRmCmA6MwUulynwKZopcLhMAUzXTAG7rVkCmK5ZApiuGQKZrlkCmK7imcCXVpYApqt4O3DuTAFM10wBy22ZAphu4vWAM5kCX/eZAnbbsgQw3bIEMN0yBDLdsgQw3cQzgWtnCWC6i/cDf15lCmC6ZwpYbs8UwHQXrwecyRTAdM8UuFuWAKZ7lgCmu/jJiLGPLAFMD/FMwNpHlgCmh3g/YO4jUwDTI1PgcpkCmB7i9YAzmQKYHpkCdjuzBDA9swT++0n8ZMTYZ5YApqd4JmDtM0sA01O8Hzh3pgCmZ6bA5TIFML3E6wFnMgUwvTIF7HZlCWB6ZQlgeomfjPx3fpYAppd4JnDtLAFML/F+wNx3pgCmd6aA5e5MAUxv8XrAmUwBTO9MgbtlCWB6ZwlgeoufjBw7SwDT8RAPhaJIZQtMUg/ximBbeWQOjFKP7IFV6pFBMEs9xFuChzIJhqlHNlGsl00wTYngCLHDFEduLpIjzYrmWJgV1bHIqOJ9wdVFeKRZUR6L/TIKmhXtkfOJ+EizIj4WFTqboFlRH2nW5EduLvojzYoAWZgVCZJmTYMsVs8oivjfuZsSHZJmRYjkfKJE0qwokVxPpEiaFSmSZk2LLDZv3FUNUSMLs6JH0qwJklxdJEmaFU2yuLHqXFmJKlnM17m0ElmyWK9zbSW6JM2aMMnNRZmkWZEmC7MiTtKsqZNcXfRJmhWBstivcX81RKIs5mvcYA3RKLmeiJQ0KyIlzZpKyc1FpqRZ0SkLs6JU0qxJlcXqjausIWol9xO5kmZFr+R8IlgWHwc07rOGKJY0K4olzZpkWWzeuNMaIloWZkW2pFnTLYtvMhr3WkOkS+4n2iXNinjJ+US9pFlRL4v1GrdbQ+RLmjX9kpuLgEmzomAWZkXDpFkTMbm6yJg0KzpmsV/jmmuIklnM17joGiJl8rMgkTJhdoqSWXyH1bnsmqJk8kssUTKLT7FEyuS3WCZlFqs3brymaJnFfo07rylaJucTLRNmp0iZXE+kTJoVJZNmTcksPh5sXH1NUTILsyJl0qxJmVxdtEyaFS2T+4mWSbOiZXI+0TJpVqTMYr3GJdgUJZNmTcksNm/cg01RMqtPXhv3YNOkTK4uWibNipbJ/UTLpFnRMov5GvdgU6TMYr3GPdgUJZNmTcnk5qJk0qwomYVZkTKL77Q792BTtEyaFS2z2K9xDzZFy+R8omXSrEiZxWfujXuwKUomzZqSyc1FyaRZUTILsyJl0qxJmcXqjXuwKVom9xMtk2ZFy+R8omXSrEiZXE+kTJoVJZNmTcksNm/cg01RMguzImXSrEmZXF20TJoVLbP4k5jGPdgULbOYr3EPNkXKLNZr3INNUTJp1pRMbi5KJs2KklmYFSmTZk3K5OqiZdKsaJnFfq2/4+r8IZdomTQrUibXEymTZkXJpFlTMrm5KJk0K0pmYVakTJo1KbNYvXEPNkXL/P9+/wJfgjzN";
+const GZIP: str = "H4sIAAAAAAAC/0uvyixQyE3NTUotUsjPS+UCADkMhN0QAAAAH4sIAAAAAAAC/0vMS1EoKc/nAgDU/R1HCAAAAA==";
+
+fn decoded(text: str) -> Vec<u8> {
+    base64_decode(text).unwrap()
+}
+
+/// The text the dynamic, zlib and gzip vectors hold.
+fn lines() -> String {
+    let mut s = String::new();
+    for i in 0..300 {
+        s.push_str(format("line {}: the quick brown fox jumps over {} lazy dogs\n", i, i * 7 % 13).as_str());
+    }
+    s
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes.as_slice()).unwrap()
+}
+
+#[test]
+fn stored_and_fixed_blocks_inflate() {
+    assert_eq(text(inflate(decoded(STORED).as_slice()).unwrap()).as_str(), "hello stored world");
+    assert_eq(text(inflate(decoded(FIXED).as_slice()).unwrap()).as_str(), "abcabcabcabc fixed codes, fixed codes!");
+}
+
+#[test]
+fn dynamic_blocks_inflate() {
+    let out = inflate(decoded(DYNAMIC).as_slice()).unwrap();
+    assert_eq(text(out).as_str(), lines().as_str());
+}
+
+#[test]
+fn zlib_and_gzip_check_their_sums() {
+    assert_eq(text(zlib_decompress(decoded(ZLIB).as_slice()).unwrap()).as_str(), lines().as_str());
+    assert_eq(text(gzip_decompress(decoded(GZIP).as_slice()).unwrap()).as_str(), "gzip member one\nand two\n");
+    // a changed byte in the data fails its checksum or its codes
+    let mut broken = decoded(ZLIB);
+    let n = broken.len();
+    broken[n - 1] ^= 1;
+    assert(zlib_decompress(broken.as_slice()).is_err());
+    let mut gz = decoded(GZIP);
+    gz[20] ^= 0x40;
+    assert(gzip_decompress(gz.as_slice()).is_err());
+}
+
+#[test]
+fn bad_data_is_an_error_not_a_crash() {
+    assert(inflate([0xFFu8, 0xFF, 0xFF].as_slice()).is_err());
+    assert(inflate([].as_slice()).is_err());
+    let cut = decoded(DYNAMIC);
+    assert(inflate(cut[0..cut.len() / 2]).is_err());
+    assert(zlib_decompress([0x78u8, 0x9C].as_slice()).is_err());
+}
+
+#[test]
+fn checksums_match_zlib() {
+    assert_eq(crc32("hello".bytes()), 907060870);
+    assert_eq(crc32([].as_slice()), 0);
+    assert_eq(adler32("Wikipedia".bytes()), 0x11E60398);
+    let mut c = Crc32::new();
+    c.update("hel".bytes());
+    c.update("lo".bytes());
+    assert_eq(c.finish(), 907060870);
+    // long enough for eight bytes a step, with ends that are not, in pieces of every size
+    let mut bytes: Vec<u8> = Vec::new();
+    for i in 0..1000 {
+        bytes.push((i * 7 % 251) as u8);
+    }
+    assert_eq(crc32(bytes.as_slice()), 81430097);
+    assert_eq(crc32(bytes.as_slice()[0..13]), 354739914);
+    assert_eq(crc32("The quick brown fox jumps over the lazy dog".bytes()), 1095738169);
+    for piece in [1usize, 3, 8, 9, 17] {
+        let mut c = Crc32::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let end = (at + piece).min(bytes.len());
+            c.update(bytes.as_slice()[at..end]);
+            at = end;
+        }
+        assert_eq(c.finish(), 81430097);
+    }
+}
+
+// --- compressing ------------------------------------------------------------------------------
+
+fn samples() -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    all.push(Vec::new());
+    all.push("a".bytes().to_vec());
+    let mut text: Vec<u8> = Vec::new();
+    for i in 0..3000 {
+        text.extend_from_slice(format("line {} of a text that repeats itself, more or less; ", i % 97).as_str().bytes());
+    }
+    all.push(text);
+    // runs longer than a match, and matches farther back than the window
+    let mut runs: Vec<u8> = Vec::new();
+    for i in 0..70000 {
+        runs.push(if i % 1000 < 600 { b'x' } else { (i % 251) as u8 });
+    }
+    all.push(runs);
+    // noise, which stored blocks take
+    let mut noise: Vec<u8> = Vec::new();
+    let mut state: u32 = 12345;
+    for _ in 0..100000 {
+        state = state * 1103515245 + 12345;
+        noise.push((state >> 16) as u8);
+    }
+    all.push(noise);
+    all
+}
+
+#[test]
+fn deflate_round_trips_at_every_level() {
+    for data in samples().iter() {
+        for level in 0..10 {
+            let packed = deflate(data.as_slice(), level as u32);
+            assert(inflate(packed.as_slice()).unwrap().as_slice() == data.as_slice());
+            if level > 0 && data.len() > 1000 {
+                // never much larger than the data, and smaller for anything that repeats
+                assert(packed.len() <= data.len() + data.len() / 1000 + 16);
+            }
+        }
+    }
+    let text = samples()[2].clone();
+    assert(deflate(text.as_slice(), 9).len() * 10 < text.len());
+    assert(deflate(text.as_slice(), 9).len() <= deflate(text.as_slice(), 1).len());
+}
+
+#[test]
+fn zlib_and_gzip_wrap_what_deflate_makes() {
+    // the same bytes as zlib's own for these
+    let empty: [u8] = "".bytes();
+    assert(zlib_compress(empty, 6).as_slice() == [0x78u8, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01].as_slice());
+    assert(zlib_compress("hello".bytes(), 6).as_slice() == [0x78u8, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15].as_slice());
+    assert_eq(zlib_compress("hello".bytes(), 1)[1], 0x01);
+    for data in samples().iter() {
+        assert(zlib_decompress(zlib_compress(data.as_slice(), 6).as_slice()).unwrap().as_slice() == data.as_slice());
+        let gz = gzip_compress(data.as_slice(), 6);
+        assert(gz[0] == 31 && gz[1] == 139);
+        assert(gzip_decompress(gz.as_slice()).unwrap().as_slice() == data.as_slice());
+    }
+}

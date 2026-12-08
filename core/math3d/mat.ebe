@@ -1,0 +1,809 @@
+/// A 3x3 matrix stored column by column: a rotation and scale. `m * v` transforms a vector,
+/// `a * b` applies `b` first.
+#[copy]
+#[reflect]
+pub struct Mat3 {
+    /// The first column: where the X axis goes.
+    pub x_axis: Vec3,
+    /// The second column: where the Y axis goes.
+    pub y_axis: Vec3,
+    /// The third column: where the Z axis goes.
+    pub z_axis: Vec3,
+}
+
+impl Mat3 {
+    /// The matrix that changes nothing.
+    pub const IDENTITY: Mat3 = Mat3 { x_axis: Vec3::X, y_axis: Vec3::Y, z_axis: Vec3::Z };
+    /// All zeros.
+    pub const ZERO: Mat3 = Mat3 { x_axis: Vec3::ZERO, y_axis: Vec3::ZERO, z_axis: Vec3::ZERO };
+
+    /// A matrix from its columns.
+    pub fn from_cols(x_axis: Vec3, y_axis: Vec3, z_axis: Vec3) -> Mat3 {
+        Mat3 { x_axis, y_axis, z_axis }
+    }
+
+    /// A matrix from nine numbers, column by column.
+    pub fn from_cols_array(m: [f32; 9]) -> Mat3 {
+        Mat3 {
+            x_axis: Vec3::new(m[0], m[1], m[2]),
+            y_axis: Vec3::new(m[3], m[4], m[5]),
+            z_axis: Vec3::new(m[6], m[7], m[8]),
+        }
+    }
+
+    /// The nine numbers, column by column.
+    pub fn to_cols_array(self) -> [f32; 9] {
+        let (a, b, c) = (self.x_axis, self.y_axis, self.z_axis);
+        [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z]
+    }
+
+    /// A matrix that scales each axis by a component of `diagonal`.
+    pub fn from_diagonal(diagonal: Vec3) -> Mat3 {
+        Mat3 {
+            x_axis: Vec3::new(diagonal.x, 0.0, 0.0),
+            y_axis: Vec3::new(0.0, diagonal.y, 0.0),
+            z_axis: Vec3::new(0.0, 0.0, diagonal.z),
+        }
+    }
+
+    /// The rotation of a quaternion of length 1.
+    pub fn from_quat(q: Quat) -> Mat3 {
+        let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z);
+        let (xx, xy, xz) = (q.x * x2, q.x * y2, q.x * z2);
+        let (yy, yz, zz) = (q.y * y2, q.y * z2, q.z * z2);
+        let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2);
+        Mat3 {
+            x_axis: Vec3::new(1.0 - (yy + zz), xy + wz, xz - wy),
+            y_axis: Vec3::new(xy - wz, 1.0 - (xx + zz), yz + wx),
+            z_axis: Vec3::new(xz + wy, yz - wx, 1.0 - (xx + yy)),
+        }
+    }
+
+    /// A rotation of `angle` radians about `axis`, which must have length 1.
+    pub fn from_axis_angle(axis: Vec3, angle: f32) -> Mat3 {
+        Mat3::from_quat(Quat::from_axis_angle(axis, angle))
+    }
+
+    /// A rotation of `angle` radians about the X axis.
+    pub fn from_rotation_x(angle: f32) -> Mat3 {
+        let (s, c) = angle.sin_cos();
+        Mat3 { x_axis: Vec3::X, y_axis: Vec3::new(0.0, c, s), z_axis: Vec3::new(0.0, -s, c) }
+    }
+
+    /// A rotation of `angle` radians about the Y axis.
+    pub fn from_rotation_y(angle: f32) -> Mat3 {
+        let (s, c) = angle.sin_cos();
+        Mat3 { x_axis: Vec3::new(c, 0.0, -s), y_axis: Vec3::Y, z_axis: Vec3::new(s, 0.0, c) }
+    }
+
+    /// A rotation of `angle` radians about the Z axis.
+    pub fn from_rotation_z(angle: f32) -> Mat3 {
+        let (s, c) = angle.sin_cos();
+        Mat3 { x_axis: Vec3::new(c, s, 0.0), y_axis: Vec3::new(-s, c, 0.0), z_axis: Vec3::Z }
+    }
+
+    /// Three rotations in the order `order` names; see [Quat::from_euler].
+    pub fn from_euler(order: EulerRot, a: f32, b: f32, c: f32) -> Mat3 {
+        Mat3::from_quat(Quat::from_euler(order, a, b, c))
+    }
+
+    /// The upper 3x3 part of a [Mat4].
+    pub fn from_mat4(m: Mat4) -> Mat3 {
+        Mat3 { x_axis: m.x_axis.xyz(), y_axis: m.y_axis.xyz(), z_axis: m.z_axis.xyz() }
+    }
+
+    /// The element at `row` and `col`, from 0 to 2.
+    fn at(self, row: u32, col: u32) -> f32 {
+        let c = self.col(col);
+        match row {
+            0 => c.x,
+            1 => c.y,
+            _ => c.z,
+        }
+    }
+
+    /// Column `i`, from 0 to 2.
+    pub fn col(self, i: u32) -> Vec3 {
+        match i {
+            0 => self.x_axis,
+            1 => self.y_axis,
+            2 => self.z_axis,
+            _ => panic("column {} of a 3x3 matrix", i),
+        }
+    }
+
+    /// Row `i`, from 0 to 2.
+    pub fn row(self, i: u32) -> Vec3 {
+        match i {
+            0 => Vec3::new(self.x_axis.x, self.y_axis.x, self.z_axis.x),
+            1 => Vec3::new(self.x_axis.y, self.y_axis.y, self.z_axis.y),
+            2 => Vec3::new(self.x_axis.z, self.y_axis.z, self.z_axis.z),
+            _ => panic("row {} of a 3x3 matrix", i),
+        }
+    }
+
+    /// The matrix with rows and columns swapped: for a rotation, its inverse.
+    pub fn transpose(self) -> Mat3 {
+        Mat3 { x_axis: self.row(0), y_axis: self.row(1), z_axis: self.row(2) }
+    }
+
+    /// The determinant: how the matrix scales volume, negative where it mirrors.
+    pub fn determinant(self) -> f32 {
+        self.z_axis.dot(self.x_axis.cross(self.y_axis))
+    }
+
+    /// The inverse; not finite for a matrix whose determinant is zero.
+    pub fn inverse(self) -> Mat3 {
+        let tmp0 = self.y_axis.cross(self.z_axis);
+        let tmp1 = self.z_axis.cross(self.x_axis);
+        let tmp2 = self.x_axis.cross(self.y_axis);
+        let inv_det = 1.0 / self.z_axis.dot(tmp2);
+        Mat3 { x_axis: tmp0 * inv_det, y_axis: tmp1 * inv_det, z_axis: tmp2 * inv_det }.transpose()
+    }
+
+    /// `rhs` transformed.
+    pub fn mul_vec3(self, rhs: Vec3) -> Vec3 {
+        self.x_axis * rhs.x + self.y_axis * rhs.y + self.z_axis * rhs.z
+    }
+
+    /// The matrix that applies `rhs`, then `self`.
+    pub fn mul_mat3(self, rhs: Mat3) -> Mat3 {
+        Mat3 { x_axis: self.mul_vec3(rhs.x_axis), y_axis: self.mul_vec3(rhs.y_axis), z_axis: self.mul_vec3(rhs.z_axis) }
+    }
+
+    /// Whether every element is a finite number.
+    pub fn is_finite(self) -> bool {
+        self.x_axis.is_finite() && self.y_axis.is_finite() && self.z_axis.is_finite()
+    }
+
+    /// Whether each element differs from that of `rhs` by `max_abs_diff` at most.
+    pub fn abs_diff_eq(self, rhs: Mat3, max_abs_diff: f32) -> bool {
+        self.x_axis.abs_diff_eq(rhs.x_axis, max_abs_diff)
+            && self.y_axis.abs_diff_eq(rhs.y_axis, max_abs_diff)
+            && self.z_axis.abs_diff_eq(rhs.z_axis, max_abs_diff)
+    }
+}
+
+impl Mul<Mat3> for Mat3 {
+    type Output = Mat3;
+    fn mul(self, rhs: Mat3) -> Mat3 {
+        self.mul_mat3(rhs)
+    }
+}
+
+impl Mul<Vec3> for Mat3 {
+    type Output = Vec3;
+    fn mul(self, rhs: Vec3) -> Vec3 {
+        self.mul_vec3(rhs)
+    }
+}
+
+impl Mul<f32> for Mat3 {
+    type Output = Mat3;
+    fn mul(self, rhs: f32) -> Mat3 {
+        Mat3 { x_axis: self.x_axis * rhs, y_axis: self.y_axis * rhs, z_axis: self.z_axis * rhs }
+    }
+}
+
+impl Add<Mat3> for Mat3 {
+    type Output = Mat3;
+    fn add(self, rhs: Mat3) -> Mat3 {
+        Mat3 { x_axis: self.x_axis + rhs.x_axis, y_axis: self.y_axis + rhs.y_axis, z_axis: self.z_axis + rhs.z_axis }
+    }
+}
+
+impl Sub<Mat3> for Mat3 {
+    type Output = Mat3;
+    fn sub(self, rhs: Mat3) -> Mat3 {
+        Mat3 { x_axis: self.x_axis - rhs.x_axis, y_axis: self.y_axis - rhs.y_axis, z_axis: self.z_axis - rhs.z_axis }
+    }
+}
+
+impl Default for Mat3 {
+    fn default() -> Mat3 {
+        Mat3::IDENTITY
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Mat4
+
+/// A 4x4 matrix stored column by column, each column a [Vec4] worked on with the vector
+/// unit: a whole transform, or a projection. The translation is in `w_axis`. The layout is
+/// that of raylib's `Matrix` and of OpenGL.
+#[copy]
+#[reflect]
+pub struct Mat4 {
+    /// The first column.
+    pub x_axis: Vec4,
+    /// The second column.
+    pub y_axis: Vec4,
+    /// The third column.
+    pub z_axis: Vec4,
+    /// The fourth column: the translation, and 1.
+    pub w_axis: Vec4,
+}
+
+impl Mat4 {
+    /// The matrix that changes nothing.
+    pub const IDENTITY: Mat4 = Mat4 { x_axis: Vec4::X, y_axis: Vec4::Y, z_axis: Vec4::Z, w_axis: Vec4::W };
+    /// All zeros.
+    pub const ZERO: Mat4 = Mat4 { x_axis: Vec4::ZERO, y_axis: Vec4::ZERO, z_axis: Vec4::ZERO, w_axis: Vec4::ZERO };
+
+    /// A matrix from its columns.
+    pub fn from_cols(x_axis: Vec4, y_axis: Vec4, z_axis: Vec4, w_axis: Vec4) -> Mat4 {
+        Mat4 { x_axis, y_axis, z_axis, w_axis }
+    }
+
+    /// A matrix from sixteen numbers, column by column.
+    pub fn from_cols_array(m: [f32; 16]) -> Mat4 {
+        Mat4 {
+            x_axis: Vec4::new(m[0], m[1], m[2], m[3]),
+            y_axis: Vec4::new(m[4], m[5], m[6], m[7]),
+            z_axis: Vec4::new(m[8], m[9], m[10], m[11]),
+            w_axis: Vec4::new(m[12], m[13], m[14], m[15]),
+        }
+    }
+
+    /// The sixteen numbers, column by column.
+    pub fn to_cols_array(self) -> [f32; 16] {
+        let (a, b, c, d) = (self.x_axis, self.y_axis, self.z_axis, self.w_axis);
+        [a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w]
+    }
+
+    /// A matrix with `diagonal` on its diagonal and zeros elsewhere.
+    pub fn from_diagonal(diagonal: Vec4) -> Mat4 {
+        Mat4 {
+            x_axis: Vec4::new(diagonal.x, 0.0, 0.0, 0.0),
+            y_axis: Vec4::new(0.0, diagonal.y, 0.0, 0.0),
+            z_axis: Vec4::new(0.0, 0.0, diagonal.z, 0.0),
+            w_axis: Vec4::new(0.0, 0.0, 0.0, diagonal.w),
+        }
+    }
+
+    /// A matrix that moves points by `translation`.
+    pub fn from_translation(translation: Vec3) -> Mat4 {
+        Mat4 { x_axis: Vec4::X, y_axis: Vec4::Y, z_axis: Vec4::Z, w_axis: translation.extend(1.0) }
+    }
+
+    /// A matrix that scales each axis by a component of `scale`.
+    pub fn from_scale(scale: Vec3) -> Mat4 {
+        Mat4::from_diagonal(scale.extend(1.0))
+    }
+
+    /// A rotation and scale from a [Mat3], without translation.
+    pub fn from_mat3(m: Mat3) -> Mat4 {
+        Mat4 { x_axis: m.x_axis.extend(0.0), y_axis: m.y_axis.extend(0.0), z_axis: m.z_axis.extend(0.0), w_axis: Vec4::W }
+    }
+
+    /// The rotation of a quaternion of length 1.
+    pub fn from_quat(rotation: Quat) -> Mat4 {
+        Mat4::from_mat3(Mat3::from_quat(rotation))
+    }
+
+    /// A rotation of `angle` radians about `axis`, which must have length 1.
+    pub fn from_axis_angle(axis: Vec3, angle: f32) -> Mat4 {
+        Mat4::from_mat3(Mat3::from_axis_angle(axis, angle))
+    }
+
+    /// A rotation of `angle` radians about the X axis.
+    pub fn from_rotation_x(angle: f32) -> Mat4 {
+        Mat4::from_mat3(Mat3::from_rotation_x(angle))
+    }
+
+    /// A rotation of `angle` radians about the Y axis.
+    pub fn from_rotation_y(angle: f32) -> Mat4 {
+        Mat4::from_mat3(Mat3::from_rotation_y(angle))
+    }
+
+    /// A rotation of `angle` radians about the Z axis.
+    pub fn from_rotation_z(angle: f32) -> Mat4 {
+        Mat4::from_mat3(Mat3::from_rotation_z(angle))
+    }
+
+    /// A rotation, then a translation.
+    pub fn from_rotation_translation(rotation: Quat, translation: Vec3) -> Mat4 {
+        let m = Mat3::from_quat(rotation);
+        Mat4 { x_axis: m.x_axis.extend(0.0), y_axis: m.y_axis.extend(0.0), z_axis: m.z_axis.extend(0.0), w_axis: translation.extend(1.0) }
+    }
+
+    /// A scale, then a rotation, then a translation: the matrix of a [Transform].
+    pub fn from_scale_rotation_translation(scale: Vec3, rotation: Quat, translation: Vec3) -> Mat4 {
+        let m = Mat3::from_quat(rotation);
+        Mat4 {
+            x_axis: (m.x_axis * scale.x).extend(0.0),
+            y_axis: (m.y_axis * scale.y).extend(0.0),
+            z_axis: (m.z_axis * scale.z).extend(0.0),
+            w_axis: translation.extend(1.0),
+        }
+    }
+
+    /// The scale, rotation and translation the matrix is made of, if it is made of them.
+    pub fn to_scale_rotation_translation(self) -> (Vec3, Quat, Vec3) {
+        let det = self.determinant();
+        let scale = Vec3::new(self.x_axis.xyz().length() * det.signum(), self.y_axis.xyz().length(), self.z_axis.xyz().length());
+        let inv = scale.recip();
+        let rotation = Quat::from_mat3(Mat3::from_cols(self.x_axis.xyz() * inv.x, self.y_axis.xyz() * inv.y, self.z_axis.xyz() * inv.z));
+        (scale, rotation, self.w_axis.xyz())
+    }
+
+    /// The view matrix of an eye at `eye` looking along `dir` with `up` as near up as it
+    /// can be: from the world to the view, where the eye looks down -Z. `dir` need not have
+    /// length 1.
+    pub fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
+        let f = dir.normalize();
+        let s = f.cross(up).normalize();
+        let u = s.cross(f);
+        Mat4 {
+            x_axis: Vec4::new(s.x, u.x, -f.x, 0.0),
+            y_axis: Vec4::new(s.y, u.y, -f.y, 0.0),
+            z_axis: Vec4::new(s.z, u.z, -f.z, 0.0),
+            w_axis: Vec4::new(-eye.dot(s), -eye.dot(u), eye.dot(f), 1.0),
+        }
+    }
+
+    /// The view matrix of an eye at `eye` looking at `center`.
+    pub fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+        Mat4::look_to_rh(eye, center - eye, up)
+    }
+
+    /// A perspective projection with depth from 0 at `z_near` to 1 at `z_far`, as WebGPU and
+    /// Vulkan take it. `fov_y` is the vertical field of view in radians, `aspect` the width
+    /// divided by the height.
+    pub fn perspective_rh(fov_y: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
+        let (s, c) = (0.5 * fov_y).sin_cos();
+        let h = c / s;
+        let w = h / aspect;
+        let r = z_far / (z_near - z_far);
+        Mat4 {
+            x_axis: Vec4::new(w, 0.0, 0.0, 0.0),
+            y_axis: Vec4::new(0.0, h, 0.0, 0.0),
+            z_axis: Vec4::new(0.0, 0.0, r, -1.0),
+            w_axis: Vec4::new(0.0, 0.0, r * z_near, 0.0),
+        }
+    }
+
+    /// A perspective projection with depth from -1 to 1, as OpenGL and raylib take it.
+    pub fn perspective_rh_gl(fov_y: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
+        let inv_length = 1.0 / (z_near - z_far);
+        let f = 1.0 / (0.5 * fov_y).tan();
+        Mat4 {
+            x_axis: Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            y_axis: Vec4::new(0.0, f, 0.0, 0.0),
+            z_axis: Vec4::new(0.0, 0.0, (z_near + z_far) * inv_length, -1.0),
+            w_axis: Vec4::new(0.0, 0.0, 2.0 * z_near * z_far * inv_length, 0.0),
+        }
+    }
+
+    /// An orthographic projection of the box from `left` to `right`, `bottom` to `top` and
+    /// `near` to `far`, with depth from 0 to 1.
+    pub fn orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+        let rcp_width = 1.0 / (right - left);
+        let rcp_height = 1.0 / (top - bottom);
+        let r = 1.0 / (near - far);
+        Mat4 {
+            x_axis: Vec4::new(rcp_width + rcp_width, 0.0, 0.0, 0.0),
+            y_axis: Vec4::new(0.0, rcp_height + rcp_height, 0.0, 0.0),
+            z_axis: Vec4::new(0.0, 0.0, r, 0.0),
+            w_axis: Vec4::new(-(left + right) * rcp_width, -(top + bottom) * rcp_height, r * near, 1.0),
+        }
+    }
+
+    /// An orthographic projection with depth from -1 to 1, as OpenGL and raylib take it.
+    pub fn orthographic_rh_gl(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+        let a = 2.0 / (right - left);
+        let b = 2.0 / (top - bottom);
+        let c = -2.0 / (far - near);
+        let tx = -(right + left) / (right - left);
+        let ty = -(top + bottom) / (top - bottom);
+        let tz = -(far + near) / (far - near);
+        Mat4 {
+            x_axis: Vec4::new(a, 0.0, 0.0, 0.0),
+            y_axis: Vec4::new(0.0, b, 0.0, 0.0),
+            z_axis: Vec4::new(0.0, 0.0, c, 0.0),
+            w_axis: Vec4::new(tx, ty, tz, 1.0),
+        }
+    }
+
+    /// Column `i`, from 0 to 3.
+    pub fn col(self, i: u32) -> Vec4 {
+        match i {
+            0 => self.x_axis,
+            1 => self.y_axis,
+            2 => self.z_axis,
+            3 => self.w_axis,
+            _ => panic("column {} of a 4x4 matrix", i),
+        }
+    }
+
+    /// Row `i`, from 0 to 3.
+    pub fn row(self, i: u32) -> Vec4 {
+        let (a, b, c, d) = (self.x_axis, self.y_axis, self.z_axis, self.w_axis);
+        match i {
+            0 => Vec4::new(a.x, b.x, c.x, d.x),
+            1 => Vec4::new(a.y, b.y, c.y, d.y),
+            2 => Vec4::new(a.z, b.z, c.z, d.z),
+            3 => Vec4::new(a.w, b.w, c.w, d.w),
+            _ => panic("row {} of a 4x4 matrix", i),
+        }
+    }
+
+    /// The matrix with rows and columns swapped.
+    pub fn transpose(self) -> Mat4 {
+        Mat4 { x_axis: self.row(0), y_axis: self.row(1), z_axis: self.row(2), w_axis: self.row(3) }
+    }
+
+    /// The determinant: how the matrix scales volume, negative where it mirrors.
+    pub fn determinant(self) -> f32 {
+        let (m00, m01, m02, m03) = (self.x_axis.x, self.x_axis.y, self.x_axis.z, self.x_axis.w);
+        let (m10, m11, m12, m13) = (self.y_axis.x, self.y_axis.y, self.y_axis.z, self.y_axis.w);
+        let (m20, m21, m22, m23) = (self.z_axis.x, self.z_axis.y, self.z_axis.z, self.z_axis.w);
+        let (m30, m31, m32, m33) = (self.w_axis.x, self.w_axis.y, self.w_axis.z, self.w_axis.w);
+        let a2323 = m22 * m33 - m23 * m32;
+        let a1323 = m21 * m33 - m23 * m31;
+        let a1223 = m21 * m32 - m22 * m31;
+        let a0323 = m20 * m33 - m23 * m30;
+        let a0223 = m20 * m32 - m22 * m30;
+        let a0123 = m20 * m31 - m21 * m30;
+        m00 * (m11 * a2323 - m12 * a1323 + m13 * a1223) - m01 * (m10 * a2323 - m12 * a0323 + m13 * a0223)
+            + m02 * (m10 * a1323 - m11 * a0323 + m13 * a0123)
+            - m03 * (m10 * a1223 - m11 * a0223 + m12 * a0123)
+    }
+
+    /// The inverse; not finite for a matrix whose determinant is zero.
+    pub fn inverse(self) -> Mat4 {
+        let (m00, m01, m02, m03) = (self.x_axis.x, self.x_axis.y, self.x_axis.z, self.x_axis.w);
+        let (m10, m11, m12, m13) = (self.y_axis.x, self.y_axis.y, self.y_axis.z, self.y_axis.w);
+        let (m20, m21, m22, m23) = (self.z_axis.x, self.z_axis.y, self.z_axis.z, self.z_axis.w);
+        let (m30, m31, m32, m33) = (self.w_axis.x, self.w_axis.y, self.w_axis.z, self.w_axis.w);
+        let coef00 = m22 * m33 - m32 * m23;
+        let coef02 = m12 * m33 - m32 * m13;
+        let coef03 = m12 * m23 - m22 * m13;
+        let coef04 = m21 * m33 - m31 * m23;
+        let coef06 = m11 * m33 - m31 * m13;
+        let coef07 = m11 * m23 - m21 * m13;
+        let coef08 = m21 * m32 - m31 * m22;
+        let coef10 = m11 * m32 - m31 * m12;
+        let coef11 = m11 * m22 - m21 * m12;
+        let coef12 = m20 * m33 - m30 * m23;
+        let coef14 = m10 * m33 - m30 * m13;
+        let coef15 = m10 * m23 - m20 * m13;
+        let coef16 = m20 * m32 - m30 * m22;
+        let coef18 = m10 * m32 - m30 * m12;
+        let coef19 = m10 * m22 - m20 * m12;
+        let coef20 = m20 * m31 - m30 * m21;
+        let coef22 = m10 * m31 - m30 * m11;
+        let coef23 = m10 * m21 - m20 * m11;
+        let fac0 = Vec4::new(coef00, coef00, coef02, coef03);
+        let fac1 = Vec4::new(coef04, coef04, coef06, coef07);
+        let fac2 = Vec4::new(coef08, coef08, coef10, coef11);
+        let fac3 = Vec4::new(coef12, coef12, coef14, coef15);
+        let fac4 = Vec4::new(coef16, coef16, coef18, coef19);
+        let fac5 = Vec4::new(coef20, coef20, coef22, coef23);
+        let vec0 = Vec4::new(m10, m00, m00, m00);
+        let vec1 = Vec4::new(m11, m01, m01, m01);
+        let vec2 = Vec4::new(m12, m02, m02, m02);
+        let vec3 = Vec4::new(m13, m03, m03, m03);
+        let inv0 = vec1 * fac0 - vec2 * fac1 + vec3 * fac2;
+        let inv1 = vec0 * fac0 - vec2 * fac3 + vec3 * fac4;
+        let inv2 = vec0 * fac1 - vec1 * fac3 + vec3 * fac5;
+        let inv3 = vec0 * fac2 - vec1 * fac4 + vec2 * fac5;
+        let sign_a = Vec4::new(1.0, -1.0, 1.0, -1.0);
+        let sign_b = Vec4::new(-1.0, 1.0, -1.0, 1.0);
+        let inverse = Mat4 { x_axis: inv0 * sign_a, y_axis: inv1 * sign_b, z_axis: inv2 * sign_a, w_axis: inv3 * sign_b };
+        let col0 = Vec4::new(inverse.x_axis.x, inverse.y_axis.x, inverse.z_axis.x, inverse.w_axis.x);
+        let det = self.x_axis.dot(col0);
+        inverse * (1.0 / det)
+    }
+
+    /// `rhs` transformed.
+    pub fn mul_vec4(self, rhs: Vec4) -> Vec4 {
+        let v = self.x_axis * rhs.x;
+        let v = self.y_axis.mul_add(Vec4::splat(rhs.y), v);
+        let v = self.z_axis.mul_add(Vec4::splat(rhs.z), v);
+        self.w_axis.mul_add(Vec4::splat(rhs.w), v)
+    }
+
+    /// The matrix that applies `rhs`, then `self`.
+    pub fn mul_mat4(self, rhs: Mat4) -> Mat4 {
+        Mat4 {
+            x_axis: self.mul_vec4(rhs.x_axis),
+            y_axis: self.mul_vec4(rhs.y_axis),
+            z_axis: self.mul_vec4(rhs.z_axis),
+            w_axis: self.mul_vec4(rhs.w_axis),
+        }
+    }
+
+    /// The point `p` transformed, translation included, by a matrix whose last row is
+    /// (0, 0, 0, 1).
+    pub fn transform_point3(self, p: Vec3) -> Vec3 {
+        self.mul_vec4(p.extend(1.0)).xyz()
+    }
+
+    /// The direction `v` transformed, without the translation.
+    pub fn transform_vector3(self, v: Vec3) -> Vec3 {
+        self.mul_vec4(v.extend(0.0)).xyz()
+    }
+
+    /// The point `p` transformed and divided by `w`: through a projection.
+    pub fn project_point3(self, p: Vec3) -> Vec3 {
+        let v = self.mul_vec4(p.extend(1.0));
+        v.xyz() / v.w
+    }
+
+    /// Whether every element is a finite number.
+    pub fn is_finite(self) -> bool {
+        self.x_axis.is_finite() && self.y_axis.is_finite() && self.z_axis.is_finite() && self.w_axis.is_finite()
+    }
+
+    /// Whether each element differs from that of `rhs` by `max_abs_diff` at most.
+    pub fn abs_diff_eq(self, rhs: Mat4, max_abs_diff: f32) -> bool {
+        self.x_axis.abs_diff_eq(rhs.x_axis, max_abs_diff)
+            && self.y_axis.abs_diff_eq(rhs.y_axis, max_abs_diff)
+            && self.z_axis.abs_diff_eq(rhs.z_axis, max_abs_diff)
+            && self.w_axis.abs_diff_eq(rhs.w_axis, max_abs_diff)
+    }
+}
+
+impl Mul<Mat4> for Mat4 {
+    type Output = Mat4;
+    fn mul(self, rhs: Mat4) -> Mat4 {
+        self.mul_mat4(rhs)
+    }
+}
+
+impl Mul<Vec4> for Mat4 {
+    type Output = Vec4;
+    fn mul(self, rhs: Vec4) -> Vec4 {
+        self.mul_vec4(rhs)
+    }
+}
+
+impl Mul<f32> for Mat4 {
+    type Output = Mat4;
+    fn mul(self, rhs: f32) -> Mat4 {
+        Mat4 { x_axis: self.x_axis * rhs, y_axis: self.y_axis * rhs, z_axis: self.z_axis * rhs, w_axis: self.w_axis * rhs }
+    }
+}
+
+impl Add<Mat4> for Mat4 {
+    type Output = Mat4;
+    fn add(self, rhs: Mat4) -> Mat4 {
+        Mat4 {
+            x_axis: self.x_axis + rhs.x_axis,
+            y_axis: self.y_axis + rhs.y_axis,
+            z_axis: self.z_axis + rhs.z_axis,
+            w_axis: self.w_axis + rhs.w_axis,
+        }
+    }
+}
+
+impl Sub<Mat4> for Mat4 {
+    type Output = Mat4;
+    fn sub(self, rhs: Mat4) -> Mat4 {
+        Mat4 {
+            x_axis: self.x_axis - rhs.x_axis,
+            y_axis: self.y_axis - rhs.y_axis,
+            z_axis: self.z_axis - rhs.z_axis,
+            w_axis: self.w_axis - rhs.w_axis,
+        }
+    }
+}
+
+impl Default for Mat4 {
+    fn default() -> Mat4 {
+        Mat4::IDENTITY
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Mat3A and Affine3A
+
+/// A 3x3 matrix whose columns are [Vec3A]s, worked on with the vector unit.
+#[copy]
+pub struct Mat3A {
+    /// The first column: where the X axis goes.
+    pub x_axis: Vec3A,
+    /// The second column: where the Y axis goes.
+    pub y_axis: Vec3A,
+    /// The third column: where the Z axis goes.
+    pub z_axis: Vec3A,
+}
+
+impl Mat3A {
+    /// The matrix that changes nothing.
+    pub const IDENTITY: Mat3A = Mat3A { x_axis: Vec3A::X, y_axis: Vec3A::Y, z_axis: Vec3A::Z };
+
+    /// A matrix from its columns.
+    pub fn from_cols(x_axis: Vec3A, y_axis: Vec3A, z_axis: Vec3A) -> Mat3A {
+        Mat3A { x_axis, y_axis, z_axis }
+    }
+
+    /// The matrix of a [Mat3].
+    pub fn from_mat3(m: Mat3) -> Mat3A {
+        Mat3A { x_axis: m.x_axis.to_vec3a(), y_axis: m.y_axis.to_vec3a(), z_axis: m.z_axis.to_vec3a() }
+    }
+
+    /// The matrix as a [Mat3].
+    pub fn to_mat3(self) -> Mat3 {
+        Mat3 { x_axis: self.x_axis.to_vec3(), y_axis: self.y_axis.to_vec3(), z_axis: self.z_axis.to_vec3() }
+    }
+
+    /// The rotation of a quaternion of length 1.
+    pub fn from_quat(rotation: Quat) -> Mat3A {
+        Mat3A::from_mat3(Mat3::from_quat(rotation))
+    }
+
+    /// A matrix that scales each axis by a component of `scale`.
+    pub fn from_diagonal(scale: Vec3) -> Mat3A {
+        Mat3A::from_mat3(Mat3::from_diagonal(scale))
+    }
+
+    /// The matrix with rows and columns swapped.
+    pub fn transpose(self) -> Mat3A {
+        Mat3A::from_mat3(self.to_mat3().transpose())
+    }
+
+    /// The determinant.
+    pub fn determinant(self) -> f32 {
+        self.z_axis.dot(self.x_axis.cross(self.y_axis))
+    }
+
+    /// The inverse; not finite for a matrix whose determinant is zero.
+    pub fn inverse(self) -> Mat3A {
+        let tmp0 = self.y_axis.cross(self.z_axis);
+        let tmp1 = self.z_axis.cross(self.x_axis);
+        let tmp2 = self.x_axis.cross(self.y_axis);
+        let inv_det = 1.0 / self.z_axis.dot(tmp2);
+        Mat3A { x_axis: tmp0 * inv_det, y_axis: tmp1 * inv_det, z_axis: tmp2 * inv_det }.transpose()
+    }
+
+    /// `rhs` transformed.
+    pub fn mul_vec3a(self, rhs: Vec3A) -> Vec3A {
+        let v = self.x_axis * rhs.x;
+        let v = self.y_axis.mul_add(Vec3A::splat(rhs.y), v);
+        self.z_axis.mul_add(Vec3A::splat(rhs.z), v)
+    }
+
+    /// `rhs` transformed.
+    pub fn mul_vec3(self, rhs: Vec3) -> Vec3 {
+        self.mul_vec3a(rhs.to_vec3a()).to_vec3()
+    }
+
+    /// The matrix that applies `rhs`, then `self`.
+    pub fn mul_mat3a(self, rhs: Mat3A) -> Mat3A {
+        Mat3A { x_axis: self.mul_vec3a(rhs.x_axis), y_axis: self.mul_vec3a(rhs.y_axis), z_axis: self.mul_vec3a(rhs.z_axis) }
+    }
+}
+
+impl Mul<Mat3A> for Mat3A {
+    type Output = Mat3A;
+    fn mul(self, rhs: Mat3A) -> Mat3A {
+        self.mul_mat3a(rhs)
+    }
+}
+
+impl Mul<Vec3A> for Mat3A {
+    type Output = Vec3A;
+    fn mul(self, rhs: Vec3A) -> Vec3A {
+        self.mul_vec3a(rhs)
+    }
+}
+
+impl Default for Mat3A {
+    fn default() -> Mat3A {
+        Mat3A::IDENTITY
+    }
+}
+
+/// A rotation, scale and shear followed by a translation, without the projective row of a
+/// [Mat4]: the transform of an object, worked on with the vector unit.
+#[copy]
+pub struct Affine3A {
+    /// The rotation, scale and shear.
+    pub matrix3: Mat3A,
+    /// The translation.
+    pub translation: Vec3A,
+}
+
+impl Affine3A {
+    /// The transform that changes nothing.
+    pub const IDENTITY: Affine3A = Affine3A { matrix3: Mat3A::IDENTITY, translation: Vec3A::ZERO };
+
+    /// A transform that moves points by `translation`.
+    pub fn from_translation(translation: Vec3) -> Affine3A {
+        Affine3A { matrix3: Mat3A::IDENTITY, translation: translation.to_vec3a() }
+    }
+
+    /// The rotation of a quaternion of length 1.
+    pub fn from_quat(rotation: Quat) -> Affine3A {
+        Affine3A { matrix3: Mat3A::from_quat(rotation), translation: Vec3A::ZERO }
+    }
+
+    /// A transform that scales each axis by a component of `scale`.
+    pub fn from_scale(scale: Vec3) -> Affine3A {
+        Affine3A { matrix3: Mat3A::from_diagonal(scale), translation: Vec3A::ZERO }
+    }
+
+    /// A rotation, then a translation.
+    pub fn from_rotation_translation(rotation: Quat, translation: Vec3) -> Affine3A {
+        Affine3A { matrix3: Mat3A::from_quat(rotation), translation: translation.to_vec3a() }
+    }
+
+    /// A scale, then a rotation, then a translation.
+    pub fn from_scale_rotation_translation(scale: Vec3, rotation: Quat, translation: Vec3) -> Affine3A {
+        let m = Mat3::from_quat(rotation);
+        let scaled = Mat3::from_cols(m.x_axis * scale.x, m.y_axis * scale.y, m.z_axis * scale.z);
+        Affine3A { matrix3: Mat3A::from_mat3(scaled), translation: translation.to_vec3a() }
+    }
+
+    /// A [Mat3] followed by a translation.
+    pub fn from_mat3_translation(m: Mat3, translation: Vec3) -> Affine3A {
+        Affine3A { matrix3: Mat3A::from_mat3(m), translation: translation.to_vec3a() }
+    }
+
+    /// The transform of a [Mat4] whose last row is (0, 0, 0, 1).
+    pub fn from_mat4(m: Mat4) -> Affine3A {
+        Affine3A { matrix3: Mat3A::from_mat3(Mat3::from_mat4(m)), translation: m.w_axis.xyz().to_vec3a() }
+    }
+
+    /// The transform as a [Mat4].
+    pub fn to_mat4(self) -> Mat4 {
+        let m = self.matrix3;
+        Mat4 {
+            x_axis: m.x_axis.extend(0.0),
+            y_axis: m.y_axis.extend(0.0),
+            z_axis: m.z_axis.extend(0.0),
+            w_axis: self.translation.extend(1.0),
+        }
+    }
+
+    /// The scale, rotation and translation the transform is made of, if it is made of them.
+    pub fn to_scale_rotation_translation(self) -> (Vec3, Quat, Vec3) {
+        self.to_mat4().to_scale_rotation_translation()
+    }
+
+    /// The point `p` transformed, translation included.
+    pub fn transform_point3(self, p: Vec3) -> Vec3 {
+        self.transform_point3a(p.to_vec3a()).to_vec3()
+    }
+
+    /// The direction `v` transformed, without the translation.
+    pub fn transform_vector3(self, v: Vec3) -> Vec3 {
+        self.matrix3.mul_vec3(v)
+    }
+
+    /// The point `p` transformed, translation included.
+    pub fn transform_point3a(self, p: Vec3A) -> Vec3A {
+        self.matrix3.mul_vec3a(p) + self.translation
+    }
+
+    /// The direction `v` transformed, without the translation.
+    pub fn transform_vector3a(self, v: Vec3A) -> Vec3A {
+        self.matrix3.mul_vec3a(v)
+    }
+
+    /// The inverse transform.
+    pub fn inverse(self) -> Affine3A {
+        let matrix3 = self.matrix3.inverse();
+        Affine3A { matrix3, translation: -matrix3.mul_vec3a(self.translation) }
+    }
+
+    /// Whether each element differs from that of `rhs` by `max_abs_diff` at most.
+    pub fn abs_diff_eq(self, rhs: Affine3A, max_abs_diff: f32) -> bool {
+        self.to_mat4().abs_diff_eq(rhs.to_mat4(), max_abs_diff)
+    }
+}
+
+impl Mul<Affine3A> for Affine3A {
+    type Output = Affine3A;
+    fn mul(self, rhs: Affine3A) -> Affine3A {
+        Affine3A { matrix3: self.matrix3 * rhs.matrix3, translation: self.transform_point3a(rhs.translation) }
+    }
+}
+
+impl Default for Affine3A {
+    fn default() -> Affine3A {
+        Affine3A::IDENTITY
+    }
+}

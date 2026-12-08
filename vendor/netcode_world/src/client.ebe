@@ -1,0 +1,777 @@
+// A client's side: the server's entities mirrored in its own world, predicted or shown in
+// the past as their roles say.
+
+use core::msgpack;
+use core::reflect::{Ref, Value};
+use netcode::{Client, ClientEvent, ClientId, CodecError, Delivery, DisconnectReason, InterpolationClock, Reader, SendError, Tick, Writer};
+use world::{Entity, World, map_entities};
+
+/// What happened on a [NetClient] since [NetClient::events] was last called. Messages of
+/// the protocol go to the world instead.
+pub enum NetClientEvent {
+    /// The server took the client, and gave it this id.
+    Connected(ClientId),
+    /// The connection ended, or never began.
+    Disconnected(DisconnectReason),
+    /// The server sent bytes of the game's own ([NetServer::send_raw]).
+    Raw(Vec<u8>),
+    /// An entity of the server's came: this is the client's entity for it.
+    Spawned(Entity),
+    /// The server despawned an entity, or stopped sending it: the client's entity for it
+    /// was despawned.
+    Despawned(Entity),
+}
+
+/// How many ticks of predictions a client keeps.
+const HISTORY_TICKS: u32 = 256;
+/// How many snapshots of an interpolated component a client keeps.
+const BUFFERED: usize = 32;
+/// How many ticks a despawned entity is remembered, so late packets do not bring it back.
+const GRAVE_TICKS: u32 = 1200;
+
+/// A value at a tick.
+struct Stamped {
+    tick: Tick,
+    value: Value,
+    /// Not sent at this tick: the value before still held then.
+    hold: bool,
+}
+
+struct Track {
+    number: u16,
+    tick: Tick,
+}
+
+struct Confirmed {
+    number: u16,
+    tick: Tick,
+    value: Value,
+    checked: bool,
+}
+
+struct Series {
+    number: u16,
+    states: Vec<Stamped>,
+}
+
+/// One entity of the server's, as the client has it.
+struct Mirror {
+    local: Entity,
+    server: u64,
+    role: Role,
+    ticks: Vec<Track>,
+    confirmed: Vec<Confirmed>,
+    history: Vec<Series>,
+    buffers: Vec<Series>,
+}
+
+impl Mirror {
+    fn new(local: Entity, server: u64, role: Role) -> Mirror {
+        Mirror { local, server, role, ticks: Vec::new(), confirmed: Vec::new(), history: Vec::new(), buffers: Vec::new() }
+    }
+
+    /// Whether a value of component `number` at `tick` is newer than what was applied;
+    /// notes it if so.
+    fn fresh(&mut self, number: u16, tick: Tick) -> bool {
+        for t in self.ticks.iter_mut() {
+            if t.number == number {
+                if tick <= t.tick {
+                    return false;
+                }
+                t.tick = tick;
+                return true;
+            }
+        }
+        self.ticks.push(Track { number, tick });
+        true
+    }
+
+    fn forget(&mut self, number: u16) {
+        self.confirmed.retain(|c| c.number != number);
+        self.history.retain(|s| s.number != number);
+        self.buffers.retain(|s| s.number != number);
+    }
+}
+
+fn series(list: &mut Vec<Series>, number: u16) -> &mut Series {
+    let mut at = list.len();
+    for i in 0..list.len() {
+        if list[i].number == number {
+            at = i;
+        }
+    }
+    if at == list.len() {
+        list.push(Series { number, states: Vec::new() });
+    }
+    &mut list[at]
+}
+
+fn find_series(list: [Series], number: u16) -> Option<&Series> {
+    for s in &list {
+        if s.number == number {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn state_at(s: &Series, tick: Tick) -> Option<&Value> {
+    for st in s.states.iter() {
+        if st.tick == tick {
+            return Some(&st.value);
+        }
+    }
+    None
+}
+
+/// A `netcode::Client` whose world mirrors what the server replicates to it.
+///
+/// ```no_run
+/// # use netcode::{Client, Config, NullTransport, Tick};
+/// # use world::World;
+/// # fn simulate(world: &mut World, tick: Tick) {}
+/// # let protocol = Protocol::new("my-game/1");
+/// # let client = Client::new(Box::new(NullTransport::new()), 0, protocol.config(), "Ada".bytes(), 0.0);
+/// # let mut world = World::new();
+/// # let now = 0.0;
+/// # let current: Tick = 0;
+/// let mut net = NetClient::new(client, protocol, 1.0 / 60.0, 1.0 / 20.0);
+/// loop {
+///     net.update(&mut world, now);
+///     for event in net.events().into_iter() {
+///         // .. connected, disconnected, entities spawned ..
+///     }
+///     if let Some(from) = net.take_rollback() {
+///         // the server disagreed with a prediction: the predicted components are back
+///         // as they were after tick `from`; step them again with the inputs since
+///         for tick in from + 1..current { simulate(&mut world, tick); net.record(&world, tick); }
+///     }
+///     // each tick: simulate the predicted entities, then
+///     net.record(&world, current);
+///     // each frame:
+///     net.interpolate(&mut world, now);
+///     net.flush(now);
+/// }
+/// ```
+///
+/// Each entity of the server's gets an entity in the client's world with a [Replicated]
+/// component, and its components as they arrive. An `Entity` inside a component or a
+/// message is changed to the client's entity for it.
+pub struct NetClient {
+    net: Client,
+    protocol: Protocol,
+    id: Option<ClientId>,
+    by_server: Map<u64, u64>,
+    mirrors: Map<u64, Mirror>,
+    graveyard: Map<u64, Tick>,
+    any_packet: bool,
+    newest_packet: u16,
+    ack_bits: u32,
+    need_ack: bool,
+    newest_tick: Option<Tick>,
+    clock: InterpolationClock,
+    rollback: Option<Tick>,
+    rollbacks: u32,
+    rendered: f64,
+    events: Vec<NetClientEvent>,
+}
+
+impl NetClient {
+    /// Replication on `net`, which must run with `protocol.config()`'s protocol id, for a
+    /// server whose ticks are `step` seconds and which sends a snapshot every
+    /// `snapshot_interval` seconds.
+    pub fn new(net: Client, protocol: Protocol, step: f64, snapshot_interval: f64) -> NetClient {
+        NetClient {
+            net,
+            protocol,
+            id: None,
+            by_server: Map::new(),
+            mirrors: Map::new(),
+            graveyard: Map::new(),
+            any_packet: false,
+            newest_packet: 0,
+            ack_bits: 0,
+            need_ack: false,
+            newest_tick: None,
+            clock: InterpolationClock::new(step, InterpolationClock::delay_for(snapshot_interval, 0.0)),
+            rollback: None,
+            rollbacks: 0,
+            rendered: 0.0,
+            events: Vec::new(),
+        }
+    }
+
+    /// The connection underneath.
+    pub fn client(&mut self) -> &mut Client {
+        &mut self.net
+    }
+
+    /// The protocol.
+    pub fn protocol(&self) -> &Protocol {
+        &self.protocol
+    }
+
+    /// The id the server gave this client, once it said.
+    pub fn id(&self) -> Option<ClientId> {
+        self.id
+    }
+
+    /// The newest server tick a snapshot came from.
+    pub fn newest_tick(&self) -> Option<Tick> {
+        self.newest_tick
+    }
+
+    /// The server's tick now, as best known from the snapshots, fractional: what a client
+    /// starts its own ticks from.
+    pub fn server_tick(&self, now: f64) -> f64 {
+        self.clock.server_tick(now)
+    }
+
+    /// The clock interpolation runs on, to change its delay.
+    pub fn clock(&mut self) -> &mut InterpolationClock {
+        &mut self.clock
+    }
+
+    /// What happened since the last call, oldest first.
+    pub fn events(&mut self) -> Vec<NetClientEvent> {
+        core::replace(&mut self.events, Vec::new())
+    }
+
+    /// The server tick the client shows now, as [NetClient::interpolate] last placed things:
+    /// what a client sends with its input so the server judges its hits against what it
+    /// saw (`netcode::rewind_tick`). Its low 16 bits; never 0, which means the present.
+    pub fn view_tick(&self) -> u16 {
+        let low = (self.rendered as u64 & 0xffff) as u16;
+        if low == 0 { 1 } else { low }
+    }
+
+    /// How many times the server disagreed with a prediction.
+    pub fn rollbacks(&self) -> u32 {
+        self.rollbacks
+    }
+
+    /// The client's entity for the server's `entity`, if it has one.
+    pub fn local(&self, server: Entity) -> Option<Entity> {
+        match self.by_server.get(&server.to_bits()) {
+            Some(bits) => Some(Entity::from_bits(*bits)),
+            None => None,
+        }
+    }
+
+    /// The server's entity for the client's `entity`, if it came from the server.
+    pub fn remote(&self, local: Entity) -> Option<Entity> {
+        match self.mirrors.get(&local.to_bits()) {
+            Some(m) => Some(Entity::from_bits(m.server)),
+            None => None,
+        }
+    }
+
+    /// The client's entities that came from the server, and how it treats each.
+    pub fn entities(&self) -> Vec<(Entity, Role)> {
+        let mut out = Vec::new();
+        for item in self.mirrors.iter() {
+            out.push((item._1.local, item._1.role));
+        }
+        out
+    }
+
+    /// Take in what arrived: snapshots change the world, messages go into it. A prediction
+    /// the server disagreed with leaves a rollback for [NetClient::take_rollback].
+    pub fn update(&mut self, world: &mut World, now: f64) {
+        self.net.update(now);
+        for event in self.net.events().into_iter() {
+            match event {
+                ClientEvent::Connected => {}
+                ClientEvent::Disconnected(reason) => self.events.push(NetClientEvent::Disconnected(reason)),
+                ClientEvent::Message(bytes) => {
+                    if self.message(world, bytes.as_slice(), now).is_err() {
+                        // a message the client cannot read is dropped; the next snapshot
+                        // brings the state again
+                    }
+                }
+            }
+        }
+        self.check_predictions(world);
+    }
+
+    fn message(&mut self, world: &mut World, bytes: [u8], now: f64) -> Result<(), CodecError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut r = Reader::new(bytes);
+        let tag = r.read_u8()?;
+        if tag == TAG_RAW {
+            self.events.push(NetClientEvent::Raw(r.read_rest().to_vec()));
+        } else if tag == TAG_WELCOME {
+            let id = r.read_varint()? as ClientId;
+            self.id = Some(id);
+            self.events.push(NetClientEvent::Connected(id));
+        } else if tag == TAG_SNAPSHOT {
+            let number = r.read_u16()?;
+            let tick = r.read_varint()? as Tick;
+            if mark_seen(&mut self.any_packet, &mut self.newest_packet, &mut self.ack_bits, number) {
+                self.need_ack = true;
+            }
+            self.clock.observe(tick, now);
+            let newer = match self.newest_tick {
+                Some(t) => tick > t,
+                None => true,
+            };
+            if newer {
+                if let Some(previous) = self.newest_tick {
+                    self.hold_buffers(previous);
+                }
+                self.newest_tick = Some(tick);
+                self.bury_old(tick);
+            }
+            while !r.is_empty() {
+                self.read_record(world, &mut r, tick)?;
+            }
+        } else if tag == TAG_COMPONENT {
+            let tick = r.read_varint()? as Tick;
+            let bits = read_entity(&mut r)?;
+            let role = Role::from_bits(r.read_u8()?);
+            let number = r.read_varint()? as u16;
+            let value = r.read_bytes(MAX_VALUE)?;
+            if !self.buried(bits, tick) {
+                let local = self.ensure(world, bits, role);
+                self.component(world, local, number, false, value, tick)?;
+            }
+        } else if tag == TAG_MESSAGE {
+            let number = r.read_varint()? as usize;
+            if number >= self.protocol.messages.len() {
+                return Err(CodecError::Invalid(String::from("an unknown message")));
+            }
+            let info = self.protocol.messages[number].info;
+            let mut value = match msgpack::read(r.read_rest(), info) {
+                Ok(v) => v,
+                Err(e) => return Err(CodecError::Invalid(e.message.clone())),
+            };
+            self.map_from_server(world, &mut value, false);
+            let rule = &self.protocol.messages[number];
+            (rule.to_client)(world, value);
+        }
+        Ok(())
+    }
+
+    /// One entity record of a snapshot.
+    fn read_record(&mut self, world: &mut World, r: &mut Reader, tick: Tick) -> Result<(), CodecError> {
+        let bits = read_entity(r)?;
+        let flags = r.read_u8()?;
+        if flags & FLAG_DESPAWN != 0 {
+            if r.read_varint()? != 0 {
+                return Err(CodecError::Invalid(String::from("a despawn with components")));
+            }
+            self.despawn_server(world, bits, tick);
+            return Ok(());
+        }
+        let dead = self.buried(bits, tick);
+        let local = if dead { Entity::placeholder() } else { self.ensure(world, bits, Role::from_bits(flags)) };
+        let empty: Vec<u8> = Vec::new();
+        loop {
+            let key = r.read_varint()?;
+            if key == 0 {
+                break;
+            }
+            let removed = key & 1 == 1;
+            let number = ((key >> 1) - 1) as u16;
+            let bytes = if removed { empty.as_slice() } else { r.read_bytes(MAX_VALUE)? };
+            if !dead {
+                self.component(world, local, number, removed, bytes, tick)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn buried(&self, bits: u64, tick: Tick) -> bool {
+        match self.graveyard.get(&bits) {
+            Some(t) => tick <= *t,
+            None => false,
+        }
+    }
+
+    fn bury_old(&mut self, tick: Tick) {
+        if tick % 64 == 0 {
+            self.graveyard.retain(|_key, t| *t + GRAVE_TICKS > tick);
+        }
+    }
+
+    /// The client's entity for the server's, made if there is none, with `role`.
+    fn ensure(&mut self, world: &mut World, bits: u64, role: Role) -> Entity {
+        let local = self.local_for(world, bits);
+        let m = self.mirrors.get_mut(&local.to_bits()).unwrap();
+        if m.role.bits() != role.bits() {
+            m.role = role;
+            m.history.clear();
+            m.buffers.clear();
+            m.confirmed.clear();
+            world.insert(local, Replicated { server: bits, role });
+        }
+        local
+    }
+
+    fn local_for(&mut self, world: &mut World, bits: u64) -> Entity {
+        if let Some(local) = self.by_server.get(&bits) {
+            return Entity::from_bits(*local);
+        }
+        let local = world.spawn();
+        world.insert(local, Replicated { server: bits, role: Role::Plain });
+        self.by_server.insert(bits, local.to_bits());
+        self.mirrors.insert(local.to_bits(), Mirror::new(local, bits, Role::Plain));
+        self.events.push(NetClientEvent::Spawned(local));
+        local
+    }
+
+    fn despawn_server(&mut self, world: &mut World, bits: u64, tick: Tick) {
+        let newer = match self.graveyard.get(&bits) {
+            Some(t) => tick > *t,
+            None => true,
+        };
+        if newer {
+            self.graveyard.insert(bits, tick);
+        }
+        if let Some(local) = self.by_server.remove(&bits) {
+            self.mirrors.remove(&local);
+            let entity = Entity::from_bits(local);
+            world.despawn(entity);
+            self.events.push(NetClientEvent::Despawned(entity));
+        }
+    }
+
+    /// Change the server's entities in a value to the client's; one the client does not
+    /// have yet is made when `spawn`, else becomes `Entity::placeholder`.
+    fn map_from_server(&mut self, world: &mut World, value: &mut Value, spawn: bool) {
+        let me = self as *NetClient;
+        let w = world as *World;
+        let map = |e: Entity| -> Entity {
+            if e == Entity::placeholder() {
+                return e;
+            }
+            unchecked {
+                let client = &mut *me;
+                match client.by_server.get(&e.to_bits()) {
+                    Some(local) => Entity::from_bits(*local),
+                    None => {
+                        if spawn && !client.graveyard.contains_key(&e.to_bits()) {
+                            client.local_for(&mut *w, e.to_bits())
+                        } else {
+                            Entity::placeholder()
+                        }
+                    }
+                }
+            }
+        };
+        map_entities(value.as_mut(), &map);
+    }
+
+    fn component(&mut self, world: &mut World, local: Entity, number: u16, removed: bool, bytes: [u8], tick: Tick) -> Result<(), CodecError> {
+        if number as usize >= self.protocol.components.len() {
+            return Err(CodecError::Invalid(format("component number {} is not in the protocol", number)));
+        }
+        let fresh = match self.mirrors.get_mut(&local.to_bits()) {
+            Some(m) => m.fresh(number, tick),
+            None => false,
+        };
+        if !fresh {
+            return Ok(());
+        }
+        let rule = &self.protocol.components[number as usize];
+        if removed {
+            (rule.remove)(world, local);
+            self.mirrors.get_mut(&local.to_bits()).unwrap().forget(number);
+            return Ok(());
+        }
+        let mut value = match msgpack::read(bytes, rule.info) {
+            Ok(v) => v,
+            Err(e) => return Err(CodecError::Invalid(e.message.clone())),
+        };
+        self.map_from_server(world, &mut value, true);
+        let rule = &self.protocol.components[number as usize];
+        let present = world.changed_tick(local, rule.info.id).is_some();
+        let m = self.mirrors.get_mut(&local.to_bits()).unwrap();
+        match m.role {
+            Role::Predicted if rule.predicted => {
+                if !present {
+                    (rule.insert)(world, local, (rule.clone)(value.as_ref()));
+                }
+                let mut replaced = false;
+                for c in m.confirmed.iter_mut() {
+                    if c.number == number {
+                        if tick >= c.tick {
+                            c.tick = tick;
+                            c.value = (rule.clone)(value.as_ref());
+                            c.checked = false;
+                        }
+                        replaced = true;
+                    }
+                }
+                if !replaced {
+                    m.confirmed.push(Confirmed { number, tick, value, checked: false });
+                }
+            }
+            Role::Interpolated if rule.interpolated => {
+                if !present {
+                    (rule.insert)(world, local, (rule.clone)(value.as_ref()));
+                }
+                let s = series(&mut m.buffers, number);
+                let mut at = s.states.len();
+                while at > 0 && s.states[at - 1].tick > tick {
+                    at -= 1;
+                }
+                s.states.insert(at, Stamped { tick, value, hold: false });
+                while s.states.len() > BUFFERED {
+                    s.states.remove(0);
+                }
+            }
+            _ => (rule.insert)(world, local, value),
+        }
+        Ok(())
+    }
+
+    /// A snapshot newer than `previous` arrived: an interpolated value not sent with the
+    /// snapshot of `previous` still held then.
+    fn hold_buffers(&mut self, previous: Tick) {
+        for m in self.mirrors.values_mut() {
+            for s in m.buffers.iter_mut() {
+                let n = s.states.len();
+                if n == 0 || s.states[n - 1].tick >= previous {
+                    continue;
+                }
+                if s.states[n - 1].hold {
+                    s.states[n - 1].tick = previous;
+                } else {
+                    let rule = &self.protocol.components[s.number as usize];
+                    let copy = (rule.clone)(s.states[n - 1].value.as_ref());
+                    s.states.push(Stamped { tick: previous, value: copy, hold: true });
+                }
+            }
+        }
+    }
+
+    /// Check the server's values of predicted components against what was predicted for
+    /// their ticks.
+    fn check_predictions(&mut self, world: &mut World) {
+        let mut wrong: Option<Tick> = None;
+        let me = self as *NetClient;
+        for m in self.mirrors.values_mut() {
+            if m.role.bits() != Role::Predicted.bits() {
+                continue;
+            }
+            for c in m.confirmed.iter_mut() {
+                if c.checked {
+                    continue;
+                }
+                c.checked = true;
+                let rule = unchecked { &(&*me).protocol.components[c.number as usize] };
+                let predicted = match find_series(m.history.as_slice(), c.number) {
+                    Some(s) => state_at(s, c.tick),
+                    None => None,
+                };
+                match predicted {
+                    Some(p) => {
+                        if (rule.error)(p.as_ref(), c.value.as_ref()) > rule.threshold {
+                            wrong = Some(match wrong {
+                                Some(t) => t.min(c.tick),
+                                None => c.tick,
+                            });
+                        }
+                    }
+                    None => {
+                        // nothing predicted for that tick yet: take the server's
+                        let known = match find_series(m.history.as_slice(), c.number) {
+                            Some(s) => !s.states.is_empty() && s.states[s.states.len() - 1].tick > c.tick,
+                            None => false,
+                        };
+                        if !known {
+                            (rule.insert)(world, m.local, (rule.clone)(c.value.as_ref()));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(t) = wrong {
+            self.restore(world, t);
+            self.rollbacks += 1;
+            self.rollback = Some(match self.rollback {
+                Some(r) => r.min(t),
+                None => t,
+            });
+        }
+    }
+
+    /// Put every predicted component back as it was after tick `t`: the server's value
+    /// where one came for `t`, else what was predicted then.
+    fn restore(&mut self, world: &mut World, t: Tick) {
+        let me = self as *NetClient;
+        for m in self.mirrors.values_mut() {
+            if m.role.bits() != Role::Predicted.bits() {
+                continue;
+            }
+            let rules = unchecked { (&*me).protocol.components.as_slice() };
+            for n in 0..rules.len() {
+                let rule = &rules[n];
+                if !rule.predicted {
+                    continue;
+                }
+                let number = n as u16;
+                let mut value: Option<Value> = None;
+                for c in m.confirmed.iter() {
+                    if c.number == number && c.tick == t {
+                        value = Some((rule.clone)(c.value.as_ref()));
+                    }
+                }
+                if value.is_none() {
+                    if let Some(s) = find_series(m.history.as_slice(), number) {
+                        if let Some(v) = state_at(s, t) {
+                            value = Some((rule.clone)(v.as_ref()));
+                        }
+                    }
+                }
+                let s = series(&mut m.history, number);
+                s.states.retain(|st| st.tick < t);
+                if let Some(v) = value {
+                    s.states.push(Stamped { tick: t, value: (rule.clone)(v.as_ref()), hold: false });
+                    (rule.insert)(world, m.local, v);
+                }
+            }
+        }
+    }
+
+    /// The tick to simulate again from, if the server disagreed with a prediction: the
+    /// predicted components are as they were after it. Step the ticks after it again,
+    /// calling [NetClient::record] after each.
+    pub fn take_rollback(&mut self) -> Option<Tick> {
+        core::replace(&mut self.rollback, None)
+    }
+
+    /// Keep the predicted components as they are after tick `tick`, to check against the
+    /// server's when its values for that tick come.
+    pub fn record(&mut self, world: &World, tick: Tick) {
+        let me = self as *NetClient;
+        for m in self.mirrors.values_mut() {
+            if m.role.bits() != Role::Predicted.bits() {
+                continue;
+            }
+            let rules = unchecked { (&*me).protocol.components.as_slice() };
+            for n in 0..rules.len() {
+                let rule = &rules[n];
+                if !rule.predicted {
+                    continue;
+                }
+                let mut copy: Option<Value> = None;
+                let output = &mut copy;
+                (rule.visit)(world, m.local, &|value: Ref| { *output = Some((rule.clone)(value)); });
+                let Some(value) = copy else { continue; };
+                let s = series(&mut m.history, n as u16);
+                s.states.retain(|st| st.tick < tick && st.tick + HISTORY_TICKS > tick);
+                s.states.push(Stamped { tick, value, hold: false });
+            }
+        }
+    }
+
+    /// Put each interpolated component where the server had it a moment before `now`,
+    /// blended between the snapshots around that moment. Call it once a frame.
+    pub fn interpolate(&mut self, world: &mut World, now: f64) {
+        if !self.clock.is_known() {
+            return;
+        }
+        let at = self.clock.render_tick(now);
+        self.rendered = at;
+        let me = self as *NetClient;
+        for m in self.mirrors.values_mut() {
+            if m.role.bits() != Role::Interpolated.bits() {
+                continue;
+            }
+            for s in m.buffers.iter_mut() {
+                if s.states.is_empty() {
+                    continue;
+                }
+                let rule = unchecked { &(&*me).protocol.components[s.number as usize] };
+                // the last state at or before `at`, and the one after it
+                let mut a = 0usize;
+                while a + 1 < s.states.len() && (s.states[a + 1].tick as f64) <= at {
+                    a += 1;
+                }
+                if a > 0 {
+                    s.states.drain(0..a);
+                    a = 0;
+                }
+                let value = if a + 1 < s.states.len() && (s.states[a].tick as f64) <= at {
+                    let t0 = s.states[a].tick as f64;
+                    let t1 = s.states[a + 1].tick as f64;
+                    let t = ((at - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32;
+                    (rule.blend)(s.states[a].value.as_ref(), s.states[a + 1].value.as_ref(), t)
+                } else {
+                    (rule.clone)(s.states[a].value.as_ref())
+                };
+                (rule.insert)(world, m.local, value);
+            }
+        }
+    }
+
+    /// Queue bytes of the game's own for the server; they arrive as
+    /// [NetServerEvent::Raw].
+    pub fn send_raw(&mut self, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
+        let mut w = Writer::with_capacity(bytes.len() + 1);
+        w.write_u8(TAG_RAW);
+        w.write_raw(bytes);
+        self.net.send(delivery, w.bytes())
+    }
+
+    /// Send the server a message of the protocol; the client's entities in it are changed
+    /// to the server's.
+    pub fn send_message<T>(&mut self, message: T) -> Result<(), SendError> {
+        let number = self.protocol.message_index::<T>();
+        let delivery = self.protocol.messages[number].delivery;
+        let mut value = Value::of(message);
+        let me = self as *NetClient;
+        let map = |e: Entity| -> Entity {
+            unchecked {
+                match (&*me).mirrors.get(&e.to_bits()) {
+                    Some(m) => Entity::from_bits(m.server),
+                    None => Entity::placeholder(),
+                }
+            }
+        };
+        map_entities(value.as_mut(), &map);
+        let mut w = Writer::new();
+        w.write_u8(TAG_MESSAGE);
+        w.write_varint(number as u64);
+        let mut body: Vec<u8> = Vec::new();
+        if msgpack::write(value.as_ref(), false, &mut body).is_err() {
+            panic("the message `{}` cannot be written", type_name::<T>());
+        }
+        w.write_raw(body.as_slice());
+        self.net.send(delivery, w.bytes())
+    }
+
+    /// Send what is queued, and acknowledge the snapshots that arrived.
+    pub fn flush(&mut self, now: f64) {
+        if self.need_ack && self.net.is_connected() {
+            let mut w = Writer::new();
+            w.write_u8(TAG_ACK);
+            w.write_u16(self.newest_packet);
+            w.write_u32(self.ack_bits);
+            if self.net.send(Delivery::Unreliable, w.bytes()).is_ok() {
+                self.need_ack = false;
+            }
+        }
+        self.net.flush(now);
+    }
+
+    /// Leave the server.
+    pub fn disconnect(&mut self, now: f64) {
+        self.net.disconnect(now);
+    }
+
+    /// Despawn every entity that came from the server, and forget them: after leaving.
+    pub fn clear(&mut self, world: &mut World) {
+        for item in self.mirrors.iter() {
+            world.despawn(item._1.local);
+        }
+        self.mirrors.clear();
+        self.by_server.clear();
+        self.graveyard.clear();
+        self.newest_tick = None;
+    }
+}

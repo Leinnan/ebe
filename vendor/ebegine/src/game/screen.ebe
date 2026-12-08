@@ -1,0 +1,180 @@
+//! Stack-based game screen management (XNA / MonoGame `ScreenManager` parity): title
+//! screens, gameplay, pause overlays, and modals with independent update/draw blocking.
+
+use ebegine::app::{AppDesc, Frame};
+
+/// Navigation action returned by [Screen::update].
+pub enum ScreenAction {
+    /// Keep the stack unchanged.
+    None,
+    /// Push a new screen on top of the stack.
+    Push(Box<dyn Screen>),
+    /// Pop the top screen off the stack.
+    Pop,
+    /// Replace the top screen with another.
+    Replace(Box<dyn Screen>),
+    /// Clear the whole stack and push a single screen.
+    ClearTo(Box<dyn Screen>),
+}
+
+/// One screen on a [ScreenStack] (menu, gameplay, pause overlay, dialog).
+pub trait Screen {
+    /// Called when the screen enters the stack.
+    fn on_enter(&mut self, _ctx: &mut GameCtx) {}
+    /// Called when the screen leaves the stack.
+    fn on_exit(&mut self, _ctx: &mut GameCtx) {}
+    /// When true (default), screens below this one are not updated.
+    fn blocks_update(&self) -> bool {
+        true
+    }
+    /// When true (default), screens below this one are not drawn. Set false for translucent
+    /// pause menus or HUD overlays.
+    fn blocks_draw(&self) -> bool {
+        true
+    }
+    /// Per-tick update; returns an optional [ScreenAction] applied immediately.
+    fn update(&mut self, ctx: &mut GameCtx, time: GameTime) -> ScreenAction;
+    /// Per-frame draw.
+    fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime);
+}
+
+/// A stack of [Screen]s with overlay-aware updating (top-down until blocked) and drawing
+/// (bottom-up from the topmost opaque screen).
+pub struct ScreenStack {
+    screens: Vec<Box<dyn Screen>>,
+}
+
+impl ScreenStack {
+    /// An empty stack.
+    pub fn new() -> ScreenStack {
+        ScreenStack { screens: Vec::new() }
+    }
+
+    /// Pushes `screen` onto the top of the stack and calls [Screen::on_enter].
+    pub fn push(&mut self, mut screen: Box<dyn Screen>, ctx: &mut GameCtx) {
+        screen.on_enter(ctx);
+        self.screens.push(screen);
+    }
+
+    /// Pops the top screen, calling [Screen::on_exit], and returns whether one was popped.
+    pub fn pop(&mut self, ctx: &mut GameCtx) -> bool {
+        match self.screens.pop() {
+            Some(mut s) => {
+                s.on_exit(ctx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replaces the top screen with `screen`.
+    pub fn replace(&mut self, screen: Box<dyn Screen>, ctx: &mut GameCtx) {
+        let _ = self.pop(ctx);
+        self.push(screen, ctx);
+    }
+
+    /// Removes every screen from the stack, calling [Screen::on_exit] top-down.
+    pub fn clear(&mut self, ctx: &mut GameCtx) {
+        while self.pop(ctx) {}
+    }
+
+    /// Number of screens currently on the stack.
+    pub fn len(&self) -> usize {
+        self.screens.len()
+    }
+
+    /// True when no screens remain.
+    pub fn is_empty(&self) -> bool {
+        self.screens.is_empty()
+    }
+
+    /// Updates screens from the top down until a screen returns `blocks_update() == true`,
+    /// then applies any resulting [ScreenAction]s.
+    pub fn update(&mut self, ctx: &mut GameCtx, time: GameTime) {
+        if self.screens.is_empty() {
+            return;
+        }
+        // Find lowest index to update
+        let mut first = self.screens.len() - 1;
+        while first > 0 && !self.screens[first].blocks_update() {
+            first -= 1;
+        }
+        let mut action = ScreenAction::None;
+        let mut i = self.screens.len();
+        while i > first {
+            i -= 1;
+            let next = self.screens[i].update(ctx, time);
+            match next {
+                ScreenAction::None => {}
+                other => {
+                    action = other;
+                    break;
+                }
+            }
+        }
+        match action {
+            ScreenAction::None => {}
+            ScreenAction::Push(s) => self.push(s, ctx),
+            ScreenAction::Pop => {
+                let _ = self.pop(ctx);
+            }
+            ScreenAction::Replace(s) => self.replace(s, ctx),
+            ScreenAction::ClearTo(s) => {
+                self.clear(ctx);
+                self.push(s, ctx);
+            }
+        }
+    }
+
+    /// Draws visible screens bottom-up starting at the topmost screen with
+    /// `blocks_draw() == true`.
+    pub fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        if self.screens.is_empty() {
+            return;
+        }
+        let mut first = self.screens.len() - 1;
+        while first > 0 && !self.screens[first].blocks_draw() {
+            first -= 1;
+        }
+        let mut i = first;
+        while i < self.screens.len() {
+            self.screens[i].draw(ctx, frame, time);
+            i += 1;
+        }
+    }
+}
+
+struct ScreenGame {
+    initial: Option<Box<dyn Screen>>,
+    stack: ScreenStack,
+}
+
+impl Game for ScreenGame {
+    fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String> {
+        if let Some(screen) = self.initial.take() {
+            self.stack.push(screen, ctx);
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, ctx: &mut GameCtx, time: GameTime) {
+        self.stack.update(ctx, time);
+        if self.stack.is_empty() {
+            ctx.quit();
+        }
+    }
+
+    fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        self.stack.draw(ctx, frame, time);
+    }
+
+    fn on_unload(&mut self, ctx: &mut GameCtx) {
+        self.stack.clear(ctx);
+    }
+}
+
+/// Runs a screen stack starting with `initial_screen`. Popping the last screen quits.
+pub fn run_screens(desc: &AppDesc, config: &GameConfig, initial_screen: Box<dyn Screen>) -> Result<(), GameError> {
+    let mut game = ScreenGame { initial: Some(initial_screen), stack: ScreenStack::new() };
+    run_game(desc, config, &mut game)
+}

@@ -1,0 +1,57 @@
+// Phase 4C tests: GpuBackend selection, device-lost detection & App::recover_device,
+// and SecondaryWindow multi-window rendering sharing the primary App's Gpu.
+
+use core::math3d::Vec4;
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu::{ColorAttachment, Gpu, GpuBackend, GpuDesc, PassDesc};
+
+#[test]
+fn gpu_backend_selection_and_device_recovery_work() {
+    let gpu = Gpu::headless_with(&GpuDesc::new().with_backend(GpuBackend::Primary)).unwrap();
+    assert(!gpu.is_lost());
+    assert(gpu.lost().is_none());
+
+    let mut app = App::new(&AppDesc::headless(32, 32)).unwrap();
+    assert(app.device_lost().is_none());
+    app.recover_device().unwrap();
+    assert(app.device_lost().is_none());
+
+    // Confirm rendering still works after recovery
+    let frame = app.frame().unwrap();
+    {
+        let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), Vec4::new(0.2, 0.8, 0.4, 1.0))].as_slice()));
+        let _ = pass;
+    }
+    app.finish(frame);
+}
+
+#[test]
+fn secondary_window_renders_sharing_main_app_gpu() {
+    let mut app = App::new(&AppDesc::headless(32, 32)).unwrap();
+    let mut win2 = app.open_window("Inspector", 48, 24, true).unwrap();
+    assert(win2.is_open());
+    assert_eq(win2.size(), (48, 24));
+    assert(win2.id() >= 2);
+
+    // Render blue into secondary window
+    let sf = win2.begin_frame(app.gpu()).unwrap();
+    assert_eq(sf.width(), 48);
+    assert_eq(sf.height(), 24);
+    {
+        let pass = sf.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(sf.view(), Vec4::new(0.0, 0.0, 1.0, 1.0))].as_slice()));
+        let _ = pass;
+    }
+    win2.finish_frame(app.gpu(), sf);
+
+    let tex = win2.captured_texture().unwrap();
+    let pixels = app.gpu().read_texture(tex, 0, 0).unwrap();
+    let mid = (12 * 48 + 24) * 4;
+    assert(pixels[mid] < 10 && pixels[mid + 1] < 10 && pixels[mid + 2] > 200);
+
+    // Resize & close cleanly
+    win2.set_size(64, 32);
+    assert_eq(win2.size(), (64, 32));
+    win2.close();
+    assert(!win2.is_open());
+    assert(win2.begin_frame(app.gpu()).is_none());
+}

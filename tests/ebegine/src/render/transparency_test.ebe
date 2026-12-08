@@ -1,0 +1,153 @@
+// See-through things: put over what is behind them one by one from the farthest, or all at
+// once in weighted sums; faded where they meet the solid things behind them; and things
+// with holes cut by their alpha as coverage where a texel has several samples.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu::{Format, SamplerDesc, Tier};
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Queue, SceneSettings, Transparency, View, ViewId, Viewport};
+
+// a frame of `list` seen from the front, see-through things put over as `transparency`
+// says, with `samples` a texel and see-through things fading `soft` units in front of the
+// solid ones; and whether the see-through things were summed
+fn weighed_frame(stage: &mut Stage, view: &View, list: &DrawList, transparency: Transparency, samples: u32, soft: f32) -> (Vec<u8>, bool) {
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, transparency, soft_edges: soft, ..SceneSettings::new().with_format(Format::Rgba8).multisampled(samples) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, view, &Lighting::new(), list, &settings);
+    stage.gpu.submit(encoder);
+    (stage.gpu.read_texture(&scene.color, 0, 0).unwrap(), graph.has("scene weighted"))
+}
+
+// the same, once more after the shaders the first frame asked for are compiled
+fn weighed_twice(stage: &mut Stage, view: &View, list: &DrawList, transparency: Transparency, samples: u32, soft: f32) -> (Vec<u8>, bool) {
+    weighed_frame(stage, view, list, transparency, samples, soft);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    weighed_frame(stage, view, list, transparency, samples, soft)
+}
+
+fn weighed_near(a: (u8, u8, u8), b: (u8, u8, u8), by: i32) -> bool {
+    let near = |a: u8, b: u8| -> bool { (a as i32 - b as i32).abs() <= by };
+    near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2)
+}
+
+#[test]
+fn one_layer_summed_is_what_it_is_put_over_sorted() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let glass = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 0.5)).with_queue(Queue::Transparent));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    list.draw(&plate, &glass, Mat4::from_translation(Vec3::new(0.5, 0.0, 1.0)));
+    let (sorted, summed_sorted) = weighed_frame(&mut stage, &front(), &list, Transparency::Sorted, 1, 0.0);
+    assert(!summed_sorted);
+    // the first frame asks for the shaders that sum and is drawn sorted
+    let (first, summed_first) = weighed_frame(&mut stage, &front(), &list, Transparency::Weighted, 1, 0.0);
+    assert(!summed_first);
+    assert_eq(at(first.as_slice(), 40, 32), at(sorted.as_slice(), 40, 32));
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    let (weighted, summed) = weighed_frame(&mut stage, &front(), &list, Transparency::Weighted, 1, 0.0);
+    assert(summed);
+    // over red, over nothing, and red alone
+    for place in [(40usize, 32usize), (56, 32), (24, 32)] {
+        assert(weighed_near(at(weighted.as_slice(), place.0, place.1), at(sorted.as_slice(), place.0, place.1), 2));
+    }
+    assert(weighed_near(at(weighted.as_slice(), 40, 32), (128, 0, 128), 3));
+    assert_eq(at(weighted.as_slice(), 24, 32), (255, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn summed_things_are_the_same_whatever_their_order() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, green) = (plate(&stage, 1.0), green(&stage));
+    let ruby = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(1.0, 0.0, 0.0, 0.5)).with_queue(Queue::Transparent));
+    let sapphire = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 0.5)).with_queue(Queue::Transparent));
+    let mut pictures: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for ruby_first in [true, false] {
+        // two panes as far away as each other, in front of green
+        let mut list = DrawList::new();
+        list.draw(&plate, &green, Mat4::IDENTITY);
+        let pane = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0));
+        if ruby_first {
+            list.draw(&plate, &ruby, pane);
+            list.draw(&plate, &sapphire, pane);
+        } else {
+            list.draw(&plate, &sapphire, pane);
+            list.draw(&plate, &ruby, pane);
+        }
+        let (sorted, _) = weighed_frame(&mut stage, &front(), &list, Transparency::Sorted, 1, 0.0);
+        let (weighted, summed) = weighed_twice(&mut stage, &front(), &list, Transparency::Weighted, 1, 0.0);
+        assert(summed);
+        pictures.push((sorted, weighted));
+    }
+    // sorted, the one drawn last is on top
+    let (a, b) = (at(pictures[0].0.as_slice(), 32, 32), at(pictures[1].0.as_slice(), 32, 32));
+    assert(a.2 > a.0 + 40 && b.0 > b.2 + 40);
+    // summed, both are half of what covers, which is three quarters
+    let (c, d) = (at(pictures[0].1.as_slice(), 32, 32), at(pictures[1].1.as_slice(), 32, 32));
+    assert(weighed_near(c, d, 1));
+    assert(weighed_near(c, (96, 64, 96), 4));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn see_through_things_fade_into_the_solid_ones_just_behind_them() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, red) = (plate(&stage, 4.0), red(&stage));
+    let glass = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 1.0)).with_queue(Queue::Transparent));
+    let view = Camera::perspective(0.8).with_range(0.1, 100.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    // a quarter of a unit in front of the red
+    list.draw(&plate, &glass, Mat4::from_translation(Vec3::new(0.0, 0.0, 0.25)));
+    let (hard, _) = weighed_frame(&mut stage, &view, &list, Transparency::Sorted, 1, 0.0);
+    assert_eq(at(hard.as_slice(), 32, 32), (0, 0, 255));
+    // fading over a unit: a quarter of it is left
+    let (soft, _) = weighed_frame(&mut stage, &view, &list, Transparency::Sorted, 1, 1.0);
+    assert(weighed_near(at(soft.as_slice(), 32, 32), (191, 0, 64), 4));
+    // and over a tenth of one, all of it
+    let (short, _) = weighed_frame(&mut stage, &view, &list, Transparency::Sorted, 1, 0.1);
+    assert_eq(at(short.as_slice(), 32, 32), (0, 0, 255));
+    // summed alike
+    let (summed, was_summed) = weighed_twice(&mut stage, &view, &list, Transparency::Weighted, 1, 1.0);
+    assert(was_summed);
+    assert(weighed_near(at(summed.as_slice(), 32, 32), (191, 0, 64), 4));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn holes_are_cut_by_coverage_where_a_texel_has_several_samples() {
+    let mut stage = stage(Format::Rgba8);
+    // alpha from 0 at the left to 1 at the right of the middle half of the plate
+    let ramp = stage.gpu.texture_from_rgba("ramp", 2, 1, [255u8, 255, 255, 0, 255, 255, 255, 255].as_slice(), false, false);
+    let sampler = stage.gpu.sampler(&SamplerDesc::linear());
+    let cut = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(1.0, 0.0, 0.0, 1.0)).with_texture(0, ramp.view(), &sampler).with_queue(Queue::Masked));
+    let plate = plate(&stage, 2.0);
+    let mut list = DrawList::new();
+    // a quarter of a texel to the right, so that the edge does not fall between texels
+    list.draw(&plate, &cut, Mat4::from_translation(Vec3::new(0.0078125, 0.0, 0.0)));
+    let between = |texels: [u8]| -> usize {
+        let mut count = 0;
+        for x in 24..40 {
+            let red = at(texels, x, 32).0;
+            if red > 30 && red < 225 {
+                count += 1;
+            }
+        }
+        count
+    };
+    // one sample: in or out
+    let (one, _) = weighed_frame(&mut stage, &front(), &list, Transparency::Sorted, 1, 0.0);
+    assert_eq(between(one.as_slice()), 0);
+    assert_eq((at(one.as_slice(), 26, 32), at(one.as_slice(), 38, 32)), ((0, 0, 0), (255, 0, 0)));
+    // four: the edge covers some of a texel's samples
+    let (four, _) = weighed_twice(&mut stage, &front(), &list, Transparency::Sorted, 4, 0.0);
+    assert(between(four.as_slice()) >= 1);
+    assert_eq((at(four.as_slice(), 26, 32), at(four.as_slice(), 38, 32)), ((0, 0, 0), (255, 0, 0)));
+    assert(clean(&mut stage));
+}

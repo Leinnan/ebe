@@ -1,0 +1,361 @@
+//! A mixer on SDL_mixer: buses with volumes, a pool of voices per sound, sounds placed in the
+//! world around a listener, looped sounds whose pitch and volume a game moves every frame (an
+//! engine), voices that pause and resume, and music that crossfades from one track to the next.
+
+use core::math3d::Vec3;
+use core::rand::Rng;
+use sdl3;
+use sdl3_mixer;
+use sdl3_mixer::sys;
+
+/// A voice of a sound's pool: one SDL_mixer track.
+struct Voice {
+    track: sdl3_mixer::Track,
+    play: u64,
+    playing: bool,
+    looped: bool,
+    volume: f32,
+    pitch: f32,
+    pan: f32,
+    position: Option<Vec3>,
+}
+
+/// A loaded sound and its voices.
+struct Entry {
+    audio: sdl3_mixer::Audio,
+    bus: Bus,
+    voices: Vec<Voice>,
+}
+
+/// Music: a file decoded as it plays, from bytes the mixer keeps.
+pub struct Music {
+    audio: sdl3_mixer::Audio,
+    bytes: Vec<u8>,
+}
+
+/// A music track playing, fading in or fading out.
+struct MusicTrack {
+    music: Music,
+    track: sdl3_mixer::Track,
+    volume: f32,
+    fade: f32,
+    seconds: f32,
+}
+
+/// Plays sounds on buses through pools of voices, places them around a [Listener], and
+/// crossfades music, on the default speakers. Open one with [Mixer::open], call `update` once
+/// a frame, and `unload` it when done. Each mixer is a device stream of its own: several
+/// (menus, a race) can play at once.
+pub struct Mixer {
+    /// The volume of everything, from 0 to 1.
+    pub master: f32,
+    /// Each bus's volume, by [Bus::index].
+    pub buses: [f32; 4],
+    /// How sounds in the world fade with distance.
+    pub falloff: Falloff,
+    /// Where the sounds are heard from.
+    pub listener: Listener,
+    raw: sdl3_mixer::Mixer,
+    entries: Vec<Entry>,
+    plays: u64,
+    music: Option<MusicTrack>,
+    leaving: Vec<MusicTrack>,
+    rng: Rng,
+}
+
+impl Mixer {
+    /// A mixer on the default speakers with every volume at full; an error when SDL's audio
+    /// or SDL_mixer cannot start, or there is no device.
+    pub fn open() -> Result<Mixer, String> {
+        sdl3::init_subsystem(sdl3::INIT_AUDIO)?;
+        if let Err(e) = sdl3_mixer::init() {
+            sdl3::quit_subsystem(sdl3::INIT_AUDIO);
+            return Err(e);
+        }
+        let raw = match sdl3_mixer::Mixer::open_default() {
+            Ok(m) => m,
+            Err(e) => {
+                sdl3_mixer::quit();
+                sdl3::quit_subsystem(sdl3::INIT_AUDIO);
+                return Err(e);
+            }
+        };
+        Ok(Mixer {
+            master: 1.0,
+            buses: [1.0, 1.0, 1.0, 1.0],
+            falloff: Falloff::new(),
+            listener: Listener::new(),
+            raw,
+            entries: Vec::new(),
+            plays: 0,
+            music: None,
+            leaving: Vec::new(),
+            rng: Rng::new(0x5EED),
+        })
+    }
+
+    /// Decode the sound file in `bytes` (WAV, Ogg Vorbis, MP3, FLAC) onto `bus`, with `voices`
+    /// playings of it at once.
+    pub fn load_bytes(&mut self, bytes: [u8], bus: Bus, voices: usize) -> Result<SoundId, String> {
+        let audio = self.raw.load_bytes(bytes)?;
+        let mut pool = Vec::new();
+        for _ in 0..voices.max(1) {
+            let track = match sdl3_mixer::Track::new(self.raw) {
+                Ok(t) => t,
+                Err(e) => {
+                    for v in pool.iter() {
+                        let v: &Voice = v;
+                        v.track.destroy();
+                    }
+                    audio.destroy();
+                    return Err(e);
+                }
+            };
+            let _ = track.set_audio(audio);
+            pool.push(Voice { track, play: 0, playing: false, looped: false, volume: 1.0, pitch: 1.0, pan: 0.0, position: None });
+        }
+        self.entries.push(Entry { audio, bus, voices: pool });
+        Ok(SoundId { index: self.entries.len() - 1 })
+    }
+
+    /// Music from the file in `bytes`, decoded as it plays.
+    pub fn load_music(&mut self, bytes: Vec<u8>) -> Result<Music, String> {
+        let raw = unchecked {
+            let io = sdl3::sys::SDL_IOFromConstMem(bytes.as_slice().ptr(), bytes.len());
+            sys::MIX_LoadAudio_IO(self.raw.raw(), io, false, true)
+        };
+        let audio = sdl3_mixer::Audio::from_raw(raw)?;
+        Ok(Music { audio, bytes })
+    }
+
+    /// Play a sound once, at full volume, in the middle.
+    pub fn play(&mut self, id: SoundId) -> VoiceId {
+        self.play_with(id, Play::new())
+    }
+
+    /// Play a sound once at `position` in the world.
+    pub fn play_at(&mut self, id: SoundId, position: Vec3) -> VoiceId {
+        self.play_with(id, Play::new().at(position))
+    }
+
+    /// Play a sound as `play` says, on a free voice of its pool or else the oldest.
+    pub fn play_with(&mut self, id: SoundId, play: Play) -> VoiceId {
+        self.plays += 1;
+        let jitter = if play.pitch_jitter > 0.0 { self.rng.range_f32(-play.pitch_jitter, play.pitch_jitter) } else { 0.0 };
+        let n = self.plays;
+        let entry = &mut self.entries[id.index];
+        let mut busy = Vec::with_capacity(entry.voices.len());
+        let mut started = Vec::with_capacity(entry.voices.len());
+        for v in entry.voices.iter() {
+            busy.push(v.playing && v.track.is_playing());
+            started.push(v.play);
+        }
+        let k = pick_voice(busy.as_slice(), started.as_slice());
+        let v = &mut entry.voices[k];
+        let _ = v.track.stop(0);
+        v.play = n;
+        v.playing = true;
+        v.looped = play.looped;
+        v.volume = play.volume;
+        v.pitch = play.pitch * (1.0 + jitter);
+        v.pan = play.pan;
+        v.position = play.position;
+        let voice = VoiceId { sound: id.index, voice: k, play: n };
+        self.apply(voice);
+        let track = self.entries[id.index].voices[k].track;
+        let _ = track.play(if play.looped { -1 } else { 0 });
+        voice
+    }
+
+    /// Whether a playing has not ended or been stopped (a paused one still counts).
+    pub fn is_playing(&self, voice: VoiceId) -> bool {
+        match self.voice(voice) {
+            Some(v) => v.playing && (v.track.is_playing() || unchecked { sys::MIX_TrackPaused(v.track.raw()) }),
+            None => false,
+        }
+    }
+
+    /// Stop a playing.
+    pub fn stop(&mut self, voice: VoiceId) {
+        if let Some(v) = self.voice_mut(voice) {
+            v.playing = false;
+            let _ = v.track.stop(0);
+        }
+    }
+
+    /// Hold a playing where it is.
+    pub fn pause(&mut self, voice: VoiceId) {
+        if let Some(v) = self.voice(voice) {
+            if v.playing {
+                let _ = v.track.pause();
+            }
+        }
+    }
+
+    /// Go on with a held playing from where it stopped.
+    pub fn resume(&mut self, voice: VoiceId) {
+        if let Some(v) = self.voice(voice) {
+            if v.playing {
+                let _ = v.track.resume();
+            }
+        }
+    }
+
+    /// Change a playing's volume, as an engine's with its throttle.
+    pub fn set_volume(&mut self, voice: VoiceId, volume: f32) {
+        if let Some(v) = self.voice_mut(voice) {
+            v.volume = volume;
+        }
+        self.apply(voice);
+    }
+
+    /// Change a playing's pitch, as an engine's with its speed.
+    pub fn set_pitch(&mut self, voice: VoiceId, pitch: f32) {
+        if let Some(v) = self.voice_mut(voice) {
+            v.pitch = pitch;
+        }
+        self.apply(voice);
+    }
+
+    /// Move a playing in the world.
+    pub fn set_position(&mut self, voice: VoiceId, position: Vec3) {
+        if let Some(v) = self.voice_mut(voice) {
+            v.position = Some(position);
+        }
+        self.apply(voice);
+    }
+
+    /// Set a bus's volume.
+    pub fn set_bus_volume(&mut self, bus: Bus, volume: f32) {
+        self.buses[bus.index()] = volume.clamp(0.0, 1.0);
+    }
+
+    /// Play `music` from its start, fading it in over `seconds` while what played before fades
+    /// out. The mixer frees each track once it has faded out.
+    pub fn play_music(&mut self, music: Music, seconds: f32) {
+        self.fade_out_music(seconds);
+        let track = match sdl3_mixer::Track::new(self.raw) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln("mixer: no track for the music: {}", e);
+                music.audio.destroy();
+                return;
+            }
+        };
+        let _ = track.set_audio(music.audio);
+        let _ = track.set_gain(0.0);
+        let _ = track.play(-1);
+        self.music = Some(MusicTrack { music, track, volume: 0.0, fade: 0.0, seconds });
+        self.update_music(0.0);
+    }
+
+    /// Fade the music out over `seconds`.
+    pub fn fade_out_music(&mut self, seconds: f32) {
+        if let Some(old) = self.music.take() {
+            let (out, _) = crossfade_gains(0.0, seconds);
+            self.leaving.push(MusicTrack { volume: old.volume * out, fade: 0.0, seconds, ..old });
+        }
+    }
+
+    /// Bring every playing up to date: forget playings that ended, follow the listener, apply
+    /// the volumes and step the music. Call once a frame.
+    pub fn update(&mut self, dt: f32) {
+        for s in 0..self.entries.len() {
+            for k in 0..self.entries[s].voices.len() {
+                let v = &mut self.entries[s].voices[k];
+                if !v.playing {
+                    continue;
+                }
+                let paused = unchecked { sys::MIX_TrackPaused(v.track.raw()) };
+                if !v.track.is_playing() && !paused {
+                    v.playing = false;
+                    continue;
+                }
+                let play = v.play;
+                self.apply(VoiceId { sound: s, voice: k, play });
+            }
+        }
+        self.update_music(dt);
+    }
+
+    /// Stop and free every sound and track, and close the device stream.
+    pub fn unload(self) {
+        let Mixer { raw, entries, music, leaving, .. } = self;
+        for e in entries.iter() {
+            for v in e.voices.iter() {
+                let _ = v.track.stop(0);
+                v.track.destroy();
+            }
+            e.audio.destroy();
+        }
+        if let Some(t) = music {
+            t.track.destroy();
+            t.music.audio.destroy();
+        }
+        for t in leaving.iter() {
+            t.track.destroy();
+            t.music.audio.destroy();
+        }
+        raw.destroy();
+        sdl3_mixer::quit();
+        sdl3::quit_subsystem(sdl3::INIT_AUDIO);
+    }
+
+    fn update_music(&mut self, dt: f32) {
+        let gain = self.master * self.buses[Bus::Music.index()];
+        if let Some(t) = &mut self.music {
+            t.fade += dt;
+            let (_, into) = crossfade_gains(t.fade, t.seconds);
+            t.volume = into;
+            let _ = t.track.set_gain(t.volume * gain);
+        }
+        let mut i = 0;
+        while i < self.leaving.len() {
+            let t = &mut self.leaving[i];
+            t.fade += dt;
+            let (out, _) = crossfade_gains(t.fade, t.seconds);
+            let _ = t.track.set_gain(t.volume * out * gain);
+            if out <= 0.001 || t.seconds <= 0.0 {
+                let gone = self.leaving.swap_remove(i);
+                let _ = gone.track.stop(0);
+                gone.track.destroy();
+                gone.music.audio.destroy();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Set a voice's gain, frequency ratio and stereo gains from its own, its bus's and its
+    /// place.
+    fn apply(&mut self, voice: VoiceId) {
+        let listener = self.listener;
+        let falloff = self.falloff;
+        let master = self.master;
+        let bus = self.entries[voice.sound].bus;
+        let gain = master * self.buses[bus.index()];
+        if let Some(v) = self.voice_mut(voice) {
+            let (distance, pan) = match v.position {
+                Some(p) => spatialize(listener, falloff, p),
+                None => (1.0, v.pan),
+            };
+            let (left, right) = balance_gains(pan);
+            let gains = sys::MIX_StereoGains { left, right };
+            let _ = v.track.set_gain(v.volume * distance * gain);
+            unchecked {
+                sys::MIX_SetTrackFrequencyRatio(v.track.raw(), v.pitch.clamp(0.01, 100.0));
+                sys::MIX_SetTrackStereo(v.track.raw(), &gains as *sys::MIX_StereoGains);
+            }
+        }
+    }
+
+    fn voice(&self, voice: VoiceId) -> Option<&Voice> {
+        let v = &self.entries[voice.sound].voices[voice.voice];
+        if v.play == voice.play { Some(v) } else { None }
+    }
+
+    fn voice_mut(&mut self, voice: VoiceId) -> Option<&mut Voice> {
+        let v = &mut self.entries[voice.sound].voices[voice.voice];
+        if v.play == voice.play { Some(v) } else { None }
+    }
+}

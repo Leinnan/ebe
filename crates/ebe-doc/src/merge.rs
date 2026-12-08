@@ -13,7 +13,7 @@ pub type Part = (String, Docs);
 /// whose value depends on the system shows the first one's.
 pub fn merge(parts: &[Part]) -> Docs {
     let Some((_, first)) = parts.first() else {
-        return Docs { name: String::new(), version: None, libraries: Vec::new(), packages: Vec::new() };
+        return Docs { name: String::new(), version: None, libraries: Vec::new(), packages: Vec::new(), warnings: Vec::new() };
     };
     let all: Vec<&str> = parts.iter().map(|(target, _)| target.as_str()).collect();
     let mut out = first.clone();

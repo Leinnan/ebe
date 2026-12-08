@@ -1,0 +1,486 @@
+// The game without drawing: the land, the road down it, the sleds in Box3D and the drivers.
+// Nothing here draws, so `--simulate` runs it with no window.
+
+use box3d;
+use box3d::{Body, BodyDef, HeightField, Mesh, QueryFilter, ShapeDef, World, WorldDef};
+use core::math3d::{Quat, Transform, Vec3};
+
+/// Simulation ticks a second.
+pub const TICK_HZ: f32 = 64.0;
+/// Grid points of the land along each side, and how far apart they are.
+pub const POINTS: i32 = 129;
+pub const CELL: f32 = 2.0;
+/// The land's width and depth: `(POINTS - 1) * CELL`.
+pub const SIZE: f32 = 256.0;
+/// Half the road's width.
+pub const ROAD_HALF_WIDTH: f32 = 4.0;
+/// How far apart the road's points are along it.
+const ROAD_STEP: f32 = 1.0;
+/// Ticks a sled may be upside down or off the road before it is put back: two seconds.
+const LOST_TICKS: u32 = 128;
+/// Road points past the finish line, to stop in.
+const FINISH_BEFORE_END: usize = 30;
+
+/// Collision categories: what sleds stand on, and the sleds.
+const GROUND: u64 = 1;
+const SLEDS: u64 = 2;
+
+/// The sled's box, half its size along each axis, and where the four suspension rays start.
+const SLED_HALF: Vec3 = Vec3 { x: 0.45, y: 0.15, z: 0.95 };
+const RAY_LENGTH: f32 = 0.7;
+const REST_LENGTH: f32 = 0.38;
+
+/// A driver's controls for one tick.
+#[copy]
+pub struct Controls {
+    /// -1 hard left to 1 hard right.
+    pub steer: f32,
+    /// Kicking off with the feet, at low speed.
+    pub push: bool,
+    /// 0 to 1: dragging the feet.
+    pub brake: f32,
+}
+
+impl Controls {
+    /// Hands off.
+    pub fn none() -> Controls {
+        Controls { steer: 0.0, push: false, brake: 0.0 }
+    }
+}
+
+/// The land: heights on a grid, row after row along Z, (ix, iz) at `iz * POINTS + ix`, the
+/// first point at (-SIZE / 2, -SIZE / 2).
+pub struct Terrain {
+    pub heights: Vec<f32>,
+}
+
+impl Terrain {
+    /// The height of grid point (ix, iz).
+    pub fn at(&self, ix: i32, iz: i32) -> f32 {
+        let x = ix.clamp(0, POINTS - 1);
+        let z = iz.clamp(0, POINTS - 1);
+        self.heights[(z * POINTS + x) as usize]
+    }
+
+    /// The height under (x, z), between the grid points around it.
+    pub fn height(&self, x: f32, z: f32) -> f32 {
+        let gx = ((x + SIZE * 0.5) / CELL).clamp(0.0, (POINTS - 1) as f32);
+        let gz = ((z + SIZE * 0.5) / CELL).clamp(0.0, (POINTS - 1) as f32);
+        let (ix, iz) = (gx.floor() as i32, gz.floor() as i32);
+        let (fx, fz) = (gx - ix as f32, gz - iz as f32);
+        let top = self.at(ix, iz) * (1.0 - fx) + self.at(ix + 1, iz) * fx;
+        let bottom = self.at(ix, iz + 1) * (1.0 - fx) + self.at(ix + 1, iz + 1) * fx;
+        top * (1.0 - fz) + bottom * fz
+    }
+}
+
+/// The land before the road is cut in: a slope falling towards +Z with rolling bumps.
+fn base_height(x: f32, z: f32) -> f32 {
+    (SIZE * 0.5 - z) * 0.2 + 2.5 * (x * 0.045).sin() * (z * 0.038).cos() + 1.2 * (x * 0.11 + z * 0.07).sin() + 0.4 * (x * 0.31).sin() * (z * 0.27).sin()
+}
+
+/// A point along the road.
+#[copy]
+pub struct RoadPoint {
+    /// The middle of the road's surface.
+    pub center: Vec3,
+    /// Across the road to the left, level.
+    pub left: Vec3,
+    /// Along the road, downhill.
+    pub ahead: Vec3,
+    /// How far along the road it is.
+    pub distance: f32,
+}
+
+/// The road: a chain of cubic Bézier curves through control points down the slope, its
+/// points a metre apart.
+pub struct Road {
+    pub points: Vec<RoadPoint>,
+}
+
+impl Road {
+    fn new() -> Road {
+        // control points, winding from the top of the slope to its foot
+        let mut control: Vec<Vec3> = Vec::new();
+        let n = 9;
+        for k in 0..n + 1 {
+            let t = k as f32 / n as f32;
+            let x = 40.0 * (t * 7.0).sin() * (t * 3.14).sin() + 12.0 * (t * 17.0).cos() * t;
+            control.push(Vec3::new(x, 0.0, -SIZE * 0.5 + 18.0 + t * (SIZE - 36.0)));
+        }
+        // each span from control[i] to control[i + 1] as a Bézier with Catmull-Rom handles
+        let mut dense: Vec<Vec3> = Vec::new();
+        for i in 0..n {
+            let p0 = control[if i == 0 { 0 } else { i - 1 }];
+            let (p1, p2) = (control[i], control[i + 1]);
+            let p3 = control[(i + 2).min(n)];
+            let (b1, b2) = (p1 + (p2 - p0) / 6.0, p2 - (p3 - p1) / 6.0);
+            for s in 0..64 {
+                dense.push(bezier(p1, b1, b2, p2, s as f32 / 64.0));
+            }
+        }
+        dense.push(control[n]);
+        // even steps along it, then heights from the land, smoothed so the road does not
+        // follow every bump
+        let mut flat: Vec<Vec3> = Vec::new();
+        flat.push(dense[0]);
+        let mut carry = 0.0;
+        for i in 1..dense.len() {
+            let (a, b) = (dense[i - 1], dense[i]);
+            let mut along = (b - a).length();
+            let mut from = a;
+            while carry + along >= ROAD_STEP {
+                let take = ROAD_STEP - carry;
+                from = from + (b - from).normalize() * take;
+                flat.push(from);
+                along -= take;
+                carry = 0.0;
+            }
+            carry += along;
+        }
+        let mut heights: Vec<f32> = flat.iter().map(|p: &Vec3| -> f32 { base_height(p.x, p.z) }).collect::<Vec<_>>();
+        for _ in 0..3 {
+            heights = smooth(heights.as_slice(), 10);
+        }
+        let mut points = Vec::with_capacity(flat.len());
+        for i in 0..flat.len() {
+            let center = Vec3::new(flat[i].x, heights[i] - 0.4, flat[i].z);
+            points.push(RoadPoint { center, left: Vec3::ZERO, ahead: Vec3::Z, distance: i as f32 * ROAD_STEP });
+        }
+        for i in 0..points.len() {
+            let a = points[if i == 0 { 0 } else { i - 1 }].center;
+            let b = points[(i + 1).min(points.len() - 1)].center;
+            let ahead = (b - a).normalize();
+            points[i].ahead = ahead;
+            points[i].left = Vec3::Y.cross(ahead).normalize();
+        }
+        Road { points }
+    }
+
+    /// The road's length.
+    pub fn length(&self) -> f32 {
+        self.points[self.points.len() - 1].distance
+    }
+
+    /// How far (x, z) is from the road's middle, level, and the index of the nearest point.
+    pub fn nearest(&self, x: f32, z: f32) -> (f32, usize) {
+        let at = Vec3::new(x, 0.0, z);
+        let flat = |p: Vec3| -> Vec3 { Vec3::new(p.x, 0.0, p.z) };
+        // every eighth point first, then the points around the best of those
+        let mut best = (f32::MAX, 0usize);
+        let mut i = 0;
+        while i < self.points.len() {
+            let d = flat(self.points[i].center).distance_squared(at);
+            if d < best.0 {
+                best = (d, i);
+            }
+            i += 8;
+        }
+        let from = if best.1 >= 8 { best.1 - 8 } else { 0 };
+        let to = (best.1 + 9).min(self.points.len());
+        for j in from..to {
+            let d = flat(self.points[j].center).distance_squared(at);
+            if d < best.0 {
+                best = (d, j);
+            }
+        }
+        (best.0.sqrt(), best.1)
+    }
+
+    /// The road's surface and its edges as plain buffers, x, y, z a vertex and three indices a
+    /// triangle, for Box3D and for drawing: two vertices across at each point, left first.
+    pub fn buffers(&self) -> (Vec<f32>, Vec<u32>) {
+        let mut positions: Vec<f32> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        for p in self.points.iter() {
+            for side in [1.0, -1.0] {
+                let v = p.center + p.left * (ROAD_HALF_WIDTH * side);
+                positions.push(v.x);
+                positions.push(v.y);
+                positions.push(v.z);
+            }
+        }
+        for i in 0..(self.points.len() - 1) as u32 {
+            let (a, b) = (i * 2, i * 2 + 2);
+            // counterclockwise seen from above: left, next left, next right; left, next right, right
+            indices.push(a);
+            indices.push(b + 1);
+            indices.push(b);
+            indices.push(a);
+            indices.push(a + 1);
+            indices.push(b + 1);
+        }
+        (positions, indices)
+    }
+}
+
+/// The point `t` of the way along the cubic Bézier curve from `a` to `d` with handles `b`
+/// and `c`.
+fn bezier(a: Vec3, b: Vec3, c: Vec3, d: Vec3, t: f32) -> Vec3 {
+    let u = 1.0 - t;
+    a * (u * u * u) + b * (3.0 * u * u * t) + c * (3.0 * u * t * t) + d * (t * t * t)
+}
+
+/// Each value averaged with the `radius` on either side of it.
+fn smooth(values: [f32], radius: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(values.len());
+    for i in 0..values.len() {
+        let from = if i >= radius { i - radius } else { 0 };
+        let to = (i + radius + 1).min(values.len());
+        let mut sum = 0.0;
+        for j in from..to {
+            sum += values[j];
+        }
+        out.push(sum / (to - from) as f32);
+    }
+    out
+}
+
+/// The land with the road cut in: flat under the road, banks of snow along its edges, and
+/// the slope as it was further off.
+fn carve(road: &Road) -> Terrain {
+    let mut heights = Vec::with_capacity((POINTS * POINTS) as usize);
+    let inner = ROAD_HALF_WIDTH + 0.6;
+    let outer = inner + 12.0;
+    for iz in 0..POINTS {
+        for ix in 0..POINTS {
+            let x = -SIZE * 0.5 + ix as f32 * CELL;
+            let z = -SIZE * 0.5 + iz as f32 * CELL;
+            let base = base_height(x, z);
+            let (d, i) = road.nearest(x, z);
+            let floor = road.points[i].center.y - 0.15;
+            let h = if d <= inner {
+                floor
+            } else {
+                let t = ((d - inner) / (outer - inner)).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                let bank = 1.1 * (-(d - inner - 1.8) * (d - inner - 1.8) / 2.0).exp();
+                floor + (base - floor) * s + bank
+            };
+            heights.push(h);
+        }
+    }
+    Terrain { heights }
+}
+
+/// A sled in the race.
+pub struct Sled {
+    pub body: Body,
+    /// The road point it has got to.
+    pub progress: usize,
+    /// Whether any runner touches the snow.
+    pub grounded: bool,
+    /// The tick it crossed the line at.
+    pub finished: Option<u64>,
+    /// How many times it was put back on the road.
+    pub respawns: u32,
+    /// Ticks it has spent upside down or off the road.
+    lost: u32,
+    /// Bot driving: how far ahead it looks, and how bold it is.
+    look: f32,
+    bold: f32,
+}
+
+/// The race: the world, the land, the road and the sleds.
+pub struct Sim {
+    pub world: World,
+    pub terrain: Terrain,
+    pub road: Road,
+    pub sleds: Vec<Sled>,
+    pub tick: u64,
+}
+
+impl Sim {
+    /// The land, the road, and `sleds` sleds side by side at the top of it.
+    pub fn new(sleds: usize) -> Sim {
+        let road = Road::new();
+        let terrain = carve(&road);
+        let mut def = WorldDef::new();
+        def.workers = 2;
+        let world = World::new(&def).unwrap();
+
+        let mut ground = ShapeDef::new();
+        ground.filter.category_bits = GROUND;
+        ground.material.friction = 0.1;
+        let field = HeightField::from_grid(terrain.heights.as_slice(), POINTS, POINTS, CELL).unwrap();
+        let land = world.create_body(&BodyDef::fixed(box3d::Vec3::new(-SIZE * 0.5, 0.0, -SIZE * 0.5)));
+        land.add_height_field(&ground, &field);
+        let (positions, indices) = road.buffers();
+        let mesh = Mesh::from_buffers(positions.as_slice(), indices.as_slice()).unwrap();
+        let surface = world.create_body(&BodyDef::fixed(box3d::Vec3::zero()));
+        let mut ice = ground;
+        ice.material.friction = 0.03;
+        surface.add_mesh(&ice, &mesh, box3d::Vec3::one());
+
+        let mut sim = Sim { world, terrain, road, sleds: Vec::new(), tick: 0 };
+        for i in 0..sleds {
+            let body = world.create_body(&BodyDef::dynamic(box3d::Vec3::zero()));
+            let mut def = ShapeDef::new();
+            def.filter.category_bits = SLEDS;
+            def.filter.mask_bits = GROUND | SLEDS;
+            def.material.friction = 0.05;
+            def.density = 150.0;
+            body.add_box(&def, b(SLED_HALF));
+            body.set_angular_damping(0.5);
+            sim.sleds.push(Sled { body, progress: 0, grounded: false, finished: None, respawns: 0, lost: 0, look: 9.0 + 3.0 * (i % 3) as f32, bold: 1.0 + 0.15 * (i % 4) as f32 });
+            // two abreast, a row every four metres
+            let lane = if i % 2 == 0 { 1.6 } else { -1.6 };
+            sim.place(i, 6 + 4 * ((sleds - 1) / 2 - i / 2), lane);
+        }
+        sim
+    }
+
+    /// Puts sled `i` on the road at point `at`, `lane` metres left of the middle, facing down
+    /// it and still.
+    fn place(&mut self, i: usize, at: usize, lane: f32) {
+        let p = self.road.points[at.min(self.road.points.len() - 1)];
+        let yaw = (-p.ahead.x).atan2(-p.ahead.z);
+        let position = p.center + p.left * lane + Vec3::Y * 0.6;
+        let body = self.sleds[i].body;
+        body.set_transform(b(position), box3d::Quat::from_math3d(Quat::from_rotation_y(yaw)));
+        body.set_linear_velocity(b(p.ahead * 2.0));
+        body.set_angular_velocity(box3d::Vec3::zero());
+        self.sleds[i].progress = at;
+    }
+
+    /// Puts sled `i` back on the road where it got to.
+    pub fn respawn(&mut self, i: usize) {
+        let at = self.sleds[i].progress;
+        self.place(i, at, 0.0);
+        self.sleds[i].respawns += 1;
+        self.sleds[i].lost = 0;
+    }
+
+    /// Where sled `i` is.
+    pub fn transform(&self, i: usize) -> Transform {
+        let body = self.sleds[i].body;
+        Transform { translation: body.position().to_math3d(), rotation: body.rotation().to_math3d(), scale: Vec3::ONE }
+    }
+
+    /// How fast sled `i` goes.
+    pub fn speed(&self, i: usize) -> f32 {
+        self.sleds[i].body.linear_velocity().to_math3d().length()
+    }
+
+    /// How far down the road the finish line is.
+    pub fn finish(&self) -> f32 {
+        self.road.points[self.road.points.len() - FINISH_BEFORE_END].distance
+    }
+
+    /// How far down the road sled `i` has got.
+    pub fn distance(&self, i: usize) -> f32 {
+        self.road.points[self.sleds[i].progress].distance
+    }
+
+    /// A bot's controls for sled `i`: steer for a point further down the road, push when slow,
+    /// brake into sharp turns at speed.
+    pub fn drive(&self, i: usize) -> Controls {
+        let sled = &self.sleds[i];
+        if sled.finished.is_some() {
+            return Controls { steer: 0.0, push: false, brake: 1.0 };
+        }
+        let t = self.transform(i);
+        let speed = self.speed(i);
+        let ahead = (sled.look + speed * 0.5) as usize;
+        let target = self.road.points[(sled.progress + ahead).min(self.road.points.len() - 1)].center;
+        let forward = t.rotation * Vec3::NEG_Z;
+        let (f, to) = (Vec3::new(forward.x, 0.0, forward.z), Vec3::new(target.x - t.translation.x, 0.0, target.z - t.translation.z));
+        let angle = (-f.cross(to).y).atan2(f.dot(to));
+        let steer = (angle * 2.2).clamp(-1.0, 1.0);
+        let brake = if speed > 20.0 * sled.bold && angle.abs() > 0.25 { 0.6 } else { 0.0 };
+        Controls { steer, push: speed < 9.0, brake }
+    }
+
+    /// One tick: forces on each sled from its controls, the world stepped, the race kept.
+    pub fn step(&mut self, controls: [Controls]) {
+        let dt = 1.0 / TICK_HZ;
+        for i in 0..self.sleds.len() {
+            let c = if i < controls.len() { controls[i] } else { Controls::none() };
+            self.push_sled(i, c, dt);
+        }
+        self.world.step(dt, 4);
+        self.tick += 1;
+        for i in 0..self.sleds.len() {
+            self.keep(i);
+        }
+    }
+
+    /// The suspension, the runners, the steering and the air on sled `i`.
+    fn push_sled(&mut self, i: usize, c: Controls, dt: f32) {
+        let body = self.sleds[i].body;
+        let mass = body.mass();
+        let up = body.world_vector(box3d::Vec3::new(0.0, 1.0, 0.0)).to_math3d();
+        let forward = body.world_vector(box3d::Vec3::new(0.0, 0.0, -1.0)).to_math3d();
+        let right = body.world_vector(box3d::Vec3::new(1.0, 0.0, 0.0)).to_math3d();
+        let velocity = body.linear_velocity().to_math3d();
+        // four rays down from the corners: springs and dampers where they hit the snow
+        let stiffness = mass * 9.81 / 4.0 / 0.16;
+        let damping = 2.0 * (stiffness * mass / 4.0).sqrt() * 0.5;
+        let mut normal = Vec3::ZERO;
+        let mut hits = 0;
+        let filter = QueryFilter { category_bits: SLEDS, mask_bits: GROUND };
+        for corner in [Vec3::new(-0.4, -0.1, -0.8), Vec3::new(0.4, -0.1, -0.8), Vec3::new(-0.4, -0.1, 0.8), Vec3::new(0.4, -0.1, 0.8)] {
+            let origin = body.world_point(b(corner));
+            let Some(hit) = self.world.cast_ray_closest(origin, b(up * -RAY_LENGTH), filter) else { continue };
+            let length = hit.fraction * RAY_LENGTH;
+            let along = body.world_point_velocity(origin).to_math3d().dot(up);
+            let force = (stiffness * (REST_LENGTH - length) - damping * along).max(0.0);
+            body.apply_force(b(up * force), origin, true);
+            normal = normal + hit.normal.to_math3d();
+            hits += 1;
+        }
+        let grounded = hits > 0;
+        self.sleds[i].grounded = grounded;
+        let along = velocity.dot(forward);
+        let across = velocity.dot(right);
+        let mut force = velocity * (-velocity.length() * 0.25);
+        if grounded {
+            // the runners bite sideways and glide along
+            force = force - right * (across * mass * 7.0) - forward * (along * mass * 0.015);
+            force = force - forward * (along.signum() * mass * 7.0 * c.brake.clamp(0.0, 1.0));
+            if c.push && along < 12.0 {
+                force = force + forward * (mass * 4.5);
+            }
+            // keep upright against the snow's slope
+            let n = normal.normalize_or_zero();
+            let w = body.angular_velocity().to_math3d();
+            let tilt = up.cross(n) * (mass * 5.0) - (w - up * w.dot(up)) * (mass * 0.8);
+            body.apply_torque(b(tilt), true);
+        }
+        body.apply_force_to_center(b(force), true);
+        // steering turns the sled towards a yaw rate, more readily on the snow than in the air
+        let w = body.angular_velocity().to_math3d();
+        let grip = (along.abs() / 6.0).clamp(0.25, 1.0);
+        let wanted = -c.steer.clamp(-1.0, 1.0) * 1.7 * grip;
+        let rate = if grounded { 10.0 } else { 2.0 };
+        let turn = up * ((wanted - w.dot(up)) * (rate * dt).min(1.0));
+        body.set_angular_velocity(b(w + turn));
+    }
+
+    /// Keeps the race for sled `i`: how far down it has got, whether it finished, and back
+    /// on the road when it is lost.
+    fn keep(&mut self, i: usize) {
+        let t = self.transform(i);
+        let (d, nearest) = self.road.nearest(t.translation.x, t.translation.z);
+        let s = &mut self.sleds[i];
+        // only forward, and not by jumping across a bend
+        if nearest > s.progress && nearest < s.progress + 30 {
+            s.progress = nearest;
+        }
+        if s.finished.is_none() && s.progress + FINISH_BEFORE_END >= self.road.points.len() {
+            s.finished = Some(self.tick);
+        }
+        let upside_down = (t.rotation * Vec3::Y).y < 0.0;
+        let below = t.translation.y < self.terrain.height(t.translation.x, t.translation.z) - 3.0;
+        let lost = upside_down || d > 14.0 || below;
+        s.lost = if lost && s.finished.is_none() { s.lost + 1 } else { 0 };
+        if s.lost > LOST_TICKS || below {
+            self.respawn(i);
+        }
+    }
+}
+
+/// A Box3D vector of a `core::math3d` one.
+fn b(v: Vec3) -> box3d::Vec3 {
+    box3d::Vec3::from_math3d(v)
+}

@@ -1,0 +1,266 @@
+//! Post-processing on the ebegine engine (`ebegine::post`): a yard at night, lit by two
+//! lamps far brighter than white, drawn into a target of half floats and then made the
+//! picture: a glow around the lamps, the AgX tone map, a warm and cold tint, a vignette
+//! and film grain.
+//!
+//!   ebegine-post                      a window; Escape quits, F toggles fullscreen,
+//!                                     1 the whole look, B the glow, X FXAA,
+//!                                     P pixels of one, two or three
+//!   ebegine-post --plain              start without the look: light clamped at white
+//!   ebegine-post --pixels 3           start with big pixels
+//!   ebegine-post --fxaa               smooth edges with FXAA instead of four samples
+//!   ebegine-post --frames 60          draw 60 frames and quit
+//!   ebegine-post --still              time stands still: every frame is the same
+//!   ebegine-post --headless           no window: draw to a texture
+//!   ebegine-post --screenshot a.png   save the third frame
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, Gpu, PassDesc, SamplerDesc, Texture};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::post;
+use ebegine::post::{Bloom, Post, PostSettings, Tonemap};
+use ebegine::render::{Camera, DrawList, Fog, FrameGraph, Instance, Lighting, MaterialDesc, MeshBuilder, Pbr, PointLight, Renderer, Sky, Target, Viewport, unlit_params};
+use ebegine::shader::Library;
+use gfx_core::Color;
+
+const PILLARS: usize = 8;
+
+/// A checkerboard of 8 by 8 squares, 64 texels across, as sRGB bytes.
+fn checker(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let light = (x / 8 + y / 8) % 2 == 0;
+            texels.extend_from_slice(if light { [235u8, 235, 230, 255].as_slice() } else { [170u8, 170, 170, 255].as_slice() });
+        }
+    }
+    gpu.texture_from_rgba("checker", 64, 64, texels.as_slice(), true, true)
+}
+
+/// The yard's light: two lamps in the dark, a little light from everywhere, far things
+/// lost in a dark haze.
+fn lighting(lamps: [Vec3; 2]) -> Lighting {
+    let mut light = Lighting { ambient: Vec3::new(0.012, 0.014, 0.024), sky: Sky { brightness: 0.03, ambient: 0.0, ..Sky::day() }, fog: Fog::distance(Color::rgb(8, 10, 16), 12.0, 40.0), ..Lighting::dark() };
+    light.points.push(PointLight::new(lamps[0], Color::rgb(255, 170, 90), 4.0, 9.0).with_shadows());
+    light.points.push(PointLight::new(lamps[1], Color::rgb(120, 170, 255), 4.0, 9.0).with_shadows());
+    light
+}
+
+/// The look of the picture: light past white kept by AgX, a glow around what is brighter
+/// than white, warm highlights over cold shadows, dark corners and a little grain.
+fn look() -> PostSettings {
+    PostSettings {
+        tonemap: Tonemap::AgX,
+        bloom: Bloom::of_lights(1.0, 0.35),
+        shadow_tint: Color::rgb(10, 14, 32),
+        highlight_tint: Color::rgb(255, 236, 205),
+        tints: 0.6,
+        vignette: 0.55,
+        grain: 0.03,
+        dither: true,
+        ..PostSettings::new()
+    }
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    plain: bool,
+    fxaa: bool,
+    pixels: u32,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine post", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+
+    let mut library = Library::new();
+    let mut renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    let mut post = Post::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    // the pipelines of the last pass are made before the first frame, which a browser
+    // would lose to the wait
+    post.prepare(app.gpu(), app.format()).map_err(|e| String::from(e.message()))?;
+    post.prepare(app.gpu(), Format::Rgba8).map_err(|e| String::from(e.message()))?;
+
+    let checker = checker(app.gpu());
+    let repeating = app.gpu().sampler(&SamplerDesc { anisotropy: 8, ..SamplerDesc::repeat() });
+
+    let pbr = renderer.pbr();
+    let chalk = Pbr::new(Color::rgb(170, 180, 160)).with_metal(0.0, 0.9).with_uv(Vec2::new(8.0, 8.0), Vec2::ZERO);
+    let ground = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(chalk.params().as_slice())).with_texture(0, checker.view(), &repeating));
+    let paint = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::white()).with_metal(0.0, 0.6).params().as_slice())));
+    let brass = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::rgb(230, 180, 90)).with_metal(1.0, 0.35).params().as_slice())));
+    // the lamps themselves: light of twelve times white, which only a target of half
+    // floats can hold
+    let warm = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::new(12.0, 6.0, 2.4, 1.0)).as_slice())).without_shadows());
+    let cold = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::new(3.0, 6.0, 12.0, 1.0)).as_slice())).without_shadows());
+
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(60.0, 60.0));
+    let floor = builder.build(app.gpu(), "floor");
+    builder.clear();
+    builder.cuboid(Vec3::new(0.0, 1.25, 0.0), Vec3::new(0.6, 2.5, 0.6));
+    let pillar = builder.build(app.gpu(), "pillar");
+    builder.clear();
+    builder.sphere(Vec3::ZERO, 0.8, 24, 32);
+    let ball = builder.build(app.gpu(), "ball");
+    builder.clear();
+    builder.sphere(Vec3::ZERO, 0.14, 12, 16);
+    let bulb = builder.build(app.gpu(), "bulb");
+
+    let mut graph = FrameGraph::new();
+    let mut list = DrawList::new();
+    let mut settings = look();
+    settings.fxaa = options.fxaa;
+    let (mut plain, mut pixels) = (options.plain, options.pixels.clamp(1, 8));
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        if keys.key_pressed(input::KEY_ONE) {
+            plain = !plain;
+        }
+        if keys.key_pressed(input::KEY_B) {
+            settings.bloom.enabled = !settings.bloom.enabled;
+        }
+        if keys.key_pressed(input::KEY_X) {
+            settings.fxaa = !settings.fxaa;
+        }
+        if keys.key_pressed(input::KEY_P) {
+            pixels = pixels % 3 + 1;
+        }
+        let time = if options.still { 2.0 } else { frame.time as f32 };
+
+        // the scene is as many texels as the window has pixels, or a part of that
+        let (width, height) = (post::scaled(frame.width(), pixels), post::scaled(frame.height(), pixels));
+        let eye = Vec3::new(10.0 * (time * 0.1).sin(), 4.5, 10.0 * (time * 0.1).cos());
+        let camera = Camera::perspective(0.8).looking_at(eye, Vec3::new(0.0, 0.8, 0.0), Vec3::Y).with_range(0.1, 200.0);
+        let view = camera.seen_in(Viewport::new(width, height));
+
+        // one lamp goes round between the pillars, the other bobs in the middle
+        let lamps = [Vec3::new(2.6 * (time * 0.7).cos(), 1.3, 2.6 * (time * 0.7).sin()), Vec3::new(-1.2, 1.0 + 0.5 * (time * 1.3).sin(), 0.4)];
+
+        list.clear();
+        list.draw(&floor, &ground, Mat4::IDENTITY);
+        let mut pillars: Vec<Instance> = Vec::with_capacity(PILLARS);
+        for i in 0..PILLARS {
+            let angle = (i as f32 + 0.5) / PILLARS as f32 * 2.0 * f32::PI;
+            let tint = if i % 2 == 0 { Vec4::new(0.9, 0.85, 0.7, 1.0) } else { Vec4::new(0.55, 0.65, 0.8, 1.0) };
+            pillars.push(Instance::at(Vec3::new(4.5 * angle.cos(), 0.0, 4.5 * angle.sin())).with_tint(tint));
+        }
+        list.draw_instances(&pillar, &paint, pillars.as_slice());
+        list.draw(&ball, &brass, Mat4::from_translation(Vec3::new(1.4, 0.8, -0.6)));
+        list.draw(&bulb, &warm, Mat4::from_translation(lamps[0]));
+        list.draw(&bulb, &cold, Mat4::from_translation(lamps[1]));
+
+        // the frame: the shadow maps, the scene as light, then the picture of it
+        graph.begin();
+        renderer.begin(app.gpu(), time);
+        renderer.set_lighting(app.gpu(), &lighting(lamps), &view);
+        renderer.draw_shadows(app.gpu(), frame.encoder(), &list);
+        // four samples a texel, unless FXAA or big pixels are asked for
+        let samples = if settings.fxaa || pixels > 1 { 1 } else { 4 };
+        let scene = graph.color(app.gpu(), "scene", width, height, Format::Rgba16Float);
+        let depth = graph.depth(app.gpu(), "scene depth", width, height, samples);
+        {
+            let black = Vec4::new(0.0, 0.0, 0.0, 1.0);
+            let many = if samples > 1 { Some(graph.multisampled(app.gpu(), "scene samples", width, height, Format::Rgba16Float, samples)) } else { None };
+            let (color, target) = match &many {
+                Some(many) => (ColorAttachment::resolved(many.view(), scene.view(), black), Target::of(many.view(), Some(depth.view()))),
+                None => (ColorAttachment::clear(scene.view(), black), Target::of(scene.view(), Some(depth.view()))),
+            };
+            let mut pass = graph.pass(frame.encoder(), "scene", &PassDesc::with_depth([color].as_slice(), DepthAttachment::clear(depth.view())));
+            renderer.draw_solid(app.gpu(), &pass, target, &view, &list);
+            renderer.draw_sky(app.gpu(), &pass, target, &view);
+            renderer.draw_blended(app.gpu(), &pass, target, &view, &list);
+            pass.end();
+        }
+        let now = if plain { PostSettings { fxaa: settings.fxaa, ..PostSettings::new() } } else { settings };
+        post.apply(app.gpu(), frame.encoder(), &mut graph, &scene, frame.view(), &PostSettings { pixelated: pixels > 1, ..now }, time);
+        let (shown_width, shown_height, passes) = (frame.width(), frame.height(), graph.passes().len());
+        app.finish(frame);
+
+        drawn += 1;
+        if drawn == 2 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 3 {
+            let mut wrong = app.gpu().error_count() as usize;
+            for error in renderer.take_errors().iter() {
+                eprintln("ebegine-post: {}", error);
+                wrong += 1;
+            }
+            for error in post.take_errors().iter() {
+                eprintln("ebegine-post: {}", error);
+                wrong += 1;
+            }
+            println("drawing {}x{}, {} errors", shown_width, shown_height, wrong);
+            println("a scene of {}x{} in {} passes", width, height, passes);
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the warm lamp, the dark beside it where its glow reaches, and a corner
+                let (lamp, beside, corner) = (image.get(393, 338), image.get(393, 316), image.get(6, 6));
+                println("lamp {} {} {}, beside {} {} {}, corner {} {} {}", lamp.r, lamp.g, lamp.b, beside.r, beside.g, beside.b, corner.r, corner.g, corner.b);
+            }
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, plain: false, fxaa: false, pixels: 1, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--plain" {
+            options.plain = true;
+        } else if arg == "--fxaa" {
+            options.fxaa = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--pixels" && i + 1 < args.len() {
+            i += 1;
+            options.pixels = args[i].as_str().parse_uint().unwrap_or(1) as u32;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-post: {}", why),
+    }
+    println("done");
+}

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use ebe_engine::{Engine, Session, Span, View};
 
-pub use fixes::Fix;
+pub use fixes::{Fix, ImportCompletion};
 pub use ide::{
     Completion, CompletionKind, DocumentSymbol, FileEdits, FoldKind, Hover, InlayHint, InlayKind, Location,
     MODIFIERS, SemanticToken, SignatureHelp, SymbolKind, TokenKind, WorkspaceSymbol,
@@ -19,6 +19,7 @@ pub use ide::{
 pub trait IdeSession {
     fn hover(&mut self, path: &Path, offset: u32) -> Option<Hover>;
     fn definition(&mut self, path: &Path, offset: u32) -> Option<Location>;
+    fn type_definition(&mut self, path: &Path, offset: u32) -> Option<Location>;
     fn format(&mut self, path: &Path) -> Option<String>;
     fn code_actions(&mut self, path: &Path, span: Span) -> Vec<Fix>;
     fn inlay_hints(&mut self, path: &Path, span: Span) -> Vec<InlayHint>;
@@ -31,7 +32,10 @@ pub trait IdeSession {
     fn document_symbols(&mut self, path: &Path) -> Vec<DocumentSymbol>;
     fn references(&mut self, path: &Path, offset: u32, with_declaration: bool) -> Vec<Location>;
     fn rename(&mut self, path: &Path, offset: u32, new_name: &str) -> Result<FileEdits, String>;
+    fn prepare_rename(&mut self, path: &Path, offset: u32) -> Option<Span>;
     fn completions(&mut self, path: &Path, offset: u32) -> Vec<Completion>;
+    fn import_completions(&mut self, path: &Path, offset: u32) -> Option<Vec<ImportCompletion>>;
+    fn organize_imports(&mut self, path: &Path) -> Option<Vec<(Span, String)>>;
     fn signature_help(&mut self, path: &Path, offset: u32) -> Option<SignatureHelp>;
 }
 
@@ -61,6 +65,9 @@ impl IdeSession for Session<'_> {
     }
     fn definition(&mut self, path: &Path, offset: u32) -> Option<Location> {
         ide::Ide(self).definition(path, offset)
+    }
+    fn type_definition(&mut self, path: &Path, offset: u32) -> Option<Location> {
+        ide::Ide(self).type_definition(path, offset)
     }
     fn format(&mut self, path: &Path) -> Option<String> {
         ide::Ide(self).format(path)
@@ -98,8 +105,17 @@ impl IdeSession for Session<'_> {
     fn rename(&mut self, path: &Path, offset: u32, new_name: &str) -> Result<FileEdits, String> {
         ide::Ide(self).rename(path, offset, new_name)
     }
+    fn prepare_rename(&mut self, path: &Path, offset: u32) -> Option<Span> {
+        ide::Ide(self).prepare_rename(path, offset)
+    }
     fn completions(&mut self, path: &Path, offset: u32) -> Vec<Completion> {
         ide::Ide(self).completions(path, offset)
+    }
+    fn import_completions(&mut self, path: &Path, offset: u32) -> Option<Vec<ImportCompletion>> {
+        fixes::FixCx(self).import_completions(path, offset)
+    }
+    fn organize_imports(&mut self, path: &Path) -> Option<Vec<(Span, String)>> {
+        fixes::FixCx(self).organize_imports(path)
     }
     fn signature_help(&mut self, path: &Path, offset: u32) -> Option<SignatureHelp> {
         ide::Ide(self).signature_help(path, offset)

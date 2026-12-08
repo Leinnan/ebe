@@ -1,0 +1,290 @@
+//! Bitmap and pixel-art fonts (MonoGame `SpriteFont` / AngelCode BMFont parity): supports
+//! `.fnt` text descriptors with full-colour RGBA atlas pages and kerning pairs, plus quick
+//! fixed-width sprite-sheet grid fonts.
+
+use core::math3d::Vec2;
+use ebegine::draw2d::Draw2d;
+use ebegine::gpu::{Filter, Texture, TextureView};
+use gfx_core::{Color, Rect};
+
+/// One glyph in a [BitmapFont].
+#[copy]
+struct BitmapGlyph {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    xoffset: f32,
+    yoffset: f32,
+    xadvance: f32,
+    page: usize,
+}
+
+/// One laid-out glyph quad from [BitmapFont::glyph_quads], usable in `Scene2d` or custom
+/// renderers.
+#[copy]
+pub struct BitmapGlyphQuad {
+    /// Index into [BitmapFont::page].
+    pub page: usize,
+    /// Source rectangle in texels on that page.
+    pub source: Rect,
+    /// Destination rectangle in layout units from the text's top-left corner (`y` down).
+    pub dest: Rect,
+}
+
+/// A pre-rendered bitmap font (AngelCode BMFont `.fnt` text format or fixed-width sprite
+/// sheet). Supports full-colour RGBA glyphs, baked outlines/gradients, and kerning pairs.
+pub struct BitmapFont {
+    pages: Vec<Texture>,
+    line_height: f32,
+    base: f32,
+    glyphs: Map<u32, BitmapGlyph>,
+    kerns: Map<u64, f32>,
+    /// Linear filtering when true; nearest-neighbour (crisp pixel art, the default) when false.
+    pub smooth: bool,
+    /// Fallback codepoint drawn when a character is absent (default `'?'`).
+    pub fallback: u32,
+}
+
+fn kern_key(first: u32, second: u32) -> u64 {
+    ((first as u64) << 32) | (second as u64)
+}
+
+fn parse_i32_field(line: str, key: str) -> Option<i32> {
+    for tok in line.split(" ") {
+        if let Some(rest) = tok.strip_prefix(key) {
+            if let Some(val) = rest.strip_prefix("=") {
+                return parse_signed(val);
+            }
+        }
+    }
+    None
+}
+
+fn parse_signed(s: str) -> Option<i32> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.bytes();
+    let mut i = 0usize;
+    let mut neg = false;
+    if bytes[0] == 45 {
+        neg = true;
+        i = 1;
+    } else if bytes[0] == 43 {
+        i = 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let mut acc = 0i32;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 48 || b > 57 {
+            return None;
+        }
+        acc = acc * 10 + (b - 48) as i32;
+        i += 1;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+impl BitmapFont {
+    /// Parses an AngelCode BMFont text `.fnt` file paired with its atlas `pages` textures.
+    pub fn from_fnt(fnt_text: str, pages: Vec<Texture>) -> Result<BitmapFont, String> {
+        if pages.is_empty() {
+            return Err(String::from("BitmapFont requires at least one texture page"));
+        }
+        let mut line_height = 16.0f32;
+        let mut base = 12.0f32;
+        let mut glyphs: Map<u32, BitmapGlyph> = Map::new();
+        let mut kerns: Map<u64, f32> = Map::new();
+
+        for raw_line in fnt_text.split("\n") {
+            let line = raw_line.trim();
+            if line.starts_with("common ") {
+                if let Some(lh) = parse_i32_field(line, "lineHeight") {
+                    line_height = lh.max(1) as f32;
+                }
+                if let Some(b) = parse_i32_field(line, "base") {
+                    base = b as f32;
+                }
+            } else if line.starts_with("char ") {
+                let id = match parse_i32_field(line, "id") {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if id < 0 {
+                    continue;
+                }
+                let x = parse_i32_field(line, "x").unwrap_or(0) as f32;
+                let y = parse_i32_field(line, "y").unwrap_or(0) as f32;
+                let width = parse_i32_field(line, "width").unwrap_or(0) as f32;
+                let height = parse_i32_field(line, "height").unwrap_or(0) as f32;
+                let xoffset = parse_i32_field(line, "xoffset").unwrap_or(0) as f32;
+                let yoffset = parse_i32_field(line, "yoffset").unwrap_or(0) as f32;
+                let xadvance = parse_i32_field(line, "xadvance").unwrap_or(width as i32) as f32;
+                let page = parse_i32_field(line, "page").unwrap_or(0).max(0) as usize;
+                let page = if page < pages.len() { page } else { 0 };
+                glyphs.insert(id as u32, BitmapGlyph { x, y, width, height, xoffset, yoffset, xadvance, page });
+            } else if line.starts_with("kerning ") {
+                if let (Some(first), Some(second), Some(amount)) = (parse_i32_field(line, "first"), parse_i32_field(line, "second"), parse_i32_field(line, "amount")) {
+                    if first >= 0 && second >= 0 {
+                        kerns.insert(kern_key(first as u32, second as u32), amount as f32);
+                    }
+                }
+            }
+        }
+        if glyphs.is_empty() {
+            return Err(String::from("BitmapFont .fnt contained no glyph definitions"));
+        }
+        Ok(BitmapFont { pages, line_height, base, glyphs, kerns, smooth: false, fallback: 63 })
+    }
+
+    /// Creates a fixed-width bitmap font from a sprite sheet where characters in `charset`
+    /// appear left-to-right, top-to-bottom in cells of `cell_width` by `cell_height` pixels.
+    pub fn from_grid(texture: Texture, cell_width: u32, cell_height: u32, charset: str) -> BitmapFont {
+        let cw = cell_width.max(1);
+        let ch = cell_height.max(1);
+        let cols = (texture.width() / cw).max(1);
+        let mut glyphs: Map<u32, BitmapGlyph> = Map::new();
+        let mut idx = 0u32;
+        for ch_val in charset.chars() {
+            let col = idx % cols;
+            let row = idx / cols;
+            glyphs.insert(
+                ch_val as u32,
+                BitmapGlyph {
+                    x: (col * cw) as f32,
+                    y: (row * ch) as f32,
+                    width: cw as f32,
+                    height: ch as f32,
+                    xoffset: 0.0,
+                    yoffset: 0.0,
+                    xadvance: cw as f32,
+                    page: 0,
+                },
+            );
+            idx += 1;
+        }
+        let mut pages: Vec<Texture> = Vec::new();
+        pages.push(texture);
+        BitmapFont { pages, line_height: ch as f32, base: ch as f32, glyphs, kerns: Map::new(), smooth: false, fallback: 63 }
+    }
+
+    /// The texture view of atlas `page`.
+    pub fn page(&self, page: usize) -> &TextureView {
+        self.pages[page].view()
+    }
+
+    /// Number of atlas pages.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Baseline offset from line top at `scale`.
+    pub fn baseline(&self, scale: f32) -> f32 {
+        self.base * scale
+    }
+
+    /// Height of one line of text at `scale`.
+    pub fn line_height(&self, scale: f32) -> f32 {
+        self.line_height * scale
+    }
+
+    fn glyph_for(&self, cp: u32) -> Option<BitmapGlyph> {
+        match self.glyphs.get(&cp) {
+            Some(g) => Some(*g),
+            None => match self.glyphs.get(&self.fallback) {
+                Some(g) => Some(*g),
+                None => None,
+            },
+        }
+    }
+
+    /// Measures `text` at `scale` with extra pixel `spacing` between glyphs.
+    pub fn measure(&self, text: str, scale: f32, spacing: f32) -> Vec2 {
+        let mut max_w = 0.0f32;
+        let mut x = 0.0f32;
+        let mut lines = 1usize;
+        let mut prev: Option<u32> = None;
+        for c in text.chars() {
+            let cp = c as u32;
+            if cp == 10 {
+                if x > max_w {
+                    max_w = x;
+                }
+                x = 0.0;
+                lines += 1;
+                prev = None;
+                continue;
+            }
+            if cp == 13 {
+                continue;
+            }
+            if let Some(p) = prev {
+                if let Some(k) = self.kerns.get(&kern_key(p, cp)) {
+                    x += *k * scale;
+                }
+            }
+            if let Some(g) = self.glyph_for(cp) {
+                x += g.xadvance * scale + spacing;
+            }
+            prev = Some(cp);
+        }
+        if x > max_w {
+            max_w = x;
+        }
+        Vec2::new(max_w, lines as f32 * self.line_height * scale)
+    }
+
+    /// Computes glyph quads for `text` starting at `(0, 0)` with `y` down.
+    pub fn glyph_quads(&self, text: str, scale: f32, spacing: f32) -> Vec<BitmapGlyphQuad> {
+        let mut out: Vec<BitmapGlyphQuad> = Vec::new();
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut prev: Option<u32> = None;
+        for c in text.chars() {
+            let cp = c as u32;
+            if cp == 10 {
+                x = 0.0;
+                y += self.line_height * scale;
+                prev = None;
+                continue;
+            }
+            if cp == 13 {
+                continue;
+            }
+            if let Some(p) = prev {
+                if let Some(k) = self.kerns.get(&kern_key(p, cp)) {
+                    x += *k * scale;
+                }
+            }
+            if let Some(g) = self.glyph_for(cp) {
+                if g.width > 0.0 && g.height > 0.0 {
+                    out.push(BitmapGlyphQuad {
+                        page: g.page,
+                        source: Rect::new(g.x, g.y, g.width, g.height),
+                        dest: Rect::new(x + g.xoffset * scale, y + g.yoffset * scale, g.width * scale, g.height * scale),
+                    });
+                }
+                x += g.xadvance * scale + spacing;
+            }
+            prev = Some(cp);
+        }
+        out
+    }
+
+    /// Draws `text` into `draw` at `at` (top-left, `y` down), tinted by `tint`.
+    pub fn draw(&self, draw: &mut Draw2d, text: str, at: Vec2, scale: f32, spacing: f32, tint: Color) {
+        let saved = draw.filter();
+        draw.set_filter(if self.smooth { Filter::Linear } else { Filter::Nearest }, false);
+        let quads = self.glyph_quads(text, scale, spacing);
+        for q in quads.iter() {
+            let dest = Rect::new(at.x + q.dest.x, at.y + q.dest.y, q.dest.width, q.dest.height);
+            draw.texture_rect(self.pages[q.page].view(), q.source, dest, tint);
+        }
+        draw.set_filter(saved.0, saved.1);
+    }
+}

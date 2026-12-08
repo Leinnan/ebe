@@ -1,0 +1,276 @@
+//! Shader programs: a vertex and a fragment shader, compiled and linked.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+
+/// A linked shader program. A plain handle: [Program::unload] frees it.
+#[copy]
+pub struct Program {
+    /// GL's name of the program; 0 for none.
+    pub id: u32,
+}
+
+impl Program {
+    /// No program: drawing with it draws nothing.
+    pub fn none() -> Program {
+        Program { id: 0 }
+    }
+
+    /// Compiles `vertex` and `fragment`, full GLSL sources with their `#version` line ([glsl]
+    /// adds it), binds the attribute names of [ATTRIB_NAMES] to their locations and links them.
+    /// The error is GL's log, with the stage that failed.
+    pub fn new(vertex: str, fragment: str) -> Result<Program, String> {
+        let vs = compile(VERTEX_SHADER, vertex)?;
+        let fs = match compile(FRAGMENT_SHADER, fragment) {
+            Ok(f) => f,
+            Err(e) => {
+                unchecked { glDeleteShader(vs) };
+                return Err(e);
+            }
+        };
+        let id = unchecked { glCreateProgram() };
+        unchecked {
+            glAttachShader(id, vs);
+            glAttachShader(id, fs);
+            for a in ATTRIB_NAMES.iter() {
+                let name = c_string(a.0);
+                glBindAttribLocation(id, a.1, name.as_ptr());
+            }
+            glLinkProgram(id);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+        }
+        let mut ok = 0i32;
+        unchecked { glGetProgramiv(id, LINK_STATUS, &mut ok as *i32) };
+        if ok == 0 {
+            let log = program_log(id);
+            unchecked { glDeleteProgram(id) };
+            return Err(format("the shader does not link: {}", log));
+        }
+        Ok(Program { id })
+    }
+
+    /// Where the uniform `name` is, or -1 when the program has none (or the compiler left it
+    /// out as unused).
+    pub fn location(self, name: str) -> i32 {
+        if self.id == 0 {
+            return -1;
+        }
+        let n = c_string(name);
+        unchecked { glGetUniformLocation(self.id, n.as_ptr()) }
+    }
+
+    /// Uses the program for what is drawn next.
+    pub fn bind(self) {
+        unchecked { glUseProgram(self.id) };
+    }
+
+    /// Sets an `int` (or a sampler's texture unit). Each setter binds the program first, as
+    /// raylib's `set_shader_value` does; a location of -1 does nothing.
+    pub fn set_i32(self, location: i32, v: i32) {
+        if location >= 0 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform1i(location, v);
+            }
+        }
+    }
+
+    /// Sets a `float`.
+    pub fn set_f32(self, location: i32, v: f32) {
+        if location >= 0 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform1f(location, v);
+            }
+        }
+    }
+
+    /// Sets a `vec2`.
+    pub fn set_vec2(self, location: i32, x: f32, y: f32) {
+        if location >= 0 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform2f(location, x, y);
+            }
+        }
+    }
+
+    /// Sets a `vec3`.
+    pub fn set_vec3(self, location: i32, x: f32, y: f32, z: f32) {
+        if location >= 0 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform3f(location, x, y, z);
+            }
+        }
+    }
+
+    /// Sets a `vec4`.
+    pub fn set_vec4(self, location: i32, x: f32, y: f32, z: f32, w: f32) {
+        if location >= 0 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform4f(location, x, y, z, w);
+            }
+        }
+    }
+
+    /// Sets a `float[]` from `values`.
+    pub fn set_f32s(self, location: i32, values: [f32]) {
+        if location >= 0 && values.len() > 0 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform1fv(location, values.len() as i32, values.ptr());
+            }
+        }
+    }
+
+    /// Sets an `int[]` from `values`.
+    pub fn set_i32s(self, location: i32, values: [i32]) {
+        if location >= 0 && values.len() > 0 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform1iv(location, values.len() as i32, values.ptr());
+            }
+        }
+    }
+
+    /// Sets a `vec2[]` from pairs of floats.
+    pub fn set_vec2s(self, location: i32, values: [f32]) {
+        if location >= 0 && values.len() >= 2 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform2fv(location, (values.len() / 2) as i32, values.ptr());
+            }
+        }
+    }
+
+    /// Sets a `vec3[]` from triples of floats.
+    pub fn set_vec3s(self, location: i32, values: [f32]) {
+        if location >= 0 && values.len() >= 3 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform3fv(location, (values.len() / 3) as i32, values.ptr());
+            }
+        }
+    }
+
+    /// Sets a `vec4[]` from fours of floats.
+    pub fn set_vec4s(self, location: i32, values: [f32]) {
+        if location >= 0 && values.len() >= 4 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniform4fv(location, (values.len() / 4) as i32, values.ptr());
+            }
+        }
+    }
+
+    /// Sets a `mat4` (or `mat4[]`) from column-major floats, 16 each.
+    pub fn set_mat4s(self, location: i32, values: [f32]) {
+        if location >= 0 && values.len() >= 16 {
+            unchecked {
+                glUseProgram(self.id);
+                glUniformMatrix4fv(location, (values.len() / 16) as i32, FALSE, values.ptr());
+            }
+        }
+    }
+
+    /// Sets a `vec2`.
+    pub fn set_v2(self, location: i32, v: Vec2) {
+        self.set_vec2(location, v.x, v.y);
+    }
+
+    /// Sets a `vec3`.
+    pub fn set_v3(self, location: i32, v: Vec3) {
+        self.set_vec3(location, v.x, v.y, v.z);
+    }
+
+    /// Sets a `vec4`.
+    pub fn set_v4(self, location: i32, v: Vec4) {
+        self.set_vec4(location, v.x, v.y, v.z, v.w);
+    }
+
+    /// Sets a `mat4`.
+    pub fn set_mat4(self, location: i32, m: Mat4) {
+        self.set_mat4s(location, m.to_cols_array().as_slice());
+    }
+
+    /// Sets a `vec3[]` from vectors.
+    pub fn set_v3s(self, location: i32, values: [Vec3]) {
+        let mut flat: Vec<f32> = Vec::with_capacity(values.len() * 3);
+        for v in values.iter() {
+            flat.push(v.x);
+            flat.push(v.y);
+            flat.push(v.z);
+        }
+        self.set_vec3s(location, flat.as_slice());
+    }
+
+    /// Sets a `vec4[]` from vectors.
+    pub fn set_v4s(self, location: i32, values: [Vec4]) {
+        let mut flat: Vec<f32> = Vec::with_capacity(values.len() * 4);
+        for v in values.iter() {
+            flat.push(v.x);
+            flat.push(v.y);
+            flat.push(v.z);
+            flat.push(v.w);
+        }
+        self.set_vec4s(location, flat.as_slice());
+    }
+
+    /// Binds the uniform block `name` to the uniform buffer binding point `binding`; false when
+    /// the program has no such block.
+    pub fn bind_block(self, name: str, binding: u32) -> bool {
+        let n = c_string(name);
+        let index = unchecked { glGetUniformBlockIndex(self.id, n.as_ptr()) };
+        if index == INVALID_INDEX {
+            return false;
+        }
+        unchecked {
+            glUseProgram(self.id);
+            glUniformBlockBinding(self.id, index, binding);
+        }
+        true
+    }
+
+    /// Frees the program.
+    pub fn unload(self) {
+        if self.id != 0 {
+            unchecked { glDeleteProgram(self.id) };
+        }
+    }
+}
+
+fn compile(stage: u32, source: str) -> Result<u32, String> {
+    let id = unchecked { glCreateShader(stage) };
+    let text = c_string(source);
+    let ptrs: [*u8; 1] = [text.as_ptr()];
+    unchecked {
+        glShaderSource(id, 1, ptrs.as_slice().ptr(), null::<i32>());
+        glCompileShader(id);
+    }
+    let mut ok = 0i32;
+    unchecked { glGetShaderiv(id, COMPILE_STATUS, &mut ok as *i32) };
+    if ok == 0 {
+        let mut len = 0i32;
+        unchecked { glGetShaderiv(id, INFO_LOG_LENGTH, &mut len as *i32) };
+        let mut log: Vec<u8> = Vec::new();
+        log.resize(len.max(1) as usize, 0);
+        unchecked {
+            glGetShaderInfoLog(id, len.max(1), null::<i32>(), log.as_ptr());
+            glDeleteShader(id);
+        }
+        let what = if stage == VERTEX_SHADER { "vertex" } else { "fragment" };
+        return Err(format("the {} shader does not compile: {}", what, from_c(log.as_ptr())));
+    }
+    Ok(id)
+}
+
+fn program_log(id: u32) -> String {
+    let mut len = 0i32;
+    unchecked { glGetProgramiv(id, INFO_LOG_LENGTH, &mut len as *i32) };
+    let mut log: Vec<u8> = Vec::new();
+    log.resize(len.max(1) as usize, 0);
+    unchecked { glGetProgramInfoLog(id, len.max(1), null::<i32>(), log.as_ptr()) };
+    from_c(log.as_ptr())
+}

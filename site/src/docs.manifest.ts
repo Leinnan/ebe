@@ -171,6 +171,36 @@ export const USER_DOCS: DocEntryMeta[] = [
     llms: 'guide',
   },
   {
+    slug: 'mobile',
+    sourcePath: 'docs/mobile.md',
+    section: 'Language & Interop',
+    title: 'Building for iPhone and Android',
+    navTitle: 'iPhone & Android',
+    description:
+      '`--target ios`, `ios-sim` and `android`: what it takes, plain programs and apps, running in the simulator and on devices, signing for an iPhone, Xcode and Gradle projects, and `#[cfg]` for phones.',
+    llms: 'guide',
+  },
+  {
+    slug: 'porting-from-rust-bevy',
+    sourcePath: 'docs/porting-from-rust-bevy.md',
+    section: 'Language & Interop',
+    title: 'Porting a game from Rust and Bevy',
+    navTitle: 'Porting from Bevy',
+    description:
+      'Hand-porting a Bevy and Avian game onto raylib, engine3d and Box3D: what replaces what, crates as packages, the ECS as structs and ordered calls, math, physics, shaders, assets and input.',
+    llms: 'guide',
+  },
+  {
+    slug: 'ebegine',
+    sourcePath: 'docs/ebegine.md',
+    section: 'Language & Interop',
+    title: 'Moving a game to ebegine',
+    navTitle: 'Moving to ebegine',
+    description:
+      'What replaces raylib, gamekit, engine3d and canvas in a game that moves to ebegine, the engine on WebGPU and SDL3: passes, draw lists, WGSL kinds of material, light, post-processing and the browser.',
+    llms: 'guide',
+  },
+  {
     slug: 'daemon-and-architecture',
     sourcePath: 'docs/daemon-and-architecture.md',
     section: 'Internals & Tooling',
@@ -178,6 +208,16 @@ export const USER_DOCS: DocEntryMeta[] = [
     navTitle: 'Daemon & Architecture',
     description:
       'The 8-stage incremental pipeline, per-workspace Unix-socket daemon, `blake3`-fingerprinted `redb` cache, Cranelift backend, and crate layout.',
+    llms: 'guide',
+  },
+  {
+    slug: 'distribution',
+    sourcePath: 'docs/distribution.md',
+    section: 'Internals & Tooling',
+    title: 'Distribution: Nightlies, Releases & Installs',
+    navTitle: 'Distribution',
+    description:
+      'Nightly and stable channels, what an install holds, how vendor packages are found, making a nightly with `cargo xtask`, the static LLVM toolchain, and licences.',
     llms: 'guide',
   },
   {
@@ -207,7 +247,7 @@ export const USER_DOCS: DocEntryMeta[] = [
     title: 'Benchmarks',
     navTitle: 'Benchmarks',
     description:
-      'How long `ebe build` and `ebe check` take next to `cargo` on the same projects written in Rust, and where the time goes.',
+      'How long `ebe build` and `ebe check` take next to `cargo` on the same projects written in Rust, where the time goes, and how fast the compiled programs run next to Rust.',
     llms: 'optional',
   },
   {

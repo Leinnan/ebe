@@ -274,7 +274,14 @@ pub fn watch(options: Options) -> Result<ExitCode, String> {
             Some(revision) => revision,
             None => {
         let started = Instant::now();
-        let response = match client::request(root, &Request::Build { options: options.build, bins: options.bins.clone() }) {
+        let request = Request::Build { options: options.build, bins: options.bins.clone(), trace_exclude: Vec::new() };
+        // a program that runs writes to the same terminal: the build's line stays out of it
+        let built = if program.as_ref().is_some_and(Program::running) {
+            client::request(root, &request)
+        } else {
+            crate::request_shown(root, &request)
+        };
+        let response = match built {
             Ok(response) => response,
             Err(error) => {
                 if let Some(mut running) = program.take() {
@@ -382,7 +389,7 @@ fn report(root: &Path, response: &Response, options: &Options, started: Instant)
 
 /// Ctrl-C (and being told to stop) ends the watch: the program is stopped first, so that it
 /// does not outlive the command that started it.
-mod interrupt {
+pub(crate) mod interrupt {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);

@@ -1,0 +1,190 @@
+// Light that passes through a surface (the kind `layered`): glass shows what is behind it,
+// bent by its thickness, blurred by its roughness and tinted by its volume, where the
+// High tier keeps the picture of the solid things for it; a thin surface lets what it
+// scatters through to its other side; and light is carried round under skin.
+
+use core::math3d::{Mat4, Vec2, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Format, Tier};
+use ebegine::render::{DrawList, FrameGraph, Layered, Lighting, Material, MaterialDesc, Mesh, MeshBuilder, Model, Pbr, SceneSettings, View, ViewId};
+use gfx_core::Color;
+
+// a material of the kind `layered`, seen from both sides, which refracts if asked
+fn through_material(stage: &mut Stage, values: Layered, refracts: bool) -> Material {
+    let kind = stage.renderer.add_layered(&stage.gpu, &mut stage.library).unwrap();
+    let desc = MaterialDesc::new(kind).with_params(gpu::bytes_of(values.params().as_slice())).with_cull(Cull::None);
+    stage.renderer.material(&stage.gpu, &if refracts { desc.with_refraction() } else { desc })
+}
+
+// a material that gives off `color` and nothing else
+fn through_glowing(stage: &Stage, color: Color) -> Material {
+    let look = Pbr::new(Color::rgb(0, 0, 0)).with_emissive(color, 1.0);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(look.params().as_slice())).with_cull(Cull::None))
+}
+
+// a plate `width` wide along X and 2 deep along Z, facing +Y, its middle at the origin
+fn through_plate(stage: &Stage, width: f32) -> Mesh {
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(width, 2.0));
+    builder.build(&stage.gpu, "plate")
+}
+
+// one frame of the main view as `render_view` draws it, without light or a sky
+fn through_frame(stage: &mut Stage, view: &View, list: &DrawList) -> Vec<u8> {
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, view, &Lighting::dark(), list, &settings);
+    stage.gpu.submit(encoder);
+    stage.gpu.read_texture(&scene.color, 0, 0).unwrap()
+}
+
+// red on the left half and blue on the right, a unit behind the origin, and `glass` over
+// all of it at the origin, turned `turn` radians about Y
+fn through_scene(stage: &Stage, list: &mut DrawList, glass: &Material, turn: f32) {
+    let half = through_plate(stage, 1.0);
+    let whole = through_plate(stage, 2.0);
+    let red = through_glowing(stage, Color::rgb(255, 0, 0));
+    let blue = through_glowing(stage, Color::rgb(0, 0, 255));
+    list.clear();
+    list.draw(&half, &red, Mat4::from_translation(Vec3::new(-0.5, 0.0, -1.0)) * Mat4::from_rotation_x(1.5707964));
+    list.draw(&half, &blue, Mat4::from_translation(Vec3::new(0.5, 0.0, -1.0)) * Mat4::from_rotation_x(1.5707964));
+    list.draw(&whole, glass, Mat4::from_rotation_y(turn) * Mat4::from_rotation_x(1.5707964));
+}
+
+#[test]
+fn glass_shows_what_is_behind_it_where_the_picture_is_kept() {
+    let mut stage = stage(Format::Rgba8);
+    let high = stage.gpu.tier().at_least(Tier::High);
+    let clear = Layered::of(Pbr::new(Color::white()).with_metal(0.0, 0.05)).with_transmission(1.0);
+    let glass = through_material(&mut stage, clear, true);
+    let unbent = through_material(&mut stage, clear, false);
+    let mut list = DrawList::new();
+    through_scene(&stage, &mut list, &glass, 0.0);
+    let seen = through_frame(&mut stage, &front(), &list);
+    let (left, right) = (at(seen.as_slice(), 16, 32), at(seen.as_slice(), 48, 32));
+    through_scene(&stage, &mut list, &unbent, 0.0);
+    let plain = through_frame(&mut stage, &front(), &list);
+    println("through glass: left {:?}, right {:?}; glass that does not refract {:?}", left, right, at(plain.as_slice(), 16, 32));
+    if high {
+        // all but the little it mirrors comes through
+        assert(left.0 > 220 && left.2 < 10 && right.2 > 220 && right.0 < 10);
+    } else {
+        // no picture is kept: it shows the surroundings, which are dark
+        assert(left.0 < 10 && right.2 < 10);
+    }
+    // glass drawn with the other solid things shows the surroundings in place of them
+    assert(at(plain.as_slice(), 16, 32).0 < 10);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn thick_glass_bends_what_is_seen_through_it_and_tints_it() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let white = Pbr::new(Color::white()).with_metal(0.0, 0.05);
+    let thin = through_material(&mut stage, Layered::of(white).with_transmission(1.0), true);
+    let thick = through_material(&mut stage, Layered::of(white).with_transmission(1.0).with_volume(1.0, Color::white(), 0.0), true);
+    let tinted = through_material(&mut stage, Layered::of(white).with_transmission(1.0).with_volume(1.0, Color::rgb(188, 255, 255), 1.0), true);
+    let mut list = DrawList::new();
+    // a pane turned half a right angle: light through a unit of it leaves it about 0.29
+    // to the left, so what is seen just right of the middle is the red left of it
+    let turn = 0.7853982;
+    through_scene(&stage, &mut list, &thin, turn);
+    let a = through_frame(&mut stage, &front(), &list);
+    through_scene(&stage, &mut list, &thick, turn);
+    let b = through_frame(&mut stage, &front(), &list);
+    through_scene(&stage, &mut list, &tinted, 0.0);
+    let c = through_frame(&mut stage, &front(), &list);
+    through_scene(&stage, &mut list, &thick, 0.0);
+    let d = through_frame(&mut stage, &front(), &list);
+    println("just right of the middle: thin {:?}, thick {:?}; straight on, tinted {:?} against {:?}", at(a.as_slice(), 36, 32), at(b.as_slice(), 36, 32), at(c.as_slice(), 16, 32), at(d.as_slice(), 16, 32));
+    assert(at(a.as_slice(), 36, 32).2 > 200 && at(a.as_slice(), 36, 32).0 < 10);
+    assert(at(b.as_slice(), 36, 32).0 > 200 && at(b.as_slice(), 36, 32).2 < 10);
+    // a unit through glass that keeps half of the red (188 as sRGB) in a unit
+    let ratio = at(c.as_slice(), 16, 32).0 as f32 / at(d.as_slice(), 16, 32).0.max(1) as f32;
+    assert(ratio > 0.4 && ratio < 0.6);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn rough_glass_blurs_what_is_behind_it() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let smooth = through_material(&mut stage, Layered::of(Pbr::new(Color::white()).with_metal(0.0, 0.05)).with_transmission(1.0), true);
+    let frosted = through_material(&mut stage, Layered::of(Pbr::new(Color::white()).with_metal(0.0, 0.7)).with_transmission(1.0), true);
+    let mut list = DrawList::new();
+    through_scene(&stage, &mut list, &smooth, 0.0);
+    let a = through_frame(&mut stage, &front(), &list);
+    through_scene(&stage, &mut list, &frosted, 0.0);
+    let b = through_frame(&mut stage, &front(), &list);
+    // three texels left of where red meets blue
+    println("near the edge: smooth {:?}, frosted {:?}", at(a.as_slice(), 29, 32), at(b.as_slice(), 29, 32));
+    assert(at(a.as_slice(), 29, 32).2 < 10);
+    assert(at(b.as_slice(), 29, 32).2 > 20 && at(b.as_slice(), 29, 32).0 > 20);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_thin_surface_lets_what_it_scatters_through_to_its_other_side() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = layer_plate(&stage);
+    let paper = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    let thick = through_material(&mut stage, Layered::of(paper), false);
+    let thin = through_material(&mut stage, Layered::of(paper).with_diffuse_transmission(0.5, Color::rgb(255, 200, 120)), false);
+    // the sun behind the plate, shining towards the eye
+    let behind = layer_sun(Vec3::new(0.0, 0.0, 1.0), 1.0);
+    let (a, b) = (layer_lit(&mut stage, &plate, &thick, &behind), layer_lit(&mut stage, &plate, &thin, &behind));
+    println("lit from behind: thick {:?}, thin {:?}", at(a.as_slice(), 32, 32), at(b.as_slice(), 32, 32));
+    assert(at(a.as_slice(), 32, 32).0 < 3);
+    let through = at(b.as_slice(), 32, 32);
+    // half of it comes through, tinted
+    assert(through.0 > 100 && through.0 < 150 && through.2 < through.1 && through.1 < through.0);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn light_is_carried_round_under_skin() {
+    let mut stage = stage(Format::Rgba8);
+    let ball = layer_ball(&stage);
+    let skin = Pbr::new(Color::rgb(230, 190, 170)).with_metal(0.0, 0.6);
+    let plain = through_material(&mut stage, Layered::of(skin), false);
+    let soft = through_material(&mut stage, Layered::of(skin).with_subsurface(0.5, Color::rgb(255, 60, 40)), false);
+    // the sun from the left: the right half of the ball is in the dark
+    let side = layer_sun(Vec3::new(1.0, 0.0, 0.0), 1.0);
+    let (a, b) = (layer_lit(&mut stage, &ball, &plain, &side), layer_lit(&mut stage, &ball, &soft, &side));
+    let (dark, carried) = (at(a.as_slice(), 32 + 8, 32), at(b.as_slice(), 32 + 8, 32));
+    println("just past where the light reaches: plain {:?}, under skin {:?}", dark, carried);
+    assert(dark.0 < 3);
+    assert(carried.0 > 20 && carried.0 > carried.1 * 2);
+    // where the light falls fully it changes little
+    let (lit_a, lit_b) = (at(a.as_slice(), 32 - 20, 32), at(b.as_slice(), 32 - 20, 32));
+    assert((lit_a.0 as i32 - lit_b.0 as i32).abs() < 25);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn the_fetched_transmission_test_refracts() {
+    let path = "../../vendor/ebegine/examples/showcase/assets/fetched/TransmissionTest/TransmissionTest.glb";
+    if !core::fs::exists(path) {
+        return;
+    }
+    let mut stage = stage(Format::Rgba8);
+    let _ = stage.renderer.add_layered(&stage.gpu, &mut stage.library).unwrap();
+    let model = Model::open(&stage.gpu, &stage.renderer, "transmission", path).unwrap();
+    let mut refracting = 0;
+    for material in model.materials.iter() {
+        if material.refracts() {
+            refracting += 1;
+        }
+    }
+    println("{} of {} materials refract", refracting, model.materials.len());
+    assert(refracting > 0);
+    assert_eq(stage.gpu.error_count(), 0);
+}

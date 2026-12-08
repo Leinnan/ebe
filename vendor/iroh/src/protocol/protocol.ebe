@@ -1,23 +1,28 @@
 //! Serving protocols: a [Router] accepts the connections of an endpoint and hands each to the
 //! [ProtocolHandler] of its ALPN, on a thread of its own.
 //!
-//!     struct Echo {}
+//! ```no_run
+//! # use core::io::Write;
+//! # use iroh::{Connection, Endpoint};
+//! # const ECHO: str = "example/echo/0";
+//! struct Echo {}
 //!
-//!     impl ProtocolHandler for Echo {
-//!         fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-//!             let (mut send, mut recv) = connection.accept_bi()?;
-//!             let data = recv.read_to_end_limit(64 * 1024)?;
-//!             send.write_all(data.as_slice())?;
-//!             send.finish()?;
-//!             connection.closed()?;
-//!             Ok(())
-//!         }
+//! impl ProtocolHandler for Echo {
+//!     fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+//!         let (mut send, mut recv) = connection.accept_bi()?;
+//!         let data = recv.read_to_end_limit(64 * 1024)?;
+//!         send.write_all(data.as_slice())?;
+//!         send.finish()?;
+//!         connection.closed()?;
+//!         Ok(())
 //!     }
+//! }
 //!
-//!     let endpoint = Endpoint::builder().alpn(ECHO).bind()?;
-//!     let router = Router::builder(endpoint).accept(ECHO, Echo {}).spawn()?;
-//!     // ...
-//!     router.shutdown();
+//! let endpoint = Endpoint::builder().alpn(ECHO).bind()?;
+//! let router = Router::builder(endpoint).accept(ECHO, Echo {}).spawn()?;
+//! // ...
+//! router.shutdown();
+//! ```
 //!
 //! As in iroh's Rust crate, with two differences the C library makes: a handler is a plain
 //! function that waits, not an `async` one; and the endpoint has to be bound with the ALPNs the
@@ -95,9 +100,9 @@ impl RouterBuilder {
         }
         let shared = Arc::new(Shared { routes, running: Mutex::new(0), idle: Condvar::new(), stopped: Atomic::new(false) });
         let accepting = thread::spawn_with((endpoint.clone(), shared.share()), |pair| {
-                let (endpoint, shared) = pair;
-                accept_loop(endpoint, shared)
-            });
+            let (endpoint, shared) = pair;
+            accept_loop(endpoint, shared)
+        });
         Ok(Router { endpoint, shared, accepting: Mutex::new(Some(accepting)) })
     }
 }
@@ -192,12 +197,12 @@ fn accept_loop(endpoint: Endpoint, shared: Arc<Shared>) {
         let alpn = route.alpn.clone();
         *shared.running.lock() += 1;
         thread::spawn_with((handler, connection, alpn, shared.share()), |job| {
-                let (handler, connection, alpn, shared) = job;
-                if let Err(e) = handler.accept(connection) {
-                    eprintln("iroh router: `{}`: {}", alpn, e);
-                }
-                shared.handler_done();
-            })
+            let (handler, connection, alpn, shared) = job;
+            if let Err(e) = handler.accept(connection) {
+                eprintln("iroh router: `{}`: {}", alpn, e);
+            }
+            shared.handler_done();
+        })
             .detach();
     }
 }

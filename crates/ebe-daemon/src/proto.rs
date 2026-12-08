@@ -2,11 +2,13 @@
 //!
 //! A connection starts with one JSON line from the client (`Hello`) and one JSON line back
 //! (`HelloReply`). After that an `lsp` connection carries plain LSP JSON-RPC, and a `cli` or
-//! `control` connection carries one JSON request line and one JSON response line.
+//! `control` connection carries one JSON request line and one JSON response line. A `cli`
+//! client that asked for it in its `Hello` is sent lines saying how far the work is
+//! (`ProgressFrame`) before the response, while a build takes long enough to have news.
 
 use std::path::PathBuf;
 
-use ebe_engine::{Counters, Timings};
+use ebe_engine::{Counters, Snapshot, Timings};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,12 +25,31 @@ pub enum Channel {
 pub struct Hello {
     pub version: String,
     pub channel: Channel,
+    /// The client shows how far a build is: it is sent `ProgressFrame` lines before the
+    /// response.
+    #[serde(default)]
+    pub progress: bool,
+}
+
+/// A line before the response, for a client that asked for them: what the build is doing.
+/// No response has a `progress` field, which is how a client tells the two apart.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressFrame {
+    pub progress: Snapshot,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HelloReply {
     pub ok: bool,
     pub version: String,
+    #[serde(default)]
+    pub build_context: Option<String>,
+    /// The variables the workspace's packages say their builds read, which the client
+    /// hashes with its own [build context](crate::configuration::Configuration::build_context)
+    /// to compare it with `build_context`.
+    #[serde(default)]
+    pub build_env: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,6 +62,9 @@ pub enum Request {
         /// Which programs of the project.
         #[serde(default)]
         bins: ebe_engine::Bins,
+        /// With `Instrument::Trace`: functions left out of the trace (`--trace-exclude`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trace_exclude: Vec<String>,
     },
     /// Build a patch of what changed since the last hot build of a program, for the running
     /// program to load: `patch` in the response, or `restart` with why it cannot be patched.
@@ -52,18 +76,24 @@ pub enum Request {
         bins: ebe_engine::Bins,
     },
     /// Build the executable that runs the project's tests.
-    Test { #[serde(default)] options: ebe_engine::BuildOptions },
+    Test {
+        #[serde(default)]
+        options: ebe_engine::BuildOptions,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trace_exclude: Vec<String>,
+    },
     Fmt { paths: Vec<PathBuf>, check: bool },
     /// Describe the public items of the project's packages, for `ebe doc`.
     /// Describe packages for `ebe doc`.
     Doc { scope: ebe_engine::DocScope },
+    /// Semantic architecture, flow, slicing, error-flow, and source queries for `ebe inspect`.
+    Inspect { request: ebe_inspect_model::InspectRequest },
     /// Answer once the workspace on disk is no longer at revision `after` (what a build
     /// reported in `Response::revision`), with the new revision: how `ebe watch` learns that
     /// there is something to build. The answer may take as long as the files stay as they are.
     Watch { after: u64 },
     Status,
     Stop,
-    Clean,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +137,9 @@ pub struct Response {
     /// What `doc` found to document.
     #[serde(default)]
     pub docs: Option<ebe_engine::Docs>,
+    /// What `inspect` computed.
+    #[serde(default)]
+    pub inspect: Option<ebe_inspect_model::InspectResponse>,
     /// The disk revision a build was made from, or that `watch` saw.
     #[serde(default)]
     pub revision: Option<u64>,
@@ -116,4 +149,7 @@ pub struct Response {
     /// Why a `hot-patch` request could not patch the running program.
     #[serde(default)]
     pub restart: Option<String>,
+    /// What makes the programs built apps of a phone, when they are.
+    #[serde(default)]
+    pub phone: Option<ebe_engine::bundle::Phone>,
 }

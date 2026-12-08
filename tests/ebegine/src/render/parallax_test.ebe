@@ -1,0 +1,163 @@
+// Relief in the alpha of a normal map: the textures of a surface move as the view slants
+// down through it (parallax occlusion mapping), and the relief may shade itself from the
+// sun.
+
+use core::math3d::{Mat4, Vec2, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Format, Sampler, SamplerDesc, Texture};
+use ebegine::render::{Camera, DrawList, Layered, Lighting, Material, MaterialDesc, MeshBuilder, Pbr, Sun, View, Viewport};
+use gfx_core::Color;
+
+// a texture of 64 by 64 whose texel at (x, y) is `texel(x, y)`
+fn relief_texture(stage: &Stage, label: str, texel: |usize, usize| -> [u8; 4]) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            texels.extend_from_slice(texel(x, y).as_slice());
+        }
+    }
+    stage.gpu.texture_from_rgba(label, 64, 64, texels.as_slice(), false, false)
+}
+
+// blue where v is less than a half (far from the eye), red where it is more
+fn relief_halves(stage: &Stage) -> Texture {
+    relief_texture(stage, "halves", |_x, y| if y < 32 { [0u8, 0, 255, 255] } else { [255u8, 0, 0, 255] })
+}
+
+// a normal map that does not bend the light, whose alpha is `height(x)` along u
+fn relief_heights(stage: &Stage, height: |usize| -> u8) -> Texture {
+    relief_texture(stage, "heights", |x, _y| [128u8, 128, 255, height(x)])
+}
+
+// a material of `desc` with `values`, `color` its first texture and `heights` its third
+fn relief_material(stage: &mut Stage, desc: MaterialDesc, values: [f32], color: &Texture, heights: &Texture, sampler: &Sampler) -> Material {
+    stage.renderer.material(&stage.gpu, &desc.with_params(gpu::bytes_of(values)).with_texture(0, color.view(), sampler).with_texture(2, heights.view(), sampler))
+}
+
+// the floor drawn with `material`, seen by `view`, lit by `lighting`
+fn relief_frame(stage: &mut Stage, material: &Material, view: &View, lighting: &Lighting) -> Vec<u8> {
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(2.0, 2.0));
+    let floor = builder.build(&stage.gpu, "floor");
+    let mut list = DrawList::new();
+    list.draw(&floor, material, Mat4::IDENTITY);
+    show_lit(stage, view, &list, lighting, false)
+}
+
+// lit by all around alone, so a texel shows as it is
+fn relief_flat_light() -> Lighting {
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(1.0, 1.0, 1.0);
+    lighting
+}
+
+// seen from above and in front, looking down at 45 degrees
+fn relief_slanted_view() -> View {
+    Camera::perspective(0.9).looking_at(Vec3::new(0.0, 1.0, 1.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+// the first row up column 32 from the bottom that is not red
+fn relief_edge(texels: [u8]) -> i32 {
+    let mut y = 63i32;
+    while y >= 0 {
+        let (r, _, b) = at(texels, 32, y as usize);
+        if b > r {
+            return y;
+        }
+        y -= 1;
+    }
+    -1
+}
+
+#[test]
+fn relief_moves_what_is_seen_away_from_the_eye_by_its_depth() {
+    let mut stage = stage(Format::Rgba8);
+    let halves = relief_halves(&stage);
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    // all of it a quarter below the surface
+    let deep = relief_heights(&stage, |_x| 0u8);
+    let view = relief_slanted_view();
+    let lighting = relief_flat_light();
+    let chalk = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    let flat = relief_material(&mut stage, MaterialDesc::new(stage.renderer.pbr()), chalk.params().as_slice(), &halves, &deep, &sampler);
+    let sunk = relief_material(&mut stage, MaterialDesc::new(stage.renderer.pbr()), chalk.with_parallax(0.25, false).params().as_slice(), &halves, &deep, &sampler);
+    // the ray through the surface to (0, -0.25, 0) leaves the camera at (0, 1, 1) and
+    // crosses the surface at z = 0.2: the edge between the halves is seen there, as it is
+    // when the texture is moved by 0.1 in v (a tenth of the 2 the floor is long, twice)
+    let moved = relief_material(&mut stage, MaterialDesc::new(stage.renderer.pbr()), chalk.with_uv(Vec2::ONE, Vec2::new(0.0, -0.1)).params().as_slice(), &halves, &deep, &sampler);
+    let a = relief_edge(relief_frame(&mut stage, &flat, &view, &lighting).as_slice());
+    let b = relief_edge(relief_frame(&mut stage, &sunk, &view, &lighting).as_slice());
+    let c = relief_edge(relief_frame(&mut stage, &moved, &view, &lighting).as_slice());
+    println("the edge's row: flat {}, sunk {}, the texture moved {}", a, b, c);
+    assert(a > 20 && a < 40);
+    assert(b > a + 4);
+    assert((b - c).abs() <= 1);
+    // the kind with layers moves it the same
+    let kind = stage.renderer.add_layered(&stage.gpu, &mut stage.library).unwrap();
+    let layered = relief_material(&mut stage, MaterialDesc::new(kind), Layered::of(chalk.with_parallax(0.25, false)).params().as_slice(), &halves, &deep, &sampler);
+    stage.renderer.want(&layered);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    let d = relief_edge(relief_frame(&mut stage, &layered, &view, &lighting).as_slice());
+    assert((d - b).abs() <= 1);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn relief_at_the_surface_changes_nothing() {
+    let mut stage = stage(Format::Rgba8);
+    let halves = relief_halves(&stage);
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    let level = relief_heights(&stage, |_x| 255u8);
+    let view = relief_slanted_view();
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.2, 0.2, 0.2);
+    lighting.sun = Some(Sun { direction: Vec3::new(-1.0, -1.0, -0.5), color: Color::white(), intensity: 1.0, shadows: false });
+    let chalk = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    let flat = relief_material(&mut stage, MaterialDesc::new(stage.renderer.pbr()), chalk.params().as_slice(), &halves, &level, &sampler);
+    let raised = relief_material(&mut stage, MaterialDesc::new(stage.renderer.pbr()), chalk.with_parallax(0.25, true).params().as_slice(), &halves, &level, &sampler);
+    let a = relief_frame(&mut stage, &flat, &view, &lighting);
+    let b = relief_frame(&mut stage, &raised, &view, &lighting);
+    let mut apart = 0i32;
+    for i in 0..a.len() {
+        apart = apart.max((a[i] as i32 - b[i] as i32).abs());
+    }
+    println("most apart: {}", apart);
+    assert(apart <= 1);
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn relief_shades_itself_from_a_low_sun() {
+    let mut stage = stage(Format::Rgba8);
+    let white = relief_texture(&stage, "white", |_x, _y| [255u8, 255, 255, 255]);
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    // low where u is less than a half, at the surface where it is more: a cliff along x = 0
+    let cliff = relief_heights(&stage, |x| if x < 32 { 0u8 } else { 255 });
+    // from straight above, +x to the right
+    let view = Camera::perspective(0.9).looking_at(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0)).seen_in(Viewport::new(64, 64));
+    let chalk = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    let shading = relief_material(&mut stage, MaterialDesc::new(stage.renderer.pbr()), chalk.with_parallax(0.2, true).params().as_slice(), &white, &cliff, &sampler);
+    let plain = relief_material(&mut stage, MaterialDesc::new(stage.renderer.pbr()), chalk.with_parallax(0.2, false).params().as_slice(), &white, &cliff, &sampler);
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.1, 0.1, 0.1);
+    // a sun 30 degrees up, over the cliff (from +x) or over the low ground (from -x)
+    let over_cliff = Sun { direction: Vec3::new(-0.866, -0.5, 0.0), color: Color::white(), intensity: 1.0, shadows: false };
+    let over_ground = Sun { direction: Vec3::new(0.866, -0.5, 0.0), color: Color::white(), intensity: 1.0, shadows: false };
+    let mut found: Vec<(u8, u8)> = Vec::new();
+    for material in [&shading, &plain] {
+        for sun in [over_cliff, over_ground] {
+            lighting.sun = Some(sun);
+            let texels = relief_frame(&mut stage, material, &view, &lighting);
+            // just left of the cliff, and far left of it
+            found.push((at(texels.as_slice(), 29, 32).0, at(texels.as_slice(), 14, 32).0));
+        }
+    }
+    println("near and far from the cliff, shading against plain, sun over the cliff then the ground: {:?}", found);
+    // the cliff's shadow falls on the ground beside it, not on ground further off
+    assert(found[0].0 as i32 + 40 < found[1].0 as i32);
+    assert((found[0].1 as i32 - found[1].1 as i32).abs() <= 2);
+    // without shading the ground beside the cliff is lit by either sun
+    assert((found[2].0 as i32 - found[3].0 as i32).abs() <= 2);
+    assert((found[2].0 as i32 - found[1].0 as i32).abs() <= 2);
+    assert_eq(stage.gpu.error_count(), 0);
+}

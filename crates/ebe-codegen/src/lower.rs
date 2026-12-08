@@ -20,11 +20,11 @@ use ebe_mir::{
     Body, Callee, Const, Glue, GlueLang, Instance, Operand, Place, Proj, Rvalue, Static, Stmt,
     Term, needs_drop, operand_ty,
 };
-use ebe_sema::hir::{AtomicOp, BinOp, IntOp, UnOp};
+use ebe_sema::hir::{AtomicOp, BinOp, IntOp, SimdOp, UnOp};
 use ebe_sema::scope::Env;
 use ebe_sema::ty::{FloatTy, IntTy, Ty};
 
-use crate::{BuildProfile, UnitFn, body_sig, step_ty};
+use crate::{BuildProfile, FnConfig, Lanes, OptLevel, UnitFn, body_sig, step_ty};
 use crate::cabi::{self, ArgAbi, CSig, CTarget, CTy, Piece, RetAbi};
 use crate::data::{self, Blob, Target};
 use crate::layout::{Layouts, ptr_size};
@@ -34,6 +34,9 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 }
 
 struct Unit<'a> {
+    /// How much the module's own target optimises: a function built otherwise is compiled
+    /// with a target of its own (see [Unit::compile_fn]).
+    opt: OptLevel,
     env: &'a Env,
     lang: &'a GlueLang,
     module: ObjectModule,
@@ -90,19 +93,15 @@ enum Pass {
     Indirect,
 }
 
-/// What code is generated for. It is the same for every unit of a build, and a large build
-/// has hundreds of units, so it is worked out once.
-fn target_isa(profile: BuildProfile) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
-    static TARGETS: [std::sync::OnceLock<Result<cranelift_codegen::isa::OwnedTargetIsa, String>>; 2] =
-        [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
-    let slot = match profile {
-        BuildProfile::Dev => &TARGETS[0],
-        BuildProfile::Release => &TARGETS[1],
-    };
-    slot.get_or_init(|| new_target_isa(profile)).clone()
+/// What code is generated for, at each level of optimisation. It is the same for every unit
+/// of a build, and a large build has hundreds of units, so it is worked out once.
+fn target_isa(opt: OptLevel) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    static TARGETS: [std::sync::OnceLock<Result<cranelift_codegen::isa::OwnedTargetIsa, String>>; 3] =
+        [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    TARGETS[opt as usize].get_or_init(|| new_target_isa(opt)).clone()
 }
 
-fn new_target_isa(profile: BuildProfile) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+fn new_target_isa(opt: OptLevel) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut flags = settings::builder();
     flags.set("is_pic", "true").map_err(err)?;
     // Windows commits a thread's stack a page at a time behind a guard page, so a frame larger
@@ -112,9 +111,10 @@ fn new_target_isa(profile: BuildProfile) -> Result<cranelift_codegen::isa::Owned
         flags.set("probestack_strategy", "inline").map_err(err)?;
     }
     // A development build is wanted soon, a release build is wanted fast.
-    let opt_level = match profile {
-        BuildProfile::Dev => "none",
-        BuildProfile::Release => "speed",
+    let opt_level = match opt {
+        OptLevel::None => "none",
+        OptLevel::Speed => "speed",
+        OptLevel::Size => "speed_and_size",
     };
     flags.set("opt_level", opt_level).map_err(err)?;
     // every function sets up a frame pointer, so that a backtrace can walk the stack
@@ -127,7 +127,7 @@ fn new_target_isa(profile: BuildProfile) -> Result<cranelift_codegen::isa::Owned
 }
 
 pub fn target_identity() -> Result<String, String> {
-    let isa = target_isa(BuildProfile::Dev)?;
+    let isa = target_isa(OptLevel::None)?;
     let flags = isa.isa_flags().iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     Ok(format!("{} {flags}", isa.triple()))
 }
@@ -143,7 +143,11 @@ pub fn compile(
     paths: Option<&crate::debug::SourcePaths>,
     included: &dyn crate::Included,
 ) -> Result<Vec<u8>, String> {
-    let isa = target_isa(profile)?;
+    // copies of other units' functions are for an optimiser that inlines, which this is not
+    let own: Vec<UnitFn> = fns.iter().filter(|f| !f.import).copied().collect();
+    let fns = own.as_slice();
+    let opt = profile.fn_config().opt;
+    let isa = target_isa(opt)?;
     let builder = ObjectBuilder::new(isa, name, default_libcall_names()).map_err(err)?;
     // ELF programs are unwound through `.eh_frame`, by glibc's `backtrace` among others;
     // Mach-O's walk follows the frame pointers, and Cranelift writes no unwind tables for it
@@ -160,6 +164,7 @@ pub fn compile(
         _ => None,
     };
     let mut unit = Unit {
+        opt,
         env,
         lang,
         module,
@@ -231,7 +236,7 @@ pub fn compile(
     let mut product = module.finish();
     if let Some(unwind) = unwind {
         let fns: Vec<_> = unwind.into_iter().map(|(func, info)| (product.function_symbol(func), info)).collect();
-        crate::unwind::write(&mut product.object, &*target_isa(profile)?, &fns)?;
+        crate::unwind::write(&mut product.object, &*target_isa(opt)?, &fns)?;
     }
     if let Some(paths) = paths {
         let fns: Vec<crate::debug::FnLines> = lines
@@ -247,7 +252,7 @@ pub fn compile(
                 locals: p.locals,
             })
             .collect();
-        crate::debug::emit(&mut product.object, &paths.root, name, &fns, &mut layouts, env)?;
+        crate::debug::emit(&mut product.object, paths.package_dir(name), name, &fns, &mut layouts, env)?;
     }
     product.emit().map_err(err)
 }
@@ -580,6 +585,7 @@ impl<'a> Unit<'a> {
                 unit: self,
                 b,
                 body: f.body,
+                config: f.config,
                 slots: Vec::new(),
                 blocks: Vec::new(),
                 sret: None,
@@ -593,12 +599,29 @@ impl<'a> Unit<'a> {
             cx.b.finalize(config);
             slots = cx.slots;
         }
-        self.module
-            .define_function(func_id, ctx)
-            .map_err(|e| format!("code generation failed for `{}`: {e:?}", f.body.name))?;
+        let failed = |e: &dyn std::fmt::Debug| format!("code generation failed for `{}`: {e:?}", f.body.name);
+        // A function built at another level than the module's is compiled with a target of
+        // that level, and its code handed to the module as bytes with its relocations.
+        let own_isa = (f.config.opt != self.opt).then(|| target_isa(f.config.opt)).transpose()?;
+        if let Some(isa) = &own_isa {
+            ctx.compile(&**isa, &mut Default::default()).map_err(|e| failed(&e.inner))?;
+            let compiled = ctx.compiled_code().expect("compiled code");
+            let alignment = compiled.buffer.min_alignment as u64;
+            let relocs: Vec<cranelift_module::ModuleReloc> = compiled
+                .buffer
+                .relocs()
+                .iter()
+                .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, func_id))
+                .collect();
+            let bytes = compiled.buffer.data().to_vec();
+            self.module.define_function_bytes(func_id, alignment, &bytes, &relocs).map_err(|e| failed(&e))?;
+        } else {
+            self.module.define_function(func_id, ctx).map_err(|e| failed(&e))?;
+        }
+        let isa = own_isa.as_deref().unwrap_or(self.module.isa());
         if self.unwind.is_some()
             && let Some(code) = ctx.compiled_code()
-            && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(info))) = code.create_unwind_info(self.module.isa())
+            && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::SystemV(info))) = code.create_unwind_info(isa)
             && let Some(unwind) = &mut self.unwind
         {
             unwind.push((func_id, info));
@@ -709,11 +732,15 @@ fn compute_addr_taken(body: &Body, is_c_entry: bool) -> Vec<bool> {
                             mark_op(&mut needs_slot, a);
                         }
                     }
-                    Rvalue::Int { args, .. } | Rvalue::Aggregate { fields: args, .. } | Rvalue::Array(args) => {
+                    Rvalue::Int { args, .. }
+                    | Rvalue::Simd { args, .. }
+                    | Rvalue::Aggregate { fields: args, .. }
+                    | Rvalue::Array(args) => {
                         for a in args {
                             mark_op(&mut needs_slot, a);
                         }
                     }
+                    Rvalue::FrameAddress => {}
                 }
             }
         }
@@ -739,6 +766,8 @@ struct FnCx<'u, 'a, 'b> {
     unit: &'u mut Unit<'a>,
     b: FunctionBuilder<'b>,
     body: &'u Body,
+    /// How the function is built.
+    config: FnConfig,
     slots: Vec<LocalStorage>,
     blocks: Vec<ir::Block>,
     sret: Option<Value>,
@@ -1113,6 +1142,13 @@ impl FnCx<'_, '_, '_> {
                     }
                 }
                 Const::Bool(v) => Ok(self.b.ins().iconst(types::I8, *v as i64)),
+                Const::DebugAssertions => Ok(self.b.ins().iconst(types::I8, self.config.debug_assertions as i64)),
+                Const::DevelopmentBuild => Ok(self.b.ins().iconst(types::I8, self.config.development as i64)),
+                // folded by monomorphisation; the answers that are always safe otherwise
+                Const::NeedsDrop(_) => Ok(self.b.ins().iconst(types::I8, 1)),
+                Const::IsCopy(_) => Ok(self.b.ins().iconst(types::I8, 0)),
+                // always folded by monomorphisation, which knows every type by now
+                Const::TypeId(_) | Const::TypeName(_) => Err("type_id/type_name of a type not known when compiled".into()),
                 Const::Char(c) => Ok(self.b.ins().iconst(types::I32, *c as i64)),
                 Const::Null(_) => Ok(self.b.ins().iconst(self.unit.ptr, 0)),
                 Const::SizeOf(ty) => {
@@ -1154,6 +1190,11 @@ impl FnCx<'_, '_, '_> {
                 Const::StaticBlock(def) => {
                     let symbol = Instance::Static(*def).symbol(self.unit.env);
                     let id = self.unit.static_for(&symbol)?;
+                    let gv = self.data_gv(id);
+                    Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
+                }
+                Const::Counters(symbol) => {
+                    let id = self.unit.static_for(symbol)?;
                     let gv = self.data_gv(id);
                     Ok(self.b.ins().symbol_value(self.unit.ptr, gv))
                 }
@@ -1525,8 +1566,125 @@ impl FnCx<'_, '_, '_> {
                 let v = self.int_op(*op, *int, a, b);
                 store(self, v);
             }
+            Rvalue::Simd { op, ty, args } => {
+                let Dest::Addr(daddr) = target else {
+                    return Err("internal error: a SIMD value outside memory".into());
+                };
+                let v = self.simd_op(*op, ty, &dty, args)?;
+                self.b.ins().store(Self::flags(), v, daddr, 0);
+            }
+            Rvalue::FrameAddress => {
+                let v = self.b.ins().get_frame_pointer(self.unit.ptr);
+                store(self, v);
+            }
         }
         Ok(())
+    }
+
+    /// A SIMD operation on values of the `#[simd]` struct `ty`, giving a vector to store in a
+    /// value of type `rty`. Operands are loaded from memory as vectors: a `#[simd]` struct
+    /// is four lanes side by side.
+    fn simd_op(&mut self, op: SimdOp, ty: &Ty, rty: &Ty, args: &[Operand]) -> Result<Value, String> {
+        let lanes = Lanes::of(self.unit.env, ty)?;
+        let vty = if lanes == Lanes::F32 { types::F32X4 } else { types::I32X4 };
+        let load = |cx: &mut Self, op: &Operand, t: Type| -> Result<Value, String> {
+            let addr = cx.aggregate_addr(op)?;
+            Ok(cx.b.ins().load(t, Self::flags(), addr, 0))
+        };
+        if op == SimdOp::Splat {
+            let x = self.scalar(&args[0])?;
+            return Ok(self.b.ins().splat(vty, x));
+        }
+        if op == SimdOp::Bits {
+            return load(self, &args[0], types::I32X4);
+        }
+        if op == SimdOp::Select {
+            // the mask has lanes as wide as the values': its bits pick theirs
+            let m = load(self, &args[0], vty)?;
+            let a = load(self, &args[1], vty)?;
+            let b = load(self, &args[2], vty)?;
+            return Ok(self.b.ins().bitselect(m, a, b));
+        }
+        let mut vs = Vec::with_capacity(args.len());
+        for a in args {
+            vs.push(load(self, a, vty)?);
+        }
+        let a = vs[0];
+        let float = lanes == Lanes::F32;
+        let signed = lanes == Lanes::I32;
+        let ins = self.b.ins();
+        let v = match op {
+            SimdOp::Cast => {
+                let to = Lanes::of(self.unit.env, rty)?;
+                match (lanes, to) {
+                    (Lanes::F32, Lanes::I32) => self.b.ins().fcvt_to_sint_sat(types::I32X4, a),
+                    (Lanes::F32, Lanes::U32) => self.b.ins().fcvt_to_uint_sat(types::I32X4, a),
+                    (Lanes::I32, Lanes::F32) => self.b.ins().fcvt_from_sint(types::F32X4, a),
+                    (Lanes::U32, Lanes::F32) => self.b.ins().fcvt_from_uint(types::F32X4, a),
+                    // the same bits
+                    _ => a,
+                }
+            }
+            SimdOp::Add if float => ins.fadd(a, vs[1]),
+            SimdOp::Add => ins.iadd(a, vs[1]),
+            SimdOp::Sub if float => ins.fsub(a, vs[1]),
+            SimdOp::Sub => ins.isub(a, vs[1]),
+            SimdOp::Mul if float => ins.fmul(a, vs[1]),
+            SimdOp::Mul => ins.imul(a, vs[1]),
+            SimdOp::Div => ins.fdiv(a, vs[1]),
+            SimdOp::Min if float => ins.fmin(a, vs[1]),
+            SimdOp::Min if signed => ins.smin(a, vs[1]),
+            SimdOp::Min => ins.umin(a, vs[1]),
+            SimdOp::Max if float => ins.fmax(a, vs[1]),
+            SimdOp::Max if signed => ins.smax(a, vs[1]),
+            SimdOp::Max => ins.umax(a, vs[1]),
+            SimdOp::And => ins.band(a, vs[1]),
+            SimdOp::Or => ins.bor(a, vs[1]),
+            SimdOp::Xor => ins.bxor(a, vs[1]),
+            SimdOp::Neg if float => ins.fneg(a),
+            SimdOp::Neg => ins.ineg(a),
+            SimdOp::Abs if float => ins.fabs(a),
+            // an unsigned lane is its own size
+            SimdOp::Abs if signed => ins.iabs(a),
+            SimdOp::Abs => a,
+            SimdOp::Sqrt => ins.sqrt(a),
+            SimdOp::Floor => ins.floor(a),
+            SimdOp::Ceil => ins.ceil(a),
+            SimdOp::Trunc => ins.trunc(a),
+            SimdOp::RoundEven => ins.nearest(a),
+            SimdOp::MulAdd => {
+                let product = ins.fmul(a, vs[1]);
+                self.b.ins().fadd(product, vs[2])
+            }
+            SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge if float => {
+                let cc = match op {
+                    SimdOp::Eq => FloatCC::Equal,
+                    SimdOp::Ne => FloatCC::NotEqual,
+                    SimdOp::Lt => FloatCC::LessThan,
+                    SimdOp::Le => FloatCC::LessThanOrEqual,
+                    SimdOp::Gt => FloatCC::GreaterThan,
+                    _ => FloatCC::GreaterThanOrEqual,
+                };
+                ins.fcmp(cc, a, vs[1])
+            }
+            SimdOp::Eq | SimdOp::Ne | SimdOp::Lt | SimdOp::Le | SimdOp::Gt | SimdOp::Ge => {
+                let cc = match (op, signed) {
+                    (SimdOp::Eq, _) => IntCC::Equal,
+                    (SimdOp::Ne, _) => IntCC::NotEqual,
+                    (SimdOp::Lt, true) => IntCC::SignedLessThan,
+                    (SimdOp::Lt, false) => IntCC::UnsignedLessThan,
+                    (SimdOp::Le, true) => IntCC::SignedLessThanOrEqual,
+                    (SimdOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
+                    (SimdOp::Gt, true) => IntCC::SignedGreaterThan,
+                    (SimdOp::Gt, false) => IntCC::UnsignedGreaterThan,
+                    (_, true) => IntCC::SignedGreaterThanOrEqual,
+                    (_, false) => IntCC::UnsignedGreaterThanOrEqual,
+                };
+                ins.icmp(cc, a, vs[1])
+            }
+            SimdOp::Splat | SimdOp::Bits | SimdOp::Select => unreachable!("handled above"),
+        };
+        Ok(v)
     }
 
     /// The integer operations of `IntOp`, on values of type `int`. Types narrower than 64 bits

@@ -1,0 +1,283 @@
+//! Two dimensions over three, on the ebegine engine: a panel of shapes (a row of them drawn
+//! by their distances, one a heart of a shape program of its own), text in a TrueType font
+//! and a rectangle coloured by an effect shader, all one batch (`ebegine::draw2d`,
+//! `ebegine::text`), over a grid, a box, a sphere and axes drawn as gizmos in a world with a
+//! depth buffer (`ebegine::gizmos`). The font is read as a game reads its files
+//! (`ebegine::assets`), and the keys and the mouse through `ebegine::input`.
+//!
+//!   ebegine-2d                      a window; Escape quits, F toggles fullscreen
+//!                                   (a ring follows each finger on a touch screen)
+//!   ebegine-2d --frames 60          draw 60 frames and quit
+//!   ebegine-2d --still              time stands still: every frame is the same
+//!   ebegine-2d --headless           no window: draw to a texture
+//!   ebegine-2d --screenshot a.png   save the third frame
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::assets::Source;
+use ebegine::draw2d::{Camera2d, Draw2d, EffectId, Facing, Fill, Shape, ShapeStyle};
+use ebegine::gizmos::Gizmos;
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Filter, Format, PassDesc, Texture, TextureDesc};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::shader::Library;
+use ebegine::text::Font;
+use gfx_core::{Color, Rect};
+
+/// An effect: bands that move down what is drawn with it, in the colour of its `tint`.
+const WAVES: str = "
+struct Waves {
+    tint: vec4f,
+    speed: f32,
+}
+@group(2) @binding(0) var<uniform> waves: Waves;
+
+fn effect(in: Effect2d) -> vec4f {
+    let band = 0.5 + 0.5 * sin(in.pixel.y * 0.4 - in.time * waves.speed);
+    return vec4f(in.color.rgb * waves.tint.rgb * band, in.color.a);
+}
+";
+
+/// A shape program: a heart (after Inigo Quilez's) in the square of its rectangle, beating
+/// as fast as its first parameter.
+const HEART: str = "
+fn shape_sdf(s: Shape2d) -> f32 {
+    let size = 2.0 * min(s.half.x, s.half.y) * (0.92 + 0.08 * sin(s.time * s.params.x));
+    let p = vec2f(abs(s.p.x), 0.55 - s.p.y / size) * vec2f(1.0 / size, 1.0);
+    if p.x + p.y > 1.0 {
+        return (length(p - vec2f(0.25, 0.75)) - 0.35355339) * size;
+    }
+    let a = p - vec2f(0.0, 1.0);
+    let b = p - 0.5 * max(p.x + p.y, 0.0);
+    return sqrt(min(dot(a, a), dot(b, b))) * sign(p.x - p.y) * size;
+}
+
+fn shape_fill(s: Shape2d, d: f32) -> vec4f {
+    return fill_flat(s, d);
+}
+";
+
+const WORDS: str = "Shapes, text and an effect in one batch; lines and solids in the world behind them.";
+
+/// A checkerboard of 4 by 4 texels.
+fn checker() -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::with_capacity(64);
+    for i in 0..16 {
+        let light = (i % 4 + i / 4) % 2 == 0;
+        texels.push(if light { 255 } else { 40 });
+        texels.push(if light { 255 } else { 90 });
+        texels.push(if light { 255 } else { 200 });
+        texels.push(255);
+    }
+    texels
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+/// The world: a grid on the ground with things standing on it.
+fn world(gizmos: &mut Gizmos, time: f32) {
+    gizmos.grid(10, 1.0, Color::rgb(70, 80, 100), Color::rgb(150, 160, 180));
+    gizmos.solid_sphere(Vec3::new(0.0, 0.0, 0.0), 0.8, Color::rgb(90, 160, 220));
+    gizmos.cuboid_turned(Vec3::new(2.2, 0.5, 0.0), Quat::from_rotation_y(time), Vec3::new(1.0, 1.0, 1.0), Color::yellow());
+    gizmos.solid_cylinder(Vec3::new(-0.5, 0.0, 2.2), Vec3::new(-0.5, 1.2, 2.2), 0.4, 0.0, Color::rgb(220, 120, 60));
+    gizmos.capsule(Vec3::new(1.5, 0.3, 2.5), Vec3::new(2.5, 0.3, 2.5), 0.3, Color::green());
+    gizmos.arrow(Vec3::new(0.0, 0.8, 0.0), Vec3::new(0.0, 2.0, 0.0), Color::white());
+    // drawn over whatever stands in front of them
+    gizmos.set_xray(true);
+    gizmos.axes(Vec3::new(0.0, 0.0, 0.0), Quat::from_rotation_y(time * 0.5), 1.4);
+    gizmos.set_xray(false);
+}
+
+/// The panel on the left: everything in it is one batch.
+fn panel(draw: &mut Draw2d, font: &Font, image: &Texture, waves: EffectId, heart: EffectId) {
+    draw.rounded_rect(Rect::new(20.0, 20.0, 340.0, 560.0), 16.0, Color::rgba(18, 22, 34, 235));
+    draw.rounded_rect_lines(Rect::new(20.0, 20.0, 340.0, 560.0), 16.0, 2.0, Color::rgb(90, 100, 130));
+    font.draw(draw, "ebegine 2D", Vec2::new(40.0, 36.0), 40.0, 0.0, Color::white());
+    let mut y = 92.0;
+    for line in font.wrap(WORDS, 18.0, 0.0, 300.0).iter() {
+        font.draw(draw, line.as_str(), Vec2::new(40.0, y), 18.0, 0.0, Color::rgb(190, 196, 210));
+        y += font.line_height(18.0);
+    }
+
+    draw.rect_gradient_h(Rect::new(40.0, 200.0, 90.0, 50.0), Color::red(), Color::blue());
+    draw.rounded_rect_lines(Rect::new(150.0, 200.0, 90.0, 50.0), 12.0, 4.0, Color::green());
+    draw.circle(Vec2::new(300.0, 225.0), 25.0, Color::sky_blue());
+    draw.ring(Vec2::new(300.0, 225.0), 18.0, 4.0, Color::white());
+    draw.line(Vec2::new(40.0, 280.0), Vec2::new(200.0, 310.0), 6.0, Color::magenta());
+    draw.triangle(Vec2::new(280.0, 270.0), Vec2::new(340.0, 315.0), Vec2::new(230.0, 315.0), Color::gold());
+
+    draw.set_filter(Filter::Nearest, false);
+    draw.texture_rect(image.view(), Rect::new(0.0, 0.0, 4.0, 4.0), Rect::new(40.0, 340.0, 64.0, 64.0), Color::white());
+    draw.texture_pro(image.view(), Rect::new(0.0, 0.0, 4.0, 4.0), Rect::new(160.0, 372.0, 48.0, 48.0), Vec2::new(24.0, 24.0), 0.5, Color::white());
+    draw.set_filter(Filter::Linear, false);
+    draw.set_effect(Some(waves));
+    draw.rounded_rect(Rect::new(220.0, 340.0, 120.0, 64.0), 10.0, Color::white());
+    draw.set_effect(None);
+    font.draw_centered(draw, "a texture, turned,\nand an effect", Vec2::new(190.0, 420.0), 16.0, 0.0, Color::rgb(150, 156, 170));
+
+    let gold = Color::rgb(232, 192, 96);
+    let framed = ShapeStyle::solid(Color::rgb(60, 90, 160)).with_stroke(2.0, gold);
+    let row = [Shape::Slanted(0.3, 4.0), Shape::Arc(-2.2, 1.2, 6.0), Shape::Chamfer(8.0), Shape::Diamond, Shape::Star(5, 0.7), Shape::Chevron(6.0, Facing::Right), Shape::Check(6.0)];
+    for i in 0..row.len() {
+        let style = if i == 1 { ShapeStyle::solid(gold) } else { framed };
+        draw.shape(Rect::new(40.0 + i as f32 * 36.0, 462.0, 30.0, 30.0), row[i], style);
+    }
+    draw.set_effect(Some(heart));
+    let red = ShapeStyle::filled(Fill::Linear(Color::rgb(240, 90, 90), Color::rgb(150, 20, 40), 1.57)).with_stroke(1.5, Color::rgb(255, 200, 200));
+    draw.shape(Rect::new(296.0, 460.0, 34.0, 34.0), Shape::Custom(Vec4::new(6.0, 0.0, 0.0, 0.0)), red);
+    draw.set_effect(None);
+
+    draw.rect(Rect::new(40.0, 500.0, 60.0, 60.0), Color::rgb(200, 80, 40));
+    font.draw(draw, "Zażółć gęślą jaźń", Vec2::new(116.0, 518.0), 24.0, 0.0, Color::yellow());
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine 2D", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+
+    let files = Source::resources();
+    let font = Font::new(app.gpu(), files.bytes("assets/DroidSans.ttf").map_err(|e| String::from(e.message()))?).map_err(|e| String::from(e.message()))?;
+    let image = app.gpu().texture_from_rgba("checker", 4, 4, checker().as_slice(), true, false);
+
+    let mut draw = Draw2d::new(app.gpu(), app.format()).map_err(|e| String::from(e.message()))?;
+    let mut library = Library::new();
+    library.add("waves", WAVES);
+    let waves = draw.effect(app.gpu(), &mut library, "waves", 32, 0).map_err(|e| String::from(e.message()))?;
+    draw.set_effect_params(app.gpu(), waves, gpu::bytes_of([1.0f32, 0.6, 0.2, 1.0, 3.0, 0.0, 0.0, 0.0].as_slice()));
+    library.add("heart", HEART);
+    let heart = draw.shape_program(app.gpu(), &mut library, "heart", 0, 0).map_err(|e| String::from(e.message()))?;
+    let mut gizmos = Gizmos::new(app.gpu(), app.format(), Some(Format::Depth24), 1).map_err(|e| String::from(e.message()))?;
+
+    let mut depth: Option<Texture> = None;
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        let fits = match &depth {
+            Some(texture) => texture.width() == frame.width() && texture.height() == frame.height(),
+            None => false,
+        };
+        if !fits {
+            depth = Some(app.gpu().texture(&TextureDesc::depth(frame.width(), frame.height())));
+        }
+        let time = if options.still { 0.5 } else { frame.time as f32 };
+
+        gizmos.begin();
+        world(&mut gizmos, time);
+        draw.begin(app.gpu(), frame.width(), frame.height(), time);
+        // the panel is laid out for a target of 800 by 600 pixels, and made as big as fits
+        // the part of the frame nothing covers: all of a window, a phone's screen without
+        // its notch and bars
+        let (left, top, wide, tall) = app.safe_area();
+        let zoom = (wide as f32 / 800.0).min(tall as f32 / 600.0);
+        let lens = Camera2d { zoom, ..Camera2d::new(Vec2::new(0.0, 0.0), Vec2::new(left as f32 + (wide as f32 - 800.0 * zoom) * 0.5, top as f32)) };
+        draw.set_camera(Some(lens));
+        panel(&mut draw, &font, &image, waves, heart);
+        if !options.headless {
+            // the pointer, and every finger on a touch screen
+            draw.circle(lens.to_world(keys.mouse()), 6.0, Color::rgba(255, 255, 255, 160));
+            for touch in keys.touches().iter() {
+                draw.ring(lens.to_world(touch.at), 28.0, 3.0, Color::rgba(255, 255, 255, 200));
+            }
+        }
+
+        let clip_from_view = Mat4::perspective_rh(0.8, frame.aspect(), 0.1, 100.0);
+        let view_from_world = Mat4::look_at_rh(Vec3::new(4.0, 3.0, 6.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        match &depth {
+            Some(depth) => {
+                // the world, with a depth buffer
+                let sky = ColorAttachment::clear(frame.view(), Vec4::new(0.02, 0.03, 0.06, 1.0));
+                let mut pass = frame.encoder().render_pass(&PassDesc::with_depth([sky].as_slice(), DepthAttachment::clear(depth.view())));
+                gizmos.flush(app.gpu(), &pass, clip_from_view * view_from_world);
+                pass.end();
+            }
+            None => {}
+        }
+        {
+            // the panel, over it
+            let mut pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::keep(frame.view())].as_slice()));
+            draw.flush(app.gpu(), &pass);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+
+        drawn += 1;
+        if drawn == 2 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 3 {
+            println("drawing {}x{}, {} errors", width, height, app.gpu().error_count());
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the sky, the sphere in the middle of the world and a plain rectangle of the panel
+                let (corner, middle, plain) = (image.get(796, 4), image.get(image.width / 2, image.height / 2 - 30), image.get(70, 530));
+                println("corner {} {} {}, middle {} {} {}, plain {} {} {}", corner.r, corner.g, corner.b, middle.r, middle.g, middle.b, plain.r, plain.g, plain.b);
+                // the title's letters: light pixels where it was drawn
+                let mut ink = 0;
+                for y in 36..76 {
+                    for x in 40..260 {
+                        let pixel = image.get(x, y);
+                        if pixel.r > 200 && pixel.g > 200 && pixel.b > 200 {
+                            ink += 1;
+                        }
+                    }
+                }
+                println("the title has ink: {}", ink > 400 && ink < 4000);
+            }
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-2d: {}", why),
+    }
+    println("done");
+}

@@ -36,8 +36,9 @@ network:
 
 - `ebe doc show <name>` prints the documentation of one thing as Markdown: a package
   (`ebe doc show core::fs`), a type (`ebe doc show core::Vec`), or a function, method,
-  field or variant (`ebe doc show core::Vec::push`). It looks in the project, its
-  dependencies and the core library; a name that could mean several things lists them.
+  field or variant (`ebe doc show core::Vec::push`), or an example program with its code
+  (`ebe doc show raylib::examples::flappy`). It looks in the project, its dependencies and
+  the core library; a name that could mean several things lists them.
 - `ebe doc --core --deps --format markdown` writes the documentation of the project, its
   dependencies and the core library to `.ebe/doc-md/`, one file per package and per type,
   for an agent to read or search.

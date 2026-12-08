@@ -1,0 +1,539 @@
+// The registry: the component and resource types a world knows by their `#[reflect]`
+// descriptions, so that tools, saves, the network and scripts can reach them without
+// knowing them.
+
+use core::msgpack;
+use core::msgpack::Reader;
+use core::reflect;
+use core::reflect::{Kind, TypeInfo, Value};
+
+/// A component type the world knows by description, from [World::register].
+pub struct Registration {
+    info: &TypeInfo,
+    visit: |&World, Entity, &|reflect::Ref| -> ()| -> bool,
+    edit: |&mut World, Entity, &|reflect::Mut| -> bool| -> bool,
+    mark: |&mut World, Entity| -> (),
+    insert: fn(&mut World, Entity, Value) -> Result<(), Value>,
+    remove: fn(&mut World, Entity) -> bool,
+}
+
+impl Registration {
+    /// The description of the type.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// The type's number, which [World::with_reflected] and the others take: `type_id::<T>()`.
+    pub fn id(&self) -> u64 {
+        self.info.id
+    }
+
+    /// The type's name, `Health`.
+    pub fn name(&self) -> str {
+        self.info.name
+    }
+
+    /// The type's name with its package, `game::Health`, which saves are written with.
+    pub fn path(&self) -> str {
+        self.info.path
+    }
+}
+
+/// A resource type the world knows by description, from [World::register_resource].
+pub struct ResourceRegistration {
+    info: &TypeInfo,
+    get_mut: |&World| -> Option<reflect::Mut>,
+    mark: |&mut World| -> (),
+}
+
+impl ResourceRegistration {
+    /// The description of the type.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// The type's name, `Score`.
+    pub fn name(&self) -> str {
+        self.info.name
+    }
+}
+
+/// The registrations of a world.
+struct Registry {
+    components: Vec<Registration>,
+    resources: Vec<ResourceRegistration>,
+    by_id: Map<u64, usize>,
+    resources_by_id: Map<u64, usize>,
+}
+
+impl Registry {
+    fn new() -> Registry {
+        Registry { components: Vec::new(), resources: Vec::new(), by_id: Map::new(), resources_by_id: Map::new() }
+    }
+}
+
+fn reflect_visit<T>(world: &World, entity: Entity, visit: &|reflect::Ref| -> ()) -> bool {
+    world.with_component::<T, ()>(entity, |value: &T| { visit(reflect::of(value)); }).is_some()
+}
+
+fn reflect_edit<T>(world: &mut World, entity: Entity, visit: &|reflect::Mut| -> bool) -> bool {
+    world.edit_component::<T, ()>(entity, |value: &mut Mut<T>| {
+        if visit(reflect::of_mut(value.bypass())) {
+            value.set_changed();
+        }
+    }).is_some()
+}
+
+fn mark_changed<T>(world: &mut World, entity: Entity) {
+    world.edit_component::<T, ()>(entity, |value: &mut Mut<T>| { value.set_changed(); });
+}
+
+fn insert_value<T>(world: &mut World, entity: Entity, value: Value) -> Result<(), Value> {
+    let value = value.take::<T>()?;
+    world.insert(entity, value);
+    Ok(())
+}
+
+fn remove_component<T>(world: &mut World, entity: Entity) -> bool {
+    world.remove::<T>(entity).is_some()
+}
+
+fn resource_get_mut<T>(world: &World) -> Option<reflect::Mut> {
+    let slot = world.slot::<T>()?;
+    match &mut slot.value {
+        Some(value) => Some(reflect::of_mut(value)),
+        None => None,
+    }
+}
+
+fn mark_resource<T>(world: &mut World) {
+    world.get_resource_mut::<T>();
+}
+
+impl World {
+    /// Let the world reach the components of type `T` by description: for an inspector
+    /// ([World::with_reflected]), for saves ([World::save]), and for whatever else works from a
+    /// type's number or name. `T` must be `#[reflect]`. Registering a type twice does
+    /// nothing. [ChildOf], [Children] and [Name] are registered from the start.
+    pub fn register<T>(&mut self) {
+        self.check_structural();
+        let info = type_info::<T>();
+        if self.registry.by_id.contains_key(&info.id) {
+            return;
+        }
+        let registration = Registration {
+            info,
+            visit: reflect_visit::<T>,
+            edit: reflect_edit::<T>,
+            mark: mark_changed::<T>,
+            insert: insert_value::<T>,
+            remove: remove_component::<T>,
+        };
+        self.registry.by_id.insert(info.id, self.registry.components.len());
+        self.registry.components.push(registration);
+    }
+
+    /// Let the world reach the resource of type `T` by description. `T` must be
+    /// `#[reflect]`.
+    pub fn register_resource<T>(&mut self) {
+        let info = type_info::<T>();
+        if self.registry.resources_by_id.contains_key(&info.id) {
+            return;
+        }
+        let registration = ResourceRegistration { info, get_mut: resource_get_mut::<T>, mark: mark_resource::<T> };
+        self.registry.resources_by_id.insert(info.id, self.registry.resources.len());
+        self.registry.resources.push(registration);
+    }
+
+    /// The registered component types, in the order they were registered.
+    pub fn registrations(&self) -> [Registration] {
+        self.registry.components.as_slice()
+    }
+
+    /// The registered resource types, in the order they were registered.
+    pub fn resource_registrations(&self) -> [ResourceRegistration] {
+        self.registry.resources.as_slice()
+    }
+
+    /// The registration of the component type numbered `id`, if it is registered.
+    pub fn registration(&self, id: u64) -> Option<&Registration> {
+        match self.registry.by_id.get(&id) {
+            Some(at) => Some(&self.registry.components[*at]),
+            None => None,
+        }
+    }
+
+    /// The registration of the component type named `name`, with its package
+    /// (`game::Health`) or without (`Health`).
+    pub fn registration_named(&self, name: str) -> Option<&Registration> {
+        for registration in &self.registry.components {
+            if registration.info.path == name || registration.info.name == name {
+                return Some(registration);
+            }
+        }
+        None
+    }
+
+    /// The numbers of the component types `entity` has: the registered ones in the order
+    /// they were registered, then the others by number.
+    pub fn component_ids(&self, entity: Entity) -> Vec<u64> {
+        let mut found: Vec<(u64, u64)> = Vec::new();
+        if !self.entities.contains(entity) {
+            return Vec::new();
+        }
+        for column in &self.entities.components[entity.index as usize] {
+            let id = self.columns[*column as usize].type_id();
+            let rank = match self.registry.by_id.get(&id) {
+                Some(at) => *at as u64,
+                None => u64::MAX,
+            };
+            found.push((rank, id));
+        }
+        found.sort();
+        let mut ids: Vec<u64> = Vec::with_capacity(found.len());
+        for item in &found {
+            ids.push(item._1);
+        }
+        ids
+    }
+
+    /// The name of the component type numbered `id`, registered or not, once some entity
+    /// has had one.
+    pub fn component_type_name(&self, id: u64) -> Option<str> {
+        match self.column_of(id) {
+            Some(column) => Some(self.columns[column as usize].type_name()),
+            None => None,
+        }
+    }
+
+    /// The change tick `entity`'s component numbered `id` was last changed at (or added
+    /// at, if it has not changed since), registered or not; `None` when it has none. What
+    /// sends changes elsewhere compares it with the tick it last sent at.
+    pub fn changed_tick(&self, entity: Entity, id: u64) -> Option<u64> {
+        match self.column_of(id) {
+            Some(column) => match self.columns[column as usize].ticks_of(entity) {
+                Some(ticks) => Some(ticks._1),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// The change tick `entity`'s component numbered `id` was added at.
+    pub fn added_tick(&self, entity: Entity, id: u64) -> Option<u64> {
+        match self.column_of(id) {
+            Some(column) => match self.columns[column as usize].ticks_of(entity) {
+                Some(ticks) => Some(ticks._0),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Read a registered component by description during `visit`. Returns whether it exists.
+    pub fn with_reflected(&self, entity: Entity, id: u64, visit: |reflect::Ref| -> ()) -> bool {
+        if let Some(registration) = self.registration(id) {
+            (registration.visit)(self, entity, &visit)
+        } else {
+            false
+        }
+    }
+
+    /// Edit a registered component by description. The callback returns whether it changed.
+    /// Returns whether the component exists. Hierarchy components are read-only here.
+    pub fn edit_reflected(&mut self, entity: Entity, id: u64, visit: |reflect::Mut| -> bool) -> bool {
+        self.check_relation_id(id);
+        if let Some(registration) = self.registration(id) {
+            let registration = registration as *Registration;
+            unchecked { ((&*registration).edit)(self, entity, &visit) }
+        } else {
+            false
+        }
+    }
+
+    /// Mark the component numbered `id` of `entity` changed, as writing through a [Mut]
+    /// does.
+    pub fn mark_changed(&mut self, entity: Entity, id: u64) {
+        if let Some(r) = self.registration(id) {
+            let registration = unchecked { &*(r as *Registration) };
+            (registration.mark)(self, entity);
+        }
+    }
+
+    /// Give `entity` the component in `value`, whose type must be registered. The value
+    /// comes back when it is not.
+    pub fn insert_reflected(&mut self, entity: Entity, value: Value) -> Result<(), Value> {
+        self.check_relation_id(value.info().id);
+        self.check_structural();
+        let insert = match self.registration(value.info().id) {
+            Some(registration) => registration.insert,
+            None => return Err(value),
+        };
+        insert(self, entity, value)
+    }
+
+    /// Take the component numbered `id` from `entity`; false when the type is not
+    /// registered or the entity has none.
+    pub fn remove_reflected(&mut self, entity: Entity, id: u64) -> bool {
+        self.check_relation_id(id);
+        self.check_structural();
+        let remove = match self.registration(id) {
+            Some(registration) => registration.remove,
+            None => return false,
+        };
+        remove(self, entity)
+    }
+
+    /// The resource numbered `id`, to change by description, if it is registered and the
+    /// world has it. This does not mark it changed: call [World::mark_resource_changed].
+    pub fn reflect_resource_mut(&mut self, id: u64) -> Option<reflect::Mut> {
+        let at = *self.registry.resources_by_id.get(&id)?;
+        let registration = &self.registry.resources[at];
+        (registration.get_mut)(self)
+    }
+
+    /// Mark the resource numbered `id` changed.
+    pub fn mark_resource_changed(&mut self, id: u64) {
+        if let Some(at) = self.registry.resources_by_id.get(&id) {
+            let registration = unchecked { &*(&self.registry.resources[*at] as *ResourceRegistration) };
+            (registration.mark)(self);
+        }
+    }
+
+    /// Write `entities` and their registered components as MessagePack: an array with an
+    /// entry for each entity, its [Entity::to_bits] and a map from each component's type
+    /// path to the component. Components are written as `rmp_serde` writes them, structs
+    /// as arrays of their fields, or as maps from their fields' names when `named` (larger,
+    /// but readable after fields are added or reordered). Components of types that are not
+    /// registered are left out.
+    pub fn save(&self, entities: [Entity], named: bool) -> Result<Vec<u8>, msgpack::Error> {
+        let mut out: Vec<u8> = Vec::new();
+        msgpack::write_array_len(&mut out, entities.len());
+        for entity in entities {
+            msgpack::write_array_len(&mut out, 2);
+            msgpack::write_uint(&mut out, entity.to_bits());
+            let mut found: Vec<&Registration> = Vec::new();
+            for registration in &self.registry.components {
+                if let Some(table) = self.table_view(registration.id()) {
+                    if table.slot_of(entity) != ABSENT {
+                        found.push(registration);
+                    }
+                }
+            }
+            msgpack::write_map_len(&mut out, found.len());
+            for registration in found {
+                msgpack::write_str(&mut out, registration.path());
+                let mut result = Ok(());
+                let write = &mut out;
+                let status = &mut result;
+                (registration.visit)(self, entity, &|value: reflect::Ref| {
+                    *status = msgpack::write(value, named, write);
+                });
+                result?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Spawn the entities [World::save] wrote, with their components, and give back the new
+    /// entities in the order they were saved. Each saved entity becomes a new one, and
+    /// every [Entity] inside the components that names a saved entity is changed to name
+    /// the new one ([map_entities]); one that names an entity that was not saved becomes
+    /// [Entity::placeholder], and a [ChildOf] whose parent was not saved is left out.
+    /// Components of types that are not registered are skipped. On an error the entities
+    /// spawned so far are despawned.
+    pub fn load(&mut self, bytes: [u8]) -> Result<Vec<Entity>, msgpack::Error> {
+        self.check_structural();
+        let mut spawned: Vec<Entity> = Vec::new();
+        match self.load_into(bytes, &mut spawned) {
+            Ok(_) => Ok(spawned),
+            Err(e) => {
+                for entity in &spawned {
+                    self.despawn(*entity);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn load_into(&mut self, bytes: [u8], spawned: &mut Vec<Entity>) -> Result<(), msgpack::Error> {
+        // Spawn them all first, so components can name entities saved after them.
+        let mut reader = Reader::new(bytes);
+        let count = array_len(&mut reader)?;
+        let mut map: Map<u64, Entity> = Map::new();
+        let mut at = 0;
+        while at < count {
+            if array_len(&mut reader)? != 2 {
+                return bad("an entity is not written as its id and its components");
+            }
+            let bits = match reader.value()?.as_u64() {
+                Some(bits) => bits,
+                None => return bad("an entity's id is not a number"),
+            };
+            if map.contains_key(&bits) {
+                return bad("a saved entity id occurs twice");
+            }
+            reader.skip()?;
+            let entity = self.spawn();
+            spawned.push(entity);
+            map.insert(bits, entity);
+            at += 1;
+        }
+        if !reader.is_done() {
+            return bad("bytes follow the entities");
+        }
+        let remap = |old: Entity| -> Entity {
+            match map.get(&old.to_bits()) {
+                Some(new) => *new,
+                None => Entity::placeholder(),
+            }
+        };
+        let mut reader = Reader::new(bytes);
+        array_len(&mut reader)?;
+        let mut parents: Map<u64, Entity> = Map::new();
+        let mut sibling_order: Map<u64, Vec<Entity>> = Map::new();
+        let mut components_to_insert: Vec<(Entity, Value)> = Vec::new();
+        for entity in spawned.as_slice() {
+            array_len(&mut reader)?;
+            reader.skip()?;
+            let components = match reader.head()? {
+                msgpack::Head::Map(len) => len,
+                _ => return bad("an entity's components are not a map"),
+            };
+            let mut c = 0;
+            let mut parent_seen = false;
+            while c < components {
+                let path = match reader.value()?.as_str() {
+                    Some(path) => String::from(path),
+                    None => return bad("a component's type is not a name"),
+                };
+                let registration = match self.registration_named(path.as_str()) {
+                    Some(r) => unchecked { &*(r as *Registration) },
+                    None => {
+                        reader.skip()?;
+                        c += 1;
+                        continue;
+                    }
+                };
+                let mut value = msgpack::read_from(&mut reader, registration.info)?;
+                map_entities(value.as_mut(), &remap);
+                if let Some(of) = value.as_ref().downcast::<ChildOf>() {
+                    if parent_seen {
+                        return bad("a saved entity has more than one parent link");
+                    }
+                    parent_seen = true;
+                    if of.parent != Entity::placeholder() {
+                        parents.insert(entity.to_bits(), of.parent);
+                    }
+                } else if let Some(children) = value.as_ref().downcast::<Children>() {
+                    sibling_order.insert(entity.to_bits(), children.list.clone());
+                } else {
+                    components_to_insert.push((entity, value));
+                }
+                c += 1;
+            }
+        }
+        validate_parent_links(&parents)?;
+        for (entity, value) in components_to_insert.into_iter() {
+            if self.insert_reflected(entity, value).is_err() {
+                return bad("a component could not be given");
+            }
+        }
+        // ChildOf is the source of truth. Children from the save only supplies ordering.
+        for parent in spawned.as_slice() {
+            if let Some(children) = sibling_order.get(&parent.to_bits()) {
+                for child in children {
+                    let bits = child.to_bits();
+                    if parents.get(&bits).map(|of: &Entity| -> Entity { *of }) == Some(parent) {
+                        self.set_parent(child, parent);
+                        parents.remove(&bits);
+                    }
+                }
+            }
+        }
+        for child in spawned.as_slice() {
+            if let Some(parent) = parents.get(&child.to_bits()) {
+                self.set_parent(child, *parent);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_parent_links(parents: &Map<u64, Entity>) -> Result<(), msgpack::Error> {
+    let mut marks: Map<u64, u8> = Map::new();
+    let mut path: Vec<u64> = Vec::new();
+    for key in parents.keys() {
+        let mut at = *key;
+        while let Some(parent) = parents.get(&at) {
+            match marks.get(&at) {
+                Some(mark) if *mark == 1 => return bad("saved parent links contain a cycle"),
+                Some(_) => break,
+                None => {}
+            }
+            marks.insert(at, 1);
+            path.push(at);
+            at = parent.to_bits();
+        }
+        while let Some(visited) = path.pop() {
+            marks.insert(visited, 2);
+        }
+    }
+    Ok(())
+}
+
+fn array_len(reader: &mut Reader) -> Result<usize, msgpack::Error> {
+    match reader.head()? {
+        msgpack::Head::Array(len) => Ok(len),
+        other => bad(format("expected an array, found {}", other.type_name()).as_str()),
+    }
+}
+
+fn bad<T>(message: str) -> Result<T, msgpack::Error> {
+    Err(msgpack::Error { message: String::from(message) })
+}
+
+/// Change every [Entity] inside `value` to `map(entity)`: in its fields, the variant an
+/// enum holds, an `Option`, and the elements of lists, arrays and the values of maps. What
+/// references and pointers point at is left alone. Loading a save and receiving entities
+/// over the network need this, since an entity's number is good only in its own world.
+pub fn map_entities(value: reflect::Mut, map: &|Entity| -> Entity) {
+    let info = value.info();
+    if info.is(type_info::<Entity>()) {
+        let entity = value.downcast::<Entity>().unwrap();
+        *entity = map(*entity);
+        return;
+    }
+    match info.kind {
+        Kind::Struct | Kind::Tuple | Kind::Enum => {
+            let count = value.as_ref().fields().len();
+            let mut i = 0;
+            while i < count {
+                map_entities(value.field_at(i), map);
+                i += 1;
+            }
+        }
+        Kind::Option => {
+            if let Some(inner) = value.some() {
+                map_entities(inner, map);
+            }
+        }
+        Kind::List | Kind::Array => {
+            let count = value.as_ref().len();
+            let mut i = 0;
+            while i < count {
+                map_entities(value.at(i), map);
+                i += 1;
+            }
+        }
+        Kind::Map => {
+            let entries = value.as_ref().entries();
+            for entry in &entries {
+                if let Some(inner) = value.get(entry.key) {
+                    map_entities(inner, map);
+                }
+            }
+        }
+        _ => {}
+    }
+}

@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use ebe_doc_model::{DocImpl, DocItem, DocKind, DocLink, DocMember, DocPackage, DocPiece, Docs};
+use ebe_doc_model::{DocExample, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece, Docs};
 use ebe_syntax::SyntaxKind;
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
@@ -22,7 +22,7 @@ pub use json::{JsonOptions, render_json};
 pub use md::{render_markdown, show};
 pub use merge::{Part, merge};
 
-use links::{Address, From, Linker, Style, Target, package_name, type_file, up};
+use links::{Address, From, Linker, Style, Target, example_command, example_places, package_name, type_file, up};
 
 const STYLE: &str = include_str!("style.css");
 const SEARCH: &str = include_str!("search.js");
@@ -50,6 +50,16 @@ pub fn render_with_warnings(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     if !packages.iter().any(|p| p.path.is_empty()) {
         packages.insert(0, &front);
     }
+    // the examples of a library are listed on its top package's page, which a library whose
+    // files all sit in sub-packages lacks
+    let tops: Vec<DocPackage> = docs
+        .libraries
+        .iter()
+        .filter(|l| !l.examples.is_empty() && !l.name.is_empty() && !packages.iter().any(|p| p.path == l.name))
+        .map(|l| DocPackage { path: l.name.clone(), library: l.name.clone(), ..DocPackage::default() })
+        .collect();
+    packages.extend(&tops);
+    packages[1..].sort_by(|a, b| a.path.cmp(&b.path));
     let linker = Linker::new(docs, Style::Html);
     let site = Site { docs, packages, linker: &linker, generated: generated_files(docs) };
     let mut pages = Vec::new();
@@ -57,10 +67,20 @@ pub fn render_with_warnings(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     for package in &site.packages {
         site.index_package(package, &mut index);
     }
+    for library in &docs.libraries {
+        for place in example_places(library) {
+            index.push(entry(&place.name, &place.qualified, place.kind, html_address(&place.address), place.doc));
+        }
+    }
     for package in &site.packages {
         pages.push(site.package_page(package));
         for item in package.items.iter().filter(|i| i.kind.has_page()) {
             pages.push(site.type_page(package, item));
+        }
+    }
+    for library in &docs.libraries {
+        for example in &library.examples {
+            pages.push(site.example_page(library, example));
         }
     }
     let index = serde_json::to_string(&index).unwrap_or_else(|_| "[]".to_string());
@@ -172,15 +192,17 @@ fn kind_title(kind: DocKind) -> &'static str {
         DocKind::Fn => "Function",
         DocKind::Const => "Constant",
         DocKind::Static => "Static",
+        DocKind::Type => "Type alias",
     }
 }
 
 /// The groups of a package's page: the kinds with a page of their own first, each with the
 /// id and heading of its section.
-const GROUPS: [(DocKind, &str, &str); 7] = [
+const GROUPS: [(DocKind, &str, &str); 8] = [
     (DocKind::Struct, "structs", "Structs"),
     (DocKind::Enum, "enums", "Enums"),
     (DocKind::Trait, "traits", "Traits"),
+    (DocKind::Type, "types", "Type aliases"),
     (DocKind::Prim, "primitives", "Primitive types"),
     (DocKind::Fn, "functions", "Functions"),
     (DocKind::Const, "constants", "Constants"),
@@ -237,10 +259,22 @@ impl Site<'_> {
         doc_block(doc, Some((self.linker, from)))
     }
 
+    /// The library whose top package is `package`, when it has examples.
+    fn library_with_examples(&self, package: &str) -> Option<&DocLibrary> {
+        self.docs.libraries.iter().find(|l| l.name == package && !l.examples.is_empty())
+    }
+
     /// The frame every page shares: the project, the search box, the packages and what is on
     /// this page.
     fn shell(&self, package: &str, title: &str, sections: &[(&str, &str)], body: &str) -> String {
-        let root = up(package);
+        self.shell_in(package, package, None, title, sections, body)
+    }
+
+    /// The frame of a page in the directory `dir` (from the top of the site) that belongs to
+    /// package `package`. A library's top package and its examples list the examples, the
+    /// one called `example` marked.
+    fn shell_in(&self, dir: &str, package: &str, example: Option<&str>, title: &str, sections: &[(&str, &str)], body: &str) -> String {
+        let root = up(dir);
         let mut out = String::new();
         out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
         out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
@@ -256,6 +290,15 @@ impl Site<'_> {
             out.push_str("<h2>On this page</h2>\n<ul>\n");
             for (id, heading) in sections {
                 out.push_str(&format!("<li><a href=\"#{id}\">{heading}</a></li>\n"));
+            }
+            out.push_str("</ul>\n");
+        }
+        if let Some(library) = self.library_with_examples(package) {
+            out.push_str("<h2>Examples</h2>\n<ul>\n");
+            for other in &library.examples {
+                let current = if example == Some(other.name.as_str()) { " class=\"current\"" } else { "" };
+                let target = links::example_target(&library.name, other);
+                out.push_str(&format!("<li><a{current} href=\"{root}{}\">{}</a></li>\n", target.html_file(), esc(&other.name)));
             }
             out.push_str("</ul>\n");
         }
@@ -286,6 +329,23 @@ impl Site<'_> {
         }
         body.push_str("</h1>\n");
         body.push_str(&self.doc(here, package.doc.as_deref()));
+
+        if let Some(library) = self.library_with_examples(here) {
+            sections.push(("examples", "Examples"));
+            body.push_str("<h2 id=\"examples\">Examples</h2>\n<table class=\"list examples\">\n");
+            for example in &library.examples {
+                let target = links::example_target(&library.name, example);
+                body.push_str(&format!(
+                    "<tr><td><a href=\"{}{}\">{}</a></td><td>{}<code class=\"command\">{}</code></td></tr>\n",
+                    up(here),
+                    target.html_file(),
+                    esc(&example.name),
+                    summary_html(example.doc.as_deref()),
+                    esc(&example_command(library, &example.name))
+                ));
+            }
+            body.push_str("</table>\n");
+        }
 
         let others: Vec<&&DocPackage> = self.packages.iter().filter(|p| !p.path.is_empty()).collect();
         let lists_packages = here.is_empty() && !others.is_empty();
@@ -325,12 +385,12 @@ impl Site<'_> {
                 for item in of(kind) {
                     let id = format!("{}.{}", kind.word(), item.name);
                     self.linker.set_quiet(is_generated(&self.generated, item));
-                    body.push_str(&self.section(here, &id, &item.signature, item.doc.as_deref(), ""));
+                    body.push_str(&self.section(here, &id, &item.signature, item.doc.as_deref(), &deprecated_html(item)));
                     self.linker.set_quiet(false);
                 }
             }
         }
-        if package.items.is_empty() && !lists_packages {
+        if package.items.is_empty() && !lists_packages && self.library_with_examples(here).is_none() {
             body.push_str("<p class=\"empty\">This package has no public items.</p>\n");
         }
         Page {
@@ -356,6 +416,7 @@ impl Site<'_> {
         ));
         body.push_str(&format!("<h1><span class=\"kind\">{}</span> {}</h1>\n", kind_title(item.kind), esc(&item.name)));
         body.push_str(&format!("<pre><code>{}</code></pre>\n", self.signature(here, &item.signature)));
+        body.push_str(&deprecated_html(item));
         body.push_str(&self.doc(here, item.doc.as_deref()));
 
         for (members, prefix, id, heading) in
@@ -375,7 +436,7 @@ impl Site<'_> {
             body.push_str("<h2 id=\"methods\">Methods</h2>\n");
             for method in &item.methods {
                 let id = format!("method.{}", method.name);
-                body.push_str(&self.section(here, &id, &method.signature, method.doc.as_deref(), ""));
+                body.push_str(&self.section(here, &id, &method.signature, method.doc.as_deref(), &deprecated_html(method)));
             }
         }
         for (impls, id, heading) in
@@ -394,6 +455,39 @@ impl Site<'_> {
             path: format!("{}{}", dir_path(here), type_file(item.kind, &item.name)),
             contents: self.shell(here, &item.name, &sections, &body),
         }
+    }
+
+    /// The page of an example: what it shows, the command that runs it, its files with the
+    /// names they import linked, and what it prints.
+    fn example_page(&self, library: &DocLibrary, example: &DocExample) -> Page {
+        let here = library.name.as_str();
+        let target = links::example_target(here, example);
+        let path = target.html_file();
+        let dir = format!("{}examples", dir_path(here));
+        let from = From { package: here, file: &path };
+        let mut body = String::new();
+        body.push_str(&format!("<p class=\"crumbs\"><a href=\"../index.html\">Package {}</a></p>\n", esc(&self.name(here))));
+        body.push_str(&format!("<h1><span class=\"kind\">Example</span> {}</h1>\n", esc(&example.name)));
+        body.push_str(&doc_block(example.doc.as_deref(), Some((self.linker, from))));
+        body.push_str(&format!("<pre class=\"command\"><code>{}</code></pre>\n", esc(&example_command(library, &example.name))));
+        let mut sections: Vec<(String, String)> = Vec::new();
+        for (i, file) in example.files.iter().enumerate() {
+            let id = format!("file-{}", i + 1);
+            body.push_str(&format!("<h2 id=\"{id}\"><code>{}</code></h2>\n", esc(&file.path)));
+            body.push_str(&format!("<pre><code>{}</code></pre>\n", self.example_code(here, from, &file.source)));
+            sections.push((id, format!("<code>{}</code>", esc(file.path.rsplit('/').next().unwrap_or(&file.path)))));
+        }
+        if let Some(printed) = &example.output {
+            body.push_str("<h2 id=\"output\">Output</h2>\n");
+            body.push_str(&format!("<pre class=\"printed\"><code>{}</code></pre>\n", esc(printed)));
+            sections.push(("output".to_string(), "Output".to_string()));
+        }
+        let sections: Vec<(&str, &str)> = sections.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        Page { path, contents: self.shell_in(&dir, here, Some(&example.name), &example.name, &sections, &body) }
+    }
+
+    fn example_code(&self, library: &str, from: From<'_>, code: &str) -> String {
+        example_code_html(self.docs, self.linker, library, from, code)
     }
 
     fn impl_block(&self, from: &str, imp: &DocImpl) -> String {
@@ -450,8 +544,31 @@ fn html_address(address: &Address) -> String {
 
 // --- text -----------------------------------------------------------------------------------
 
+/// The code of an example of `library`, coloured, with each name it imports from a
+/// documented package linked to the page for it.
+pub(crate) fn example_code_html(docs: &Docs, linker: &Linker, library: &str, from: From<'_>, code: &str) -> String {
+    let mut names: Vec<(String, String)> = Vec::new();
+    for (name, path) in imported_names(code) {
+        // the project's own packages, which its examples import by its name
+        let path = match path.split_once("::") {
+            Some((first, rest)) if library.is_empty() && first == docs.name => rest.to_string(),
+            _ if library.is_empty() && path == docs.name => continue,
+            _ => path,
+        };
+        if let Some(address) = linker.exact(&path) {
+            names.push((name, linker.address(from, address)));
+        }
+    }
+    highlight_linked(code, &|name| names.iter().find(|(n, _)| n == name).map(|(_, url)| url.clone()))
+}
+
 /// Ebe source with its keywords, literals and comments marked for colouring.
 fn highlight(code: &str) -> String {
+    highlight_linked(code, &|_| None)
+}
+
+/// [highlight], with each name `link` gives an address for linked to it.
+fn highlight_linked(code: &str, link: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut at = 0;
     for token in ebe_syntax::lex(code) {
@@ -463,6 +580,13 @@ fn highlight(code: &str) -> String {
             SyntaxKind::STRING | SyntaxKind::CSTRING | SyntaxKind::CHAR | SyntaxKind::BYTE => "st",
             SyntaxKind::INT | SyntaxKind::FLOAT => "nu",
             kind if kind.is_keyword() => "kw",
+            SyntaxKind::IDENT => {
+                if let Some(address) = link(text) {
+                    out.push_str(&format!("<a href=\"{}\">{}</a>", esc(&address), esc(text)));
+                    continue;
+                }
+                ""
+            }
             _ => "",
         };
         if class.is_empty() {
@@ -473,6 +597,66 @@ fn highlight(code: &str) -> String {
     }
     out.push_str(&esc(code.get(at..).unwrap_or_default()));
     out
+}
+
+/// The names a file's `use` declarations bring in, with the paths they stand for:
+/// `use raylib::{Color, draw::text as label};` gives `Color` for `raylib::Color` and `label`
+/// for `raylib::draw::text`. `self` in braces names the path before them.
+fn imported_names(code: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("use ") {
+        let starts_line = rest[..at].rsplit('\n').next().is_some_and(|before| {
+            let before = before.trim();
+            before.is_empty() || before == "pub"
+        });
+        rest = &rest[at + 4..];
+        if !starts_line {
+            continue;
+        }
+        let Some(end) = rest.find(';') else { break };
+        let tree: String = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+        expand_use("", &tree, &mut out);
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn expand_use(prefix: &str, tree: &str, out: &mut Vec<(String, String)>) {
+    let tree = tree.trim();
+    let join = |path: &str| if prefix.is_empty() { path.to_string() } else { format!("{prefix}::{path}") };
+    if let Some(open) = tree.find('{') {
+        let base = join(tree[..open].trim().trim_end_matches("::"));
+        let inner = tree[open + 1..].trim_end().strip_suffix('}').unwrap_or(&tree[open + 1..]);
+        // split at the commas outside nested braces
+        let mut depth = 0;
+        let mut start = 0;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    expand_use(&base, &inner[start..i], out);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        expand_use(&base, &inner[start..], out);
+        return;
+    }
+    let (path, alias) = match tree.split_once(" as ") {
+        Some((path, alias)) => (path.trim(), Some(alias.trim())),
+        None => (tree, None),
+    };
+    if path.is_empty() || path.ends_with('*') {
+        return;
+    }
+    let full = if path == "self" { prefix.to_string() } else { join(path) };
+    let name = alias.unwrap_or_else(|| full.rsplit("::").next().unwrap_or(&full));
+    if !full.is_empty() && name != "_" && links::is_path(&full) {
+        out.push((name.to_string(), full));
+    }
 }
 
 const MARKDOWN: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH);
@@ -503,26 +687,18 @@ fn lowered(level: HeadingLevel) -> HeadingLevel {
 }
 
 /// Whether a code block holds Ebe: it does unless it names another language. `ignore`,
-/// `no_run` and `should_panic` say how `ebe test --doc` treats an example.
+/// `no_run` and `should_panic` say how `ebe test --doc` treats an example. The rules are
+/// shared with `ebe test --doc` and the editor in [`ebe_doc_model::examples`].
 fn is_ebe(kind: &CodeBlockKind<'_>) -> bool {
     match kind {
         CodeBlockKind::Indented => true,
-        CodeBlockKind::Fenced(info) => info
-            .split([',', ' '])
-            .filter(|w| !w.is_empty())
-            .all(|w| matches!(w, "ebe" | "ignore" | "no_run" | "should_panic")),
+        CodeBlockKind::Fenced(info) => ebe_doc_model::examples::Fence::parse(info).ebe,
     }
 }
 
 /// An example without the lines that start with `# `, which are built and run but not shown.
 fn shown_lines(text: &str) -> String {
-    text.lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            t != "#" && !t.starts_with("# ")
-        })
-        .map(|line| format!("{line}\n"))
-        .collect()
+    ebe_doc_model::examples::shown(text)
 }
 
 /// Markdown as HTML. With a linker, `[Name]` links to what it names; code blocks in Ebe are
@@ -531,7 +707,8 @@ fn shown_lines(text: &str) -> String {
 /// ours does not show).
 fn markdown_html(text: &str, links: Option<(&Linker, From<'_>)>, drop_html: bool) -> String {
     let mut events = Vec::new();
-    let mut code: Option<(bool, String)> = None;
+    // whether the block is Ebe, its text, and the file it shows, if it shows one
+    let mut code: Option<(bool, String, Option<String>)> = None;
     let resolve = |link: pulldown_cmark::BrokenLink<'_>| {
         let (linker, from) = links?;
         linker.resolve(from, &link.reference).map(|url| (CowStr::from(url), CowStr::from("")))
@@ -539,15 +716,42 @@ fn markdown_html(text: &str, links: Option<(&Linker, From<'_>)>, drop_html: bool
     let parser = Parser::new_with_broken_link_callback(text, MARKDOWN, Some(resolve));
     for event in parser {
         match event {
-            Event::Start(Tag::CodeBlock(kind)) => code = Some((is_ebe(&kind), String::new())),
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let from = match &kind {
+                    CodeBlockKind::Fenced(info) => ebe_doc_model::examples::Fence::parse(info).from,
+                    CodeBlockKind::Indented => None,
+                };
+                code = Some((is_ebe(&kind), String::new(), from));
+            }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((ebe, text)) = code.take() {
-                    let body = if ebe { highlight(&shown_lines(&text)) } else { esc(&text) };
-                    events.push(Event::Html(format!("<pre><code>{body}</code></pre>\n").into()));
+                if let Some((ebe, text, from)) = code.take() {
+                    if ebe {
+                        // what the example says it prints is shown apart from its code
+                        let (code, printed) = ebe_doc_model::examples::split_output(&shown_lines(&text));
+                        let mut html = format!("<pre><code>{}</code></pre>\n", highlight(&code));
+                        if let Some(file) = from {
+                            let example = links.and_then(|(linker, at)| Some(linker.address(at, linker.example_of_file(at.package, &file)?)));
+                            let name = format!("<code>{}</code>", esc(&file));
+                            let name = match example {
+                                Some(address) => format!("<a href=\"{}\">{name}</a>", esc(&address)),
+                                None => name,
+                            };
+                            html.push_str(&format!("<p class=\"snippet-from\">from {name}</p>\n"));
+                        }
+                        if let Some(printed) = printed {
+                            html.push_str(&format!(
+                                "<div class=\"output\"><span class=\"output-label\">Output</span><pre><code>{}</code></pre></div>\n",
+                                esc(&printed)
+                            ));
+                        }
+                        events.push(Event::Html(html.into()));
+                    } else {
+                        events.push(Event::Html(format!("<pre><code>{}</code></pre>\n", esc(&text)).into()));
+                    }
                 }
             }
             Event::Text(text) if code.is_some() => {
-                if let Some((_, body)) = &mut code {
+                if let Some((_, body, _)) = &mut code {
                     body.push_str(&text);
                 }
             }
@@ -632,6 +836,15 @@ fn doc_block(doc: Option<&str>, links: Option<(&Linker, From<'_>)>) -> String {
     match doc {
         Some(text) => format!("<div class=\"doc\">\n{}</div>\n", markdown(text, links)),
         None => String::new(),
+    }
+}
+
+/// The notice on a deprecated item: a paragraph with its note, or nothing.
+fn deprecated_html(item: &DocItem) -> String {
+    match item.deprecated.as_deref() {
+        None => String::new(),
+        Some("") => "<p class=\"deprecated\"><strong>Deprecated</strong></p>\n".to_string(),
+        Some(note) => format!("<p class=\"deprecated\"><strong>Deprecated:</strong> {}</p>\n", esc(note)),
     }
 }
 

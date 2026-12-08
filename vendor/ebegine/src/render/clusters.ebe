@@ -1,0 +1,454 @@
+//! Lights sorted into the parts of a view they reach, and the atlas their shadows are
+//! drawn into: what [Tier::High] lights a scene by.
+//!
+//! A loop over every light at every texel is what the Baseline tier does, and why it has
+//! sixteen lights. With many lights most reach little of what a view sees, so the view is
+//! cut into clusters ([CLUSTERS_X] across, [CLUSTERS_Y] down, [CLUSTERS_Z] deep, the deep
+//! ones longer the further off they are) and each cluster has a list of the lights that
+//! reach it; a texel reads the list of the cluster it is in.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+
+/// How many clusters a view is cut into across.
+pub const CLUSTERS_X: u32 = 16;
+/// How many clusters a view is cut into from top to bottom.
+pub const CLUSTERS_Y: u32 = 9;
+/// How many clusters a view is cut into by distance.
+pub const CLUSTERS_Z: u32 = 24;
+
+/// How many lights at points and spots light a scene at once on [Tier::High].
+pub const MAX_CLUSTERED_LIGHTS: usize = 256;
+
+/// How many shadow maps the atlas holds at most: six a point light, one a spot.
+pub const MAX_ATLAS_FACES: usize = 64;
+
+/// How many places the lists of all a view's clusters have together: room for some
+/// thirty-seven lights in every cluster at once, or for many more in a few.
+pub const MAX_CLUSTER_ITEMS: usize = 131072;
+
+/// All a light reaches, as a ball.
+#[copy]
+pub struct Reach {
+    /// The middle of the ball.
+    pub center: Vec3,
+    /// How far from it the light gets.
+    pub radius: f32,
+}
+
+impl Reach {
+    /// What a light at `position` reaches that shines `range` far every way.
+    pub fn of_point(position: Vec3, range: f32) -> Reach {
+        Reach { center: position, radius: range.max(0.0) }
+    }
+
+    /// What a spot at `position` reaches that shines `range` far along `direction`, in a
+    /// cone `outer` radians from its axis: the smallest ball around the cone.
+    pub fn of_spot(position: Vec3, direction: Vec3, range: f32, outer: f32) -> Reach {
+        let range = range.max(0.0);
+        let along = direction.normalize_or(Vec3::NEG_Y);
+        let cos = outer.clamp(0.0, 1.5).cos();
+        if cos > 0.70710678 {
+            // a narrow cone: the ball through its tip and the rim of its end
+            let radius = range / (2.0 * cos);
+            Reach { center: position + along * radius, radius }
+        } else {
+            // a wide one: the ball around the disc it ends in
+            Reach { center: position + along * (range * cos), radius: range * (1.0 - cos * cos).sqrt() }
+        }
+    }
+}
+
+/// The clusters of a view and the lights that reach each.
+pub struct Clusters {
+    /// What shaders read: two words a cluster (where its list begins among the words, and
+    /// how many lights it has), row by row and slice by slice from the nearest, then the
+    /// lists, each a light's place among the lights given.
+    pub words: Vec<u32>,
+    /// How many times a light was left out of a cluster's list because the lists were
+    /// full: the fullest lists are cut short first, the later of their lights left out.
+    pub dropped: u32,
+    /// The distance the first slice ends before: nearer than this is the first slice too.
+    pub near: f32,
+    /// The distance the last slice ends at: further is the last slice too.
+    pub far: f32,
+}
+
+/// The distances a view's clusters are cut between: its near and far planes, but never
+/// nearer than a twentieth of a unit, so that a camera without perspective, whose near
+/// plane may be behind it, still has slices that grow.
+pub fn cluster_depths(view: &View) -> (f32, f32) {
+    let near = view.near.max(0.05);
+    (near, view.far.max(near * 2.0))
+}
+
+/// Which slice something `distance` in front of the camera is in, for clusters cut
+/// between `near` and `far`: each slice is as much longer than the one before as the
+/// last, so near ones are short.
+pub fn cluster_slice(distance: f32, near: f32, far: f32) -> u32 {
+    if distance <= near {
+        return 0;
+    }
+    let slice = (distance / near).ln() * (CLUSTERS_Z as f32 / (far / near).ln());
+    if slice >= (CLUSTERS_Z - 1) as f32 { CLUSTERS_Z - 1 } else { slice as u32 }
+}
+
+/// Which cluster of `view` the point `p` of the world is in: what a shader works out for
+/// each texel.
+pub fn cluster_of(view: &View, p: Vec3) -> u32 {
+    let (near, far) = cluster_depths(view);
+    let clip = view.clip_from_world * Vec4::new(p.x, p.y, p.z, 1.0);
+    let w = clip.w.max(0.0001);
+    let x = ((clip.x / w * 0.5 + 0.5) * CLUSTERS_X as f32).clamp(0.0, (CLUSTERS_X - 1) as f32) as u32;
+    let y = ((0.5 - clip.y / w * 0.5) * CLUSTERS_Y as f32).clamp(0.0, (CLUSTERS_Y - 1) as f32) as u32;
+    let behind = view.view_from_world * Vec4::new(p.x, p.y, p.z, 1.0);
+    let slice = cluster_slice(-behind.z, near, far);
+    (slice * CLUSTERS_Y + y) * CLUSTERS_X + x
+}
+
+// the clusters a light reaches: from..to across, down and deep, `to` past the last
+#[copy]
+struct Span {
+    x: (u32, u32),
+    y: (u32, u32),
+    z: (u32, u32),
+}
+
+fn span_of(view: &View, reach: &Reach, near: f32, far: f32) -> Option<Span> {
+    let none: Option<Span> = None;
+    if reach.radius <= 0.0 {
+        return none;
+    }
+    let c = view.view_from_world * Vec4::new(reach.center.x, reach.center.y, reach.center.z, 1.0);
+    let (distance, r) = (-c.z, reach.radius);
+    // nothing a view shows is nearer than its near plane or further than its far one
+    if distance + r < view.near || distance - r > view.far {
+        return none;
+    }
+    let z = (cluster_slice(distance - r, near, far), cluster_slice(distance + r, near, far) + 1);
+    // the box around the ball, as the view has its corners: where one is beside or behind
+    // the camera nothing can be said, and the light is taken to reach right across
+    let (mut left, mut right, mut bottom, mut top) = (1.0f32, -1.0f32, 1.0f32, -1.0f32);
+    let mut all = false;
+    for k in 0..8 {
+        let corner = Vec4::new(c.x + if k & 1 == 0 { -r } else { r }, c.y + if k & 2 == 0 { -r } else { r }, c.z + if k & 4 == 0 { -r } else { r }, 1.0);
+        let clip = view.clip_from_view * corner;
+        if clip.w <= 0.0001 {
+            all = true;
+            break;
+        }
+        let (x, y) = (clip.x / clip.w, clip.y / clip.w);
+        left = left.min(x);
+        right = right.max(x);
+        bottom = bottom.min(y);
+        top = top.max(y);
+    }
+    if all {
+        return Some(Span { x: (0, CLUSTERS_X), y: (0, CLUSTERS_Y), z });
+    }
+    if right < -1.0 || left > 1.0 || top < -1.0 || bottom > 1.0 {
+        return none;
+    }
+    let across = |v: f32, count: u32| -> u32 { ((v * 0.5 + 0.5) * count as f32).clamp(0.0, (count - 1) as f32) as u32 };
+    // up is the first row
+    Some(Span { x: (across(left, CLUSTERS_X), across(right, CLUSTERS_X) + 1), y: (across(-top, CLUSTERS_Y), across(-bottom, CLUSTERS_Y) + 1), z })
+}
+
+/// Sorts lights into the clusters of `view`: `reaches` is what each lights, and a
+/// cluster's list has the places of those whose ball touches the box around it. A list
+/// may name a light that does not quite reach the cluster, never miss one that does.
+pub fn build_clusters(view: &View, reaches: [Reach]) -> Clusters {
+    let (near, far) = cluster_depths(view);
+    let count = (CLUSTERS_X * CLUSTERS_Y * CLUSTERS_Z) as usize;
+    let mut spans: Vec<Option<Span>> = Vec::with_capacity(reaches.len());
+    let mut sizes: Vec<u32> = Vec::new();
+    sizes.resize(count, 0);
+    for reach in reaches.iter() {
+        let span = span_of(view, reach, near, far);
+        match span {
+            Some(span) => {
+                for z in span.z.0..span.z.1 {
+                    for y in span.y.0..span.y.1 {
+                        let row = ((z * CLUSTERS_Y + y) * CLUSTERS_X) as usize;
+                        for x in span.x.0..span.x.1 {
+                            sizes[row + x as usize] += 1;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        spans.push(span);
+    }
+    // where there is not room for every list, the longest a list may be so that all fit:
+    // the fullest clusters lose lights, not the last ones all of theirs
+    let (mut wanted_by_all, mut longest) = (0usize, 0u32);
+    for size in sizes.iter() {
+        wanted_by_all += *size as usize;
+        longest = longest.max(*size);
+    }
+    let mut most = longest;
+    if wanted_by_all > MAX_CLUSTER_ITEMS {
+        let (mut fits, mut too_long) = (0u32, longest);
+        while too_long - fits > 1 {
+            let middle = (fits + too_long) / 2;
+            let mut total = 0usize;
+            for size in sizes.iter() {
+                total += (*size).min(middle) as usize;
+            }
+            if total <= MAX_CLUSTER_ITEMS {
+                fits = middle;
+            } else {
+                too_long = middle;
+            }
+        }
+        most = fits;
+    }
+    // where each list begins, and how much of it there is room for
+    let mut words: Vec<u32> = Vec::new();
+    words.resize(count * 2, 0);
+    let mut used = 0usize;
+    let mut dropped = 0u32;
+    for cluster in 0..count {
+        let wanted = sizes[cluster] as usize;
+        let given = if wanted > most as usize { most as usize } else { wanted };
+        dropped += (wanted - given) as u32;
+        words[cluster * 2] = (count * 2 + used) as u32;
+        words[cluster * 2 + 1] = given as u32;
+        used += given;
+        // from here on, how many of the list are filled in
+        sizes[cluster] = 0;
+    }
+    words.resize(count * 2 + used, 0);
+    for light in 0..spans.len() {
+        match spans[light] {
+            Some(span) => {
+                for z in span.z.0..span.z.1 {
+                    for y in span.y.0..span.y.1 {
+                        let row = ((z * CLUSTERS_Y + y) * CLUSTERS_X) as usize;
+                        for x in span.x.0..span.x.1 {
+                            let cluster = row + x as usize;
+                            if sizes[cluster] < words[cluster * 2 + 1] {
+                                words[words[cluster * 2] as usize + sizes[cluster] as usize] = light as u32;
+                                sizes[cluster] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    Clusters { words, dropped, near, far }
+}
+
+impl Clusters {
+    /// The lights of the cluster number `cluster`, as places among the lights given.
+    pub fn lights_of(&self, cluster: u32) -> [u32] {
+        let at = cluster as usize * 2;
+        let (first, count) = (self.words[at] as usize, self.words[at + 1] as usize);
+        self.words.as_slice()[first..first + count]
+    }
+}
+
+/// A square of the shadow atlas, in texels from its top left corner.
+#[copy]
+pub struct Tile {
+    /// Its left edge.
+    pub x: u32,
+    /// Its top edge.
+    pub y: u32,
+    /// Its side.
+    pub size: u32,
+}
+
+/// Lays square tiles of `sizes` texels out in an atlas of `side` by `side`, in the order
+/// given, in rows each as high as its first tile: a place for each that fits, `None` for
+/// one that does not. The same sizes always get the same places.
+pub fn pack_tiles(side: u32, sizes: [u32]) -> Vec<Option<Tile>> {
+    let mut tiles: Vec<Option<Tile>> = Vec::with_capacity(sizes.len());
+    let mut shelves = Shelves::new(side);
+    for size in sizes.iter() {
+        tiles.push(shelves.place(*size));
+    }
+    tiles
+}
+
+// an atlas being laid out in rows: where the next tile of the row in hand goes
+#[copy]
+struct Shelves {
+    side: u32,
+    x: u32,
+    y: u32,
+    height: u32,
+}
+
+impl Shelves {
+    fn new(side: u32) -> Shelves {
+        Shelves { side, x: 0, y: 0, height: 0 }
+    }
+
+    fn place(&mut self, size: u32) -> Option<Tile> {
+        let none: Option<Tile> = None;
+        if size == 0 || size > self.side {
+            return none;
+        }
+        if size > self.height || self.x + size > self.side {
+            // a new row under this one
+            if self.y + self.height + size > self.side {
+                return none;
+            }
+            self.y += self.height;
+            self.x = 0;
+            self.height = size;
+        }
+        let tile = Tile { x: self.x, y: self.y, size };
+        self.x += size;
+        Some(tile)
+    }
+}
+
+// how many texels at each edge of a tile lie past what the light's side of it needs, so
+// that a lookup spread over a few texels beside an edge still finds this side's depths
+const TILE_GUARD: f32 = 3.0;
+
+/// The view a shadow map of the atlas is drawn from, in the tile `tile`: from `position`
+/// along `forward`, as wide as `half` radians to each side and a few texels more, from
+/// `near` to `far`.
+pub fn atlas_view(position: Vec3, forward: Vec3, half: f32, near: f32, far: f32, tile: Tile) -> View {
+    let forward = forward.normalize_or(Vec3::NEG_Y);
+    let up = if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let view_from_world = Mat4::look_to_rh(position, forward, up);
+    let reach = tile_reach(half, tile.size);
+    let projection = Mat4::perspective_rh(2.0 * reach.atan(), 1.0, near, far);
+    let view = View::from_matrices(view_from_world, projection, position, near, far, tile.size, tile.size);
+    View { viewport: Viewport { x: tile.x as i32, y: tile.y as i32, width: tile.size as i32, height: tile.size as i32 }, ..view }
+}
+
+/// The way side `face` of a point light's six shadow maps looks: +X, -X, +Y, -Y, +Z, -Z.
+pub fn atlas_face(face: u32) -> Vec3 {
+    match face {
+        0 => Vec3::X,
+        1 => Vec3::NEG_X,
+        2 => Vec3::Y,
+        3 => Vec3::NEG_Y,
+        4 => Vec3::Z,
+        _ => Vec3::NEG_Z,
+    }
+}
+
+/// A scene's lights at points, spots and rectangles that glow as [Tier::High] gives them
+/// to shaders.
+pub struct Lamps {
+    /// The shader's `Light` of each: sixteen numbers, the lights at points first, then
+    /// the spots, then the rectangles.
+    pub lights: Vec<f32>,
+    /// What each reaches.
+    pub reaches: Vec<Reach>,
+    /// The shader's `ShadowFace` of each shadow map in the atlas: twenty numbers.
+    pub faces: Vec<f32>,
+    /// The view each of those maps is drawn from, its viewport its square of the atlas.
+    pub views: Vec<View>,
+    /// How many lights asked for shadows and have none: the atlas was full.
+    pub unshadowed: u32,
+}
+
+// how far to each side a map sees a unit from its light: its angle and the guard beside it
+fn tile_reach(half: f32, size: u32) -> f32 {
+    half.clamp(0.01, 1.5).tan() * (1.0 + 2.0 * TILE_GUARD / size.max(8) as f32)
+}
+
+fn face_numbers(out: &mut Vec<f32>, view: &View, tile: Tile, half: f32, side: u32) {
+    out.extend_from_slice(view.clip_from_world.to_cols_array().as_slice());
+    let side = side as f32;
+    out.extend_from_slice([tile.x as f32 / side, tile.y as f32 / side, tile.size as f32 / side, 2.0 * tile_reach(half, tile.size) / tile.size as f32].as_slice());
+}
+
+/// The lamps of `lighting`: its lights at points, then its spots, then its rectangles that
+/// glow, [MAX_CLUSTERED_LIGHTS] at most, and the shadow maps of those that ask for shadows, laid out in the atlas in
+/// the order the lights come in while it has room and no more than [MAX_ATLAS_FACES]. A
+/// light whose maps do not fit takes no room from those after it.
+pub fn lamps_of(lighting: &Lighting) -> Lamps {
+    let shadows = lighting.shadows;
+    let side = shadows.atlas_size.max(64);
+    let points = if lighting.points.len() < MAX_CLUSTERED_LIGHTS { lighting.points.len() } else { MAX_CLUSTERED_LIGHTS };
+    let spots = if lighting.spots.len() < MAX_CLUSTERED_LIGHTS - points { lighting.spots.len() } else { MAX_CLUSTERED_LIGHTS - points };
+    let mut lamps = Lamps { lights: Vec::with_capacity((points + spots) * 16), reaches: Vec::with_capacity(points + spots), faces: Vec::new(), views: Vec::new(), unshadowed: 0 };
+    let mut shelves = Shelves::new(side);
+    for place in 0..points {
+        let light = lighting.points[place];
+        let mut first = -1.0f32;
+        if light.shadows {
+            // all six sides or none
+            let before = shelves;
+            let mut tiles: Vec<Tile> = Vec::with_capacity(6);
+            if lamps.views.len() + 6 <= MAX_ATLAS_FACES {
+                for _ in 0..6 {
+                    match shelves.place(shadows.point_size.max(16)) {
+                        Some(tile) => tiles.push(tile),
+                        None => break,
+                    }
+                }
+            }
+            if tiles.len() == 6 {
+                first = lamps.views.len() as f32;
+                let (near, far) = (POINT_SHADOW_NEAR, light.range.max(POINT_SHADOW_NEAR * 2.0));
+                for face in 0..6 {
+                    let view = atlas_view(light.position, atlas_face(face as u32), f32::PI * 0.25, near, far, tiles[face]);
+                    face_numbers(&mut lamps.faces, &view, tiles[face], f32::PI * 0.25, side);
+                    lamps.views.push(view);
+                }
+            } else {
+                shelves = before;
+                lamps.unshadowed += 1;
+            }
+        }
+        lamps.lights.extend_from_slice(point_light_numbers(&light, first).as_slice());
+        lamps.reaches.push(Reach::of_point(light.position, light.range));
+    }
+    for place in 0..spots {
+        let light = lighting.spots[place];
+        let mut first = -1.0f32;
+        if light.shadows {
+            let none: Option<Tile> = None;
+            let tile = if lamps.views.len() < MAX_ATLAS_FACES { shelves.place(shadows.spot_size.max(16)) } else { none };
+            match tile {
+                Some(tile) => {
+                    first = lamps.views.len() as f32;
+                    let half = light.outer.clamp(0.01, 1.5);
+                    let view = atlas_view(light.position, light.direction, half, POINT_SHADOW_NEAR, light.range.max(POINT_SHADOW_NEAR * 2.0), tile);
+                    face_numbers(&mut lamps.faces, &view, tile, half, side);
+                    lamps.views.push(view);
+                }
+                None => lamps.unshadowed += 1,
+            }
+        }
+        lamps.lights.extend_from_slice(spot_light_numbers(&light, first).as_slice());
+        lamps.reaches.push(Reach::of_spot(light.position, light.direction, light.range, light.outer));
+    }
+    let areas = if lighting.areas.len() < MAX_CLUSTERED_LIGHTS - points - spots { lighting.areas.len() } else { MAX_CLUSTERED_LIGHTS - points - spots };
+    for place in 0..areas {
+        let light = lighting.areas[place];
+        lamps.lights.extend_from_slice(area_light_numbers(&light).as_slice());
+        lamps.reaches.push(Reach::of_point(light.center, light.range));
+    }
+    lamps
+}
+
+/// The numbers a shader's `Scene` has after its first 280 where lights are sorted into
+/// clusters: the view the clusters of `clusters` were cut in, how they are cut, how the
+/// atlas of `shadows` is read, and how soft shadows are. Thirty-six.
+pub fn cluster_numbers(view: &View, clusters: &Clusters, shadows: &Shadows) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(36);
+    out.extend_from_slice(view.clip_from_world.to_cols_array().as_slice());
+    // how far in front of the camera a point is: its place along `forward`, less the
+    // camera's own
+    let m = view.view_from_world;
+    let forward = Vec3::new(-m.x_axis.z, -m.y_axis.z, -m.z_axis.z);
+    let eye = forward * m.w_axis.z;
+    out.extend_from_slice([eye.x, eye.y, eye.z, clusters.near].as_slice());
+    out.extend_from_slice([forward.x, forward.y, forward.z, CLUSTERS_Z as f32 / (clusters.far / clusters.near).ln()].as_slice());
+    out.extend_from_slice([CLUSTERS_X as f32, CLUSTERS_Y as f32, CLUSTERS_Z as f32, 0.0].as_slice());
+    out.extend_from_slice([1.0 / shadows.atlas_size.max(64) as f32, shadows.bias, shadows.normal_bias, shadows.softness].as_slice());
+    out.extend_from_slice([shadows.sun_size.max(0.0), shadows.lamp_size.max(0.0), shadows.contact.max(0.0), shadows.blend.clamp(0.0, 0.9)].as_slice());
+    out
+}

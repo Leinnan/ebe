@@ -232,4 +232,146 @@ pub fn end_texture_mode() {
     unchecked {
         EndTextureMode();
     }
+    reset_framebuffer_size();
+}
+
+/// A render texture with only a depth buffer, as a shadow map is: draw into it between
+/// [begin_texture_mode] and [end_texture_mode] (inside, [begin_mode_3d] with the light's
+/// camera), then sample its `depth` texture in a shader, where the red channel is the depth from
+/// 0.0 (near) to 1.0 (far). Its `texture` has no pixels (id 0) and only gives the size. Sample
+/// the depth with nearest filtering, as WebGL 2 allows no other for depth textures. An error
+/// when the GPU cannot make it.
+pub fn load_render_texture_depth(width: i32, height: i32) -> Result<RenderTexture, String> {
+    unchecked {
+        let id = rlLoadFramebuffer();
+        if id == 0 {
+            return Err(String::from("cannot make a framebuffer"));
+        }
+        rlEnableFramebuffer(id);
+        let depth = rlLoadTextureDepth(width, height, false);
+        rlFramebufferAttach(id, depth, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+        let complete = rlFramebufferComplete(id);
+        rlDisableFramebuffer();
+        let target = RenderTexture {
+            id,
+            texture: Texture { id: 0, width, height, mipmaps: 1, format: PIXELFORMAT_UNCOMPRESSED_R32 },
+            depth: Texture { id: depth, width, height, mipmaps: 1, format: PIXELFORMAT_UNCOMPRESSED_R32 },
+        };
+        if !complete {
+            UnloadRenderTexture(target);
+            return Err(format("cannot make a {}x{} depth render texture", width, height));
+        }
+        Ok(target)
+    }
+}
+
+// cube maps
+
+/// A cube map texture from an image holding its six faces: `CUBEMAP_LAYOUT_AUTO_DETECT` works
+/// the layout out from the image's shape, or name it, as `CUBEMAP_LAYOUT_CROSS_FOUR_BY_THREE`
+/// or `CUBEMAP_LAYOUT_LINE_VERTICAL`. A shader samples it as a `samplerCube`, for a sky or for
+/// reflections: put it in a material's `MATERIAL_MAP_CUBEMAP` map and point the shader's
+/// `SHADER_LOC_MAP_CUBEMAP` at the sampler, and drawing with the material binds it.
+///
+/// ```no_run
+/// # fn use_sky(mut material: Material, sky: Texture, shader: Shader) {
+/// raylib::set_material_texture(&mut material, raylib::MATERIAL_MAP_CUBEMAP, sky);
+/// shader.set_loc(raylib::SHADER_LOC_MAP_CUBEMAP, raylib::shader_location(shader, "environmentMap"));
+/// # }
+/// ```
+///
+/// An error when the image's layout cannot be told.
+pub fn load_texture_cubemap(image: Image, layout: i32) -> Result<Texture, String> {
+    let texture = unchecked { LoadTextureCubemap(image, layout) };
+    if texture.id == 0 { Err(format("cannot read a cube map from the {}x{} image", image.width, image.height)) } else { Ok(texture) }
+}
+
+// several colour targets at once
+
+/// A render texture with several colour textures that one draw fills together, each from its
+/// own output of the fragment shader (as a G-buffer is), plus a depth buffer: made by
+/// [load_render_texture_mrt]. The fragment shader writes them by location:
+///
+/// ```glsl
+/// layout(location = 0) out vec4 albedo;
+/// layout(location = 1) out vec4 normal;
+/// ```
+#[copy]
+pub struct MultiRenderTexture {
+    /// The OpenGL framebuffer.
+    pub id: u32,
+    /// The colour textures, `count` of them from the first.
+    pub textures: [Texture; 4],
+    /// How many colour textures there are, 1 to 4.
+    pub count: i32,
+    /// The depth buffer, a renderbuffer that cannot be sampled.
+    pub depth: Texture,
+}
+
+/// A render target of one colour texture for each of `formats` (1 to 4, as
+/// `PIXELFORMAT_UNCOMPRESSED_R8G8B8A8` or `PIXELFORMAT_UNCOMPRESSED_R16G16B16A16`) and a depth
+/// buffer, all `width` by `height`. Draw into it between [begin_texture_mode_mrt] and
+/// [end_texture_mode]. In the browser, floating-point formats need the WebGL extension
+/// `EXT_color_buffer_float`. An error when the GPU cannot make it.
+pub fn load_render_texture_mrt(width: i32, height: i32, formats: [i32]) -> Result<MultiRenderTexture, String> {
+    if formats.len() < 1 || formats.len() > 4 {
+        return Err(format("a multiple render target has 1 to 4 colour textures, not {}", formats.len()));
+    }
+    let none = Texture { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 };
+    let mut target = MultiRenderTexture { id: 0, textures: [none; 4], count: formats.len() as i32, depth: none };
+    unchecked {
+        target.id = rlLoadFramebuffer();
+        if target.id == 0 {
+            return Err(String::from("cannot make a framebuffer"));
+        }
+        for i in 0..formats.len() {
+            let id = rlLoadTexture(null(), width, height, formats[i], 1);
+            target.textures[i] = Texture { id, width, height, mipmaps: 1, format: formats[i] };
+            rlFramebufferAttach(target.id, id, RL_ATTACHMENT_COLOR_CHANNEL0 + i as i32, RL_ATTACHMENT_TEXTURE2D, 0);
+        }
+        let depth = rlLoadTextureDepth(width, height, true);
+        target.depth = Texture { id: depth, width, height, mipmaps: 1, format: 0 };
+        rlFramebufferAttach(target.id, depth, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_RENDERBUFFER, 0);
+        // which outputs go to which attachments is the framebuffer's own state
+        rlEnableFramebuffer(target.id);
+        rlActiveDrawBuffers(target.count);
+        let complete = rlFramebufferComplete(target.id);
+        rlDisableFramebuffer();
+        if !complete {
+            unload_render_texture_mrt(target);
+            return Err(format("cannot make a {}x{} render target of {} textures in these formats", width, height, formats.len()));
+        }
+    }
+    Ok(target)
+}
+
+/// Free a multiple render target: its textures, its depth buffer and the framebuffer.
+pub fn unload_render_texture_mrt(target: MultiRenderTexture) {
+    unchecked {
+        for i in 0..target.count as usize {
+            if target.textures[i].id != 0 {
+                rlUnloadTexture(target.textures[i].id);
+            }
+        }
+        // this frees the depth renderbuffer too
+        rlUnloadFramebuffer(target.id);
+    }
+}
+
+/// Draw into all of a multiple render target's textures, until [end_texture_mode]. Clearing
+/// clears them all.
+pub fn begin_texture_mode_mrt(target: MultiRenderTexture) {
+    unchecked {
+        BeginTextureMode(RenderTexture { id: target.id, texture: target.textures[0], depth: target.depth });
+    }
+}
+
+impl MultiRenderTexture {
+    /// The colour texture fed by the fragment shader's output at `location`.
+    pub fn texture(self, location: i32) -> Texture {
+        if location < 0 || location >= self.count {
+            panic("the render target has {} textures, not one at {}", self.count, location);
+        }
+        self.textures[location as usize]
+    }
 }

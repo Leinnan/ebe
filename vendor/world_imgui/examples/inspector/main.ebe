@@ -1,0 +1,219 @@
+//! A little orrery kept in a `world::World`: a sun, planets that go round it and moons that go
+//! round them, each an entity whose `Orbit` is its place around its parent. A `Runner` turns
+//! the orbits at a fixed rate and `world::propagate` works out where everything is. Beside it,
+//! the `world_imgui` inspector: pick a planet in the tree and change its orbit while it turns.
+//!
+//!   world-inspector                     a window; Escape quits
+//!   world-inspector --frames 60         draw 60 frames and quit
+//!   world-inspector --headless          no window: draw to a texture
+//!   world-inspector --screenshot a.png  save the frame before the last, with an entity picked
+
+use core::math3d::Vec4;
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu::{ColorAttachment, PassDesc};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine_imgui::Imgui;
+use imgui;
+use world;
+use world::{Name, Query, Read, Runner, Stage, Time, World, Write};
+use world_imgui::Inspector;
+
+/// A whole turn, in radians.
+const TAU: f32 = 6.2831855;
+
+/// Where an entity is around its parent.
+#[reflect]
+struct Orbit {
+    /// How far from the parent, in pixels.
+    #[range(min = 0, max = 300)]
+    radius: f32,
+    /// Turns a second; below 0 goes the other way.
+    #[range(min = -2, max = 2)]
+    speed: f32,
+    /// How far round it is, in turns.
+    angle: f32,
+}
+
+/// Where an entity is on the screen, from its orbit and those above it.
+#[reflect]
+struct Place {
+    x: f32,
+    y: f32,
+}
+
+/// How an entity is drawn.
+#[reflect]
+struct Look {
+    r: u8,
+    g: u8,
+    b: u8,
+    #[range(min = 1, max = 60)]
+    size: f32,
+}
+
+/// The settings of the whole orrery.
+#[reflect]
+struct Sky {
+    paused: bool,
+    #[range(min = 0.2, max = 3)]
+    zoom: f32,
+}
+
+fn body(w: &mut World, name: str, radius: f32, speed: f32, look: Look) -> world::Entity {
+    let entity = w.spawn();
+    w.insert(entity, Name::new(name));
+    w.insert(entity, Orbit { radius, speed, angle: 0.0 });
+    w.insert(entity, look);
+    entity
+}
+
+fn build() -> Runner {
+    let mut game = Runner::new();
+    game.set_fixed_hz(60.0);
+    let w = &mut game.world;
+    w.register::<Orbit>();
+    w.register::<Place>();
+    w.register::<Look>();
+    w.register_resource::<Sky>();
+    w.register_resource::<Time>();
+    w.insert_resource(Sky { paused: false, zoom: 1.0 });
+    let sun = body(w, "sun", 0.0, 0.0, Look { r: 255, g: 200, b: 60, size: 28.0 });
+    let earth = body(w, "earth", 150.0, 0.12, Look { r: 70, g: 130, b: 230, size: 10.0 });
+    w.set_parent(earth, sun);
+    let moon = body(w, "moon", 26.0, 0.9, Look { r: 200, g: 200, b: 200, size: 4.0 });
+    w.set_parent(moon, earth);
+    let mars = body(w, "mars", 220.0, 0.07, Look { r: 220, g: 90, b: 60, size: 7.0 });
+    w.set_parent(mars, sun);
+    let phobos = body(w, "phobos", 16.0, 1.6, Look { r: 160, g: 140, b: 120, size: 2.5 });
+    w.set_parent(phobos, mars);
+    let deimos = body(w, "deimos", 24.0, 1.1, Look { r: 170, g: 160, b: 150, size: 2.0 });
+    w.set_parent(deimos, mars);
+    let mercury = body(w, "mercury", 70.0, 0.4, Look { r: 180, g: 170, b: 160, size: 4.0 });
+    w.set_parent(mercury, sun);
+    game.add(Stage::FixedUpdate, "turn", turn);
+    game.add(Stage::PostUpdate, "place", place);
+    game
+}
+
+fn turn(w: &mut World) {
+    if w.resource::<Sky>().paused {
+        return;
+    }
+    let dt = w.resource::<Time>().delta();
+    Query::<Write<Orbit>>::new().for_each(w, |_world, _entity, orbit| {
+        orbit.angle = (orbit.angle + orbit.speed * dt).fract();
+    });
+}
+
+fn around(orbit: &Orbit) -> Place {
+    let turn = orbit.angle * TAU;
+    Place { x: orbit.radius * turn.cos(), y: orbit.radius * turn.sin() }
+}
+
+fn top(orbit: &Orbit) -> Place {
+    around(orbit)
+}
+
+fn below(parent: &Place, orbit: &Orbit) -> Place {
+    let offset = around(orbit);
+    Place { x: parent.x + offset.x, y: parent.y + offset.y }
+}
+
+fn place(w: &mut World) {
+    world::propagate::<Orbit, Place>(w, top, below);
+}
+
+fn draw(w: &mut World, width: f32, height: f32, picked: Option<world::Entity>) {
+    let zoom = w.resource::<Sky>().zoom;
+    let (cx, cy) = ((width - 650.0) * 0.5, height * 0.5);
+    let canvas = imgui::background_draw_list();
+    Query::<(Read<Place>, Read<Look>)>::new().for_each(w, |_world, e, row| {
+        let (at, look) = row;
+        let center = imgui::vec2(cx + at.x * zoom, cy + at.y * zoom);
+        canvas.add_circle_filled(center, look.size * zoom, imgui::rgba(look.r, look.g, look.b, 255), 0);
+        if picked == Some(e) {
+            canvas.add_circle(center, look.size * zoom + 4.0, imgui::rgba(255, 255, 255, 200), 0, 1.5);
+        }
+    });
+}
+
+struct Options {
+    frames: Option<u64>,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(1280, 640) } else { AppDesc::new("world inspector", 1280, 640) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+    let mut tools = Imgui::new(&app).map_err(|e| String::from(e.message()))?;
+    imgui::io().set_ini_filename(None);
+    let mut game = build();
+    let mut inspector = Inspector::new();
+    if options.screenshot.is_some() {
+        let earth = game.world.entities()[1];
+        inspector.select(Some(earth));
+    }
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        tools.begin(&app, &frame);
+        tools.claim(&mut keys);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        let dt = if options.frames.is_some() { 1.0 / 60.0 } else { frame.dt };
+        game.update_by(dt);
+        let scale = app.scale();
+        imgui::set_next_window_pos(imgui::vec2(frame.width() as f32 / scale - 650.0, 10.0), imgui::COND_FIRST_USE_EVER);
+        inspector.draw("World", &mut game.world);
+        draw(&mut game.world, frame.width() as f32 / scale, frame.height() as f32 / scale, inspector.selected());
+        {
+            let sky = [ColorAttachment::clear(frame.view(), Vec4::new(0.01, 0.01, 0.03, 1.0))];
+            let mut pass = frame.encoder().render_pass(&PassDesc::new(sky.as_slice()));
+            tools.draw(app.gpu(), &pass);
+            pass.end();
+        }
+        app.finish(frame);
+        drawn += 1;
+        if options.frames == Some(drawn + 1) {
+            if let Some(path) = &options.screenshot {
+                app.screenshot(path.as_str());
+            }
+        }
+        if options.frames == Some(drawn) {
+            let time = game.world.resource::<Time>();
+            println("{} frames, {} ticks, {} entities, {} errors", drawn, time.ticks(), game.world.len(), app.gpu().error_count());
+            app.quit();
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("world-inspector: {}", why),
+    }
+}

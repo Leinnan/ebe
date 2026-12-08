@@ -1,0 +1,169 @@
+// ImGui's docking in a context with no backend: dock spaces laid out by the program, the
+// windows docked in them, workspaces, and the arrangement kept in the settings.
+
+use imgui;
+
+fn docking_context() -> imgui::Context {
+    let context = imgui::create_context();
+    let io = imgui::io();
+    io.set_ini_filename(None);
+    io.set_backend_flags(io.backend_flags() | imgui::BACKEND_FLAGS_RENDERER_HAS_TEXTURES);
+    imgui::enable_docking(true);
+    context
+}
+
+fn docking_frame() {
+    let io = imgui::io();
+    io.set_display_size(imgui::vec2(1000.0, 600.0));
+    io.set_delta_time(1.0 / 60.0);
+    imgui::new_frame();
+}
+
+// a window that says where it is docked: (docked, its node)
+fn pane(title: str) -> (bool, u32) {
+    let mut at = (false, 0);
+    if imgui::begin(title) {
+        imgui::text("a pane");
+    }
+    at = (imgui::is_window_docked(), imgui::window_dock_id());
+    imgui::end();
+    at
+}
+
+// the left, bottom and right of the editor's layout
+fn lay_out(id: u32, prefix: str) -> (u32, u32, u32) {
+    let layout = imgui::DockLayout::over_viewport(id);
+    let (left, center) = layout.split(layout.root(), imgui::DIR_LEFT, 0.17);
+    let (right, center) = layout.split(center, imgui::DIR_RIGHT, 0.28);
+    let (bottom, _view) = layout.split(center, imgui::DIR_DOWN, 0.18);
+    layout.dock(format("Outliner###{}.outliner", prefix).as_str(), left);
+    layout.dock(format("Inspector###{}.inspector", prefix).as_str(), right);
+    layout.dock(format("Issues###{}.issues", prefix).as_str(), bottom);
+    layout.dock(format("History###{}.history", prefix).as_str(), bottom);
+    layout.finish();
+    (left, right, bottom)
+}
+
+#[test]
+fn a_laid_out_dock_space_holds_its_panes_round_the_view() {
+    let context = docking_context();
+    assert(imgui::docking_enabled());
+    docking_frame();
+    let id = imgui::get_id("editor");
+    assert(!imgui::dock_node_exists(id));
+    let (left, right, bottom) = lay_out(id, "edit");
+    assert(imgui::dock_node_exists(id) && imgui::dock_node_exists(left));
+    imgui::dock_space_over_viewport(id, imgui::DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE);
+    for title in ["Outliner###edit.outliner", "Inspector###edit.inspector", "Issues###edit.issues", "History###edit.history", "Floating"].iter() {
+        pane(*title);
+    }
+    imgui::render();
+    // docking takes effect from the next frame
+    docking_frame();
+    imgui::dock_space_over_viewport(id, imgui::DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE);
+    let outliner = pane("Outliner###edit.outliner");
+    let inspector = pane("Inspector###edit.inspector");
+    let issues = pane("Issues###edit.issues");
+    let history = pane("History###edit.history");
+    let floating = pane("Floating");
+    imgui::render();
+    assert_eq(outliner, (true, left));
+    assert_eq(inspector, (true, right));
+    // two in one node are its tabs
+    assert_eq(issues, (true, bottom));
+    assert_eq(history, (true, bottom));
+    assert(!floating.0);
+    // the view is what is left in the middle
+    let (at, size) = imgui::dock_central_rect(id).unwrap();
+    assert(at.x > 160.0 && at.x < 180.0 && at.y < 1.0);
+    assert(size.x > 550.0 && size.x < 620.0 && size.y > 470.0 && size.y < 500.0);
+    context.destroy();
+}
+
+#[test]
+fn a_dock_arrangement_is_kept_in_the_settings() {
+    let context = docking_context();
+    docking_frame();
+    let id = imgui::get_id("editor");
+    let (left, _, _) = lay_out(id, "edit");
+    imgui::dock_space_over_viewport(id, 0);
+    pane("Outliner###edit.outliner");
+    imgui::render();
+    docking_frame();
+    imgui::dock_space_over_viewport(id, 0);
+    pane("Outliner###edit.outliner");
+    imgui::render();
+    let ini = imgui::save_ini_settings_to_memory();
+    assert(ini.as_str().contains("[Docking][Data]"));
+    assert(ini.as_str().contains("DockSpace"));
+    context.destroy();
+
+    // a new context reads it back: the dock space exists, the pane goes where it was
+    let again = docking_context();
+    imgui::load_ini_settings_from_memory(ini.as_str());
+    docking_frame();
+    let id = imgui::get_id("editor");
+    assert(imgui::dock_node_exists(id));
+    imgui::dock_space_over_viewport(id, 0);
+    pane("Outliner###edit.outliner");
+    imgui::render();
+    docking_frame();
+    imgui::dock_space_over_viewport(id, 0);
+    let outliner = pane("Outliner###edit.outliner");
+    imgui::render();
+    assert_eq(outliner, (true, left));
+    again.destroy();
+}
+
+#[test]
+fn dock_workspaces_keep_the_hidden_ones_alive() {
+    let context = docking_context();
+    let mut spaces = imgui::Workspaces::new(["edit", "locations"].as_slice());
+    assert_eq(spaces.len(), 2);
+    assert_eq(spaces.name(1), "locations");
+    let mut laid: Vec<u32> = Vec::new();
+    let mut edit_left: u32 = 0;
+    let mut places_left: u32 = 0;
+    // edit for two frames, locations for two, edit again for two
+    for f in 0..6 {
+        if f == 2 {
+            spaces.show(1);
+        } else if f == 4 {
+            spaces.show(0);
+        }
+        docking_frame();
+        match spaces.needs_layout() {
+            Some(id) => {
+                laid.push(id);
+                let (left, _, _) = lay_out(id, spaces.name(spaces.shown()));
+                if spaces.shown() == 0 {
+                    edit_left = left;
+                } else {
+                    places_left = left;
+                }
+            }
+            None => {}
+        }
+        let shown = spaces.submit();
+        assert_eq(shown, spaces.id(spaces.shown()));
+        let prefix = spaces.name(spaces.shown());
+        let outliner = pane(format("Outliner###{}.outliner", prefix).as_str());
+        imgui::render();
+        if f == 1 {
+            assert_eq(outliner, (true, edit_left));
+        } else if f == 3 {
+            assert_eq(outliner, (true, places_left));
+        } else if f == 5 {
+            // edit's arrangement outlived two frames unseen
+            assert_eq(outliner, (true, edit_left));
+        }
+    }
+    // each laid out once
+    assert_eq(laid.len(), 2);
+    // a reset lays it out again
+    spaces.reset(0);
+    docking_frame();
+    assert(spaces.needs_layout().is_some());
+    imgui::render();
+    context.destroy();
+}

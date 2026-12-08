@@ -1,0 +1,276 @@
+// The light a room keeps: places in rows through a box of the scene, at each the light
+// that arrives from every side, looked for by drawing the scene from the place.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{Baker, Camera, DrawList, EnvironmentFilter, FrameGraph, IrradianceVolume, Lighting, Material, Mesh, Probe, SceneSettings, View, ViewId, Viewport};
+
+// a room of eight units each way around the origin with a place every four: eight places
+fn lit_room() -> IrradianceVolume {
+    IrradianceVolume::room(Vec3::ZERO, Vec3::new(8.0, 8.0, 8.0), 4.0)
+}
+
+// A wall on the room's right side (+X) that faces in and shines red, half as bright as can
+// be shown; and with `far` a white wall on the left side that faces it and shines by
+// nothing.
+fn shining_wall(list: &mut DrawList, stage: &Stage, wall: &Mesh, white: &Material, far: bool) {
+    list.clear();
+    list.draw(wall, &dim(stage, 1.0, 0.0, 0.0), Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0)) * Mat4::from_rotation_y(-f32::PI * 0.5));
+    if far {
+        list.draw(wall, white, Mat4::from_translation(Vec3::new(-4.0, 0.0, 0.0)) * Mat4::from_rotation_y(f32::PI * 0.5));
+    }
+}
+
+// a white plate of one unit in the middle of the room that faces right, where the red
+// wall is, or left
+fn plate_facing(list: &mut DrawList, small: &Mesh, white: &Material, right: bool) {
+    list.draw(small, white, Mat4::from_rotation_y(if right { f32::PI * 0.5 } else { -f32::PI * 0.5 }));
+}
+
+// a camera a unit off the middle of the room, to the right or the left, that looks at the
+// middle: the wall on its side is behind it
+fn from_the_side(right: bool) -> View {
+    let x = if right { 1.0f32 } else { -1.0 };
+    Camera::orthographic(2.0).looking_at(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+// one frame of the main view under `lighting`, without a sky
+fn kept_picture(stage: &mut Stage, graph: &mut FrameGraph, view: &View, lighting: &Lighting, list: &DrawList) -> Vec<u8> {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, view, lighting, list, &settings);
+    stage.gpu.submit(encoder);
+    stage.gpu.read_texture(&scene.color, 0, 0).unwrap()
+}
+
+// looks for the light at every place of the scene's first volume, once
+fn looked_for(stage: &mut Stage, filter: &EnvironmentFilter, list: &DrawList) {
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let places = stage.renderer.irradiance()[0].places();
+    stage.renderer.bake_irradiance(&stage.gpu, filter, 0, 0, places, &Lighting::dark(), list);
+}
+
+#[test]
+fn a_volume_has_its_places_in_the_middle_of_its_parts() {
+    let room = lit_room();
+    assert_eq((room.across, room.high, room.deep, room.places()), (2, 2, 2, 8));
+    assert_eq((room.place(0), room.place(1)), (Vec3::new(-2.0, -2.0, -2.0), Vec3::new(2.0, -2.0, -2.0)));
+    assert_eq((room.place(2), room.place(4), room.place(7)), (Vec3::new(-2.0, 2.0, -2.0), Vec3::new(-2.0, -2.0, 2.0), Vec3::new(2.0, 2.0, 2.0)));
+    // parts no bigger than asked for, and one at least
+    let hall = IrradianceVolume::room(Vec3::new(0.0, 2.5, 0.0), Vec3::new(24.0, 5.0, 12.0), 2.0);
+    assert_eq((hall.across, hall.high, hall.deep), (12, 3, 6));
+    let first = hall.place(0);
+    assert_eq((first.x, first.z), (-11.0, -5.0));
+    assert((first.y - (2.5 - 5.0 / 3.0)).abs() < 0.0001);
+    let flat = IrradianceVolume::room(Vec3::ZERO, Vec3::new(1.0, 0.0, 1000.0), 2.0);
+    assert_eq((flat.across, flat.high, flat.deep), (1, 1, 64));
+    // all of it in the box and on its sides, less and less beyond them
+    assert_eq((room.weight_at(Vec3::ZERO), room.weight_at(Vec3::new(4.0, 0.0, 0.0)), room.weight_at(Vec3::new(0.0, -4.5, 0.0)), room.weight_at(Vec3::new(0.0, 0.0, 6.0))), (1.0, 1.0, 0.5, 0.0));
+    assert_eq(room.with_fade(4.0).weight_at(Vec3::new(0.0, 0.0, 6.0)), 0.5);
+}
+
+#[test]
+fn a_volume_keeps_the_light_of_a_wall_that_shines() {
+    let mut stage = stage(Format::Rgba8);
+    let filter = filter_of(&mut stage);
+    let (wall, small, white) = (plate(&stage, 8.0), plate(&stage, 1.0), chalk(&stage));
+    let dark = Lighting::dark();
+    let mut graph = FrameGraph::new();
+    let mut walls = DrawList::new();
+    shining_wall(&mut walls, &stage, &wall, &white, false);
+    let mut list = DrawList::new();
+    shining_wall(&mut list, &stage, &wall, &white, false);
+    plate_facing(&mut list, &small, &white, true);
+    // a wall that shines is no lamp: with no light the plate that faces it is black
+    let texels = kept_picture(&mut stage, &mut graph, &from_the_side(true), &dark, &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    let passes = graph.passes().len();
+
+    stage.renderer.set_irradiance(&stage.gpu, [lit_room()].as_slice());
+    if !stage.gpu.tier().at_least(Tier::High) {
+        // volumes are the High tier's
+        assert_eq(stage.renderer.irradiance().len(), 0);
+        stage.renderer.begin(&stage.gpu, 0.0);
+        stage.renderer.bake_irradiance(&stage.gpu, &filter, 0, 0, 8, &dark, &walls);
+        let texels = kept_picture(&mut stage, &mut graph, &from_the_side(true), &dark, &list);
+        assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+        assert(stage.renderer.irradiance_bytes(&stage.gpu).unwrap().len() == 0);
+        assert(clean(&mut stage));
+        return;
+    }
+    // a volume holds no light until it is looked for
+    assert_eq(stage.renderer.irradiance().len(), 1);
+    let texels = kept_picture(&mut stage, &mut graph, &from_the_side(true), &dark, &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+
+    // looked for, the plate that faces the wall is red of it: a wall as wide as it is far
+    // twice over gives a surface that faces it 0.55 of its light, here between the places
+    // nearer the wall and those further from it
+    looked_for(&mut stage, &filter, &walls);
+    let texels = kept_picture(&mut stage, &mut graph, &from_the_side(true), &dark, &list);
+    let facing = at(texels.as_slice(), 32, 32);
+    println("facing the wall: {} {} {}", facing.0, facing.1, facing.2);
+    assert(facing.0 > 40 && facing.0 < 110 && facing.1 < 4 && facing.2 < 4);
+    // looking for it is no part of the frame's passes
+    assert_eq(graph.passes().len(), passes);
+    // and the plate that faces away has next to none of it
+    shining_wall(&mut list, &stage, &wall, &white, false);
+    plate_facing(&mut list, &small, &white, false);
+    let texels = kept_picture(&mut stage, &mut graph, &from_the_side(false), &dark, &list);
+    let away = at(texels.as_slice(), 32, 32);
+    println("facing away: {} {} {}", away.0, away.1, away.2);
+    assert((away.0 as u32) * 5 < facing.0 as u32);
+
+    // a white wall on the other side is lit by the red one, and the second time the
+    // places are looked from they see it lit: the plate that faces it has its light
+    shining_wall(&mut walls, &stage, &wall, &white, true);
+    shining_wall(&mut list, &stage, &wall, &white, true);
+    plate_facing(&mut list, &small, &white, false);
+    stage.renderer.set_irradiance(&stage.gpu, [lit_room()].as_slice());
+    looked_for(&mut stage, &filter, &walls);
+    let once = at(kept_picture(&mut stage, &mut graph, &from_the_side(false), &dark, &list).as_slice(), 32, 32);
+    looked_for(&mut stage, &filter, &walls);
+    let twice = at(kept_picture(&mut stage, &mut graph, &from_the_side(false), &dark, &list).as_slice(), 32, 32);
+    println("facing the white wall: {} after once, {} after twice", once.0, twice.0);
+    assert(twice.0 > once.0 + 5 && twice.1 < 4);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_light_a_volume_keeps_is_written_and_read_again() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        // the bytes are read all the same, and the scene has no volumes
+        return;
+    }
+    let filter = filter_of(&mut stage);
+    let (wall, small, white) = (plate(&stage, 8.0), plate(&stage, 1.0), chalk(&stage));
+    let dark = Lighting::dark();
+    let mut graph = FrameGraph::new();
+    let mut walls = DrawList::new();
+    shining_wall(&mut walls, &stage, &wall, &white, false);
+    let mut list = DrawList::new();
+    shining_wall(&mut list, &stage, &wall, &white, false);
+    plate_facing(&mut list, &small, &white, true);
+    assert_eq(stage.renderer.irradiance_bytes(&stage.gpu).unwrap().len(), 0);
+    stage.renderer.set_irradiance(&stage.gpu, [lit_room().with_fade(2.0)].as_slice());
+    looked_for(&mut stage, &filter, &walls);
+    let lit = at(kept_picture(&mut stage, &mut graph, &from_the_side(true), &dark, &list).as_slice(), 32, 32);
+    assert(lit.0 > 40);
+    // a name, a version, a count; a volume's numbers; then four half floats for each of
+    // three colours at each of eight places
+    let bytes = stage.renderer.irradiance_bytes(&stage.gpu).unwrap();
+    assert_eq(bytes.len(), 12 + 44 + 8 * 3 * 8);
+
+    // without the volume the plate is black again, and with what was written it is lit
+    // as it was
+    let none: Vec<IrradianceVolume> = Vec::new();
+    stage.renderer.set_irradiance(&stage.gpu, none.as_slice());
+    assert_eq(stage.renderer.irradiance().len(), 0);
+    assert_eq(at(kept_picture(&mut stage, &mut graph, &from_the_side(true), &dark, &list).as_slice(), 32, 32), (0, 0, 0));
+    stage.renderer.set_irradiance_from(&stage.gpu, bytes.as_slice()).unwrap();
+    let read = stage.renderer.irradiance();
+    assert_eq((read.len(), read[0].across, read[0].high, read[0].deep, read[0].fade, read[0].half), (1, 2, 2, 2, 2.0, Vec3::new(4.0, 4.0, 4.0)));
+    let again = at(kept_picture(&mut stage, &mut graph, &from_the_side(true), &dark, &list).as_slice(), 32, 32);
+    assert(close(again, lit));
+
+    // what is something else, and what is cut short
+    assert(stage.renderer.set_irradiance_from(&stage.gpu, "P6 8 2 255 and more".bytes()).is_err());
+    assert(stage.renderer.set_irradiance_from(&stage.gpu, bytes.as_slice().split_at(40).0).is_err());
+    assert(stage.renderer.set_irradiance_from(&stage.gpu, bytes.as_slice().split_at(bytes.len() - 8).0).is_err());
+    assert_eq(stage.renderer.irradiance().len(), 1);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_volume_stands_in_for_the_light_from_all_around() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (small, white) = (plate(&stage, 1.0), chalk(&stage));
+    let mut graph = FrameGraph::new();
+    let mut list = DrawList::new();
+    plate_facing(&mut list, &small, &white, true);
+    // light that is the same from every side lights the plate
+    let mut even = Lighting::dark();
+    even.ambient = Vec3::new(0.5, 0.5, 0.5);
+    let open = at(kept_picture(&mut stage, &mut graph, &from_the_side(true), &even, &list).as_slice(), 32, 32);
+    assert(open.0 > 90);
+    // in a volume that holds no light it has none but the little it mirrors: the volume
+    // knows better what a surface gathers
+    stage.renderer.set_irradiance(&stage.gpu, [lit_room()].as_slice());
+    let held = at(kept_picture(&mut stage, &mut graph, &from_the_side(true), &even, &list).as_slice(), 32, 32);
+    assert(held.0 < 6 && held.1 < 6 && held.2 < 6);
+    // half of it half a unit beyond a volume that gives way over one, and all of it
+    // further off
+    let aside = IrradianceVolume::room(Vec3::new(0.0, 0.0, 4.5), Vec3::new(8.0, 8.0, 8.0), 4.0);
+    stage.renderer.set_irradiance(&stage.gpu, [aside].as_slice());
+    let half = at(kept_picture(&mut stage, &mut graph, &from_the_side(true), &even, &list).as_slice(), 32, 32);
+    println("open {}, half beyond {}", open.0, half.0);
+    assert((half.0 as i32 - open.0 as i32 / 2).abs() < 12);
+    stage.renderer.set_irradiance(&stage.gpu, [IrradianceVolume { center: Vec3::new(0.0, 0.0, 6.0), ..aside }].as_slice());
+    assert(close(at(kept_picture(&mut stage, &mut graph, &from_the_side(true), &even, &list).as_slice(), 32, 32), open));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_baker_goes_through_the_volumes_and_the_probes_a_step_at_a_time() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        // with nothing to look for a baker is done at its first step
+        let filter = filter_of(&mut stage);
+        let mut baker = Baker::new(2);
+        stage.renderer.begin(&stage.gpu, 0.0);
+        assert(baker.step(&mut stage.renderer, &stage.gpu, &filter, &Lighting::dark(), &DrawList::new(), 4) && baker.is_done());
+        assert(clean(&mut stage));
+        return;
+    }
+    let filter = filter_of(&mut stage);
+    let (wall, small, white) = (plate(&stage, 8.0), plate(&stage, 1.0), chalk(&stage));
+    let dark = Lighting::dark();
+    let mut graph = FrameGraph::new();
+    let mut walls = DrawList::new();
+    shining_wall(&mut walls, &stage, &wall, &white, true);
+    let mut list = DrawList::new();
+    shining_wall(&mut list, &stage, &wall, &white, true);
+    plate_facing(&mut list, &small, &white, false);
+    // what looking from every place twice gives
+    stage.renderer.set_irradiance(&stage.gpu, [lit_room()].as_slice());
+    looked_for(&mut stage, &filter, &walls);
+    looked_for(&mut stage, &filter, &walls);
+    let twice = at(kept_picture(&mut stage, &mut graph, &from_the_side(false), &dark, &list).as_slice(), 32, 32);
+
+    // the same by a baker, three places a step: eight places twice over are six steps,
+    // and the probe drawn twice two more
+    stage.renderer.set_irradiance(&stage.gpu, [lit_room()].as_slice());
+    stage.renderer.set_probes(&stage.gpu, [Probe::room(Vec3::ZERO, Vec3::new(8.0, 8.0, 8.0))].as_slice(), 32);
+    let mut baker = Baker::new(2);
+    assert(!baker.is_done() && baker.progress(&stage.renderer) == 0.0);
+    let (mut steps, mut before) = (0, 0.0f32);
+    loop {
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let done = baker.step(&mut stage.renderer, &stage.gpu, &filter, &dark, &walls, 3);
+        steps += 1;
+        let part = baker.progress(&stage.renderer);
+        assert(part > before && part <= 1.0);
+        before = part;
+        if steps == 6 {
+            assert(!stage.renderer.probe_drawn(0));
+        }
+        if done || steps > 20 {
+            break;
+        }
+    }
+    assert_eq((steps, baker.is_done(), baker.progress(&stage.renderer)), (8, true, 1.0));
+    assert(stage.renderer.probe_drawn(0));
+    let baked = at(kept_picture(&mut stage, &mut graph, &from_the_side(false), &dark, &list).as_slice(), 32, 32);
+    println("looked for twice {}, baked {}", twice.0, baked.0);
+    assert(close(baked, twice));
+    // and a step more does nothing
+    stage.renderer.begin(&stage.gpu, 0.0);
+    assert(baker.step(&mut stage.renderer, &stage.gpu, &filter, &dark, &walls, 3));
+    assert(clean(&mut stage));
+}

@@ -1,0 +1,365 @@
+//! What the High tier keeps on the GPU of the lists a frame draws: every instance once, in
+//! a storage buffer, whichever views and passes show it, and beside it what the frame
+//! before had, for what compares the two.
+
+use core::replace;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferDesc, BufferKind, Gpu, LayoutEntry};
+
+// the size in bytes of the shader's InstanceRecord: three rows of a matrix, a tint, four
+// numbers for the material, four whole numbers of the renderer's own, and four more of
+// which the first is the place of its material in the table of them (bindless)
+const RECORD_SIZE: u64 = 112;
+// the size of a bone, a matrix
+const BONE_SIZE: u64 = 64;
+// what a record has where it has nothing to point at
+const NO_PLACE: u32 = 0xffffffff;
+// the size of a vector of the morph targets' deltas
+const MORPH_VECTOR: u64 = 16;
+
+// where a list's instances and bones are among the frame's
+#[copy]
+struct ListPlace {
+    // which buffer of records, and the place in it of the list's first instance
+    records: usize,
+    first: u32,
+    count: usize,
+    // which buffer of bones: the records know where their own start in it
+    bones: usize,
+    bone_count: usize,
+}
+
+// where an instance with a key was in a frame: its record, the first bone of its skin and
+// how many bones that had
+#[copy]
+struct KeptPlace {
+    record: u32,
+    bone: u32,
+    bones: u32,
+}
+
+// room for `count` things of `stride` bytes after those the last of `buffers` holds, in a
+// new and bigger buffer when it is full: which buffer, and the place of the first
+fn room_in(gpu: &Gpu, label: str, buffers: &mut Vec<Buffer>, used: &mut u64, count: u64, stride: u64) -> (usize, u64) {
+    let last = buffers.len() - 1;
+    if (*used + count) * stride > buffers[last].size() {
+        let size = (count * stride).max(buffers[last].size() * 2);
+        buffers.push(gpu.buffer(label, BufferKind::Storage, size));
+        *used = 0;
+    }
+    let first = *used;
+    *used += count;
+    (buffers.len() - 1, first)
+}
+
+// one buffer of the size of them all in place of the several a frame that outgrew the
+// first ended with: whether it was so
+fn one_of(gpu: &Gpu, label: str, buffers: &mut Vec<Buffer>) -> bool {
+    if buffers.len() < 2 {
+        return false;
+    }
+    let mut size = 0u64;
+    for buffer in buffers.iter() {
+        size += buffer.size();
+    }
+    buffers.clear();
+    buffers.push(gpu.buffer(label, BufferKind::Storage, size));
+    true
+}
+
+// the instances and bones of one frame: more than one buffer of either only in a frame
+// that outgrew the first
+struct Side {
+    records: Vec<Buffer>,
+    bones: Vec<Buffer>,
+}
+
+fn side(gpu: &Gpu) -> Side {
+    let (mut records, mut bones): (Vec<Buffer>, Vec<Buffer>) = (Vec::new(), Vec::new());
+    records.push(gpu.buffer("instances", BufferKind::Storage, 1024 * RECORD_SIZE));
+    bones.push(gpu.buffer("bones", BufferKind::Storage, 512 * BONE_SIZE));
+    Side { records, bones }
+}
+
+// A frame's instances, the order each pass draws them in, and the bones of its skins.
+struct Stored {
+    layout: BindLayout,
+    // two that take turns: the one a frame writes, and the one the frame before wrote,
+    // which this frame reads as where things were
+    sides: Vec<Side>,
+    now: usize,
+    records_used: u64,
+    bones_used: u64,
+    // for each pass, the places among the records of what it draws, in the order drawn: a
+    // draw call's first instance is where its own start here
+    visible: Vec<Buffer>,
+    visible_used: u64,
+    // where each list is, by its stamp
+    lists: Map<u64, ListPlace>,
+    // where the instances that have keys are this frame, and were the frame before
+    kept_now: Map<u64, KeptPlace>,
+    kept_before: Map<u64, KeptPlace>,
+    // a group for each three of buffers something is drawn from
+    groups: Vec<BindGroup>,
+    group_places: Map<u64, usize>,
+    // how far each vertex of every morphed mesh drawn so far moves with each target, in vectors
+    // of four from where each mesh's start, by the mesh's id: sent once, when first drawn
+    morphs: Buffer,
+    morphs_used: u64,
+    morph_places: Map<u64, u32>,
+}
+
+impl Stored {
+    fn new(gpu: &Gpu) -> Stored {
+        let layout = gpu.bind_layout(
+            "draws",
+            [
+                LayoutEntry::storage(0, gpu::VERTEX, true),
+                LayoutEntry::storage(1, gpu::VERTEX, true),
+                LayoutEntry::storage(2, gpu::VERTEX, true),
+                LayoutEntry::storage(3, gpu::VERTEX, true),
+                LayoutEntry::storage(4, gpu::VERTEX, true),
+                LayoutEntry::storage(5, gpu::VERTEX, true),
+            ].as_slice(),
+        );
+        let mut sides: Vec<Side> = Vec::new();
+        sides.push(side(gpu));
+        sides.push(side(gpu));
+        let mut visible: Vec<Buffer> = Vec::new();
+        visible.push(gpu.buffer("visible instances", BufferKind::Storage, 1024 * 4));
+        Stored { layout, sides, now: 0, records_used: 0, bones_used: 0, visible, visible_used: 0, lists: Map::new(), kept_now: Map::new(), kept_before: Map::new(), groups: Vec::new(), group_places: Map::new(), morphs: gpu.buffer_of(&BufferDesc::storage("morph targets", 16 * MORPH_VECTOR)), morphs_used: 0, morph_places: Map::new() }
+    }
+
+    // a new frame: what the one before wrote is where things were
+    fn begin(&mut self, gpu: &Gpu) {
+        // a frame that outgrew its buffers is not looked back at: a place in it does not
+        // say which buffer
+        let before = self.now;
+        let whole = self.sides[before].records.len() == 1 && self.sides[before].bones.len() == 1;
+        let kept = replace(&mut self.kept_now, Map::new());
+        self.kept_before = if whole { kept } else { Map::new() };
+        self.now = 1 - before;
+        let now = self.now;
+        let grown = [one_of(gpu, "instances", &mut self.sides[now].records), one_of(gpu, "bones", &mut self.sides[now].bones), one_of(gpu, "visible instances", &mut self.visible)];
+        if grown[0] || grown[1] || grown[2] {
+            // the groups were of the buffers that are gone
+            self.groups.clear();
+            self.group_places.clear();
+        }
+        self.records_used = 0;
+        self.visible_used = 0;
+        self.bones_used = 0;
+        self.lists.clear();
+    }
+
+    // where `list` is among the frame's instances, sent when first asked for in a frame:
+    // every view and pass that draws the list reads the same records. `tables` is the place
+    // of each item's material in the table of them, where it has one
+    fn place(&mut self, gpu: &Gpu, list: &DrawList, tables: [u32]) -> ListPlace {
+        match self.lists.get(&list.stamp) {
+            Some(place) => {
+                // a list that was added to since is sent again, whole
+                if place.count == list.instances.len() && place.bone_count == list.bones.len() {
+                    return *place;
+                }
+            }
+            None => {}
+        }
+        let now = self.now;
+        // the bones first: a record says where its skin's start
+        // and after them what moves each morphed draw: a matrix's room that says where its
+        // mesh's targets are among `morphs`, how many it has and of how many vertices, then
+        // its weights, sixteen to a matrix's room
+        let mut moved: Vec<u32> = Vec::new();
+        let mut moved_at: Vec<u32> = Vec::new();
+        moved_at.resize(list.morphs.len(), NO_PLACE);
+        for item in list.items.iter() {
+            if item.morph < 0 {
+                continue;
+            }
+            let mesh = &list.meshes[item.mesh];
+            let first = match self.morph_place(gpu, mesh) {
+                Some(first) => first,
+                None => continue,
+            };
+            let run = list.morphs[item.morph as usize];
+            moved_at[item.morph as usize] = (moved.len() / 16) as u32;
+            let targets = mesh.morph_targets;
+            moved.extend_from_slice([first, targets, mesh.vertex_count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_slice());
+            for t in 0..((targets as usize + 15) / 16 * 16) {
+                moved.push(if t < run.count { list.morph_weights[run.first + t].to_bits() } else { 0 });
+            }
+        }
+        let mut bones = self.sides[now].bones.len() - 1;
+        let mut first_bone = 0u64;
+        let rooms = list.bones.len() + moved.len() / 16;
+        if rooms > 0 {
+            let (buffer, first) = room_in(gpu, "bones", &mut self.sides[now].bones, &mut self.bones_used, rooms as u64, BONE_SIZE);
+            if list.bones.len() > 0 {
+                gpu.write_buffer(&self.sides[now].bones[buffer], first * BONE_SIZE, gpu::bytes_of(list.bones.as_slice()));
+            }
+            if moved.len() > 0 {
+                gpu.write_buffer(&self.sides[now].bones[buffer], (first + list.bones.len() as u64) * BONE_SIZE, gpu::bytes_of(moved.as_slice()));
+            }
+            bones = buffer;
+            first_bone = first;
+        }
+        // the place among the bones of what moves each instance
+        let mut morphs: Vec<u32> = Vec::new();
+        morphs.resize(list.instances.len(), NO_PLACE);
+        for item in list.items.iter() {
+            if item.morph >= 0 && moved_at[item.morph as usize] != NO_PLACE {
+                for instance in item.first..item.first + item.count {
+                    morphs[instance] = (first_bone + list.bones.len() as u64) as u32 + moved_at[item.morph as usize];
+                }
+            }
+        }
+        // the first bone of each instance's skin, and how many it has
+        let mut skins: Vec<u32> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        skins.resize(list.instances.len(), NO_PLACE);
+        counts.resize(list.instances.len(), 0);
+        for item in list.items.iter() {
+            if item.skin >= 0 {
+                let run = list.skins[item.skin as usize];
+                for instance in item.first..item.first + item.count {
+                    skins[instance] = (first_bone + run.first as u64) as u32;
+                    counts[instance] = run.count as u32;
+                }
+            }
+        }
+        // the place of each instance's material in the table of them
+        let mut materials: Vec<u32> = Vec::new();
+        materials.resize(list.instances.len(), 0);
+        if tables.len() == list.items.len() {
+            for i in 0..list.items.len() {
+                let item = list.items[i];
+                for instance in item.first..item.first + item.count {
+                    materials[instance] = tables[i];
+                }
+            }
+        }
+        let mut records = self.sides[now].records.len() - 1;
+        let mut first = 0u64;
+        if list.instances.len() > 0 {
+            let (buffer, start) = room_in(gpu, "instances", &mut self.sides[now].records, &mut self.records_used, list.instances.len() as u64, RECORD_SIZE);
+            records = buffer;
+            first = start;
+        }
+        let mut words: Vec<u32> = Vec::with_capacity(list.instances.len() * 28);
+        for index in 0..list.instances.len() {
+            let instance = list.instances[index];
+            let (m, tint, custom) = (instance.world, instance.tint, instance.custom);
+            let numbers = [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y, m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z, tint.x, tint.y, tint.z, tint.w, custom.x, custom.y, custom.z, custom.w];
+            for number in numbers.iter() {
+                words.push(number.to_bits());
+            }
+            // where it was a frame ago, and where its bones were: known of an instance
+            // with a key that was drawn then
+            let (mut record_before, mut bone_before) = (NO_PLACE, NO_PLACE);
+            if instance.key != 0 {
+                match self.kept_before.get(&instance.key) {
+                    Some(kept) => {
+                        record_before = kept.record;
+                        if skins[index] != NO_PLACE && kept.bone != NO_PLACE && kept.bones == counts[index] {
+                            bone_before = kept.bone;
+                        }
+                    }
+                    None => {}
+                }
+                self.kept_now.insert(instance.key, KeptPlace { record: (first + index as u64) as u32, bone: skins[index], bones: counts[index] });
+            }
+            words.extend_from_slice([record_before, skins[index], bone_before, morphs[index]].as_slice());
+            words.extend_from_slice([materials[index], 0, 0, 0].as_slice());
+        }
+        if list.instances.len() > 0 {
+            gpu.write_buffer(&self.sides[now].records[records], first * RECORD_SIZE, gpu::bytes_of(words.as_slice()));
+        }
+        let place = ListPlace { records, first: first as u32, count: list.instances.len(), bones, bone_count: list.bones.len() };
+        self.lists.insert(list.stamp, place);
+        place
+    }
+
+    // where the deltas of `mesh`'s morph targets are among `morphs`, in vectors of four:
+    // copied there when first asked for, from the mesh's own buffer, in an encoder of its
+    // own that goes to the GPU before the frame's
+    fn morph_place(&mut self, gpu: &Gpu, mesh: &Mesh) -> Option<u32> {
+        let source = match &mesh.morph {
+            Some(source) => source,
+            None => return None,
+        };
+        match self.morph_places.get(&mesh.id()) {
+            Some(place) => return Some(*place),
+            None => {}
+        }
+        let size = source.size();
+        let encoder = gpu.encoder("morph targets");
+        if self.morphs_used + size > self.morphs.size() {
+            let grown = gpu.buffer_of(&BufferDesc::storage("morph targets", (self.morphs.size() * 2).max(self.morphs_used + size)));
+            if self.morphs_used > 0 {
+                encoder.copy_buffer(&self.morphs, 0, &grown, 0, self.morphs_used);
+            }
+            self.morphs = grown;
+            // groups made from here on read the new buffer; those made before stay as they
+            // are for the draws that have them
+            self.group_places.clear();
+        }
+        encoder.copy_buffer(source, 0, &self.morphs, self.morphs_used, size);
+        gpu.submit(encoder);
+        let place = (self.morphs_used / MORPH_VECTOR) as u32;
+        self.morphs_used += size;
+        self.morph_places.insert(mesh.id(), place);
+        Some(place)
+    }
+
+    // sends what a pass draws, the places of its instances among the records in the order
+    // they are drawn: which buffer, and the place in it of the first
+    fn order(&mut self, gpu: &Gpu, places: [u32]) -> (usize, u32) {
+        let (buffer, first) = room_in(gpu, "visible instances", &mut self.visible, &mut self.visible_used, places.len() as u64, 4);
+        gpu.write_buffer(&self.visible[buffer], first * 4, gpu::bytes_of(places));
+        (buffer, first as u32)
+    }
+
+    // room among the visible places for `count` that the GPU writes itself ([Culler]):
+    // which buffer, and the place in it of the first
+    fn reserve(&mut self, gpu: &Gpu, count: u64) -> (usize, u32) {
+        let (buffer, first) = room_in(gpu, "visible instances", &mut self.visible, &mut self.visible_used, count.max(1), 4);
+        (buffer, first as u32)
+    }
+
+    // the buffer of this frame's records that `place` names
+    fn records_of(&self, place: usize) -> Buffer {
+        self.sides[self.now].records[place].clone()
+    }
+
+    // the buffer of visible places that `place` names
+    fn visible_of(&self, place: usize) -> Buffer {
+        self.visible[place].clone()
+    }
+
+    // the group that reads these three buffers and, as where things were, the first of
+    // the frame before's: made when first drawn from
+    fn group(&mut self, gpu: &Gpu, records: usize, visible: usize, bones: usize) -> usize {
+        let key = (self.now as u64) << 60 | (records as u64) << 40 | (visible as u64) << 20 | bones as u64;
+        match self.group_places.get(&key) {
+            Some(place) => return *place,
+            None => {}
+        }
+        let (now, before) = (&self.sides[self.now], &self.sides[1 - self.now]);
+        let group = gpu.bind_group(
+            "draws",
+            &self.layout,
+            [
+                Bind::storage(0, &now.records[records]),
+                Bind::storage(1, &self.visible[visible]),
+                Bind::storage(2, &now.bones[bones]),
+                Bind::storage(3, &before.records[0]),
+                Bind::storage(4, &before.bones[0]),
+                Bind::storage(5, &self.morphs),
+            ].as_slice(),
+        );
+        self.groups.push(group);
+        self.group_places.insert(key, self.groups.len() - 1);
+        self.groups.len() - 1
+    }
+}

@@ -146,3 +146,8 @@ fn generated_types() {
 fn generated_libraries() {
     check_generated("gen-deps-test", Kind::Deps { files: 2, groups: 2 });
 }
+
+#[test]
+fn generated_game() {
+    check_generated("gen-game-test", Kind::Layered { packages: 3, files: 2, groups: 2 });
+}

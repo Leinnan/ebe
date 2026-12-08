@@ -1,0 +1,120 @@
+//! The frame's clock and the fixed-rate clock of the simulation.
+
+/// The clock of frames: how long the last frame took and how long the game has run, both
+/// scaled by `scale` and stopped while `paused`.
+#[copy]
+#[reflect]
+pub struct Time {
+    /// Seconds of game time the last frame stood for: 0 while paused.
+    pub delta: f32,
+    /// Seconds of game time since the start.
+    pub elapsed: f64,
+    /// Seconds the last frame really took, whatever the scale and the pause.
+    pub real_delta: f32,
+    /// Seconds really passed since the start.
+    pub real_elapsed: f64,
+    /// Frames counted, paused ones included.
+    pub frame: u64,
+    /// How fast game time goes: 1 is real time, 0.5 slow motion.
+    pub scale: f32,
+    /// Whether game time stands still.
+    pub paused: bool,
+    /// The longest a frame may stand for, so that a pause in the debugger or a slow load
+    /// does not throw the game far ahead: a quarter of a second unless set.
+    pub max_delta: f32,
+}
+
+impl Time {
+    /// A clock at 0, in real time.
+    pub fn new() -> Time {
+        Time { delta: 0.0, elapsed: 0.0, real_delta: 0.0, real_elapsed: 0.0, frame: 0, scale: 1.0, paused: false, max_delta: 0.25 }
+    }
+
+    /// Moves the clock on by a frame that really took `dt` seconds.
+    pub fn update(&mut self, dt: f32) {
+        let dt = dt.max(0.0);
+        self.real_delta = dt;
+        self.real_elapsed += dt as f64;
+        self.frame += 1;
+        self.delta = if self.paused { 0.0 } else { dt.min(self.max_delta) * self.scale };
+        self.elapsed += self.delta as f64;
+    }
+}
+
+impl Default for Time {
+    fn default() -> Time {
+        Time::new()
+    }
+}
+
+/// Runs the simulation at a fixed rate: each frame [FixedStep::advance] says how many ticks
+/// to run, and [FixedStep::alpha] how far the time left over is to the next tick, to draw
+/// between the last two ticks. The ticks of a frame are at most `max_steps`; time beyond
+/// them is dropped, so a slow machine runs the game slower instead of falling ever further
+/// behind.
+#[copy]
+#[reflect]
+pub struct FixedStep {
+    /// Seconds of game time a tick stands for.
+    pub step: f32,
+    /// The most ticks one frame runs.
+    pub max_steps: u32,
+    accumulator: f32,
+    ticks: u64,
+}
+
+impl FixedStep {
+    /// `hz` ticks a second, at most 8 a frame.
+    pub fn new(hz: f32) -> FixedStep {
+        FixedStep { step: 1.0 / hz, max_steps: 8, accumulator: 0.0, ticks: 0 }
+    }
+
+    /// How many ticks a second it runs.
+    pub fn hz(&self) -> f32 {
+        1.0 / self.step
+    }
+
+    /// Adds a frame of `dt` seconds of game time and gives how many ticks to run now.
+    pub fn advance(&mut self, dt: f32) -> u32 {
+        self.accumulator += dt.max(0.0);
+        let mut n = 0u32;
+        while self.accumulator >= self.step && n < self.max_steps {
+            self.accumulator -= self.step;
+            n += 1;
+        }
+        if n == self.max_steps && self.accumulator >= self.step {
+            // behind by more than a frame can make up: drop the rest
+            self.accumulator = 0.0;
+        }
+        self.ticks += n as u64;
+        n
+    }
+
+    /// How far the time left over is to the next tick, from 0 to 1: the `t` to draw an
+    /// [Interpolated] value with.
+    pub fn alpha(&self) -> f32 {
+        (self.accumulator / self.step).clamp(0.0, 1.0)
+    }
+
+    /// The ticks run since the start.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// The game time of the ticks run, in seconds.
+    pub fn elapsed(&self) -> f64 {
+        self.ticks as f64 * self.step as f64
+    }
+
+    /// Forgets the time left over, as after loading a level, so the next frame starts on a
+    /// tick.
+    pub fn reset(&mut self) {
+        self.accumulator = 0.0;
+    }
+}
+
+impl Default for FixedStep {
+    fn default() -> FixedStep {
+        FixedStep::new(64.0)
+    }
+}

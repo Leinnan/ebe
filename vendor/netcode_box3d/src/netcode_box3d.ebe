@@ -1,0 +1,59 @@
+//! Box3D bodies over `netcode`, for a server that simulates the world and clients that
+//! predict their own bodies and show the rest as the server had them a moment ago.
+//!
+//! - [write_state] and [read_state] put a `box3d::BodyState` in 17 to 29 bytes: the
+//!   position whole, the rotation in 4 bytes, the velocities quantized as a [StateFormat]
+//!   says.
+//! - On the server, a [Replicator] names bodies by [NetId] and writes snapshots of them,
+//!   split to fit datagrams.
+//! - On a client, a [Mirror] reads them: bodies it [Role::Interpolated] are placed where the
+//!   server had them a moment ago, blended between snapshots; for bodies it
+//!   [Role::Predicted] it hands over the server's states for a [Rewinder].
+//! - A [Rewinder] keeps the states of the client's simulated bodies tick by tick, and when
+//!   the server disagrees puts them back to that tick, so the game can step the world
+//!   again with the inputs since.
+//! - A [CorrectionBlend] hides the jump a rollback makes: what is drawn slides to the
+//!   corrected place over a fraction of a second, or snaps when it is far.
+//!
+//! ```
+//! # use box3d::{BodyDef, Vec3, World, WorldDef};
+//! # use netcode::{CodecError, FixedTicks, InputSender, NetInput, Reader, Writer};
+//! # #[copy]
+//! # struct Steer { turn: i8 }
+//! # impl NetInput for Steer {
+//! #     fn write(&self, w: &mut Writer) { w.write_i8(self.turn); }
+//! #     fn read(r: &mut Reader) -> Result<Steer, CodecError> { Ok(Steer { turn: r.read_i8()? }) }
+//! # }
+//! # fn apply_inputs(input: Option<Steer>) {}
+//! # let server = World::new(&WorldDef::new()).unwrap();
+//! # let world = World::new(&WorldDef::new()).unwrap();
+//! # let mut replicator = Replicator::new(StateFormat::DEFAULT);
+//! # let id = replicator.add(server.create_body(&BodyDef::dynamic(Vec3::new(0.0, 1.0, 0.0))));
+//! # let sled = world.create_body(&BodyDef::dynamic(Vec3::new(0.0, 1.0, 0.0)));
+//! # let mut mirror = Mirror::new(StateFormat::DEFAULT, 1.0 / 64.0, 0.05);
+//! # mirror.add(id, sled, Role::Predicted);
+//! # let mut rewinder = Rewinder::new(Tolerance::DEFAULT);
+//! # rewinder.track(sled);
+//! # let mut blend = CorrectionBlend::new();
+//! # let ticks = FixedTicks::new(64.0);
+//! # let sender: InputSender<Steer> = InputSender::new(2, 6);
+//! # let step: f32 = 1.0 / 64.0;
+//! # let now = 0.0;
+//! # let messages = replicator.snapshots(0, [].as_slice(), 1200);
+//! # let mut reader = Reader::new(messages[0].as_slice());
+//! // the client, for each snapshot
+//! let snapshot = mirror.read_snapshot(&mut reader, now)?;
+//! blend.before_rollback(rewinder.bodies());
+//! if let Some(from) = rewinder.confirm(snapshot.tick, snapshot.predicted.as_slice()) {
+//!     let mut tick = from + 1;
+//!     while tick < ticks.tick() {
+//!         apply_inputs(sender.get(tick));
+//!         world.step(step, 4);
+//!         rewinder.record(tick);
+//!         tick += 1;
+//!     }
+//! }
+//! blend.after_rollback();
+//! # server.destroy();
+//! # world.destroy();
+//! ```

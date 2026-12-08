@@ -1,0 +1,223 @@
+use core::dealloc;
+use wgpu::sys;
+
+/// A block of the device's memory: vertices, indices, uniforms, or what a copy reads and
+/// writes. Made by [Device::create_buffer].
+pub struct Buffer {
+    raw: *sys::WGPUBufferImpl,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuBufferRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Buffer {
+    fn clone(&self) -> Buffer {
+        unchecked {
+            sys::wgpuBufferAddRef(self.raw);
+        }
+        Buffer { raw: self.raw }
+    }
+}
+
+/// What [Device::create_buffer] is to make.
+pub struct BufferDescriptor {
+    /// A name for the buffer in the library's messages.
+    pub label: str,
+    /// Its size in bytes. A buffer mapped at creation has a multiple of 4.
+    pub size: u64,
+    /// What it will be used for: a sum of `wgpu::BUFFER_USAGE_..`.
+    pub usage: u64,
+    /// Start mapped, so that [Buffer::mapped_range_mut] can fill it before [Buffer::unmap],
+    /// whatever its usage.
+    pub mapped_at_creation: bool,
+}
+
+impl BufferDescriptor {
+    /// A buffer of this size for these uses.
+    pub fn new(size: u64, usage: u64) -> BufferDescriptor {
+        BufferDescriptor { label: "", size, usage, mapped_at_creation: false }
+    }
+}
+
+impl Device {
+    /// Makes a buffer. Its bytes start as zeros.
+    pub fn create_buffer(&self, descriptor: &BufferDescriptor) -> Buffer {
+        let raw = sys::WGPUBufferDescriptor {
+            label: view(descriptor.label),
+            usage: descriptor.usage,
+            size: descriptor.size,
+            mappedAtCreation: flag(descriptor.mapped_at_creation),
+            ..sys::WGPUBufferDescriptor::init()
+        };
+        Buffer { raw: unchecked { sys::wgpuDeviceCreateBuffer(self.raw, &raw as *sys::WGPUBufferDescriptor) } }
+    }
+
+    /// Makes a buffer that holds these bytes: `device.create_buffer_init("vertices",
+    /// wgpu::BUFFER_USAGE_VERTEX, wgpu::bytes_of(vertices.as_slice()))`. Its size is theirs,
+    /// rounded up to a multiple of 4.
+    pub fn create_buffer_init(&self, label: str, usage: u64, contents: [u8]) -> Buffer {
+        let size = (contents.len() as u64 + 3) / 4 * 4;
+        let buffer = self.create_buffer(&BufferDescriptor { label, size, usage, mapped_at_creation: true });
+        if size > 0 {
+            unchecked {
+                let to = sys::wgpuBufferGetMappedRange(buffer.raw, 0, size as usize);
+                if !to.is_null() {
+                    memcpy(to, contents.ptr(), contents.len());
+                }
+            }
+        }
+        buffer.unmap();
+        buffer
+    }
+}
+
+fn on_mapped(status: i32, message: sys::WGPUStringView, at: *u8, _other: *u8) {
+    answered(at, status, 0, null::<u8>(), message);
+}
+
+/// What became of a mapping: nothing or the error.
+fn mapped(answer: Pending) -> Result<(), Error> {
+    let Pending { done: _, status, kind: _, handle: _, message } = answer;
+    if status == MapAsyncStatus::Success as i32 {
+        Ok(())
+    } else if message.is_empty() {
+        Err(Error::Map(String::from("the buffer was not mapped")))
+    } else {
+        Err(Error::Map(message))
+    }
+}
+
+impl Buffer {
+    /// The buffer's size in bytes.
+    pub fn size(&self) -> u64 {
+        unchecked { sys::wgpuBufferGetSize(self.raw) }
+    }
+
+    /// What the buffer was made for: a sum of `wgpu::BUFFER_USAGE_..`.
+    pub fn usage(&self) -> u64 {
+        unchecked { sys::wgpuBufferGetUsage(self.raw) }
+    }
+
+    /// Maps a part of the buffer into the program's memory and waits until it is there:
+    /// `MAP_MODE_READ` for a buffer of `BUFFER_USAGE_MAP_READ`, `MAP_MODE_WRITE` for one of
+    /// `BUFFER_USAGE_MAP_WRITE`. The device first runs what was submitted, so this reads
+    /// what a copy before it wrote. `offset` is a multiple of 8 and `size` of 4. Then
+    /// [Buffer::mapped_range] gives the bytes, and [Buffer::unmap] returns them to the
+    /// device.
+    pub fn map(&self, device: &Device, mode: u64, offset: u64, size: u64) -> Result<(), Error> {
+        let at = self.ask(mode, offset, size);
+        match settle(at, device.raw) {
+            None => Err(Error::Timeout(String::from("the mapping of a buffer was not answered"))),
+            Some(answer) => mapped(answer),
+        }
+    }
+
+    /// Asks for a part of the buffer to be mapped, as [Buffer::map] does, without waiting:
+    /// the [MapRequest] says when it is there. A program that must not stall (a screenshot,
+    /// a timer read each frame) asks in one frame and looks in the next ones, after
+    /// [Device::poll].
+    pub fn map_async(&self, mode: u64, offset: u64, size: u64) -> MapRequest {
+        MapRequest { at: self.ask(mode, offset, size) }
+    }
+
+    fn ask(&self, mode: u64, offset: u64, size: u64) -> *Pending {
+        let at = pending();
+        let asked = sys::WGPUBufferMapCallbackInfo {
+            mode: CallbackMode::AllowSpontaneous as i32,
+            callback: on_mapped,
+            userdata1: at as *u8,
+            ..sys::WGPUBufferMapCallbackInfo::init()
+        };
+        unchecked {
+            sys::wgpuBufferMapAsync(self.raw, mode, offset as usize, size as usize, asked);
+        }
+        at
+    }
+
+    /// The bytes of a mapped part, to read. They are the device's until [Buffer::unmap]:
+    /// copy what is to be kept. Empty when the part is not mapped.
+    pub fn mapped_range(&self, offset: u64, size: u64) -> [u8] {
+        unchecked {
+            let at = sys::wgpuBufferGetConstMappedRange(self.raw, offset as usize, size as usize);
+            if at.is_null() {
+                return [].as_slice();
+            }
+            slice_from_raw(at, size as usize)
+        }
+    }
+
+    /// The bytes of a part mapped for writing, or of a buffer mapped at creation, to fill.
+    /// Empty when the part is not mapped.
+    pub fn mapped_range_mut(&self, offset: u64, size: u64) -> [mut u8] {
+        unchecked {
+            let at = sys::wgpuBufferGetMappedRange(self.raw, offset as usize, size as usize);
+            if at.is_null() {
+                return slice_from_raw_mut(at, 0);
+            }
+            slice_from_raw_mut(at, size as usize)
+        }
+    }
+
+    /// Gives the mapped bytes back to the device. What [Buffer::mapped_range] returned must
+    /// not be used after.
+    pub fn unmap(&self) {
+        unchecked {
+            sys::wgpuBufferUnmap(self.raw);
+        }
+    }
+
+    /// Frees the buffer's memory now instead of when the last holder is dropped.
+    pub fn destroy(&self) {
+        unchecked {
+            sys::wgpuBufferDestroy(self.raw);
+        }
+    }
+
+    /// The buffer of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUBufferImpl {
+        self.raw
+    }
+}
+
+/// A mapping asked for with [Buffer::map_async]: says when the buffer is mapped.
+pub struct MapRequest {
+    at: *Pending,
+}
+
+impl Drop for MapRequest {
+    fn drop(&mut self) {
+        unchecked {
+            // an answer that has not come keeps its room: the callback will still write to it
+            if (*self.at).done {
+                let _answer = self.at.read();
+                dealloc(self.at);
+            }
+        }
+    }
+}
+
+impl MapRequest {
+    /// Whether the answer has come. On the desktop it comes in [Device::poll].
+    pub fn is_done(&self) -> bool {
+        unchecked { (*self.at).done }
+    }
+
+    /// `None` while the answer has not come; then whether the buffer is mapped.
+    pub fn result(&self) -> Option<Result<(), Error>> {
+        unchecked {
+            if !(*self.at).done {
+                return None;
+            }
+            if (*self.at).status == MapAsyncStatus::Success as i32 {
+                Some(Ok(()))
+            } else {
+                Some(Err(Error::Map((*self.at).message.clone())))
+            }
+        }
+    }
+}

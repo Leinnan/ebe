@@ -1,0 +1,226 @@
+const READ: i32 = 0;
+const WRITE: i32 = 1;
+const WITH: i32 = 2;
+const WITHOUT: i32 = 3;
+const MAX_TERMS: usize = 32;
+
+/// A query term binds a registered component or filters by a marker.
+#[copy]
+pub struct Term {
+    owner: u64,
+    id: u64,
+    kind: i32,
+    data_type: u64,
+}
+
+impl<T> Component<T> {
+    /// Match and read the component.
+    pub fn read(self) -> Term {
+        Term { owner: self.owner, id: self.id, kind: READ, data_type: type_id::<T>() }
+    }
+
+    /// Match and write the component.
+    pub fn write(self) -> Term {
+        Term { owner: self.owner, id: self.id, kind: WRITE, data_type: type_id::<T>() }
+    }
+
+    /// Require the component without giving the callback a view.
+    pub fn with(self) -> Term {
+        Term { owner: self.owner, id: self.id, kind: WITH, data_type: 0 }
+    }
+
+    /// Exclude entities with the component.
+    pub fn without(self) -> Term {
+        Term { owner: self.owner, id: self.id, kind: WITHOUT, data_type: 0 }
+    }
+}
+
+impl Tag {
+    /// Match entities with this marker.
+    pub fn with(self) -> Term {
+        Term { owner: self.owner, id: self.id, kind: WITH, data_type: 0 }
+    }
+
+    /// Match entities without this marker.
+    pub fn without(self) -> Term {
+        Term { owner: self.owner, id: self.id, kind: WITHOUT, data_type: 0 }
+    }
+}
+
+/// How a query finds matching tables.
+#[copy]
+pub enum Cache {
+    Cached,
+    Uncached,
+}
+
+/// A reusable query owned by the world that created it.
+#[copy]
+pub struct Query {
+    owner: u64,
+    id: u64,
+}
+
+struct QueryState {
+    native: *u8,
+    terms: Vec<Term>,
+}
+
+struct NativeTerms {
+    ids: [u64; MAX_TERMS],
+    modes: [i32; MAX_TERMS],
+}
+
+impl World {
+    fn native_terms(&self, terms: [Term]) -> Result<NativeTerms, Error> {
+        self.idle()?;
+        if terms.len() == 0 || terms.len() > MAX_TERMS {
+            return Err(Error::InvalidQuery);
+        }
+        let mut native = NativeTerms { ids: [0; MAX_TERMS], modes: [0; MAX_TERMS] };
+        let mut positive = false;
+        for i in 0..terms.len() {
+            let term = terms[i];
+            self.owns(term.owner)?;
+            for j in 0..i {
+                if terms[j].id == term.id {
+                    return Err(Error::InvalidQuery);
+                }
+            }
+            positive = positive || term.kind != WITHOUT;
+            native.ids[i] = term.id;
+            native.modes[i] = term.kind;
+        }
+        if positive { Ok(native) } else { Err(Error::InvalidQuery) }
+    }
+
+    /// Create a reusable query. Terms must be distinct and include at least one match term.
+    pub fn query(&mut self, terms: [Term], cache: Cache) -> Result<Query, Error> {
+        let native_terms = self.native_terms(terms)?;
+        let native = unchecked {
+            ebe_flecs_query(self.native, native_terms.ids.as_slice().ptr(), native_terms.modes.as_slice().ptr(), terms.len() as i32, cache == Cache::Cached)
+        };
+        if unchecked { native.is_null() } {
+            return Err(Error::NativeFailure);
+        }
+        let id = self.next_query;
+        self.next_query += 1;
+        self.queries.insert(id, QueryState { native, terms: terms.to_vec() });
+        Ok(Query { owner: self.owner, id })
+    }
+
+    /// Release a query before the world closes. Copies of the handle become invalid.
+    pub fn remove_query(&mut self, query: Query) -> Result<(), Error> {
+        self.idle()?;
+        self.owns(query.owner)?;
+        let state = match self.queries.remove(&query.id) {
+            Some(state) => state,
+            None => return Err(Error::UnknownQuery),
+        };
+        unchecked {
+            ecs_query_fini(state.native);
+        }
+        Ok(())
+    }
+
+    /// Visit each matching native batch. Finish using its views before the callback
+    /// returns. World access is suspended while a batch callback runs.
+    pub fn for_each_batch(&mut self, query: Query, visit: |&Batch| -> ()) -> Result<(), Error> {
+        self.idle()?;
+        self.owns(query.owner)?;
+        let state = match self.queries.get(&query.id) {
+            Some(state) => state,
+            None => return Err(Error::UnknownQuery),
+        };
+        let mut context = QueryContext { owner: self.owner, terms: state.terms.as_slice(), visit };
+        let native = state.native;
+        self.busy = true;
+        unchecked {
+            ebe_flecs_each(self.native, native, visit_query, &mut context as *QueryContext as *u8);
+        }
+        self.busy = false;
+        Ok(())
+    }
+
+    /// Visit every matched row, passing its entity and its index within the current batch.
+    pub fn for_each_row(&mut self, query: Query, visit: |Entity, &Batch, usize| -> ()) -> Result<(), Error> {
+        self.for_each_batch(query, |batch| {
+            for i in 0..batch.len() {
+                visit(batch.entity(i), batch, i);
+            }
+        })
+    }
+
+    /// Count all the rows in a query.
+    pub fn count(&mut self, query: Query) -> Result<usize, Error> {
+        let mut count = 0usize;
+        let total = &mut count;
+        self.for_each_batch(query, |batch| {
+            *total += batch.len();
+        })?;
+        Ok(count)
+    }
+}
+
+/// One contiguous batch in a query or system callback.
+pub struct Batch {
+    owner: u64,
+    terms: [Term],
+    entities: *u64,
+    columns: [*u8; MAX_TERMS],
+    len: usize,
+}
+
+impl Batch {
+    fn new(iter: *u8, owner: u64, terms: [Term]) -> Batch {
+        let mut entities = null::<u64>();
+        let mut columns = [null::<u8>(); MAX_TERMS];
+        let len = unchecked { ebe_flecs_batch(iter, &mut entities as **u64, columns.as_mut_slice().ptr()) as usize };
+        Batch { owner, terms, entities, columns, len }
+    }
+
+    /// The number of rows assigned to this callback.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The entity in row i.
+    pub fn entity(&self, i: usize) -> Entity {
+        assert(i < self.len, "Flecs batch row out of bounds");
+        Entity { owner: self.owner, id: unchecked { self.entities.add(i).read() } }
+    }
+
+    /// A shared view of a read or write term, indexed by position in the term list.
+    /// The view must stay inside this callback and may not alias a mutable view.
+    pub unchecked fn read<T>(&self, column: usize) -> [T] {
+        let term = self.terms[column];
+        assert(term.kind == READ || term.kind == WRITE, "Flecs term has no data");
+        assert(term.data_type == type_id::<T>(), "Flecs column type does not match");
+        let ptr = self.columns[column] as *T;
+        assert(!ptr.is_null(), "Flecs column is absent");
+        slice_from_raw(ptr, self.len)
+    }
+
+    /// A mutable view of a write term, indexed by position in the term list.
+    /// The view must stay inside this callback and must be the column's only live view.
+    pub unchecked fn write<T>(&self, column: usize) -> [mut T] {
+        let term = self.terms[column];
+        assert(term.kind == WRITE, "Flecs term is read-only");
+        assert(term.data_type == type_id::<T>(), "Flecs column type does not match");
+        let ptr = self.columns[column] as *T;
+        assert(!ptr.is_null(), "Flecs column is absent");
+        slice_from_raw_mut(ptr, self.len)
+    }
+}
+
+struct QueryContext {
+    owner: u64,
+    terms: [Term],
+    visit: |&Batch| -> (),
+}
+
+fn visit_query(iter: *u8, ctx: *u8) {
+    let context = unchecked { &*(ctx as *QueryContext) };
+    let batch = Batch::new(iter, context.owner, context.terms);
+    (context.visit)(&batch);
+}

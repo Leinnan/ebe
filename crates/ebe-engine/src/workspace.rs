@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ebe_cache::{Cache, FileRecord, FileStamp};
+use ebe_sema::scope::EXAMPLES;
 use ebe_sema::ty::FileId;
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
@@ -22,12 +23,19 @@ pub struct Manifest {
     /// Packages this one imports, by import name.
     #[serde(default)]
     pub dependencies: BTreeMap<String, Dependency>,
+    /// `[dev-dependencies]`: packages only the examples, the tests (`_test.ebe`) and the doc
+    /// tests of this package import, by import name. One may depend back on this package.
+    #[serde(default, rename = "dev-dependencies")]
+    pub dev_dependencies: BTreeMap<String, Dependency>,
     #[serde(default)]
     pub native: Option<Native>,
     /// Programs the project builds besides (or in place of) the one of its root package,
     /// by executable name.
     #[serde(default)]
     pub bin: BTreeMap<String, Bin>,
+    /// `[example.<name>]`: settings of the example programs under `examples/`, by name.
+    #[serde(default)]
+    pub example: BTreeMap<String, Example>,
     /// What the programs are called and look like to the systems they run on.
     #[serde(default)]
     pub metadata: Option<crate::metadata::MetadataLayer>,
@@ -35,6 +43,17 @@ pub struct Manifest {
     /// functions in a shared library.
     #[serde(default)]
     pub lib: Option<Lib>,
+    /// `[features]`: optional parts of the package, by name, each with the features it turns
+    /// on as well (`"other"`, or `"dependency/feature"` for one of a dependency). `default`
+    /// lists those that are on unless the build says otherwise.
+    #[serde(default)]
+    pub features: BTreeMap<String, Vec<String>>,
+    /// `[profile.<name>]`: how the builds of each profile are made (see [crate::profile]).
+    #[serde(default)]
+    pub profile: BTreeMap<String, crate::profile::ProfileTable>,
+    /// `[inspect.rules]`: architectural boundary and complexity rules checked by `ebe inspect check`.
+    #[serde(default)]
+    pub inspect: Option<crate::inspect::InspectConfig>,
 }
 
 /// `[lib]`: what kind of library the project makes, and its name.
@@ -66,6 +85,33 @@ pub struct Bin {
     /// What this program is called and looks like, over `[metadata]`.
     #[serde(default)]
     pub metadata: Option<crate::metadata::MetadataLayer>,
+}
+
+/// `[example.<name>]`: settings of the example `examples/<name>.ebe` or `examples/<name>/`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Example {
+    /// The package inside the example's directory whose `main` the program starts at, as
+    /// `mcp-counter/bridge` or `mcp-counter::bridge`, the first part being the example's
+    /// directory; the example's own top package when not given.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// What this example is called and looks like, over `[metadata]`.
+    #[serde(default)]
+    pub metadata: Option<crate::metadata::MetadataLayer>,
+    /// What the example's program links with besides the package's own `[native]`, as
+    /// `[example.<name>.native.emscripten] link_args = [..]`.
+    #[serde(default)]
+    pub native: Option<Native>,
+}
+
+impl Example {
+    /// The package, relative to `examples/`, with `/`; `""` when not given.
+    pub fn package_path(&self) -> String {
+        let written = self.package.as_deref().unwrap_or_default().trim();
+        let written = written.strip_prefix("examples/").unwrap_or(written);
+        written.replace("::", "/").trim_matches('/').to_string()
+    }
 }
 
 /// A program of the project: its executable name and its package (`""` for the root one).
@@ -100,6 +146,12 @@ impl crate::metadata::MetadataSource for Manifest {
     fn all_bin_metadata(&self) -> Vec<(&str, &crate::metadata::MetadataLayer)> {
         self.bin.iter().filter_map(|(k, b)| b.metadata.as_ref().map(|m| (k.as_str(), m))).collect()
     }
+    fn example_metadata(&self, example: &str) -> Option<&crate::metadata::MetadataLayer> {
+        self.example.get(example).and_then(|e| e.metadata.as_ref())
+    }
+    fn all_example_metadata(&self) -> Vec<(&str, &crate::metadata::MetadataLayer)> {
+        self.example.iter().filter_map(|(k, e)| e.metadata.as_ref().map(|m| (k.as_str(), m))).collect()
+    }
 }
 
 impl Manifest {
@@ -129,7 +181,8 @@ pub struct PackageSection {
 
 /// `name = { path = "../somewhere" }`, relative to the manifest that declares it, or
 /// `name = { git = "https://..", tag = "v1" }` (or `branch`, or `rev`; the default branch
-/// when none is given), with `dir` for a package that is not at the top of its repository.
+/// when none is given), with `dir` for a package that is not at the top of its repository,
+/// or `name = { vendor = true }` for one of the packages that come with the compiler.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dependency {
@@ -145,6 +198,66 @@ pub struct Dependency {
     pub rev: Option<String>,
     #[serde(default)]
     pub dir: Option<PathBuf>,
+    /// The package of this name among those that come with the compiler (see
+    /// [`crate::vendor`]).
+    #[serde(default)]
+    pub vendor: bool,
+    /// Features of the dependency to turn on.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// `false` leaves the dependency's `default` features off, unless another package that
+    /// depends on it turns them on.
+    #[serde(default = "yes", rename = "default-features")]
+    pub default_features: bool,
+    /// `true` leaves the dependency out of a build unless a feature that is on names it
+    /// (`dep:name`, or `name/feature`).
+    #[serde(default)]
+    pub optional: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Which features a build turns on, as `--features` and `--no-default-features` say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct FeatureSelection {
+    /// `name` for one of the project's own, `dependency/name` for one of a dependency's.
+    pub features: Vec<String>,
+    /// Leave the project's `default` features off.
+    pub no_default: bool,
+}
+
+impl FeatureSelection {
+    /// Whether the build asks for nothing but the defaults.
+    pub fn is_default(&self) -> bool {
+        self.features.is_empty() && !self.no_default
+    }
+}
+
+static SELECTION: std::sync::OnceLock<FeatureSelection> = std::sync::OnceLock::new();
+
+/// Turn on these features for every build of this process. Only the first call counts, and
+/// it must come before the workspace is loaded.
+pub fn select_features(selection: FeatureSelection) -> Result<(), String> {
+    let now = SELECTION.get_or_init(|| selection.clone());
+    if *now == selection { Ok(()) } else { Err("this process already builds with other features".to_string()) }
+}
+
+/// The features this process builds with.
+pub fn selected_features() -> FeatureSelection {
+    SELECTION.get().cloned().unwrap_or_default()
+}
+
+/// Add the active feature selection to a generated path when it differs from the defaults.
+pub fn feature_directory(dir: PathBuf) -> PathBuf {
+    let selection = selected_features();
+    if selection.is_default() {
+        return dir;
+    }
+    let mut fp = ebe_cache::Fingerprint::new("feature selection v1");
+    fp.str(&selection.features.join(",")).str(if selection.no_default { "no-default" } else { "default" });
+    dir.join(format!("features-{}", &ebe_cache::hex(&fp.finish())[..12]))
 }
 
 /// Where a dependency comes from.
@@ -152,16 +265,26 @@ pub struct Dependency {
 pub enum Source {
     Path(PathBuf),
     Git { url: String, reference: crate::deps::GitRef, dir: PathBuf },
+    /// The vendor package with the dependency's name.
+    Vendor,
 }
 
 impl Dependency {
     /// Where the dependency comes from, or what is wrong with how it says so.
     pub fn source(&self) -> Result<Source, String> {
-        use crate::deps::GitRef;
         let refs = [&self.branch, &self.tag, &self.rev].iter().filter(|r| r.is_some()).count();
+        if self.vendor {
+            if self.path.is_some() || self.git.is_some() {
+                return Err("a `vendor = true` dependency comes with the compiler, without a `path` or `git`".to_string());
+            }
+            if refs > 0 || self.dir.is_some() {
+                return Err("`branch`, `tag`, `rev` and `dir` are for a `git` dependency".to_string());
+            }
+            return Ok(Source::Vendor);
+        }
         match (&self.path, &self.git) {
             (Some(_), Some(_)) => Err("a dependency comes from a `path` or from `git`, not both".to_string()),
-            (None, None) => Err("a dependency needs a `path` or a `git` address".to_string()),
+            (None, None) => Err("a dependency needs a `path`, a `git` address or `vendor = true`".to_string()),
             (Some(path), None) => {
                 if refs > 0 || self.dir.is_some() {
                     return Err("`branch`, `tag`, `rev` and `dir` are for a `git` dependency".to_string());
@@ -169,22 +292,9 @@ impl Dependency {
                 Ok(Source::Path(path.clone()))
             }
             (None, Some(url)) => {
-                if refs > 1 {
-                    return Err("a git dependency takes one of `branch`, `tag` and `rev`".to_string());
-                }
-                let reference = if let Some(b) = &self.branch {
-                    GitRef::Branch(b.clone())
-                } else if let Some(t) = &self.tag {
-                    GitRef::Tag(t.clone())
-                } else if let Some(r) = &self.rev {
-                    GitRef::Rev(r.clone())
-                } else {
-                    GitRef::Default
-                };
+                let reference = crate::deps::GitRef::select(self.branch.as_deref(), self.tag.as_deref(), self.rev.as_deref())?;
                 let dir = self.dir.clone().unwrap_or_default();
-                if dir.is_absolute() || dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-                    return Err("`dir` names a directory inside the repository".to_string());
-                }
+                crate::deps::validate_git_dir(&dir)?;
                 Ok(Source::Git { url: url.clone(), reference, dir })
             }
         }
@@ -192,9 +302,10 @@ impl Dependency {
 }
 
 /// The `[native]` section: C sources built and linked with the package. `[native.macos]`,
-/// `[native.linux]` and `[native.windows]` add to it on that host, `[native.desktop]` on all
-/// three, and `[native.emscripten]` in a build for the browser (`--target wasm32-emscripten`),
-/// which takes neither the desktop nor the host's section.
+/// `[native.linux]`, `[native.windows]`, `[native.ios]` and `[native.android]` add to it in
+/// a build for that system, `[native.desktop]` for the first three, `[native.apple]` for
+/// macOS and iOS, and `[native.emscripten]` in a build for the browser
+/// (`--target wasm32-emscripten`), which takes none of the others.
 pub use ebe_cache::{file_stamp, stamp_metadata};
 pub use ebe_native::Native;
 
@@ -205,6 +316,16 @@ pub struct ResolvedDep {
     /// Canonical directory that holds the dependency's `ebe.toml`.
     pub root: PathBuf,
     pub manifest: Manifest,
+}
+
+/// A dev-dependency of the project, found but not part of a build yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevDep {
+    pub name: String,
+    /// Canonical directory that holds the dependency's `ebe.toml`.
+    pub root: PathBuf,
+    /// The dev-dependency is the project itself: its import name is the root package.
+    pub is_project: bool,
 }
 
 type Stamp = Option<FileStamp>;
@@ -219,16 +340,34 @@ pub struct Workspace {
     pub manifest: Manifest,
     /// Every dependency, direct or transitive, by import name.
     pub deps: BTreeMap<String, ResolvedDep>,
+    /// The project's `[dev-dependencies]`, by import name, where they were found. Those that
+    /// are other packages are in `deps` too, with what they depend on.
+    pub dev_deps: BTreeMap<String, DevDep>,
+    /// The dependencies that depend on the project back (through a dev-dependency, such as
+    /// imgui_sdl3 for imgui): they name the project's packages by its name.
+    pub names_project: BTreeSet<String>,
+    /// The project this one is a copy of, which its manifests may point at as the project
+    /// itself: `ebe test --doc` builds a project's examples in `.ebe/doctest`.
+    copy_of: Option<PathBuf>,
     /// Problems found while resolving, each with the manifest it belongs to.
     pub errors: Vec<(PathBuf, String)>,
     stamps: Vec<(PathBuf, Stamp)>,
     /// Where the core library's sources are written out: one copy for each compiler build,
     /// in its directory under `.ebe/builds`.
     pub core: PathBuf,
+    /// The features of the project (under `""`) and of each dependency that has any: those
+    /// declared and those turned on.
+    pub features: BTreeMap<String, ebe_sema::cfg::Features>,
+    /// Where `vendor = true` dependencies were looked for, once one asked.
+    pub vendor: Option<Result<crate::vendor::VendorRoot, String>>,
 }
 
 /// Names a dependency cannot have: they are roots of logical paths.
-const RESERVED: &[&str] = &["core", "src"];
+const RESERVED: &[&str] = &["core", "src", "examples"];
+
+fn is_feature_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
 
 fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
@@ -236,18 +375,282 @@ fn is_identifier(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Check that the features named by the feature-driven `[native]` tables, in `[native]` or
+/// in any of its target sections, are declared in the same manifest.
+fn check_native_feature_config(
+    native: &Option<Native>, manifest: &Manifest, path: &Path, errors: &mut Vec<(PathBuf, String)>,
+) {
+    fn visit(native: &Native, manifest: &Manifest, path: &Path, errors: &mut Vec<(PathBuf, String)>) {
+        for (what, table) in [
+            ("defines", &native.feature_defines),
+            ("off defines", &native.feature_defines_off),
+            ("frameworks", &native.feature_frameworks),
+        ] {
+            for feature in table.keys() {
+                if !manifest.features.contains_key(feature) {
+                    errors.push((
+                        path.to_path_buf(),
+                        format!("`[native]` adds {what} for feature `{feature}`, but `[features]` does not declare it"),
+                    ));
+                }
+            }
+        }
+        for section in [
+            &native.macos,
+            &native.linux,
+            &native.windows,
+            &native.desktop,
+            &native.emscripten,
+            &native.apple,
+            &native.ios,
+            &native.android,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(section, manifest, path, errors);
+        }
+    }
+    if let Some(native) = native {
+        visit(native, manifest, path, errors);
+    }
+}
+
 impl Workspace {
+    /// The environment variables the packages say their native builds read (`[native.cargo]
+    /// env`), each once.
+    pub fn declared_env(&self) -> Vec<String> {
+        let natives = std::iter::once(&self.manifest.native).chain(self.deps.values().map(|dep| &dep.manifest.native));
+        let names: BTreeSet<&String> = natives.flatten().filter_map(|native| native.cargo.as_ref()).flat_map(|cargo| &cargo.env).collect();
+        names.into_iter().cloned().collect()
+    }
+
     /// Read the project's manifest and resolve its dependencies. Fails only when the
     /// project's own manifest cannot be read; dependency problems are collected in `errors`.
     pub fn load(root: &Path) -> Result<Workspace, String> {
+        Workspace::load_with(root, None)
+    }
+
+    /// [`Workspace::load`], with where the vendor packages are given when `vendor` is set.
+    fn load_with(root: &Path, vendor: Option<Result<crate::vendor::VendorRoot, String>>) -> Result<Workspace, String> {
         let manifest_path = root.join(MANIFEST);
         let stamps = vec![(manifest_path.clone(), stamp(&manifest_path))];
         let manifest = read_manifest(root)?;
         let core = root.join(".ebe").join("core");
-        let mut ws = Workspace { manifest, deps: BTreeMap::new(), errors: Vec::new(), stamps, core };
+        let mut ws = Workspace {
+            manifest,
+            deps: BTreeMap::new(),
+            dev_deps: BTreeMap::new(),
+            names_project: BTreeSet::new(),
+            copy_of: None,
+            errors: Vec::new(),
+            stamps,
+            core,
+            features: BTreeMap::new(),
+            vendor,
+        };
         let manifest = ws.manifest.clone();
-        ws.visit(root, root, &manifest, &mut Vec::new());
+        // dependencies are told apart by canonical directory, the project's too
+        let project = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if project.ends_with(Path::new(".ebe").join("doctest")) {
+            ws.copy_of = project.parent().and_then(Path::parent).map(Path::to_path_buf);
+        }
+        ws.visit(&project, root, &manifest, &mut Vec::new(), false);
+        ws.find_dev_deps(&project, root, &manifest);
+        ws.resolve_features(root, &selected_features());
+        for problem in crate::profile::problems(&ws.manifest, ws.deps.keys().map(String::as_str)) {
+            ws.errors.push((manifest_path.clone(), problem));
+        }
         Ok(ws)
+    }
+
+    /// The features of the package that owns a file: `""` for the project, a dependency's
+    /// name, or `core`, which has none.
+    pub fn features_of(&self, owner: &str) -> &ebe_sema::cfg::Features {
+        self.features.get(owner).unwrap_or_else(|| ebe_sema::cfg::Features::none())
+    }
+
+    /// Work out which features are on: the project's defaults unless `selection` leaves them
+    /// off, what it asks for, what each feature turns on in turn, and what the manifests ask
+    /// of their dependencies. Problems are reported on the manifest they are in.
+    fn resolve_features(&mut self, root: &Path, selection: &FeatureSelection) {
+        let manifest_of = |ws: &Workspace, owner: &str| -> Option<(Manifest, PathBuf)> {
+            if owner.is_empty() {
+                Some((ws.manifest.clone(), root.join(MANIFEST)))
+            } else {
+                ws.deps.get(owner).map(|d| (d.manifest.clone(), d.root.join(MANIFEST)))
+            }
+        };
+        let mut errors: Vec<(PathBuf, String)> = Vec::new();
+        let mut enabled: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // (owner, feature, who asked)
+        let mut work: Vec<(String, String, PathBuf)> = Vec::new();
+        // the packages the build is made of: the project, and what it reaches through
+        // dependencies that are not optional or that a feature turned on
+        let mut reached: BTreeSet<String> = BTreeSet::new();
+        let mut reach: Vec<String> = vec![String::new()];
+        let project_manifest = root.join(MANIFEST);
+        if !selection.no_default {
+            work.push((String::new(), "default".to_string(), project_manifest.clone()));
+        }
+        // the dev-dependencies join too, for the examples and tests, with what they ask for
+        for (name, spec) in &self.manifest.dev_dependencies {
+            if self.dev_deps.get(name).is_some_and(|d| !d.is_project) {
+                reach.push(name.clone());
+                if spec.default_features {
+                    work.push((name.clone(), "default".to_string(), project_manifest.clone()));
+                }
+                for f in &spec.features {
+                    work.push((name.clone(), f.clone(), project_manifest.clone()));
+                }
+            }
+        }
+        // a dependency that depends on the project back names it by the project's name
+        let project_name = self.manifest.package.name.clone();
+        let names_project = self.names_project.clone();
+        let owner_of = |by: &str, dep: &str| -> String {
+            if dep == project_name && names_project.contains(by) { String::new() } else { dep.to_string() }
+        };
+        for asked in &selection.features {
+            match asked.split_once('/') {
+                Some((dep, name)) => {
+                    // as in a manifest, a feature of an optional dependency turns it on
+                    if self.manifest.dependencies.get(dep).is_some_and(|spec| spec.optional) {
+                        reach.push(dep.to_string());
+                    }
+                    work.push((dep.to_string(), name.to_string(), project_manifest.clone()))
+                }
+                None => work.push((String::new(), asked.clone(), project_manifest.clone())),
+            }
+        }
+        let owners: Vec<String> = std::iter::once(String::new()).chain(self.deps.keys().cloned()).collect();
+        for owner in &owners {
+            let Some((manifest, path)) = manifest_of(self, owner) else { continue };
+            check_native_feature_config(&manifest.native, &manifest, &path, &mut errors);
+            for (name, list) in &manifest.features {
+                if !is_feature_name(name) {
+                    errors.push((path.clone(), format!("feature name `{name}` must be letters, digits, `_` and `-`")));
+                }
+                for item in list {
+                    if let Some(dep) = item.strip_prefix("dep:") {
+                        match manifest.dependencies.get(dep) {
+                            Some(spec) if spec.optional => {}
+                            Some(_) => errors.push((
+                                path.clone(),
+                                format!("feature `{name}` turns on `{item}`, but the dependency `{dep}` is not `optional`: it is always part of the build"),
+                            )),
+                            None => errors.push((path.clone(), format!("feature `{name}` turns on `{item}`, but `{dep}` is not a dependency of this package"))),
+                        }
+                        continue;
+                    }
+                    let known = match item.split_once('/') {
+                        Some((dep, _)) => manifest.dependencies.contains_key(dep),
+                        None => manifest.features.contains_key(item),
+                    };
+                    if !known {
+                        errors.push((
+                            path.clone(),
+                            format!("feature `{name}` turns on `{item}`, which is not a feature of this package or of one of its dependencies"),
+                        ));
+                    }
+                }
+            }
+        }
+        loop {
+            // a package that joins the build brings its dependencies, and asks them for
+            // their features
+            if let Some(owner) = reach.pop() {
+                if !reached.insert(owner.clone()) {
+                    continue;
+                }
+                let Some((manifest, path)) = manifest_of(self, &owner) else { continue };
+                for (dep, spec) in &manifest.dependencies {
+                    if spec.optional {
+                        continue;
+                    }
+                    let dep = owner_of(&owner, dep);
+                    reach.push(dep.clone());
+                    if spec.default_features {
+                        work.push((dep.clone(), "default".to_string(), path.clone()));
+                    }
+                    for f in &spec.features {
+                        work.push((dep.clone(), f.clone(), path.clone()));
+                    }
+                }
+                // what was asked of it before it joined
+                for name in enabled.get(&owner).cloned().unwrap_or_default() {
+                    for item in manifest.features.get(&name).into_iter().flatten() {
+                        Self::turn_on(&owner, item, &manifest, &path, &mut work, &mut reach);
+                    }
+                }
+                continue;
+            }
+            let Some((owner, name, asked_by)) = work.pop() else { break };
+            let Some((manifest, path)) = manifest_of(self, &owner) else {
+                errors.push((asked_by, format!("`{owner}/{name}`: `{owner}` is not a dependency")));
+                continue;
+            };
+            if !manifest.features.contains_key(&name) {
+                if name != "default" {
+                    let package = if owner.is_empty() { "the project".to_string() } else { format!("`{owner}`") };
+                    errors.push((asked_by, format!("{package} has no feature `{name}`")));
+                }
+                continue;
+            }
+            if !enabled.entry(owner.clone()).or_default().insert(name.clone()) {
+                continue;
+            }
+            if !reached.contains(&owner) {
+                // an optional dependency nothing turned on yet: its features wait for it
+                continue;
+            }
+            for item in &manifest.features[&name] {
+                Self::turn_on(&owner, item, &manifest, &path, &mut work, &mut reach);
+            }
+        }
+        // an optional dependency that no feature turned on is no part of this build
+        self.deps.retain(|name, _| reached.contains(name));
+        let owners: Vec<String> = owners.into_iter().filter(|owner| reached.contains(owner)).collect();
+        for owner in &owners {
+            let Some((manifest, _)) = manifest_of(self, owner) else { continue };
+            if manifest.features.is_empty() {
+                continue;
+            }
+            let features = ebe_sema::cfg::Features {
+                enabled: enabled.remove(owner).unwrap_or_default(),
+                declared: manifest.features.keys().cloned().collect(),
+            };
+            self.features.insert(owner.clone(), features);
+        }
+        errors.sort();
+        errors.dedup();
+        self.errors.extend(errors);
+    }
+
+    /// What one entry of a feature that is on turns on: another feature of `owner`, a
+    /// feature of a dependency (`name/feature`), or an optional dependency (`dep:name`). An
+    /// optional dependency joins the build with the features `owner` asks of it.
+    fn turn_on(owner: &str, item: &str, manifest: &Manifest, path: &Path, work: &mut Vec<(String, String, PathBuf)>, reach: &mut Vec<String>) {
+        let (dep, feature) = match (item.strip_prefix("dep:"), item.split_once('/')) {
+            (Some(dep), _) => (dep, None),
+            (None, Some((dep, feature))) => (dep, Some(feature)),
+            (None, None) => {
+                work.push((owner.to_string(), item.to_string(), path.to_path_buf()));
+                return;
+            }
+        };
+        if let Some(spec) = manifest.dependencies.get(dep).filter(|spec| spec.optional) {
+            reach.push(dep.to_string());
+            if spec.default_features {
+                work.push((dep.to_string(), "default".to_string(), path.to_path_buf()));
+            }
+            for f in &spec.features {
+                work.push((dep.to_string(), f.clone(), path.to_path_buf()));
+            }
+        }
+        if let Some(feature) = feature {
+            work.push((dep.to_string(), feature.to_string(), path.to_path_buf()));
+        }
     }
 
     /// The workspace to fall back on when the project's manifest became unreadable: the last
@@ -280,71 +683,186 @@ impl Workspace {
         self.stamps.iter().any(|(path, seen)| stamp(path) != *seen)
     }
 
-    fn visit(&mut self, project: &Path, dir: &Path, manifest: &Manifest, stack: &mut Vec<String>) {
+    /// The canonical directory of the package that `dependency` names in the manifest in
+    /// `dir`, or `None` once what is wrong with it is reported. `kind` is how the messages
+    /// call it: `dependency` or `dev-dependency`.
+    fn locate(&mut self, project: &Path, dir: &Path, name: &str, dep: &Dependency, kind: &str) -> Option<PathBuf> {
         let declaring = dir.join(MANIFEST);
         let lockfile = project.join(crate::deps::LOCKFILE);
+        let fail = |ws: &mut Workspace, message: String| {
+            ws.errors.push((declaring.clone(), message));
+        };
+        if !is_identifier(name) {
+            fail(self, format!("{kind} name `{name}` is not a valid identifier"));
+            return None;
+        }
+        if RESERVED.contains(&name) {
+            fail(self, format!("a {kind} cannot be named `{name}`"));
+            return None;
+        }
+        let source = match dep.source() {
+            Ok(source) => source,
+            Err(e) => {
+                fail(self, format!("{kind} `{name}`: {e}"));
+                return None;
+            }
+        };
+        let wanted = match &source {
+            Source::Path(path) => dir.join(path),
+            Source::Git { url, reference, dir: inner } => {
+                // the lock file says which commit, and fetching made its checkout
+                if !self.stamps.iter().any(|(p, _)| *p == lockfile) {
+                    self.stamps.push((lockfile.clone(), stamp(&lockfile)));
+                }
+                let lock = match crate::deps::Lock::read(project) {
+                    Ok(lock) => lock,
+                    Err(e) => {
+                        fail(self, e);
+                        return None;
+                    }
+                };
+                let Some(pinned) = lock.find(name, url, reference) else {
+                    fail(self, format!("{kind} `{name}` from `{url}` is not fetched yet; run `ebe fetch`"));
+                    return None;
+                };
+                let checkout = crate::deps::checkout_dir(url, &pinned.commit);
+                let marker = checkout.join(".ebe-checkout");
+                self.stamps.push((marker.clone(), stamp(&marker)));
+                if !crate::deps::is_checked_out(&checkout) {
+                    fail(self, format!("{kind} `{name}` from `{url}` is not fetched yet; run `ebe fetch`"));
+                    return None;
+                }
+                checkout.join(inner)
+            }
+            Source::Vendor => {
+                let root = self.vendor.get_or_insert_with(crate::vendor::root).clone();
+                match root {
+                    Ok(root) => root.dir.join(name),
+                    Err(e) => {
+                        fail(self, format!("{kind} `{name}`: {e}"));
+                        return None;
+                    }
+                }
+            }
+        };
+        let Ok(target) = dunce::canonicalize(&wanted) else {
+            // watch for the directory being created later
+            let manifest_path = wanted.join(MANIFEST);
+            self.stamps.push((manifest_path.clone(), stamp(&manifest_path)));
+            let shown = match &source {
+                Source::Path(path) => path.display().to_string(),
+                Source::Git { dir: inner, .. } => inner.display().to_string(),
+                Source::Vendor => {
+                    let dir = wanted.parent().unwrap_or(&wanted).to_path_buf();
+                    fail(self, format!("{kind} `{name}`: there is no vendor package `{name}` in `{}`", dir.display()));
+                    return None;
+                }
+            };
+            fail(self, format!("{kind} `{name}`: directory `{shown}` does not exist"));
+            return None;
+        };
+        let target_manifest = target.join(MANIFEST);
+        self.stamps.push((target_manifest.clone(), stamp(&target_manifest)));
+        Some(target)
+    }
+
+    /// The hint for one package name found in two directories.
+    fn two_directories(&self, name: &str, one: &Path, other: &Path) -> String {
+        let vendored = |p: &Path| matches!(&self.vendor, Some(Ok(v)) if p.starts_with(&v.dir));
+        let hint = if vendored(one) || vendored(other) {
+            "; one is the vendor package that comes with the compiler: depend on it with \
+             `vendor = true` everywhere, or on the other copy by `path` everywhere"
+        } else {
+            ""
+        };
+        format!("`{name}` resolves to two different directories: `{}` and `{}`{hint}", one.display(), other.display())
+    }
+
+    /// Find the project's `[dev-dependencies]` and check them: each names a package, the
+    /// same one as a dependency of the same name, or the project itself.
+    fn find_dev_deps(&mut self, project: &Path, dir: &Path, manifest: &Manifest) {
+        let declaring = dir.join(MANIFEST);
+        for (name, dep) in &manifest.dev_dependencies {
+            let fail = |ws: &mut Workspace, message: String| {
+                ws.errors.push((declaring.clone(), message));
+            };
+            if dep.optional {
+                fail(self, format!("dev-dependency `{name}` cannot be `optional`: only examples and tests use it"));
+                continue;
+            }
+            let Some(target) = self.locate(project, dir, name, dep, "dev-dependency") else { continue };
+            if target == project || self.copy_of.as_ref() == Some(&target) {
+                if *name != manifest.package.name {
+                    fail(
+                        self,
+                        format!(
+                            "dev-dependency `{name}` points at the project itself, package `{}`; the dependency \
+                             name must match the package name",
+                            manifest.package.name
+                        ),
+                    );
+                    continue;
+                }
+                self.dev_deps.insert(name.clone(), DevDep { name: name.clone(), root: target, is_project: true });
+                continue;
+            }
+            if let Some(existing) = self.deps.get(name) {
+                if existing.root != target {
+                    let message = self.two_directories(name, &existing.root, &target);
+                    fail(self, format!("dependency and dev-dependency {message}"));
+                    continue;
+                }
+                self.dev_deps.insert(name.clone(), DevDep { name: name.clone(), root: target, is_project: false });
+                continue;
+            }
+            let dep_manifest = match read_manifest(&target) {
+                Ok(m) => m,
+                Err(e) => {
+                    fail(self, format!("dev-dependency `{name}`: {e}"));
+                    continue;
+                }
+            };
+            if dep_manifest.package.name != *name {
+                fail(
+                    self,
+                    format!(
+                        "dev-dependency `{name}` points at package `{}`; the dependency name must match \
+                         the package name",
+                        dep_manifest.package.name
+                    ),
+                );
+                continue;
+            }
+            let src = target.join("src");
+            if !src.is_dir() {
+                self.stamps.push((src.clone(), stamp(&src)));
+                fail(self, format!("dev-dependency `{name}` has no `src` directory"));
+                continue;
+            }
+            self.deps.insert(name.clone(), ResolvedDep { name: name.clone(), root: target.clone(), manifest: dep_manifest.clone() });
+            self.dev_deps.insert(name.clone(), DevDep { name: name.clone(), root: target.clone(), is_project: false });
+            // what it depends on comes with it, the project too: that edge is the project's
+            // own packages
+            self.visit(project, &target, &dep_manifest, &mut vec![name.clone()], true);
+        }
+    }
+
+    /// Resolve what `manifest` (in `dir`) depends on, and what that depends on. Under a
+    /// dev-dependency (`dev`) a dependency may be the project itself.
+    fn visit(&mut self, project: &Path, dir: &Path, manifest: &Manifest, stack: &mut Vec<String>, dev: bool) {
+        let declaring = dir.join(MANIFEST);
         for (name, dep) in &manifest.dependencies {
             let fail = |ws: &mut Workspace, message: String| {
                 ws.errors.push((declaring.clone(), message));
             };
-            if !is_identifier(name) {
-                fail(self, format!("dependency name `{name}` is not a valid identifier"));
-                continue;
-            }
-            if RESERVED.contains(&name.as_str()) {
-                fail(self, format!("a dependency cannot be named `{name}`"));
-                continue;
-            }
-            let source = match dep.source() {
-                Ok(source) => source,
-                Err(e) => {
-                    fail(self, format!("dependency `{name}`: {e}"));
-                    continue;
-                }
-            };
-            let wanted = match &source {
-                Source::Path(path) => dir.join(path),
-                Source::Git { url, reference, dir: inner } => {
-                    // the lock file says which commit, and fetching made its checkout
-                    if !self.stamps.iter().any(|(p, _)| *p == lockfile) {
-                        self.stamps.push((lockfile.clone(), stamp(&lockfile)));
+            let Some(target) = self.locate(project, dir, name, dep, "dependency") else { continue };
+            if target == project || self.copy_of.as_ref() == Some(&target) {
+                match stack.last() {
+                    Some(owner) if dev && *name == self.manifest.package.name => {
+                        self.names_project.insert(owner.clone());
                     }
-                    let lock = match crate::deps::Lock::read(project) {
-                        Ok(lock) => lock,
-                        Err(e) => {
-                            fail(self, e);
-                            continue;
-                        }
-                    };
-                    let Some(pinned) = lock.find(name, url, reference) else {
-                        fail(self, format!("dependency `{name}` from `{url}` is not fetched yet; run `ebe fetch`"));
-                        continue;
-                    };
-                    let checkout = crate::deps::checkout_dir(url, &pinned.commit);
-                    let marker = checkout.join(".ebe-checkout");
-                    self.stamps.push((marker.clone(), stamp(&marker)));
-                    if !crate::deps::is_checked_out(&checkout) {
-                        fail(self, format!("dependency `{name}` from `{url}` is not fetched yet; run `ebe fetch`"));
-                        continue;
-                    }
-                    checkout.join(inner)
+                    _ => fail(self, format!("dependency `{name}` points at the project itself")),
                 }
-            };
-            let Ok(target) = dunce::canonicalize(&wanted) else {
-                // watch for the directory being created later
-                let manifest_path = wanted.join(MANIFEST);
-                self.stamps.push((manifest_path.clone(), stamp(&manifest_path)));
-                let shown = match &source {
-                    Source::Path(path) => path.display().to_string(),
-                    Source::Git { dir: inner, .. } => inner.display().to_string(),
-                };
-                fail(self, format!("dependency `{name}`: directory `{shown}` does not exist"));
-                continue;
-            };
-            let target_manifest = target.join(MANIFEST);
-            self.stamps.push((target_manifest.clone(), stamp(&target_manifest)));
-            if target == project {
-                fail(self, format!("dependency `{name}` points at the project itself"));
                 continue;
             }
             if stack.contains(name) {
@@ -355,14 +873,8 @@ impl Workspace {
             }
             if let Some(existing) = self.deps.get(name) {
                 if existing.root != target {
-                    fail(
-                        self,
-                        format!(
-                            "dependency `{name}` resolves to two different directories: `{}` and `{}`",
-                            existing.root.display(),
-                            target.display()
-                        ),
-                    );
+                    let message = self.two_directories(name, &existing.root, &target);
+                    fail(self, format!("dependency {message}"));
                 }
                 continue;
             }
@@ -395,7 +907,7 @@ impl Workspace {
                 ResolvedDep { name: name.clone(), root: target.clone(), manifest: dep_manifest.clone() },
             );
             stack.push(name.clone());
-            self.visit(project, &target, &dep_manifest, stack);
+            self.visit(project, &target, &dep_manifest, stack, dev);
             stack.pop();
         }
     }
@@ -410,6 +922,9 @@ impl Workspace {
             return Some(l);
         }
         if let Some(l) = under(&root.join("src"), "src") {
+            return Some(l);
+        }
+        if let Some(l) = under(&root.join(EXAMPLES), EXAMPLES) {
             return Some(l);
         }
         self.deps.values().find_map(|dep| under(&dep.root.join("src"), &dep.name))
@@ -435,7 +950,14 @@ impl Workspace {
             None => Some(&self.manifest),
             Some(name) => self.deps.get(name).map(|d| &d.manifest),
         };
-        manifest.map(|m| m.dependencies.keys().cloned().collect()).unwrap_or_default()
+        // an optional dependency that is left out of this build is no name to import
+        manifest.map(|m| m.dependencies.keys().filter(|name| self.deps.contains_key(*name)).cloned().collect()).unwrap_or_default()
+    }
+
+    /// Import roots that only the project's examples and test files may name: its
+    /// dev-dependencies, the project itself aside.
+    pub fn dev_roots(&self) -> BTreeSet<String> {
+        self.dev_deps.values().filter(|d| !d.is_project && self.deps.contains_key(&d.name)).map(|d| d.name.clone()).collect()
     }
 
     /// Resolution errors plus directories in `src/` that shadow a dependency or `core`.
@@ -447,7 +969,16 @@ impl Workspace {
         let mut out = self.errors.clone();
         out.extend(crate::metadata::problems(&self.manifest, root).into_iter().map(|p| (root.join(MANIFEST), p)));
         let mut seen: BTreeSet<&str> = BTreeSet::new();
+        // examples of one file and of a directory, by name
+        let (mut single, mut dirs): (BTreeSet<&str>, BTreeSet<&str>) = Default::default();
         for path in logical_paths {
+            if let Some(rest) = path.strip_prefix("examples/") {
+                match rest.split_once('/') {
+                    Some((dir, _)) => dirs.insert(dir),
+                    None => single.insert(rest.strip_suffix(".ebe").unwrap_or(rest)),
+                };
+                continue;
+            }
             let Some(first) = path.strip_prefix("src/").and_then(|rest| rest.split_once('/')) else {
                 continue;
             };
@@ -460,12 +991,24 @@ impl Workspace {
                     root.join(MANIFEST),
                     "the directory `src/core` conflicts with the core library; rename it".to_string(),
                 ));
+            } else if first == EXAMPLES && root.join(EXAMPLES).is_dir() {
+                out.push((
+                    root.join(MANIFEST),
+                    "the directory `src/examples` conflicts with the package's examples in `examples/`; rename it"
+                        .to_string(),
+                ));
             } else if self.deps.contains_key(first) {
                 out.push((
                     root.join(MANIFEST),
                     format!("the directory `src/{first}` conflicts with the dependency `{first}`"),
                 ));
             }
+        }
+        for name in single.intersection(&dirs) {
+            out.push((
+                root.join(MANIFEST),
+                format!("the example `{name}` is both `examples/{name}.ebe` and the directory `examples/{name}`; keep one"),
+            ));
         }
         out
     }
@@ -496,7 +1039,11 @@ pub fn read_manifest(root: &Path) -> Result<Manifest, String> {
     let path = root.join(MANIFEST);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let manifest: Manifest = toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    parse_manifest(&path, &text)
+}
+
+pub fn parse_manifest(path: &Path, text: &str) -> Result<Manifest, String> {
+    let manifest: Manifest = toml::from_str(text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
     let name = manifest.package.name.as_str();
     if !is_file_name(name) {
         return Err(format!("invalid {}: package name must be a single file name", path.display()));
@@ -512,6 +1059,18 @@ pub fn read_manifest(root: &Path) -> Result<Manifest, String> {
             return Err(format!("invalid {}: `[bin.{other}]` and `[bin.{bin}]` are both {package}", path.display()));
         }
     }
+    for (example, entry) in &manifest.example {
+        if !is_file_name(example) {
+            return Err(format!("invalid {}: `[example.{example}]`: the name of an example must be a single file name", path.display()));
+        }
+        let package = entry.package_path();
+        if package.split('/').any(|part| part == ".." || part == ".") || Path::new(&package).is_absolute() {
+            return Err(format!(
+                "invalid {}: `[example.{example}]`: `package` names a package inside `examples/`, as `{example}/tools`",
+                path.display()
+            ));
+        }
+    }
     Ok(manifest)
 }
 
@@ -523,40 +1082,51 @@ pub fn materialise_core(target: &Path) -> Result<(), String> {
     if sentinel.is_file() {
         return Ok(());
     }
-    let target = target.to_path_buf();
-    let mut expected: BTreeSet<PathBuf> = BTreeSet::new();
-    fn walk(dir: &Dir, target: &Path, expected: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    let fresh = !target.exists();
+    let mut files: Vec<(PathBuf, &'static [u8])> = Vec::new();
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    fn gather(dir: &Dir<'static>, target: &Path, dirs: &mut BTreeSet<PathBuf>, files: &mut Vec<(PathBuf, &'static [u8])>) {
         for file in dir.files() {
             if file.path().extension().and_then(|e| e.to_str()) != Some("ebe") {
                 continue;
             }
             let dest = target.join(file.path());
-            expected.insert(dest.clone());
-            if std::fs::read(&dest).ok().as_deref() == Some(file.contents()) {
-                continue;
-            }
             if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                dirs.insert(parent.to_path_buf());
             }
-            std::fs::write(&dest, file.contents())
-                .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            files.push((dest, file.contents()));
         }
         for sub in dir.dirs() {
-            walk(sub, target, expected)?;
+            gather(sub, target, dirs, files);
         }
-        Ok(())
     }
-    walk(&CORE, &target, &mut expected)?;
-    // remove files left over from an older compiler
-    let mut existing = Vec::new();
-    let mut errors = BTreeMap::new();
-    collect(&target, &mut existing, &mut errors);
-    if let Some((path, error)) = errors.into_iter().next() {
-        return Err(format!("{}: {error}", path.display()));
+    gather(&CORE, target, &mut dirs, &mut files);
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    for path in existing {
-        if !expected.contains(&path) {
-            let _ = std::fs::remove_file(path);
+    let results = crate::par::map(&files, |(dest, contents)| {
+        if !fresh && std::fs::read(dest).ok().as_deref() == Some(*contents) {
+            return Ok(());
+        }
+        std::fs::write(dest, contents)
+            .map_err(|e| format!("cannot write {}: {e}", dest.display()))
+    });
+    for result in results {
+        result?;
+    }
+    if !fresh {
+        // remove files left over from an older compiler
+        let expected: BTreeSet<PathBuf> = files.into_iter().map(|(dest, _)| dest).collect();
+        let mut existing = Vec::new();
+        let mut errors = BTreeMap::new();
+        collect(target, &mut existing, &mut errors);
+        if let Some((path, error)) = errors.into_iter().next() {
+            return Err(format!("{}: {error}", path.display()));
+        }
+        for path in existing {
+            if !expected.contains(&path) {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
     let _ = std::fs::write(&sentinel, b"1");
@@ -578,6 +1148,17 @@ pub enum TestScope {
     Project,
     /// The tests of the core library.
     Core,
+    /// The examples in the core library's doc comments, as tests: a copy of the library
+    /// under `.ebe/core-doctest/core` with a test file for each example, which `ebe test
+    /// --doc --core` writes.
+    CoreDoc,
+}
+
+impl TestScope {
+    /// The tests are the core library's, not the project's.
+    pub fn is_core(self) -> bool {
+        matches!(self, TestScope::Core | TestScope::CoreDoc)
+    }
 }
 
 /// The source files under `dir`. Directories named `testdata` hold what tests read, not
@@ -679,9 +1260,17 @@ pub(crate) fn scan(
     let mut files = Vec::new();
     collect(&src, &mut files, &mut errors);
     found.extend(files.into_iter().map(|p| (format!("src/{}", relative(&src, &p)), p)));
+    // the package's examples: programs that use it, `examples/<name>.ebe` or
+    // `examples/<name>/main.ebe` with packages of their own
+    let examples = root.join(EXAMPLES);
+    if examples.is_dir() {
+        let mut files = Vec::new();
+        collect(&examples, &mut files, &mut errors);
+        found.extend(files.into_iter().map(|p| (format!("{EXAMPLES}/{}", relative(&examples, &p)), p)));
+    }
     // The embedded core library under `.ebe/builds/<build>/core` is immutable for this
     // compiler build; once scanned into `st.files`, skip re-walking and re-statting it.
-    let skip_core = st.core_scanned && scope != TestScope::Core;
+    let skip_core = st.core_scanned && !scope.is_core();
     if !skip_core {
         // the tests of the core library and of dependencies are left out unless they are run
         let core = ws.core.clone();
@@ -691,7 +1280,7 @@ pub(crate) fn scan(
             files
                 .into_iter()
                 .map(|p| (format!("core/{}", relative(&core, &p)), p))
-                .filter(|(logical, _)| scope == TestScope::Core || !is_test_file(logical)),
+                .filter(|(logical, _)| scope.is_core() || !is_test_file(logical)),
         );
     }
     for dep in ws.deps.values() {
@@ -707,7 +1296,6 @@ pub(crate) fn scan(
     }
 
     let mut updated: Vec<(String, FileRecord)> = Vec::new();
-    let mut id_changed = false;
     let mut present: BTreeSet<String> = found.iter().map(|f| f.0.clone()).collect();
     if skip_core {
         present.extend(st.files.keys().filter(|path| path.starts_with("core/")).cloned());
@@ -750,8 +1338,8 @@ pub(crate) fn scan(
 
     // Which files have to be read: the ones that are new or changed. They are read and
     // hashed on every core, which is most of what opening a large project for the first
-    // time takes, and then taken in the order they were found, so that the ids they get do
-    // not depend on which was read first.
+    // time takes, and then taken in the order they were found, so that the ids they get
+    // (when two paths would have the same one) do not depend on which was read first.
     struct Read {
         logical: String,
         abs: PathBuf,
@@ -798,12 +1386,13 @@ pub(crate) fn scan(
         let hash = ebe_cache::hash(text.as_bytes());
         Ok((stamp, text, hash))
     });
+    let mut taken: std::collections::HashSet<u32> = st.files.values().map(|entry| entry.id.0).collect();
+    taken.extend(to_read.iter().filter_map(|file| file.known_id));
     for (file, text) in to_read.into_iter().zip(texts) {
         let Read { logical, abs, known_id, .. } = file;
         let id = known_id.unwrap_or_else(|| {
-            let id = st.next_file_id;
-            st.next_file_id += 1;
-            id_changed = true;
+            let id = stable_file_id(&logical, |id| taken.contains(&id));
+            taken.insert(id);
             id
         });
         let (stamp, text, hash, error) = match text {
@@ -834,10 +1423,33 @@ pub(crate) fn scan(
     if !skip_core && st.files.iter().any(|(k, f)| k.starts_with("core/") && f.error.is_none()) {
         st.core_scanned = true;
     }
-    if !updated.is_empty() || id_changed {
-        write_files(updated, id_changed.then_some(st.next_file_id));
+    if !updated.is_empty() {
+        write_files(updated, None);
     }
     ScanOutcome { changed, structure_changed, changed_files }
+}
+
+/// The id of the file at `logical`, the same in every project: what the machine-wide cache
+/// keeps for a file (its checked form, its object code, which name the symbols of its
+/// definitions by the id) is then found by another project that has the file at the same
+/// logical path (`core/vec.ebe`, `ebegine/app/app.ebe`). Of two paths of one project that
+/// would have the same id, the one that comes later looks further.
+pub(crate) fn stable_file_id(logical: &str, taken: impl Fn(u32) -> bool) -> u32 {
+    let mut attempt = 0u32;
+    loop {
+        let mut fp = ebe_cache::Fingerprint::new("file id");
+        fp.str(logical);
+        if attempt > 0 {
+            fp.bytes(&attempt.to_le_bytes());
+        }
+        let hash = fp.finish();
+        let id = u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]);
+        // `u32::MAX` stands for no file (the glue's definitions)
+        if id != u32::MAX && !taken(id) {
+            return id;
+        }
+        attempt += 1;
+    }
 }
 
 pub(crate) fn read_source(path: &Path) -> Result<std::sync::Arc<str>, String> {
@@ -848,4 +1460,223 @@ pub(crate) fn read_source(path: &Path) -> Result<std::sync::Arc<str>, String> {
             format!("cannot read source file: {error}")
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(text: &str) -> Result<Source, String> {
+        let dep: Dependency = toml::from_str(text).map_err(|e| e.to_string())?;
+        dep.source()
+    }
+
+    #[test]
+    fn a_vendor_dependency_takes_nothing_else() {
+        assert_eq!(source("vendor = true"), Ok(Source::Vendor));
+        assert_eq!(source("vendor = true\nfeatures = [\"web\"]"), Ok(Source::Vendor));
+        assert!(source("vendor = true\npath = \"../x\"").unwrap_err().contains("without a `path` or `git`"));
+        assert!(source("vendor = true\ngit = \"https://x\"").unwrap_err().contains("without a `path` or `git`"));
+        assert!(source("vendor = true\ntag = \"v1\"").unwrap_err().contains("are for a `git` dependency"));
+        assert!(source("vendor = true\ndir = \"sub\"").unwrap_err().contains("are for a `git` dependency"));
+        // `vendor = false` says nothing
+        assert_eq!(source("vendor = false\npath = \"../x\""), Ok(Source::Path(PathBuf::from("../x"))));
+        assert!(source("vendor = false").unwrap_err().contains("`vendor = true`"));
+    }
+
+    fn parse(text: &str) -> Result<Manifest, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn dev_dependencies_and_examples_are_read() {
+        let m = parse(
+            "[package]\nname = \"imgui\"\n\
+             [dev-dependencies]\nimgui_sdl3 = { vendor = true }\nhelper = { path = \"../helper\", features = [\"x\"] }\n\
+             [example.mcp-counter-bridge]\npackage = \"mcp-counter/bridge\"\n\
+             [example.mcp-counter-bridge.metadata]\nname = \"Bridge\"\n\
+             [example.web.native.emscripten]\nlink_args = [\"-sASYNCIFY\"]\n",
+        )
+        .unwrap();
+        assert!(m.dependencies.is_empty());
+        assert_eq!(m.dev_dependencies.keys().collect::<Vec<_>>(), ["helper", "imgui_sdl3"]);
+        assert_eq!(m.dev_dependencies["imgui_sdl3"].source(), Ok(Source::Vendor));
+        assert_eq!(m.dev_dependencies["helper"].features, ["x"]);
+        let bridge = &m.example["mcp-counter-bridge"];
+        assert_eq!(bridge.package_path(), "mcp-counter/bridge");
+        use crate::metadata::MetadataSource;
+        assert_eq!(m.example_metadata("mcp-counter-bridge").and_then(|l| l.name.as_deref()), Some("Bridge"));
+        assert_eq!(m.all_example_metadata().len(), 1);
+        let web = m.example["web"].native.as_ref().and_then(|n| n.emscripten.as_ref()).unwrap();
+        assert_eq!(web.link_args, ["-sASYNCIFY"]);
+        assert_eq!(m.example["web"].package_path(), "");
+        assert_eq!(Example { package: Some("examples/a::b".into()), ..Example::default() }.package_path(), "a/b");
+    }
+
+    #[test]
+    fn feature_native_config_names_declared_features() {
+        let good = parse(
+            "[package]\nname = \"app\"\n\
+             [features]\na = []\nb = []\n\
+             [native]\nsources = [\"a.c\"]\n\
+             [native.feature_defines]\na = [\"A=1\"]\n\
+             [native.feature_defines_off]\nb = [\"B_OFF=1\"]\n\
+             [native.feature_frameworks]\na = [\"KitA\"]\n\
+             [native.linux.feature_defines]\nb = [\"B=1\"]\n",
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        check_native_feature_config(&good.native, &good, Path::new("ebe.toml"), &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let bad = parse(
+            "[package]\nname = \"app\"\n\
+             [features]\na = []\n\
+             [native]\n\
+             [native.feature_defines]\na = [\"A=1\"]\n\
+             [native.macos.feature_defines_off]\ntypo = [\"B_OFF=1\"]\n\
+             [native.ios.feature_frameworks]\nnope = [\"KitB\"]\n",
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        check_native_feature_config(&bad.native, &bad, Path::new("ebe.toml"), &mut errors);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().all(|(_, e)| e.contains("does not declare it")), "{errors:?}");
+    }
+
+    #[test]
+    fn an_example_table_takes_only_what_it_knows() {
+        let e = parse("[package]\nname = \"p\"\n[example.demo]\npath = \"demo.ebe\"\n").unwrap_err();
+        assert!(e.contains("unknown field `path`"), "{e}");
+        let e = parse("[package]\nname = \"p\"\n[example.demo.native]\nlinks = []\n").unwrap_err();
+        assert!(e.contains("unknown field `links`"), "{e}");
+        let e = parse("[package]\nname = \"p\"\n[dev-dependencies]\nx = { paht = \"../x\" }\n").unwrap_err();
+        assert!(e.contains("unknown field `paht`"), "{e}");
+    }
+
+    /// A directory for one test, empty.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ebe-workspace-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A package at `dir`, with a `src` directory and this manifest.
+    fn package(dir: &Path, manifest: &str) {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(MANIFEST), manifest).unwrap();
+    }
+
+    fn vendor_at(dir: &Path) -> Option<Result<crate::vendor::VendorRoot, String>> {
+        let dir = dunce::canonicalize(dir).unwrap();
+        Some(Ok(crate::vendor::VendorRoot { dir, origin: crate::vendor::Origin::Env }))
+    }
+
+    fn errors(ws: &Workspace) -> Vec<String> {
+        ws.errors.iter().map(|(_, e)| e.clone()).collect()
+    }
+
+    #[test]
+    fn the_variables_native_builds_read_are_gathered_from_every_package() {
+        let dir = scratch("declared-env");
+        let cargo = |env: &str| format!("[native.cargo]\nmanifest = \"rust/Cargo.toml\"\nlib = \"x\"\nenv = [{env}]\n");
+        package(&dir.join("dep"), &format!("[package]\nname = \"dep\"\n{}", cargo("\"B_VAR\", \"A_VAR\"")));
+        package(&dir.join("app"), &format!("[package]\nname = \"app\"\n[dependencies]\ndep = {{ path = \"../dep\" }}\n{}", cargo("\"A_VAR\"")));
+        let ws = Workspace::load_with(&dir.join("app"), None).unwrap();
+        assert_eq!(ws.declared_env(), ["A_VAR", "B_VAR"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn example_names_and_packages_are_checked() {
+        let dir = scratch("example-names");
+        package(&dir, "[package]\nname = \"p\"\n[example.\"a/b\"]\n");
+        assert!(read_manifest(&dir).unwrap_err().contains("`[example.a/b]`: the name of an example must be a single file name"));
+        package(&dir, "[package]\nname = \"p\"\n[example.demo]\npackage = \"../src/tools\"\n");
+        assert!(read_manifest(&dir).unwrap_err().contains("names a package inside `examples/`"));
+        package(&dir, "[package]\nname = \"p\"\n[example.demo]\npackage = \"demo/tools\"\n");
+        assert!(read_manifest(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sources_are_told_apart_by_their_directory() {
+        let dir = scratch("canonical");
+        package(&dir.join("vendor/imgui"), "[package]\nname = \"imgui\"\n");
+        package(&dir.join("other/imgui"), "[package]\nname = \"imgui\"\n");
+        // `vendor = true` and a path to the same directory are the same package
+        package(
+            &dir.join("app"),
+            "[package]\nname = \"app\"\n[dependencies]\nimgui = { vendor = true }\n\
+             [dev-dependencies]\nimgui = { path = \"../other/../vendor/imgui\" }\n",
+        );
+        let ws = Workspace::load_with(&dir.join("app"), vendor_at(&dir.join("vendor"))).unwrap();
+        assert_eq!(errors(&ws), Vec::<String>::new());
+        assert_eq!(ws.dev_deps["imgui"].root, ws.deps["imgui"].root);
+        assert!(!ws.dev_deps["imgui"].is_project);
+        // a dev-dependency is loaded with the dependencies, for the examples and tests
+        package(
+            &dir.join("app"),
+            "[package]\nname = \"app\"\n[dev-dependencies]\nimgui = { vendor = true }\n",
+        );
+        let ws = Workspace::load_with(&dir.join("app"), vendor_at(&dir.join("vendor"))).unwrap();
+        assert_eq!(errors(&ws), Vec::<String>::new());
+        assert_eq!(ws.deps.keys().collect::<Vec<_>>(), ["imgui"]);
+        assert!(ws.direct_deps(None).is_empty());
+        assert_eq!(ws.dev_roots().into_iter().collect::<Vec<_>>(), ["imgui"]);
+        assert_eq!(ws.dev_deps["imgui"].root, dunce::canonicalize(dir.join("vendor/imgui")).unwrap());
+        // another copy is another package
+        package(
+            &dir.join("app"),
+            "[package]\nname = \"app\"\n[dependencies]\nimgui = { vendor = true }\n\
+             [dev-dependencies]\nimgui = { path = \"../other/imgui\" }\n",
+        );
+        let ws = Workspace::load_with(&dir.join("app"), vendor_at(&dir.join("vendor"))).unwrap();
+        let found = errors(&ws);
+        assert!(
+            found.iter().any(|e| e.contains("dependency and dev-dependency `imgui` resolves to two different directories")
+                && e.contains("one is the vendor package")),
+            "{found:#?}"
+        );
+        assert!(!ws.dev_deps.contains_key("imgui"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_dev_dependency_may_be_the_project_itself() {
+        let dir = scratch("self");
+        package(
+            &dir.join("vendor/imgui_sdl3"),
+            "[package]\nname = \"imgui_sdl3\"\n[dependencies]\nimgui = { vendor = true }\n",
+        );
+        let imgui = dir.join("vendor/imgui");
+        package(
+            &imgui,
+            "[package]\nname = \"imgui\"\n[dev-dependencies]\nimgui_sdl3 = { vendor = true }\nimgui = { path = \".\" }\n",
+        );
+        let ws = Workspace::load_with(&imgui, vendor_at(&dir.join("vendor"))).unwrap();
+        assert_eq!(errors(&ws), Vec::<String>::new());
+        assert!(ws.dev_deps["imgui"].is_project);
+        assert_eq!(ws.dev_deps["imgui"].root, dunce::canonicalize(&imgui).unwrap());
+        assert!(!ws.dev_deps["imgui_sdl3"].is_project);
+        // `vendor = true` from the vendor package itself names it too
+        package(&imgui, "[package]\nname = \"imgui\"\n[dev-dependencies]\nimgui = { vendor = true }\n");
+        let ws = Workspace::load_with(&imgui, vendor_at(&dir.join("vendor"))).unwrap();
+        assert_eq!(errors(&ws), Vec::<String>::new());
+        assert!(ws.dev_deps["imgui"].is_project);
+        // under its own name only
+        package(&imgui, "[package]\nname = \"imgui\"\n[dev-dependencies]\nme = { path = \".\" }\n");
+        let ws = Workspace::load_with(&imgui, vendor_at(&dir.join("vendor"))).unwrap();
+        assert!(errors(&ws).iter().any(|e| e.contains("dev-dependency `me` points at the project itself, package `imgui`")));
+        // not as a dependency
+        package(&imgui, "[package]\nname = \"imgui\"\n[dependencies]\nimgui = { path = \".\" }\n");
+        let ws = Workspace::load_with(&imgui, vendor_at(&dir.join("vendor"))).unwrap();
+        assert!(errors(&ws).iter().any(|e| e.contains("dependency `imgui` points at the project itself")));
+        // nor as an optional dev-dependency, which nothing could turn on
+        package(&imgui, "[package]\nname = \"imgui\"\n[dev-dependencies]\nimgui_sdl3 = { vendor = true, optional = true }\n");
+        let ws = Workspace::load_with(&imgui, vendor_at(&dir.join("vendor"))).unwrap();
+        assert!(errors(&ws).iter().any(|e| e.contains("dev-dependency `imgui_sdl3` cannot be `optional`")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

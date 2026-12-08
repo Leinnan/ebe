@@ -1,0 +1,156 @@
+// Meshes moved towards shapes of their own by weights given with each drawing: on High the
+// vertex shader adds each target's deltas times its weight; below High they stay as built.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{DrawList, Mesh, Model};
+use gfx_core::Color;
+
+// the plate of the tests with one target that moves all of it `by` along x
+fn morphed_plate(stage: &Stage, by: f32) -> Mesh {
+    let mut builder = plate_builder(1.0, Color::white());
+    let mut deltas: Vec<Vec3> = Vec::new();
+    for _corner in 0..4 {
+        deltas.push(Vec3::new(by, 0.0, 0.0));
+    }
+    builder.morph_target(deltas.as_slice(), [].as_slice());
+    builder.build(&stage.gpu, "morphed plate")
+}
+
+fn morphed_lit(texels: [u8], x: usize, y: usize) -> bool {
+    at(texels, x, y).0 > 128
+}
+
+#[test]
+fn a_target_moves_the_mesh_as_far_as_its_weight() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (morphed_plate(&stage, 0.5), red(&stage));
+    assert_eq(plate.morph_targets(), 1);
+    let moves = stage.gpu.tier().at_least(Tier::High);
+    for weight in [0.0f32, 0.5, 1.0] {
+        let mut list = DrawList::new();
+        list.draw_morphed(&plate, &red, Mat4::IDENTITY, [weight].as_slice());
+        let texels = show(&mut stage, &front(), &list);
+        // the plate is from texel 16 to 48 as built, moved 16 texels with all of the target
+        let shift = if moves { (weight * 16.0) as usize } else { 0 };
+        assert(morphed_lit(texels.as_slice(), 17 + shift, 32));
+        assert(morphed_lit(texels.as_slice(), 46 + shift, 32));
+        assert(!morphed_lit(texels.as_slice(), 14 + shift, 32));
+        assert(!morphed_lit(texels.as_slice(), 50 + shift, 32));
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn each_drawing_has_weights_of_its_own() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (morphed_plate(&stage, 0.5), red(&stage));
+    let moves = stage.gpu.tier().at_least(Tier::High);
+    // the same mesh in the upper half all the way to its target, in the lower half not at all,
+    // and an unmorphed drawing of it beside them
+    let mut list = DrawList::new();
+    list.draw_morphed(&plate, &red, Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)), [1.0f32].as_slice());
+    list.draw_morphed(&plate, &red, Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)), [0.0f32].as_slice());
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(-0.75, 0.0, -1.0)));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(morphed_lit(texels.as_slice(), 56, 16), moves);
+    assert_eq(morphed_lit(texels.as_slice(), 28, 16), !moves);
+    assert(morphed_lit(texels.as_slice(), 40, 48));
+    assert(!morphed_lit(texels.as_slice(), 56, 48));
+    // drawn without weights, the mesh is as built
+    assert(morphed_lit(texels.as_slice(), 2, 32));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_skinned_mesh_is_morphed_before_its_bones_move_it() {
+    let mut stage = stage(Format::Rgba8);
+    let red = red(&stage);
+    let mut builder = plate_builder(1.0, Color::white());
+    let mut deltas: Vec<Vec3> = Vec::new();
+    for _corner in 0..4 {
+        builder.joints.push([0, 0, 0, 0]);
+        builder.weights.push(Vec4::new(1.0, 0.0, 0.0, 0.0));
+        deltas.push(Vec3::new(0.5, 0.0, 0.0));
+    }
+    builder.morph_target(deltas.as_slice(), [].as_slice());
+    let plate = builder.build(&stage.gpu, "skinned morphed plate");
+    let moves = stage.gpu.tier().at_least(Tier::High);
+    let mut list = DrawList::new();
+    // the bone lifts it half a unit, the target moves it half a unit to the right
+    let skin = list.skin([Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0))].as_slice());
+    list.draw_morphed_skinned(&plate, &red, Mat4::IDENTITY, Some(skin), [1.0f32].as_slice());
+    for _ in 0..2 {
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(morphed_lit(texels.as_slice(), 56, 8), moves);
+        assert_eq(morphed_lit(texels.as_slice(), 20, 8), !moves);
+        assert(!morphed_lit(texels.as_slice(), 40, 40));
+    }
+    assert(clean(&mut stage));
+}
+
+// a triangle in the lower left of the picture, unlit red, whose one target moves it half a
+// unit to the right; it takes a quarter of it as built, and its animation takes it from none
+// to all of it in a second
+const MORPHED_JSON: str = "{\"asset\":{\"version\":\"2.0\"},\"extensionsUsed\":[\"KHR_materials_unlit\"],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]},\"extensions\":{\"KHR_materials_unlit\":{}}}],\"meshes\":[{\"weights\":[0.25],\"primitives\":[{\"attributes\":{\"POSITION\":0},\"targets\":[{\"POSITION\":1}],\"material\":0}]}],\"buffers\":[{\"byteLength\":88}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":88}],\"accessors\":[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[-0.5,-0.5,0],\"max\":[0.5,0.5,0]},{\"bufferView\":0,\"byteOffset\":36,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":72,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},{\"bufferView\":0,\"byteOffset\":80,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"weights\"}}],\"samplers\":[{\"input\":2,\"output\":3}]}]}";
+
+fn morphed_word(bytes: &mut Vec<u8>, word: u32) {
+    bytes.extend_from_slice(word.to_le_bytes().as_slice());
+}
+
+// MORPHED_JSON and its buffer in a .glb
+fn morphed_glb() -> Vec<u8> {
+    let mut json: Vec<u8> = Vec::new();
+    json.extend_from_slice(MORPHED_JSON.bytes());
+    while json.len() % 4 != 0 {
+        json.push(32);
+    }
+    let mut bin: Vec<u8> = Vec::new();
+    let numbers = [-0.5f32, -0.5, 0.0, 0.5, -0.5, 0.0, -0.5, 0.5, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0];
+    for n in numbers {
+        morphed_word(&mut bin, n.to_bits());
+    }
+    let mut glb: Vec<u8> = Vec::new();
+    morphed_word(&mut glb, 0x46546c67);
+    morphed_word(&mut glb, 2);
+    morphed_word(&mut glb, (12 + 8 + json.len() + 8 + bin.len()) as u32);
+    morphed_word(&mut glb, json.len() as u32);
+    morphed_word(&mut glb, 0x4e4f534a);
+    glb.extend_from_slice(json.as_slice());
+    morphed_word(&mut glb, bin.len() as u32);
+    morphed_word(&mut glb, 0x004e4942);
+    glb.extend_from_slice(bin.as_slice());
+    glb
+}
+
+#[test]
+fn a_model_takes_the_weights_of_its_file_and_its_animation() {
+    let mut stage = stage(Format::Rgba8);
+    let glb = morphed_glb();
+    let model = match Model::from_glb(&stage.gpu, &stage.renderer, "morphed", glb.as_slice()) {
+        Ok(model) => model,
+        Err(error) => panic("no model: {}", error),
+    };
+    assert_eq(model.mesh_weights.len(), 1);
+    assert_eq(model.mesh_weights[0].as_slice(), [0.25f32].as_slice());
+    for key in [(0.0f32, 0.0f32), (0.5, 0.5), (1.0, 1.0), (2.0, 1.0)] {
+        let weights = model.weights_at(0, key.0);
+        assert_eq(weights[0].as_slice(), [key.1].as_slice());
+    }
+    // an animation the file does not have leaves the weights as built
+    assert_eq(model.weights_at(3, 0.5)[0].as_slice(), [0.25f32].as_slice());
+    let moves = stage.gpu.tier().at_least(Tier::High);
+    // as built, its left edge moves from texel 16 to 20
+    let mut list = DrawList::new();
+    model.draw(&mut list, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(morphed_lit(texels.as_slice(), 18, 45), !moves);
+    assert(morphed_lit(texels.as_slice(), 22, 45));
+    // a second in, all the way: from 16 to 32
+    let mut list = DrawList::new();
+    model.draw_weighted(&mut list, Mat4::IDENTITY, model.weights_at(0, 1.0).as_slice(), None);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(morphed_lit(texels.as_slice(), 26, 45), !moves);
+    assert(morphed_lit(texels.as_slice(), 36, 45));
+    assert(clean(&mut stage));
+}

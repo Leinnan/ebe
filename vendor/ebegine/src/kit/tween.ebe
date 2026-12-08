@@ -1,0 +1,93 @@
+//! Tweens: a value that moves from one end to another over a time, along an easing curve.
+
+use gfx_core::Lerp;
+
+/// A value moving from `from` to `to` over `duration` seconds along `ease`, after waiting
+/// `delay` seconds at `from`. Step it with `update` each frame and read `value`. The value is
+/// anything with `gfx_core::Lerp`: a number, a vector, a quaternion, a transform, a colour, a rectangle.
+#[reflect]
+pub struct Tween<T> {
+    /// Where it starts.
+    pub from: T,
+    /// Where it ends.
+    pub to: T,
+    /// Seconds it takes to move, after the delay.
+    pub duration: f32,
+    /// The curve it moves along.
+    pub ease: Ease,
+    /// Seconds it stays at `from` before it moves.
+    pub delay: f32,
+    elapsed: f32,
+}
+
+impl<T: Lerp> Tween<T> {
+    /// A tween from `from` to `to` over `duration` seconds along `ease`, starting at once.
+    pub fn new(from: T, to: T, duration: f32, ease: Ease) -> Tween<T> {
+        Tween { from, to, duration, ease, delay: 0.0, elapsed: 0.0 }
+    }
+
+    /// A tween that is already at `value` and stays there.
+    pub fn still(value: T) -> Tween<T> {
+        Tween { from: value.clone(), to: value, duration: 0.0, ease: Ease::Linear, delay: 0.0, elapsed: 0.0 }
+    }
+
+    /// The same tween, but waiting `seconds` at `from` before it moves.
+    pub fn after(self, seconds: f32) -> Tween<T> {
+        let Tween { from, to, duration, ease, elapsed, .. } = self;
+        Tween { from, to, duration, ease, delay: seconds, elapsed }
+    }
+
+    /// Move on by `dt` seconds; returns the value then.
+    pub fn update(&mut self, dt: f32) -> T {
+        self.elapsed = (self.elapsed + dt).min(self.delay + self.duration);
+        self.value()
+    }
+
+    /// How far along it is, from 0 to 1, before easing; 0 while it waits.
+    pub fn progress(&self) -> f32 {
+        let moving = self.elapsed - self.delay;
+        if moving < 0.0 {
+            0.0
+        } else if self.duration <= 0.0 {
+            1.0
+        } else {
+            (moving / self.duration).clamp(0.0, 1.0)
+        }
+    }
+
+    /// The value now.
+    pub fn value(&self) -> T {
+        self.from.lerp_to(&self.to, self.ease.apply(self.progress()))
+    }
+
+    /// Whether it is still waiting out its delay.
+    pub fn is_waiting(&self) -> bool {
+        self.elapsed < self.delay
+    }
+
+    /// Whether it has reached `to`.
+    pub fn is_done(&self) -> bool {
+        self.elapsed >= self.delay && self.progress() >= 1.0
+    }
+
+    /// Start over from `from`, delay and all.
+    pub fn restart(&mut self) {
+        self.elapsed = 0.0;
+    }
+
+    /// Jump to the end.
+    pub fn finish(&mut self) {
+        self.elapsed = self.delay + self.duration;
+    }
+
+    /// Head for `to` from where the tween is now, taking `duration` seconds along `ease`,
+    /// without a delay.
+    pub fn retarget(&mut self, to: T, duration: f32, ease: Ease) {
+        self.from = self.value();
+        self.to = to;
+        self.duration = duration;
+        self.ease = ease;
+        self.delay = 0.0;
+        self.elapsed = 0.0;
+    }
+}

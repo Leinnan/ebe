@@ -1,0 +1,908 @@
+// The mixer's graph of buses: each bus is an SDL_mixer group whose mix is taken from it
+// and run, on the audio thread, through the bus's effects, gain and sends into the buses
+// it feeds, down to the master bus and the speakers.
+
+use core::{alloc, dealloc};
+use core::math3d::Vec3;
+use sdl3;
+use sdl3_mixer;
+use sdl3_mixer::sys;
+
+/// Frames over which a change of a bus's gain or a send's level is heard, so that it does
+/// not click.
+pub const RAMP_FRAMES: usize = 256;
+
+/// Seconds of silence going into a reverb after which it stops working, its tail gone.
+const TAIL_SECONDS: f32 = 4.0;
+
+/// A bus of a [Mixer]'s graph: the master bus, the four of [Bus], or one a game added.
+#[copy]
+pub struct BusId {
+    /// Its place among the mixer's buses, in the order they were added; the master is 0.
+    pub index: usize,
+}
+
+impl BusId {
+    /// The master bus, which every other bus feeds in the end.
+    pub fn master() -> BusId {
+        BusId { index: 0 }
+    }
+}
+
+/// How sounds in the world lose their highs: with their distance, as air and walls swallow
+/// them, and behind the listener, as the head does. Each is a cutoff in hertz, 0 for none.
+#[copy]
+#[reflect]
+pub struct Muffle {
+    /// The cutoff of a sound at the [Falloff]'s far distance; it rises to no cutoff at its
+    /// near one.
+    pub far_hz: f32,
+    /// The cutoff of a sound straight behind the listener; it rises to no cutoff at its sides.
+    pub behind_hz: f32,
+}
+
+impl Muffle {
+    /// No muffling: what a mixer starts with.
+    pub fn none() -> Muffle {
+        Muffle { far_hz: 0.0, behind_hz: 0.0 }
+    }
+
+    /// Far sounds dull to 2 kHz, those behind to 7 kHz.
+    pub fn new() -> Muffle {
+        Muffle { far_hz: 2000.0, behind_hz: 7000.0 }
+    }
+}
+
+/// The highest cutoff that still counts as a cutoff.
+const OPEN_HZ: f32 = 20000.0;
+
+/// The low-pass cutoff of a sound at `position` for `listener`, in hertz; 0 for none.
+pub fn muffle_cutoff(muffle: Muffle, falloff: Falloff, listener: Listener, position: Vec3) -> f32 {
+    let offset = position - listener.position;
+    let distance = offset.length();
+    let mut cutoff = OPEN_HZ;
+    if muffle.far_hz > 0.0 && distance > falloff.near {
+        let t = ((distance - falloff.near) / (falloff.far - falloff.near).max(0.001)).clamp(0.0, 1.0);
+        cutoff = cutoff.min(OPEN_HZ * (muffle.far_hz.min(OPEN_HZ) / OPEN_HZ).powf(t));
+    }
+    if muffle.behind_hz > 0.0 && distance > 0.0001 {
+        let facing = offset.dot(listener.forward.normalize_or_zero()) / distance;
+        let behind = (-facing).clamp(0.0, 1.0);
+        cutoff = cutoff.min(OPEN_HZ * (muffle.behind_hz.min(OPEN_HZ) / OPEN_HZ).powf(behind));
+    }
+    if cutoff >= OPEN_HZ * 0.95 { 0.0 } else { cutoff }
+}
+
+/// A send of a bus into another, at a level.
+struct Send {
+    to: usize,
+    level: f32,
+    heard: f32,
+}
+
+/// A bus as the audio thread runs it.
+struct Node {
+    name: String,
+    parent: Option<usize>,
+    group: *sys::MIX_Group,
+    gain: f32,
+    heard: f32,
+    cutoff: f32,
+    low_pass: LowPass,
+    hp_cutoff: f32,
+    hp_q: f32,
+    high_pass: HighPass,
+    bp_center: f32,
+    bp_q: f32,
+    band_pass: BandPass,
+    delay: Option<StereoDelay>,
+    reverb: Option<Freeverb>,
+    compressor: Option<Compressor>,
+    limiter: Option<PeakLimiter>,
+    sends: Vec<Send>,
+    input: Vec<f32>,
+    peak: f32,
+    reduction: f32,
+    /// Frames of silence that went in, in a row.
+    quiet: usize,
+    /// The most playings of sounds on it at once, 0 for no limit.
+    voices: usize,
+}
+
+/// The graph of buses, kept where it does not move: the audio thread is handed its address.
+struct Graph {
+    nodes: Vec<Node>,
+    /// The buses in the order they are run: each before the buses it feeds.
+    order: Vec<usize>,
+    work: Vec<f32>,
+    rate: f32,
+    channels: usize,
+}
+
+/// The state of a voice's filter, kept where it does not move for its track's callback.
+struct VoiceFilter {
+    cutoff: f32,
+    low_pass: LowPass,
+}
+
+fn new_graph() -> *Graph {
+    let graph = Graph { nodes: Vec::new(), order: Vec::new(), work: Vec::new(), rate: RENDER_RATE as f32, channels: 2 };
+    unchecked {
+        let held = alloc::<Graph>(1);
+        held.write(graph);
+        held
+    }
+}
+
+fn free_graph(graph: *Graph) {
+    unchecked {
+        let _ = graph.read();
+        dealloc(graph);
+    }
+}
+
+fn new_filter() -> *VoiceFilter {
+    let filter = VoiceFilter { cutoff: 0.0, low_pass: LowPass::new() };
+    unchecked {
+        let held = alloc::<VoiceFilter>(1);
+        held.write(filter);
+        held
+    }
+}
+
+fn free_filter(filter: *VoiceFilter) {
+    unchecked {
+        let _ = filter.read();
+        dealloc(filter);
+    }
+}
+
+/// A bus group has mixed its tracks: its mix is taken into the bus, and the group gives
+/// silence to SDL_mixer's own mix.
+fn bus_mixed(userdata: *u8, group: *sys::MIX_Group, _spec: *sdl3::sys::SDL_AudioSpec, pcm: *f32, samples: i32) {
+    if samples <= 0 {
+        return;
+    }
+    unchecked {
+        let graph = userdata as *Graph;
+        let buffer = slice_from_raw_mut(pcm, samples as usize);
+        (*graph).take(group, buffer);
+    }
+}
+
+/// Every group has mixed: the graph is run and its master bus becomes what is heard.
+fn all_mixed(userdata: *u8, _mixer: *sys::MIX_Mixer, spec: *sdl3::sys::SDL_AudioSpec, pcm: *f32, samples: i32) {
+    if samples <= 0 {
+        return;
+    }
+    unchecked {
+        let graph = userdata as *Graph;
+        let channels = (*spec).channels.max(1) as usize;
+        let rate = (*spec).freq.max(1) as f32;
+        let buffer = slice_from_raw_mut(pcm, samples as usize);
+        (*graph).finish(buffer, channels, rate);
+    }
+}
+
+/// A voice's samples, before they are mixed: its muffling.
+fn voice_cooked(userdata: *u8, _track: *sys::MIX_Track, spec: *sdl3::sys::SDL_AudioSpec, pcm: *f32, samples: i32) {
+    if samples <= 0 {
+        return;
+    }
+    unchecked {
+        let filter = userdata as *VoiceFilter;
+        if (*filter).cutoff <= 0.0 && !(*filter).low_pass.is_active() {
+            return;
+        }
+        let channels = (*spec).channels.max(1) as usize;
+        let rate = (*spec).freq.max(1) as f32;
+        (*filter).low_pass.set((*filter).cutoff, rate);
+        let buffer = slice_from_raw_mut(pcm, samples as usize);
+        (*filter).low_pass.process_buffer(buffer, channels);
+    }
+}
+
+impl Graph {
+    fn add(&mut self, name: str, parent: Option<usize>, group: *sys::MIX_Group) -> usize {
+        let node = Node {
+            name: String::from(name),
+            parent,
+            group,
+            gain: 1.0,
+            heard: 1.0,
+            cutoff: 0.0,
+            low_pass: LowPass::new(),
+            hp_cutoff: 0.0,
+            hp_q: 0.70710677,
+            high_pass: HighPass::new(),
+            bp_center: 0.0,
+            bp_q: 1.0,
+            band_pass: BandPass::new(),
+            delay: None,
+            reverb: None,
+            compressor: None,
+            limiter: None,
+            sends: Vec::new(),
+            input: Vec::new(),
+            peak: 0.0,
+            reduction: 1.0,
+            quiet: 0,
+            voices: 0,
+        };
+        self.nodes.push(node);
+        let _ = self.relink();
+        self.nodes.len() - 1
+    }
+
+    /// The edges out of bus `b`: its parent and the buses it sends to.
+    fn feeds(&self, b: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        if let Some(p) = self.nodes[b].parent {
+            out.push(p);
+        }
+        for s in self.nodes[b].sends.iter() {
+            out.push(s.to);
+        }
+        out
+    }
+
+    /// Orders the buses so each runs before those it feeds; false, changing nothing, when
+    /// they feed each other in a circle.
+    fn relink(&mut self) -> bool {
+        let n = self.nodes.len();
+        let mut into: Vec<usize> = Vec::new();
+        for _ in 0..n {
+            into.push(0);
+        }
+        for b in 0..n {
+            let feeds = self.feeds(b);
+            for t in feeds.iter() {
+                into[*t] += 1;
+            }
+        }
+        let mut ready: Vec<usize> = Vec::new();
+        for b in 0..n {
+            if into[b] == 0 {
+                ready.push(b);
+            }
+        }
+        let mut order: Vec<usize> = Vec::new();
+        while !ready.is_empty() {
+            let b = ready.remove(0);
+            order.push(b);
+            let feeds = self.feeds(b);
+            for t in feeds.iter() {
+                into[*t] -= 1;
+                if into[*t] == 0 {
+                    ready.push(*t);
+                }
+            }
+        }
+        if order.len() != n {
+            return false;
+        }
+        self.order = order;
+        true
+    }
+
+    fn take(&mut self, group: *sys::MIX_Group, pcm: [mut f32]) {
+        for b in 0..self.nodes.len() {
+            if self.nodes[b].group == group {
+                let node = &mut self.nodes[b];
+                while node.input.len() < pcm.len() {
+                    node.input.push(0.0);
+                }
+                for i in 0..pcm.len() {
+                    node.input[i] = node.input[i] + pcm[i];
+                    pcm[i] = 0.0;
+                }
+                return;
+            }
+        }
+    }
+
+    fn finish(&mut self, pcm: [mut f32], channels: usize, rate: f32) {
+        let n = pcm.len();
+        self.channels = channels;
+        if rate != self.rate {
+            self.rate = rate;
+        }
+        while self.work.len() < n {
+            self.work.push(0.0);
+        }
+        for b in 0..self.nodes.len() {
+            while self.nodes[b].input.len() < n {
+                self.nodes[b].input.push(0.0);
+            }
+        }
+        // what SDL_mixer mixed outside the buses' groups goes into the master bus
+        for i in 0..n {
+            self.nodes[0].input[i] = self.nodes[0].input[i] + pcm[i];
+            pcm[i] = 0.0;
+        }
+        let frames = n / channels;
+        let tail = (TAIL_SECONDS * rate) as usize;
+        for k in 0..self.order.len() {
+            let b = self.order[k];
+            // what came in, into the work buffer
+            let mut silent = true;
+            for i in 0..n {
+                let x = self.nodes[b].input[i];
+                if x != 0.0 {
+                    silent = false;
+                }
+                self.work[i] = x;
+                self.nodes[b].input[i] = 0.0;
+            }
+            if silent {
+                self.nodes[b].quiet += frames;
+            } else {
+                self.nodes[b].quiet = 0;
+            }
+            let quiet = self.nodes[b].quiet;
+            let work = unchecked { slice_from_raw_mut(self.work.as_mut_slice().ptr(), n) };
+            let node = &mut self.nodes[b];
+            node.low_pass.set(node.cutoff, rate);
+            if node.low_pass.is_active() && quiet < tail {
+                node.low_pass.process_buffer(work, channels);
+            }
+            node.high_pass.set(node.hp_cutoff, node.hp_q, rate);
+            if node.high_pass.is_active() && quiet < tail {
+                node.high_pass.process_buffer(work, channels);
+            }
+            node.band_pass.set(node.bp_center, node.bp_q, rate);
+            if node.band_pass.is_active() && quiet < tail {
+                node.band_pass.process_buffer(work, channels);
+            }
+            if quiet < tail {
+                if let Some(delay) = &mut node.delay {
+                    delay.set_rate(rate);
+                    delay.process_buffer(work, channels);
+                }
+                if let Some(verb) = &mut node.reverb {
+                    verb.set_rate(rate);
+                    verb.process_buffer(work, channels);
+                }
+            }
+            if let Some(comp) = &mut node.compressor {
+                comp.process_buffer(work, channels, rate);
+            }
+            // the gain, moving to where it was set over the first frames
+            let from = node.heard;
+            let to = node.gain;
+            for f in 0..frames {
+                let g = if f < RAMP_FRAMES { from + (to - from) * ((f + 1) as f32 / RAMP_FRAMES as f32) } else { to };
+                for ch in 0..channels {
+                    let at = f * channels + ch;
+                    work[at] = work[at] * g;
+                }
+            }
+            node.heard = if frames >= RAMP_FRAMES { to } else { from + (to - from) * (frames as f32 / RAMP_FRAMES as f32) };
+            if let Some(limiter) = &mut node.limiter {
+                limiter.process_buffer(work, channels, rate);
+                node.reduction = node.reduction.min(limiter.take_reduction());
+            }
+            let mut peak = node.peak;
+            for i in 0..n {
+                peak = peak.max(work[i].abs());
+            }
+            node.peak = peak;
+            // on to the buses it feeds
+            let parent = node.parent;
+            let mut sends: Vec<(usize, f32, f32)> = Vec::new();
+            for s in node.sends.iter_mut() {
+                sends.push((s.to, s.heard, s.level));
+                s.heard = if frames >= RAMP_FRAMES { s.level } else { s.heard + (s.level - s.heard) * (frames as f32 / RAMP_FRAMES as f32) };
+            }
+            match parent {
+                Some(p) => {
+                    let into = &mut self.nodes[p].input;
+                    for i in 0..n {
+                        into[i] = into[i] + work[i];
+                    }
+                }
+                None => {
+                    for i in 0..n {
+                        pcm[i] = pcm[i] + work[i];
+                    }
+                }
+            }
+            for (to, from_level, to_level) in sends.iter() {
+                if *from_level == 0.0 && *to_level == 0.0 {
+                    continue;
+                }
+                let into = &mut self.nodes[*to].input;
+                for f in 0..frames {
+                    let level = if f < RAMP_FRAMES { *from_level + (*to_level - *from_level) * ((f + 1) as f32 / RAMP_FRAMES as f32) } else { *to_level };
+                    for ch in 0..channels {
+                        let at = f * channels + ch;
+                        into[at] = into[at] + work[at] * level;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Mixer {
+    fn graph(&self) -> *Graph {
+        self.graph
+    }
+
+    fn lock(&self) {
+        unchecked {
+            sys::MIX_LockMixer(self.raw.raw());
+        }
+    }
+
+    fn unlock(&self) {
+        unchecked {
+            sys::MIX_UnlockMixer(self.raw.raw());
+        }
+    }
+
+    /// Makes the graph's first buses, the master and those of [Bus], and hands SDL_mixer
+    /// its callbacks.
+    fn build_graph(&mut self) {
+        let _ = self.add_bus_under("master", None);
+        for bus in Bus::all() {
+            let name = match bus {
+                Bus::Effects => "effects",
+                Bus::Music => "music",
+                Bus::Announcer => "announcer",
+                Bus::Voice => "voice",
+            };
+            let _ = self.add_bus_under(name, Some(0));
+        }
+        unchecked {
+            sys::MIX_SetPostMixCallback(self.raw.raw(), all_mixed, self.graph as *u8);
+        }
+    }
+
+    fn add_bus_under(&mut self, name: str, parent: Option<usize>) -> BusId {
+        let group = unchecked { sys::MIX_CreateGroup(self.raw.raw()) };
+        self.lock();
+        let index = unchecked { (*self.graph()).add(name, parent, group) };
+        self.unlock();
+        if unchecked { !group.is_null() } {
+            unchecked {
+                sys::MIX_SetGroupPostMixCallback(group, bus_mixed, self.graph as *u8);
+            }
+        }
+        BusId { index }
+    }
+
+    fn group_of(&self, bus: usize) -> *sys::MIX_Group {
+        unchecked { (*self.graph()).nodes[bus].group }
+    }
+
+    fn has_bus(&self, bus: BusId) -> bool {
+        bus.index < self.bus_count()
+    }
+
+    /// Puts a track on bus `bus`'s group.
+    fn route(&self, track: sdl3_mixer::Track, bus: usize) {
+        let group = self.group_of(bus);
+        unchecked {
+            sys::MIX_SetTrackGroup(track.raw(), group);
+        }
+    }
+
+    /// The master bus.
+    pub fn master(&self) -> BusId {
+        BusId::master()
+    }
+
+    /// The graph's bus of one of the four [Bus]es; they feed the master bus.
+    pub fn bus_id(&self, bus: Bus) -> BusId {
+        BusId { index: bus.index() + 1 }
+    }
+
+    /// How many buses the graph has.
+    pub fn bus_count(&self) -> usize {
+        unchecked { (*self.graph()).nodes.len() }
+    }
+
+    /// Adds a bus called `name` feeding `parent`, at full gain with no effects: a pool of
+    /// sounds of its own, a group under one volume, a send's reverb.
+    pub fn add_bus(&mut self, name: str, parent: BusId) -> BusId {
+        let parent = if self.has_bus(parent) { parent.index } else { 0 };
+        self.add_bus_under(name, Some(parent))
+    }
+
+    /// The bus called `name`, the first if there are several.
+    pub fn find_bus(&self, name: str) -> Option<BusId> {
+        let graph = self.graph();
+        for b in 0..self.bus_count() {
+            if unchecked { (*graph).nodes[b].name.as_str() == name } {
+                return Some(BusId { index: b });
+            }
+        }
+        None
+    }
+
+    /// A bus's name.
+    pub fn bus_name(&self, bus: BusId) -> String {
+        if !self.has_bus(bus) {
+            return String::new();
+        }
+        unchecked { (*self.graph()).nodes[bus.index].name.clone() }
+    }
+
+    /// The bus `bus` feeds; `None` for the master.
+    pub fn bus_parent(&self, bus: BusId) -> Option<BusId> {
+        if !self.has_bus(bus) {
+            return None;
+        }
+        match unchecked { (*self.graph()).nodes[bus.index].parent } {
+            Some(p) => Some(BusId { index: p }),
+            None => None,
+        }
+    }
+
+    /// Makes `bus` feed `parent`. An error, changing nothing, for the master bus and for a
+    /// parent fed by `bus` already.
+    pub fn set_bus_parent(&mut self, bus: BusId, parent: BusId) -> Result<(), String> {
+        if !self.has_bus(bus) || !self.has_bus(parent) || bus.index == 0 {
+            return Err(String::from("no such bus, or the master bus"));
+        }
+        self.lock();
+        let graph = self.graph();
+        let ok = unchecked {
+            let before = (*graph).nodes[bus.index].parent;
+            (*graph).nodes[bus.index].parent = Some(parent.index);
+            let ok = (*graph).relink();
+            if !ok {
+                (*graph).nodes[bus.index].parent = before;
+            }
+            ok
+        };
+        self.unlock();
+        if ok { Ok(()) } else { Err(format("{} feeds {} already", self.bus_name(bus), self.bus_name(parent))) }
+    }
+
+    /// A bus's gain, 1 as what comes into it.
+    pub fn bus_gain(&self, bus: BusId) -> f32 {
+        if !self.has_bus(bus) {
+            return 0.0;
+        }
+        unchecked { (*self.graph()).nodes[bus.index].gain }
+    }
+
+    /// Sets a bus's gain; above 1 is louder. It is heard at once, smoothed over
+    /// [RAMP_FRAMES].
+    pub fn set_bus_gain(&mut self, bus: BusId, gain: f32) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        self.lock();
+        unchecked {
+            (*self.graph()).nodes[bus.index].gain = gain.max(0.0);
+        }
+        self.unlock();
+    }
+
+    /// Sends what `from` gives out, after its effects and gain, into `to` too at `level`
+    /// (besides into the bus it feeds): as sounds in a room go into the room's reverb. A level
+    /// of 0 silences the send; changes are smoothed, so a game fades a send by setting it
+    /// each frame. An error, changing nothing, when `to` feeds `from` already.
+    pub fn set_send(&mut self, from: BusId, to: BusId, level: f32) -> Result<(), String> {
+        if !self.has_bus(from) || !self.has_bus(to) || from.index == to.index {
+            return Err(String::from("a send needs two buses"));
+        }
+        self.lock();
+        let graph = self.graph();
+        let ok = unchecked {
+            let node = &mut (*graph).nodes[from.index];
+            let mut found = false;
+            for s in node.sends.iter_mut() {
+                if s.to == to.index {
+                    s.level = level.max(0.0);
+                    found = true;
+                }
+            }
+            if found {
+                true
+            } else {
+                node.sends.push(Send { to: to.index, level: level.max(0.0), heard: 0.0 });
+                let ok = (*graph).relink();
+                if !ok {
+                    let _ = (*graph).nodes[from.index].sends.pop();
+                }
+                ok
+            }
+        };
+        self.unlock();
+        if ok { Ok(()) } else { Err(format("{} feeds {} already", self.bus_name(to), self.bus_name(from))) }
+    }
+
+    /// The level of the send from `from` into `to`, 0 for none.
+    pub fn send_level(&self, from: BusId, to: BusId) -> f32 {
+        if !self.has_bus(from) {
+            return 0.0;
+        }
+        let graph = self.graph();
+        unchecked {
+            for s in (*graph).nodes[from.index].sends.iter() {
+                if s.to == to.index {
+                    return s.level;
+                }
+            }
+        }
+        0.0
+    }
+
+    /// Lets through a bus only what is below `cutoff` hertz: a muffled world under water or
+    /// behind a door. 0 takes the filter away.
+    pub fn set_low_pass(&mut self, bus: BusId, cutoff: f32) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        self.lock();
+        unchecked {
+            (*self.graph()).nodes[bus.index].cutoff = cutoff.max(0.0);
+        }
+        self.unlock();
+    }
+
+    /// The cutoff of a bus's low-pass filter, 0 for none.
+    pub fn low_pass(&self, bus: BusId) -> f32 {
+        if !self.has_bus(bus) {
+            return 0.0;
+        }
+        unchecked { (*self.graph()).nodes[bus.index].cutoff }
+    }
+
+    /// Runs a bus through a [Freeverb] sounding as `reverb` says, or takes it away with
+    /// `None`. Changing the settings of a reverb a bus has keeps its tail ringing. A reverb
+    /// that has had nothing going in for a few seconds rests until something does.
+    pub fn set_reverb(&mut self, bus: BusId, reverb: Option<Reverb>) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        // the delays are made here, not on the audio thread
+        let rate = unchecked { (*self.graph()).rate };
+        let fresh = match reverb {
+            Some(settings) => Some(Freeverb::new(settings, rate)),
+            None => None,
+        };
+        self.lock();
+        unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            match reverb {
+                Some(settings) => {
+                    let mut kept = false;
+                    if let Some(verb) = &mut node.reverb {
+                        verb.set(settings);
+                        kept = true;
+                    }
+                    if !kept {
+                        node.reverb = fresh;
+                    }
+                }
+                None => node.reverb = None,
+            }
+        }
+        self.unlock();
+    }
+
+    /// The settings of a bus's reverb, if it has one.
+    pub fn reverb(&self, bus: BusId) -> Option<Reverb> {
+        if !self.has_bus(bus) {
+            return None;
+        }
+        unchecked {
+            match &(*self.graph()).nodes[bus.index].reverb {
+                Some(verb) => Some(verb.settings()),
+                None => None,
+            }
+        }
+    }
+
+    /// Keeps a bus under a level with a [PeakLimiter], after its gain, or takes it away with
+    /// `None`: on the master bus, what stops many loud sounds at once from clipping.
+    pub fn set_limiter(&mut self, bus: BusId, limiter: Option<Limiter>) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        self.lock();
+        unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            match limiter {
+                Some(settings) => {
+                    let mut kept = false;
+                    if let Some(l) = &mut node.limiter {
+                        l.set(settings);
+                        kept = true;
+                    }
+                    if !kept {
+                        node.limiter = Some(PeakLimiter::new(settings));
+                    }
+                }
+                None => node.limiter = None,
+            }
+        }
+        self.unlock();
+    }
+
+    /// The loudest sample a bus gave out since the last time this was asked, after its
+    /// effects and gain: what a meter shows.
+    pub fn take_bus_peak(&mut self, bus: BusId) -> f32 {
+        if !self.has_bus(bus) {
+            return 0.0;
+        }
+        self.lock();
+        let peak = unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            let peak = node.peak;
+            node.peak = 0.0;
+            peak
+        };
+        self.unlock();
+        peak
+    }
+
+    /// The least gain a bus's limiter gave since the last time this was asked, 1 when it
+    /// did not limit.
+    pub fn take_bus_reduction(&mut self, bus: BusId) -> f32 {
+        if !self.has_bus(bus) {
+            return 1.0;
+        }
+        self.lock();
+        let least = unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            let least = node.reduction;
+            node.reduction = 1.0;
+            least
+        };
+        self.unlock();
+        least
+    }
+
+    /// Makes a bus a pool of at most `voices` playings at once (0 for no limit): a playing
+    /// more takes the voice of the lowest [Play::priority] there, the oldest of those, or is
+    /// left out when every playing is of a higher priority than it. Only the sounds put on
+    /// the bus itself count, not those of the buses that feed it.
+    pub fn set_bus_voices(&mut self, bus: BusId, voices: usize) {
+        if self.has_bus(bus) {
+            unchecked {
+                (*self.graph()).nodes[bus.index].voices = voices;
+            }
+        }
+    }
+
+    /// The most playings a bus may have at once, 0 for no limit.
+    pub fn bus_voices(&self, bus: BusId) -> usize {
+        if !self.has_bus(bus) {
+            return 0;
+        }
+        unchecked { (*self.graph()).nodes[bus.index].voices }
+    }
+
+    /// Puts a sound on `bus` of the graph: its playings go into that bus.
+    pub fn set_sound_output(&mut self, id: SoundId, bus: BusId) {
+        if id.index >= self.sounds.len() || !self.has_bus(bus) {
+            return;
+        }
+        self.sounds[id.index].output = bus.index;
+        for k in 0..self.sounds[id.index].voices.len() {
+            self.route(self.sounds[id.index].voices[k].track, bus.index);
+            self.sounds[id.index].voices[k].output = bus.index;
+        }
+    }
+
+    /// The bus a sound plays into.
+    pub fn sound_output(&self, id: SoundId) -> BusId {
+        if id.index >= self.sounds.len() {
+            return BusId::master();
+        }
+        BusId { index: self.sounds[id.index].output }
+    }
+
+    /// Puts the music on `bus` of the graph, rather than [Bus::Music]'s.
+    pub fn set_music_output(&mut self, bus: BusId) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        self.music_output = bus.index;
+        for t in 0..self.tunes.len() {
+            if let Some(track) = self.tunes[t].track {
+                self.route(track, bus.index);
+            }
+        }
+    }
+
+    /// Sets a bus's high-pass filter cutoff in Hz (0 disables) and resonance Q.
+    pub fn set_high_pass(&mut self, bus: BusId, cutoff_hz: f32, q: f32) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        self.lock();
+        unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            node.hp_cutoff = cutoff_hz.max(0.0);
+            node.hp_q = q.clamp(0.1, 20.0);
+        }
+        self.unlock();
+    }
+
+    /// Sets a bus's band-pass filter center frequency in Hz (0 disables) and bandwidth Q.
+    pub fn set_band_pass(&mut self, bus: BusId, center_hz: f32, q: f32) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        self.lock();
+        unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            node.bp_center = center_hz.max(0.0);
+            node.bp_q = q.clamp(0.1, 20.0);
+        }
+        self.unlock();
+    }
+
+    /// Adds or updates a [StereoDelay] echo on `bus`, or removes it with `None`.
+    pub fn set_delay(&mut self, bus: BusId, delay: Option<Delay>) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        let rate = unchecked { (*self.graph()).rate };
+        let fresh = match delay {
+            Some(s) => Some(StereoDelay::new(s, rate)),
+            None => None,
+        };
+        self.lock();
+        unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            match delay {
+                Some(s) => {
+                    let mut kept = false;
+                    if let Some(d) = &mut node.delay {
+                        d.set(s);
+                        kept = true;
+                    }
+                    if !kept {
+                        node.delay = fresh;
+                    }
+                }
+                None => node.delay = None,
+            }
+        }
+        self.unlock();
+    }
+
+    /// Adds or updates a dynamic range [Compressor] on `bus`, or removes it with `None`.
+    pub fn set_compressor(&mut self, bus: BusId, compressor: Option<CompressorSettings>) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        self.lock();
+        unchecked {
+            let node = &mut (*self.graph()).nodes[bus.index];
+            match compressor {
+                Some(s) => {
+                    let mut kept = false;
+                    if let Some(c) = &mut node.compressor {
+                        c.set(s);
+                        kept = true;
+                    }
+                    if !kept {
+                        node.compressor = Some(Compressor::new(s));
+                    }
+                }
+                None => node.compressor = None,
+            }
+        }
+        self.unlock();
+    }
+
+    /// Puts a stream on `bus` of the graph.
+    pub fn set_stream_output(&mut self, stream: StreamId, bus: BusId) {
+        if !self.has_bus(bus) {
+            return;
+        }
+        if let Some(slot) = self.stream(stream) {
+            self.route(slot.track, bus.index);
+            self.streams[stream.index].output = bus.index;
+        }
+    }
+}

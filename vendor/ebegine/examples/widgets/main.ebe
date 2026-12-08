@@ -1,0 +1,458 @@
+//! A game's inventory, settings and journal as a retained UI (`ebegine::ui::Tree`), laid out
+//! by flexbox and grid (`ebegine::layout`): tabs over three pages, a grid of slots whose items
+//! the pointer drags from one to another (each with a tooltip), a checkbox, two sliders, a
+//! text field, a list of quests with the chosen one's story beside it, and a dialog that asks
+//! before quitting, which keeps the pointer and the keys while it is open. The title and the
+//! hint under the slots are rich text (`ebegine::text::markup`); text of 24 pixels and more is
+//! drawn from distance fields, and letters are kerned. A gamepad steers it too: the d-pad or
+//! the stick moves the focus to the nearest widget that way, the shoulder buttons turn the
+//! tabs, and the line at the bottom names the buttons of the pad connected. "Hold to reset"
+//! is chosen by holding it.
+//!
+//!   ebegine-widgets                      a window; Escape asks to quit, F toggles fullscreen
+//!   ebegine-widgets --tab 1              open on the settings (0 inventory, 2 journal)
+//!   ebegine-widgets --frames 60          draw 60 frames and quit
+//!   ebegine-widgets --script             work the open tab by itself (see `script`)
+//!   ebegine-widgets --dialog             press Escape by itself, which asks to quit
+//!   ebegine-widgets --headless           no window: draw to a texture
+//!   ebegine-widgets --screenshot a.png   save the fortieth frame
+
+use core::math3d::Vec4;
+use ebegine::app::{App, AppDesc};
+use ebegine::assets::Source;
+use ebegine::gpu::{ColorAttachment, PassDesc};
+use ebegine::input;
+use ebegine::input::{Input, PAD_BUTTON_LEFT_TRIGGER_1, PAD_BUTTON_RIGHT_FACE_DOWN, PAD_BUTTON_RIGHT_FACE_RIGHT, PAD_BUTTON_RIGHT_TRIGGER_1, PadKind, Pads};
+use ebegine::layout::{NodeId, Style};
+use ebegine::text;
+use ebegine::text::{Font, Span};
+use ebegine::ui::{Event, Look, Nav, Paint, TextStyle, Tree, Ui, UiEvent};
+use gfx_core::Color;
+use sdl3::Event as Sdl;
+
+const ITEMS: [str; 5] = ["Iron sword", "Healing herbs", "Wolf pelt", "Silver ring", "Torch"];
+const QUESTS: [str; 4] = ["The miller's daughter", "Wolves at the ford", "A ring for the smith", "Lights in the barrow"];
+const STORIES: [str; 4] = [
+    "The miller's daughter has not come back from the forest. Her father last saw her by the old oak, where the path forks towards the marsh.",
+    "Wolves have been taking sheep at the ford. The reeve pays for every pelt brought to the hall before the new moon.",
+    "The smith lost his mother's silver ring in the river. He will forge a blade for whoever finds it.",
+    "Lights were seen on the barrow north of the village. Nobody who went to look has said what they saw.",
+];
+
+struct Options {
+    frames: Option<u64>,
+    tab: usize,
+    script: bool,
+    dialog: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+/// The nodes the game listens to.
+struct Screen {
+    tabs: NodeId,
+    slots: Vec<NodeId>,
+    items: Vec<NodeId>,
+    subtitles: NodeId,
+    music: NodeId,
+    music_value: NodeId,
+    effects: NodeId,
+    effects_value: NodeId,
+    name: NodeId,
+    greeting: NodeId,
+    quests: NodeId,
+    story: NodeId,
+    quit: NodeId,
+    dialog: NodeId,
+    yes: NodeId,
+    no: NodeId,
+    reset: NodeId,
+    controls: NodeId,
+}
+
+fn css(text: str) -> Style {
+    match Style::css(text) {
+        Ok(style) => style,
+        Err(why) => panic("bad style `{}`: {}", text, why),
+    }
+}
+
+fn item_color(k: usize) -> Color {
+    let colors = [Color::rgb(170, 175, 190), Color::rgb(80, 160, 70), Color::rgb(140, 110, 80), Color::rgb(200, 200, 215), Color::rgb(230, 150, 50)];
+    colors[k % colors.len()]
+}
+
+fn build(tree: &mut Tree, start_tab: usize) -> Screen {
+    let title = TextStyle::new(26.0, Color::white());
+    let body = tree.theme.text;
+    let backdrop = tree.add_screen(css("width: 100%; height: 100%; justify-content: center; align-items: center"));
+    let window = tree.panel(backdrop, css("width: 640px; height: 460px; flex-direction: column; padding: 16px; row-gap: 12px"), Paint::of(Look::flat(Color::rgb(28, 30, 38)).with_border(1.0, Color::rgb(70, 74, 90))).rounded(8.0));
+    let header = tree.add(window, css("justify-content: space-between; align-items: center"));
+    let gold = Span::new("", 26.0, Color::white());
+    let heading = text::markup("Wanderer's [color=#e8c060]pack[/color]", &gold).unwrap();
+    tree.rich_label(header, Style::new(), heading, title);
+    let quit = tree.button(header, css("width: 90px; height: 32px"), "Quit");
+    let tabs = tree.tabs(window, css("flex-grow: 1; row-gap: 10px"), ["Inventory", "Settings", "Journal"].as_slice());
+
+    // the inventory: a grid of slots, items in some of them
+    let inventory = tree.tab_page(tabs, 0);
+    let grid = tree.add(inventory, css("display: grid; grid-template-columns: repeat(6, 72px); grid-auto-rows: 72px; gap: 8px; padding: 8px"));
+    let slot_paint = Paint::of(Look::flat(Color::rgb(20, 21, 27)).with_border(1.0, Color::rgb(60, 62, 76))).rounded(4.0);
+    let mut slots: Vec<NodeId> = Vec::new();
+    let mut items: Vec<NodeId> = Vec::new();
+    for k in 0..18 {
+        let slot = tree.panel(grid, css("padding: 6px"), slot_paint);
+        tree.set_drop_target(slot, true);
+        slots.push(slot);
+        if k < ITEMS.len() {
+            let item = tree.panel(slot, css("flex-grow: 1; justify-content: center; align-items: flex-end; padding-bottom: 2px"), Paint::flat(item_color(k)).rounded(6.0));
+            tree.label(item, Style::new(), format("{}", k + 1).as_str(), TextStyle::new(14.0, Color::rgb(20, 20, 20)));
+            tree.set_draggable(item, true);
+            tree.set_tooltip(item, Some(ITEMS[k]));
+            tree.set_tag(item, k as u64);
+            items.push(item);
+        }
+    }
+    let grey = Span::new("", 15.0, Color::rgb(150, 150, 160));
+    let hint = text::markup("[color=#e8c060]Drag[/color] items between the slots; [color=#e8c060]rest the pointer[/color] on one to see what it is.", &grey).unwrap();
+    tree.rich_label(inventory, css("margin-left: 8px"), hint, TextStyle::new(15.0, Color::rgb(150, 150, 160)));
+
+    // the settings: a checkbox, sliders with their values, a name
+    let settings = tree.tab_page(tabs, 1);
+    let form = tree.add(settings, css("display: grid; grid-template-columns: 140px 1fr 50px; column-gap: 12px; row-gap: 14px; align-items: center; padding: 8px"));
+    tree.label(form, Style::new(), "Subtitles", body);
+    let subtitles = tree.checkbox(form, "Shown", true);
+    tree.add(form, Style::new());
+    tree.label(form, Style::new(), "Music", body);
+    let music = tree.slider(form, css("height: 24px"), 0.0, 100.0, 80.0);
+    let music_value = tree.label(form, Style::new(), "80", body);
+    tree.label(form, Style::new(), "Effects", body);
+    let effects = tree.slider(form, css("height: 24px"), 0.0, 100.0, 65.0);
+    tree.set_step(effects, 5.0);
+    let effects_value = tree.label(form, Style::new(), "65", body);
+    tree.label(form, Style::new(), "Name", body);
+    let name = tree.text_input(form, Style::new(), "What are you called?");
+    tree.set_max_chars(name, 24);
+    tree.add(form, Style::new());
+    let greeting = tree.label(settings, css("margin-left: 8px"), "", TextStyle::new(16.0, Color::rgb(150, 190, 240)));
+    let reset = tree.button(settings, css("width: 160px; height: 32px; margin-left: 8px"), "Hold to reset");
+    tree.set_hold(reset, 0.8);
+
+    // the journal: quests on the left, the chosen one's story on the right
+    let journal = tree.tab_page(tabs, 2);
+    let split = tree.add(journal, css("flex-grow: 1; column-gap: 12px; padding: 8px"));
+    let quests = tree.list(split, css("width: 240px; height: 260px"), QUESTS.as_slice());
+    tree.set_paint(quests, Paint::flat(Color::rgb(20, 21, 27)).rounded(4.0));
+    let story = tree.label(split, css("flex-grow: 1; flex-basis: 0px"), "Choose a quest.", body);
+
+    // asks before quitting; shown when needed
+    let dialog = tree.add_screen(css("width: 100%; height: 100%; justify-content: center; align-items: center"));
+    tree.set_paint(dialog, Paint::flat(Color::rgba(0, 0, 0, 150)));
+    let card = tree.panel(dialog, css("width: 320px; flex-direction: column; padding: 18px; row-gap: 16px; align-items: center"), Paint::of(Look::flat(Color::rgb(36, 38, 48)).with_border(1.0, Color::rgb(90, 94, 110))).rounded(8.0));
+    tree.label(card, Style::new(), "Leave the game?", title);
+    let row = tree.add(card, css("column-gap: 12px"));
+    let yes = tree.button(row, css("width: 110px; height: 36px"), "Leave");
+    let no = tree.button(row, css("width: 110px; height: 36px"), "Stay");
+    tree.set_visible(dialog, false);
+
+    tree.set_choice(tabs, Some(start_tab));
+    let controls = tree.label(window, Style::new(), controls_text(None).as_str(), TextStyle::new(14.0, Color::rgb(120, 122, 136)));
+    Screen { tabs, slots, items, subtitles, music, music_value, effects, effects_value, name, greeting, quests, story, quit, dialog, yes, no, reset, controls }
+}
+
+/// The controls of the keyboard, or of a kind of pad by the names on its buttons.
+fn controls_text(pad: Option<PadKind>) -> String {
+    match pad {
+        Some(kind) => format(
+            "{}: choose (hold for Hold to reset)   {}: back   {} / {}: tabs   d-pad: move",
+            kind.button_name(PAD_BUTTON_RIGHT_FACE_DOWN),
+            kind.button_name(PAD_BUTTON_RIGHT_FACE_RIGHT),
+            kind.button_name(PAD_BUTTON_LEFT_TRIGGER_1),
+            kind.button_name(PAD_BUTTON_RIGHT_TRIGGER_1),
+        ),
+        None => String::from("Tab and the arrows: move   Return: choose   Escape: back"),
+    }
+}
+
+/// Answers what happened; whether to quit.
+fn respond(tree: &mut Tree, s: &Screen, events: &Vec<UiEvent>) -> bool {
+    for e in events.iter() {
+        if e.node == s.quit && e.event == Event::Clicked {
+            tree.set_visible(s.dialog, true);
+            tree.push_modal(s.dialog);
+        }
+        if (e.node == s.no && e.event == Event::Clicked) || (e.node == s.dialog && e.event == Event::Cancelled) {
+            tree.pop_modal();
+            tree.set_visible(s.dialog, false);
+        }
+        if e.node == s.yes && e.event == Event::Clicked {
+            return true;
+        }
+        if e.node == s.reset && e.event == Event::Clicked {
+            tree.set_value(s.music, 80.0);
+            tree.set_value(s.effects, 65.0);
+            tree.set_text(s.music_value, "80");
+            tree.set_text(s.effects_value, "65");
+        }
+        if e.node == s.music && e.event == Event::Changed {
+            tree.set_text(s.music_value, format("{}", tree.value(s.music).round() as i32).as_str());
+        }
+        if e.node == s.effects && e.event == Event::Changed {
+            tree.set_text(s.effects_value, format("{}", tree.value(s.effects).round() as i32).as_str());
+        }
+        if e.node == s.subtitles && e.event == Event::Changed {
+            tree.set_text(s.subtitles, if tree.is_on(s.subtitles) { "Shown" } else { "Hidden" });
+        }
+        if e.node == s.name && (e.event == Event::Changed || e.event == Event::Submitted) {
+            let name = String::from(tree.text(s.name));
+            tree.set_text(s.greeting, if name.is_empty() { String::new() } else { format("Well met, {}.", name) }.as_str());
+        }
+        if e.node == s.quests && e.event == Event::Changed {
+            match tree.choice(s.quests) {
+                Some(k) => tree.set_text(s.story, STORIES[k]),
+                None => {}
+            }
+        }
+        // an item dropped on a slot goes there; one already there swaps into the item's old slot
+        match e.event {
+            Event::Dropped(Some(slot)) => {
+                let item = e.node;
+                let from = tree.layout.parent(item);
+                let there: Vec<NodeId> = tree.layout.children(slot).clone();
+                tree.layout.add_child(slot, item);
+                match from {
+                    Some(old) => {
+                        for other in there.iter() {
+                            if *other != item {
+                                tree.layout.add_child(old, *other);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What `--script` does on each tab: on the inventory, drags the first item to the eighth
+/// slot and rests the pointer on it until its tooltip shows; on the settings, types a name
+/// and drags the music down; in the journal, chooses the second quest. With `--dialog` it
+/// presses Escape, which asks to quit.
+fn script(keys: &mut Input, tree: &Tree, s: &Screen, scale: f32, tab: usize, dialog: bool, drawn: u64) {
+    let point = |node: NodeId, fx: f32, fy: f32| -> (f32, f32) {
+        let r = tree.rect(node);
+        ((r.x + r.width * fx) * scale, (r.y + r.height * fy) * scale)
+    };
+    let motion = |keys: &mut Input, at: (f32, f32)| {
+        keys.feed(&Sdl::MouseMotion { x: at.0, y: at.1, xrel: 1.0, yrel: 1.0, buttons: 0, window_id: 1 });
+    };
+    if dialog {
+        if drawn == 3 {
+            keys.inject_key(input::KEY_ESCAPE, true);
+        }
+        if drawn == 4 {
+            keys.inject_key(input::KEY_ESCAPE, false);
+        }
+        return;
+    }
+    if tab == 0 && s.items.len() > 0 {
+        let from = point(s.slots[0], 0.5, 0.5);
+        let to = point(s.slots[7], 0.5, 0.5);
+        if drawn == 2 {
+            motion(keys, from);
+        }
+        if drawn == 3 {
+            keys.feed(&Sdl::MouseButtonDown { button: 1, x: from.0, y: from.1, clicks: 1, window_id: 1 });
+        }
+        if drawn >= 4 && drawn < 8 {
+            let t = (drawn - 3) as f32 / 4.0;
+            motion(keys, (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+        }
+        if drawn == 8 {
+            keys.feed(&Sdl::MouseButtonUp { button: 1, x: to.0, y: to.1, window_id: 1 });
+        }
+    }
+    if tab == 1 {
+        let field = point(s.name, 0.5, 0.5);
+        if drawn == 2 {
+            motion(keys, field);
+        }
+        if drawn == 3 {
+            keys.feed(&Sdl::MouseButtonDown { button: 1, x: field.0, y: field.1, clicks: 1, window_id: 1 });
+        }
+        if drawn == 4 {
+            keys.feed(&Sdl::MouseButtonUp { button: 1, x: field.0, y: field.1, window_id: 1 });
+        }
+        if drawn == 6 {
+            keys.feed(&Sdl::TextInput { text: String::from("Mira of the ford"), window_id: 1 });
+        }
+        let knob = point(s.music, 0.8, 0.5);
+        let lower = point(s.music, 0.3, 0.5);
+        if drawn == 8 {
+            motion(keys, knob);
+        }
+        if drawn == 9 {
+            keys.feed(&Sdl::MouseButtonDown { button: 1, x: knob.0, y: knob.1, clicks: 1, window_id: 1 });
+        }
+        if drawn == 10 {
+            motion(keys, lower);
+        }
+        if drawn == 11 {
+            keys.feed(&Sdl::MouseButtonUp { button: 1, x: lower.0, y: lower.1, window_id: 1 });
+        }
+    }
+    if tab == 2 {
+        let line = tree.layout.children(s.quests)[1];
+        let at = point(line, 0.3, 0.5);
+        if drawn == 2 {
+            motion(keys, at);
+        }
+        if drawn == 3 {
+            keys.feed(&Sdl::MouseButtonDown { button: 1, x: at.0, y: at.1, clicks: 1, window_id: 1 });
+        }
+        if drawn == 4 {
+            keys.feed(&Sdl::MouseButtonUp { button: 1, x: at.0, y: at.1, window_id: 1 });
+        }
+    }
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine widgets", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+    let files = Source::resources();
+    let mut font = Font::new(app.gpu(), files.bytes("assets/DroidSans.ttf").map_err(|e| String::from(e.message()))?).map_err(|e| String::from(e.message()))?;
+    font.kerning = true;
+    font.set_field(24.0);
+    let mut ui = Ui::new(app.gpu(), app.format(), font).map_err(|e| String::from(e.message()))?;
+    let mut tree = Tree::for_ui(&ui);
+    let screen = build(&mut tree, options.tab);
+    let mut pads = Pads::new();
+    let mut pad_kind: Option<PadKind> = None;
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        let scale = frame.height() as f32 / 600.0;
+        if options.script {
+            script(&mut keys, &tree, &screen, scale, options.tab, options.dialog, drawn);
+        }
+        if keys.key_pressed(input::KEY_F) && !tree.wants_keyboard() {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        let dt = if options.script || options.headless { 1.0 / 60.0 } else { frame.dt };
+        // the gamepads (none without a window), and the names of the first one's buttons
+        let snapshots = if options.headless { Vec::new() } else { pads.poll() };
+        let kind = if snapshots.len() > 0 { Some(snapshots[0].kind) } else { None };
+        if kind != pad_kind {
+            pad_kind = kind;
+            tree.set_text(screen.controls, controls_text(kind).as_str());
+        }
+        tree.navigate(&Nav::pads(snapshots.as_slice()), dt);
+        // laid out for a target 600 lines tall, magnified on a bigger one
+        ui.set_scale(scale);
+        tree.update(&keys, ui.screen_rect(), scale, dt);
+        let events = tree.take_events();
+        if respond(&mut tree, &screen, &events) {
+            app.quit();
+        }
+        // Escape that the tree had no use for (no dialog open, nothing being typed) asks to quit
+        let escape_used = Tree::happened(events.as_slice(), screen.dialog, Event::Cancelled) || events.iter().any(|e: &UiEvent| -> bool { e.event == Event::EditEnded || e.event == Event::Unfocused });
+        if keys.key_pressed(input::KEY_ESCAPE) && !escape_used && tree.modal().is_none() {
+            tree.set_visible(screen.dialog, true);
+            tree.push_modal(screen.dialog);
+        }
+        // the text field takes typing (and shows an on-screen keyboard where there is one)
+        for e in events.iter() {
+            match app.window() {
+                Some(window) => {
+                    if e.event == Event::EditStarted {
+                        window.start_text_input();
+                    }
+                    if e.event == Event::EditEnded {
+                        window.stop_text_input();
+                    }
+                }
+                None => {}
+            }
+        }
+        ui.begin(app.gpu(), &keys, frame.width(), frame.height(), dt);
+        tree.draw(&mut ui);
+        ui.end();
+        {
+            let mut pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), Vec4::new(0.05, 0.06, 0.09, 1.0))].as_slice()));
+            ui.flush(app.gpu(), &pass);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+        drawn += 1;
+        if drawn == 40 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+            let tip = match tree.tooltip() {
+                Some((text, _)) => String::from(text),
+                None => String::from("none"),
+            };
+            let mut slot = 0;
+            for k in 0..screen.slots.len() {
+                if tree.layout.parent(screen.items[0]) == Some(screen.slots[k]) {
+                    slot = k;
+                }
+            }
+            let quest = match tree.choice(screen.quests) {
+                Some(k) => format("{}", k),
+                None => String::from("none"),
+            };
+            println("drawing {}x{}, {} errors", width, height, app.gpu().error_count());
+            println("tab {}, first item in slot {}, tooltip {}, music {}, name {}, quest {}, dialog {}", tree.choice(screen.tabs).unwrap_or(0), slot, tip, tree.value(screen.music).round() as i32, tree.text(screen.name), quest, tree.modal().is_some());
+        }
+        match options.frames {
+            Some(n) => {
+                if drawn >= n {
+                    break;
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, tab: 0, script: false, dialog: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--script" {
+            options.script = true;
+        } else if arg == "--dialog" {
+            options.script = true;
+            options.dialog = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--tab" && i + 1 < args.len() {
+            i += 1;
+            options.tab = args[i].as_str().parse_uint().unwrap_or(0) as usize;
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-widgets: {}", why),
+    }
+}

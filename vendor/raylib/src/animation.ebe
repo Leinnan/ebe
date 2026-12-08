@@ -1,0 +1,475 @@
+//! Skeletal animation: clips loaded from a file, the skeleton of a model, and poses written by
+//! Ebe code for procedural animation and inverse kinematics.
+//!
+//! A skinned model (glTF, IQM or M3D) has a skeleton: bones with names and parents, parents
+//! always before their children. A pose is a [Transform] for every bone, in model space. The
+//! model keeps three of them: the *bind pose* the mesh was modelled in, the *current pose*, and
+//! for each bone the matrix that moves a vertex from the bind pose to the current one (the
+//! *bone matrices*), which skinning reads.
+//!
+//! There are two ways to pose a model. [update_model_animation] and
+//! [update_model_animation_blend] play clips as raylib does. For a pose made in Ebe, write the
+//! current pose ([Model::set_local_pose] works in each bone's parent space, which is where
+//! rotations are easy to think about, [Model::set_pose] in model space) and turn it into bone
+//! matrices with [Model::update_bone_matrices]. [Model::set_pose_from_animation] starts the pose
+//! from a clip, so a procedural layer can go on top of one:
+//!
+//! ```no_run
+//! # fn pose_rider(mut model: Model, seated: ModelAnimation, frame: f32, head: usize, look: f32) {
+//! model.set_pose_from_animation(seated, frame);
+//! let mut pose = model.local_pose();
+//! pose[head].rotation = Quaternion::from_rotation_y(look) * pose[head].rotation;
+//! model.set_local_pose(pose.as_slice());
+//! model.skin_on_cpu();
+//! # }
+//! ```
+//!
+//! How the bone matrices reach the vertices depends on the model's shader. raylib's default
+//! shader knows nothing of bones, so the vertices are moved on the CPU: [update_model_animation]
+//! does that itself, and after a pose written in Ebe [Model::skin_on_cpu] does. A shader with
+//! the vertex attributes `vertexBoneIndices` and `vertexBoneWeights` and a
+//! `uniform mat4 boneMatrices[N]` skins on the GPU instead: [draw_model] uploads the bone
+//! matrices, and the CPU work is skipped (`skin_on_cpu` leaves such meshes alone):
+//!
+//! ```glsl
+//! in vec3 vertexPosition;
+//! in vec4 vertexBoneIndices;
+//! in vec4 vertexBoneWeights;
+//! uniform mat4 boneMatrices[64];
+//! uniform mat4 mvp;
+//!
+//! void main() {
+//!     vec4 p = vec4(vertexPosition, 1.0);
+//!     vec4 skinned = vertexBoneWeights.x * (boneMatrices[int(vertexBoneIndices.x)] * p)
+//!         + vertexBoneWeights.y * (boneMatrices[int(vertexBoneIndices.y)] * p)
+//!         + vertexBoneWeights.z * (boneMatrices[int(vertexBoneIndices.z)] * p)
+//!         + vertexBoneWeights.w * (boneMatrices[int(vertexBoneIndices.w)] * p);
+//!     gl_Position = mvp * skinned;
+//! }
+//! ```
+
+// clips
+
+/// The animation clips in a file (glTF, IQM, M3D), in the file's order: an error when the file
+/// is not there, and none when it has no animations. Each clip is a sequence of poses sampled
+/// at the file's frame rate; free them together with [unload_model_animations].
+pub fn load_model_animations(path: str) -> Result<Vec<ModelAnimation>, String> {
+    let p = c_string(path);
+    if !unchecked { FileExists(p.as_str().ptr()) } {
+        return Err(format("cannot load animations from `{}`: there is no such file", path));
+    }
+    let mut count: i32 = 0;
+    let clips = unchecked { LoadModelAnimations(p.as_str().ptr(), &mut count as *i32) };
+    let mut out = Vec::with_capacity(count as usize);
+    if unchecked { clips.is_null() } {
+        return Ok(out);
+    }
+    unchecked {
+        for i in 0..count as usize {
+            out.push(*clips.add(i));
+        }
+        // the clips' poses now belong to the copies in `out`; only the array is freed
+        MemFree(clips as *u8);
+    }
+    Ok(out)
+}
+
+/// Free animation clips: each one's poses. The clips cannot be used afterwards.
+pub fn unload_model_animations(animations: Vec<ModelAnimation>) {
+    for i in 0..animations.len() {
+        unload_model_animation(animations[i]);
+    }
+}
+
+/// Free one animation clip's poses.
+pub fn unload_model_animation(animation: ModelAnimation) {
+    if unchecked { animation.keyframe_poses.is_null() } {
+        return;
+    }
+    unchecked {
+        for i in 0..animation.keyframe_count as usize {
+            MemFree(animation.keyframe_poses.add(i).read() as *u8);
+        }
+        MemFree(animation.keyframe_poses as *u8);
+    }
+}
+
+/// Pose `model` at `frame` of a clip and skin it: the current pose, the bone matrices and, for
+/// meshes drawn with a shader that does not skin, the vertices. A fractional frame
+/// interpolates between the two frames around it, and frames past the end wrap around.
+pub fn update_model_animation(model: Model, animation: ModelAnimation, frame: f32) {
+    unchecked {
+        UpdateModelAnimation(model, animation, frame);
+    }
+}
+
+/// Pose `model` between two clips, each at its own frame: `blend` 0.0 is all of `a`, 1.0 all of
+/// `b`. Use it to cross-fade from one clip to the next or to mix two, such as walking and
+/// running by speed. Skins as [update_model_animation] does; nothing changes for a `blend`
+/// outside 0.0 to 1.0.
+pub fn update_model_animation_blend(model: Model, a: ModelAnimation, frame_a: f32, b: ModelAnimation, frame_b: f32, blend: f32) {
+    unchecked {
+        UpdateModelAnimationEx(model, a, frame_a, b, frame_b, blend);
+    }
+}
+
+/// Whether a clip was made for this model's skeleton: it has as many bones.
+pub fn is_model_animation_valid(model: Model, animation: ModelAnimation) -> bool {
+    unchecked { IsModelAnimationValid(model, animation) }
+}
+
+impl ModelAnimation {
+    /// The clip's name, as the file gives it (up to 31 bytes).
+    pub fn name(self) -> String {
+        fixed_c_string(self.name.as_slice())
+    }
+
+    /// How many frames (poses) the clip has.
+    pub fn frame_count(self) -> i32 {
+        self.keyframe_count
+    }
+
+    /// How many bones each of its poses has.
+    pub fn bone_count(self) -> i32 {
+        self.bone_count as i32
+    }
+
+    /// Where `bone` is at `frame` of the clip, in model space.
+    pub fn keyframe(self, frame: i32, bone: i32) -> Transform {
+        if frame < 0 || frame >= self.keyframe_count || bone < 0 || bone >= self.bone_count as i32 {
+            panic("frame {} bone {} is outside the clip `{}`", frame, bone, self.name());
+        }
+        unchecked { *self.keyframe_poses.add(frame as usize).read().add(bone as usize) }
+    }
+}
+
+// the skeleton and the pose
+
+impl Model {
+    /// How many bones the model's skeleton has; 0 for a model without one.
+    pub fn bone_count(&self) -> i32 {
+        self.skeleton.bone_count as i32
+    }
+
+    /// A bone's name.
+    pub fn bone_name(&self, bone: i32) -> String {
+        self.check_bone(bone);
+        unchecked { fixed_c_string((*self.skeleton.bones.add(bone as usize)).name.as_slice()) }
+    }
+
+    /// A bone's parent, which comes before it; -1 for a root.
+    pub fn bone_parent(&self, bone: i32) -> i32 {
+        self.check_bone(bone);
+        unchecked { (*self.skeleton.bones.add(bone as usize)).parent }
+    }
+
+    /// The bone with this name.
+    pub fn find_bone(&self, name: str) -> Option<i32> {
+        for bone in 0..self.bone_count() {
+            if self.bone_name(bone).as_str() == name {
+                return Some(bone);
+            }
+        }
+        None
+    }
+
+    /// Where a bone is in the bind pose, the pose the mesh was modelled in, in model space.
+    pub fn bind_pose(&self, bone: i32) -> Transform {
+        self.check_bone(bone);
+        unchecked { *self.skeleton.bind_pose.add(bone as usize) }
+    }
+
+    /// The bind pose with each bone relative to its parent: what [Model::set_local_pose] takes
+    /// to put the model back as it was modelled.
+    pub fn bind_local_pose(&self) -> Vec<Transform> {
+        let mut out = Vec::with_capacity(self.bone_count() as usize);
+        for bone in 0..self.bone_count() {
+            let parent = self.bone_parent(bone);
+            let global = self.bind_pose(bone);
+            out.push(if parent < 0 { global } else { relative_to(self.bind_pose(parent), global) });
+        }
+        out
+    }
+
+    /// Where a bone is in the current pose, in model space.
+    pub fn pose(&self, bone: i32) -> Transform {
+        self.check_bone(bone);
+        unchecked { *self.current_pose.add(bone as usize) }
+    }
+
+    /// Put one bone of the current pose in model space. Its children do not follow; call
+    /// [Model::update_bone_matrices] once the pose is done.
+    pub fn set_pose(&mut self, bone: i32, transform: Transform) {
+        self.check_bone(bone);
+        unchecked {
+            self.current_pose.add(bone as usize).write(transform);
+        }
+    }
+
+    /// The current pose with each bone relative to its parent (roots as they are), indexed by
+    /// bone.
+    pub fn local_pose(&self) -> Vec<Transform> {
+        let mut out = Vec::with_capacity(self.bone_count() as usize);
+        for bone in 0..self.bone_count() {
+            let parent = self.bone_parent(bone);
+            let global = self.pose(bone);
+            out.push(if parent < 0 { global } else { relative_to(self.pose(parent), global) });
+        }
+        out
+    }
+
+    /// Set the whole current pose from transforms relative to each bone's parent, one a bone,
+    /// and update the bone matrices from it. A child follows its parent, so turning a shoulder
+    /// moves the arm. It panics unless there is a transform for every bone.
+    pub fn set_local_pose(&mut self, pose: [Transform]) {
+        let count = self.bone_count();
+        if pose.len() != count as usize {
+            panic("set_local_pose takes {} transforms, one a bone, not {}", count, pose.len());
+        }
+        for bone in 0..count {
+            let parent = self.bone_parent(bone);
+            let local = pose[bone as usize];
+            let global = if parent < 0 || parent >= bone { local } else { then(self.pose(parent), local) };
+            unchecked {
+                self.current_pose.add(bone as usize).write(global);
+            }
+        }
+        self.update_bone_matrices();
+    }
+
+    /// Set the current pose from `frame` of a clip, interpolating between frames as
+    /// [update_model_animation] does, without updating the bone matrices or skinning: a
+    /// starting point for a procedural pose.
+    pub fn set_pose_from_animation(&mut self, animation: ModelAnimation, frame: f32) {
+        let count = min_i32(self.bone_count(), animation.bone_count as i32);
+        if animation.keyframe_count <= 0 {
+            return;
+        }
+        let (a, b, t) = frames_around(animation, frame);
+        for bone in 0..count {
+            let pose = mix(animation.keyframe(a, bone), animation.keyframe(b, bone), t);
+            unchecked {
+                self.current_pose.add(bone as usize).write(pose);
+            }
+        }
+    }
+
+    /// Set the current pose between two clips, as [update_model_animation_blend] does, without
+    /// updating the bone matrices or skinning.
+    pub fn set_pose_from_animations(&mut self, a: ModelAnimation, frame_a: f32, b: ModelAnimation, frame_b: f32, blend: f32) {
+        let count = min_i32(self.bone_count(), min_i32(a.bone_count as i32, b.bone_count as i32));
+        if a.keyframe_count <= 0 || b.keyframe_count <= 0 {
+            return;
+        }
+        let (a0, a1, at) = frames_around(a, frame_a);
+        let (b0, b1, bt) = frames_around(b, frame_b);
+        for bone in 0..count {
+            let from = mix(a.keyframe(a0, bone), a.keyframe(a1, bone), at);
+            let to = mix(b.keyframe(b0, bone), b.keyframe(b1, bone), bt);
+            unchecked {
+                self.current_pose.add(bone as usize).write(mix(from, to, blend.clamp(0.0, 1.0)));
+            }
+        }
+    }
+
+    /// Recompute the bone matrices from the current pose, as raylib does after playing a clip:
+    /// each moves a vertex from where its bone is in the bind pose to where it is now. A
+    /// skinning shader gets them from [draw_model]; for the default shader, follow with
+    /// [Model::skin_on_cpu].
+    pub fn update_bone_matrices(&mut self) {
+        if unchecked { self.bone_matrices.is_null() } {
+            return;
+        }
+        for bone in 0..self.bone_count() {
+            let matrix = inverse_matrix_of(self.bind_pose(bone)) * self.pose(bone).matrix();
+            unchecked {
+                self.bone_matrices.add(bone as usize).write(matrix);
+            }
+        }
+    }
+
+    /// Move the vertices and normals of the model's skinned meshes by the bone matrices and
+    /// send them to the GPU, as [update_model_animation] does for raylib's default shader.
+    /// Meshes whose material's shader skins on the GPU are left alone.
+    pub fn skin_on_cpu(&mut self) {
+        if unchecked { self.bone_matrices.is_null() } {
+            return;
+        }
+        let bones = self.bone_count() as usize;
+        let mut normal_matrices: Vec<Matrix> = Vec::with_capacity(bones);
+        for bone in 0..bones {
+            normal_matrices.push(invert(unchecked { self.bone_matrices.add(bone).read() }).transpose());
+        }
+        for m in 0..self.mesh_count as usize {
+            unchecked {
+                let mesh = self.meshes.add(m);
+                if (*mesh).bone_weights.is_null() || (*mesh).bone_indices.is_null() {
+                    continue;
+                }
+                let material = *self.materials.add(self.mesh_material.add(m).read() as usize);
+                if !material.shader.locs.is_null() && material.shader.locs.add(SHADER_LOC_VERTEX_BONEIDS as usize).read() != -1 {
+                    continue;
+                }
+                skin_mesh(mesh, self.bone_matrices, normal_matrices.as_slice());
+            }
+        }
+    }
+
+    fn check_bone(&self, bone: i32) {
+        if bone < 0 || bone >= self.bone_count() {
+            panic("bone {} is outside the model's {} bones", bone, self.bone_count());
+        }
+    }
+}
+
+/// Skin one mesh on the CPU into its animated vertex buffers and upload them, as raylib's
+/// `UpdateModelAnimationVertexBuffers` does.
+fn skin_mesh(mesh: *Mesh, bone_matrices: *Matrix, normal_matrices: [Matrix]) {
+    unchecked {
+        let count = (*mesh).vertex_count as usize;
+        let has_normals = !(*mesh).normals.is_null();
+        if (*mesh).anim_vertices.is_null() {
+            (*mesh).anim_vertices = MemAlloc((count * 12) as u32) as *f32;
+        }
+        if has_normals && (*mesh).anim_normals.is_null() {
+            (*mesh).anim_normals = MemAlloc((count * 12) as u32) as *f32;
+        }
+        let vertices = (*mesh).vertices;
+        let normals = (*mesh).normals;
+        let out_vertices = (*mesh).anim_vertices;
+        let out_normals = (*mesh).anim_normals;
+        let weights = (*mesh).bone_weights;
+        let indices = (*mesh).bone_indices;
+        for v in 0..count {
+            let p = Vector3::new(vertices.add(v * 3).read(), vertices.add(v * 3 + 1).read(), vertices.add(v * 3 + 2).read());
+            let mut moved = Vector3::zero();
+            let mut n = Vector3::zero();
+            let mut turned = Vector3::zero();
+            if has_normals {
+                n = Vector3::new(normals.add(v * 3).read(), normals.add(v * 3 + 1).read(), normals.add(v * 3 + 2).read());
+            }
+            for j in 0..4 {
+                let weight = weights.add(v * 4 + j).read();
+                if weight == 0.0 {
+                    continue;
+                }
+                let bone = indices.add(v * 4 + j).read() as usize;
+                moved = moved + p.transform(bone_matrices.add(bone).read()) * weight;
+                if has_normals && bone < normal_matrices.len() {
+                    turned = turned + n.transform(normal_matrices[bone]) * weight;
+                }
+            }
+            out_vertices.add(v * 3).write(moved.x);
+            out_vertices.add(v * 3 + 1).write(moved.y);
+            out_vertices.add(v * 3 + 2).write(moved.z);
+            if has_normals {
+                out_normals.add(v * 3).write(turned.x);
+                out_normals.add(v * 3 + 1).write(turned.y);
+                out_normals.add(v * 3 + 2).write(turned.z);
+            }
+        }
+        let vbo = (*mesh).vbo_id;
+        if !vbo.is_null() {
+            let size = (count * 12) as i32;
+            rlUpdateVertexBuffer(vbo.add(RL_DEFAULT_SHADER_ATTRIB_LOCATION_POSITION as usize).read(), out_vertices as *u8, size, 0);
+            if has_normals {
+                rlUpdateVertexBuffer(vbo.add(RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL as usize).read(), out_normals as *u8, size, 0);
+            }
+        }
+    }
+}
+
+/// The frames of a clip around `frame` and how far between them it is, wrapping around.
+fn frames_around(animation: ModelAnimation, frame: f32) -> (i32, i32, f32) {
+    let count = animation.keyframe_count;
+    let whole = frame.floor();
+    let mut a = (whole as i32) % count;
+    if a < 0 {
+        a += count;
+    }
+    (a, (a + 1) % count, (frame - whole).clamp(0.0, 1.0))
+}
+
+/// The transform `t` of the way from `a` to `b`.
+fn mix(a: Transform, b: Transform, t: f32) -> Transform {
+    Transform { translation: a.translation.lerp(b.translation, t), rotation: a.rotation.slerp(b.rotation, t), scale: a.scale.lerp(b.scale, t) }
+}
+
+/// `local`, given relative to `parent`, in the space `parent` is given in: how raylib builds
+/// poses from parent joints.
+fn then(parent: Transform, local: Transform) -> Transform {
+    Transform {
+        translation: parent.rotation.rotate(local.translation * parent.scale) + parent.translation,
+        rotation: parent.rotation * local.rotation,
+        scale: local.scale * parent.scale,
+    }
+}
+
+/// `global` relative to `parent`, both in the same space: the inverse of `then`.
+fn relative_to(parent: Transform, global: Transform) -> Transform {
+    let back = parent.rotation.conjugate();
+    let offset = back.rotate(global.translation - parent.translation);
+    Transform {
+        translation: divide(offset, parent.scale),
+        rotation: back * global.rotation,
+        scale: divide(global.scale, parent.scale),
+    }
+}
+
+fn divide(a: Vector3, b: Vector3) -> Vector3 {
+    Vector3::new(a.x / b.x, a.y / b.y, a.z / b.z)
+}
+
+/// The inverse of a transform's matrix: undo the move, then the rotation, then the scale.
+fn inverse_matrix_of(t: Transform) -> Matrix {
+    let s = t.scale;
+    Matrix::translate(-t.translation.x, -t.translation.y, -t.translation.z) * t.rotation.conjugate().to_matrix() * Matrix::scale(1.0 / s.x, 1.0 / s.y, 1.0 / s.z)
+}
+
+/// The inverse of any invertible matrix, as raymath's `MatrixInvert`.
+fn invert(m: Matrix) -> Matrix {
+    let b00 = m.m0 * m.m5 - m.m1 * m.m4;
+    let b01 = m.m0 * m.m6 - m.m2 * m.m4;
+    let b02 = m.m0 * m.m7 - m.m3 * m.m4;
+    let b03 = m.m1 * m.m6 - m.m2 * m.m5;
+    let b04 = m.m1 * m.m7 - m.m3 * m.m5;
+    let b05 = m.m2 * m.m7 - m.m3 * m.m6;
+    let b06 = m.m8 * m.m13 - m.m9 * m.m12;
+    let b07 = m.m8 * m.m14 - m.m10 * m.m12;
+    let b08 = m.m8 * m.m15 - m.m11 * m.m12;
+    let b09 = m.m9 * m.m14 - m.m10 * m.m13;
+    let b10 = m.m9 * m.m15 - m.m11 * m.m13;
+    let b11 = m.m10 * m.m15 - m.m11 * m.m14;
+    let inv = 1.0 / (b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06);
+    Matrix {
+        m0: (m.m5 * b11 - m.m6 * b10 + m.m7 * b09) * inv,
+        m1: (-m.m1 * b11 + m.m2 * b10 - m.m3 * b09) * inv,
+        m2: (m.m13 * b05 - m.m14 * b04 + m.m15 * b03) * inv,
+        m3: (-m.m9 * b05 + m.m10 * b04 - m.m11 * b03) * inv,
+        m4: (-m.m4 * b11 + m.m6 * b08 - m.m7 * b07) * inv,
+        m5: (m.m0 * b11 - m.m2 * b08 + m.m3 * b07) * inv,
+        m6: (-m.m12 * b05 + m.m14 * b02 - m.m15 * b01) * inv,
+        m7: (m.m8 * b05 - m.m10 * b02 + m.m11 * b01) * inv,
+        m8: (m.m4 * b10 - m.m5 * b08 + m.m7 * b06) * inv,
+        m9: (-m.m0 * b10 + m.m1 * b08 - m.m3 * b06) * inv,
+        m10: (m.m12 * b04 - m.m13 * b02 + m.m15 * b00) * inv,
+        m11: (-m.m8 * b04 + m.m9 * b02 - m.m11 * b00) * inv,
+        m12: (-m.m4 * b09 + m.m5 * b07 - m.m6 * b06) * inv,
+        m13: (m.m0 * b09 - m.m1 * b07 + m.m2 * b06) * inv,
+        m14: (-m.m12 * b03 + m.m13 * b01 - m.m14 * b00) * inv,
+        m15: (m.m8 * b03 - m.m9 * b01 + m.m10 * b00) * inv,
+    }
+}
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// The text of a fixed-size C `char` array, up to its first NUL.
+fn fixed_c_string(bytes: [u8]) -> String {
+    let mut len = 0;
+    while len < bytes.len() && bytes[len] != 0 {
+        len += 1;
+    }
+    String::from_utf8_lossy(bytes[0..len])
+}

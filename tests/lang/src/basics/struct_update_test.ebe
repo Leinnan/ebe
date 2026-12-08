@@ -1,0 +1,146 @@
+//! Struct update: `S { a: 1, ..base }` takes the fields not named from another value of the
+//! same type. Fields that own something move out of the base, and the base's own copies of
+//! the named fields are dropped; when every field taken is copy the base stays usable.
+
+use core::sync::Mutex;
+
+static EVENTS: Mutex<String> = Mutex::new(String::new());
+
+fn note(event: str) {
+    let mut events = EVENTS.lock();
+    if events.len() > 0 {
+        events.push_str(" ");
+    }
+    events.push_str(event);
+}
+
+fn taken() -> String {
+    let mut events = EVENTS.lock();
+    let all = String::from(events.as_str());
+    events.clear();
+    all
+}
+
+struct Loud {
+    name: str,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        note(self.name);
+    }
+}
+
+#[copy]
+struct Point3 {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+struct Tuning {
+    speed: f32,
+    grip: f32,
+    label: Loud,
+    tags: Vec<String>,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning { speed: 1.0, grip: 0.5, label: Loud { name: "default" }, tags: Vec::new() }
+    }
+}
+
+struct Couple<T> {
+    first: T,
+    second: T,
+}
+
+fn made(name: str) -> Tuning {
+    note("made");
+    Tuning { speed: 9.0, grip: 9.0, label: Loud { name: name }, tags: Vec::new() }
+}
+
+fn speed() -> f32 {
+    note("speed");
+    4.0
+}
+
+#[test]
+fn copy_structs_take_the_other_fields() {
+    let p = Point3 { x: 1, y: 2, z: 3 };
+    let q = Point3 { y: 20, ..p };
+    assert_eq((p.x, p.y, p.z), (1, 2, 3));
+    assert_eq((q.x, q.y, q.z), (1, 20, 3));
+    let all = Point3 { x: 7, y: 8, z: 9, ..p };
+    assert_eq(all.x + all.y + all.z, 24);
+}
+
+// the tests share one log, so they run as one
+#[test]
+fn owned_fields_move_and_what_is_left_is_dropped() {
+    taken();
+    from_default();
+    from_a_temporary();
+    from_a_variable_that_keeps_its_owned_fields();
+    from_a_moved_variable();
+    named_fields_are_made_before_the_base();
+}
+
+fn from_default() {
+    {
+        let t = Tuning { speed: 2.0, ..Default::default() };
+        assert_eq(t.speed, 2.0);
+        assert_eq(t.grip, 0.5);
+        assert_eq(t.label.name, "default");
+        assert_eq(taken(), "");
+    }
+    assert_eq(taken(), "default");
+}
+
+fn from_a_temporary() {
+    {
+        let t = Tuning { label: Loud { name: "mine" }, ..made("temporary") };
+        assert_eq(taken(), "made temporary");
+        assert_eq(t.speed, 9.0);
+        assert_eq(t.label.name, "mine");
+    }
+    assert_eq(taken(), "mine");
+}
+
+fn from_a_variable_that_keeps_its_owned_fields() {
+    {
+        let base = Tuning::default();
+        let t = Tuning { label: Loud { name: "new" }, tags: Vec::new(), ..base };
+        assert_eq(t.speed, 1.0);
+        // only copy fields were taken, so `base` is whole
+        assert_eq(base.label.name, "default");
+        assert_eq(taken(), "");
+    }
+    assert_eq(taken(), "new default");
+}
+
+fn from_a_moved_variable() {
+    {
+        let base = Tuning::default();
+        let t = Tuning { speed: 3.0, ..base };
+        assert_eq(t.label.name, "default");
+        assert_eq(taken(), "");
+    }
+    assert_eq(taken(), "default");
+}
+
+fn named_fields_are_made_before_the_base() {
+    {
+        let _t = Tuning { label: Loud { name: "named" }, speed: speed(), ..made("base") };
+        assert_eq(taken(), "speed made base");
+    }
+    assert_eq(taken(), "named");
+}
+
+#[test]
+fn generic_structs_take_the_other_fields() {
+    let pair = Couple { first: String::from("x"), ..Couple { first: String::from("y"), second: String::from("z") } };
+    assert_eq(pair.first, "x");
+    assert_eq(pair.second, "z");
+}

@@ -1,0 +1,115 @@
+// Kinds with `fn light` of their own: how the sun and the lamps light their surface.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{DrawList, Instance, KindDesc, Lighting, MaterialDesc, PointLight};
+use gfx_core::Color;
+
+/// A kind whose light is green whatever the surface is, as bright as the light is.
+const GREEN_LIGHT: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    return surface_of(in);
+}
+
+fn light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+    return vec3f(0.0, radiance.g * max(dot(s.normal, l), 0.0), 0.0);
+}
+";
+
+// the middle of a white plate of `kind` lit as `lighting` says, `custom` its draw's numbers
+fn hook_lit(stage: &mut Stage, kind_desc: &KindDesc, module: str, wgsl: str, lighting: &Lighting, custom: Vec4) -> (u8, u8, u8) {
+    stage.library.add(module, wgsl);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, kind_desc).unwrap();
+    let material = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    let plate = plate(stage, 1.0);
+    let mut list = DrawList::new();
+    list.draw_instance(&plate, &material, Instance::new(Mat4::IDENTITY).with_custom(custom));
+    let texels = show_lit(stage, &front(), &list, lighting, false);
+    at(texels.as_slice(), 32, 32)
+}
+
+// the sun shining onto the plate from `towards` (from the plate to the sun), nothing else
+fn sun_from(towards: Vec3) -> Lighting {
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(towards.normalize() * -1.0, 1.0, false));
+    lighting
+}
+
+#[test]
+fn a_kind_with_its_own_light_is_lit_by_it_by_the_sun_and_the_lamps_on_both_tiers() {
+    for tier in [Tier::Baseline, Tier::High] {
+        let mut stage = stage_at(tier);
+        let desc = KindDesc::new("green light").with_light();
+        assert(desc.lit && desc.light);
+        let seen = hook_lit(&mut stage, &desc, "green light", GREEN_LIGHT, &sun_from(Vec3::Z), Vec4::ZERO);
+        assert(seen.0 < 3 && seen.1 > 200 && seen.2 < 3);
+        let mut lamp = Lighting::dark();
+        lamp.points.push(PointLight::new(Vec3::new(0.0, 0.0, 1.0), Color::white(), 2.0, 10.0));
+        let seen = hook_lit(&mut stage, &desc, "green light", GREEN_LIGHT, &lamp, Vec4::ZERO);
+        assert(seen.0 < 3 && seen.1 > 100 && seen.2 < 3);
+        assert(clean(&mut stage));
+    }
+}
+
+/// Skin: the light wraps past the edge, reddened there.
+const SKIN: str = "
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.subsurface = in.custom.x;
+    s.subsurface_color = vec3f(1.0, 0.2, 0.1);
+    return s;
+}
+
+fn light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+    return wrapped_light(s, l, v, radiance);
+}
+";
+
+#[test]
+fn skin_light_wraps_past_the_edge_tinted() {
+    let mut stage = stage(Format::Rgba8);
+    let desc = KindDesc::new("skin").with_light();
+    // the sun a little behind the plate's edge: none of it without the wrap
+    let behind = sun_from(Vec3::new(1.0, 0.0, -0.3));
+    let without = hook_lit(&mut stage, &desc, "skin", SKIN, &behind, Vec4::ZERO);
+    assert_eq(without, (0, 0, 0));
+    let wrapped = hook_lit(&mut stage, &desc, "skin", SKIN, &behind, Vec4::new(1.0, 0.0, 0.0, 0.0));
+    assert(wrapped.0 > 40 && wrapped.0 > wrapped.1 * 2 && wrapped.1 >= wrapped.2);
+    // straight on, the wrap darkens what the plain light would show, no redder
+    let straight = hook_lit(&mut stage, &desc, "skin", SKIN, &sun_from(Vec3::Z), Vec4::new(1.0, 0.0, 0.0, 0.0));
+    let plain = hook_lit(&mut stage, &desc, "skin", SKIN, &sun_from(Vec3::Z), Vec4::ZERO);
+    assert(straight.0 < plain.0 && straight.0 > 0 && close((straight.0, straight.0, straight.0), straight));
+    assert(clean(&mut stage));
+}
+
+/// Hair: the highlight's place along the normal is a number of the draw, handed from
+/// `fn surface` to `fn light` in a private variable.
+const HAIR: str = "
+var<private> hair_shift: f32;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = vec3f(0.1, 0.05, 0.02);
+    s.roughness = 0.3;
+    s.anisotropy_direction = vec3f(0.0, 1.0, 0.0);
+    hair_shift = in.custom.x;
+    return s;
+}
+
+fn light(s: Surface, l: vec3f, v: vec3f, radiance: vec3f) -> vec3f {
+    return strand_light(s, l, v, radiance, hair_shift);
+}
+";
+
+#[test]
+fn hair_light_has_a_highlight_across_the_strands() {
+    let mut stage = stage(Format::Rgba8);
+    let desc = KindDesc::new("hair").with_light();
+    // the eye and the sun straight in front: across the strands where nothing moves it
+    let on = hook_lit(&mut stage, &desc, "hair", HAIR, &sun_from(Vec3::Z), Vec4::ZERO);
+    let off = hook_lit(&mut stage, &desc, "hair", HAIR, &sun_from(Vec3::Z), Vec4::new(1.0, 0.0, 0.0, 0.0));
+    assert(on.0 > off.0 + 50);
+    // without it, the dark hair's own colour
+    assert(off.0 < 60 && off.0 >= off.1);
+    assert(clean(&mut stage));
+}

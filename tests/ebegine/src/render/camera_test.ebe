@@ -1,0 +1,113 @@
+// Cameras: where the points of a world land on a target, and back.
+
+use core::math3d::{Vec2, Vec3};
+use ebegine::render::{Camera, Projection, View, Viewport};
+
+fn about(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+fn about3(a: Vec3, b: Vec3) -> bool {
+    about(a.x, b.x) && about(a.y, b.y) && about(a.z, b.z)
+}
+
+#[test]
+fn what_a_camera_looks_at_is_in_the_middle_of_its_target() {
+    let camera = Camera::perspective(1.0).looking_at(Vec3::new(3.0, 2.0, 5.0), Vec3::new(1.0, 0.0, -1.0), Vec3::Y);
+    let port = Viewport::new(800, 600);
+    assert(about(port.aspect(), 800.0 / 600.0));
+    let middle = camera.world_to_screen(Vec3::new(1.0, 0.0, -1.0), port).unwrap();
+    assert(about(middle.x, 400.0) && about(middle.y, 300.0));
+    assert(about3(camera.position(), Vec3::new(3.0, 2.0, 5.0)));
+    let towards = (Vec3::new(1.0, 0.0, -1.0) - camera.position()).normalize();
+    assert(about3(camera.forward(), towards));
+    // what is above the middle in the world is above it on the target, where y is less
+    let above = camera.world_to_screen(Vec3::new(1.0, 1.0, -1.0), port).unwrap();
+    assert(above.y < 300.0 && about(above.x, 400.0));
+    // nothing behind the camera is on the target
+    assert(camera.world_to_screen(camera.position() - towards * 2.0, port).is_none());
+}
+
+#[test]
+fn the_ray_through_a_pixel_passes_what_is_drawn_there() {
+    let camera = Camera::perspective(0.9).looking_at(Vec3::new(0.0, 4.0, 8.0), Vec3::ZERO, Vec3::Y);
+    let port = Viewport { x: 100, y: 50, width: 640, height: 360 };
+    let point = Vec3::new(1.5, 0.5, -2.0);
+    let pixel = camera.world_to_screen(point, port).unwrap();
+    assert(port.contains(pixel));
+    let ray = camera.ray_through(pixel, port);
+    let along = ray.direction.normalize();
+    let to_point = point - ray.origin;
+    // the point's distance from the ray's line
+    let off = (to_point - along * to_point.dot(along)).length();
+    assert(off < 0.01);
+    // the ray starts on the near plane, in front of the camera
+    assert(about((ray.origin - camera.position()).dot(camera.forward()), 0.1));
+}
+
+#[test]
+fn depth_runs_from_nought_at_the_near_plane_to_one_at_the_far() {
+    let camera = Camera::perspective(1.0).with_range(0.5, 50.0);
+    assert_eq((camera.projection.near(), camera.projection.far()), (0.5, 50.0));
+    let clip = camera.view_projection(1.0);
+    let near = clip * Vec3::new(0.0, 0.0, -0.5).extend(1.0);
+    let far = clip * Vec3::new(0.0, 0.0, -50.0).extend(1.0);
+    assert(about(near.z / near.w, 0.0) && about(far.z / far.w, 1.0));
+    let flat = Camera::orthographic(10.0).with_range(1.0, 11.0);
+    let clip = flat.view_projection(2.0);
+    let near = clip * Vec3::new(0.0, 0.0, -1.0).extend(1.0);
+    let far = clip * Vec3::new(0.0, 0.0, -11.0).extend(1.0);
+    assert(about(near.z, 0.0) && about(far.z, 1.0));
+    // 10 units from top to bottom, twice that across
+    let corner = clip * Vec3::new(10.0, 5.0, -5.0).extend(1.0);
+    assert(about(corner.x, 1.0) && about(corner.y, 1.0));
+    match flat.projection {
+        Projection::Orthographic { height, .. } => assert_eq(height, 10.0),
+        Projection::Perspective { .. } => assert(false),
+    }
+    // the frustum has what is between the planes
+    let seen = flat.frustum(2.0);
+    assert(seen.contains_point(Vec3::new(0.0, 0.0, -5.0)));
+    assert(!seen.contains_point(Vec3::new(0.0, 0.0, -12.0)));
+    assert(!seen.contains_point(Vec3::new(11.0, 0.0, -5.0)));
+}
+
+#[test]
+fn a_viewport_is_split_among_players() {
+    let whole = Viewport::new(1280, 720);
+    let one = whole.split(0, 1);
+    assert_eq((one.x, one.y, one.width, one.height), (0, 0, 1280, 720));
+    let (left, right) = (whole.split(0, 2), whole.split(1, 2));
+    assert_eq((left.x, left.width, left.height), (0, 640, 720));
+    assert_eq((right.x, right.width, right.height), (640, 640, 720));
+    let last = whole.split(3, 4);
+    assert_eq((last.x, last.y, last.width, last.height), (640, 360, 640, 360));
+    let third = whole.split(2, 3);
+    assert_eq((third.x, third.y), (0, 360));
+    let framed = left.inset(4);
+    assert_eq((framed.x, framed.y, framed.width, framed.height), (4, 4, 632, 712));
+    assert(left.contains(Vec2::new(639.0, 10.0)) && !left.contains(Vec2::new(640.0, 10.0)));
+    assert_eq(whole.size(), Vec2::new(1280.0, 720.0));
+    // a target of no size is still a pixel
+    let none = Viewport::new(0, 0);
+    assert_eq((none.width, none.height), (1, 1));
+}
+
+#[test]
+fn a_view_has_the_cameras_matrices_and_axes() {
+    let camera = Camera::perspective(1.0).looking_at(Vec3::new(4.0, 3.0, 2.0), Vec3::ZERO, Vec3::Y).with_range(0.2, 80.0);
+    let port = Viewport::new(320, 200);
+    let view = camera.seen_in(port);
+    assert_eq((view.near, view.far), (0.2, 80.0));
+    assert(about3(view.position, Vec3::new(4.0, 3.0, 2.0)));
+    // right, up and forward are at right angles
+    assert(about(view.right.dot(view.up), 0.0) && about(view.right.dot(camera.forward()), 0.0) && about(view.right.length(), 1.0));
+    assert(view.up.y > 0.0);
+    let through = view.clip_from_world * Vec3::ZERO.extend(1.0);
+    assert(about(through.x / through.w, 0.0) && about(through.y / through.w, 0.0));
+    assert(view.frustum.contains_point(Vec3::ZERO));
+    // the same from the matrices alone
+    let again = View::from_matrices(camera.view(), camera.projection_matrix(port.aspect()), camera.position(), 0.2, 80.0, 320, 200);
+    assert(about3(again.right, view.right) && about3(again.up, view.up));
+    assert_eq((again.viewport.width, again.viewport.height), (320, 200));
+}

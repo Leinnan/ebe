@@ -1,0 +1,156 @@
+//! Compute shaders: work the GPU does on buffers and textures without drawing. Only where
+//! [Caps::compute] says so ([Tier::High]).
+//!
+//! ```ebe no_run
+//! # use ebegine::gpu;
+//! # const DOUBLE: str = "@group(0) @binding(0) var<storage, read_write> numbers: array<u32>; @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { numbers[id.x] = numbers[id.x] * 2u; }";
+//! # let gpu = Gpu::headless()?;
+//! let shader = gpu.shader("double", DOUBLE)?;
+//! let layout = gpu.bind_layout("double", [LayoutEntry::storage(0, gpu::COMPUTE, false)].as_slice());
+//! let pipeline = gpu.compute_pipeline(&ComputePipelineDesc::new(&shader, [&layout].as_slice()))?;
+//! let numbers = gpu.buffer_of(&BufferDesc::storage("numbers", 256));
+//! let group = gpu.bind_group("double", &layout, [Bind::storage(0, &numbers)].as_slice());
+//! let encoder = gpu.encoder("double");
+//! {
+//!     let mut pass = encoder.compute_pass("double", None);
+//!     pass.pipeline(&pipeline);
+//!     pass.bind(0, &group);
+//!     pass.dispatch(1, 1, 1);
+//!     pass.end();
+//! }
+//! gpu.submit(encoder);
+//! ```
+
+use wgpu;
+use ebegine::kit::LoadTimer;
+
+/// What [Gpu::compute_pipeline] makes.
+pub struct ComputePipelineDesc {
+    /// A name for error messages and GPU debuggers.
+    pub label: str,
+    /// The shader with the function.
+    pub shader: &Shader,
+    /// The name of the `@compute` function.
+    pub entry: str,
+    /// The layout of each `@group` the shader has, in order. At most 4.
+    pub layouts: [&BindLayout],
+}
+
+impl ComputePipelineDesc {
+    /// A pipeline whose function is called `cs`.
+    pub fn new(shader: &Shader, layouts: [&BindLayout]) -> ComputePipelineDesc {
+        ComputePipelineDesc { label: "", shader, entry: "cs", layouts }
+    }
+}
+
+/// How dispatches run: a compute shader and the layouts it reads and writes.
+pub struct ComputePipeline {
+    raw: wgpu::ComputePipeline,
+}
+
+impl ComputePipeline {
+    /// The wgpu pipeline itself. Not portable.
+    pub fn raw(&self) -> &wgpu::ComputePipeline {
+        &self.raw
+    }
+}
+
+impl Gpu {
+    /// Makes a compute pipeline. One that does not fit its shader is the error. In a
+    /// browser this waits as [Gpu::pipeline] does: make it before the loop, or with
+    /// [compute_pipeline_now](Gpu::compute_pipeline_now) inside it.
+    pub fn compute_pipeline(&self, desc: &ComputePipelineDesc) -> Result<ComputePipeline, Error> {
+        let timer = LoadTimer::start();
+        let made = self.make_compute_pipeline(desc, true);
+        timer.done("pipeline", desc.label);
+        made
+    }
+
+    /// Makes a compute pipeline without waiting to hear whether it fits its shader, as
+    /// [Gpu::pipeline_now] does for a render pipeline.
+    pub fn compute_pipeline_now(&self, desc: &ComputePipelineDesc) -> Result<ComputePipeline, Error> {
+        let timer = LoadTimer::start();
+        let made = self.make_compute_pipeline(desc, false);
+        timer.done("pipeline", desc.label);
+        made
+    }
+
+    fn make_compute_pipeline(&self, desc: &ComputePipelineDesc, wait: bool) -> Result<ComputePipeline, Error> {
+        if !self.caps.compute {
+            return Err(Error::Pipeline(format("pipeline `{}`: this device has no compute shaders", desc.label)));
+        }
+        if desc.layouts.len() > 4 {
+            return Err(Error::Pipeline(format("pipeline `{}`: at most 4 bind groups", desc.label)));
+        }
+        let mut layouts: Vec<&wgpu::BindGroupLayout> = Vec::new();
+        for layout in desc.layouts.iter() {
+            layouts.push(&layout.raw);
+        }
+        let layout = self.device.create_pipeline_layout(desc.label, layouts.as_slice());
+        let descriptor = wgpu::ComputePipelineDescriptor { label: desc.label, layout: Some(&layout), module: &desc.shader.raw, entry_point: desc.entry, constants: [].as_slice() };
+        if !wait {
+            return Ok(ComputePipeline { raw: self.device.create_compute_pipeline_unchecked(&descriptor) });
+        }
+        match self.device.create_compute_pipeline(&descriptor) {
+            Ok(raw) => Ok(ComputePipeline { raw }),
+            Err(error) => Err(Error::Pipeline(String::from(error.message()))),
+        }
+    }
+}
+
+impl Encoder {
+    /// Begins a pass of compute work. Its dispatches are recorded until the pass is dropped
+    /// (or [ComputePass::end]), and one pass is open at a time. `timing` is where the times
+    /// of its start and end go, from [GpuTimer::time].
+    pub fn compute_pass(&self, label: str, timing: Option<PassTiming>) -> ComputePass {
+        let timestamp_writes = match timing {
+            Some(timing) => Some(wgpu::PassTimestampWrites { query_set: timing.set, beginning_of_pass_write_index: Some(timing.first), end_of_pass_write_index: Some(timing.first + 1) }),
+            None => None,
+        };
+        ComputePass { raw: self.raw.begin_compute_pass(label, timestamp_writes) }
+    }
+}
+
+/// An open pass of compute work.
+pub struct ComputePass {
+    raw: wgpu::ComputePass,
+}
+
+impl ComputePass {
+    /// The pipeline of the dispatches that follow.
+    pub fn pipeline(&self, pipeline: &ComputePipeline) {
+        self.raw.set_pipeline(&pipeline.raw);
+    }
+
+    /// The bind group of `@group(index)` for the dispatches that follow.
+    pub fn bind(&self, index: u32, group: &BindGroup) {
+        self.raw.set_bind_group(index, &group.raw, [].as_slice());
+    }
+
+    /// A bind group with dynamic uniforms, as [RenderPass::bind_at].
+    pub fn bind_at(&self, index: u32, group: &BindGroup, offsets: [u32]) {
+        self.raw.set_bind_group(index, &group.raw, offsets);
+    }
+
+    /// Runs the shader `x` times `y` times `z` times, each run a group of the size its
+    /// `@workgroup_size` says.
+    pub fn dispatch(&self, x: u32, y: u32, z: u32) {
+        self.raw.dispatch_workgroups(x, y, z);
+    }
+
+    /// Runs the shader as many times as the three numbers at `offset` in a
+    /// [BufferKind::Indirect] buffer say.
+    pub fn dispatch_indirect(&self, buffer: &Buffer, offset: u64) {
+        self.raw.dispatch_workgroups_indirect(&buffer.raw, offset);
+    }
+
+    /// Ends the pass now, which dropping it does too.
+    pub fn end(&mut self) {
+        self.raw.end();
+    }
+
+    /// The wgpu pass itself. Not portable.
+    pub fn raw(&self) -> &wgpu::ComputePass {
+        &self.raw
+    }
+}

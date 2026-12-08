@@ -1,0 +1,401 @@
+//! The light from all around that corners and creases do not get: [Occlusion].
+//!
+//! Light from the sky and from everything around comes to a surface from every side it
+//! faces, unless something near stands in the way: the foot of a wall, the inside of a
+//! fold, the ground under a chair. The maps that shadows are read from know nothing of
+//! that light, so without more a scene's corners are as bright as its open floor, and
+//! nothing seems to stand on anything.
+//!
+//! On [Tier::High] a view drawn after a prepass already knows how deep and which way
+//! round everything it sees is. [Renderer::render_view] looks along a few directions
+//! across the picture from each texel for what rises above the surface there, within
+//! [Occlusion::radius], and has the light from all around dimmed by how much of the sky
+//! over the surface that hides, and taken from the side that is left open. The few
+//! directions are others at each texel and in each frame; what is found is smoothed over
+//! the texels around and joined to what the frames before found.
+
+use core::math3d::{Mat4, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Sampler, SamplerDesc, Texture, VertexLayout};
+use ebegine::shader::Library;
+
+/// How [Renderer::render_view] finds what stands in the way of the light from all around
+/// ([SceneSettings::occlusion]).
+#[copy]
+pub struct Occlusion {
+    /// How far around a point things are looked for that stand in the light's way, in the
+    /// world's units. 0 looks for nothing.
+    pub radius: f32,
+    /// The power the part of the light that comes is raised to: more than 1 darkens the
+    /// corners further.
+    pub power: f32,
+    /// How many directions across the picture are looked along from each texel, 1 to 8.
+    pub slices: u32,
+    /// How many places are looked at along each direction, each way, 1 to 8.
+    pub steps: u32,
+    /// How much of what is shown is the frame's own answer, 0 to 1: less is smoother, and
+    /// slower to follow what moves.
+    pub blend: f32,
+}
+
+impl Occlusion {
+    /// Nothing is looked for.
+    pub fn off() -> Occlusion {
+        Occlusion { radius: 0.0, ..Occlusion::new() }
+    }
+
+    /// Half a unit around each point, along three directions, three places each way.
+    pub fn new() -> Occlusion {
+        Occlusion { radius: 0.5, power: 1.5, slices: 3, steps: 3, blend: 0.1 }
+    }
+
+    /// Looking `radius` units around each point.
+    pub fn with_radius(self, radius: f32) -> Occlusion {
+        Occlusion { radius, ..self }
+    }
+
+    /// Whether anything is looked for.
+    pub fn is_on(self) -> bool {
+        self.radius > 0.0
+    }
+}
+
+// how many numbers the shader's Occlusion is
+const OCCLUSION_NUMBERS: usize = 76;
+
+// the two bind groups of a view's passes, and the textures they were made of
+struct OccluderGroup {
+    ids: [u64; 5],
+    find: BindGroup,
+    settle: BindGroup,
+}
+
+// what is kept for one of a game's views: its values, which each frame writes once, and
+// the groups of its two turns
+struct OccluderView {
+    index: u32,
+    values: Buffer,
+    groups: Vec<OccluderGroup>,
+}
+
+// What finds how much of the light from all around reaches each texel of a view.
+struct Occluder {
+    find_layout: BindLayout,
+    settle_layout: BindLayout,
+    find: Pipeline,
+    settle: Pipeline,
+    linear: Sampler,
+    views: Vec<OccluderView>,
+}
+
+impl Occluder {
+    // its shaders are put together in `library`, which gets the module `occlusion`
+    fn new(gpu: &Gpu, library: &mut Library) -> Result<Occluder, Error> {
+        let find_layout = gpu.bind_layout(
+            "occlusion",
+            [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float), LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Float)].as_slice(),
+        );
+        let settle_layout = gpu.bind_layout(
+            "occlusion settled",
+            [
+                LayoutEntry::uniform(0, gpu::FRAGMENT),
+                LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(3, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(4, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::texture(5, 6),
+            ]
+                .as_slice(),
+        );
+        if !library.has("occlusion") {
+            library.add("occlusion", OCCLUSION_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "occlusion", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let made = gpu.pipeline(&PipelineDesc {
+            label: "occlusion",
+            vertex_entry: "vs_occlusion",
+            fragment_entry: "fs_occlusion",
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&find_layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())
+        });
+        let find = match made {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let made = gpu.pipeline(&PipelineDesc {
+            label: "occlusion settled",
+            vertex_entry: "vs_occlusion",
+            fragment_entry: "fs_settle",
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&settle_layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())
+        });
+        let settle = match made {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        Ok(Occluder { find_layout, settle_layout, find, settle, linear: gpu.sampler(&SamplerDesc::linear()), views: Vec::new() })
+    }
+
+    // Finds what the view number `index`, drawn as `view` has it, has in the way of the
+    // light from all around at each texel, in what its prepass left: `seen` (its depth as
+    // floats, with every level), `normal` and `motion`. In two passes: `name`, which
+    // looks, into `found`; and `name` with ` settle`, which smooths that and joins it to
+    // what is remembered, into `history.now`.
+    fn find(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, index: u32, view: &View, frame: u64, seen: &Texture, normal: &Texture, motion: &Texture, found: &Texture, history: &History, how: &Occlusion) {
+        let (width, height) = (found.width(), found.height());
+        let mut numbers: Vec<f32> = Vec::with_capacity(OCCLUSION_NUMBERS);
+        numbers.extend_from_slice(view.clip_from_view.inverse().to_cols_array().as_slice());
+        numbers.extend_from_slice(view.clip_from_view.to_cols_array().as_slice());
+        numbers.extend_from_slice(view.view_from_world.to_cols_array().as_slice());
+        numbers.extend_from_slice(view.view_from_world.inverse().to_cols_array().as_slice());
+        numbers.extend_from_slice([width as f32, height as f32, 1.0 / width as f32, 1.0 / height as f32].as_slice());
+        numbers.extend_from_slice([how.radius.max(0.001), how.power.max(0.1), how.slices.clamp(1, 8) as f32, how.steps.clamp(1, 8) as f32].as_slice());
+        // the directions are turned by another part of a turn each frame, 64 frames over
+        let turn = (frame % 64) as f32 * 0.618034;
+        numbers.extend_from_slice([turn - turn.floor(), how.blend.clamp(0.0, 1.0), (seen.mips() - 1) as f32, if history.fresh { 1.0 } else { 0.0 }].as_slice());
+
+        let mut at = self.views.len();
+        for place in 0..self.views.len() {
+            if self.views[place].index == index {
+                at = place;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            self.views.push(OccluderView { index, values: gpu.buffer("occlusion", BufferKind::Uniform, OCCLUSION_NUMBERS as u64 * 4), groups: Vec::new() });
+        }
+        let kept = &mut self.views[at];
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of(numbers.as_slice()));
+        let ids = [seen.view().id(), normal.view().id(), motion.view().id(), found.view().id(), history.before.view().id()];
+        let mut place = kept.groups.len();
+        for one in 0..kept.groups.len() {
+            let has = &kept.groups[one].ids;
+            if has[0] == ids[0] && has[1] == ids[1] && has[2] == ids[2] && has[3] == ids[3] && has[4] == ids[4] {
+                place = one;
+                break;
+            }
+        }
+        if place == kept.groups.len() {
+            // two a view, since what is remembered is one of two textures taking turns;
+            // more than that are of targets that are gone
+            if kept.groups.len() >= 2 {
+                let _ = kept.groups.remove(0);
+            }
+            let find = gpu.bind_group("occlusion", &self.find_layout, [Bind::uniform(0, &kept.values), Bind::view(1, seen.view()), Bind::view(2, normal.view())].as_slice());
+            let settle = gpu.bind_group(
+                "occlusion settled",
+                &self.settle_layout,
+                [
+                    Bind::uniform(0, &kept.values),
+                    Bind::view(1, seen.view()),
+                    Bind::view(3, found.view()),
+                    Bind::view(4, motion.view()),
+                    Bind::texture(5, history.before.view(), 6, &self.linear),
+                ]
+                    .as_slice(),
+            );
+            kept.groups.push(OccluderGroup { ids, find, settle });
+            place = kept.groups.len() - 1;
+        }
+        let open = Vec4::new(0.5, 0.5, 0.5, 1.0);
+        {
+            let mut pass = graph.pass(encoder, name, &PassDesc::new([ColorAttachment::clear(found.view(), open)].as_slice()));
+            pass.pipeline(&self.find);
+            pass.bind(0, &kept.groups[place].find);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        {
+            let mut pass = graph.pass(encoder, format("{} settle", name).as_str(), &PassDesc::new([ColorAttachment::clear(history.now.view(), open)].as_slice()));
+            pass.pipeline(&self.settle);
+            pass.bind(0, &kept.groups[place].settle);
+            pass.draw(3, 1);
+            pass.end();
+        }
+    }
+}
+
+/// The module `occlusion`: how much of the light from all around reaches each texel of a
+/// view, found in what the view saw (its depth as floats, with levels, and its normals),
+/// and the way the middle of that light comes from (Jimenez et al. 2016, as Intel's XeGTAO
+/// has it).
+pub const OCCLUSION_WGSL: str = "
+struct Occlusion {
+    // from the clip space of the view as it was drawn to its camera's space, and back
+    view_from_clip: mat4x4f,
+    clip_from_view: mat4x4f,
+    // directions of the world as the camera has them, and back
+    view_from_world: mat4x4f,
+    world_from_view: mat4x4f,
+    // the size of the target (xy) and one over it (zw)
+    size: vec4f,
+    // how far around a point is looked, in units (x), the power the answer is raised to
+    // (y), how many directions (z) and how many places along each, each way (w)
+    how: vec4f,
+    // what turns the directions this frame (x), how much of the frame's own answer is
+    // kept (y), the last level of the depths (z), and 1 where nothing is remembered (w)
+    more: vec4f,
+}
+@group(0) @binding(0) var<uniform> occlusion: Occlusion;
+@group(0) @binding(1) var seen: texture_2d<f32>;
+@group(0) @binding(2) var normals: texture_2d<f32>;
+
+// one triangle over the whole target
+@vertex fn vs_occlusion(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u)) * 2.0 - vec2f(1.0);
+    return vec4f(p, 0.0, 1.0);
+}
+
+// Where what the texel `pixel` shows is, in the camera's space: read from level `level`
+// of the depths.
+fn seen_at(pixel: vec2i, level: i32) -> vec3f {
+    let at = clamp(pixel, vec2i(0), vec2i(occlusion.size.xy) - vec2i(1));
+    let size = vec2i(textureDimensions(seen, level));
+    let stored = textureLoad(seen, min(at >> vec2u(u32(level)), size - vec2i(1)), level).r;
+    let uv = (vec2f(at) + vec2f(0.5)) * occlusion.size.zw;
+    let v = occlusion.view_from_clip * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, stored, 1.0);
+    return v.xyz / v.w;
+}
+
+// A number from 0 to 1 that differs from texel to texel, and evenly so.
+fn grain(pixel: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
+}
+
+// The way the middle of the light comes from, in the world, and in alpha how much comes.
+@fragment fn fs_occlusion(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(at.xy);
+    let packed = textureLoad(normals, pixel, 0);
+    // nothing solid here: the sky, or what has no side it faces
+    if (!(dot(packed.xyz, packed.xyz) >= 0.25)) {
+        return vec4f(0.5, 0.5, 0.5, 1.0);
+    }
+    let p = seen_at(pixel, 0);
+    // towards the eye: from where the point is, or straight back where nothing shrinks
+    // with distance
+    var v = vec3f(0.0, 0.0, 1.0);
+    if (occlusion.clip_from_view[3][3] == 0.0) {
+        v = normalize(-p);
+    }
+    let n = normalize((occlusion.view_from_world * vec4f(packed.xyz, 0.0)).xyz);
+    let unhidden = vec4f(normalize(packed.xyz) * 0.5 + vec3f(0.5), 1.0);
+    // how many pixels the distance looked around is, out here
+    let middle = occlusion.clip_from_view * vec4f(p, 1.0);
+    let beside = occlusion.clip_from_view * vec4f(p + vec3f(occlusion.how.x, 0.0, 0.0), 1.0);
+    let reach = min(abs(beside.x / beside.w - middle.x / middle.w) * 0.5 * occlusion.size.x, 256.0);
+    if (reach < 1.5) {
+        return unhidden;
+    }
+    // what is further off than the distance shades nothing, and less the nearer it is to that
+    let fades = occlusion.how.x * 0.615;
+    let fade_mul = -1.0 / fades;
+    let fade_add = (occlusion.how.x - fades) / fades + 1.0;
+    let turn = fract(grain(at.xy) + occlusion.more.x);
+    let shift = fract(grain(at.yx + vec2f(17.0, 43.0)) + occlusion.more.x * 0.754877666);
+    let slices = i32(occlusion.how.z);
+    let steps = i32(occlusion.how.w);
+    var visible = 0.0;
+    var bent = vec3f(0.0);
+    for (var s = 0; s < slices; s++) {
+        // a direction across the picture, and the plane through it and the eye
+        let phi = (f32(s) + turn) / f32(slices) * 3.14159265;
+        let omega = vec2f(cos(phi), sin(phi));
+        let direction = vec3f(omega, 0.0);
+        let across = normalize(direction - v * dot(direction, v));
+        let axis = normalize(cross(across, v));
+        // the normal as that plane has it, and its angle from the eye towards the direction
+        let projected = n - axis * dot(n, axis);
+        let length_n = length(projected);
+        let cos_n = clamp(dot(projected, v) / max(length_n, 0.0001), 0.0, 1.0);
+        let angle_n = sign(dot(across, projected)) * acos(cos_n);
+        // the horizon each way: no lower than the surface itself
+        let low_ahead = cos(angle_n + 1.5707963);
+        let low_behind = cos(angle_n - 1.5707963);
+        var ahead = low_ahead;
+        var behind = low_behind;
+        for (var j = 0; j < steps; j++) {
+            let along = (f32(j) + fract(shift + f32(s + j * steps) * 0.6180339887)) / f32(steps);
+            let far = along * along * reach + 1.3;
+            // up in the camera's space is up the picture, where rows are counted down
+            let offset = vec2i(round(vec2f(omega.x, -omega.y) * far));
+            let level = i32(clamp(log2(far) - 3.3, 0.0, occlusion.more.z));
+            let a = seen_at(pixel + offset, level) - p;
+            let b = seen_at(pixel - offset, level) - p;
+            let da = length(a);
+            let db = length(b);
+            let wa = clamp(da * fade_mul + fade_add, 0.0, 1.0);
+            let wb = clamp(db * fade_mul + fade_add, 0.0, 1.0);
+            ahead = max(ahead, mix(low_ahead, dot(a / max(da, 0.00001), v), wa));
+            behind = max(behind, mix(low_behind, dot(b / max(db, 0.00001), v), wb));
+        }
+        // the angles of the two horizons from the eye, kept within the half circle over
+        // the surface, and how much of the light over it comes in between them
+        let h0 = angle_n + clamp(-acos(clamp(behind, -1.0, 1.0)) - angle_n, -1.5707963, 1.5707963);
+        let h1 = angle_n + clamp(acos(clamp(ahead, -1.0, 1.0)) - angle_n, -1.5707963, 1.5707963);
+        let sin_n = sin(angle_n);
+        let weight = mix(length_n, 1.0, 0.05);
+        visible += weight * (cos_n + 2.0 * h0 * sin_n - cos(2.0 * h0 - angle_n)) * 0.25;
+        visible += weight * (cos_n + 2.0 * h1 * sin_n - cos(2.0 * h1 - angle_n)) * 0.25;
+        // and the way the middle of that light comes from
+        let t0 = (6.0 * sin(h0 - angle_n) - sin(3.0 * h0 - angle_n) + 6.0 * sin(h1 - angle_n) - sin(3.0 * h1 - angle_n) + 16.0 * sin_n - 3.0 * (sin(h0 + angle_n) + sin(h1 + angle_n))) / 12.0;
+        let t1 = (-cos(3.0 * h0 - angle_n) - cos(3.0 * h1 - angle_n) + 8.0 * cos(angle_n) - 3.0 * (cos(h0 + angle_n) + cos(h1 + angle_n))) / 12.0;
+        bent += (across * t0 + v * t1) * weight;
+    }
+    let comes = pow(clamp(visible / f32(slices), 0.0, 1.0), occlusion.how.y);
+    var way = n;
+    if (dot(bent, bent) > 0.000001) {
+        way = normalize(bent);
+    }
+    return vec4f(normalize((occlusion.world_from_view * vec4f(way, 0.0)).xyz) * 0.5 + vec3f(0.5), comes);
+}
+
+@group(0) @binding(3) var found: texture_2d<f32>;
+@group(0) @binding(4) var motion: texture_2d<f32>;
+@group(0) @binding(5) var before: texture_2d<f32>;
+@group(0) @binding(6) var before_sampler: sampler;
+
+// How far in front of the camera what the depths hold as `stored` is.
+fn distance_of(stored: f32) -> f32 {
+    let v = occlusion.view_from_clip * vec4f(0.0, 0.0, stored, 1.0);
+    return -v.z / v.w;
+}
+
+// What was found smoothed over the texels around that are as deep, and joined to what is
+// remembered of where each was a frame ago.
+@fragment fn fs_settle(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(at.xy);
+    let last = vec2i(occlusion.size.xy) - vec2i(1);
+    let here = distance_of(textureLoad(seen, pixel, 0).r);
+    let alike = 1.0 / (here * 0.02 + 0.005);
+    var sum = vec4f(0.0);
+    var weight = 0.0;
+    var lo = vec4f(1.0);
+    var hi = vec4f(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let p = clamp(pixel + vec2i(x, y), vec2i(0), last);
+            let one = textureLoad(found, p, 0);
+            let w = max(1.0 - abs(distance_of(textureLoad(seen, p, 0).r) - here) * alike, 0.0) + select(0.0, 1.0, x == 0 && y == 0);
+            sum += one * w;
+            weight += w;
+            lo = min(lo, one);
+            hi = max(hi, one);
+        }
+    }
+    let now = sum / weight;
+    if (occlusion.more.w > 0.5) {
+        return now;
+    }
+    let uv = at.xy * occlusion.size.zw - textureLoad(motion, pixel, 0).xy;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return now;
+    }
+    // what is remembered counts while it is like what is around here now
+    let kept = clamp(textureSampleLevel(before, before_sampler, uv, 0.0), lo, hi);
+    return mix(kept, now, occlusion.more.y);
+}
+";

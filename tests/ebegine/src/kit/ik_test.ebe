@@ -1,0 +1,149 @@
+// Tests of the inverse kinematics solvers.
+
+use core::math3d::{Quat, Vec3};
+use ebegine::kit::{LookLimits, Spring, approach, arc, bend_pole, fabrik, limited_arc, look_angles, look_rotation, partial, soft_reach, swing_two_bone, two_bone_ik};
+
+fn near(a: Vec3, b: Vec3, tolerance: f32) -> bool {
+    a.distance(b) <= tolerance
+}
+
+/// Where the limb's joints are after the turns `two_bone_ik` gives.
+fn bend(root: Vec3, mid: Vec3, end: Vec3, turns: (Quat, Quat)) -> (Vec3, Vec3) {
+    let mid2 = root + turns.0 * (mid - root);
+    let end1 = root + turns.0 * (end - root);
+    (mid2, mid2 + turns.1 * (end1 - mid2))
+}
+
+#[test]
+fn two_bone_ik_reaches_a_target_in_reach_and_keeps_lengths() {
+    let (root, mid, end) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    let targets = [Vec3::new(0.5, -1.2, 0.3), Vec3::new(-1.0, 0.5, 0.2), Vec3::new(0.0, -0.4, 0.0), Vec3::new(1.2, -1.2, -0.6)];
+    for target in targets.iter() {
+        let turns = two_bone_ik(root, mid, end, *target, Vec3::new(0.0, -1.0, 1.0));
+        let (m, e) = bend(root, mid, end, turns);
+        assert(near(e, *target, 1e-3));
+        assert((m - root).length() - 1.0 < 1e-4 && (m - root).length() - 1.0 > -1e-4);
+        assert((e - m).length() - 1.0 < 1e-4 && (e - m).length() - 1.0 > -1e-4);
+    }
+}
+
+#[test]
+fn two_bone_ik_bends_toward_the_pole() {
+    let (root, mid, end) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    let target = Vec3::new(0.0, -1.2, 0.0);
+    let forward = bend(root, mid, end, two_bone_ik(root, mid, end, target, Vec3::new(0.0, -1.0, 5.0)));
+    let back = bend(root, mid, end, two_bone_ik(root, mid, end, target, Vec3::new(0.0, -1.0, -5.0)));
+    assert(forward.0.z > 0.5 && back.0.z < -0.5);
+}
+
+#[test]
+fn two_bone_ik_stretches_toward_a_target_out_of_reach() {
+    let (root, mid, end) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0));
+    let target = Vec3::new(0.0, 0.0, 5.0);
+    let (m, e) = bend(root, mid, end, two_bone_ik(root, mid, end, target, Vec3::Y));
+    assert(near(e, Vec3::new(0.0, 0.0, 2.0), 2e-2));
+    assert(near(m, Vec3::new(0.0, 0.0, 1.0), 2e-2));
+}
+
+#[test]
+fn fabrik_reaches_targets_and_keeps_the_root() {
+    let mut joints = [Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 3.0, 0.0)];
+    let target = Vec3::new(1.5, 1.5, 0.5);
+    assert(fabrik(joints.as_mut_slice(), target, 1e-3, 32));
+    assert(near(joints[3], target, 1e-3));
+    assert_eq(joints[0], Vec3::ZERO);
+    for i in 0..3 {
+        let l = joints[i].distance(joints[i + 1]);
+        assert(l > 0.999 && l < 1.001);
+    }
+}
+
+#[test]
+fn fabrik_stretches_toward_a_target_out_of_reach() {
+    let mut joints = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)];
+    assert(!fabrik(joints.as_mut_slice(), Vec3::new(0.0, 10.0, 0.0), 1e-3, 8));
+    assert(near(joints[1], Vec3::Y, 1e-5) && near(joints[2], Vec3::new(0.0, 2.0, 0.0), 1e-5));
+}
+
+fn about(a: f32, b: f32, tolerance: f32) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+#[test]
+fn soft_reach_eases_the_last_of_the_reach() {
+    // within the hard part nothing changes; no softness changes nothing
+    let target = Vec3::new(0.0, -0.5, 0.0);
+    assert(soft_reach(Vec3::ZERO, target, 1.0, 0.05) == target);
+    assert(soft_reach(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), 1.0, 0.0) == Vec3::new(0.0, -1.0, 0.0));
+    // far past the reach it stays within it, and moves slower than the target near the end
+    let far = soft_reach(Vec3::ZERO, Vec3::new(0.0, -3.0, 0.0), 1.0, 0.05);
+    assert(far.length() <= 1.0 + 1e-4 && far.length() > 0.99);
+    let a = soft_reach(Vec3::ZERO, Vec3::new(0.0, -0.97, 0.0), 1.0, 0.05).length();
+    let b = soft_reach(Vec3::ZERO, Vec3::new(0.0, -0.98, 0.0), 1.0, 0.05).length();
+    assert(b > a && b - a < 0.01);
+}
+
+#[test]
+fn a_swing_moves_the_joints_and_keeps_the_twist() {
+    let (hip, knee, ankle) = (Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    let (new_knee, new_ankle) = (Vec3::new(0.0, -0.8, 0.6), Vec3::new(0.0, -1.8, 0.6));
+    let twist = Quat::from_rotation_y(0.7);
+    let (hip_q, knee_q) = swing_two_bone(hip, knee, ankle, new_knee, new_ankle, twist, twist);
+    // the bones point where the joints went, each still twisted as before about its length
+    assert(near(hip + hip_q * twist.inverse() * (knee - hip), new_knee, 1e-3));
+    assert(near(new_knee + knee_q * twist.inverse() * (ankle - knee), new_ankle, 1e-3));
+}
+
+#[test]
+fn limited_and_partial_turns() {
+    let quarter = Quat::from_rotation_z(1.5707964);
+    assert(about(partial(quarter, 0.5).angle_between(Quat::IDENTITY), 0.7853982, 1e-3));
+    assert(partial(quarter, 0.0).angle_between(Quat::IDENTITY) < 1e-3);
+    let tilt = limited_arc(Vec3::Y, Vec3::X, 0.5);
+    assert(about(tilt.angle_between(Quat::IDENTITY), 0.5, 1e-3));
+    let small = limited_arc(Vec3::Y, Vec3::new(0.1, 1.0, 0.0), 0.5);
+    assert(small.abs_diff_eq(arc(Vec3::Y, Vec3::new(0.1, 1.0, 0.0)), 1e-5));
+}
+
+#[test]
+fn look_angles_are_kept_within_limits_and_fade_behind() {
+    let limits = LookLimits { yaw: 1.2, pitch_up: 0.5, pitch_down: 0.6, fade: 0.4 };
+    // up × forward is the left: +x for forward +z and up +y
+    let (yaw, pitch, weight) = look_angles(Vec3::new(1.0, 0.0, 1.0), Vec3::Z, Vec3::Y, limits);
+    assert(about(yaw, 0.7853982, 1e-3) && about(pitch, 0.0, 1e-3) && weight == 1.0);
+    let turned = look_rotation(yaw, pitch, Vec3::Z, Vec3::Y) * Vec3::Z;
+    assert(near(turned, Vec3::new(1.0, 0.0, 1.0).normalize(), 1e-3));
+    // far up is held at the limit; straight behind fades out
+    let (_, up, _) = look_angles(Vec3::new(0.0, 5.0, 1.0), Vec3::Z, Vec3::Y, limits);
+    assert(about(up, 0.5, 1e-4));
+    let (_, _, behind) = look_angles(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, Vec3::Y, limits);
+    assert(behind == 0.0);
+}
+
+#[test]
+fn a_spring_settles_without_overshoot_at_any_frame_rate() {
+    for fps in [30.0f32, 60.0, 144.0] {
+        let mut spring = Spring::new(0.0);
+        let mut peak = 0.0f32;
+        let steps = (fps * 2.0) as i32;
+        for _ in 0..steps {
+            peak = peak.max(spring.step(1.0, 1.0 / fps, 12.0));
+        }
+        assert(peak <= 1.0 + 1e-4);
+        assert(about(spring.value, 1.0, 1e-3));
+    }
+    // a hitch is stepped as a tenth of a second at most
+    let mut hitch = Spring::new(0.0);
+    hitch.step(1.0, 5.0, 2.0);
+    assert(hitch.value < 1.0);
+}
+
+#[test]
+fn bend_pole_and_approach() {
+    let pole = bend_pole(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.2), Vec3::new(0.0, -2.0, 0.0), Vec3::X, 0.01);
+    assert(pole.z > 0.0 && pole.x.abs() < 1e-5);
+    assert(bend_pole(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -2.0, 0.0), Vec3::X, 0.01) == Vec3::X);
+    assert(approach(0.0, 1.0, 2.0, 0.25) == 0.5);
+    assert(approach(0.9, 1.0, 2.0, 0.25) == 1.0);
+    assert(about(approach(1.0, 0.0, 4.0, 0.1), 0.6, 1e-6));
+}

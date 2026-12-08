@@ -1,26 +1,42 @@
 //! `[native.cargo]`: a Rust crate built with `cargo` as a static archive.
 //!
-//! The archive is built for the host with `cargo rustc --crate-type staticlib`, in a target
-//! directory of the package's family (or `$EBE_CARGO_TARGET_DIR`, which several projects can
-//! share). `rustc` reports the system libraries a static Rust library needs
+//! The archive is built for the target with `cargo rustc --crate-type staticlib --target`, in
+//! a target directory of the package's family (or `$EBE_CARGO_TARGET_DIR`, which several
+//! projects can share). For a phone cargo is told where the development kit's tools are (see
+//! [`kit_variables`]), and the toolchain must have the target's standard library
+//! (`rustup target add`). `rustc` reports the system libraries a static Rust library needs
 //! (`--print native-static-libs`); they are kept with the archive, which is copied to a path
 //! named after the fingerprint of its inputs so that a rebuilt archive is a new link input.
+//!
+//! Every such archive carries Rust's standard library, and a program may link several of
+//! them. That works because one toolchain builds them all, so the standard library's objects
+//! are the same files in each archive and the linker takes every one of them once, from the
+//! first archive that has it. Link-time optimization would merge a crate and the parts of
+//! the standard library it uses into objects of its own, which then define the same symbols
+//! twice; so the crates are built without it, whatever their profiles ask for.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use ebe_cache::{FileStamp, Fingerprint, Hash};
 use serde::{Deserialize, Serialize};
 
-use crate::{ARCHIVE_EXT, Cargo, NativeLib, archive_stamp, file_name_safe, shell_words, stamp};
+use ebe_target::Target;
+
+use crate::{ARCHIVE_EXT, Cargo, Event, NativeEnv, NativeLib, Watcher, archive_stamp, file_name_safe, shell_words, stamp};
 
 /// What the Rust archive of a family was built from, and what it needs at link time.
 #[derive(Clone, Serialize, Deserialize)]
 struct RustInputs {
     fingerprint: Hash,
+    /// What the crate's files hold (see [`crate::content_fingerprint`]).
+    content: Hash,
+    /// What the archive's file is named after: the fingerprint it was built with.
+    key: Hash,
     archive: FileStamp,
     libs: Vec<String>,
     frameworks: Vec<String>,
@@ -42,6 +58,13 @@ fn read_rust_inputs(path: &Path) -> Option<std::sync::Arc<RustInputs>> {
     Some(inputs)
 }
 
+fn write_rust_inputs(rust_dir: &Path, inputs: &RustInputs) -> Result<(), String> {
+    let bytes = postcard::to_stdvec(inputs).map_err(|e| e.to_string())?;
+    let pending = rust_dir.join(format!("inputs.{}", std::process::id()));
+    std::fs::write(&pending, bytes).map_err(|e| format!("cannot write {}: {e}", pending.display()))?;
+    std::fs::rename(&pending, rust_dir.join("inputs")).map_err(|e| e.to_string())
+}
+
 /// The system libraries `rustc` says a static Rust library needs, sorted for the linker.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LinkNeeds {
@@ -52,7 +75,15 @@ struct LinkNeeds {
 
 /// Build (or reuse) the Rust archive of `package` and add it, with the libraries it needs,
 /// to `lib`. The caller holds the lock of `family`.
-pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, lib: &mut NativeLib) -> Result<(), String> {
+pub(crate) fn ensure(
+    package: &str,
+    dir: &Path,
+    cargo: &Cargo,
+    family: &Path,
+    env: &NativeEnv,
+    lib: &mut NativeLib,
+    on: Watcher<'_>,
+) -> Result<(), String> {
     let manifest = dir.join(&cargo.manifest);
     if !manifest.is_file() {
         return Err(format!("the Cargo manifest `{}` of package `{package}` does not exist", cargo.manifest));
@@ -68,7 +99,7 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
         ));
     }
     let hint = cargo.hint.clone().unwrap_or_else(|| "install Rust from https://rustup.rs".to_string());
-    let Some(triple) = host_triple() else {
+    let Some(triple) = rust_triple(env.target) else {
         return Err(format!("package `{package}` builds a Rust library, which is not supported on this system"));
     };
     let Some((program, from_home)) = find_cargo() else {
@@ -80,7 +111,8 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
     };
     let toolchain = toolchain(&program);
 
-    let mut fp = Fingerprint::new("native cargo");
+    // "no lto": archives made before link-time optimization was turned off are not reused
+    let mut fp = Fingerprint::new("native cargo, no lto");
     fp.str(&cargo.manifest).str(&cargo.lib).str(triple).str(&toolchain);
     fp.bytes(&(cargo.features.len() as u64).to_le_bytes());
     for feature in &cargo.features {
@@ -92,6 +124,26 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
             fp.bytes(value.as_encoded_bytes());
         }
     }
+    // what the crate itself reads while it is built: a mark for "not set", so that an
+    // empty value is another build than none
+    for var in &cargo.env {
+        fp.str(var);
+        match std::env::var_os(var) {
+            Some(value) => fp.bytes(&[1]).bytes(value.as_encoded_bytes()),
+            None => fp.bytes(&[0]),
+        };
+    }
+    let kit = kit_variables(env, triple);
+    if !env.target.is_host() {
+        // a new kit, or an older system to run on, builds the archive anew
+        fp.str("kit").str(&env.kit);
+        for (name, value) in &kit {
+            fp.str(name).bytes(value.as_encoded_bytes());
+        }
+    }
+    let config = fp.finish();
+    let mut fp = Fingerprint::new("native cargo files");
+    fp.hash(&config);
     let mut files = Vec::new();
     crate_files(&crate_dir, &mut files);
     for path in &files {
@@ -101,30 +153,68 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
 
     let rust_dir = family.join("rust");
     let metadata = rust_dir.join("inputs");
-    let archive = rust_dir.join(format!("lib{}-rust-{}.{ARCHIVE_EXT}", file_name_safe(package), &ebe_cache::hex(&fingerprint)[..16]));
-    let previous = read_rust_inputs(&metadata);
-    if let Some(previous) = previous
-        && previous.fingerprint == fingerprint
-        && archive_stamp(&archive) == Some(previous.archive)
+    let archive_of = |key: &Hash| rust_dir.join(format!("lib{}-rust-{}.{ARCHIVE_EXT}", file_name_safe(package), &ebe_cache::hex(key)[..16]));
+    if let Some(previous) = read_rust_inputs(&metadata)
+        && archive_stamp(&archive_of(&previous.key)) == Some(previous.archive)
     {
-        add(
-            lib,
-            archive,
-            LinkNeeds {
-                libs: previous.libs.clone(),
-                frameworks: previous.frameworks.clone(),
-                flags: previous.flags.clone(),
-            },
-        );
+        // the same bytes in files written again (the compiler installed again with its
+        // vendor packages): the archive is kept, and cargo is not even asked
+        let same = previous.fingerprint == fingerprint || crate::content_fingerprint(&config, &files) == previous.content;
+        if same {
+            if previous.fingerprint != fingerprint {
+                write_rust_inputs(&rust_dir, &RustInputs { fingerprint, ..(*previous).clone() })?;
+            }
+            add(
+                lib,
+                archive_of(&previous.key),
+                LinkNeeds {
+                    libs: previous.libs.clone(),
+                    frameworks: previous.frameworks.clone(),
+                    flags: previous.flags.clone(),
+                },
+            );
+            return Ok(());
+        }
+    }
+    let archive = archive_of(&fingerprint);
+    // another project may have built it: the machine-wide cache, by what the files hold
+    let store = ebe_cache::shared::global();
+    let shared_key = store.map(|_| crate::shared::cargo_key(&config, &crate_dir, &files));
+    if let (Some(store), Some(key)) = (store, shared_key.as_ref())
+        && let Some(bytes) = store.get(crate::shared::CARGO, key)
+        && let Ok(entry) = postcard::from_bytes::<crate::shared::CargoEntry>(&bytes)
+        && store.fetch_file(crate::shared::CARGO, key, ARCHIVE_EXT, &archive)
+        && let Some(stamp) = archive_stamp(&archive)
+    {
+        remove_other_archives(&rust_dir, &archive);
+        let inputs = RustInputs {
+            fingerprint,
+            content: crate::content_fingerprint(&config, &files),
+            key: fingerprint,
+            archive: stamp,
+            libs: entry.libs.clone(),
+            frameworks: entry.frameworks.clone(),
+            flags: entry.flags.clone(),
+        };
+        write_rust_inputs(&rust_dir, &inputs)?;
+        add(lib, archive, LinkNeeds { libs: entry.libs, frameworks: entry.frameworks, flags: entry.flags });
+        lib.shared = true;
         return Ok(());
     }
 
+    if !env.target.is_host() && target_installed(&program, &crate_dir, triple) == Some(false) {
+        return Err(format!(
+            "package `{package}` builds a Rust library, and the Rust toolchain has no standard library for {}: \
+             run `rustup target add {triple}`",
+            env.target.name()
+        ));
+    }
     let started = Instant::now();
     let target_dir = match std::env::var_os("EBE_CARGO_TARGET_DIR") {
         Some(shared) if !shared.is_empty() => PathBuf::from(shared),
         _ => family.join("cargo-target"),
     };
-    let built = target_dir.join(triple).join("release").join(archive_name(&cargo.lib));
+    let built = target_dir.join(triple).join("release").join(archive_name(&cargo.lib, env.target));
     let run = || -> Result<String, String> {
         let mut command = Command::new(&program);
         command
@@ -139,6 +229,12 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
         }
         command.args(["--", "--print", "native-static-libs"]);
         command.env("CARGO_TERM_COLOR", "never").env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET");
+        // see the top of this file: two archives made with link-time optimization cannot be
+        // linked into one program
+        command.env("CARGO_PROFILE_RELEASE_LTO", "false");
+        for (name, value) in &kit {
+            command.env(name, value);
+        }
         // What cargo tells the crates it builds, when ebe itself runs under cargo (its tests
         // do): build scripts that read these say so, and cargo compares them with its own
         // environment, so a value from outside builds those crates anew.
@@ -158,11 +254,28 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
                 command.env("PATH", joined);
             }
         }
-        let out = command.output().map_err(|e| {
+        // What cargo says is read as it says it: a first build of a crate with many
+        // dependencies takes minutes, and each line is the news there is of it.
+        let failed = |e: std::io::Error| {
             format!("package `{package}` builds a Rust library, but `{}` could not be run: {e}; {hint}", program.display())
-        })?;
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if !out.status.success() {
+        };
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(failed)?;
+        let mut stderr = String::new();
+        if let Some(pipe) = child.stderr.take() {
+            for line in BufReader::new(pipe).split(b'\n') {
+                let Ok(line) = line else { break };
+                let line = String::from_utf8_lossy(&line);
+                let said = line.trim();
+                if !said.is_empty() {
+                    on(Event::Cargo { package, line: said });
+                }
+                stderr.push_str(&line);
+                stderr.push('\n');
+            }
+        }
+        let status = child.wait().map_err(failed)?;
+        if !status.success() {
             let lines: Vec<&str> = stderr.lines().collect();
             let tail = lines[lines.len().saturating_sub(40)..].join("\n");
             return Err(format!("building the Rust library of package `{package}` with cargo failed:\n{tail}\n{hint}"));
@@ -190,8 +303,22 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
             "cargo built the Rust library of package `{package}` but `rustc` did not report the system libraries it needs"
         ));
     };
+    if !built.is_file() {
+        // another build that shares the target directory took the archive away to hear
+        // its libraries again (above), between this one's cargo and here: cargo puts it back
+        run()?;
+    }
     if let Some(stamp) = built_stamp(&built) {
-        let _ = std::fs::write(&report, format!("{stamp}\n{libs}"));
+        // whole or not at all, and only when it says something new: builds that share the
+        // target directory read it while others write it, and one that read half of it
+        // would take the archive away
+        let text = format!("{stamp}\n{libs}");
+        if std::fs::read_to_string(&report).ok().as_deref() != Some(text.as_str()) {
+            let partial = report.with_extension(format!("ebe-libs.{}", std::process::id()));
+            if std::fs::write(&partial, &text).is_ok() && std::fs::rename(&partial, &report).is_err() {
+                let _ = std::fs::remove_file(&partial);
+            }
+        }
     }
     let needs = parse_link_needs(&libs);
     if !built.is_file() {
@@ -201,28 +328,40 @@ pub(crate) fn ensure(package: &str, dir: &Path, cargo: &Cargo, family: &Path, li
     let partial = rust_dir.join(format!("partial.{ARCHIVE_EXT}"));
     std::fs::copy(&built, &partial).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     std::fs::rename(&partial, &archive).map_err(|e| e.to_string())?;
-    if let Ok(entries) = std::fs::read_dir(&rust_dir) {
+    remove_other_archives(&rust_dir, &archive);
+    if let (Some(store), Some(key)) = (store, shared_key.as_ref())
+        && store.store_file(crate::shared::CARGO, key, ARCHIVE_EXT, &archive).is_ok()
+    {
+        let entry = crate::shared::CargoEntry { libs: needs.libs.clone(), frameworks: needs.frameworks.clone(), flags: needs.flags.clone() };
+        if let Ok(bytes) = postcard::to_stdvec(&entry) {
+            let _ = store.put_now(crate::shared::CARGO, key, &bytes);
+        }
+    }
+    let archive_stamp = archive_stamp(&archive).ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
+    let inputs = RustInputs {
+        fingerprint,
+        content: crate::content_fingerprint(&config, &files),
+        key: fingerprint,
+        archive: archive_stamp,
+        libs: needs.libs.clone(),
+        frameworks: needs.frameworks.clone(),
+        flags: needs.flags.clone(),
+    };
+    write_rust_inputs(&rust_dir, &inputs)?;
+    add(lib, archive, needs);
+    lib.rust_built = Some(started.elapsed());
+    Ok(())
+}
+
+/// Remove the Rust archives of `dir` other than `archive`: those of earlier inputs.
+fn remove_other_archives(dir: &Path, archive: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
             if path != archive && path.extension().is_some_and(|ext| ext == ARCHIVE_EXT) {
                 let _ = std::fs::remove_file(path);
             }
         }
     }
-    let archive_stamp = archive_stamp(&archive).ok_or_else(|| format!("cannot stat archive {}", archive.display()))?;
-    let inputs = RustInputs {
-        fingerprint,
-        archive: archive_stamp,
-        libs: needs.libs.clone(),
-        frameworks: needs.frameworks.clone(),
-        flags: needs.flags.clone(),
-    };
-    let bytes = postcard::to_stdvec(&inputs).map_err(|e| e.to_string())?;
-    let pending = rust_dir.join("inputs.pending");
-    std::fs::write(&pending, bytes).map_err(|e| format!("cannot write {}: {e}", pending.display()))?;
-    std::fs::rename(&pending, &metadata).map_err(|e| e.to_string())?;
-    add(lib, archive, needs);
-    lib.rust_built = Some(started.elapsed());
-    Ok(())
 }
 
 fn add(lib: &mut NativeLib, archive: PathBuf, needs: LinkNeeds) {
@@ -256,9 +395,108 @@ fn is_crate_variable(name: &str) -> bool {
     PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name)
 }
 
-/// The file cargo makes for a static library.
-fn archive_name(lib: &str) -> String {
-    if cfg!(windows) { format!("{lib}.lib") } else { format!("lib{lib}.a") }
+/// The file cargo makes for a static library of `target`.
+fn archive_name(lib: &str, target: Target) -> String {
+    if target.is_windows() { format!("{lib}.lib") } else { format!("lib{lib}.a") }
+}
+
+/// The Rust target of what is built: the host's own, or the phone's.
+fn rust_triple(target: Target) -> Option<&'static str> {
+    if target.is_host() { host_triple() } else { Some(target.rust_triple()) }
+}
+
+/// What cargo, and the build scripts of the crates it builds, are told of a phone's
+/// development kit. Nothing for the host.
+///
+/// * iOS: the oldest system to run on. `rustc` and the `cc` crate find Xcode's SDK by
+///   themselves.
+/// * Android: the NDK's C compiler and archiver for the target, as the `cc` crate reads
+///   them (`CC_<triple>`, `CFLAGS_<triple>`, ...), its driver as cargo's linker, and for
+///   `bindgen`, which reads headers with a libclang that is not the NDK's, where the NDK's
+///   headers are.
+fn kit_variables(env: &NativeEnv, triple: &str) -> Vec<(String, std::ffi::OsString)> {
+    let mut variables: Vec<(String, std::ffi::OsString)> = Vec::new();
+    if env.target.is_ios() {
+        if !env.minimum.is_empty() {
+            variables.push(("IPHONEOS_DEPLOYMENT_TARGET".to_string(), env.minimum.clone().into()));
+        }
+    } else if env.target.is_android() {
+        let name = triple.replace('-', "_");
+        let flags = env.cc_target_args.join(" ");
+        let cc = Path::new(&env.cc);
+        variables.push((format!("CC_{name}"), cc.into()));
+        variables.push((format!("CFLAGS_{name}"), flags.clone().into()));
+        let cxx = cc.with_file_name(format!("clang++{}", std::env::consts::EXE_SUFFIX));
+        if cxx.is_file() {
+            variables.push((format!("CXX_{name}"), cxx.into()));
+            variables.push((format!("CXXFLAGS_{name}"), flags.into()));
+        }
+        if let Some(ar) = &env.ar {
+            variables.push((format!("AR_{name}"), ar.into()));
+        }
+        // the NDK has a driver of each target and API level by name: `aarch64-linux-android28-clang`
+        let driver = env.cc_target_args.iter().find_map(|arg| arg.strip_prefix("--target=")).map(|target| {
+            cc.with_file_name(format!("{target}-clang{}", if cfg!(windows) { ".cmd" } else { "" }))
+        });
+        if let Some(driver) = driver.filter(|driver| driver.is_file()) {
+            variables.push((format!("CARGO_TARGET_{}_LINKER", name.to_ascii_uppercase()), driver.into()));
+        }
+        if let Some(sysroot) = &env.sysroot {
+            // bindgen splits the value as a shell does
+            let sysroot = sysroot.to_string_lossy().replace('\\', "/");
+            let arg = if sysroot.contains(' ') { format!("\"--sysroot={sysroot}\"") } else { format!("--sysroot={sysroot}") };
+            variables.push((format!("BINDGEN_EXTRA_CLANG_ARGS_{name}"), arg.into()));
+        }
+    }
+    variables
+}
+
+/// `rustc` of the toolchain `cargo` belongs to: `$RUSTC`, or the one next to it, or the
+/// one on the `PATH`.
+fn rustc_of(cargo: &Path) -> PathBuf {
+    std::env::var_os("RUSTC").filter(|rustc| !rustc.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
+        let sibling = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+        if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
+    })
+}
+
+/// Whether the toolchain that builds the crate in `crate_dir` has the standard library of
+/// `triple`; `None` when `rustc` did not say. Asked in the crate's directory, where rustup
+/// reads which toolchain the crate wants. A "yes" is remembered; a "no" is asked again, as
+/// the answer to it is to install the target.
+fn target_installed(cargo: &Path, crate_dir: &Path, triple: &str) -> Option<bool> {
+    static HAS: OnceLock<Mutex<Vec<(PathBuf, PathBuf, String)>>> = OnceLock::new();
+    let key = (cargo.to_path_buf(), crate_dir.to_path_buf(), triple.to_string());
+    let has = HAS.get_or_init(Default::default);
+    if has.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return Some(true);
+    }
+    let out = Command::new(rustc_of(cargo))
+        .args(["--print", "target-libdir", "--target", triple])
+        .current_dir(crate_dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let libdir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if libdir.as_os_str().is_empty() {
+        return None;
+    }
+    let installed = libdir.is_dir();
+    if installed {
+        has.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+    }
+    Some(installed)
+}
+
+/// Whether the Rust toolchain on this machine has the standard library of `target`, for
+/// `ebe doctor`: its triple and the answer, or `None` when there is no cargo to ask.
+pub fn rust_target(target: Target) -> Option<(&'static str, Option<bool>)> {
+    let triple = rust_triple(target)?;
+    let (cargo, _) = find_cargo()?;
+    let here = std::env::current_dir().ok()?;
+    Some((triple, target_installed(&cargo, &here, triple)))
 }
 
 /// The Rust target of the host, which is what Ebe builds for on the desktop.
@@ -315,11 +553,7 @@ fn toolchain(cargo: &Path) -> String {
     if let Some(known) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(cargo) {
         return known.clone();
     }
-    let rustc = std::env::var_os("RUSTC").map(PathBuf::from).unwrap_or_else(|| {
-        let sibling = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-        if sibling.is_file() { sibling } else { PathBuf::from("rustc") }
-    });
-    let version = Command::new(rustc)
+    let version = Command::new(rustc_of(cargo))
         .arg("-vV")
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -414,6 +648,50 @@ mod tests {
         }
     }
 
+    fn env_of(target: Target) -> NativeEnv {
+        NativeEnv {
+            cc: "/ndk/bin/clang".to_string(),
+            target,
+            cc_target_args: vec!["--target=aarch64-linux-android28".to_string()],
+            ar: Some("/ndk/bin/llvm-ar".to_string()),
+            kit: "NDK 29".to_string(),
+            sysroot: Some(PathBuf::from("/ndk/sys root")),
+            minimum: "28".to_string(),
+        }
+    }
+
+    #[test]
+    fn cargo_is_told_of_a_phones_kit_and_of_nothing_for_the_host() {
+        assert!(kit_variables(&env_of(Target::host()), "aarch64-apple-darwin").is_empty());
+
+        let android = kit_variables(&env_of(Target::ANDROID), "aarch64-linux-android");
+        let value = |name: &str| {
+            android.iter().find(|(n, _)| n == name).map(|(_, v)| v.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        assert_eq!(value("CC_aarch64_linux_android"), "/ndk/bin/clang");
+        assert_eq!(value("CFLAGS_aarch64_linux_android"), "--target=aarch64-linux-android28");
+        assert_eq!(value("AR_aarch64_linux_android"), "/ndk/bin/llvm-ar");
+        // a path with a space is one word to bindgen
+        assert_eq!(value("BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android"), "\"--sysroot=/ndk/sys root\"");
+        // the driver and the C++ compiler are named when the kit has them, and this one is not there
+        assert_eq!(value("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"), "");
+        assert_eq!(value("CXX_aarch64_linux_android"), "");
+
+        let mut ios = env_of(Target::IOS_SIMULATOR);
+        ios.minimum = "16.0".to_string();
+        let ios = kit_variables(&ios, "aarch64-apple-ios-sim");
+        assert_eq!(ios, vec![("IPHONEOS_DEPLOYMENT_TARGET".to_string(), std::ffi::OsString::from("16.0"))]);
+    }
+
+    #[test]
+    fn a_phone_is_built_for_its_own_rust_target() {
+        assert_eq!(rust_triple(Target::IOS), Some("aarch64-apple-ios"));
+        assert_eq!(rust_triple(Target::IOS_SIMULATOR), Some("aarch64-apple-ios-sim"));
+        assert_eq!(rust_triple(Target::ANDROID), Some("aarch64-linux-android"));
+        assert_eq!(rust_triple(Target::host()), host_triple());
+        assert_eq!(archive_name("wgpu_native", Target::ANDROID), "libwgpu_native.a");
+    }
+
     #[test]
     fn cargo_settings_of_a_target_section_replace_the_common_ones() {
         let native: crate::Native = toml::from_str(
@@ -421,8 +699,8 @@ mod tests {
              [desktop.cargo]\nmanifest = \"b/Cargo.toml\"\nlib = \"b\"\nfeatures = [\"x\"]\n",
         )
         .unwrap();
-        assert_eq!(native.for_target(true).cargo.unwrap().lib, "a");
-        let desktop = native.for_target(false).cargo.unwrap();
+        assert_eq!(native.for_target(ebe_target::Target::WASM32_EMSCRIPTEN).cargo.unwrap().lib, "a");
+        let desktop = native.for_target(ebe_target::Target::host()).cargo.unwrap();
         assert_eq!((desktop.lib.as_str(), desktop.features), ("b", vec!["x".to_string()]));
     }
 }

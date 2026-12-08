@@ -1,0 +1,155 @@
+//! The scene behind a menu or a panel blurred, drained and darkened, and the rest of it
+//! dimmed ([Backdrop]): one pass of pictures (`backdrop`), on the light before it is made a
+//! display's colours, of every tier.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let settings = PostSettings::film();
+//! # let time = frame.time as f32;
+//! let mut backdrop = Backdrop::new(app.gpu(), &mut library)?;
+//! // each frame a panel covers the left two fifths of the screen
+//! let light = backdrop.apply(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene.color, &BackdropSettings::panel(0.0, 0.4));
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &light, frame.view(), &settings, time);
+//! ```
+
+use ebegine::gpu;
+use ebegine::gpu::{Encoder, Format, Gpu, Texture};
+use ebegine::render::{Error, FrameGraph, ViewId};
+use ebegine::shader::Library;
+
+/// What a [Backdrop] does to the part of the picture a panel covers and to the rest.
+#[copy]
+pub struct BackdropSettings {
+    /// Where the covered part begins, from the left, as a part of the picture's width.
+    pub left: f32,
+    /// Where it ends.
+    pub right: f32,
+    /// How wide the soft edge of the covered part is, as a part of the width.
+    pub feather: f32,
+    /// How much of the effect the covered part has, from 0 to 1.
+    pub strength: f32,
+    /// How far the blur reaches, in the picture's pixels: 0 for none, leaving the tones.
+    pub radius: f32,
+    /// How much of its colour the covered part loses, from 0 to 1.
+    pub desaturate: f32,
+    /// How much darker it is, from 0 to 1.
+    pub darken: f32,
+    /// How much of its colour the rest loses, times [BackdropSettings::outside].
+    pub outside_desaturate: f32,
+    /// How much darker the rest is, times [BackdropSettings::outside].
+    pub outside_darken: f32,
+    /// How much of its tones the rest takes, from 0 to 1.
+    pub outside: f32,
+}
+
+impl BackdropSettings {
+    /// A panel from `left` to `right` (parts of the width), its edges soft over 8% of it,
+    /// blurred over 14 pixels, 55% drained and 20% darker; the rest as it is.
+    pub fn panel(left: f32, right: f32) -> BackdropSettings {
+        BackdropSettings { left, right, feather: 0.08, strength: 1.0, radius: 14.0, desaturate: 0.55, darken: 0.2, outside_desaturate: 0.35, outside_darken: 0.25, outside: 0.0 }
+    }
+
+    /// The same without the blur, for small devices: the tones alone.
+    pub fn without_blur(self) -> BackdropSettings {
+        BackdropSettings { radius: 0.0, ..self }
+    }
+
+    /// The rest of the picture dimmed by `amount`, from 0 to 1.
+    pub fn dimming_the_rest(self, amount: f32) -> BackdropSettings {
+        BackdropSettings { outside: amount, ..self }
+    }
+}
+
+/// Blurs and tones the picture behind a panel. See the package's introduction.
+pub struct Backdrop {
+    pass: FullscreenPass,
+}
+
+impl Backdrop {
+    /// What draws it, whose shader is put together in `library`, which gets the modules
+    /// `fullscreen` and `post_backdrop`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Backdrop, Error> {
+        if !library.has("post_backdrop") {
+            library.add("post_backdrop", BACKDROP_WGSL);
+        }
+        let pass = FullscreenPass::new(gpu, library, "post_backdrop", "fs_backdrop", [Input::Picture].as_slice(), 48)?;
+        Ok(Backdrop { pass })
+    }
+
+    /// `light`, the light of the view `id`, with the covered part blurred and toned and
+    /// the rest dimmed as `settings` say, drawn into a picture of half floats of its size
+    /// (`backdrop`) that is given back, for the post-processing to take in its place. A
+    /// backdrop of no strength and no dimming gives `light` back.
+    pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, settings: &BackdropSettings) -> Texture {
+        if settings.strength <= 0.0 && settings.outside <= 0.0 {
+            return light.clone();
+        }
+        let name = if id.index() == 0 { String::from("backdrop") } else { format("backdrop {}", id.index()) };
+        let out = graph.color(gpu, name.as_str(), light.width(), light.height(), Format::Rgba16Float);
+        let s = settings;
+        let numbers = [s.left, s.right, s.feather.max(0.0001), s.strength, s.radius.max(0.0), s.desaturate, s.darken, s.outside, s.outside_desaturate, s.outside_darken, 1.0 / light.width() as f32, 1.0 / light.height() as f32];
+        if self.pass.draw(gpu, encoder, graph, name.as_str(), &out, Laid::Replace, gpu::bytes_of(numbers.as_slice()), [light].as_slice()).is_err() {
+            return light.clone();
+        }
+        out
+    }
+}
+
+/// The module `post_backdrop`: the pass of [Backdrop].
+pub const BACKDROP_WGSL: str = "
+#import fullscreen
+
+struct Backdrop {
+    // where the covered part begins and ends, its soft edge, how strong
+    region: vec4f,
+    // the blur's reach in pixels, how drained and how dark the covered part is, and how
+    // much the rest takes of its tones
+    covered: vec4f,
+    // how drained and how dark the rest is, and a pixel's size
+    rest: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> backdrop: Backdrop;
+@group(0) @binding(1) var picture: texture_2d<f32>;
+@group(0) @binding(2) var picture_sampler: sampler;
+
+fn backdrop_tone(c: vec3f, drain: f32, dark: f32) -> vec3f {
+    let grey = vec3f(fullscreen_luminance(c));
+    return mix(c, grey, drain) * (1.0 - dark);
+}
+
+@fragment fn fs_backdrop(in: FullscreenIn) -> @location(0) vec4f {
+    let r = backdrop.region;
+    let m = smoothstep(r.x, r.x + r.z, in.uv.x) * (1.0 - smoothstep(r.y - r.z, r.y, in.uv.x)) * r.w;
+    var c = textureSampleLevel(picture, picture_sampler, in.uv, 0.0).rgb;
+    let radius = backdrop.covered.x * m;
+    if (radius > 0.5) {
+        // 24 places on a disc, spread by the golden angle
+        var sum = vec3f(0.0);
+        for (var i = 0; i < 24; i++) {
+            let k = f32(i);
+            let d = sqrt(k / 23.0) * radius;
+            let a = k * 2.39996;
+            let at = in.uv + vec2f(cos(a), sin(a)) * d * backdrop.rest.zw;
+            sum += textureSampleLevel(picture, picture_sampler, at, 0.0).rgb;
+        }
+        c = sum / 24.0;
+    }
+    let inside = backdrop_tone(c, backdrop.covered.y * m, backdrop.covered.z * m);
+    let away = (1.0 - m) * backdrop.covered.w;
+    return vec4f(backdrop_tone(inside, backdrop.rest.x * away, backdrop.rest.y * away), 1.0);
+}
+";

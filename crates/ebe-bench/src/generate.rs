@@ -18,6 +18,10 @@ pub enum Kind {
     Generic { packages: usize, types: usize },
     /// An application on nine library projects that depend on each other.
     Deps { files: usize, groups: usize },
+    /// A game's packages in layers, each using the ones below it: vector math in `f32`, a
+    /// trait with a generic function over it, enums with data, maps, and bodies stepped
+    /// through ticks, the way a game ported from Rust is written.
+    Layered { packages: usize, files: usize, groups: usize },
 }
 
 /// A generated project.
@@ -36,6 +40,7 @@ pub fn shapes(quick: bool) -> Vec<Shape> {
     if !quick {
         out.push(Shape { name: "gen-wide-m", kind: Kind::Wide { packages: 50, files: 4, groups: 4 } });
         out.push(Shape { name: "gen-wide-l", kind: Kind::Wide { packages: 200, files: 4, groups: 4 } });
+        out.push(Shape { name: "gen-game", kind: Kind::Layered { packages: 20, files: 12, groups: 8 } });
     }
     out
 }
@@ -519,12 +524,295 @@ fn generic(lang: Lang, name: &str, packages: usize, types: usize) -> Vec<Source>
     out
 }
 
+/// What differs between the two languages in the templates of the `Layered` shape.
+fn game_language(lang: Lang) -> Vec<(&'static str, String)> {
+    let (copy, ops, map) = match lang {
+        Lang::Ebe => ("#[copy]", "", "Map"),
+        Lang::Rust => ("#[derive(Clone, Copy)]", "std::ops::", "HashMap"),
+    };
+    vec![("copy", copy.to_string()), ("ops", ops.to_string()), ("map", map.to_string())]
+}
+
+/// The bottom of the `Layered` shape: a vector type, a trait and a generic function over it.
+const GAME_BASE: &str = r#"
+@copy@
+pub struct V3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl V3 {
+    pub fn new(x: f32, y: f32, z: f32) -> V3 {
+        V3 { x: x, y: y, z: z }
+    }
+
+    pub fn dot(self, o: V3) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    pub fn length(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    pub fn normalize_or_zero(self) -> V3 {
+        let len = self.length();
+        if len > 0.0 { self * (1.0 / len) } else { V3::new(0.0, 0.0, 0.0) }
+    }
+}
+
+impl @ops@Add<V3> for V3 {
+    type Output = V3;
+    fn add(self, o: V3) -> V3 {
+        V3::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+}
+
+impl @ops@Sub<V3> for V3 {
+    type Output = V3;
+    fn sub(self, o: V3) -> V3 {
+        V3::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+}
+
+impl @ops@Mul<f32> for V3 {
+    type Output = V3;
+    fn mul(self, s: f32) -> V3 {
+        V3::new(self.x * s, self.y * s, self.z * s)
+    }
+}
+
+pub trait Tick {
+    fn tick(&mut self, dt: f32);
+}
+
+pub fn tick_all<T: Tick>(items: &mut Vec<T>, dt: f32, ticks: i64) {
+    let mut t: i64 = 0;
+    while t < ticks {
+        for item in items.iter_mut() {
+            item.tick(dt);
+        }
+        t += 1;
+    }
+}
+"#;
+
+const GAME_GROUP: &str = r#"
+@copy@
+pub enum State@t@ {
+    Idle,
+    Moving(f32),
+    Boost { power: f32, left: f32 },
+}
+
+@copy@
+pub struct Body@t@ {
+    pub pos: V3,
+    pub vel: V3,
+    pub mass: f32,
+    pub heat: f32,
+    pub state: State@t@,
+}
+
+impl Body@t@ {
+    pub fn new(seed: i64) -> Body@t@ {
+        let s = (seed % @c1@) as f32;
+        let state = if seed % 3 == 0 {
+            State@t@::Idle
+        } else if seed % 3 == 1 {
+            State@t@::Moving(s * 0.25)
+        } else {
+            State@t@::Boost { power: @c2@.0, left: s * 0.1 }
+        };
+        Body@t@ { pos: V3::new(s, @c3@.0, 0.0), vel: V3::new(1.0, 0.0, s * 0.5), mass: @c4@.0, heat: 0.0, state: state }
+    }
+
+    pub fn energy(&self) -> f32 {
+        0.5 * self.mass * self.vel.dot(self.vel) + self.heat
+    }
+}
+
+impl Tick for Body@t@ {
+    fn tick(&mut self, dt: f32) {
+        let push = match self.state {
+            State@t@::Idle => 0.0,
+            State@t@::Moving(speed) => speed,
+            State@t@::Boost { power, left } => {
+                if left > 0.0 { power } else { 0.0 }
+            }
+        };
+        if let State@t@::Boost { power, left } = self.state {
+            self.state = State@t@::Boost { power: power, left: left - dt };
+        }
+        let gravity = V3::new(0.0, -9.81, 0.0);
+        let drag = self.vel * (-0.01 * self.vel.length());
+        let forward = self.vel.normalize_or_zero();
+        let accel = gravity + drag + forward * (push / self.mass);
+        self.vel = self.vel + accel * dt;
+        self.pos = self.pos + self.vel * dt;
+        if self.pos.y < 0.0 {
+            self.pos.y = 0.0;
+            self.vel.y = 0.0 - self.vel.y * 0.5;
+            self.heat = self.heat + 0.01;
+        }
+    }
+}
+
+pub fn spawn_@f@(seed: i64) -> Vec<Body@t@> {
+    let mut bodies: Vec<Body@t@> = Vec::new();
+    let mut i: i64 = 0;
+    while i < @n@ {
+        bodies.push(Body@t@::new(seed + i * @c5@));
+        i += 1;
+    }
+    bodies
+}
+
+pub fn energy_@f@(bodies: &Vec<Body@t@>) -> f32 {
+    let mut total: f32 = 0.0;
+    for b in bodies.iter() {
+        total = total + b.energy();
+    }
+    total
+}
+
+pub fn score_@f@(seed: i64) -> i64 {
+    let mut bodies = spawn_@f@(seed);
+    tick_all(&mut bodies, 1.0 / 64.0, @ticks@);
+    let mut grid: @map@<i64, i64> = @map@::new();
+    for b in bodies.iter() {
+        let cell = (b.pos.x as i64) / @c6@;
+        let count = match grid.get(&cell) {
+            Some(n) => *n,
+            None => 0,
+        };
+        grid.insert(cell, count + 1);
+    }
+    let far: i64 = @far@;@mark@
+    (energy_@f@(&bodies) as i64) % @c7@ + grid.len() as i64 + far
+}
+"#;
+
+/// One group of the `Layered` shape: a body type stepped by the base's `Tick`, and functions
+/// that make, step and score a few of them. `far` is a call into a lower package, or `0`.
+fn game_group(lang: Lang, name: &str, unit: usize, g: usize, far: &str, marked: bool) -> String {
+    let mut rng = Rng::new(name, unit, g);
+    let mut vars = game_language(lang);
+    vars.push(("t", format!("{unit}x{g}")));
+    vars.push(("f", format!("{unit}_{g}")));
+    for c in ["c1", "c2", "c3", "c4", "c5", "c6", "c7"] {
+        vars.push((c, rng.constant()));
+    }
+    // the bodies and ticks stay few so that the generated program runs in no time
+    vars.push(("n", (2 + rng.below(4)).to_string()));
+    vars.push(("ticks", (4 + rng.below(8)).to_string()));
+    if marked {
+        vars.push(("far", format!("{far} + 0")));
+        vars.push(("mark", format!(" {BODY_MARK}")));
+    } else {
+        vars.push(("far", far.to_string()));
+        vars.push(("mark", String::new()));
+    }
+    fill(GAME_GROUP, &vars)
+}
+
+/// The lower package that group `g` of package `p` calls into: any of those below it, so the
+/// packages form layers with many edges between them, as a game's crates do.
+fn lower(p: usize, g: usize) -> usize {
+    (g * 7 + p * 3) % p
+}
+
+fn layered(lang: Lang, name: &str, packages: usize, files: usize, groups: usize) -> Vec<Source> {
+    let ext = lang.extension();
+    let per_package = files * groups;
+    let mut out = vec![manifest(lang, PROGRAM, &[], &[])];
+    for p in 0..packages {
+        for f in 0..files {
+            let mut imports = BTreeSet::new();
+            let mut body = String::new();
+            if p == 0 && f == 0 {
+                body.push_str(&fill(GAME_BASE, &game_language(lang)));
+            }
+            for k in 0..groups {
+                let g = f * groups + k;
+                let far = if p > 0 && g.is_multiple_of(2) {
+                    let q = lower(p, g);
+                    imports.insert(q);
+                    format!("pkg{q:03}::score_{q}_{}(seed % 1000)", callee(g, p, per_package))
+                } else {
+                    "0".to_string()
+                };
+                body.push_str(&game_group(lang, name, p, g, &far, p == packages / 2 && g == 0));
+            }
+            if f == files - 1 {
+                let mut run = format!("\npub fn run_{p}(seed: i64) -> i64 {{\n    let mut total: i64 = seed;\n");
+                for g in 0..per_package {
+                    run.push_str(&format!("    total = (total * 31 + score_{p}_{g}(total % 1000)) % 1000000007;\n"));
+                }
+                if p > 0 {
+                    imports.insert(0);
+                    run.push_str("    total = (total * 31 + pkg000::score_0_1(total % 1000) + pkg000::bench_used()[0]) % 1000000007;\n");
+                }
+                run.push_str("    total\n}\n");
+                body.push_str(&run);
+            }
+            let mut text = String::new();
+            if lang == Lang::Rust {
+                if files > 1 {
+                    text.push_str("use super::*;\n");
+                }
+                text.push_str("use std::collections::HashMap;\n");
+            }
+            if p > 0 {
+                text.push_str(&match lang {
+                    Lang::Ebe => "use pkg000::{Tick, V3, tick_all};\n".to_string(),
+                    Lang::Rust => "use crate::pkg000::{Tick, V3, tick_all};\n".to_string(),
+                });
+            }
+            for q in imports {
+                text.push_str(&match lang {
+                    Lang::Ebe => format!("use pkg{q:03};\n"),
+                    Lang::Rust => format!("use crate::pkg{q:03};\n"),
+                });
+            }
+            if p == 0 && f == 0 {
+                text.push_str(&format!("{API_MARK}\n"));
+                text.push_str(&format!("pub fn bench_used() -> [i64; 1] {{ [0; 1] }} {USED_API_MARK}\n"));
+            }
+            text.push_str(&body);
+            out.push(Source { path: format!("src/pkg{p:03}/part{f}.{ext}"), text });
+        }
+        if lang == Lang::Rust {
+            out.push(Source { path: format!("src/pkg{p:03}/mod.rs"), text: module_listing(files) });
+        }
+    }
+    let mut main = String::new();
+    for p in 0..packages {
+        main.push_str(&match lang {
+            Lang::Ebe => format!("use pkg{p:03};\n"),
+            Lang::Rust => format!("mod pkg{p:03};\n"),
+        });
+    }
+    if lang == Lang::Rust {
+        main.insert_str(0, "#![allow(dead_code)]\n\n");
+    }
+    main.push_str("\nfn main() {\n    let mut total: i64 = 17;\n");
+    for p in 0..packages {
+        main.push_str(&format!("    total = (total * 31 + pkg{p:03}::run_{p}(total % 1000)) % 1000000007;\n"));
+    }
+    let bang = if lang == Lang::Rust { "!" } else { "" };
+    main.push_str(&format!("    println{bang}(\"checksum {{}}\", total);\n}}\n"));
+    out.push(Source { path: format!("src/main.{ext}"), text: main });
+    out
+}
+
 /// Every file of one port of a generated project.
 pub fn sources(shape: &Shape, lang: Lang) -> Vec<Source> {
     match shape.kind {
         Kind::Wide { packages, files, groups } => wide(lang, shape.name, packages, files, groups),
         Kind::Generic { packages, types } => generic(lang, shape.name, packages, types),
         Kind::Deps { files, groups } => deps(lang, shape.name, files, groups),
+        Kind::Layered { packages, files, groups } => layered(lang, shape.name, packages, files, groups),
     }
 }
 
@@ -590,6 +878,6 @@ mod tests {
     fn the_large_shapes_are_left_out_of_a_quick_run() {
         let names = |quick| shapes(quick).iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(true), ["gen-deps", "gen-wide-s", "gen-generic"]);
-        assert_eq!(names(false).len(), 5);
+        assert_eq!(names(false).len(), 6);
     }
 }

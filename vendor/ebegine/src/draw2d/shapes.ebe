@@ -1,0 +1,222 @@
+// Shapes drawn by their signed distance: the frames, markers and gauges of an interface,
+// filled flat or with a gradient, stroked inside their edge, and as soft as asked.
+
+use core::math3d::{Vec2, Vec4};
+use gfx_core::{Color, Rect};
+
+/// Which way a shape that points (a triangle, a chevron) points.
+#[copy]
+pub enum Facing {
+    /// Pointing up the screen.
+    Up,
+    /// Pointing right.
+    Right,
+    /// Pointing down the screen.
+    Down,
+    /// Pointing left.
+    Left,
+}
+
+fn facing_number(facing: Facing) -> f32 {
+    match facing {
+        Facing::Up => 0.0,
+        Facing::Right => 1.0,
+        Facing::Down => 2.0,
+        Facing::Left => 3.0,
+    }
+}
+
+/// A shape [Draw2d::shape] fills a rectangle with.
+#[copy]
+pub enum Shape {
+    /// A box with its corners rounded each by its own radius: top left, top right, bottom
+    /// right, bottom left.
+    Box(f32, f32, f32, f32),
+    /// The ellipse in the rectangle: a circle in a square.
+    Ellipse,
+    /// Part of a ring `thickness` wide in the square of the rectangle, with round ends, from
+    /// `start` to `end` radians clockwise from straight up: a gauge, a cooldown. A whole
+    /// turn or more is the whole ring.
+    Arc(f32, f32, f32),
+    /// A parallelogram filling the rectangle, its top edge pushed `slant` of its height to
+    /// the right of its bottom one (negative to the left), corners rounded by `radius`: a
+    /// leaning panel.
+    Slanted(f32, f32),
+    /// A box with half circles at its ends.
+    Pill,
+    /// A box with its corners cut off `cut` pixels in.
+    Chamfer(f32),
+    /// The diamond touching the middles of the rectangle's sides.
+    Diamond,
+    /// A triangle with its base on one side of the rectangle and its point in the middle of
+    /// the other.
+    Triangle(Facing),
+    /// An arrowhead of two strokes `thickness` wide: ">" facing right.
+    Chevron(f32, Facing),
+    /// A star of `points` points in the square of the rectangle, one straight up;
+    /// `sharpness` from 0 (a regular polygon) to 1 (the thinnest points).
+    Star(u32, f32),
+    /// A plus of two bars `thickness` wide, or with `true` an X.
+    Cross(f32, bool),
+    /// A tick of strokes `thickness` wide.
+    Check(f32),
+    /// The regular polygon of `sides` sides in the square of the rectangle, one corner
+    /// straight up.
+    Polygon(u32),
+    /// A shape of the shape program set with [Draw2d::set_effect], given these parameters
+    /// as `params`.
+    Custom(Vec4),
+}
+
+/// How the inside of a shape is coloured.
+#[copy]
+pub enum Fill {
+    /// Not at all: only the stroke is drawn.
+    None,
+    /// One colour.
+    Solid(Color),
+    /// From the first colour to the second across the shape's rectangle, along a direction
+    /// in radians from left to right, clockwise on the screen (`PI / 2.0` runs top to
+    /// bottom).
+    Linear(Color, Color, f32),
+}
+
+/// A shape's fill, its stroke and how soft its edge is.
+#[copy]
+pub struct ShapeStyle {
+    /// What the inside is filled with.
+    pub fill: Fill,
+    /// How wide the stroke inside the edge is, in pixels; 0 for none.
+    pub stroke: f32,
+    /// The stroke's colour.
+    pub stroke_color: Color,
+    /// How many pixels the edge fades over: 1 for a crisp edge smoothed over a pixel, more
+    /// for a glow or a soft shadow.
+    pub softness: f32,
+}
+
+impl ShapeStyle {
+    /// Filled with one colour, with no stroke.
+    pub fn solid(color: Color) -> ShapeStyle {
+        ShapeStyle::filled(Fill::Solid(color))
+    }
+
+    /// Filled with `fill`, with no stroke.
+    pub fn filled(fill: Fill) -> ShapeStyle {
+        ShapeStyle { fill, stroke: 0.0, stroke_color: Color::rgba(0, 0, 0, 0), softness: 1.0 }
+    }
+
+    /// Only a stroke `width` pixels wide.
+    pub fn outline(width: f32, color: Color) -> ShapeStyle {
+        ShapeStyle { fill: Fill::None, stroke: width, stroke_color: color, softness: 1.0 }
+    }
+
+    /// The style with a stroke `width` pixels wide inside the edge.
+    pub fn with_stroke(self, width: f32, color: Color) -> ShapeStyle {
+        ShapeStyle { stroke: width, stroke_color: color, ..self }
+    }
+
+    /// The style with an edge that fades over `pixels`.
+    pub fn soft(self, pixels: f32) -> ShapeStyle {
+        ShapeStyle { softness: pixels.max(1.0), ..self }
+    }
+}
+
+impl Shape {
+    /// A box with all its corners rounded by `radius`.
+    pub fn rounded(radius: f32) -> Shape {
+        Shape::Box(radius, radius, radius, radius)
+    }
+
+    /// A whole ring `thickness` wide.
+    pub fn ring(thickness: f32) -> Shape {
+        Shape::Arc(0.0, f32::TAU, thickness)
+    }
+
+    // which of the shader's shapes, and its parameters there
+    fn coded(self, half: Vec2) -> (f32, Vec4) {
+        let least = half.x.min(half.y);
+        match self {
+            Shape::Box(a, b, c, d) => (0.0, Vec4::new(a, b, c, d)),
+            Shape::Ellipse => (1.0, Vec4::new(0.0, 0.0, 0.0, 0.0)),
+            Shape::Arc(start, end, thickness) => {
+                let (a, b) = if end < start { (end, start) } else { (start, end) };
+                let span = (b - a).min(f32::TAU);
+                let width = thickness.min(least) * 0.5;
+                let aperture = if span >= f32::TAU - 0.0001 { f32::PI } else { span * 0.5 };
+                (2.0, Vec4::new(least - width, width, a + span * 0.5, aperture))
+            }
+            Shape::Slanted(slant, radius) => (3.0, Vec4::new(slant, radius, 0.0, 0.0)),
+            Shape::Pill => (4.0, Vec4::new(0.0, 0.0, 0.0, 0.0)),
+            Shape::Chamfer(cut) => (5.0, Vec4::new(cut.min(least * 2.0), 0.0, 0.0, 0.0)),
+            Shape::Diamond => (6.0, Vec4::new(0.0, 0.0, 0.0, 0.0)),
+            Shape::Triangle(facing) => (7.0, Vec4::new(facing_number(facing), 0.0, 0.0, 0.0)),
+            Shape::Chevron(thickness, facing) => (8.0, Vec4::new(thickness.min(least), facing_number(facing), 0.0, 0.0)),
+            Shape::Star(points, sharpness) => {
+                let n = (points.max(3)) as f32;
+                (9.0, Vec4::new(n, 2.0 + sharpness.clamp(0.0, 1.0) * (n - 2.0), 0.0, 0.0))
+            }
+            Shape::Cross(thickness, diagonal) => (10.0, Vec4::new(thickness.min(least * 2.0), if diagonal { 1.0 } else { 0.0 }, 0.0, 0.0)),
+            Shape::Check(thickness) => (11.0, Vec4::new(thickness.min(least), 0.0, 0.0, 0.0)),
+            Shape::Polygon(sides) => (9.0, Vec4::new((sides.max(3)) as f32, 2.0, 0.0, 0.0)),
+            Shape::Custom(params) => (0.0, params),
+        }
+    }
+}
+
+impl Draw2d {
+    /// `shape` filling `rect` in `style`: drawn by its distance, in the same batch as the
+    /// rest, so a frame of panels, markers and gauges is still one draw call.
+    pub fn shape(&mut self, rect: Rect, shape: Shape, style: ShapeStyle) {
+        let white = self.white.view().clone();
+        let center = rect.center();
+        let half = Vec2::new(rect.width * 0.5, rect.height * 0.5);
+        // room around it for its soft edge
+        let pad = style.softness.max(1.0) + 1.0;
+        let reach = Vec2::new(half.x + pad, half.y + pad);
+        let local = [Vec2::new(-reach.x, -reach.y), Vec2::new(reach.x, -reach.y), Vec2::new(reach.x, reach.y), Vec2::new(-reach.x, reach.y)];
+        let mut at = local;
+        let mut uv = local;
+        for i in 0..4 {
+            at[i] = center + local[i];
+            uv[i] = Vec2::new(0.5 + local[i].x / rect.width.max(0.0001), 0.5 + local[i].y / rect.height.max(0.0001));
+        }
+        let colors = self.fill_colors(style.fill, rect, local);
+        let (index, params) = shape.coded(half);
+        let stroke = self.tint(style.stroke_color);
+        self.shape_index = index;
+        self.shape_params = params;
+        self.shape_aux = stroke;
+        self.quad(&white, at, uv, colors, local, Vec4::new(half.x, half.y, style.stroke.max(0.0), style.softness.max(1.0)), 5.0);
+        self.shape_index = 0.0;
+        self.shape_params = Vec4::new(0.0, 0.0, 0.0, 0.0);
+        self.shape_aux = Vec4::new(0.0, 0.0, 0.0, 0.0);
+    }
+
+    // the colour at each corner of a shape's quad (at `local` from its middle)
+    fn fill_colors(&self, fill: Fill, rect: Rect, local: [Vec2; 4]) -> [Vec4; 4] {
+        match fill {
+            Fill::None => {
+                let none = Vec4::new(0.0, 0.0, 0.0, 0.0);
+                [none, none, none, none]
+            }
+            Fill::Solid(color) => {
+                let c = self.tint(color);
+                [c, c, c, c]
+            }
+            Fill::Linear(from, to, angle) => {
+                let (a, b) = (self.tint(from), self.tint(to));
+                let along = Vec2::new(angle.cos(), angle.sin());
+                // the gradient runs over the rectangle's reach along the direction, and on
+                // past it to the quad's corners
+                let span = (rect.width * along.x.abs() + rect.height * along.y.abs()).max(0.0001);
+                let mut out = [a, a, a, a];
+                for i in 0..4 {
+                    let t = 0.5 + (local[i].x * along.x + local[i].y * along.y) / span;
+                    out[i] = a + (b - a) * t;
+                }
+                out
+            }
+        }
+    }
+}

@@ -81,6 +81,8 @@ unchecked fn out_unlock(out: *OutBuffer) {
 /// Decide how the buffer goes out, the first time anything is printed.
 unchecked fn out_start(out: *OutBuffer) {
     (*out).mode = if isatty(1) == 1 { OUT_LINES } else { OUT_BLOCKS };
+    // from the C allocator directly: it lives as long as the program, and printing must
+    // keep working while the allocator itself is reporting a problem
     (*out).data = malloc(OUT_CAPACITY) as usize;
     atexit(flush_at_exit);
 }
@@ -191,6 +193,8 @@ pub fn panic_str(message: str, location: str) -> ! {
         write_whole(2, ": ".bytes());
         write_whole(2, message.bytes());
         write_whole(2, "\n".bytes());
+        run_panic_hook(message, location);
+        trace_panic();
         unchecked {
             quiet_abort();
             abort()
@@ -209,43 +213,105 @@ pub fn panic_str(message: str, location: str) -> ! {
     if wants_backtrace() {
         print_backtrace();
     }
+    run_panic_hook(message, location);
+    trace_panic();
     unchecked {
         quiet_abort();
         abort()
     }
 }
 
-// Backtraces: `EBE_BACKTRACE=1` makes a panic list the functions it happened in, innermost
-// first, from the frames on the stack and the names the system's loader knows.
+/// The function [set_panic_hook] named, as an address (0 for none), and whether a panic
+/// has called it. Changed through raw pointers, so that the static is `Sync`.
+struct PanicHook {
+    hook: usize,
+    entered: usize,
+}
+
+static PANIC_HOOK: PanicHook = PanicHook { hook: 0, entered: 0 };
+
+/// Have a panic call `hook` with its message and the place it was written at
+/// (`file:line`), after both are written to standard error and before the program aborts.
+/// It is the last chance to leave word of the panic where it is found once the program is
+/// gone: a crash report on disk, a line in a log of the program's own.
+///
+/// The hook runs on the thread that panicked, with the functions that led to the panic
+/// still on the stack below it, so a stack captured inside it names them. The program
+/// aborts when the hook returns. Only the first panic calls it: a panic inside the hook,
+/// or on another thread meanwhile, aborts without it. One hook is kept, and a second call
+/// replaces the first.
+pub fn set_panic_hook(hook: fn(str, str)) {
+    unchecked {
+        let state = &PANIC_HOOK as *PanicHook;
+        atomic_store(&(*state).hook as *usize, hook as *u8 as usize);
+    }
+}
+
+fn run_panic_hook(message: str, location: str) {
+    unchecked {
+        let state = &PANIC_HOOK as *PanicHook;
+        let hook = atomic_load(&(*state).hook as *usize);
+        if hook == 0 || atomic_cas(&(*state).entered as *usize, 0, 1) != 0 {
+            return;
+        }
+        let hook = hook as *u8 as fn(str, str);
+        hook(message, location);
+    }
+}
+
+// Backtraces: a panic lists the functions it happened in, innermost first, from the frames
+// on the stack and the names the system's loader knows. On by default in development
+// builds; `EBE_BACKTRACE=0` turns it off and `EBE_BACKTRACE=1` on in `--release` builds.
 
 #[cfg(family = "unix")]
 extern "C" {
-    fn backtrace(frames: **u8, size: i32) -> i32;
     fn dladdr(address: *u8, info: *usize) -> i32;
 }
 
-/// Whether `EBE_BACKTRACE` asks for a backtrace: set, and not to `0`.
+#[cfg(family = "unix", not(os = "android"))]
+extern "C" {
+    fn backtrace(frames: **u8, size: i32) -> i32;
+}
+
+/// The return addresses on the stack, innermost first, as the C library finds them.
+#[cfg(family = "unix", not(os = "android"))]
+fn frames_on_the_stack(frames: [mut usize]) -> usize {
+    unchecked { backtrace(frames.ptr() as **u8, frames.len() as i32) as usize }
+}
+
+/// Android's C library has `backtrace` from Android 13 only: the chain of frame pointers
+/// is followed instead, as the debug allocator does.
+#[cfg(os = "android")]
+fn frames_on_the_stack(frames: [mut usize]) -> usize {
+    capture_stack(frames, 0)
+}
+
+/// Whether a panic shows a backtrace: as `EBE_BACKTRACE` says, `0` for no and anything
+/// else for yes, and in a development build when it is not set.
 fn wants_backtrace() -> bool {
     let value = unchecked { getenv("EBE_BACKTRACE\0".ptr()) };
-    !value.is_null() && !(unchecked { value.read() } == b'0' && unchecked { value.add(1).read() } == 0)
+    if value.is_null() {
+        return development_build();
+    }
+    !(unchecked { value.read() } == b'0' && unchecked { value.add(1).read() } == 0)
 }
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 fn print_backtrace() {
     walk_stack();
 }
 
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 fn print_backtrace() {
     walk_stack();
 }
 
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 fn print_backtrace() {
     walk_stack();
 }
 
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 fn print_backtrace() {
     write_whole(2, "(no backtrace in the browser; its developer tools show the stack)\n".bytes());
 }
@@ -259,10 +325,10 @@ fn print_backtrace() {
 #[cfg(family = "unix")]
 fn walk_stack() {
     let mut frames: [usize; 64] = [0; 64];
-    let count = unchecked { backtrace(frames.as_mut_slice().ptr() as **u8, 64) };
+    let count = frames_on_the_stack(frames.as_mut_slice());
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
-    while i < count as usize {
+    while i < count {
         names.push(frame_name(frames[i]));
         i += 1;
     }
@@ -305,20 +371,22 @@ fn frame_name(address: usize) -> String {
     String::from(source_name(name))
 }
 
-/// `_E<file>_<index>_<name>`, with a hash after the name for an instance, is `<name>`; other
-/// symbols are as they are. The code of a hot build's function is `<symbol>$hot`.
+/// `_E<file>_<index>_<name>`, with a hash after the name for an instance, is `<name>`, and
+/// the compiler's `_Eglue_<what>_<hash>` is `<what>`; other symbols are as they are. The
+/// code of a hot build's function is `<symbol>$hot`.
 fn source_name(symbol: str) -> str {
     let symbol = match symbol.strip_suffix("$hot") {
         Some(code) => code,
         None => symbol,
     };
     let bytes = symbol.bytes();
-    if bytes.len() < 3 || bytes[0] != b'_' || bytes[1] != b'E' || bytes[2] < b'0' || bytes[2] > b'9' {
+    let glue = symbol.starts_with("_Eglue_");
+    if !glue && (bytes.len() < 3 || bytes[0] != b'_' || bytes[1] != b'E' || bytes[2] < b'0' || bytes[2] > b'9') {
         return symbol;
     }
     // past the two numbers
-    let mut i = 2;
-    let mut numbers = 0;
+    let mut i = if glue { 7 } else { 2 };
+    let mut numbers = if glue { 2 } else { 0 };
     while i < bytes.len() && numbers < 2 {
         while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
             i += 1;
@@ -444,10 +512,6 @@ pub fn test_index(argc: i32, argv: **u8) -> i32 {
 // the value. The first use anywhere in the program calls the function and keeps what it
 // returns; every use after that finds the value there.
 
-extern "C" {
-    fn calloc(count: usize, size: usize) -> *u8;
-}
-
 #[cfg(family = "unix")]
 extern "C" {
     fn pthread_self() -> usize;
@@ -538,12 +602,11 @@ pub fn thread_local_get<T>(block: *StaticBlock<T>, make: fn() -> T, name: str) -
         let key = atomic_load(key);
         let mut mine = pthread_getspecific(key) as *ThreadValue<T>;
         if mine.is_null() {
-            mine = calloc(1, size_of::<ThreadValue<T>>()) as *ThreadValue<T>;
-            if mine.is_null() {
-                panic("out of memory");
-            }
+            mine = alloc_zeroed_bytes(size_of::<ThreadValue<T>>(), align_of::<ThreadValue<T>>()) as *ThreadValue<T>;
             (*mine).drop = thread_value_drop::<T>;
             pthread_setspecific(key, mine as *u8);
+            // the thread's slot, which the check for leaks cannot read, refers to it
+            keep_reachable(mine as *u8);
         }
         if (*mine).state != STATIC_READY {
             if (*mine).state == STATIC_MAKING {
@@ -576,12 +639,6 @@ fn thread_value_drop<T>(kept: *u8) {
         if (*mine).state == STATIC_READY {
             drop_in_place(&(*mine).value as *T);
         }
-        free_block(kept);
-    }
-}
-
-fn free_block(block: *u8) {
-    unchecked {
-        dealloc(block);
+        dealloc_bytes(kept, size_of::<ThreadValue<T>>(), align_of::<ThreadValue<T>>());
     }
 }

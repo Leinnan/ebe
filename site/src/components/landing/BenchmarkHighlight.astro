@@ -1,0 +1,367 @@
+---
+import {
+  formatDurationMs,
+  formatLines,
+  formatSpeedup,
+  loadBenchmarks,
+} from '../../lib/benchmarks';
+import { withBase } from '../../lib/url';
+
+const bundle = loadBenchmarks();
+const featuredProjects = ['wordfreq', 'interp', 'gen-generic', 'gen-wide-m', 'gen-game', 'gen-wide-l'];
+
+const compileTabs = [
+  {
+    id: 'rebuild',
+    label: 'Incremental rebuild',
+    scenario: bundle.scenarios.find((s) => s.id === 'rebuild-dev')!,
+  },
+  {
+    id: 'check',
+    label: 'Incremental check',
+    scenario: bundle.scenarios.find((s) => s.id === 'check-edit')!,
+  },
+  {
+    id: 'cold',
+    label: 'Cold build',
+    scenario: bundle.scenarios.find((s) => s.id === 'cold-dev')!,
+  },
+].map((tab) => {
+  const rows = tab.scenario.rows.filter((r) => featuredProjects.includes(r.project));
+  const maxMs = Math.max(...rows.map((r) => Math.max(r.ebeMs, r.cargoMs)), 1);
+  return { ...tab, rows, maxMs };
+});
+
+const maxRuntimeMs = Math.max(...bundle.runtime.map((r) => Math.max(r.llvmMs, r.rustMs)), 1);
+---
+
+<section class="landing-section landing-section-sunken" id="speed" aria-labelledby="speed-title">
+  <div class="container">
+    <div class="bench-header-row">
+      <header class="section-header bench-header">
+        <span class="section-kicker">Verified Benchmarks</span>
+        <h2 class="section-title" id="speed-title">Sub-100ms feedback at 234,000 lines</h2>
+        <p class="section-lead">
+          Same projects written in Ebe and Rust, timed end-to-end with <code>ebe-bench</code>.
+          Development builds use Cranelift with debug info; release builds use LLVM O3.
+        </p>
+      </header>
+      <a href={withBase('/benchmarks/')} class="btn btn-secondary bench-cta">Full benchmark explorer →</a>
+    </div>
+
+    <div class="landing-panel bench-panel" data-tabs>
+      <div class="landing-tabs" role="tablist" aria-label="Benchmark scenarios">
+        {compileTabs.map((tab, i) => (
+          <button
+            type="button"
+            role="tab"
+            id={`home-bench-tab-${tab.id}`}
+            aria-controls={`home-bench-panel-${tab.id}`}
+            aria-selected={i === 0}
+            tabindex={i === 0 ? 0 : -1}
+          >{tab.label}</button>
+        ))}
+        <button
+          type="button"
+          role="tab"
+          id="home-bench-tab-runtime"
+          aria-controls="home-bench-panel-runtime"
+          aria-selected="false"
+          tabindex="-1"
+        >Runtime speed (LLVM O3)</button>
+      </div>
+
+      {compileTabs.map((tab, i) => (
+        <div
+          class="bench-body"
+          role="tabpanel"
+          id={`home-bench-panel-${tab.id}`}
+          aria-labelledby={`home-bench-tab-${tab.id}`}
+          hidden={i !== 0}
+        >
+          <div class="bench-meta-row">
+            <p class="bench-sub">{tab.scenario.subtitle}</p>
+            <div class="bench-legend" aria-hidden="true">
+              <span><i class="swatch swatch-ebe"></i> <code>{tab.scenario.ebeCommand}</code></span>
+              <span><i class="swatch swatch-cargo"></i> <code>{tab.scenario.cargoCommand}</code></span>
+            </div>
+          </div>
+
+          <div class="bar-rows">
+            {tab.rows.map((row) => {
+              const ebePct = Math.max(1.5, (row.ebeMs / tab.maxMs) * 100);
+              const cargoPct = Math.max(1.5, (row.cargoMs / tab.maxMs) * 100);
+              return (
+                <div class="bar-row">
+                  <div class="bar-label">
+                    <code>{row.project}</code>
+                    <span class="tabular">{formatLines(row.lines)} LOC</span>
+                  </div>
+                  <div class="bar-tracks">
+                    <div class="bar-line">
+                      <span class="bar-track">
+                        <span class="bar-fill bar-fill-ebe" style={`width: ${ebePct.toFixed(1)}%`}></span>
+                      </span>
+                      <span class="bar-val bar-val-ebe tabular">{formatDurationMs(row.ebeMs)}</span>
+                    </div>
+                    <div class="bar-line">
+                      <span class="bar-track">
+                        <span class="bar-fill bar-fill-other" style={`width: ${cargoPct.toFixed(1)}%`}></span>
+                      </span>
+                      <span class="bar-val tabular">{formatDurationMs(row.cargoMs)}</span>
+                    </div>
+                  </div>
+                  <div class="bar-ratio">
+                    <span class="speedup-badge">{formatSpeedup(row.speedup)} faster</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+
+      <div
+        class="bench-body"
+        role="tabpanel"
+        id="home-bench-panel-runtime"
+        aria-labelledby="home-bench-tab-runtime"
+        hidden
+      >
+        <div class="bench-meta-row">
+          <p class="bench-sub">
+            Same frame-loop workloads compiled with <code>ebe build --release --backend llvm</code> vs <code>cargo build --release</code> (lower is faster).
+          </p>
+          <div class="bench-legend" aria-hidden="true">
+            <span><i class="swatch swatch-ebe"></i> Ebe (LLVM O3)</span>
+            <span><i class="swatch swatch-cargo"></i> Rust (release)</span>
+          </div>
+        </div>
+
+        <div class="bar-rows">
+          {bundle.runtime.map((row) => {
+            const ebePct = Math.max(2, (row.llvmMs / maxRuntimeMs) * 100);
+            const rustPct = Math.max(2, (row.rustMs / maxRuntimeMs) * 100);
+            return (
+              <div class="bar-row">
+                <div class="bar-label">
+                  <strong>{row.label}</strong>
+                  <span>{row.detail}</span>
+                </div>
+                <div class="bar-tracks">
+                  <div class="bar-line">
+                    <span class="bar-track">
+                      <span class="bar-fill bar-fill-ebe" style={`width: ${ebePct.toFixed(1)}%`}></span>
+                    </span>
+                    <span class="bar-val bar-val-ebe tabular">{formatDurationMs(row.llvmMs)}</span>
+                  </div>
+                  <div class="bar-line">
+                    <span class="bar-track">
+                      <span class="bar-fill bar-fill-other" style={`width: ${rustPct.toFixed(1)}%`}></span>
+                    </span>
+                    <span class="bar-val tabular">{formatDurationMs(row.rustMs)}</span>
+                  </div>
+                </div>
+                <div class="bar-ratio">
+                  <span class="mono-tag tabular">{row.ratio.toFixed(2)}× Rust</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <footer class="bench-footnote">
+        <span>
+          Measured on {bundle.meta.cpu} ({bundle.meta.cores} cores, {bundle.meta.date}, median of {bundle.meta.runs} runs, commit <code>{bundle.meta.commit}</code> vs <code>{bundle.meta.rustc.split(' ')[1]}</code>).
+        </span>
+        <a href={withBase('/docs/benchmarks/')} class="landing-link">Read full methodology →</a>
+      </footer>
+    </div>
+  </div>
+</section>
+
+<style>
+  .bench-header-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--space-4) var(--space-8);
+    margin-block-end: var(--space-6);
+  }
+
+  .bench-header {
+    margin-block-end: 0;
+  }
+
+  .bench-panel {
+    overflow: hidden;
+  }
+
+  .bench-body {
+    padding: var(--space-6);
+  }
+
+  .bench-body[hidden] {
+    display: none;
+  }
+
+  .bench-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3) var(--space-6);
+    margin-block-end: var(--space-6);
+  }
+
+  .bench-sub {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  .bench-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .bench-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    display: inline-block;
+  }
+
+  .swatch-ebe {
+    background: var(--bar-ebe);
+  }
+
+  .swatch-cargo {
+    background: var(--bar-other);
+  }
+
+  .bar-rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+
+  .bar-row {
+    display: grid;
+    grid-template-columns: 11.5rem minmax(0, 1fr) 7.5rem;
+    align-items: center;
+    gap: var(--space-4);
+    padding-block: var(--space-2);
+    border-block-end: 1px solid var(--border);
+  }
+
+  .bar-row:last-child {
+    border-block-end: 0;
+  }
+
+  .bar-label {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+  }
+
+  .bar-label code,
+  .bar-label strong {
+    font-size: var(--text-sm);
+    color: var(--text);
+  }
+
+  .bar-label span {
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+  }
+
+  .bar-tracks {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .bar-line {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 4.8rem;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .bar-track {
+    height: 10px;
+    border-radius: var(--radius-pill);
+    background: var(--bar-track);
+    overflow: hidden;
+    display: block;
+  }
+
+  .bar-fill {
+    display: block;
+    height: 100%;
+    min-width: 10px;
+    border-radius: var(--radius-pill);
+  }
+
+  .bar-fill-ebe {
+    background: var(--bar-ebe);
+  }
+
+  .bar-fill-other {
+    background: var(--bar-other);
+  }
+
+  .bar-val {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    text-align: right;
+  }
+
+  .bar-val-ebe {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .bar-ratio {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .bench-footnote {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3) var(--space-6);
+    padding: var(--space-4) var(--space-6);
+    border-block-start: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-sunken) 60%, transparent);
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+  }
+
+  @media (max-width: 780px) {
+    .bar-row {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-2);
+    }
+
+    .bar-ratio {
+      justify-content: flex-start;
+    }
+  }
+</style>

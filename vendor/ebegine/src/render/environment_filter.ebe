@@ -1,0 +1,439 @@
+//! An image of everything around made ready to light a scene, on the GPU:
+//! [EnvironmentFilter].
+//!
+//! A smooth ball mirrors the image as it is; a rough one mirrors all of it that lies
+//! around the mirror's direction, the more the rougher, and a surface that scatters
+//! gathers the light of half of it. An [Environment] holds those answers ready, in the
+//! levels of one cube texture. [Environment::from_faces] makes the levels by halving,
+//! which blurs every level the same square way and takes the soft light from a few
+//! texels on the CPU. The filter here draws them instead: each level blurred as a surface
+//! of its roughness mirrors (the GGX lobe, a few dozen directions a texel, read from
+//! levels small enough that none of them sparkles), and one small level that holds the
+//! light a rough surface gathers from every side. It only draws, so it is as good for an
+//! image the GPU made a moment ago (a sky that changes with the hour, what a camera in
+//! the middle of a room sees) as for a file, and nothing waits for it.
+//!
+//! ```ebe no_run
+//! # use core::fs;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::shader::Library;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! let filter = EnvironmentFilter::new(app.gpu(), &mut library)?;
+//! let sky = decode_hdr(fs::read("sky.hdr")?.as_slice())?;
+//! renderer.set_environment(app.gpu(), Some(filter.of_hdr(app.gpu(), "sky", &sky, 256)), true);
+//! ```
+
+use core::math3d::{Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Format, Gpu, LayoutEntry, Load, PassDesc, Pipeline, PipelineDesc, Sampler, SamplerDesc, Texture, TextureDesc, TextureKind, TextureView, VertexLayout};
+use ebegine::shader::Library;
+
+// bytes from the values of one pass to the next's
+const FILTER_STRIDE: u32 = 256;
+// the passes' values of one call: the copy's, then a level's each
+const FILTER_SLOTS: u32 = 14;
+
+/// What makes an [Environment] of an image of everything around by drawing: made once,
+/// before the first frame, and used for as many images as there are.
+pub struct EnvironmentFilter {
+    cube_layout: BindLayout,
+    flat_layout: BindLayout,
+    from_cube: Pipeline,
+    from_flat: Pipeline,
+    gathering: Pipeline,
+    values: Buffer,
+    smooth: Sampler,
+    around: Sampler,
+}
+
+// `size` as the side of a cube the filter makes: a power of two from 16 to 2048
+fn filtered_side(size: u32) -> u32 {
+    let mut side = 16u32;
+    while side * 2 <= size && side < 2048 {
+        side *= 2;
+    }
+    side
+}
+
+impl EnvironmentFilter {
+    /// A filter whose shaders are put together in `library`, which gets the module
+    /// `environment_filter`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<EnvironmentFilter, Error> {
+        let cube_layout = gpu.bind_layout("environment filter", [LayoutEntry::dynamic_uniform(0, gpu::FRAGMENT), LayoutEntry::texture_of(1, 2, TextureKind::Cube)].as_slice());
+        let flat_layout = gpu.bind_layout("environment of a panorama", [LayoutEntry::dynamic_uniform(0, gpu::FRAGMENT), LayoutEntry::texture(3, 4)].as_slice());
+        if !library.has("environment_filter") {
+            library.add("environment_filter", ENVIRONMENT_FILTER_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "environment_filter", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let made = gpu.pipeline(&PipelineDesc {
+            label: "environment filter",
+            vertex_entry: "vs_face",
+            fragment_entry: "fs_face",
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&cube_layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba16Float)].as_slice())
+        });
+        let from_cube = match made {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let made = gpu.pipeline(&PipelineDesc {
+            label: "environment of a panorama",
+            vertex_entry: "vs_face",
+            fragment_entry: "fs_flat",
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&flat_layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba16Float)].as_slice())
+        });
+        let from_flat = match made {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let made = gpu.pipeline(&PipelineDesc {
+            label: "environment gathered",
+            vertex_entry: "vs_face",
+            fragment_entry: "fs_gather",
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&cube_layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba16Float)].as_slice())
+        });
+        let gathering = match made {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let values = gpu.buffer("environment filter", BufferKind::Uniform, (FILTER_STRIDE * FILTER_SLOTS) as u64);
+        Ok(EnvironmentFilter { cube_layout, flat_layout, from_cube, from_flat, gathering, values, smooth: gpu.sampler(&SamplerDesc::linear()), around: gpu.sampler(&SamplerDesc::repeat()) })
+    }
+
+    // an empty cube of half floats `side` on a side with every level, to draw into
+    fn cube(&self, gpu: &Gpu, label: str, side: u32) -> Texture {
+        gpu.texture(&TextureDesc { label, kind: TextureKind::Cube, layers: 6, mips: gpu::mip_count(side, side), ..TextureDesc::target(side, side, Format::Rgba16Float) })
+    }
+
+    /// The environment of a cube texture, its colours as a shader reads them in linear
+    /// light: any format that is filtered, with or without levels. It is drawn into a
+    /// cube of half floats about `size` texels on a side (a power of two, 16 to 2048),
+    /// which is the environment's. The image may be one the GPU has just drawn: nothing
+    /// is read back, so [Environment::sh] is all zeros and the soft light is one of the
+    /// texture's levels ([Environment::soft_level]).
+    pub fn of_cube(&self, gpu: &Gpu, label: str, image: &Texture, size: u32) -> Environment {
+        let side = filtered_side(size);
+        let work = self.cube(gpu, "environment read", side);
+        self.read_cube(gpu, image, false, &work);
+        self.filtered(gpu, label, &work)
+    }
+
+    /// Draws the environment of a cube texture, as [EnvironmentFilter::of_cube] makes
+    /// one, into six layers of `into` from `first_layer`: a cube or an array of cubes of
+    /// half floats that is drawn to, a power of two from 16 on a side, with every level.
+    /// The levels before the one of four texels on a side are for rougher and rougher
+    /// surfaces, and that one holds the soft light. With `mirrored` each side of `image`
+    /// has left and right the other way round from a cube texture's, as a camera in the
+    /// middle of the cube sees it.
+    pub fn draw_into(&self, gpu: &Gpu, image: &Texture, mirrored: bool, into: &Texture, first_layer: u32) {
+        let work = self.cube(gpu, "environment read", into.width());
+        self.read_cube(gpu, image, mirrored, &work);
+        self.blur_into(gpu, &work, into, first_layer);
+    }
+
+    /// Gathers the light of a cube texture, from every side, into three texels of one
+    /// slice of a block of half floats: `into` is one level of the block, and the texels
+    /// are in column `x` of its slice `slice`, the red's in row `y`, the green's `high`
+    /// rows under it and the blue's `high` under that. A texel holds how much light there
+    /// is, the same from every side, and which way most of it comes from: what
+    /// [IrradianceVolume] keeps at each of its places. `image` is a cube of half floats
+    /// of a power of two from 8 on a side with every level, whose levels this makes; with
+    /// `mirrored` its sides are as a camera saw them ([EnvironmentFilter::draw_into]).
+    pub fn gather_into(&self, gpu: &Gpu, image: &Texture, mirrored: bool, into: &TextureView, slice: u32, x: u32, y: u32, high: u32) {
+        gpu.generate_mips(image);
+        // read from the level of eight texels on a side: 384 directions
+        let (mut level, mut wide) = (0u32, image.width());
+        while wide > 8 && level + 1 < image.mips() {
+            wide /= 2;
+            level += 1;
+        }
+        gpu.write_buffer(&self.values, 0, gpu::bytes_of([level as f32, wide as f32, if mirrored { 1.0 } else { 0.0 }, 64.0].as_slice()));
+        let group = gpu.bind_group("environment gathered", &self.cube_layout, [Bind::uniform_range(0, &self.values, 0, 16), Bind::texture(1, image.view(), 2, &self.smooth)].as_slice());
+        let encoder = gpu.encoder("environment gathered");
+        {
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment { view: into, resolve: None, load: Load::Keep, store: true, slice: Some(slice) }].as_slice()));
+            pass.pipeline(&self.gathering);
+            pass.bind_at(0, &group, [0u32].as_slice());
+            for colour in 0..3u32 {
+                let row = y + colour * high;
+                pass.viewport(x as f32, row as f32, 1.0, 1.0);
+                pass.scissor(x, row, 1, 1);
+                pass.draw_from(colour * 3, 3, 1);
+            }
+            pass.end();
+        }
+        gpu.submit(encoder);
+    }
+
+    // draws the cube `image` into the first level of `work`, a cube of this filter's
+    fn read_cube(&self, gpu: &Gpu, image: &Texture, mirrored: bool, work: &Texture) {
+        let side = work.width();
+        // read from the level of the image whose texels are no smaller than the cube's
+        let (mut level, mut wide) = (0u32, image.width());
+        while wide > side && level + 1 < image.mips() {
+            wide /= 2;
+            level += 1;
+        }
+        gpu.write_buffer(&self.values, 0, gpu::bytes_of([level as f32, image.width() as f32, if mirrored { 1.0 } else { 0.0 }, 0.0].as_slice()));
+        let group = gpu.bind_group("environment read", &self.cube_layout, [Bind::uniform_range(0, &self.values, 0, 16), Bind::texture(1, image.view(), 2, &self.smooth)].as_slice());
+        let encoder = gpu.encoder("environment read");
+        for face in 0..6u32 {
+            let to = work.layer_view(face, 0);
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(&to, Vec4::ZERO)].as_slice()));
+            pass.pipeline(&self.from_cube);
+            pass.bind_at(0, &group, [0u32].as_slice());
+            pass.draw_from(face * 3, 3, 1);
+            pass.end();
+        }
+        gpu.submit(encoder);
+    }
+
+    /// The environment of an image of everything around laid out flat, twice as wide as
+    /// high: across it once around the horizon, with what is ahead (-Z) a quarter of the
+    /// way across, what is to the right (+X) in the middle and what is behind (+Z) three
+    /// quarters across, and from straight up at the top to straight down at the bottom;
+    /// colours as a shader reads them in linear light.
+    /// With levels (as [HdrImage::texture] makes it) a big image does not sparkle in a
+    /// small cube. Otherwise as [EnvironmentFilter::of_cube].
+    pub fn of_panorama(&self, gpu: &Gpu, label: str, panorama: &Texture, size: u32) -> Environment {
+        let side = filtered_side(size);
+        let work = self.cube(gpu, "environment read", side);
+        // four faces go around its width
+        let (mut level, mut wide) = (0u32, panorama.width());
+        while wide > side * 4 && level + 1 < panorama.mips() {
+            wide /= 2;
+            level += 1;
+        }
+        gpu.write_buffer(&self.values, 0, gpu::bytes_of([level as f32, panorama.width() as f32, 0.0, 0.0].as_slice()));
+        let group = gpu.bind_group("environment of a panorama", &self.flat_layout, [Bind::uniform_range(0, &self.values, 0, 16), Bind::texture(3, panorama.view(), 4, &self.around)].as_slice());
+        let encoder = gpu.encoder("environment of a panorama");
+        for face in 0..6u32 {
+            let to = work.layer_view(face, 0);
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(&to, Vec4::ZERO)].as_slice()));
+            pass.pipeline(&self.from_flat);
+            pass.bind_at(0, &group, [0u32].as_slice());
+            pass.draw_from(face * 3, 3, 1);
+            pass.end();
+        }
+        gpu.submit(encoder);
+        self.filtered(gpu, label, &work)
+    }
+
+    /// The environment of a Radiance picture of everything around ([decode_hdr]), as
+    /// [EnvironmentFilter::of_panorama] makes it.
+    pub fn of_hdr(&self, gpu: &Gpu, label: str, image: &HdrImage, size: u32) -> Environment {
+        let panorama = image.texture(gpu, label);
+        self.of_panorama(gpu, label, &panorama, size)
+    }
+
+    // the environment of `work`, a cube of this filter's whose first level is drawn
+    fn filtered(&self, gpu: &Gpu, label: str, work: &Texture) -> Environment {
+        let result = self.cube(gpu, label, work.width());
+        self.blur_into(gpu, work, &result, 0);
+        Environment::gathered(result, work.mips() - 3)
+    }
+
+    // draws every level of the environment of `work`, a cube of this filter's whose first
+    // level is drawn, into six layers of `result` from `first_layer`
+    fn blur_into(&self, gpu: &Gpu, work: &Texture, result: &Texture, first_layer: u32) {
+        gpu.generate_mips(work);
+        let side = work.width();
+        let levels = work.mips();
+        // the level of four texels on a side holds the light a rough surface gathers;
+        // those above it are blurred for surfaces from smooth to as rough as can be
+        let soft = levels - 3;
+        for level in 0..levels {
+            let what = if level == 0 { 0.0f32 } else if level < soft { 1.0 } else { 2.0 };
+            let roughness = if level == 0 { 0.0f32 } else if level < soft { level as f32 / (soft - 1) as f32 } else { 1.0 };
+            // the first level is `work` as it is: no side of it is turned
+            let last = if level == 0 { 0.0f32 } else { (levels - 1) as f32 };
+            gpu.write_buffer(&self.values, ((level + 1) * FILTER_STRIDE) as u64, gpu::bytes_of([roughness, side as f32, last, what].as_slice()));
+        }
+        let group = gpu.bind_group("environment filter", &self.cube_layout, [Bind::uniform_range(0, &self.values, 0, 16), Bind::texture(1, work.view(), 2, &self.smooth)].as_slice());
+        let encoder = gpu.encoder("environment filter");
+        for level in 0..levels {
+            for face in 0..6u32 {
+                let to = result.layer_view(first_layer + face, level);
+                let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(&to, Vec4::ZERO)].as_slice()));
+                pass.pipeline(&self.from_cube);
+                pass.bind_at(0, &group, [(level + 1) * FILTER_STRIDE].as_slice());
+                pass.draw_from(face * 3, 3, 1);
+                pass.end();
+            }
+        }
+        gpu.submit(encoder);
+    }
+}
+
+/// The module `environment_filter`: a face of a cube drawn from an image of everything
+/// around, as it is, blurred as a rough surface mirrors it, or as the light a surface
+/// that scatters gathers from it.
+pub const ENVIRONMENT_FILTER_WGSL: str = "
+struct Blur {
+    // what is drawn (w): 0 the image as it is, read from its level x, each side with left
+    // and right changed where z is 1; 1 the image as a surface as rough as x mirrors it;
+    // 2 the light a surface that scatters gathers from it, over pi. For those two the
+    // texels on a side of the image (y) and its last level (z).
+    how: vec4f,
+}
+@group(0) @binding(0) var<uniform> blur: Blur;
+@group(0) @binding(1) var around: texture_cube<f32>;
+@group(0) @binding(2) var around_sampler: sampler;
+@group(0) @binding(3) var flat_map: texture_2d<f32>;
+@group(0) @binding(4) var flat_sampler: sampler;
+
+struct Corner {
+    @builtin(position) position: vec4f,
+    // across the face and down it, -1 to 1
+    @location(0) at: vec2f,
+    @location(1) @interpolate(flat) face: u32,
+}
+
+// one triangle over the whole face; which face, +X -X +Y -Y +Z -Z, is the number of the
+// triangle
+@vertex fn vs_face(@builtin(vertex_index) index: u32) -> Corner {
+    let corner = index % 3u;
+    let p = vec2f(f32((corner << 1u) & 2u), f32(corner & 2u)) * 2.0 - vec2f(1.0);
+    var out: Corner;
+    out.position = vec4f(p, 0.0, 1.0);
+    out.at = vec2f(p.x, -p.y);
+    out.face = index / 3u;
+    return out;
+}
+
+// the direction from the middle of the cube through a place on one of its faces
+fn direction_of(face: u32, at: vec2f) -> vec3f {
+    var d = vec3f(-at.x, -at.y, -1.0);
+    if (face == 0u) {
+        d = vec3f(1.0, -at.y, -at.x);
+    } else if (face == 1u) {
+        d = vec3f(-1.0, -at.y, at.x);
+    } else if (face == 2u) {
+        d = vec3f(at.x, 1.0, at.y);
+    } else if (face == 3u) {
+        d = vec3f(at.x, -1.0, -at.y);
+    } else if (face == 4u) {
+        d = vec3f(at.x, -at.y, 1.0);
+    }
+    return normalize(d);
+}
+
+// The light of the image from every side, of the colour whose number the triangle has:
+// how much there is, as if it came the same from every side, and which way most of it
+// comes from, each direction counted by how much of all around its texel covers. Read
+// from the level x of y texels on a side; each side with left and right changed where z
+// is 1; and no texel brighter than w.
+@fragment fn fs_gather(in: Corner) -> @location(0) vec4f {
+    let side = u32(blur.how.y);
+    var mean = 0.0;
+    var lean = vec3f(0.0);
+    var total = 0.0;
+    for (var face = 0u; face < 6u; face++) {
+        for (var y = 0u; y < side; y++) {
+            for (var x = 0u; x < side; x++) {
+                let at = (vec2f(f32(x), f32(y)) + vec2f(0.5)) / f32(side) * 2.0 - vec2f(1.0);
+                let light = textureSampleLevel(around, around_sampler, direction_of(face, at), blur.how.x).rgb;
+                let across = select(at.x, -at.x, blur.how.z > 0.5);
+                let d = direction_of(face, vec2f(across, at.y));
+                let part = pow(1.0 + dot(at, at), -1.5);
+                var one = light[in.face];
+                // a number that is none is no light
+                if (!(one < blur.how.w)) {
+                    one = select(0.0, blur.how.w, one >= blur.how.w);
+                }
+                mean += one * part;
+                lean += d * (one * part);
+                total += part;
+            }
+        }
+    }
+    return vec4f(mean, lean) / total;
+}
+
+// Van der Corput's radical inverse in base 2: with i / n, points spread evenly over a
+// square
+fn radical_inverse(i: u32) -> f32 {
+    var b = (i << 16u) | (i >> 16u);
+    b = ((b & 0x55555555u) << 1u) | ((b & 0xAAAAAAAAu) >> 1u);
+    b = ((b & 0x33333333u) << 2u) | ((b & 0xCCCCCCCCu) >> 2u);
+    b = ((b & 0x0F0F0F0Fu) << 4u) | ((b & 0xF0F0F0F0u) >> 4u);
+    b = ((b & 0x00FF00FFu) << 8u) | ((b & 0xFF00FF00u) >> 8u);
+    return f32(b) * 2.3283064365386963e-10;
+}
+
+const BLUR_SAMPLES: u32 = 64u;
+const GATHER_SAMPLES: u32 = 128u;
+
+@fragment fn fs_face(in: Corner) -> @location(0) vec4f {
+    if (blur.how.w < 0.5) {
+        let across = select(in.at.x, -in.at.x, blur.how.z > 0.5);
+        return vec4f(textureSampleLevel(around, around_sampler, direction_of(in.face, vec2f(across, in.at.y)), blur.how.x).rgb, 1.0);
+    }
+    let n = direction_of(in.face, in.at);
+    let side = normalize(cross(n, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.9)));
+    let other = cross(n, side);
+    // the part of all directions one texel of the image takes up
+    let texel = 4.0 * 3.14159265 / (6.0 * blur.how.y * blur.how.y);
+    var sum = vec3f(0.0);
+    var weight = 0.0;
+    if (blur.how.w < 1.5) {
+        // directions as the facets of a surface this rough mirror the eye's, which is
+        // taken to look straight at it (Karis 2013); each read from a level whose texels
+        // are as big as the part of the lobe the direction stands for
+        let a = blur.how.x * blur.how.x;
+        for (var i = 0u; i < BLUR_SAMPLES; i++) {
+            let u = (f32(i) + 0.5) / f32(BLUR_SAMPLES);
+            let w = radical_inverse(i);
+            let turn = 6.2831853 * u;
+            let cos_t = sqrt((1.0 - w) / (1.0 + (a * a - 1.0) * w));
+            let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+            let h = side * (sin_t * cos(turn)) + other * (sin_t * sin(turn)) + n * cos_t;
+            let l = 2.0 * dot(n, h) * h - n;
+            let nl = dot(n, l);
+            if (nl > 0.0) {
+                let lobe = cos_t * cos_t * (a * a - 1.0) + 1.0;
+                let chance = a * a / (3.14159265 * lobe * lobe) * 0.25;
+                let level = clamp(0.5 * log2(1.0 / (f32(BLUR_SAMPLES) * chance * texel)) + 1.0, 0.0, blur.how.z);
+                sum += textureSampleLevel(around, around_sampler, l, level).rgb * nl;
+                weight += nl;
+            }
+        }
+    } else {
+        // directions over the half the surface faces, more of them the nearer its own
+        for (var i = 0u; i < GATHER_SAMPLES; i++) {
+            let u = (f32(i) + 0.5) / f32(GATHER_SAMPLES);
+            let w = radical_inverse(i);
+            let turn = 6.2831853 * u;
+            let off = sqrt(w);
+            let cos_t = sqrt(max(1.0 - w, 0.0));
+            let l = side * (off * cos(turn)) + other * (off * sin(turn)) + n * cos_t;
+            let chance = max(cos_t, 0.01) / 3.14159265;
+            let level = clamp(0.5 * log2(1.0 / (f32(GATHER_SAMPLES) * chance * texel)) + 1.0, 0.0, blur.how.z);
+            sum += textureSampleLevel(around, around_sampler, l, level).rgb;
+            weight += 1.0;
+        }
+    }
+    return vec4f(sum / max(weight, 0.0001), 1.0);
+}
+
+// a face of the cube from an image laid out flat: across it once around the horizon, down
+// it from straight up to straight down
+@fragment fn fs_flat(in: Corner) -> @location(0) vec4f {
+    let d = direction_of(in.face, in.at);
+    let u = atan2(d.z, d.x) / 6.2831853 + 0.5;
+    let v = acos(clamp(d.y, -1.0, 1.0)) / 3.14159265;
+    // the image goes around from side to side, and not over the top: its first row is
+    // not mixed with its last
+    let edge = 0.5 / f32(textureDimensions(flat_map, i32(blur.how.x)).y);
+    return vec4f(textureSampleLevel(flat_map, flat_sampler, vec2f(u, clamp(v, edge, 1.0 - edge)), blur.how.x).rgb, 1.0);
+}
+";

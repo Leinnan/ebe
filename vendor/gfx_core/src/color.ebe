@@ -1,0 +1,171 @@
+//! sRGB colours.
+
+use core::math3d::{Vec3, Vec4};
+
+/// A colour of four bytes: red, green, blue in sRGB, as colours are written and picked, and
+/// alpha (0 transparent, 255 opaque). Laid out as C's `{ uint8_t r, g, b, a; }`.
+#[copy]
+#[reflect]
+pub struct Color {
+    /// Red.
+    pub r: u8,
+    /// Green.
+    pub g: u8,
+    /// Blue.
+    pub b: u8,
+    /// Alpha.
+    pub a: u8,
+}
+
+impl Color {
+    /// An opaque colour.
+    pub fn rgb(r: u8, g: u8, b: u8) -> Color {
+        Color { r, g, b, a: 255 }
+    }
+
+    /// A colour with an opacity.
+    pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color { r, g, b, a }
+    }
+
+    /// A colour from `0xRRGGBB`, opaque.
+    pub fn hex(rgb: u32) -> Color {
+        Color { r: (rgb >> 16) as u8, g: (rgb >> 8) as u8, b: rgb as u8, a: 255 }
+    }
+
+    /// A colour from `0xRRGGBBAA`.
+    pub fn hex_rgba(rgba: u32) -> Color {
+        Color { r: (rgba >> 24) as u8, g: (rgba >> 16) as u8, b: (rgba >> 8) as u8, a: rgba as u8 }
+    }
+
+    /// A colour from components between 0 and 1 (sRGB as they are).
+    pub fn from_f32(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color { r: to_byte(r), g: to_byte(g), b: to_byte(b), a: to_byte(a) }
+    }
+
+    /// A colour from light in linear light, encoded in sRGB, and an alpha between 0 and 1.
+    pub fn from_linear(rgb: Vec3, a: f32) -> Color {
+        Color { r: to_byte(encode_srgb(rgb.x)), g: to_byte(encode_srgb(rgb.y)), b: to_byte(encode_srgb(rgb.z)), a: to_byte(a) }
+    }
+
+    /// A colour from a hue in degrees, and a saturation and a value between 0 and 1.
+    pub fn from_hsv(hue: f32, saturation: f32, value: f32) -> Color {
+        let h = ((hue % 360.0) + 360.0) % 360.0;
+        Color::from_f32(hsv_channel(5.0, h, saturation, value), hsv_channel(3.0, h, saturation, value), hsv_channel(1.0, h, saturation, value), 1.0)
+    }
+
+    /// The same colour with its alpha set to `alpha` (0 to 1).
+    pub fn fade(self, alpha: f32) -> Color {
+        Color { a: to_byte(alpha), ..self }
+    }
+
+    /// The colour with its alpha multiplied by `alpha`.
+    pub fn with_alpha(self, alpha: f32) -> Color {
+        Color { a: to_byte(self.a as f32 / 255.0 * alpha), ..self }
+    }
+
+    /// The colour `t` of the way to `to`, in sRGB as the bytes are.
+    pub fn lerp(self, to: Color, t: f32) -> Color {
+        Color { r: lerp_byte(self.r, to.r, t), g: lerp_byte(self.g, to.g, t), b: lerp_byte(self.b, to.b, t), a: lerp_byte(self.a, to.a, t) }
+    }
+
+    /// The colour lighter (towards 1) or darker (towards -1).
+    pub fn brightness(self, factor: f32) -> Color {
+        let f = factor.clamp(-1.0, 1.0);
+        Color { r: brighter_byte(self.r, f), g: brighter_byte(self.g, f), b: brighter_byte(self.b, f), a: self.a }
+    }
+
+    /// The colour multiplied by `by`, channel by channel.
+    pub fn tint(self, by: Color) -> Color {
+        let m = |a: u8, b: u8| -> u8 { ((a as u32 * b as u32) / 255) as u8 };
+        Color { r: m(self.r, by.r), g: m(self.g, by.g), b: m(self.b, by.b), a: m(self.a, by.a) }
+    }
+
+    /// The components between 0 and 1, sRGB as they are, as 2D shaders take them.
+    pub fn to_vec4(self) -> Vec4 {
+        Vec4::new(self.r as f32 / 255.0, self.g as f32 / 255.0, self.b as f32 / 255.0, self.a as f32 / 255.0)
+    }
+
+    /// Red, green and blue between 0 and 1, sRGB as they are.
+    pub fn to_vec3(self) -> Vec3 {
+        Vec3::new(self.r as f32 / 255.0, self.g as f32 / 255.0, self.b as f32 / 255.0)
+    }
+
+    /// Red, green and blue in linear light, decoded from sRGB with its exact curve.
+    pub fn linear(self) -> Vec3 {
+        Vec3::new(decode_srgb(self.r as f32 / 255.0), decode_srgb(self.g as f32 / 255.0), decode_srgb(self.b as f32 / 255.0))
+    }
+
+    /// The alpha between 0 and 1.
+    pub fn alpha(self) -> f32 {
+        self.a as f32 / 255.0
+    }
+
+    /// Light grey (200, 200, 200), as raylib's `LIGHTGRAY`.
+    pub fn light_gray() -> Color { Color::rgb(200, 200, 200) }
+    /// Grey (130, 130, 130), as raylib's `GRAY`.
+    pub fn gray() -> Color { Color::rgb(130, 130, 130) }
+    /// Dark grey (80, 80, 80), as raylib's `DARKGRAY`.
+    pub fn dark_gray() -> Color { Color::rgb(80, 80, 80) }
+    /// Yellow (253, 249, 0), as raylib's `YELLOW`.
+    pub fn yellow() -> Color { Color::rgb(253, 249, 0) }
+    /// Gold (255, 203, 0), as raylib's `GOLD`.
+    pub fn gold() -> Color { Color::rgb(255, 203, 0) }
+    /// Orange (255, 161, 0), as raylib's `ORANGE`.
+    pub fn orange() -> Color { Color::rgb(255, 161, 0) }
+    /// Red (230, 41, 55), as raylib's `RED`.
+    pub fn red() -> Color { Color::rgb(230, 41, 55) }
+    /// Green (0, 228, 48), as raylib's `GREEN`.
+    pub fn green() -> Color { Color::rgb(0, 228, 48) }
+    /// Sky blue (102, 191, 255), as raylib's `SKYBLUE`.
+    pub fn sky_blue() -> Color { Color::rgb(102, 191, 255) }
+    /// Blue (0, 121, 241), as raylib's `BLUE`.
+    pub fn blue() -> Color { Color::rgb(0, 121, 241) }
+    /// Purple (200, 122, 255), as raylib's `PURPLE`.
+    pub fn purple() -> Color { Color::rgb(200, 122, 255) }
+    /// White, as raylib's `WHITE`.
+    pub fn white() -> Color { Color::rgb(255, 255, 255) }
+    /// Black, as raylib's `BLACK`.
+    pub fn black() -> Color { Color::rgb(0, 0, 0) }
+    /// Transparent black, as raylib's `BLANK`.
+    pub fn blank() -> Color { Color::rgba(0, 0, 0, 0) }
+    /// Magenta (255, 0, 255), as raylib's `MAGENTA`.
+    pub fn magenta() -> Color { Color::rgb(255, 0, 255) }
+}
+
+/// A value between 0 and 1 as a byte, rounded.
+pub fn to_byte(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// sRGB's curve undone: the linear light an sRGB value between 0 and 1 stands for.
+pub fn decode_srgb(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// sRGB's curve: the sRGB value of linear light between 0 and 1.
+pub fn encode_srgb(l: f32) -> f32 {
+    let l = l.max(0.0);
+    if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
+// These are functions rather than closures in the methods above: a closure that captures a
+// local is allocated each time it is made, and colours are mixed in every frame's loops.
+
+/// A channel of [Color::from_hsv]: `n` 5, 3 or 1 for red, green or blue.
+fn hsv_channel(n: f32, hue: f32, saturation: f32, value: f32) -> f32 {
+    let k = (n + hue / 60.0) % 6.0;
+    value - value * saturation * k.min(4.0 - k).clamp(0.0, 1.0)
+}
+
+/// The byte `t` of the way from `a` to `b`, rounded.
+fn lerp_byte(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+}
+
+/// The byte made lighter (`f` towards 1) or darker (towards -1).
+fn brighter_byte(v: u8, f: f32) -> u8 {
+    let x = v as f32;
+    let y = if f < 0.0 { x * (1.0 + f) } else { x + (255.0 - x) * f };
+    y.round().clamp(0.0, 255.0) as u8
+}

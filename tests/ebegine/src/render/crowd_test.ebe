@@ -1,0 +1,152 @@
+// Crowds: copies of one mesh without instances, placed by their kind.
+
+use core::math3d::{Aabb3, Mat4, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{BufferKind, Format, Tier};
+use ebegine::render::{Crowd, DrawList, FrameGraph, KindDesc, Lighting, MaterialDesc, SceneSettings, Shadows, Sun, ViewId, VisibilityRange, crowd_args};
+
+/// A kind that sets its copies side by side along x, half a unit apart, green.
+const ROW: str = "
+fn displace(v: Vertex) -> Vertex {
+    var moved = v;
+    moved.position.x += f32(v.copy) * 0.5 - 0.75;
+    moved.color = vec4f(0.0, 1.0, 0.0, 1.0);
+    return moved;
+}
+
+fn surface(in: SurfaceIn) -> Surface {
+    return surface_of(in);
+}
+";
+
+// the box the row's copies stay in
+fn row_bounds() -> Aabb3 {
+    Aabb3::new(Vec3::new(-1.0, -0.5, -0.1), Vec3::new(1.0, 0.5, 0.1))
+}
+
+// whether each of the four places of the row is green in `texels`
+fn row_seen(texels: [u8]) -> [bool; 4] {
+    let green = |x: usize| -> bool {
+        let c = at(texels, x, 32);
+        c.0 < 3 && c.1 > 250 && c.2 < 3
+    };
+    [green(8), green(24), green(40), green(56)]
+}
+
+#[test]
+fn a_crowd_draws_its_copies_where_its_kind_puts_them_on_both_tiers() {
+    for tier in [Tier::Baseline, Tier::High] {
+        let mut stage = stage_at(tier);
+        stage.library.add("row", ROW);
+        let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("row").displaced().in_crowds()).unwrap();
+        let row = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+        let small = plate(&stage, 0.5);
+        let mut list = DrawList::new();
+        list.draw_crowd(&small, &row, &Crowd::new(4, row_bounds()));
+        assert_eq((list.crowd_count(), list.len()), (1, 1));
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(row_seen(texels.as_slice()), [true, true, true, true]);
+        assert_eq((stage.renderer.stats().draws, stage.renderer.stats().instances), (1, 4));
+        list.clear();
+        list.draw_crowd(&small, &row, &Crowd::new(2, row_bounds()));
+        // a draw of the same mesh and material after it is a draw of its own
+        list.draw(&small, &red(&stage), Mat4::from_translation(Vec3::new(0.0, 0.6, 0.0)));
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(row_seen(texels.as_slice()), [true, true, false, false]);
+        // a crowd out of view is not drawn
+        list.clear();
+        list.draw_crowd(&small, &row, &Crowd::new(4, Aabb3::new(Vec3::new(5.0, 5.0, 0.0), Vec3::new(6.0, 6.0, 1.0))));
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(row_seen(texels.as_slice()), [false, false, false, false]);
+        assert_eq(stage.renderer.stats().draws, 0);
+        assert(clean(&mut stage));
+    }
+}
+
+#[test]
+fn a_crowd_is_drawn_in_every_pass_of_a_view() {
+    for tier in [Tier::Baseline, Tier::High] {
+        let mut stage = stage_at(tier);
+        stage.library.add("row", ROW);
+        let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("row").displaced().in_crowds()).unwrap();
+        let row = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+        let small = plate(&stage, 0.5);
+        let mut list = DrawList::new();
+        list.draw_crowd(&small, &row, &Crowd::new(4, row_bounds()));
+        let lighting = Lighting { sun: Some(Sun::new(Vec3::new(0.0, 0.0, -1.0))), shadows: Shadows { cascades: 1, size: 64, ..Shadows::new() }, ..Lighting::new() };
+        let mut graph = FrameGraph::new();
+        graph.begin();
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("frame");
+        let settings = SceneSettings { sky: false, ..SceneSettings::new().with_format(Format::Rgba8) };
+        let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &lighting, &list, &settings);
+        stage.gpu.submit(encoder);
+        let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+        assert_eq(row_seen(texels.as_slice()), [true, true, true, true]);
+        // its shadow map, the prepass where the tier has one, and the colours
+        let passes = if stage.gpu.tier().at_least(Tier::High) { 3 } else { 2 };
+        assert_eq((stage.renderer.stats().draws, stage.renderer.stats().instances), (passes, passes * 4));
+        assert(clean(&mut stage));
+    }
+}
+
+#[test]
+fn a_crowd_can_take_its_count_from_a_buffer_the_gpu_reads() {
+    let mut stage = stage_at(Tier::High);
+    if !stage.gpu.caps().indirect {
+        return;
+    }
+    stage.library.add("row", ROW);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("row").displaced().in_crowds()).unwrap();
+    let row = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    let small = plate(&stage, 0.5);
+    let args = crowd_args(&small, 3);
+    assert_eq(args[0], small.index_count() as u32);
+    let buffer = stage.gpu.buffer_with("crowd args", BufferKind::Indirect, gpu::bytes_of(args.as_slice()));
+    let mut list = DrawList::new();
+    list.draw_crowd(&small, &row, &Crowd::indirect(&buffer, 0, row_bounds()));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(row_seen(texels.as_slice()), [true, true, true, false]);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_crowd_of_a_kind_not_made_for_crowds_waits_for_prepare() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("row", ROW);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("row").displaced()).unwrap();
+    let row = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    let small = plate(&stage, 0.5);
+    let mut list = DrawList::new();
+    list.draw_crowd(&small, &row, &Crowd::new(4, row_bounds()));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(row_seen(texels.as_slice()), [false, false, false, false]);
+    assert(stage.renderer.pending() > 0);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(row_seen(texels.as_slice()), [true, true, true, true]);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_crowd_in_a_range_of_distances_changes_at_once_halfway_through_its_fade() {
+    for tier in [Tier::Baseline, Tier::High] {
+        let mut stage = stage_at(tier);
+        // levels fade where they can, which crowds cannot
+        let _ = stage.renderer.set_lod_fade(1.0);
+        stage.library.add("row", ROW);
+        let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("row").displaced().in_crowds()).unwrap();
+        let row = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+        let small = plate(&stage, 0.5);
+        // the camera is 5 from the crowd's middle: a quarter into the fade, then three quarters
+        for (far, seen) in [(4.5f32, true), (3.5, false)] {
+            let mut list = DrawList::new();
+            list.set_range(Some(VisibilityRange::new(0.0, far).with_fades(0.0, 2.0)));
+            list.draw_crowd(&small, &row, &Crowd::new(4, row_bounds()));
+            list.set_range(None);
+            let texels = show(&mut stage, &front(), &list);
+            assert_eq(row_seen(texels.as_slice()), [seen, seen, seen, seen]);
+        }
+        assert(clean(&mut stage));
+    }
+}

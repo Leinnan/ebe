@@ -1,0 +1,644 @@
+use core::env;
+use wgpu::sys;
+
+/// WebGPU itself: where a program starts. It finds adapters and makes surfaces.
+pub struct Instance {
+    raw: *sys::WGPUInstanceImpl,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuInstanceRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Instance {
+    fn clone(&self) -> Instance {
+        unchecked {
+            sys::wgpuInstanceAddRef(self.raw);
+        }
+        Instance { raw: self.raw }
+    }
+}
+
+impl Instance {
+    /// The instance of this system. On the desktop the environment variable
+    /// `EBE_WGPU_BACKEND` narrows what it uses: `vulkan`, `metal`, `dx12` or `gl` (several
+    /// with commas); without it wgpu picks the system's own.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn new() -> Instance {
+        match env::var("EBE_WGPU_BACKEND") {
+            Some(names) => Instance::with_backends(backends_named(names.as_str())),
+            None => Instance { raw: unchecked { sys::wgpuCreateInstance(null::<sys::WGPUInstanceDescriptor>()) } },
+        }
+    }
+
+    /// The instance of the browser the page runs in.
+    #[cfg(arch = "wasm32")]
+    pub fn new() -> Instance {
+        Instance { raw: unchecked { sys::wgpuCreateInstance(null::<sys::WGPUInstanceDescriptor>()) } }
+    }
+
+    /// An instance that uses only these backends, a sum of `wgpu::INSTANCE_BACKEND_..`. The
+    /// desktop only.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn with_backends(backends: u64) -> Instance {
+        let extras = sys::WGPUInstanceExtras {
+            chain: sys::WGPUChainedStruct { next: null::<sys::WGPUChainedStruct>(), sType: NativeSType::InstanceExtras as i32 },
+            backends,
+            flags: INSTANCE_FLAG_DEFAULT,
+            ..sys::WGPUInstanceExtras::init()
+        };
+        let descriptor = sys::WGPUInstanceDescriptor {
+            nextInChain: &extras as *sys::WGPUInstanceExtras as *sys::WGPUChainedStruct,
+            ..sys::WGPUInstanceDescriptor::init()
+        };
+        Instance { raw: unchecked { sys::wgpuCreateInstance(&descriptor as *sys::WGPUInstanceDescriptor) } }
+    }
+
+    /// The adapter that fits the options best: a graphics card or the browser's stand-in
+    /// for one. Fails with [Error::NoAdapter] when there is none, which in a browser means
+    /// it has no WebGPU.
+    pub fn request_adapter(&self, options: &RequestAdapterOptions) -> Result<Adapter, Error> {
+        let raw = sys::WGPURequestAdapterOptions {
+            featureLevel: options.feature_level as i32,
+            powerPreference: options.power_preference as i32,
+            forceFallbackAdapter: flag(options.force_fallback_adapter),
+            backendType: options.backend as i32,
+            compatibleSurface: match options.compatible_surface {
+                Some(surface) => surface.raw,
+                None => null::<sys::WGPUSurfaceImpl>(),
+            },
+            ..sys::WGPURequestAdapterOptions::init()
+        };
+        let at = pending();
+        let asked = sys::WGPURequestAdapterCallbackInfo {
+            mode: CallbackMode::AllowSpontaneous as i32,
+            callback: on_adapter,
+            userdata1: at as *u8,
+            ..sys::WGPURequestAdapterCallbackInfo::init()
+        };
+        unchecked {
+            sys::wgpuInstanceRequestAdapter(self.raw, &raw as *sys::WGPURequestAdapterOptions, asked);
+        }
+        match settle(at, null::<sys::WGPUDeviceImpl>()) {
+            None => Err(Error::Timeout(String::from("the request for an adapter was not answered"))),
+            Some(answer) => {
+                let Pending { done: _, status, kind: _, handle, message } = answer;
+                if status == RequestAdapterStatus::Success as i32 && !handle.is_null() {
+                    Ok(Adapter { raw: handle as *sys::WGPUAdapterImpl })
+                } else if message.is_empty() {
+                    Err(Error::NoAdapter(String::from("no adapter fits the request")))
+                } else {
+                    Err(Error::NoAdapter(message))
+                }
+            }
+        }
+    }
+
+    /// Lets the library call back for what has finished, without waiting. The desktop's
+    /// devices do so in [Device::poll] too; a browser calls back by itself.
+    pub fn process_events(&self) {
+        unchecked {
+            sys::wgpuInstanceProcessEvents(self.raw);
+        }
+    }
+
+    /// The instance of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUInstanceImpl {
+        self.raw
+    }
+}
+
+/// The backends of a list of names as `EBE_WGPU_BACKEND` gives them. A name that is not
+/// one is said on the standard error and skipped; no name left means all.
+#[cfg(not(arch = "wasm32"))]
+fn backends_named(names: str) -> u64 {
+    let mut backends = 0u64;
+    for name in names.split(",") {
+        let name = name.trim();
+        if name == "vulkan" {
+            backends = backends | INSTANCE_BACKEND_VULKAN;
+        } else if name == "metal" {
+            backends = backends | INSTANCE_BACKEND_METAL;
+        } else if name == "dx12" {
+            backends = backends | INSTANCE_BACKEND_DX12;
+        } else if name == "gl" {
+            backends = backends | INSTANCE_BACKEND_GL;
+        } else if !name.is_empty() {
+            eprintln("wgpu: EBE_WGPU_BACKEND names `{}`, which is not one of vulkan, metal, dx12, gl", name);
+        }
+    }
+    backends
+}
+
+fn on_adapter(status: i32, adapter: *sys::WGPUAdapterImpl, message: sys::WGPUStringView, at: *u8, _other: *u8) {
+    answered(at, status, 0, adapter as *u8, message);
+}
+
+fn on_device(status: i32, device: *sys::WGPUDeviceImpl, message: sys::WGPUStringView, at: *u8, _other: *u8) {
+    answered(at, status, 0, device as *u8, message);
+}
+
+/// Which adapter [Instance::request_adapter] is to find.
+pub struct RequestAdapterOptions {
+    /// The card that saves power or the fast one, where a system has both. `Undefined`
+    /// leaves it to the system.
+    pub power_preference: PowerPreference,
+    /// Take only an adapter that draws in software.
+    pub force_fallback_adapter: bool,
+    /// Take only an adapter that can draw to this surface.
+    pub compatible_surface: Option<&Surface>,
+    /// Take only an adapter of this backend. `Undefined` is any.
+    pub backend: BackendType,
+    /// `Core` WebGPU or its smaller `Compatibility` mode. `Undefined` is core.
+    pub feature_level: FeatureLevel,
+}
+
+impl RequestAdapterOptions {
+    /// Any adapter: the system's choice.
+    pub fn new() -> RequestAdapterOptions {
+        RequestAdapterOptions {
+            power_preference: PowerPreference::Undefined,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            backend: BackendType::Undefined,
+            feature_level: FeatureLevel::Undefined,
+        }
+    }
+}
+
+/// A graphics card, a software renderer, or what a browser shows of them: what a device is
+/// made of.
+pub struct Adapter {
+    raw: *sys::WGPUAdapterImpl,
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuAdapterRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for Adapter {
+    fn clone(&self) -> Adapter {
+        unchecked {
+            sys::wgpuAdapterAddRef(self.raw);
+        }
+        Adapter { raw: self.raw }
+    }
+}
+
+impl Adapter {
+    /// The adapter's names and kind. A browser tells little.
+    pub fn info(&self) -> AdapterInfo {
+        unchecked {
+            let mut raw = sys::WGPUAdapterInfo::init();
+            sys::wgpuAdapterGetInfo(self.raw, &mut raw as *sys::WGPUAdapterInfo);
+            let info = AdapterInfo {
+                vendor: text(raw.vendor),
+                architecture: text(raw.architecture),
+                device: text(raw.device),
+                description: text(raw.description),
+                backend: match BackendType::from_number(raw.backendType) {
+                    Some(backend) => backend,
+                    None => BackendType::Undefined,
+                },
+                adapter_type: match AdapterType::from_number(raw.adapterType) {
+                    Some(kind) => kind,
+                    None => AdapterType::Unknown,
+                },
+                vendor_id: raw.vendorID,
+                device_id: raw.deviceID,
+            };
+            sys::wgpuAdapterInfoFreeMembers(raw);
+            info
+        }
+    }
+
+    /// The most a device of this adapter can be asked for.
+    pub fn limits(&self) -> Limits {
+        unchecked {
+            let mut raw = sys::WGPULimits::init();
+            sys::wgpuAdapterGetLimits(self.raw, &mut raw as *sys::WGPULimits);
+            Limits::from_sys(raw)
+        }
+    }
+
+    /// Whether a device of this adapter can be asked for the feature.
+    pub fn has_feature(&self, feature: FeatureName) -> bool {
+        unchecked { sys::wgpuAdapterHasFeature(self.raw, feature as i32) != 0 }
+    }
+
+    /// Whether a device of this adapter can be asked for one of wgpu's own features. The
+    /// desktop only.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn has_native_feature(&self, feature: NativeFeature) -> bool {
+        unchecked { sys::wgpuAdapterHasFeature(self.raw, feature as i32) != 0 }
+    }
+
+    /// The WebGPU features a device of this adapter can be asked for.
+    pub fn features(&self) -> Vec<FeatureName> {
+        unchecked {
+            let mut raw = sys::WGPUSupportedFeatures::init();
+            sys::wgpuAdapterGetFeatures(self.raw, &mut raw as *sys::WGPUSupportedFeatures);
+            let found = features_of(raw);
+            sys::wgpuSupportedFeaturesFreeMembers(raw);
+            found
+        }
+    }
+
+    /// Makes a device of this adapter, the one a program works with. Fails with
+    /// [Error::NoDevice] when the adapter lacks a feature or a limit the descriptor asks
+    /// for. An adapter makes one device.
+    pub fn request_device(&self, descriptor: &DeviceDescriptor) -> Result<Device, Error> {
+        let mut features: Vec<i32> = descriptor.required_features.iter().map(|f| *f as i32).collect();
+        native_features(descriptor, &mut features);
+        let mut limits = match descriptor.required_limits {
+            Some(limits) => limits.to_sys(),
+            None => sys::WGPULimits::init(),
+        };
+        // wgpu's own limits ride on the others
+        let native = native_limits_of(descriptor);
+        let chained = asks_native_limits(descriptor);
+        if chained {
+            limits.nextInChain = chain_of(&native);
+        }
+        let sink = Sink::new();
+        let raw = sys::WGPUDeviceDescriptor {
+            label: view(descriptor.label),
+            requiredFeatureCount: features.len(),
+            requiredFeatures: features.as_ptr(),
+            requiredLimits: if descriptor.required_limits.is_some() || chained { &limits as *sys::WGPULimits } else { null::<sys::WGPULimits>() },
+            deviceLostCallbackInfo: sys::WGPUDeviceLostCallbackInfo {
+                mode: CallbackMode::AllowSpontaneous as i32,
+                callback: on_lost,
+                userdata1: sink as *u8,
+                ..sys::WGPUDeviceLostCallbackInfo::init()
+            },
+            uncapturedErrorCallbackInfo: sys::WGPUUncapturedErrorCallbackInfo {
+                callback: on_uncaptured,
+                userdata1: sink as *u8,
+                ..sys::WGPUUncapturedErrorCallbackInfo::init()
+            },
+            ..sys::WGPUDeviceDescriptor::init()
+        };
+        let at = pending();
+        let asked = sys::WGPURequestDeviceCallbackInfo {
+            mode: CallbackMode::AllowSpontaneous as i32,
+            callback: on_device,
+            userdata1: at as *u8,
+            ..sys::WGPURequestDeviceCallbackInfo::init()
+        };
+        unchecked {
+            sys::wgpuAdapterRequestDevice(self.raw, &raw as *sys::WGPUDeviceDescriptor, asked);
+        }
+        match settle(at, null::<sys::WGPUDeviceImpl>()) {
+            None => Err(Error::Timeout(String::from("the request for a device was not answered"))),
+            Some(answer) => {
+                let Pending { done: _, status, kind: _, handle, message } = answer;
+                if status == RequestDeviceStatus::Success as i32 && !handle.is_null() {
+                    Ok(Device { raw: handle as *sys::WGPUDeviceImpl, sink })
+                } else if message.is_empty() {
+                    Err(Error::NoDevice(String::from("the adapter made no device")))
+                } else {
+                    Err(Error::NoDevice(message))
+                }
+            }
+        }
+    }
+
+    /// The adapter of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUAdapterImpl {
+        self.raw
+    }
+}
+
+/// The features of a list the C library made, without those this package has no name for.
+fn features_of(raw: sys::WGPUSupportedFeatures) -> Vec<FeatureName> {
+    let mut found = Vec::new();
+    let mut i = 0usize;
+    while i < raw.featureCount {
+        match FeatureName::from_number(unchecked { raw.features.add(i).read() }) {
+            Some(feature) => found.push(feature),
+            None => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn native_features(descriptor: &DeviceDescriptor, features: &mut Vec<i32>) {
+    for feature in descriptor.required_native_features.iter() {
+        features.push(*feature as i32);
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn native_features(_descriptor: &DeviceDescriptor, _features: &mut Vec<i32>) {}
+
+/// wgpu's own limits, beyond WebGPU's: what binding arrays may hold. The desktop only.
+/// [NativeLimits::unset] asks for the defaults.
+#[cfg(not(arch = "wasm32"))]
+#[copy]
+pub struct NativeLimits {
+    /// How many bindings that are not samplers may be live at once.
+    pub max_non_sampler_bindings: u32,
+    /// How many resources (all but samplers) the binding arrays a shader stage reads may
+    /// hold together.
+    pub max_binding_array_elements_per_shader_stage: u32,
+    /// How many samplers the binding arrays a shader stage reads may hold together.
+    pub max_binding_array_sampler_elements_per_shader_stage: u32,
+}
+
+#[cfg(not(arch = "wasm32"))]
+impl NativeLimits {
+    /// Every limit left to its default.
+    pub fn unset() -> NativeLimits {
+        NativeLimits { max_non_sampler_bindings: u32::MAX, max_binding_array_elements_per_shader_stage: u32::MAX, max_binding_array_sampler_elements_per_shader_stage: u32::MAX }
+    }
+
+    fn to_sys(&self) -> sys::WGPUNativeLimits {
+        sys::WGPUNativeLimits {
+            maxNonSamplerBindings: self.max_non_sampler_bindings,
+            maxBindingArrayElementsPerShaderStage: self.max_binding_array_elements_per_shader_stage,
+            maxBindingArraySamplerElementsPerShaderStage: self.max_binding_array_sampler_elements_per_shader_stage,
+            ..sys::WGPUNativeLimits::init()
+        }
+    }
+
+    fn from_sys(raw: sys::WGPUNativeLimits) -> NativeLimits {
+        NativeLimits { max_non_sampler_bindings: raw.maxNonSamplerBindings, max_binding_array_elements_per_shader_stage: raw.maxBindingArrayElementsPerShaderStage, max_binding_array_sampler_elements_per_shader_stage: raw.maxBindingArraySamplerElementsPerShaderStage }
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+impl Adapter {
+    /// wgpu's own limits a device of this adapter can be asked for at most.
+    pub fn native_limits(&self) -> NativeLimits {
+        let mut native = sys::WGPUNativeLimits::init();
+        let mut raw = sys::WGPULimits { nextInChain: &mut native as *sys::WGPUNativeLimits as *sys::WGPUChainedStruct, ..sys::WGPULimits::init() };
+        unchecked {
+            sys::wgpuAdapterGetLimits(self.raw, &mut raw as *sys::WGPULimits);
+        }
+        NativeLimits::from_sys(native)
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+impl Device {
+    /// wgpu's own limits the device has.
+    pub fn native_limits(&self) -> NativeLimits {
+        let mut native = sys::WGPUNativeLimits::init();
+        let mut raw = sys::WGPULimits { nextInChain: &mut native as *sys::WGPUNativeLimits as *sys::WGPUChainedStruct, ..sys::WGPULimits::init() };
+        unchecked {
+            sys::wgpuDeviceGetLimits(self.raw, &mut raw as *sys::WGPULimits);
+        }
+        NativeLimits::from_sys(native)
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn native_limits_of(descriptor: &DeviceDescriptor) -> sys::WGPUNativeLimits {
+    match descriptor.required_native_limits {
+        Some(limits) => limits.to_sys(),
+        None => sys::WGPUNativeLimits::init(),
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn asks_native_limits(descriptor: &DeviceDescriptor) -> bool {
+    descriptor.required_native_limits.is_some()
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn chain_of(native: &sys::WGPUNativeLimits) -> *sys::WGPUChainedStruct {
+    native as *sys::WGPUNativeLimits as *sys::WGPUChainedStruct
+}
+
+#[cfg(arch = "wasm32")]
+fn native_limits_of(_descriptor: &DeviceDescriptor) -> u8 {
+    0
+}
+
+#[cfg(arch = "wasm32")]
+fn asks_native_limits(_descriptor: &DeviceDescriptor) -> bool {
+    false
+}
+
+#[cfg(arch = "wasm32")]
+fn chain_of(_native: &u8) -> *sys::WGPUChainedStruct {
+    null::<sys::WGPUChainedStruct>()
+}
+
+/// What an adapter says of itself.
+pub struct AdapterInfo {
+    /// Who made it, as a name: `apple`, `nvidia`. May be empty.
+    pub vendor: String,
+    /// Its family of chips. May be empty.
+    pub architecture: String,
+    /// Its name: `Apple M2`, `NVIDIA GeForce RTX 3060`. May be empty.
+    pub device: String,
+    /// More words on it, such as the driver's version. May be empty.
+    pub description: String,
+    /// What draws for it: Metal, Vulkan, Direct3D 12, OpenGL, or the browser's WebGPU.
+    pub backend: BackendType,
+    /// A card of its own, graphics built into the processor, or software.
+    pub adapter_type: AdapterType,
+    /// The maker's PCI number, 0 when not known.
+    pub vendor_id: u32,
+    /// The device's PCI number, 0 when not known.
+    pub device_id: u32,
+}
+
+/// What [Adapter::request_device] is to make.
+pub struct DeviceDescriptor {
+    /// A name for the device in the library's messages.
+    pub label: str,
+    /// The features the device is to have beyond WebGPU's base. The request fails when the
+    /// adapter lacks one ([Adapter::has_feature]).
+    pub required_features: [FeatureName],
+    /// Those of wgpu's own features the device is to have. The desktop only.
+    #[cfg(not(arch = "wasm32"))]
+    pub required_native_features: [NativeFeature],
+    /// The limits the device is to have at least; `None` is WebGPU's defaults, which every
+    /// adapter has. Start from [Limits::unset] or from [Adapter::limits].
+    pub required_limits: Option<Limits>,
+    /// wgpu's own limits the device is to have, chained onto `required_limits`: how many
+    /// textures binding arrays may hold. The desktop only.
+    #[cfg(not(arch = "wasm32"))]
+    pub required_native_limits: Option<NativeLimits>,
+}
+
+impl DeviceDescriptor {
+    /// A device of WebGPU's base features and default limits.
+    #[cfg(not(arch = "wasm32"))]
+    pub fn new() -> DeviceDescriptor {
+        DeviceDescriptor { label: "", required_features: [].as_slice(), required_native_features: [].as_slice(), required_limits: None, required_native_limits: None }
+    }
+
+    /// A device of WebGPU's base features and default limits.
+    #[cfg(arch = "wasm32")]
+    pub fn new() -> DeviceDescriptor {
+        DeviceDescriptor { label: "", required_features: [].as_slice(), required_limits: None }
+    }
+}
+
+/// What a device can do at most (and the alignments it asks for), as [Adapter::limits] and
+/// [Device::limits] report it; and what a program asks of a device in a
+/// [DeviceDescriptor], where a field left as [Limits::unset] made it takes the default.
+#[copy]
+pub struct Limits {
+    /// WebGPU's `maxTextureDimension1D`.
+    pub max_texture_dimension_1d: u32,
+    /// WebGPU's `maxTextureDimension2D`.
+    pub max_texture_dimension_2d: u32,
+    /// WebGPU's `maxTextureDimension3D`.
+    pub max_texture_dimension_3d: u32,
+    /// WebGPU's `maxTextureArrayLayers`.
+    pub max_texture_array_layers: u32,
+    /// WebGPU's `maxBindGroups`.
+    pub max_bind_groups: u32,
+    /// WebGPU's `maxBindGroupsPlusVertexBuffers`.
+    pub max_bind_groups_plus_vertex_buffers: u32,
+    /// WebGPU's `maxBindingsPerBindGroup`.
+    pub max_bindings_per_bind_group: u32,
+    /// WebGPU's `maxDynamicUniformBuffersPerPipelineLayout`.
+    pub max_dynamic_uniform_buffers_per_pipeline_layout: u32,
+    /// WebGPU's `maxDynamicStorageBuffersPerPipelineLayout`.
+    pub max_dynamic_storage_buffers_per_pipeline_layout: u32,
+    /// WebGPU's `maxSampledTexturesPerShaderStage`.
+    pub max_sampled_textures_per_shader_stage: u32,
+    /// WebGPU's `maxSamplersPerShaderStage`.
+    pub max_samplers_per_shader_stage: u32,
+    /// WebGPU's `maxStorageBuffersPerShaderStage`.
+    pub max_storage_buffers_per_shader_stage: u32,
+    /// WebGPU's `maxStorageTexturesPerShaderStage`.
+    pub max_storage_textures_per_shader_stage: u32,
+    /// WebGPU's `maxUniformBuffersPerShaderStage`.
+    pub max_uniform_buffers_per_shader_stage: u32,
+    /// WebGPU's `maxUniformBufferBindingSize`.
+    pub max_uniform_buffer_binding_size: u64,
+    /// WebGPU's `maxStorageBufferBindingSize`.
+    pub max_storage_buffer_binding_size: u64,
+    /// WebGPU's `minUniformBufferOffsetAlignment`.
+    pub min_uniform_buffer_offset_alignment: u32,
+    /// WebGPU's `minStorageBufferOffsetAlignment`.
+    pub min_storage_buffer_offset_alignment: u32,
+    /// WebGPU's `maxVertexBuffers`.
+    pub max_vertex_buffers: u32,
+    /// WebGPU's `maxBufferSize`.
+    pub max_buffer_size: u64,
+    /// WebGPU's `maxVertexAttributes`.
+    pub max_vertex_attributes: u32,
+    /// WebGPU's `maxVertexBufferArrayStride`.
+    pub max_vertex_buffer_array_stride: u32,
+    /// WebGPU's `maxInterStageShaderVariables`.
+    pub max_inter_stage_shader_variables: u32,
+    /// WebGPU's `maxColorAttachments`.
+    pub max_color_attachments: u32,
+    /// WebGPU's `maxColorAttachmentBytesPerSample`.
+    pub max_color_attachment_bytes_per_sample: u32,
+    /// WebGPU's `maxComputeWorkgroupStorageSize`.
+    pub max_compute_workgroup_storage_size: u32,
+    /// WebGPU's `maxComputeInvocationsPerWorkgroup`.
+    pub max_compute_invocations_per_workgroup: u32,
+    /// WebGPU's `maxComputeWorkgroupSizeX`.
+    pub max_compute_workgroup_size_x: u32,
+    /// WebGPU's `maxComputeWorkgroupSizeY`.
+    pub max_compute_workgroup_size_y: u32,
+    /// WebGPU's `maxComputeWorkgroupSizeZ`.
+    pub max_compute_workgroup_size_z: u32,
+    /// WebGPU's `maxComputeWorkgroupsPerDimension`.
+    pub max_compute_workgroups_per_dimension: u32,
+    /// WebGPU's `maxImmediateSize`.
+    pub max_immediate_size: u32,
+}
+
+impl Limits {
+    /// Limits that ask for nothing: every field is "undefined", which a device request
+    /// reads as WebGPU's default for it.
+    pub fn unset() -> Limits {
+        Limits::from_sys(sys::WGPULimits::init())
+    }
+
+    fn from_sys(raw: sys::WGPULimits) -> Limits {
+        Limits {
+            max_texture_dimension_1d: raw.maxTextureDimension1D,
+            max_texture_dimension_2d: raw.maxTextureDimension2D,
+            max_texture_dimension_3d: raw.maxTextureDimension3D,
+            max_texture_array_layers: raw.maxTextureArrayLayers,
+            max_bind_groups: raw.maxBindGroups,
+            max_bind_groups_plus_vertex_buffers: raw.maxBindGroupsPlusVertexBuffers,
+            max_bindings_per_bind_group: raw.maxBindingsPerBindGroup,
+            max_dynamic_uniform_buffers_per_pipeline_layout: raw.maxDynamicUniformBuffersPerPipelineLayout,
+            max_dynamic_storage_buffers_per_pipeline_layout: raw.maxDynamicStorageBuffersPerPipelineLayout,
+            max_sampled_textures_per_shader_stage: raw.maxSampledTexturesPerShaderStage,
+            max_samplers_per_shader_stage: raw.maxSamplersPerShaderStage,
+            max_storage_buffers_per_shader_stage: raw.maxStorageBuffersPerShaderStage,
+            max_storage_textures_per_shader_stage: raw.maxStorageTexturesPerShaderStage,
+            max_uniform_buffers_per_shader_stage: raw.maxUniformBuffersPerShaderStage,
+            max_uniform_buffer_binding_size: raw.maxUniformBufferBindingSize,
+            max_storage_buffer_binding_size: raw.maxStorageBufferBindingSize,
+            min_uniform_buffer_offset_alignment: raw.minUniformBufferOffsetAlignment,
+            min_storage_buffer_offset_alignment: raw.minStorageBufferOffsetAlignment,
+            max_vertex_buffers: raw.maxVertexBuffers,
+            max_buffer_size: raw.maxBufferSize,
+            max_vertex_attributes: raw.maxVertexAttributes,
+            max_vertex_buffer_array_stride: raw.maxVertexBufferArrayStride,
+            max_inter_stage_shader_variables: raw.maxInterStageShaderVariables,
+            max_color_attachments: raw.maxColorAttachments,
+            max_color_attachment_bytes_per_sample: raw.maxColorAttachmentBytesPerSample,
+            max_compute_workgroup_storage_size: raw.maxComputeWorkgroupStorageSize,
+            max_compute_invocations_per_workgroup: raw.maxComputeInvocationsPerWorkgroup,
+            max_compute_workgroup_size_x: raw.maxComputeWorkgroupSizeX,
+            max_compute_workgroup_size_y: raw.maxComputeWorkgroupSizeY,
+            max_compute_workgroup_size_z: raw.maxComputeWorkgroupSizeZ,
+            max_compute_workgroups_per_dimension: raw.maxComputeWorkgroupsPerDimension,
+            max_immediate_size: raw.maxImmediateSize,
+        }
+    }
+
+    fn to_sys(&self) -> sys::WGPULimits {
+        sys::WGPULimits {
+            maxTextureDimension1D: self.max_texture_dimension_1d,
+            maxTextureDimension2D: self.max_texture_dimension_2d,
+            maxTextureDimension3D: self.max_texture_dimension_3d,
+            maxTextureArrayLayers: self.max_texture_array_layers,
+            maxBindGroups: self.max_bind_groups,
+            maxBindGroupsPlusVertexBuffers: self.max_bind_groups_plus_vertex_buffers,
+            maxBindingsPerBindGroup: self.max_bindings_per_bind_group,
+            maxDynamicUniformBuffersPerPipelineLayout: self.max_dynamic_uniform_buffers_per_pipeline_layout,
+            maxDynamicStorageBuffersPerPipelineLayout: self.max_dynamic_storage_buffers_per_pipeline_layout,
+            maxSampledTexturesPerShaderStage: self.max_sampled_textures_per_shader_stage,
+            maxSamplersPerShaderStage: self.max_samplers_per_shader_stage,
+            maxStorageBuffersPerShaderStage: self.max_storage_buffers_per_shader_stage,
+            maxStorageTexturesPerShaderStage: self.max_storage_textures_per_shader_stage,
+            maxUniformBuffersPerShaderStage: self.max_uniform_buffers_per_shader_stage,
+            maxUniformBufferBindingSize: self.max_uniform_buffer_binding_size,
+            maxStorageBufferBindingSize: self.max_storage_buffer_binding_size,
+            minUniformBufferOffsetAlignment: self.min_uniform_buffer_offset_alignment,
+            minStorageBufferOffsetAlignment: self.min_storage_buffer_offset_alignment,
+            maxVertexBuffers: self.max_vertex_buffers,
+            maxBufferSize: self.max_buffer_size,
+            maxVertexAttributes: self.max_vertex_attributes,
+            maxVertexBufferArrayStride: self.max_vertex_buffer_array_stride,
+            maxInterStageShaderVariables: self.max_inter_stage_shader_variables,
+            maxColorAttachments: self.max_color_attachments,
+            maxColorAttachmentBytesPerSample: self.max_color_attachment_bytes_per_sample,
+            maxComputeWorkgroupStorageSize: self.max_compute_workgroup_storage_size,
+            maxComputeInvocationsPerWorkgroup: self.max_compute_invocations_per_workgroup,
+            maxComputeWorkgroupSizeX: self.max_compute_workgroup_size_x,
+            maxComputeWorkgroupSizeY: self.max_compute_workgroup_size_y,
+            maxComputeWorkgroupSizeZ: self.max_compute_workgroup_size_z,
+            maxComputeWorkgroupsPerDimension: self.max_compute_workgroups_per_dimension,
+            maxImmediateSize: self.max_immediate_size,
+            ..sys::WGPULimits::init()
+        }
+    }
+}

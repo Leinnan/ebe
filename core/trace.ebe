@@ -1,0 +1,1148 @@
+// Runtime call tracing (`ebe run --trace`, `ebe test --trace`, `ebe inspect trace`):
+// functions built with `Instrument::Trace` call `trace_enter(fn_id)` on entry and
+// `trace_exit(fn_id)` before returning.
+//
+// Each thread records its calls into blocks of its own, without a lock: the clock's ticks and
+// the function's ID, with the top bit set for a return. A full block goes to a queue, and a
+// writer thread, started by the traced entry point, turns the blocks into the binary `.ebetrace`
+// format (`docs/trace-format.md`) and writes them to the file `EBE_TRACE_FILE` names as the
+// program runs. So the memory a recording takes stays small, and a program that is killed
+// leaves a file that can be read up to its last moments.
+//
+// The writer keeps each thread's open calls, so what it writes always pairs up: a return
+// closes the call it belongs to and the calls left open above it, a return without its call
+// is left out, and calls made while the recording is paused are left out with their returns.
+// It stops at `EBE_TRACE_MAX_BYTES` bytes, and starts paused when `EBE_TRACE_PAUSED` is `1`.
+
+#[copy]
+struct TraceTimespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+#[copy]
+struct TraceTimebase {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(family = "unix")]
+extern "C" {
+    #[link_name("clock_gettime")]
+    fn trace_clock_gettime(clock: i32, time: *TraceTimespec) -> i32;
+    #[link_name("nanosleep")]
+    fn trace_nanosleep(duration: *TraceTimespec, remaining: *TraceTimespec) -> i32;
+    #[link_name("getpid")]
+    fn trace_getpid() -> i32;
+    #[link_name("pthread_create")]
+    fn trace_pthread_create(thread: *usize, attr: *u8, start: fn(*u8) -> *u8, arg: *u8) -> i32;
+    #[link_name("pthread_join")]
+    fn trace_pthread_join(thread: usize, result: **u8) -> i32;
+    #[link_name("pthread_getname_np")]
+    fn trace_pthread_getname(thread: usize, name: *u8, room: usize) -> i32;
+    #[link_name("fflush")]
+    fn trace_fflush(file: *u8) -> i32;
+}
+
+#[cfg(apple)]
+extern "C" {
+    #[link_name("mach_absolute_time")]
+    fn trace_mach_ticks() -> u64;
+    #[link_name("mach_timebase_info")]
+    fn trace_mach_timebase(info: *TraceTimebase) -> i32;
+}
+
+#[cfg(os = "windows")]
+extern "C" {
+    #[link_name("QueryPerformanceCounter")]
+    fn trace_qpc(count: *i64) -> i32;
+    #[link_name("QueryPerformanceFrequency")]
+    fn trace_qpf(frequency: *i64) -> i32;
+    #[link_name("Sleep")]
+    fn trace_win_sleep(milliseconds: u32);
+    #[link_name("GetCurrentProcessId")]
+    fn trace_win_pid() -> u32;
+    #[link_name("_beginthreadex")]
+    fn trace_beginthreadex(security: *u8, stack: u32, start: fn(*u8) -> *u8, arg: *u8, flags: u32, id: *u32) -> usize;
+    #[link_name("WaitForSingleObject")]
+    fn trace_win_wait(handle: usize, milliseconds: u32) -> u32;
+    #[link_name("CloseHandle")]
+    fn trace_win_close(handle: usize) -> i32;
+    #[link_name("fflush")]
+    fn trace_fflush(file: *u8) -> i32;
+}
+
+#[cfg(linux_like)]
+const TRACE_MONOTONIC: i32 = 1;
+
+/// The top bit of an event's word: the event is a return. Function IDs leave it clear.
+const TRACE_EXIT_BIT: u64 = 0x8000000000000000;
+const TRACE_ID_MASK: u64 = 0x7FFFFFFFFFFFFFFF;
+
+// A block is a header of five words and room for this many events of two words each: the
+// clock's ticks and the function ID, with `TRACE_EXIT_BIT` set for a return. The header holds
+// the next block in the queue, the `TraceThread` that records into it, how many events it
+// holds, who handed it to the writer (`TRACE_CLAIM_*`), and how many events its thread dropped
+// before the first of them.
+const TRACE_BLOCK_EVENTS: usize = 4096;
+const TRACE_BLOCK_HEADER: usize = 5;
+const TRACE_AT_NEXT: usize = 0;
+const TRACE_AT_THREAD: usize = 1;
+const TRACE_AT_USED: usize = 2;
+const TRACE_AT_CLAIM: usize = 3;
+const TRACE_AT_DROPPED: usize = 4;
+
+/// Not handed to the writer yet.
+const TRACE_CLAIM_NONE: usize = 0;
+/// Handed over by its thread, full or as the thread ended: the writer frees it.
+const TRACE_CLAIM_QUEUED: usize = 1;
+/// Handed over by `trace_write` while its thread may still hold it: the writer keeps it.
+const TRACE_CLAIM_FINAL: usize = 2;
+
+/// How many blocks may wait for the writer (256 MB) before the threads wait for it.
+const TRACE_MAX_QUEUED: usize = 4096;
+/// How many times a recording can be paused and resumed.
+const TRACE_MAX_MARKS: usize = 1024;
+
+const TRACE_NEW: usize = 0;
+const TRACE_STARTING: usize = 1;
+const TRACE_ON: usize = 2;
+/// Not recording: no file was named, the limit was reached, or the trace was written.
+const TRACE_OFF: usize = 3;
+
+// The kinds of the blocks of the file.
+const TRACE_KIND_THREAD: u8 = 1;
+const TRACE_KIND_EVENTS: u8 = 2;
+const TRACE_KIND_GAP: u8 = 3;
+const TRACE_KIND_END: u8 = 4;
+const TRACE_KIND_STREAM: u8 = 5;
+const TRACE_KIND_FRAME_BEGIN: u8 = 6;
+const TRACE_KIND_FRAME_END: u8 = 7;
+const TRACE_KIND_REGION_BEGIN: u8 = 8;
+const TRACE_KIND_REGION_END: u8 = 9;
+
+/// Slots of the table an events block refers to functions through; the byte 255 defines one.
+const TRACE_SLOTS: usize = 254;
+/// Room left for the end block when the size limit is checked.
+const TRACE_END_ROOM: u64 = 512;
+
+static TRACE_STATE: usize = 0;
+/// The key each thread keeps its `TraceThread` under.
+static TRACE_KEY: usize = 0;
+/// The full blocks waiting for the writer, newest first, and how many there are.
+static TRACE_QUEUE: usize = 0;
+static TRACE_QUEUED: usize = 0;
+/// Every `TraceThread`, newest first.
+static TRACE_THREADS: usize = 0;
+/// The writer thread, the thread ID it runs as, and whether it is to write what is left
+/// and end.
+static TRACE_WRITER: usize = 0;
+static TRACE_WRITER_ID: usize = 0;
+static TRACE_FINISH: usize = 0;
+static TRACE_START_TICK: u64 = 0;
+/// The open file, and the size it may grow to (0 for no limit).
+static TRACE_OUT: usize = 0;
+static TRACE_LIMIT: usize = 0;
+/// The ticks at which the recording was paused and resumed, in turn, and how many there are.
+static TRACE_MARKS: usize = 0;
+static TRACE_MARK_COUNT: usize = 0;
+static TRACE_MARK_LOCK: usize = 0;
+/// `trace_write`, once a recording started, for a panic to call.
+static TRACE_ON_PANIC: usize = 0;
+
+/// What the recording knows of a thread that made traced calls.
+struct TraceThread {
+    /// The `TraceThread` registered before this one.
+    next: usize,
+    id: u64,
+    /// The block the thread records into, or 0.
+    block: usize,
+    name_len: usize,
+    name: [u8; 64],
+}
+
+#[cfg(apple)]
+fn trace_ticks() -> u64 {
+    unchecked { trace_mach_ticks() }
+}
+
+#[cfg(linux_like)]
+fn trace_ticks() -> u64 {
+    let mut ts = TraceTimespec { seconds: 0, nanos: 0 };
+    unchecked {
+        trace_clock_gettime(TRACE_MONOTONIC, &mut ts as *TraceTimespec);
+    }
+    (ts.seconds as u64) * 1000000000 + (ts.nanos as u64)
+}
+
+#[cfg(os = "windows")]
+fn trace_ticks() -> u64 {
+    let mut count: i64 = 0;
+    unchecked {
+        trace_qpc(&mut count as *i64);
+    }
+    count as u64
+}
+
+/// How long a tick is: `numerator / denominator` nanoseconds.
+#[cfg(apple)]
+fn trace_tick_ns() -> (u64, u64) {
+    let mut info = TraceTimebase { numer: 1, denom: 1 };
+    unchecked {
+        trace_mach_timebase(&mut info as *TraceTimebase);
+    }
+    if info.denom == 0 {
+        return (1, 1);
+    }
+    (info.numer as u64, info.denom as u64)
+}
+
+#[cfg(linux_like)]
+fn trace_tick_ns() -> (u64, u64) {
+    (1, 1)
+}
+
+#[cfg(os = "windows")]
+fn trace_tick_ns() -> (u64, u64) {
+    let mut freq: i64 = 0;
+    unchecked {
+        trace_qpf(&mut freq as *i64);
+    }
+    if freq <= 0 {
+        return (1, 1);
+    }
+    (1000000000, freq as u64)
+}
+
+#[cfg(family = "unix")]
+fn trace_sleep_ms(ms: u64) {
+    let mut wait = TraceTimespec { seconds: 0, nanos: (ms * 1000000) as i64 };
+    let mut left = TraceTimespec { seconds: 0, nanos: 0 };
+    unchecked {
+        trace_nanosleep(&mut wait as *TraceTimespec, &mut left as *TraceTimespec);
+    }
+}
+
+#[cfg(os = "windows")]
+fn trace_sleep_ms(ms: u64) {
+    unchecked {
+        trace_win_sleep(ms as u32);
+    }
+}
+
+#[cfg(family = "unix")]
+fn trace_pid() -> u64 {
+    unchecked { trace_getpid() as u64 }
+}
+
+#[cfg(os = "windows")]
+fn trace_pid() -> u64 {
+    unchecked { trace_win_pid() as u64 }
+}
+
+#[cfg(family = "unix")]
+unchecked fn trace_spawn_writer() -> usize {
+    let mut thread: usize = 0;
+    if trace_pthread_create(&mut thread as *usize, null(), trace_writer_main, null()) != 0 {
+        return 0;
+    }
+    thread
+}
+
+#[cfg(os = "windows")]
+unchecked fn trace_spawn_writer() -> usize {
+    trace_beginthreadex(null(), 0, trace_writer_main, null(), 0, null())
+}
+
+#[cfg(family = "unix")]
+unchecked fn trace_join_writer(thread: usize) {
+    trace_pthread_join(thread, null());
+}
+
+#[cfg(os = "windows")]
+unchecked fn trace_join_writer(thread: usize) {
+    // INFINITE
+    trace_win_wait(thread, 0xFFFFFFFF);
+    trace_win_close(thread);
+}
+
+/// The name the calling thread was given, into `name`; how many bytes it has.
+#[cfg(family = "unix")]
+unchecked fn trace_thread_name(name: *u8, room: usize) -> usize {
+    if trace_pthread_getname(pthread_self(), name, room) != 0 {
+        return 0;
+    }
+    strlen(name)
+}
+
+#[cfg(os = "windows")]
+unchecked fn trace_thread_name(name: *u8, room: usize) -> usize {
+    0
+}
+
+/// Record entry into function `fn_id` for runtime call tracing.
+#[optimize(speed)]
+pub fn trace_enter(fn_id: u64) {
+    unchecked {
+        trace_record(fn_id);
+    }
+}
+
+/// Record return from function `fn_id` for runtime call tracing.
+#[optimize(speed)]
+pub fn trace_exit(fn_id: u64) {
+    unchecked {
+        trace_record(fn_id | TRACE_EXIT_BIT);
+    }
+}
+
+#[optimize(speed)]
+unchecked fn trace_record(word: u64) {
+    let state = atomic_load(&TRACE_STATE as *usize);
+    if state != TRACE_ON {
+        if state != TRACE_NEW || !trace_start() {
+            return;
+        }
+    }
+    let tick = trace_ticks();
+    let mut me = pthread_getspecific(TRACE_KEY) as *TraceThread;
+    if me.is_null() {
+        me = trace_thread_new();
+        if me.is_null() {
+            return;
+        }
+    }
+    let block = atomic_load(&(*me).block as *usize) as *u64;
+    if block.is_null() {
+        return;
+    }
+    let used = block.add(TRACE_AT_USED).read() as usize;
+    let at = block.add(TRACE_BLOCK_HEADER + used * 2);
+    at.write(tick);
+    at.add(1).write(word);
+    atomic_store(block.add(TRACE_AT_USED) as usize as *usize, used + 1);
+    if used + 1 == TRACE_BLOCK_EVENTS {
+        trace_block_full(me, block);
+    }
+}
+
+/// Start recording: open the file and start the writer. Calls on other threads meanwhile
+/// are not recorded.
+unchecked fn trace_start() -> bool {
+    let state = &TRACE_STATE as *usize;
+    if atomic_cas(state, TRACE_NEW, TRACE_STARTING) != TRACE_NEW {
+        return false;
+    }
+    let file = match env_text("EBE_TRACE_FILE\0") {
+        Some(file) => file,
+        None => {
+            atomic_store(state, TRACE_OFF);
+            return false;
+        }
+    };
+    // the value of a variable ends with a NUL
+    let out = fopen(file.ptr(), "wb\0".ptr());
+    if out.is_null() {
+        eprintln("cannot write the trace to {}", file);
+        atomic_store(state, TRACE_OFF);
+        return false;
+    }
+    atomic_store(&TRACE_OUT as *usize, out as usize);
+    if let Some(limit) = env_text("EBE_TRACE_MAX_BYTES\0") {
+        if let Ok(bytes) = limit.parse_int() {
+            if bytes > 0 {
+                atomic_store(&TRACE_LIMIT as *usize, bytes as usize);
+            }
+        }
+    }
+    let marks = trace_alloc_raw(TRACE_MAX_MARKS * size_of::<u64>(), false) as *u64;
+    if !marks.is_null() {
+        atomic_store(&TRACE_MARKS as *usize, marks as usize);
+        let paused = match env_text("EBE_TRACE_PAUSED\0") {
+            Some(value) => value == "1",
+            None => false,
+        };
+        if paused {
+            // paused from the first tick
+            marks.write(0);
+            atomic_store(&TRACE_MARK_COUNT as *usize, 1);
+        }
+    }
+    let mut key: usize = 0;
+    if pthread_key_create(&mut key as *usize, trace_thread_end) != 0 {
+        eprintln("the system has no room to record a trace");
+        fclose(out);
+        atomic_store(state, TRACE_OFF);
+        return false;
+    }
+    atomic_store(&TRACE_KEY as *usize, key);
+    (&TRACE_START_TICK as *u64).write(trace_ticks());
+    let writer = trace_spawn_writer();
+    if writer == 0 {
+        eprintln("cannot start the thread that writes the trace");
+        fclose(out);
+        atomic_store(state, TRACE_OFF);
+        return false;
+    }
+    atomic_store(&TRACE_WRITER as *usize, writer);
+    atomic_store(&TRACE_ON_PANIC as *usize, trace_write as *u8 as usize);
+    trace_structure_start();
+    atomic_store(state, TRACE_ON);
+    true
+}
+
+/// Open the trace before the program or test setup allocates any Ebe heap memory.
+pub fn trace_init() {
+    unchecked {
+        trace_start();
+    }
+}
+
+/// Register the calling thread, the first time it records a call.
+unchecked fn trace_thread_new() -> *TraceThread {
+    let me = trace_alloc_raw(size_of::<TraceThread>(), true) as *TraceThread;
+    if me.is_null() {
+        return me;
+    }
+    (*me).id = pthread_self() as u64;
+    (*me).name_len = trace_thread_name(&mut (*me).name as *[u8; 64] as *u8, 64);
+    let block = trace_block_new(me);
+    if block.is_null() {
+        trace_free_raw(me as *u8);
+        return null();
+    }
+    (*me).block = block as usize;
+    pthread_setspecific(TRACE_KEY, me as *u8);
+    let threads = &TRACE_THREADS as *usize;
+    loop {
+        let before = atomic_load(threads);
+        (*me).next = before;
+        if atomic_cas(threads, before, me as usize) == before {
+            // the first thread to record is the one that runs `main`
+            if before == 0 && (*me).name_len == 0 {
+                let main = "main".bytes();
+                for i in 0..main.len() {
+                    (*me).name[i] = main[i];
+                }
+                (*me).name_len = main.len();
+            }
+            break;
+        }
+    }
+    me
+}
+
+unchecked fn trace_block_new(me: *TraceThread) -> *u64 {
+    let block = trace_alloc_raw((TRACE_BLOCK_HEADER + TRACE_BLOCK_EVENTS * 2) * size_of::<u64>(), false) as *u64;
+    if block.is_null() {
+        return block;
+    }
+    block.add(TRACE_AT_NEXT).write(0);
+    block.add(TRACE_AT_THREAD).write(me as usize as u64);
+    block.add(TRACE_AT_USED).write(0);
+    block.add(TRACE_AT_CLAIM).write(0);
+    block.add(TRACE_AT_DROPPED).write(0);
+    block
+}
+
+/// Hand a full block to the writer and record into a new one. When the writer is far
+/// behind, wait for it: a trace with every call in it is worth a slower program. When there
+/// is no memory, the events of the block are dropped instead and it is filled again; the
+/// writer learns how many were dropped.
+unchecked fn trace_block_full(me: *TraceThread, full: *u64) {
+    while atomic_load(&TRACE_QUEUED as *usize) >= TRACE_MAX_QUEUED && atomic_load(&TRACE_STATE as *usize) == TRACE_ON {
+        trace_sleep_ms(1);
+    }
+    let fresh = trace_block_new(me);
+    if fresh.is_null() {
+        let dropped = full.add(TRACE_AT_DROPPED).read();
+        full.add(TRACE_AT_DROPPED).write(dropped + TRACE_BLOCK_EVENTS as u64);
+        atomic_store(full.add(TRACE_AT_USED) as usize as *usize, 0);
+        return;
+    }
+    atomic_store(&(*me).block as *usize, fresh as usize);
+    if !trace_push(full, TRACE_CLAIM_QUEUED) {
+        // `trace_write` took it first
+        return;
+    }
+}
+
+/// Put `block` in the writer's queue, unless it was handed over already.
+unchecked fn trace_push(block: *u64, claim: usize) -> bool {
+    if atomic_cas(block.add(TRACE_AT_CLAIM) as usize as *usize, TRACE_CLAIM_NONE, claim) != TRACE_CLAIM_NONE {
+        return false;
+    }
+    let queue = &TRACE_QUEUE as *usize;
+    atomic_add(&TRACE_QUEUED as *usize, 1);
+    loop {
+        let before = atomic_load(queue);
+        block.add(TRACE_AT_NEXT).write(before as u64);
+        if atomic_cas(queue, before, block as usize) == before {
+            break;
+        }
+    }
+    true
+}
+
+/// Called by the system when a thread that recorded calls ends: what it recorded last goes
+/// to the writer.
+fn trace_thread_end(kept: *u8) {
+    unchecked {
+        let me = kept as *TraceThread;
+        if me.is_null() {
+            return;
+        }
+        let block = atomic_swap(&(*me).block as *usize, 0) as *u64;
+        if block.is_null() {
+            return;
+        }
+        if block.add(TRACE_AT_USED).read() == 0 && block.add(TRACE_AT_DROPPED).read() == 0 {
+            if atomic_cas(block.add(TRACE_AT_CLAIM) as usize as *usize, TRACE_CLAIM_NONE, TRACE_CLAIM_QUEUED) == TRACE_CLAIM_NONE {
+                trace_free_raw(block as *u8);
+            }
+            return;
+        }
+        trace_push(block, TRACE_CLAIM_QUEUED);
+    }
+}
+
+/// Stop writing traced calls until [trace_resume]: calls made in between are left out of the
+/// trace, and so are their returns. Does nothing in a program that does not record a trace,
+/// or that is paused already.
+pub fn trace_pause() {
+    unchecked {
+        trace_mark(0);
+    }
+}
+
+/// Write traced calls again after [trace_pause]. A recording started with
+/// `ebe run --trace --trace-paused` starts out paused.
+pub fn trace_resume() {
+    unchecked {
+        trace_mark(1);
+    }
+}
+
+/// Note a pause (`parity` 0) or a resume (1) at the current tick, if it changes anything.
+unchecked fn trace_mark(parity: usize) {
+    if atomic_load(&TRACE_STATE as *usize) != TRACE_ON {
+        return;
+    }
+    let marks = atomic_load(&TRACE_MARKS as *usize) as *u64;
+    if marks.is_null() {
+        return;
+    }
+    trace_structure_lock();
+    let count = atomic_load(&TRACE_MARK_COUNT as *usize);
+    if atomic_load(&TRACE_STATE as *usize) == TRACE_ON && count % 2 == parity && count < TRACE_MAX_MARKS {
+        let tick = trace_ticks();
+        marks.add(count).write(tick);
+        atomic_store(&TRACE_MARK_COUNT as *usize, count + 1);
+        trace_structure_pause(parity == 0, tick);
+    }
+    trace_structure_unlock();
+}
+
+/// Write what is left of the trace and end the recording: what the program's entry point
+/// calls before it returns, and `process::exit` before it ends the program.
+pub fn trace_write() {
+    unchecked {
+        let state = &TRACE_STATE as *usize;
+        // never started: nothing starts from now on
+        if atomic_cas(state, TRACE_NEW, TRACE_OFF) == TRACE_NEW {
+            return;
+        }
+        while atomic_load(state) == TRACE_STARTING {
+            sched_yield();
+        }
+        if pthread_self() == atomic_load(&TRACE_WRITER_ID as *usize) {
+            return;
+        }
+        let writer = atomic_swap(&TRACE_WRITER as *usize, 0);
+        if writer == 0 {
+            return;
+        }
+        atomic_store(state, TRACE_OFF);
+        // Wait for a structure producer that already passed the state check to enqueue.
+        trace_structure_lock();
+        trace_structure_unlock();
+        // calls on other threads that are recording an event finish it
+        trace_sleep_ms(2);
+        let mut thread = atomic_load(&TRACE_THREADS as *usize) as *TraceThread;
+        while !thread.is_null() {
+            let block = atomic_swap(&(*thread).block as *usize, 0) as *u64;
+            if !block.is_null() {
+                // its thread may still be writing to it: it is never freed
+                trace_push(block, TRACE_CLAIM_FINAL);
+            }
+            thread = (*thread).next as *TraceThread;
+        }
+        atomic_store(&TRACE_FINISH as *usize, 1);
+        trace_join_writer(writer);
+    }
+}
+
+/// Before a panic aborts the program: write what was recorded. Through an address that
+/// `trace_start` sets, so that programs that record no trace do not carry the writer.
+fn trace_panic() {
+    unchecked {
+        let write = atomic_load(&TRACE_ON_PANIC as *usize);
+        if write != 0 {
+            let write = write as *u8 as fn();
+            write();
+        }
+    }
+}
+
+// The writer.
+//
+// It works on raw buffers in functions built for speed whatever the profile, without calls
+// in its loop over the events: a development build's generic instances are not optimised,
+// and Cranelift does not inline.
+
+/// What the writer keeps of a thread: its open calls, by function ID, with
+/// `TRACE_EXIT_BIT` set for a call made while paused, which is not written.
+struct TraceLane {
+    id: u64,
+    stack: *u64,
+    depth: usize,
+    room: usize,
+}
+
+struct TraceWriter {
+    out: *u8,
+    /// What waits to be written to the file, and how much room it has.
+    buf: *u8,
+    len: usize,
+    room: usize,
+    lanes: Vec<TraceLane>,
+    /// Bytes written to the file so far, not counting `buf`.
+    written: u64,
+    limit: u64,
+    /// Events recorded, written, dropped by the threads, and returns without their call.
+    seen: u64,
+    kept: u64,
+    dropped: u64,
+    unmatched: u64,
+    capped: bool,
+    ended: bool,
+    last_tick: u64,
+    /// Calls written of each function.
+    counts: Map<u64, u64>,
+    /// The functions the slots of an events block stand for, and their calls in it.
+    slots: [u64; 254],
+    slot_counts: [u64; 254],
+}
+
+fn trace_writer_main(arg: *u8) -> *u8 {
+    unchecked {
+        atomic_store(&TRACE_WRITER_ID as *usize, pthread_self());
+    }
+    let out = unchecked { atomic_load(&TRACE_OUT as *usize) as *u8 };
+    let room: usize = 4 << 20;
+    let mut w = TraceWriter {
+        out: out,
+        buf: unchecked { alloc_bytes(room, 8) },
+        len: 0,
+        room: room,
+        lanes: Vec::new(),
+        written: 0,
+        limit: unchecked { atomic_load(&TRACE_LIMIT as *usize) as u64 },
+        seen: 0,
+        kept: 0,
+        dropped: 0,
+        unmatched: 0,
+        capped: false,
+        ended: false,
+        last_tick: 0,
+        counts: Map::new(),
+        slots: [0; 254],
+        slot_counts: [0; 254],
+    };
+    if w.buf.is_null() {
+        w.room = 0;
+    }
+    w.header();
+    loop {
+        let finishing = unchecked { atomic_load(&TRACE_FINISH as *usize) } != 0;
+        let batch = unchecked { atomic_swap(&TRACE_QUEUE as *usize, 0) };
+        if batch == 0 {
+            if finishing {
+                break;
+            }
+            w.flush();
+            trace_sleep_ms(2);
+            continue;
+        }
+        unchecked {
+            // the queue is newest first
+            let mut oldest: usize = 0;
+            let mut at = batch;
+            while at != 0 {
+                let block = at as *u64;
+                let next = block.add(TRACE_AT_NEXT).read() as usize;
+                block.add(TRACE_AT_NEXT).write(oldest as u64);
+                oldest = at;
+                at = next;
+            }
+            at = oldest;
+            while at != 0 {
+                let block = at as *u64;
+                let next = block.add(TRACE_AT_NEXT).read() as usize;
+                if !w.capped {
+                    w.block(block);
+                }
+                if block.add(TRACE_AT_CLAIM).read() as usize == TRACE_CLAIM_QUEUED {
+                    trace_free_raw(block as *u8);
+                }
+                atomic_sub(&TRACE_QUEUED as *usize, 1);
+                if w.len >= 2 << 20 {
+                    w.flush();
+                }
+                at = next;
+            }
+        }
+        w.flush();
+    }
+    w.end();
+    w.flush();
+    unchecked {
+        if !w.out.is_null() {
+            fclose(w.out);
+        }
+        if !w.buf.is_null() {
+            dealloc_bytes(w.buf, w.room, 8);
+        }
+        for i in 0..w.lanes.len() {
+            let lane = &w.lanes[i];
+            if !lane.stack.is_null() {
+                dealloc::<u64>(lane.stack);
+            }
+        }
+        null()
+    }
+}
+
+impl TraceWriter {
+    /// Make room for `more` bytes in `buf`.
+    fn reserve(&mut self, more: usize) {
+        if self.len + more <= self.room {
+            return;
+        }
+        let mut room = if self.room == 0 { 1 << 20 } else { self.room * 2 };
+        while room < self.len + more {
+            room = room * 2;
+        }
+        unchecked {
+            let grown = alloc_bytes(room, 8);
+            if grown.is_null() {
+                panic("no memory to write the trace");
+            }
+            if !self.buf.is_null() {
+                memcpy(grown, self.buf, self.len);
+                dealloc_bytes(self.buf, self.room, 8);
+            }
+            self.buf = grown;
+        }
+        self.room = room;
+    }
+
+    fn put(&mut self, byte: u8) {
+        self.reserve(1);
+        unchecked {
+            self.buf.add(self.len).write(byte);
+        }
+        self.len += 1;
+    }
+
+    fn put_u32(&mut self, value: u32) {
+        let mut v = value;
+        let mut i = 0;
+        while i < 4 {
+            self.put((v & 255) as u8);
+            v = v >> 8;
+            i += 1;
+        }
+    }
+
+    fn put_u64(&mut self, value: u64) {
+        let mut v = value;
+        let mut i = 0;
+        while i < 8 {
+            self.put((v & 255) as u8);
+            v = v >> 8;
+            i += 1;
+        }
+    }
+
+    fn patch_u32(&mut self, at: usize, value: u32) {
+        let mut v = value;
+        let mut i = 0;
+        while i < 4 {
+            unchecked {
+                self.buf.add(at + i).write((v & 255) as u8);
+            }
+            v = v >> 8;
+            i += 1;
+        }
+    }
+
+    /// Start a block of `kind`; where its length goes.
+    fn begin(&mut self, kind: u8) -> usize {
+        self.put(kind);
+        let at = self.len;
+        self.put_u32(0);
+        at
+    }
+
+    fn finish_block(&mut self, at: usize) {
+        let len = self.len - at - 4;
+        self.patch_u32(at, len as u32);
+    }
+
+    fn header(&mut self) {
+        let magic = "EBETRACE".bytes();
+        for i in 0..magic.len() {
+            self.put(magic[i]);
+        }
+        // version and flags
+        self.put_u32(1);
+        self.put_u32(0);
+        self.put_u64(trace_pid());
+        let (numer, denom) = trace_tick_ns();
+        self.put_u64(numer);
+        self.put_u64(denom);
+        self.put_u64(unchecked { (&TRACE_START_TICK as *u64).read() });
+    }
+
+    /// The lane of the thread `owner` stands for, made the first time with a block that
+    /// names the thread.
+    fn lane(&mut self, owner: *TraceThread) -> usize {
+        let id = unchecked { (*owner).id };
+        let mut i = self.lanes.len();
+        while i > 0 {
+            i -= 1;
+            if self.lanes[i].id == id {
+                return i;
+            }
+        }
+        let at = self.begin(TRACE_KIND_THREAD);
+        self.put_u64(id);
+        unchecked {
+            let len = (*owner).name_len;
+            let name = &(*owner).name as *[u8; 64] as *u8;
+            for k in 0..len {
+                self.put(name.add(k).read());
+            }
+        }
+        self.finish_block(at);
+        let room: usize = 256;
+        let stack = unchecked { alloc::<u64>(room) };
+        if stack.is_null() {
+            panic("no memory to write the trace");
+        }
+        self.lanes.push(TraceLane { id: id, stack: stack, depth: 0, room: room });
+        self.lanes.len() - 1
+    }
+
+    /// Write a queued call block or copy a serialized frame or region marker.
+    #[optimize(speed)]
+    fn block(&mut self, block: *u64) {
+        let (owner, used, dropped) = unchecked {
+            (
+                block.add(TRACE_AT_THREAD).read() as usize as *TraceThread,
+                atomic_load(block.add(TRACE_AT_USED) as usize as *usize),
+                block.add(TRACE_AT_DROPPED).read(),
+            )
+        };
+        if owner.is_null() {
+            if self.limit > 0 && self.written + self.len as u64 + used as u64 + TRACE_END_ROOM > self.limit {
+                self.capped = true;
+                unchecked { atomic_store(&TRACE_STATE as *usize, TRACE_OFF); }
+                self.end();
+                return;
+            }
+            self.reserve(used);
+            unchecked {
+                memcpy(self.buf.add(self.len), block.add(TRACE_BLOCK_HEADER) as *u8, used);
+            }
+            self.len += used;
+            self.last_tick = max(self.last_tick, dropped);
+            return;
+        }
+        let lane = self.lane(owner);
+        let lane_id = self.lanes[lane].id;
+        if dropped > 0 {
+            self.dropped += dropped;
+            self.lanes[lane].depth = 0;
+            let at = self.begin(TRACE_KIND_GAP);
+            self.put_u64(lane_id);
+            self.put_u64(dropped);
+            self.finish_block(at);
+        }
+        if used == 0 {
+            return;
+        }
+        let mut stack = self.lanes[lane].stack;
+        let mut depth = self.lanes[lane].depth;
+        let mut stack_room = self.lanes[lane].room;
+        let marks = unchecked { atomic_load(&TRACE_MARK_COUNT as *usize) };
+        // the most an event takes is 20 bytes: a call's varint and the definition of a slot;
+        // a return can close every call open at the start of the block too
+        self.reserve(32 + (used + depth) * 20);
+        let start = self.len;
+        // the header: kind, length, thread, first tick, number of events
+        let mut at = start + 25;
+        let mut first = true;
+        let mut first_tick: u64 = 0;
+        let mut prev: u64 = 0;
+        let mut count: u32 = 0;
+        let buf = self.buf;
+        for i in 0..used {
+            let (tick, word) = unchecked {
+                let event = block.add(TRACE_BLOCK_HEADER + i * 2);
+                (event.read(), event.add(1).read())
+            };
+            let id = word & TRACE_ID_MASK;
+            let paused = marks > 0 && trace_paused_at(tick, marks);
+            // the events this one writes: a call, or returns from `closing` calls
+            let mut closing: usize = 0;
+            let mut enter = false;
+            if word & TRACE_EXIT_BIT == 0 {
+                if depth == stack_room {
+                    unchecked {
+                        let grown = alloc::<u64>(stack_room * 2);
+                        if grown.is_null() {
+                            panic("no memory to write the trace");
+                        }
+                        memcpy(grown as *u8, stack as *u8, depth * 8);
+                        dealloc::<u64>(stack);
+                        stack = grown;
+                    }
+                    stack_room = stack_room * 2;
+                }
+                unchecked {
+                    stack.add(depth).write(if paused { id | TRACE_EXIT_BIT } else { id });
+                }
+                depth += 1;
+                enter = !paused;
+            } else {
+                // the call this returns from: those above it never returned
+                let mut k = depth;
+                let mut found = false;
+                while k > 0 {
+                    k -= 1;
+                    if unchecked { stack.add(k).read() } & TRACE_ID_MASK == id {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    self.unmatched += 1;
+                    continue;
+                }
+                while depth > k {
+                    depth -= 1;
+                    if unchecked { stack.add(depth).read() } & TRACE_EXIT_BIT == 0 {
+                        closing += 1;
+                    }
+                }
+            }
+            if !enter && closing == 0 {
+                continue;
+            }
+            if first {
+                first = false;
+                first_tick = tick;
+                prev = tick;
+            }
+            let delta = if tick > prev { tick - prev } else { 0 };
+            prev = tick;
+            let mut v = if enter { delta << 2 } else { (delta << 2) | 1 };
+            while v >= 128 {
+                unchecked {
+                    buf.add(at).write(((v & 127) | 128) as u8);
+                }
+                at += 1;
+                v = v >> 7;
+            }
+            unchecked {
+                buf.add(at).write(v as u8);
+            }
+            at += 1;
+            count += 1;
+            if enter {
+                let slot = (id % 254) as usize;
+                if self.slots[slot] == id {
+                    unchecked {
+                        buf.add(at).write(slot as u8);
+                    }
+                    at += 1;
+                } else {
+                    if self.slots[slot] != 0 {
+                        let old = self.slots[slot];
+                        let calls = self.slot_counts[slot];
+                        self.count(old, calls);
+                    }
+                    self.slots[slot] = id;
+                    self.slot_counts[slot] = 0;
+                    unchecked {
+                        buf.add(at).write(255);
+                        buf.add(at + 1).write(slot as u8);
+                        let mut v = id;
+                        let mut b = 0;
+                        while b < 8 {
+                            buf.add(at + 2 + b).write((v & 255) as u8);
+                            v = v >> 8;
+                            b += 1;
+                        }
+                    }
+                    at += 10;
+                }
+                self.slot_counts[slot] += 1;
+            } else {
+                // the other calls closed at the same tick
+                while closing > 1 {
+                    unchecked {
+                        buf.add(at).write(1);
+                    }
+                    at += 1;
+                    count += 1;
+                    closing -= 1;
+                }
+            }
+        }
+        self.seen += used as u64;
+        self.lanes[lane].stack = stack;
+        self.lanes[lane].depth = depth;
+        self.lanes[lane].room = stack_room;
+        for slot in 0..TRACE_SLOTS {
+            if self.slots[slot] != 0 {
+                let id = self.slots[slot];
+                let calls = self.slot_counts[slot];
+                self.count(id, calls);
+                self.slots[slot] = 0;
+                self.slot_counts[slot] = 0;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        if self.limit > 0 && self.written + (at as u64) + TRACE_END_ROOM > self.limit {
+            self.capped = true;
+            unchecked {
+                atomic_store(&TRACE_STATE as *usize, TRACE_OFF);
+            }
+            self.end();
+            return;
+        }
+        self.last_tick = max(self.last_tick, prev);
+        self.len = at;
+        unchecked {
+            buf.add(start).write(TRACE_KIND_EVENTS);
+        }
+        self.patch_u32(start + 1, (at - start - 5) as u32);
+        let mut lane_v = lane_id;
+        let mut tick_v = first_tick;
+        let mut b = 0;
+        while b < 8 {
+            unchecked {
+                buf.add(start + 5 + b).write((lane_v & 255) as u8);
+                buf.add(start + 13 + b).write((tick_v & 255) as u8);
+            }
+            lane_v = lane_v >> 8;
+            tick_v = tick_v >> 8;
+            b += 1;
+        }
+        self.patch_u32(start + 21, count);
+        self.kept += count as u64;
+    }
+
+    fn count(&mut self, id: u64, calls: u64) {
+        if calls == 0 {
+            return;
+        }
+        match self.counts.get_mut(&id) {
+            Some(total) => {
+                *total += calls;
+            }
+            None => {
+                self.counts.insert(id, calls);
+            }
+        }
+    }
+
+    /// Write the block that ends the recording: its totals and the functions called most.
+    fn end(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        let mut top: Vec<(u64, u64)> = Vec::new();
+        for (id, calls) in self.counts.iter() {
+            let id = *id;
+            let calls = *calls;
+            let mut at = top.len();
+            while at > 0 && top[at - 1].1 < calls {
+                at -= 1;
+            }
+            if at < 8 {
+                top.insert(at, (id, calls));
+                if top.len() > 8 {
+                    top.pop();
+                }
+            }
+        }
+        let (seen, kept, dropped, unmatched, last_tick) = (self.seen, self.kept, self.dropped, self.unmatched, self.last_tick);
+        let capped: u8 = if self.capped { 1 } else { 0 };
+        let at = self.begin(TRACE_KIND_END);
+        self.put_u64(seen);
+        self.put_u64(kept);
+        self.put_u64(dropped);
+        self.put_u64(unmatched);
+        self.put(capped);
+        self.put_u64(last_tick);
+        self.put(top.len() as u8);
+        for i in 0..top.len() {
+            self.put_u64(top[i].0);
+            self.put_u64(top[i].1);
+        }
+        if unchecked { atomic_load(&TRACE_STRUCTURE_LOST as *usize) } != 0 {
+            self.put(1);
+        }
+        self.finish_block(at);
+    }
+
+    fn flush(&mut self) {
+        if self.len == 0 || self.out.is_null() {
+            return;
+        }
+        let len = self.len;
+        unchecked {
+            let done = fwrite(self.buf, 1, len, self.out);
+            trace_fflush(self.out);
+            if done != len {
+                eprintln("cannot write the trace: the disk may be full");
+                fclose(self.out);
+                self.out = null();
+                atomic_store(&TRACE_STATE as *usize, TRACE_OFF);
+            }
+        }
+        self.written += len as u64;
+        self.len = 0;
+    }
+}
+
+/// Whether the recording was paused at `tick`, given the first `count` marks.
+fn trace_paused_at(tick: u64, count: usize) -> bool {
+    let marks = unchecked { atomic_load(&TRACE_MARKS as *usize) as *u64 };
+    let mut passed = 0;
+    while passed < count {
+        let mark = unchecked { marks.add(passed).read() };
+        if mark > tick {
+            break;
+        }
+        passed += 1;
+    }
+    passed % 2 == 1
+}

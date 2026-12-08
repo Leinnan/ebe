@@ -1,0 +1,483 @@
+// A server on standard input and output that forwards to a running program's HTTP
+// endpoint: for MCP clients that start their servers as programs.
+
+use core::env;
+use core::fs;
+use core::fs::File;
+use core::io;
+use core::io::Write;
+use core::process::{Child, Command, Stdio};
+use core::sync::channel;
+use core::thread;
+use core::time::{Duration, Instant};
+
+/// A bridge from standard input and output to a program's MCP endpoint.
+///
+/// It answers `initialize` and `ping` itself and reaches the program only when a request
+/// needs it. Given a command ([Bridge::spawn]), it starts the program when nothing answers
+/// and stops it when the client leaves, or after a long quiet ([Bridge::idle_exit]). The
+/// tools of the last program it reached are kept in a file, so a client lists them while the
+/// program is not running.
+pub struct Bridge {
+    name: String,
+    url: String,
+    hint: String,
+    command: Vec<String>,
+    ready_timeout: f64,
+    call_timeout: f64,
+    idle_exit: f64,
+    cache_path: String,
+    log_path: String,
+    app: Option<Client>,
+    child: Option<Child>,
+}
+
+impl Bridge {
+    /// A bridge called `name` to the endpoint at `url`; `hint` tells the user how to start
+    /// the program when nothing answers there.
+    pub fn new(name: str, url: str, hint: str) -> Bridge {
+        let dir = env::temp_dir();
+        let cache = dir.join(format("{}-tools.json", name).as_str());
+        let log = dir.join(format("{}-app.log", name).as_str());
+        Bridge { name: String::from(name), url: String::from(url), hint: String::from(hint), command: Vec::new(), ready_timeout: 120.0, call_timeout: 120.0, idle_exit: 0.0, cache_path: format("{}", cache), log_path: format("{}", log), app: None, child: None }
+    }
+
+    /// The bridge, starting `command` (a program and its arguments) when nothing answers.
+    pub fn spawn(self, command: Vec<String>) -> Bridge {
+        Bridge { command, ..self }
+    }
+
+    /// The bridge, keeping the tools it last saw in the file at `path`.
+    pub fn cache_at(self, path: str) -> Bridge {
+        Bridge { cache_path: String::from(path), ..self }
+    }
+
+    /// The bridge, waiting at most `seconds` for a program it started to answer.
+    pub fn ready_timeout(self, seconds: f64) -> Bridge {
+        Bridge { ready_timeout: seconds, ..self }
+    }
+
+    /// The bridge, ending by itself after `seconds` without a message from the client; 0
+    /// (as it starts) never does. A client that is closed without ending its servers would
+    /// otherwise leave the bridge, and the program it started, running.
+    pub fn idle_exit(self, seconds: f64) -> Bridge {
+        Bridge { idle_exit: seconds, ..self }
+    }
+
+    /// Answers messages from standard input on standard output, one a line, until the input
+    /// ends or the client has been quiet for too long; then stops what it started. Gives the
+    /// exit code.
+    pub fn run(&mut self) -> i32 {
+        if self.idle_exit > 0.0 {
+            self.run_until_idle();
+        } else {
+            loop {
+                let line = match io::read_line() {
+                    Ok(Some(l)) => l,
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln("{}: reading standard input: {}", self.name, e);
+                        break;
+                    }
+                };
+                self.answer(line.as_str());
+            }
+        }
+        self.shutdown();
+        0
+    }
+
+    /// The loop of [Bridge::run] with a limit on the quiet: the lines are read by a thread
+    /// of their own, which the end of the program ends, as it may be waiting for one.
+    fn run_until_idle(&mut self) {
+        let (lines, incoming) = channel::<Option<String>>();
+        let name = self.name.clone();
+        let _reader = thread::spawn(|| {
+            loop {
+                let line = match io::read_line() {
+                    Ok(Some(l)) => Some(l),
+                    Ok(None) => None,
+                    Err(e) => {
+                        eprintln("{}: reading standard input: {}", name, e);
+                        None
+                    }
+                };
+                let last = line.is_none();
+                if lines.send(line).is_err() || last {
+                    break;
+                }
+            }
+        });
+        loop {
+            match incoming.recv_timeout(Duration::from_secs_f64(self.idle_exit)) {
+                Some(Some(line)) => self.answer(line.as_str()),
+                Some(None) => break,
+                None => {
+                    eprintln("{}: no requests for {} s, exiting", self.name, self.idle_exit as u64);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Writes the answer to one line of input, if it has one.
+    fn answer(&mut self, line: str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        if let Some(answer) = self.handle(line) {
+            let mut out = io::stdout();
+            let _ = out.write(answer.as_str().bytes());
+            let _ = out.write("\n".bytes());
+            let _ = out.flush();
+        }
+    }
+
+    /// The answer to one message as a line of JSON; `None` for a notification.
+    pub fn handle(&mut self, line: str) -> Option<String> {
+        let message = match Json::parse(line) {
+            Ok(m) => m,
+            Err(e) => return Some(rpc_error(Json::Null, -32700, format("parse error: {}", e).as_str()).to_text()),
+        };
+        match &message {
+            Json::Array(items) => {
+                let mut answers = Json::array();
+                for m in items.iter() {
+                    if let Some(a) = self.one(m) {
+                        answers = answers.push(a);
+                    }
+                }
+                if answers.len() == 0 { None } else { Some(answers.to_text()) }
+            }
+            _ => match self.one(&message) {
+                Some(a) => Some(a.to_text()),
+                None => None,
+            },
+        }
+    }
+
+    fn one(&mut self, message: &Json) -> Option<Json> {
+        let id = match message.get("id") {
+            Some(id) => id.clone(),
+            None => return None,
+        };
+        let method = match message.get("method") {
+            Some(m) => String::from(m.as_str().unwrap_or("")),
+            None => return None,
+        };
+        let m = method.as_str();
+        if m == "initialize" {
+            return Some(rpc_result(id, self.initialize(message)));
+        }
+        if m == "ping" {
+            return Some(rpc_result(id, Json::object()));
+        }
+        if m == "tools/list" {
+            // the program's own list when it runs, else the one kept
+            if self.app.is_none() {
+                if let Ok(client) = Client::connect(self.url.as_str(), self.call_timeout) {
+                    self.app = Some(client);
+                }
+            }
+            if self.app.is_none() {
+                if let Some(cached) = self.cached() {
+                    if let Some(tools) = cached.get("tools") {
+                        return Some(rpc_result(id, Json::object().with("tools", tools.clone())));
+                    }
+                }
+            }
+            let answer = self.forward(message);
+            if let Some(result) = answer.get("result") {
+                self.remember(result);
+            }
+            return Some(answer);
+        }
+        Some(self.forward(message))
+    }
+
+    fn initialize(&self, message: &Json) -> Json {
+        let asked = match message.get("params") {
+            Some(p) => match p.get("protocolVersion") {
+                Some(v) => String::from(v.as_str().unwrap_or("")),
+                None => String::new(),
+            },
+            None => String::new(),
+        };
+        let mut version = PROTOCOL_VERSIONS[0];
+        for v in PROTOCOL_VERSIONS {
+            if asked.as_str() == v {
+                version = v;
+            }
+        }
+        let capabilities = Json::object().with("tools", Json::object().with("listChanged", Json::Bool(false))).with("resources", Json::object());
+        let info = Json::object().with("name", Json::str(self.name.as_str())).with("version", Json::str("0.1.0"));
+        let mut result = Json::object().with("protocolVersion", Json::str(version)).with("capabilities", capabilities).with("serverInfo", info);
+        if let Some(cached) = self.cached() {
+            if let Some(text) = cached.get("instructions") {
+                if text.as_str().is_some() {
+                    result.set("instructions", text.clone());
+                }
+            }
+        }
+        result
+    }
+
+    /// Sends a request on to the program, reaching or starting it first, and once more on a
+    /// fresh connection when the program went away.
+    fn forward(&mut self, message: &Json) -> Json {
+        let id = match message.get("id") {
+            Some(i) => i.clone(),
+            None => Json::Null,
+        };
+        let mut retried = false;
+        loop {
+            if let Err(e) = self.reach() {
+                return rpc_error(id, -32603, e.as_str());
+            }
+            let failure = match &mut self.app {
+                Some(client) => match client.post(message) {
+                    Ok(Some(answer)) => return answer,
+                    Ok(None) => return rpc_error(id, -32603, "the program did not answer"),
+                    Err(f) => f,
+                },
+                None => return rpc_error(id, -32603, "no program"),
+            };
+            let again = match failure {
+                Failure::Refused(e) => return rpc_error(id, -32603, format("{}: {}", self.name, e).as_str()),
+                _ => true,
+            };
+            if !again || retried {
+                return rpc_error(id, -32603, format("{}: the program went away", self.name).as_str());
+            }
+            eprintln("{}: the program went away; reconnecting", self.name);
+            self.app = None;
+            retried = true;
+        }
+    }
+
+    /// A live connection to the program, starting it when the bridge has a command.
+    fn reach(&mut self) -> Result<(), String> {
+        if self.app.is_some() && !self.child_exited() {
+            return Ok(());
+        }
+        self.app = None;
+        let first = match Client::connect(self.url.as_str(), self.call_timeout) {
+            Ok(client) => {
+                self.app = Some(client);
+                return Ok(());
+            }
+            Err(f) => f,
+        };
+        if self.command.is_empty() {
+            return Err(format("{}: nothing is serving MCP at {} ({}); {}", self.name, self.url, first, self.hint));
+        }
+        if self.child.is_none() {
+            eprintln("{}: starting `{}` (log: {})", self.name, joined(self.command.as_slice()), self.log_path);
+            let log = match File::create(self.log_path.as_str()) {
+                Ok(f) => f,
+                Err(e) => return Err(format("{}: cannot write {}: {}", self.name, self.log_path, e)),
+            };
+            let err_log = match File::create(format("{}.err", self.log_path).as_str()) {
+                Ok(f) => f,
+                Err(e) => return Err(format("{}: cannot write the log: {}", self.name, e)),
+            };
+            let mut command = Command::new(self.command[0].as_str());
+            for i in 1..self.command.len() {
+                command = command.arg(self.command[i].as_str());
+            }
+            command = command.stdin(Stdio::Null).stdout(Stdio::File(log)).stderr(Stdio::File(err_log));
+            match command.spawn() {
+                Ok(child) => self.child = Some(child),
+                Err(e) => return Err(format("{}: cannot start {}: {}", self.name, self.command[0], e)),
+            }
+        }
+        let started = Instant::now();
+        loop {
+            core::time::sleep(Duration::from_millis(250));
+            match Client::connect(self.url.as_str(), self.call_timeout) {
+                Ok(client) => {
+                    self.app = Some(client);
+                    return Ok(());
+                }
+                Err(f) => {
+                    if self.child_exited() {
+                        return Err(format("{}: the program exited and nothing answers at {} ({}); see {}", self.name, self.url, f, self.log_path));
+                    }
+                    if started.elapsed().as_secs_f64() > self.ready_timeout {
+                        return Err(format("{}: nothing answered at {} after {} s ({}); see {}", self.name, self.url, self.ready_timeout, f, self.log_path));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the program the bridge started has quit; forgets it if so.
+    fn child_exited(&mut self) -> bool {
+        let exited = match &mut self.child {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => true,
+                _ => false,
+            },
+            None => false,
+        };
+        if exited {
+            self.child = None;
+        }
+        exited
+    }
+
+    fn cached(&self) -> Option<Json> {
+        match fs::read_to_string(self.cache_path.as_str()) {
+            Ok(text) => match Json::parse(text.as_str()) {
+                Ok(j) => Some(j),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// Keeps the program's tools and instructions for when it is not running.
+    fn remember(&mut self, tools_result: &Json) {
+        let mut kept = Json::object();
+        if let Some(tools) = tools_result.get("tools") {
+            kept.set("tools", tools.clone());
+        }
+        if let Some(client) = &self.app {
+            if let Some(text) = client.instructions() {
+                kept.set("instructions", Json::Str(text));
+            }
+        }
+        let _ = fs::write_str(self.cache_path.as_str(), kept.to_text().as_str());
+    }
+
+    /// Closes the session and stops the program the bridge started.
+    pub fn shutdown(&mut self) {
+        let app = self.app.take();
+        if let Some(client) = app {
+            client.close();
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.child = None;
+    }
+}
+
+/// What a bridge's command line asks for ([parse_bridge_args]).
+pub struct BridgeArgs {
+    /// The endpoint (`--url URL`).
+    pub url: String,
+    /// The server's name as the client sees it (`--name NAME`); `None` keeps the program's.
+    pub name: Option<String>,
+    /// The command that starts the program when nothing answers (`--spawn -- COMMAND ARGS..`).
+    pub spawn: Vec<String>,
+    /// How long a started program may take to answer (`--ready-timeout SECS`): it may build
+    /// first.
+    pub ready_timeout: f64,
+    /// The quiet after which the bridge ends by itself (`--idle-exit SECS`); 0 is never.
+    pub idle_exit: f64,
+}
+
+fn bridge_seconds(flag: str, value: Option<&String>) -> Result<f64, String> {
+    let Some(value) = value else {
+        return Err(format("{} needs seconds", flag));
+    };
+    match value.as_str().parse_uint() {
+        Ok(n) => Ok(n as f64),
+        Err(_) => Err(format("{} {}: not a number of seconds", flag, value)),
+    }
+}
+
+/// Reads `[--url URL] [--name NAME] [--ready-timeout SECS] [--idle-exit SECS] [--spawn --
+/// COMMAND ARGS..]` from a program's arguments (the first is the program). `Ok(None)` when
+/// they ask for help.
+pub fn parse_bridge_args(args: [String], default_url: str) -> Result<Option<BridgeArgs>, String> {
+    let mut parsed = BridgeArgs { url: String::from(default_url), name: None, spawn: Vec::new(), ready_timeout: 120.0, idle_exit: 0.0 };
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let value = if i + 1 < args.len() { Some(&args[i + 1]) } else { None };
+        if a == "--url" {
+            let Some(url) = value else {
+                return Err(String::from("--url needs a value"));
+            };
+            parsed.url = url.clone();
+            i += 2;
+        } else if a == "--name" {
+            let Some(name) = value else {
+                return Err(String::from("--name needs a value"));
+            };
+            parsed.name = Some(name.clone());
+            i += 2;
+        } else if a == "--ready-timeout" {
+            parsed.ready_timeout = bridge_seconds(a, value)?;
+            i += 2;
+        } else if a == "--idle-exit" {
+            parsed.idle_exit = bridge_seconds(a, value)?;
+            i += 2;
+        } else if a == "--spawn" {
+            i += 1;
+            while i < args.len() && args[i].as_str() == "--" {
+                i += 1;
+            }
+            while i < args.len() {
+                parsed.spawn.push(args[i].clone());
+                i += 1;
+            }
+            if parsed.spawn.is_empty() {
+                return Err(String::from("--spawn needs a command (`--spawn -- game --mcp`)"));
+            }
+        } else if a == "--help" || a == "-h" {
+            return Ok(None);
+        } else {
+            return Err(format("unexpected argument `{}`", a));
+        }
+    }
+    Ok(Some(parsed))
+}
+
+/// What a bridge program's `main` calls: `[--url URL] [--name NAME] [--ready-timeout SECS]
+/// [--idle-exit SECS] [--spawn -- COMMAND ARGS..]`, with `default_url` and `hint` for when
+/// they are not given. Gives the exit code.
+///
+/// A bridge program's `main(args: Vec<String>) -> ExitCode` hands it its command line:
+///
+/// ```ebe no_run
+/// use core::process::ExitCode;
+///
+/// fn bridge_main(args: Vec<String>) -> ExitCode {
+///     ExitCode::new(mcp::run_bridge("game-mcp-bridge", "http://127.0.0.1:15704/mcp", "start the game with --mcp", args.as_slice()) as u8)
+/// }
+/// # bridge_main([String::from("game-mcp-bridge")].to_vec());
+/// ```
+pub fn run_bridge(name: str, default_url: str, hint: str, args: [String]) -> i32 {
+    let parsed = match parse_bridge_args(args, default_url) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            eprintln("usage: {} [--url {}] [--name NAME] [--ready-timeout SECS] [--idle-exit SECS] [--spawn -- COMMAND ARGS..]", name, default_url);
+            return 0;
+        }
+        Err(e) => {
+            eprintln("{}: {}", name, e);
+            return 2;
+        }
+    };
+    let shown = match &parsed.name {
+        Some(custom) => custom.clone(),
+        None => String::from(name),
+    };
+    let mut bridge = Bridge::new(shown.as_str(), parsed.url.as_str(), hint).spawn(parsed.spawn.clone()).ready_timeout(parsed.ready_timeout).idle_exit(parsed.idle_exit);
+    bridge.run()
+}
+
+fn joined(parts: [String]) -> String {
+    let mut out = String::new();
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_char(' ');
+        }
+        out.push_str(parts[i].as_str());
+    }
+    out
+}

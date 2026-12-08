@@ -1,0 +1,1161 @@
+//! A glTF file read into plain values.
+
+use core::encoding;
+use core::json;
+use core::math3d::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
+
+/// A node of the scene tree.
+pub struct Node {
+    /// Its name, empty when it has none.
+    pub name: String,
+    /// The node it hangs from.
+    pub parent: Option<usize>,
+    /// The nodes that hang from it.
+    pub children: Vec<usize>,
+    /// Where it is relative to its parent.
+    pub local: Transform,
+    /// The mesh it draws.
+    pub mesh: Option<usize>,
+    /// The skin its mesh is deformed by.
+    pub skin: Option<usize>,
+}
+
+/// A mesh: one or more primitives, each with its own material.
+pub struct Mesh {
+    /// Its name, empty when it has none.
+    pub name: String,
+    /// What it is made of.
+    pub primitives: Vec<Primitive>,
+    /// How much of each of its primitives' morph targets it takes where nothing animates
+    /// them: one a target, empty when it has none.
+    pub weights: Vec<f32>,
+}
+
+/// Triangles of one material, their vertices decoded. Attributes the file leaves out are
+/// empty; the others have one item for each position.
+pub struct Primitive {
+    /// glTF's primitive mode: 4 for triangles, which is what the rest of the package uses.
+    pub mode: i64,
+    /// Where each vertex is, in the mesh's space.
+    pub positions: Vec<Vec3>,
+    /// Each vertex's normal; empty when the file gives none.
+    pub normals: Vec<Vec3>,
+    /// Tangents with their handedness in `w`.
+    pub tangents: Vec<Vec4>,
+    /// `TEXCOORD_0`.
+    pub uvs: Vec<Vec2>,
+    /// `TEXCOORD_1`.
+    pub uvs1: Vec<Vec2>,
+    /// `COLOR_0`, 0 to 1, alpha 1 where the file gives RGB.
+    pub colors: Vec<Vec4>,
+    /// `JOINTS_0`: indices into the skin's joints.
+    pub joints: Vec<[u16; 4]>,
+    /// `WEIGHTS_0`.
+    pub weights: Vec<Vec4>,
+    /// Three a triangle; when the file has none, 0, 1, 2 and on.
+    pub indices: Vec<u32>,
+    /// Its material.
+    pub material: Option<usize>,
+    /// Its morph targets: shapes it is moved towards, by the weights of its mesh or of an
+    /// animation.
+    pub targets: Vec<MorphTarget>,
+}
+
+/// A shape a primitive is moved towards: how far each vertex moves, and how its normal
+/// turns, with all of the target. Each is empty where the file leaves it out; tangents
+/// are not read.
+pub struct MorphTarget {
+    /// How far each vertex moves at full weight; empty when it moves none.
+    pub positions: Vec<Vec3>,
+    /// How each vertex's normal changes at full weight; empty when none do.
+    pub normals: Vec<Vec3>,
+}
+
+/// How a material's alpha is used.
+#[copy]
+#[reflect]
+pub enum AlphaMode {
+    /// Ignored: opaque.
+    Opaque,
+    /// Below [Material::alpha_cutoff] the pixel is left out.
+    Mask,
+    /// Blended over what is behind.
+    Blend,
+}
+
+/// A texture a material reads, and how.
+#[copy]
+pub struct TextureRef {
+    /// Which of [Document::textures].
+    pub texture: usize,
+    /// Which UV set: 0 or 1.
+    pub uv_set: u32,
+    /// `KHR_texture_transform`: UVs are scaled, then turned, then moved this far.
+    pub offset: Vec2,
+    /// How far UVs are turned, in radians, after scaling.
+    pub rotation: f32,
+    /// How much UVs are scaled, first.
+    pub scale: Vec2,
+}
+
+/// A metallic-roughness material, whole.
+pub struct Material {
+    /// Its name, empty when it has none.
+    pub name: String,
+    /// The base colour in linear light, with alpha.
+    pub base_color: Vec4,
+    /// The base colour's texture, in sRGB.
+    pub base_color_texture: Option<TextureRef>,
+    /// How metallic it is, 0 to 1.
+    pub metallic: f32,
+    /// How rough it is, 0 (a mirror) to 1.
+    pub roughness: f32,
+    /// Roughness in green, metalness in blue, linear.
+    pub metallic_roughness_texture: Option<TextureRef>,
+    /// The tangent-space normal map, linear.
+    pub normal_texture: Option<TextureRef>,
+    /// How strongly the normal map tilts the normals: its x and y are scaled by it.
+    pub normal_scale: f32,
+    /// Occlusion in red, linear.
+    pub occlusion_texture: Option<TextureRef>,
+    /// How much of the occlusion texture applies, 0 to 1.
+    pub occlusion_strength: f32,
+    /// Light given off, linear, already multiplied by `KHR_materials_emissive_strength`.
+    pub emissive: Vec3,
+    /// The emission's texture, in sRGB, multiplied by `emissive`.
+    pub emissive_texture: Option<TextureRef>,
+    /// Whether alpha is ignored, cuts holes or blends.
+    pub alpha_mode: AlphaMode,
+    /// The alpha below which `AlphaMode::Mask` cuts a hole; 0.5 when not given.
+    pub alpha_cutoff: f32,
+    /// Whether both sides of its triangles are drawn and lit.
+    pub double_sided: bool,
+    /// `KHR_materials_unlit`.
+    pub unlit: bool,
+    /// `KHR_materials_clearcoat`: how strong a clear coat on top is, 0 for none.
+    pub clearcoat: f32,
+    /// How rough the clear coat is.
+    pub clearcoat_roughness: f32,
+    /// The clear coat's strength, in red.
+    pub clearcoat_texture: Option<TextureRef>,
+    /// The clear coat's roughness, in green.
+    pub clearcoat_roughness_texture: Option<TextureRef>,
+    /// The clear coat's own normal map.
+    pub clearcoat_normal_texture: Option<TextureRef>,
+    /// `KHR_materials_ior`: 1.5 when not given.
+    pub ior: f32,
+    /// `KHR_materials_sheen`: the sheen's colour in linear light, black for none.
+    pub sheen_color: Vec3,
+    /// The sheen's colour, in sRGB.
+    pub sheen_color_texture: Option<TextureRef>,
+    /// How rough the sheen is.
+    pub sheen_roughness: f32,
+    /// The sheen's roughness, in alpha.
+    pub sheen_roughness_texture: Option<TextureRef>,
+    /// `KHR_materials_anisotropy`: how much highlights stretch, 0 for not at all.
+    pub anisotropy: f32,
+    /// The way highlights stretch, in radians from the tangent.
+    pub anisotropy_rotation: f32,
+    /// The way in red and green, how much in blue.
+    pub anisotropy_texture: Option<TextureRef>,
+    /// `KHR_materials_specular`: how much dielectrics mirror, 1 keeping what glTF says.
+    pub specular: f32,
+    /// How much they mirror, in alpha.
+    pub specular_texture: Option<TextureRef>,
+    /// The colour of what they mirror, linear.
+    pub specular_color: Vec3,
+    /// The colour of what they mirror, in sRGB.
+    pub specular_color_texture: Option<TextureRef>,
+    /// `KHR_materials_transmission`: how much light passes through, 0 to 1.
+    pub transmission: f32,
+    /// How much light passes through, in red.
+    pub transmission_texture: Option<TextureRef>,
+    /// `KHR_materials_volume`: how thick it is, in the mesh's units; 0 for a thin wall.
+    pub thickness: f32,
+    /// How thick it is, in green.
+    pub thickness_texture: Option<TextureRef>,
+    /// The colour, linear, that light keeps after going `attenuation_distance` through it.
+    pub attenuation_color: Vec3,
+    /// How far light goes through it to keep `attenuation_color`; 0 when not given, when
+    /// it keeps all of it.
+    pub attenuation_distance: f32,
+    /// `KHR_materials_diffuse_transmission`: how much of what is scattered comes out of
+    /// the other side, 0 to 1.
+    pub diffuse_transmission: f32,
+    /// How much comes out of the other side, in alpha.
+    pub diffuse_transmission_texture: Option<TextureRef>,
+    /// The colour of what comes out of the other side, linear.
+    pub diffuse_transmission_color: Vec3,
+    /// The colour of what comes out of the other side, in sRGB.
+    pub diffuse_transmission_color_texture: Option<TextureRef>,
+    /// Whether it has any of the layers above: a clear coat, sheen, anisotropy, specular,
+    /// an index of refraction, transmission, a volume or diffuse transmission.
+    pub layered: bool,
+}
+
+/// A texture: an image and how it is sampled.
+#[copy]
+pub struct Texture {
+    /// Which of [Document::images]; `None` when the file gives none this package reads.
+    pub image: Option<usize>,
+    /// Which of [Document::samplers]; `None` for repeating and smooth.
+    pub sampler: Option<usize>,
+}
+
+/// How a texture is filtered and wrapped, as glTF's GL enumerations.
+#[copy]
+pub struct Sampler {
+    /// 9728 nearest, 9729 linear; 0 when not said.
+    pub mag_filter: i64,
+    /// 9728, 9729, or 9984 to 9987 for the mipmapped filters; 0 when not said.
+    pub min_filter: i64,
+    /// Across: 10497 repeat, 33071 clamp, 33648 mirrored repeat.
+    pub wrap_s: i64,
+    /// Down, as `wrap_s`.
+    pub wrap_t: i64,
+}
+
+/// An image, still encoded: inside the glTF file, or a file it names.
+pub struct Image {
+    /// Its name, empty when it has none.
+    pub name: String,
+    /// `image/png`, `image/jpeg` or `image/ktx2`.
+    pub mime_type: String,
+    /// The file's bytes: those inside the glTF file or a `data:` URI, or the file it names
+    /// when that could be read. Empty when it could not.
+    pub bytes: Vec<u8>,
+    /// The file it names, as written (relative to the glTF file); empty when its bytes are
+    /// inside the file or a `data:` URI. Writing a document keeps it when there are no
+    /// bytes.
+    pub uri: String,
+}
+
+/// A skin: the joints a mesh is deformed by and where each was when the mesh was bound.
+pub struct Skin {
+    /// Its name, empty when it has none.
+    pub name: String,
+    /// The nodes that are its joints, in the order `JOINTS_0` indexes them.
+    pub joints: Vec<usize>,
+    /// For each joint, from the mesh's space to the joint's at bind time; identity when the
+    /// file gives none.
+    pub inverse_bind: Vec<Mat4>,
+    /// The node the skeleton hangs from, when the file says.
+    pub skeleton: Option<usize>,
+}
+
+/// What an animation channel moves.
+#[copy]
+#[reflect]
+pub enum Path {
+    /// The node's translation.
+    Translation,
+    /// The node's rotation, a quaternion.
+    Rotation,
+    /// The node's scale.
+    Scale,
+    /// The weights of the morph targets of its mesh: [Channel::weights].
+    Weights,
+}
+
+/// One node's translation, rotation, scale or morph weights over time.
+pub struct Channel {
+    /// The node it moves.
+    pub node: usize,
+    /// What it moves.
+    pub path: Path,
+    /// The key times, in seconds.
+    pub times: Vec<f32>,
+    /// One value a key: `xyz` for translation and scale, a quaternion `xyzw` for rotation.
+    /// Cubic spline keys keep only their values.
+    pub values: Vec<Vec4>,
+    /// Whether it steps from key to key instead of blending.
+    pub step: bool,
+    /// For [Path::Weights], the weights of each key one after another, as many a key as
+    /// its mesh has morph targets; empty for the others, whose keys are in `values`.
+    pub weights: Vec<f32>,
+}
+
+/// A named animation.
+pub struct Animation {
+    /// Its name, empty when it has none.
+    pub name: String,
+    /// What it moves.
+    pub channels: Vec<Channel>,
+    /// The last key time of any channel, in seconds.
+    pub duration: f32,
+}
+
+/// A glTF file read whole.
+pub struct Document {
+    /// Every node, as numbered in the file.
+    pub nodes: Vec<Node>,
+    /// The meshes, as numbered in the file.
+    pub meshes: Vec<Mesh>,
+    /// The materials, as numbered in the file.
+    pub materials: Vec<Material>,
+    /// The textures, as numbered in the file.
+    pub textures: Vec<Texture>,
+    /// The samplers, as numbered in the file.
+    pub samplers: Vec<Sampler>,
+    /// The images, as numbered in the file.
+    pub images: Vec<Image>,
+    /// The skins, as numbered in the file.
+    pub skins: Vec<Skin>,
+    /// The animations, as numbered in the file.
+    pub animations: Vec<Animation>,
+    /// The root nodes of the default scene; every node without a parent when the file has
+    /// no scenes.
+    pub roots: Vec<usize>,
+}
+
+// the type a `data:<mime>;...` URI names
+fn data_uri_mime(uri: str) -> String {
+    let rest = uri.slice(5, uri.len());
+    let end = rest.find(";").unwrap_or(rest.find(",").unwrap_or(rest.len()));
+    String::from(rest.slice(0, end))
+}
+
+// the bytes of a `data:[<mime>][;base64],<data>` URI; only base64 is decoded, as glTF writes it
+fn data_uri_bytes(uri: str) -> Vec<u8> {
+    match uri.find(",") {
+        Some(comma) if uri.slice(0, comma).ends_with(";base64") => encoding::base64_decode(uri.slice(comma + 1, uri.len())).unwrap_or(Vec::new()),
+        _ => Vec::new(),
+    }
+}
+
+// A URI of a file beside the glTF as the path it names: `%XX` escapes decoded.
+fn uri_path(uri: str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let chars: Vec<char> = uri.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 2 < chars.len() {
+            match (hex_of(chars[i + 1]), hex_of(chars[i + 2])) {
+                (Some(high), Some(low)) => {
+                    out.push((high * 16 + low) as u8);
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let mut one = String::new();
+        one.push_char(chars[i]);
+        out.extend_from_slice(one.into_bytes().as_slice());
+        i += 1;
+    }
+    String::from_utf8_lossy(out.as_slice())
+}
+
+// the value of a hexadecimal number's one place
+fn hex_of(c: char) -> Option<u32> {
+    let code = c as u32;
+    if code >= 48 && code <= 57 {
+        Some(code - 48)
+    } else if code >= 65 && code <= 70 {
+        Some(code - 55)
+    } else if code >= 97 && code <= 102 {
+        Some(code - 87)
+    } else {
+        None
+    }
+}
+
+// The kind of image a file's name says it is.
+fn mime_of(uri: str) -> String {
+    let lower = uri.to_lower();
+    if lower.ends_with(".png") {
+        String::from("image/png")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        String::from("image/jpeg")
+    } else if lower.ends_with(".ktx2") {
+        String::from("image/ktx2")
+    } else {
+        String::new()
+    }
+}
+
+const GLB_MAGIC: u32 = 0x46546C67;
+const CHUNK_JSON: u32 = 0x4E4F534A;
+const CHUNK_BIN: u32 = 0x004E4942;
+
+impl Document {
+    /// Reads a `.glb` file's bytes.
+    pub fn from_glb(bytes: [u8]) -> Result<Document, String> {
+        if bytes.len() < 20 || read_u32(bytes, 0) != GLB_MAGIC {
+            return Err(String::from("not a glb file"));
+        }
+        if read_u32(bytes, 4) != 2 {
+            return Err(format("glb version {} is not 2", read_u32(bytes, 4)));
+        }
+        let total = (read_u32(bytes, 8) as usize).min(bytes.len());
+        let mut at = 12usize;
+        let mut json_text: Option<str> = None;
+        let mut bin: [u8] = bytes[0..0];
+        while at + 8 <= total {
+            let len = read_u32(bytes, at) as usize;
+            let kind = read_u32(bytes, at + 4);
+            let start = at + 8;
+            let end = (start + len).min(total);
+            if kind == CHUNK_JSON {
+                json_text = match str::from_utf8(bytes[start..end]) {
+                    Ok(t) => Some(t),
+                    Err(_) => return Err(String::from("the glb's JSON is not UTF-8")),
+                };
+            } else if kind == CHUNK_BIN {
+                bin = bytes[start..end];
+            }
+            at = start + ((len + 3) / 4) * 4;
+        }
+        let text = match json_text {
+            Some(t) => t,
+            None => return Err(String::from("the glb has no JSON chunk")),
+        };
+        Document::from_json(text, bin)
+    }
+
+    /// Reads a glTF's JSON with `bin` as its one buffer (a glb's binary chunk).
+    pub fn from_json(text: str, bin: [u8]) -> Result<Document, String> {
+        let doc: JDoc = match json::from_str(text) {
+            Ok(d) => d,
+            Err(e) => return Err(format("glTF JSON: {}", e)),
+        };
+        Document::of(doc, bin, |_uri: str| -> Result<Vec<u8>, String> { Err(String::from("a glb names no files")) })
+    }
+
+    /// Reads a `.gltf` file's text whose buffer and images are files beside it: `open`
+    /// gives the bytes of the file at a URI the text names, relative to the `.gltf` (with
+    /// `%20` and the like decoded). One buffer is read, as from a glb; an image that cannot
+    /// be opened is left empty, so what shows it is white.
+    ///
+    /// ```ebe no_run
+    /// use core::fs;
+    ///
+    /// let text = fs::read_to_string("Sponza/Sponza.gltf").unwrap();
+    /// let document = Document::from_gltf(text.as_str(), |uri: str| -> Result<Vec<u8>, String> {
+    ///     match fs::read(format("Sponza/{}", uri)) {
+    ///         Ok(bytes) => Ok(bytes),
+    ///         Err(e) => Err(format("{}", e)),
+    ///     }
+    /// })
+    /// .unwrap();
+    /// ```
+    pub fn from_gltf(text: str, open: |str| -> Result<Vec<u8>, String>) -> Result<Document, String> {
+        let doc: JDoc = match json::from_str(text) {
+            Ok(d) => d,
+            Err(e) => return Err(format("glTF JSON: {}", e)),
+        };
+        let first = match &doc.buffers {
+            Some(buffers) if buffers.len() > 1 => return Err(format("the glTF has {} buffers; one is read", buffers.len())),
+            Some(buffers) if buffers.len() == 1 => buffers[0].uri.clone(),
+            _ => None,
+        };
+        let bin = match &first {
+            Some(uri) if uri.starts_with("data:") => return Err(String::from("the glTF's buffer is inside it (data:), which is not read")),
+            Some(uri) => open(uri_path(uri.as_str()).as_str())?,
+            None => Vec::new(),
+        };
+        Document::of(doc, bin.as_slice(), open)
+    }
+
+    // the document of `doc`, its buffer `bin` and its images' files from `open`
+    fn of(doc: JDoc, bin: [u8], open: |str| -> Result<Vec<u8>, String>) -> Result<Document, String> {
+        let JDoc { scene: scene_index, scenes: j_scenes, nodes: j_nodes, meshes: j_meshes, materials: j_materials, textures: j_textures, images: j_images, samplers: j_samplers, accessors: j_accessors, buffer_views: j_views, skins: j_skins, animations: j_animations, buffers: _ } = doc;
+        let views = j_views.unwrap_or(Vec::new());
+        let accessors = j_accessors.unwrap_or(Vec::new());
+        let reader = Reader { bin, views: views.as_slice(), accessors: accessors.as_slice() };
+
+        // nodes
+        let jnodes = j_nodes.unwrap_or(Vec::new());
+        let mut nodes: Vec<Node> = Vec::with_capacity(jnodes.len());
+        for n in jnodes.iter() {
+            let local = match &n.matrix {
+                Some(m) if m.len() == 16 => Transform::from_matrix(mat4_of(m.as_slice())),
+                _ => {
+                    let t = vec3_or(&n.translation, Vec3::ZERO);
+                    let s = vec3_or(&n.scale, Vec3::ONE);
+                    let r = match &n.rotation {
+                        Some(q) if q.len() == 4 => Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize(),
+                        _ => Quat::IDENTITY,
+                    };
+                    Transform { translation: t, rotation: r, scale: s }
+                }
+            };
+            let mut children = Vec::new();
+            if let Some(c) = &n.children {
+                for k in c.iter() {
+                    children.push(*k as usize);
+                }
+            }
+            nodes.push(Node { name: n.name.clone().unwrap_or(String::new()), parent: None, children, local, mesh: index_of(n.mesh), skin: index_of(n.skin) });
+        }
+        for i in 0..nodes.len() {
+            for k in 0..nodes[i].children.len() {
+                let c = nodes[i].children[k];
+                if c < nodes.len() {
+                    nodes[c].parent = Some(i);
+                }
+            }
+        }
+
+        // meshes
+        let mut meshes: Vec<Mesh> = Vec::new();
+        for m in j_meshes.unwrap_or(Vec::new()).iter() {
+            let mut primitives = Vec::with_capacity(m.primitives.len());
+            for p in m.primitives.iter() {
+                primitives.push(reader.primitive(p)?);
+            }
+            let mut weights: Vec<f32> = Vec::new();
+            if let Some(given) = &m.weights {
+                for w in given.iter() {
+                    weights.push(*w as f32);
+                }
+            }
+            meshes.push(Mesh { name: m.name.clone().unwrap_or(String::new()), primitives, weights });
+        }
+
+        // materials
+        let mut materials: Vec<Material> = Vec::new();
+        for m in j_materials.unwrap_or(Vec::new()).iter() {
+            materials.push(material_of(m));
+        }
+
+        // textures, samplers, images
+        let mut textures: Vec<Texture> = Vec::new();
+        for t in j_textures.unwrap_or(Vec::new()).iter() {
+            // a KTX2 picture of KHR_texture_basisu before the PNG or JPEG kept for readers without it
+            let basisu = match &t.extensions {
+                Some(e) => match &e.basisu {
+                    Some(b) => b.source,
+                    None => None,
+                },
+                None => None,
+            };
+            textures.push(Texture { image: index_of(basisu.or(t.source)), sampler: index_of(t.sampler) });
+        }
+        let mut samplers: Vec<Sampler> = Vec::new();
+        for s in j_samplers.unwrap_or(Vec::new()).iter() {
+            samplers.push(Sampler { mag_filter: s.mag_filter.unwrap_or(0), min_filter: s.min_filter.unwrap_or(0), wrap_s: s.wrap_s.unwrap_or(10497), wrap_t: s.wrap_t.unwrap_or(10497) });
+        }
+        let mut images: Vec<Image> = Vec::new();
+        for im in j_images.unwrap_or(Vec::new()).iter() {
+            let (bytes, uri) = match (im.buffer_view, &im.uri) {
+                (Some(v), _) => (reader.view_bytes(v as usize), String::new()),
+                (None, Some(uri)) if uri.starts_with("data:") => (data_uri_bytes(uri.as_str()), String::new()),
+                (None, Some(uri)) => (open(uri_path(uri.as_str()).as_str()).unwrap_or(Vec::new()), uri.clone()),
+                _ => (Vec::new(), String::new()),
+            };
+            let mime_type = match (&im.mime_type, &im.uri) {
+                (Some(m), _) => m.clone(),
+                (None, Some(uri)) if uri.starts_with("data:") => data_uri_mime(uri.as_str()),
+                (None, Some(uri)) => mime_of(uri.as_str()),
+                _ => String::new(),
+            };
+            images.push(Image { name: im.name.clone().unwrap_or(String::new()), mime_type, bytes, uri });
+        }
+
+        // skins
+        let mut skins: Vec<Skin> = Vec::new();
+        for s in j_skins.unwrap_or(Vec::new()).iter() {
+            let mut joints = Vec::with_capacity(s.joints.len());
+            for j in s.joints.iter() {
+                joints.push(*j as usize);
+            }
+            let mut inverse_bind = Vec::with_capacity(joints.len());
+            if let Some(a) = s.inverse_bind_matrices {
+                let floats = reader.floats(a as usize, 16)?;
+                for k in 0..joints.len() {
+                    if (k + 1) * 16 <= floats.len() {
+                        inverse_bind.push(mat4_of(floats.as_slice()[k * 16..(k + 1) * 16]));
+                    } else {
+                        inverse_bind.push(Mat4::IDENTITY);
+                    }
+                }
+            } else {
+                for _ in 0..joints.len() {
+                    inverse_bind.push(Mat4::IDENTITY);
+                }
+            }
+            skins.push(Skin { name: s.name.clone().unwrap_or(String::new()), joints, inverse_bind, skeleton: index_of(s.skeleton) });
+        }
+
+        // animations
+        let mut animations: Vec<Animation> = Vec::new();
+        for a in j_animations.unwrap_or(Vec::new()).iter() {
+            let mut channels = Vec::new();
+            let mut duration = 0.0f32;
+            for c in a.channels.iter() {
+                let node = match c.target.node {
+                    Some(n) => n as usize,
+                    None => continue,
+                };
+                let path = match c.target.path.as_str() {
+                    "translation" => Path::Translation,
+                    "rotation" => Path::Rotation,
+                    "scale" => Path::Scale,
+                    "weights" => Path::Weights,
+                    _ => continue,
+                };
+                if c.sampler < 0 || c.sampler as usize >= a.samplers.len() {
+                    continue;
+                }
+                let s = &a.samplers[c.sampler as usize];
+                let times = reader.floats(s.input as usize, 1)?;
+                let interpolation = s.interpolation.clone().unwrap_or(String::from("LINEAR"));
+                let cubic = interpolation.as_str() == "CUBICSPLINE";
+                if let Path::Weights = path {
+                    // as many a key as there are targets: what is left after the keys
+                    let raw = reader.floats(s.output as usize, 1)?;
+                    let per_key = if times.len() > 0 { raw.len() / times.len() / (if cubic { 3 } else { 1 }) } else { 0 };
+                    let mut weights: Vec<f32> = Vec::with_capacity(per_key * times.len());
+                    for k in 0..times.len() {
+                        let at = if cubic { (k * 3 + 1) * per_key } else { k * per_key };
+                        weights.extend_from_slice(raw.as_slice()[at..at + per_key]);
+                    }
+                    if let Some(last) = times.last() {
+                        duration = duration.max(*last);
+                    }
+                    channels.push(Channel { node, path, times, values: Vec::new(), step: interpolation.as_str() == "STEP", weights });
+                    continue;
+                }
+                let width = match path {
+                    Path::Rotation => 4,
+                    _ => 3,
+                };
+                let raw = reader.floats(s.output as usize, width)?;
+                let mut values = Vec::with_capacity(times.len());
+                for k in 0..times.len() {
+                    // a cubic spline key is in-tangent, value, out-tangent
+                    let at = if cubic { (k * 3 + 1) * width } else { k * width };
+                    if at + width > raw.len() {
+                        break;
+                    }
+                    let v = if width == 4 { Vec4::new(raw[at], raw[at + 1], raw[at + 2], raw[at + 3]) } else { Vec4::new(raw[at], raw[at + 1], raw[at + 2], 0.0) };
+                    values.push(v);
+                }
+                if let Some(last) = times.last() {
+                    duration = duration.max(*last);
+                }
+                channels.push(Channel { node, path, times, values, step: interpolation.as_str() == "STEP", weights: Vec::new() });
+            }
+            animations.push(Animation { name: a.name.clone().unwrap_or(String::new()), channels, duration });
+        }
+
+        // the default scene's roots
+        let mut roots: Vec<usize> = Vec::new();
+        let scenes = j_scenes.unwrap_or(Vec::new());
+        let scene = scene_index.unwrap_or(0) as usize;
+        if scene < scenes.len() {
+            if let Some(ns) = &scenes[scene].nodes {
+                for n in ns.iter() {
+                    roots.push(*n as usize);
+                }
+            }
+        }
+        if roots.is_empty() {
+            for i in 0..nodes.len() {
+                if nodes[i].parent.is_none() {
+                    roots.push(i);
+                }
+            }
+        }
+        Ok(Document { nodes, meshes, materials, textures, samplers, images, skins, animations, roots })
+    }
+
+    /// Where node `node` is in the scene: its local transform after its ancestors'.
+    pub fn world(&self, node: usize) -> Mat4 {
+        let mut m = self.nodes[node].local.to_matrix();
+        let mut p = self.nodes[node].parent;
+        let mut guard = 0;
+        while let Some(i) = p {
+            m = self.nodes[i].local.to_matrix() * m;
+            p = self.nodes[i].parent;
+            guard += 1;
+            if guard > 1024 {
+                break;
+            }
+        }
+        m
+    }
+
+    /// The first node called `name`.
+    pub fn find(&self, name: str) -> Option<usize> {
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The nodes in an order with each parent before its children.
+    pub fn order(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<usize> = Vec::new();
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].parent.is_none() {
+                stack.push(i);
+            }
+        }
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            for c in self.nodes[n].children.iter() {
+                if *c < self.nodes.len() {
+                    stack.push(*c);
+                }
+            }
+        }
+        out
+    }
+
+    /// The image a texture shows, if it has one.
+    pub fn texture_image(&self, texture: usize) -> Option<&Image> {
+        if texture >= self.textures.len() {
+            return None;
+        }
+        match self.textures[texture].image {
+            Some(i) if i < self.images.len() => Some(&self.images[i]),
+            _ => None,
+        }
+    }
+}
+
+struct Reader {
+    bin: [u8],
+    views: [JBufferView],
+    accessors: [JAccessor],
+}
+
+impl Reader {
+    fn view_bytes(&self, view: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        if view >= self.views.len() {
+            return out;
+        }
+        let v = &self.views[view];
+        let start = v.byte_offset.unwrap_or(0) as usize;
+        let end = (start + v.byte_length as usize).min(self.bin.len());
+        if start < end {
+            out.extend_from_slice(self.bin[start..end]);
+        }
+        out
+    }
+
+    /// Accessor `index` as floats, `width` a element (its components; normalized integers
+    /// become 0 to 1 or -1 to 1, others their value).
+    fn floats(&self, index: usize, width: usize) -> Result<Vec<f32>, String> {
+        let (count, comps, ctype, normalized, base, stride) = self.layout(index)?;
+        let mut out: Vec<f32> = Vec::with_capacity(count * width);
+        let size = component_size(ctype);
+        for i in 0..count {
+            let at = base + i * stride;
+            for c in 0..width {
+                if c >= comps {
+                    out.push(if c == 3 { 1.0 } else { 0.0 });
+                    continue;
+                }
+                let p = at + c * size;
+                if p + size > self.bin.len() {
+                    return Err(format("accessor {} reads past the buffer", index));
+                }
+                out.push(component(self.bin, p, ctype, normalized));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Accessor `index` as whole numbers.
+    fn uints(&self, index: usize) -> Result<Vec<u32>, String> {
+        let (count, comps, ctype, _, base, stride) = self.layout(index)?;
+        let size = component_size(ctype);
+        let mut out = Vec::with_capacity(count * comps);
+        for i in 0..count {
+            for c in 0..comps {
+                let p = base + i * stride + c * size;
+                if p + size > self.bin.len() {
+                    return Err(format("accessor {} reads past the buffer", index));
+                }
+                out.push(match ctype {
+                    5121 => self.bin[p] as u32,
+                    5123 => read_u16(self.bin, p) as u32,
+                    5125 => read_u32(self.bin, p),
+                    _ => component(self.bin, p, ctype, false) as u32,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// (count, components, component type, normalized, first byte, stride)
+    fn layout(&self, index: usize) -> Result<(usize, usize, i64, bool, usize, usize), String> {
+        if index >= self.accessors.len() {
+            return Err(format("no accessor {}", index));
+        }
+        let a = &self.accessors[index];
+        let comps = match a.kind.as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            "MAT2" => 4,
+            "MAT3" => 9,
+            "MAT4" => 16,
+            _ => return Err(format("accessor {} has type {}", index, a.kind)),
+        };
+        let view = match a.buffer_view {
+            Some(v) => v as usize,
+            None => return Err(format("accessor {} has no buffer view (sparse accessors are not read)", index)),
+        };
+        if view >= self.views.len() {
+            return Err(format("accessor {} names buffer view {}", index, view));
+        }
+        let v = &self.views[view];
+        if v.buffer != 0 {
+            return Err(String::from("only a glb's own buffer is read"));
+        }
+        let size = component_size(a.component_type);
+        let stride = match v.byte_stride {
+            Some(s) if s > 0 => s as usize,
+            _ => size * comps,
+        };
+        let base = v.byte_offset.unwrap_or(0) as usize + a.byte_offset.unwrap_or(0) as usize;
+        Ok((a.count as usize, comps, a.component_type, a.normalized.unwrap_or(false), base, stride))
+    }
+
+    fn primitive(&self, p: &JPrimitive) -> Result<Primitive, String> {
+        let a = &p.attributes;
+        let positions = match a.position {
+            Some(i) => to_vec3(self.floats(i as usize, 3)?),
+            None => Vec::new(),
+        };
+        let normals = match a.normal {
+            Some(i) => to_vec3(self.floats(i as usize, 3)?),
+            None => Vec::new(),
+        };
+        let tangents = match a.tangent {
+            Some(i) => to_vec4(self.floats(i as usize, 4)?),
+            None => Vec::new(),
+        };
+        let uvs = match a.texcoord0 {
+            Some(i) => to_vec2(self.floats(i as usize, 2)?),
+            None => Vec::new(),
+        };
+        let uvs1 = match a.texcoord1 {
+            Some(i) => to_vec2(self.floats(i as usize, 2)?),
+            None => Vec::new(),
+        };
+        let colors = match a.color0 {
+            Some(i) => to_vec4(self.floats(i as usize, 4)?),
+            None => Vec::new(),
+        };
+        let mut joints: Vec<[u16; 4]> = Vec::new();
+        if let Some(i) = a.joints0 {
+            let raw = self.uints(i as usize)?;
+            let mut k = 0;
+            while k + 3 < raw.len() {
+                joints.push([raw[k] as u16, raw[k + 1] as u16, raw[k + 2] as u16, raw[k + 3] as u16]);
+                k += 4;
+            }
+        }
+        let weights = match a.weights0 {
+            Some(i) => to_vec4(self.floats(i as usize, 4)?),
+            None => Vec::new(),
+        };
+        let indices = match p.indices {
+            Some(i) => self.uints(i as usize)?,
+            None => {
+                let mut v = Vec::with_capacity(positions.len());
+                for k in 0..positions.len() {
+                    v.push(k as u32);
+                }
+                v
+            }
+        };
+        let mut targets: Vec<MorphTarget> = Vec::new();
+        let no_targets: Vec<JAttributes> = Vec::new();
+        let given = match &p.targets {
+            Some(given) => given.as_slice(),
+            None => no_targets.as_slice(),
+        };
+        for t in given.iter() {
+            let positions = match t.position {
+                Some(i) => to_vec3(self.floats(i as usize, 3)?),
+                None => Vec::new(),
+            };
+            let normals = match t.normal {
+                Some(i) => to_vec3(self.floats(i as usize, 3)?),
+                None => Vec::new(),
+            };
+            targets.push(MorphTarget { positions, normals });
+        }
+        Ok(Primitive { mode: p.mode.unwrap_or(4), positions, normals, tangents, uvs, uvs1, colors, joints, weights, indices, material: index_of(p.material), targets })
+    }
+}
+
+impl Material {
+    /// A material named `name` with glTF's defaults: white, fully metallic and rough,
+    /// opaque, one-sided, no textures and none of the layers.
+    pub fn new(name: str) -> Material {
+        Material {
+            name: String::from(name),
+            base_color: Vec4::ONE,
+            base_color_texture: None,
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            emissive: Vec3::ZERO,
+            emissive_texture: None,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            unlit: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            clearcoat_texture: None,
+            clearcoat_roughness_texture: None,
+            clearcoat_normal_texture: None,
+            ior: 1.5,
+            sheen_color: Vec3::ZERO,
+            sheen_color_texture: None,
+            sheen_roughness: 0.0,
+            sheen_roughness_texture: None,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            anisotropy_texture: None,
+            specular: 1.0,
+            specular_texture: None,
+            specular_color: Vec3::ONE,
+            specular_color_texture: None,
+            transmission: 0.0,
+            transmission_texture: None,
+            thickness: 0.0,
+            thickness_texture: None,
+            attenuation_color: Vec3::ONE,
+            attenuation_distance: 0.0,
+            diffuse_transmission: 0.0,
+            diffuse_transmission_texture: None,
+            diffuse_transmission_color: Vec3::ONE,
+            diffuse_transmission_color_texture: None,
+            layered: false,
+        }
+    }
+}
+
+fn material_of(m: &JMaterial) -> Material {
+    let mut out = Material::new(m.name.clone().unwrap_or(String::new()).as_str());
+    out.double_sided = m.double_sided.unwrap_or(false);
+    if let Some(p) = &m.pbr {
+        if let Some(c) = &p.base_color_factor {
+            if c.len() == 4 {
+                out.base_color = Vec4::new(c[0], c[1], c[2], c[3]);
+            }
+        }
+        out.base_color_texture = texture_ref(&p.base_color_texture);
+        out.metallic = p.metallic_factor.unwrap_or(1.0);
+        out.roughness = p.roughness_factor.unwrap_or(1.0);
+        out.metallic_roughness_texture = texture_ref(&p.metallic_roughness_texture);
+    }
+    out.normal_texture = texture_ref(&m.normal_texture);
+    if let Some(t) = &m.normal_texture {
+        out.normal_scale = t.scale.unwrap_or(1.0);
+    }
+    out.occlusion_texture = texture_ref(&m.occlusion_texture);
+    if let Some(t) = &m.occlusion_texture {
+        out.occlusion_strength = t.strength.unwrap_or(1.0);
+    }
+    out.emissive = vec3_or(&m.emissive_factor, Vec3::ZERO);
+    out.emissive_texture = texture_ref(&m.emissive_texture);
+    out.alpha_mode = match &m.alpha_mode {
+        Some(s) if s.as_str() == "MASK" => AlphaMode::Mask,
+        Some(s) if s.as_str() == "BLEND" => AlphaMode::Blend,
+        _ => AlphaMode::Opaque,
+    };
+    out.alpha_cutoff = m.alpha_cutoff.unwrap_or(0.5);
+    if let Some(e) = &m.extensions {
+        if let Some(s) = &e.emissive_strength {
+            out.emissive = out.emissive * s.emissive_strength.unwrap_or(1.0);
+        }
+        out.unlit = e.unlit.is_some();
+        if let Some(c) = &e.clearcoat {
+            out.clearcoat = c.clearcoat_factor.unwrap_or(0.0);
+            out.clearcoat_roughness = c.clearcoat_roughness_factor.unwrap_or(0.0);
+            out.clearcoat_texture = texture_ref(&c.clearcoat_texture);
+            out.clearcoat_roughness_texture = texture_ref(&c.clearcoat_roughness_texture);
+            out.clearcoat_normal_texture = texture_ref(&c.clearcoat_normal_texture);
+            out.layered = true;
+        }
+        if let Some(i) = &e.ior {
+            out.ior = i.ior.unwrap_or(1.5);
+            out.layered = true;
+        }
+        if let Some(s) = &e.sheen {
+            out.sheen_color = vec3_or(&s.sheen_color_factor, Vec3::ZERO);
+            out.sheen_color_texture = texture_ref(&s.sheen_color_texture);
+            out.sheen_roughness = s.sheen_roughness_factor.unwrap_or(0.0);
+            out.sheen_roughness_texture = texture_ref(&s.sheen_roughness_texture);
+            out.layered = true;
+        }
+        if let Some(a) = &e.anisotropy {
+            out.anisotropy = a.anisotropy_strength.unwrap_or(0.0);
+            out.anisotropy_rotation = a.anisotropy_rotation.unwrap_or(0.0);
+            out.anisotropy_texture = texture_ref(&a.anisotropy_texture);
+            out.layered = true;
+        }
+        if let Some(s) = &e.specular {
+            out.specular = s.specular_factor.unwrap_or(1.0);
+            out.specular_texture = texture_ref(&s.specular_texture);
+            out.specular_color = vec3_or(&s.specular_color_factor, Vec3::ONE);
+            out.specular_color_texture = texture_ref(&s.specular_color_texture);
+            out.layered = true;
+        }
+        if let Some(t) = &e.transmission {
+            out.transmission = t.transmission_factor.unwrap_or(0.0);
+            out.transmission_texture = texture_ref(&t.transmission_texture);
+            out.layered = true;
+        }
+        if let Some(v) = &e.volume {
+            out.thickness = v.thickness_factor.unwrap_or(0.0);
+            out.thickness_texture = texture_ref(&v.thickness_texture);
+            out.attenuation_color = vec3_or(&v.attenuation_color, Vec3::ONE);
+            out.attenuation_distance = v.attenuation_distance.unwrap_or(0.0);
+            out.layered = true;
+        }
+        if let Some(d) = &e.diffuse_transmission {
+            out.diffuse_transmission = d.diffuse_transmission_factor.unwrap_or(0.0);
+            out.diffuse_transmission_texture = texture_ref(&d.diffuse_transmission_texture);
+            out.diffuse_transmission_color = vec3_or(&d.diffuse_transmission_color_factor, Vec3::ONE);
+            out.diffuse_transmission_color_texture = texture_ref(&d.diffuse_transmission_color_texture);
+            out.layered = true;
+        }
+    }
+    out
+}
+
+fn texture_ref(t: &Option<JTextureInfo>) -> Option<TextureRef> {
+    let info = match t {
+        Some(i) => i,
+        None => return None,
+    };
+    if info.index < 0 {
+        return None;
+    }
+    let mut r = TextureRef { texture: info.index as usize, uv_set: info.tex_coord.unwrap_or(0) as u32, offset: Vec2::ZERO, rotation: 0.0, scale: Vec2::ONE };
+    if let Some(e) = &info.extensions {
+        if let Some(x) = &e.transform {
+            if let Some(o) = &x.offset {
+                if o.len() == 2 {
+                    r.offset = Vec2::new(o[0], o[1]);
+                }
+            }
+            r.rotation = x.rotation.unwrap_or(0.0);
+            if let Some(s) = &x.scale {
+                if s.len() == 2 {
+                    r.scale = Vec2::new(s[0], s[1]);
+                }
+            }
+            if let Some(c) = x.tex_coord {
+                r.uv_set = c as u32;
+            }
+        }
+    }
+    Some(r)
+}
+
+fn index_of(i: Option<i64>) -> Option<usize> {
+    match i {
+        Some(v) if v >= 0 => Some(v as usize),
+        _ => None,
+    }
+}
+
+fn vec3_or(v: &Option<Vec<f32>>, or: Vec3) -> Vec3 {
+    match v {
+        Some(a) if a.len() == 3 => Vec3::new(a[0], a[1], a[2]),
+        _ => or,
+    }
+}
+
+fn mat4_of(m: [f32]) -> Mat4 {
+    let mut a = [0.0f32; 16];
+    for i in 0..16 {
+        a[i] = m[i];
+    }
+    Mat4::from_cols_array(a)
+}
+
+fn to_vec2(f: Vec<f32>) -> Vec<Vec2> {
+    let mut out = Vec::with_capacity(f.len() / 2);
+    let mut i = 0;
+    while i + 1 < f.len() {
+        out.push(Vec2::new(f[i], f[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+fn to_vec3(f: Vec<f32>) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(f.len() / 3);
+    let mut i = 0;
+    while i + 2 < f.len() {
+        out.push(Vec3::new(f[i], f[i + 1], f[i + 2]));
+        i += 3;
+    }
+    out
+}
+
+fn to_vec4(f: Vec<f32>) -> Vec<Vec4> {
+    let mut out = Vec::with_capacity(f.len() / 4);
+    let mut i = 0;
+    while i + 3 < f.len() {
+        out.push(Vec4::new(f[i], f[i + 1], f[i + 2], f[i + 3]));
+        i += 4;
+    }
+    out
+}
+
+fn component_size(ctype: i64) -> usize {
+    match ctype {
+        5120 => 1,
+        5121 => 1,
+        5122 => 2,
+        5123 => 2,
+        _ => 4,
+    }
+}
+
+fn component(b: [u8], p: usize, ctype: i64, normalized: bool) -> f32 {
+    match ctype {
+        5120 => {
+            let v = b[p] as i8 as f32;
+            if normalized { (v / 127.0).max(-1.0) } else { v }
+        }
+        5121 => {
+            let v = b[p] as f32;
+            if normalized { v / 255.0 } else { v }
+        }
+        5122 => {
+            let v = read_u16(b, p) as i16 as f32;
+            if normalized { (v / 32767.0).max(-1.0) } else { v }
+        }
+        5123 => {
+            let v = read_u16(b, p) as f32;
+            if normalized { v / 65535.0 } else { v }
+        }
+        5125 => read_u32(b, p) as f32,
+        _ => f32::from_bits(read_u32(b, p)),
+    }
+}
+
+/// A little-endian `u32` at `at`.
+pub fn read_u32(b: [u8], at: usize) -> u32 {
+    b[at] as u32 | (b[at + 1] as u32) << 8 | (b[at + 2] as u32) << 16 | (b[at + 3] as u32) << 24
+}
+
+/// A little-endian `u16` at `at`.
+pub fn read_u16(b: [u8], at: usize) -> u16 {
+    (b[at] as u16 | (b[at + 1] as u16) << 8) as u16
+}

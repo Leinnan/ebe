@@ -1,0 +1,304 @@
+// Lua values as plain data, for saves and for queued calls, and `#[reflect]` values as Lua.
+
+use core::reflect;
+use core::toml;
+
+/// A Lua value as plain data, apart from any state: what a save keeps of a script's table
+/// and gives back to a new state. It is `#[reflect]`, so `core::msgpack`, `core::json` and
+/// the rest write and read it.
+///
+/// Handles keep the name of their kind, so that they find it again in a state that made
+/// its kinds in another order.
+#[reflect]
+pub enum Data {
+    /// Nil.
+    Nil,
+    /// A boolean.
+    Bool(bool),
+    /// An integer.
+    Int(i64),
+    /// A float.
+    Float(f64),
+    /// A string.
+    Str(String),
+    /// A handle: the name of its kind and its number.
+    Handle(String, u64),
+    /// A table that is a sequence from 1, with nothing else in it.
+    List(Vec<Data>),
+    /// Any other table: its keys with their values, sorted by key.
+    Map(Vec<(Data, Data)>),
+}
+
+/// Tables nested deeper than this are refused, which also stops at a table that holds
+/// itself.
+const MAX_DEPTH: usize = 64;
+
+impl Data {
+    /// The value under `key` of a map.
+    pub fn field(&self, key: str) -> Option<&Data> {
+        match self {
+            Data::Map(entries) => {
+                for entry in entries.iter() {
+                    match &entry.0 {
+                        Data::Str(name) => {
+                            if name.as_str() == key {
+                                return Some(&entry.1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The integer.
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Data::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The string.
+    pub fn as_str(&self) -> Option<str> {
+        match self {
+            Data::Str(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl Lua {
+    /// `value` as plain data: fails for a function, a coroutine and the like, and for tables
+    /// nested too deeply (or holding themselves).
+    pub fn to_data(self, value: &Value) -> Result<Data, String> {
+        self.data_of(value, 0)
+    }
+
+    /// The value `data` stands for, made in this state. A handle of a kind the state has no
+    /// kind of that name for is an error.
+    pub fn from_data(self, data: &Data) -> Result<Value, String> {
+        match data {
+            Data::Nil => Ok(Value::Nil),
+            Data::Bool(b) => Ok(Value::Bool(*b)),
+            Data::Int(n) => Ok(Value::Int(*n)),
+            Data::Float(f) => Ok(Value::Float(*f)),
+            Data::Str(text) => Ok(Value::Str(text.clone())),
+            Data::Handle(kind, id) => match self.kind_named(kind.as_str()) {
+                Some(k) => Ok(Value::Handle(Handle { kind: k, id: *id })),
+                None => Err(format("no kind of handle is called `{}`", kind)),
+            },
+            Data::List(items) => {
+                let table = self.table();
+                for i in 0..items.len() {
+                    table.set_at(i as i64 + 1, self.from_data(&items[i])?);
+                }
+                Ok(Value::Table(table))
+            }
+            Data::Map(entries) => {
+                let table = self.table();
+                for entry in entries.iter() {
+                    let key = self.from_data(&entry.0)?;
+                    if key.is_nil() {
+                        return Err(String::from("a table cannot have a nil key"));
+                    }
+                    table.raw_set(key, self.from_data(&entry.1)?);
+                }
+                Ok(Value::Table(table))
+            }
+        }
+    }
+
+    /// The kind [Lua::kind] made with this name.
+    pub fn kind_named(self, name: str) -> Option<Kind> {
+        unchecked {
+            let kinds = &(*self.inner).kinds;
+            for i in 0..kinds.len() {
+                if kinds[i].name.as_str() == name {
+                    return Some(Kind { index: i as u32 });
+                }
+            }
+        }
+        None
+    }
+
+    fn data_of(self, value: &Value, depth: usize) -> Result<Data, String> {
+        match value {
+            Value::Nil => Ok(Data::Nil),
+            Value::Bool(b) => Ok(Data::Bool(*b)),
+            Value::Int(n) => Ok(Data::Int(*n)),
+            Value::Float(f) => Ok(Data::Float(*f)),
+            Value::Str(text) => Ok(Data::Str(text.clone())),
+            Value::Handle(h) => Ok(Data::Handle(self.kind_name(h.kind), h.id)),
+            Value::Table(t) => {
+                if depth >= MAX_DEPTH {
+                    return Err(String::from("the table is nested too deeply, or holds itself"));
+                }
+                let pairs = t.pairs();
+                if t.len() == pairs.len() {
+                    let mut items: Vec<Data> = Vec::with_capacity(pairs.len());
+                    for item in t.list().iter() {
+                        items.push(self.data_of(item, depth + 1)?);
+                    }
+                    return Ok(Data::List(items));
+                }
+                let mut entries: Vec<(Data, Data)> = Vec::with_capacity(pairs.len());
+                for pair in pairs.iter() {
+                    entries.push((self.data_of(&pair.0, depth + 1)?, self.data_of(&pair.1, depth + 1)?));
+                }
+                let by_key = |a: &(Data, Data), b: &(Data, Data)| -> Ordering { ordering(compare_data(&a.0, &b.0)) };
+                entries.as_mut_slice().sort_by(by_key);
+                Ok(Data::Map(entries))
+            }
+            Value::Function(_) => Err(String::from("a function is not data")),
+            Value::Other(_) => Err(String::from("a coroutine or a userdata is not data")),
+        }
+    }
+
+    /// A `#[reflect]` value as Lua: a struct or a map as a table of its fields, a `Vec`, a
+    /// tuple or an array as a sequence, `None` as nil, a unit variant as its name, and so
+    /// on, as `core::toml` lays values out (its `#[toml(..)]` attributes apply).
+    pub fn to_lua<T>(self, value: &T) -> Result<Value, String> {
+        match toml::to_value_of(reflect::of(value)) {
+            Ok(Some(tree)) => Ok(self.from_toml(&tree)),
+            Ok(None) => Ok(Value::Nil),
+            Err(error) => Err(error.message.clone()),
+        }
+    }
+
+    fn from_toml(self, tree: &toml::Value) -> Value {
+        match tree {
+            toml::Value::String(text) => Value::Str(text.clone()),
+            toml::Value::Integer(n) => Value::Int(*n),
+            toml::Value::Float(f) => Value::Float(*f),
+            toml::Value::Boolean(b) => Value::Bool(*b),
+            toml::Value::Datetime(text) => Value::Str(text.clone()),
+            toml::Value::Array(items) => {
+                let table = self.table();
+                for i in 0..items.len() {
+                    table.set_at(i as i64 + 1, self.from_toml(&items[i]));
+                }
+                Value::Table(table)
+            }
+            toml::Value::Table(fields) => {
+                let table = self.table();
+                for entry in fields.entries().iter() {
+                    table.raw_set(Value::str(entry.key.as_str()), self.from_toml(&entry.value));
+                }
+                Value::Table(table)
+            }
+        }
+    }
+}
+
+/// A `#[reflect]` value read from a Lua value laid out as [Lua::to_lua] lays it out. A
+/// missing field that is an `Option` is `None`, and one with a `#[default]` gets it. A
+/// handle reads as its number. An empty table reads as an empty sequence.
+pub fn from_lua<T>(value: &Value) -> Result<T, String> {
+    let tree = toml_of(value, 0)?;
+    match toml::from_value::<T>(&tree) {
+        Ok(v) => Ok(v),
+        Err(error) => Err(error.message.clone()),
+    }
+}
+
+fn toml_of(value: &Value, depth: usize) -> Result<toml::Value, String> {
+    match value {
+        Value::Bool(b) => Ok(toml::Value::Boolean(*b)),
+        Value::Int(n) => Ok(toml::Value::Integer(*n)),
+        Value::Float(f) => Ok(toml::Value::Float(*f)),
+        Value::Str(text) => Ok(toml::Value::String(text.clone())),
+        Value::Handle(h) => Ok(toml::Value::Integer(h.id as i64)),
+        Value::Table(t) => {
+            if depth >= MAX_DEPTH {
+                return Err(String::from("the table is nested too deeply, or holds itself"));
+            }
+            let pairs = t.pairs();
+            if t.len() == pairs.len() {
+                let mut items: Vec<toml::Value> = Vec::with_capacity(pairs.len());
+                for item in t.list().iter() {
+                    items.push(toml_of(item, depth + 1)?);
+                }
+                return Ok(toml::Value::Array(items));
+            }
+            let mut fields = toml::Table::new();
+            for pair in pairs.iter() {
+                let key = match &pair.0 {
+                    Value::Str(text) => text.clone(),
+                    Value::Int(n) => format("{}", n),
+                    other => return Err(format("a {} key has no place in a value read from Lua", other.type_name())),
+                };
+                fields.insert(key.as_str(), toml_of(&pair.1, depth + 1)?);
+            }
+            Ok(toml::Value::Table(fields))
+        }
+        Value::Nil => Err(String::from("nil has no place in a value read from Lua")),
+        Value::Function(_) => Err(String::from("a function has no place in a value read from Lua")),
+        Value::Other(_) => Err(String::from("a coroutine or a userdata has no place in a value read from Lua")),
+    }
+}
+
+// Keys sort by their kind first (booleans, numbers, strings, handles), then by value.
+fn compare_data(a: &Data, b: &Data) -> i32 {
+    let ra = rank(a);
+    let rb = rank(b);
+    if ra != rb {
+        return if ra < rb { -1 } else { 1 };
+    }
+    match (a, b) {
+        (Data::Bool(x), Data::Bool(y)) => order(*x as i64, *y as i64),
+        (Data::Int(x), Data::Int(y)) => order(*x, *y),
+        (Data::Float(x), Data::Float(y)) => compare_floats(*x, *y),
+        (Data::Int(x), Data::Float(y)) => compare_floats(*x as f64, *y),
+        (Data::Float(x), Data::Int(y)) => compare_floats(*x, *y as f64),
+        (Data::Str(x), Data::Str(y)) => if x.as_str() < y.as_str() { -1 } else if x.as_str() > y.as_str() { 1 } else { 0 },
+        (Data::Handle(kx, x), Data::Handle(ky, y)) => {
+            if kx.as_str() != ky.as_str() {
+                if kx.as_str() < ky.as_str() { -1 } else { 1 }
+            } else {
+                order(*x as i64, *y as i64)
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn compare_floats(a: f64, b: f64) -> i32 {
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+fn rank(value: &Data) -> i32 {
+    match value {
+        Data::Nil => 0,
+        Data::Bool(_) => 1,
+        Data::Int(_) => 2,
+        Data::Float(_) => 2,
+        Data::Str(_) => 3,
+        Data::Handle(_, _) => 4,
+        Data::List(_) => 5,
+        Data::Map(_) => 6,
+    }
+}
+
+fn ordering(c: i32) -> Ordering {
+    if c < 0 {
+        Ordering::Less
+    } else if c > 0 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+fn order(a: i64, b: i64) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}

@@ -3,8 +3,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use ebe_engine::deps::{self, GitRef, Lock, SyncOptions};
+use ebe_engine::deps::{self, GitCache, GitCheckout, GitRef, Lock, Project, SyncOptions};
 use ebe_engine::{Source, Workspace};
+
+use crate::templates::TemplateArgs;
 
 /// Whether `name` can be a package's name: a dependency is imported by it, so it is an
 /// identifier.
@@ -22,15 +24,20 @@ fn valid_program_name(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
-fn write_new(path: &Path, text: &str) -> Result<bool, String> {
-    if path.exists() {
-        return Ok(false);
-    }
+fn write_new(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(true)
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("cannot create {}: {e}", path.display())),
+    }
 }
 
 /// What a new project tells the coding agents that work in it: that Ebe is not Rust, the
@@ -82,7 +89,6 @@ fn check_name(name: &str, lib: bool) -> Result<(), String> {
 /// Make the files of a package called `name` in `root`: a program, or with `lib` a library
 /// with a function and a test of it. Files that are there already are left alone.
 fn scaffold(root: &Path, name: &str, lib: bool) -> Result<(), String> {
-    check_name(name, lib)?;
     write_new(&root.join("ebe.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"))?;
     let ignore = root.join(".gitignore");
     let current = std::fs::read_to_string(&ignore).unwrap_or_default();
@@ -107,12 +113,18 @@ fn scaffold(root: &Path, name: &str, lib: bool) -> Result<(), String> {
 }
 
 /// `ebe new <name> [--lib]`: a package in a new directory.
-pub fn new_project(name: &str, lib: bool) -> Result<(), String> {
+pub fn new_project(name: &str, template: &TemplateArgs, offline: bool, prompt: bool) -> Result<(), String> {
     let root = PathBuf::from(name);
     if root.exists() {
         return Err(format!("`{name}` already exists"));
     }
+    let lib = template.is_lib();
     check_name(name, lib)?;
+    if template.copy_into(&root, name, true, offline, prompt)? {
+        println!("Created project `{name}` from a template.");
+        return Ok(());
+    }
+    std::fs::create_dir(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
     scaffold(&root, name, lib)?;
     let what = if lib { "library" } else { "project" };
     let next = if lib { "ebe test" } else { "ebe run" };
@@ -121,11 +133,12 @@ pub fn new_project(name: &str, lib: bool) -> Result<(), String> {
 }
 
 /// `ebe init [--lib] [--name <name>]`: make the current directory a package.
-pub fn init(lib: bool, name: Option<String>) -> Result<(), String> {
+pub fn init(template: &TemplateArgs, name: Option<String>, offline: bool, prompt: bool) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     if root.join("ebe.toml").exists() {
         return Err("this directory has an `ebe.toml` already".to_string());
     }
+    let lib = template.is_lib();
     let name = match name {
         Some(name) => name,
         None => {
@@ -133,7 +146,10 @@ pub fn init(lib: bool, name: Option<String>) -> Result<(), String> {
             if lib { dir.replace('-', "_") } else { dir }
         }
     };
-    scaffold(&root, &name, lib)?;
+    check_name(&name, lib)?;
+    if !template.copy_into(&root, &name, false, offline, prompt)? {
+        scaffold(&root, &name, lib)?;
+    }
     let what = if lib { "library" } else { "project" };
     println!("Made `{name}` an Ebe {what}.");
     Ok(())
@@ -147,6 +163,8 @@ pub struct AddArgs {
     pub tag: Option<String>,
     pub rev: Option<String>,
     pub dir: Option<String>,
+    /// `source` names one of the packages that come with the compiler.
+    pub vendor: bool,
 }
 
 fn looks_like_git(source: &str) -> bool {
@@ -176,124 +194,146 @@ fn toml_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Write the dependency `name` into the project's manifest, keeping the rest of it as it is.
-fn write_dependency(root: &Path, name: &str, entry: toml_edit::InlineTable, replace: Option<&str>) -> Result<bool, String> {
-    let path = root.join("ebe.toml");
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("invalid {}: {e}", path.display()))?;
+/// Change the source fields in place, keeping feature options and the rest of the manifest.
+fn edit_dependency(doc: &mut toml_edit::DocumentMut, name: &str, source: toml_edit::InlineTable) -> Result<bool, String> {
     if !doc.contains_key("dependencies") {
         doc["dependencies"] = toml_edit::table();
     }
-    let table = doc["dependencies"].as_table_mut().ok_or("`dependencies` in ebe.toml is not a table")?;
-    if let Some(old) = replace {
-        table.remove(old);
-    }
+    let table = doc["dependencies"].as_table_like_mut().ok_or("`dependencies` in ebe.toml is not a table")?;
     let existed = table.contains_key(name);
-    table[name] = toml_edit::value(entry);
-    std::fs::write(&path, doc.to_string()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    if let Some(dependency) = table.get_mut(name).and_then(toml_edit::Item::as_table_like_mut) {
+        for key in ["path", "vendor", "git", "branch", "tag", "rev", "dir"] {
+            if !source.contains_key(key) {
+                dependency.remove(key);
+            }
+        }
+        for (key, value) in source {
+            dependency.insert(&key, toml_edit::Item::Value(value));
+        }
+    } else {
+        table.insert(name, toml_edit::value(source));
+    }
     Ok(existed)
 }
 
-/// `ebe add`: declare a dependency on a package in a directory or a git repository, and
-/// fetch it.
-pub fn add(root: &Path, args: AddArgs, offline: bool, prompt: bool) -> Result<(), String> {
-    let refs = [&args.branch, &args.tag, &args.rev].iter().filter(|r| r.is_some()).count();
-    if refs > 1 {
-        return Err("give one of `--branch`, `--tag` and `--rev`".to_string());
-    }
+/// `ebe add`: resolve a package and all of its Git pins before editing the project.
+pub fn add(root: &Path, args: AddArgs, options: SyncOptions) -> Result<(), String> {
+    let reference = GitRef::select(args.branch.as_deref(), args.tag.as_deref(), args.rev.as_deref())?;
     if let Some(name) = &args.name
         && !valid_name(name)
     {
         return Err(format!("`{name}` cannot name a dependency: use letters, digits and `_`"));
     }
+
+    let _coordination = ebe_daemon::configuration::dependency_lock(root)?;
+    let project = Project::open(root)?;
+    let path = root.join("ebe.toml");
+    let before = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = before.parse().map_err(|e| format!("invalid {}: {e}", path.display()))?;
     let mut entry = toml_edit::InlineTable::new();
-    if looks_like_git(&args.source) {
+    let mut git = GitCache::new(options.offline, options.prompt);
+    let mut selected = None;
+
+    let (name, from) = if args.vendor {
+        let name = args.source.clone();
+        if args.name.as_ref().is_some_and(|n| *n != name) {
+            return Err("a vendor package is imported by its own name".to_string());
+        }
+        let vendor = ebe_engine::vendor::root()?;
+        if !valid_name(&name) || !vendor.dir.join(&name).join("ebe.toml").is_file() {
+            return Err(format!(
+                "there is no vendor package `{name}` in `{}`; there are: {}",
+                vendor.dir.display(),
+                ebe_engine::vendor::packages(&vendor.dir).join(", ")
+            ));
+        }
+        entry.insert("vendor", true.into());
+        (name, format!("the vendor packages ({})", vendor.origin.describe()))
+    } else if looks_like_git(&args.source) {
         entry.insert("git", args.source.clone().into());
-        if let Some(b) = &args.branch {
-            entry.insert("branch", b.clone().into());
-        }
-        if let Some(t) = &args.tag {
-            entry.insert("tag", t.clone().into());
-        }
-        if let Some(r) = &args.rev {
-            entry.insert("rev", r.clone().into());
-        }
-        if let Some(d) = &args.dir {
-            entry.insert("dir", d.clone().into());
-        }
-        // a first guess at the name, from the address, until the package says its own
-        let guess = args.name.clone().unwrap_or_else(|| {
-            let tail = args.dir.as_deref().unwrap_or(&args.source);
-            let last = tail.trim_end_matches('/').rsplit(['/', ':', '\\']).next().unwrap_or("dependency");
-            let last = last.strip_suffix(".git").unwrap_or(last);
-            last.replace('-', "_")
-        });
-        let replaced = write_dependency(root, &guess, entry.clone(), None)?;
-        let options = SyncOptions { offline, locked: false, update: Some(vec![guess.clone()]), prompt };
-        deps::sync(root, &options)?;
-        let lock = Lock::read(root)?;
-        let reference = match (&args.branch, &args.tag, &args.rev) {
-            (Some(b), _, _) => GitRef::Branch(b.clone()),
-            (_, Some(t), _) => GitRef::Tag(t.clone()),
-            (_, _, Some(r)) => GitRef::Rev(r.clone()),
-            _ => GitRef::Default,
-        };
-        let pinned = lock.find(&guess, &args.source, &reference).ok_or("the dependency was not fetched")?.clone();
-        let package = deps::checkout_dir(&args.source, &pinned.commit).join(args.dir.as_deref().unwrap_or(""));
-        let manifest = ebe_engine::read_manifest(&package).map_err(|e| format!("the repository holds no package there: {e}"))?;
-        let mut name = guess.clone();
-        if manifest.package.name != guess {
-            if args.name.is_some() {
-                return Err(format!(
-                    "the package in the repository is called `{}`, and a dependency has to be called as its package is",
-                    manifest.package.name
-                ));
+        for (key, value) in [("branch", &args.branch), ("tag", &args.tag), ("rev", &args.rev), ("dir", &args.dir)] {
+            if let Some(value) = value {
+                entry.insert(key, value.as_str().into());
             }
-            name = manifest.package.name.clone();
-            write_dependency(root, &name, entry, Some(&guess))?;
-            deps::sync(root, &SyncOptions { offline, locked: false, update: Some(vec![name.clone()]), prompt })?;
         }
-        let verb = if replaced { "Updated" } else { "Added" };
-        println!("{verb} `{name}` from {} ({}, commit {})", args.source, reference.key(), &pinned.commit[..12]);
+        let dir = Path::new(args.dir.as_deref().unwrap_or(""));
+        deps::validate_git_dir(dir)?;
+        let lock = if options.locked { Some(Lock::read(root)?) } else { None };
+        let (checkout, name) = select_git_dependency(&mut git, &args, &reference, dir, lock.as_ref())?;
+        let from = format!("{} ({}, commit {})", args.source, reference.key(), &checkout.commit[..12]);
+        selected = Some(checkout);
+        (name, from)
     } else {
-        if refs > 0 {
-            return Err("`--branch`, `--tag` and `--rev` are for a git repository".to_string());
+        if reference != GitRef::Default {
+            return Err("`--branch`, `--tag` and `--rev` are for a git repository; use a git address such as file:// for a local repository".into());
         }
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         let mut dir = cwd.join(&args.source);
         if let Some(d) = &args.dir {
             dir = dir.join(d);
         }
-        let dir = dunce::canonicalize(&dir).map_err(|_| format!("there is no directory `{}`", dir.display()))?;
+        let dir = dunce::canonicalize(&dir).map_err(|_| {
+            let mut message = format!("there is no directory `{}`", dir.display());
+            if args.dir.is_none()
+                && valid_name(&args.source)
+                && let Ok(vendor) = ebe_engine::vendor::root()
+                && vendor.dir.join(&args.source).join("ebe.toml").is_file()
+            {
+                message.push_str(&format!(
+                    "; `{0}` is a vendor package that comes with the compiler: `ebe add {0} --vendor`",
+                    args.source
+                ));
+            }
+            message
+        })?;
         let manifest = ebe_engine::read_manifest(&dir).map_err(|e| format!("no package there: {e}"))?;
-        let name = args.name.clone().unwrap_or_else(|| manifest.package.name.clone());
-        if name != manifest.package.name {
-            return Err(format!(
-                "the package there is called `{}`, and a dependency has to be called as its package is",
-                manifest.package.name
-            ));
-        }
-        if !valid_name(&name) {
-            return Err(format!("the package `{name}` cannot be imported by its name: it is not an identifier"));
-        }
-        let path = relative(&dir, root);
-        entry.insert("path", toml_path(&path).into());
-        let replaced = write_dependency(root, &name, entry, None)?;
-        let verb = if replaced { "Updated" } else { "Added" };
-        println!("{verb} `{name}` from {}", toml_path(&path));
+        let path = toml_path(&relative(&dir, root));
+        entry.insert("path", path.as_str().into());
+        (manifest.package.name, path)
+    };
+    if args.name.as_ref().is_some_and(|requested| *requested != name) {
+        return Err(format!("the selected package is called `{name}`, and a dependency has to be called as its package is"));
     }
+    if !valid_name(&name) || ["core", "src", "examples"].contains(&name.as_str()) {
+        return Err(format!("the package `{name}` cannot be imported as a dependency"));
+    }
+    let replaced = edit_dependency(&mut doc, &name, entry)?;
+    project.edit(&before, &doc.to_string(), &options, selected.as_ref().map(|checkout| (name.as_str(), checkout)), git)?;
+    let verb = if replaced { "Updated" } else { "Added" };
+    println!("{verb} `{name}` from {from}");
     Ok(())
+}
+
+fn select_git_dependency(
+    git: &mut GitCache, args: &AddArgs, reference: &GitRef, dir: &Path, lock: Option<&Lock>,
+) -> Result<(GitCheckout, String), String> {
+    let mut select = |commit: Option<&str>| {
+        let label = args.name.as_ref().map_or_else(|| "git dependency".into(), |name| format!("dependency `{name}`"));
+        let checkout = git.checkout(&label, &args.source, reference, commit)?;
+        let package = deps::repository_dir(&checkout.path, dir)?;
+        let manifest = ebe_engine::read_manifest(&package).map_err(|e| format!("the repository holds no readable package manifest there: {e}"))?;
+        Ok::<_, String>((checkout, manifest.package.name))
+    };
+    let Some(lock) = lock else { return select(None) };
+    let key = reference.key();
+    let mut failure = None;
+    for pin in &lock.packages {
+        if pin.git != args.source || pin.reference != key || args.name.as_ref().is_some_and(|name| *name != pin.name) {
+            continue;
+        }
+        match select(Some(&pin.commit)) {
+            Ok((checkout, name)) if name == pin.name => return Ok((checkout, name)),
+            Err(error) => failure = Some(error),
+            _ => {}
+        }
+    }
+    Err(failure.unwrap_or_else(|| "the selected package is not pinned in ebe.lock, and `--locked` keeps it as it is".into()))
 }
 
 /// `ebe update [names]`: resolve the branches and tags of git dependencies again.
 pub fn update(root: &Path, names: Vec<String>, offline: bool, prompt: bool) -> Result<(), String> {
-    let report = deps::sync(root, &SyncOptions { offline, locked: false, update: Some(names.clone()), prompt })?;
-    let lock = Lock::read(root)?;
-    for name in &names {
-        if !lock.packages.iter().any(|p| &p.name == name) {
-            return Err(format!("there is no git dependency called `{name}`"));
-        }
-    }
+    let _coordination = ebe_daemon::configuration::dependency_lock(root)?;
+    let report = deps::sync(root, &SyncOptions { offline, locked: false, update: Some(names), prompt })?;
     for fetched in &report.fetched {
         eprintln!("Fetched {fetched}");
     }
@@ -308,6 +348,8 @@ pub fn update(root: &Path, names: Vec<String>, offline: bool, prompt: bool) -> R
 
 /// `ebe tree`: the dependencies, as a tree.
 pub fn tree(root: &Path) -> Result<String, String> {
+    let _coordination = ebe_daemon::configuration::dependency_lock(root)?;
+    Project::recover_pending(root)?;
     let ws = Workspace::load(root)?;
     let lock = Lock::read(root)?;
     let mut out = format!("{}\n", ws.manifest.package.name);
@@ -326,6 +368,7 @@ fn branch(ws: &Workspace, lock: &Lock, manifest: &ebe_engine::Manifest, indent: 
         let (mark, more) = if last { ("└── ", "    ") } else { ("├── ", "│   ") };
         let from = match dep.source() {
             Ok(Source::Path(path)) => toml_path(&path),
+            Ok(Source::Vendor) => "(vendor)".to_string(),
             Ok(Source::Git { url, reference, .. }) => match lock.find(name, &url, &reference) {
                 Some(pinned) => format!("{url} ({}, {})", reference.key(), &pinned.commit[..12]),
                 None => format!("{url} ({}, not fetched)", reference.key()),

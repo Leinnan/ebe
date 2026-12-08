@@ -1,0 +1,89 @@
+name: Build release archives
+
+# Builds the release archive of every platform with `cargo xtask dist`: `ebe` with LLVM
+# linked in statically, the vendor packages and the licences, checked and smoke-tested on
+# the machine it was built on. Called by nightly.yml and release.yml; each archive is
+# uploaded as the artifact `ebe-<target>`. The Linux x86-64 leg also builds the website's
+# WebAssembly demos with its `ebe`, as the artifact `site-demos`. See docs/distribution.md.
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: "nightly or stable"
+        type: string
+        required: true
+      ref:
+        description: "The commit to build"
+        type: string
+        required: true
+      llvm_release:
+        description: "The release with the LLVM toolchain archives"
+        type: string
+        default: toolchain-llvm-22.1
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dist:
+    name: Dist (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin, archive: tar.gz }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, archive: tar.gz }
+          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz, demos: true }
+          - { runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, archive: tar.gz }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Build, check and pack
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cargo xtask dist --target ${{ matrix.target }} --channel ${{ inputs.channel }} \
+            --llvm-release ${{ inputs.llvm_release }} --out "$RUNNER_TEMP/dist"
+      # the archive, installed with the install script as a user would, twice
+      - name: Install it
+        shell: bash
+        run: |
+          cargo xtask checksums "$RUNNER_TEMP/dist"
+          cargo xtask test-install "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ebe-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/ebe-${{ matrix.target }}.${{ matrix.archive }}
+          compression-level: 0
+      # the website's demos, built with the `ebe` just staged: the proof that it builds for
+      # the browser
+      - uses: mymindstorm/setup-emsdk@v14
+        if: matrix.demos
+        with:
+          version: 4.0.10
+      - name: Build the website's demos
+        if: matrix.demos
+        shell: bash
+        run: |
+          cargo xtask site-demos --ebe "$RUNNER_TEMP/dist/ebe-${{ matrix.target }}/bin/ebe" --out "$RUNNER_TEMP/demos"
+      - uses: actions/upload-artifact@v4
+        if: matrix.demos
+        with:
+          name: site-demos
+          path: ${{ runner.temp }}/demos/site-demos.tar.gz
+          compression-level: 0

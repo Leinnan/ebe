@@ -1,0 +1,239 @@
+// The bones of a skeleton, as many poses share them.
+
+use core::math3d::{Mat4, Transform};
+use gltf::Document;
+
+/// The bones of a skeleton: each one's name, the bone it hangs from, where it rests relative
+/// to that bone, and its inverse bind matrix, which takes a vertex from the mesh it bends to
+/// the bone's space as the mesh was bound. Poses, clips and masks name bones by their index
+/// here.
+pub struct Skeleton {
+    names: Vec<String>,
+    parents: Vec<i32>,
+    rest: Vec<Transform>,
+    offsets: Vec<Transform>,
+    inverse_bind: Vec<Mat4>,
+    order: Vec<u32>,
+    nodes: Vec<usize>,
+}
+
+impl Skeleton {
+    /// A skeleton with no bones.
+    pub fn empty() -> Skeleton {
+        Skeleton { names: Vec::new(), parents: Vec::new(), rest: Vec::new(), offsets: Vec::new(), inverse_bind: Vec::new(), order: Vec::new(), nodes: Vec::new() }
+    }
+
+    /// A skeleton of bones named `names`, each hanging from the bone `parents` gives (-1 for
+    /// a root) and resting at `rest` relative to it. The mesh is taken to be bound in the
+    /// rest pose: [Skeleton::with_inverse_bind] gives other bind matrices. An error when the
+    /// lists differ in length, a parent is out of range, or the bones hang in a circle.
+    pub fn new(names: Vec<String>, parents: Vec<i32>, rest: Vec<Transform>) -> Result<Skeleton, String> {
+        let n = names.len();
+        if parents.len() != n || rest.len() != n {
+            return Err(format("{} names, {} parents and {} rest transforms", n, parents.len(), rest.len()));
+        }
+        for i in 0..n {
+            let p = parents[i];
+            if p >= n as i32 || p < -1 || p == i as i32 {
+                return Err(format("bone {} (`{}`) hangs from {}, which is not another bone", i, names[i], p));
+            }
+        }
+        let order = match order_of(parents.as_slice()) {
+            Some(order) => order,
+            None => return Err(String::from("the bones hang from each other in a circle")),
+        };
+        let mut offsets: Vec<Transform> = Vec::with_capacity(n);
+        for _ in 0..n {
+            offsets.push(Transform::IDENTITY);
+        }
+        let mut skeleton = Skeleton { names, parents, rest, offsets, inverse_bind: Vec::new(), order, nodes: Vec::new() };
+        let model = skeleton.rest_model();
+        for t in &model {
+            skeleton.inverse_bind.push(t.to_matrix().inverse());
+        }
+        Ok(skeleton)
+    }
+
+    /// The same skeleton with these inverse bind matrices, one a bone. Panics when there are
+    /// not as many as bones.
+    pub fn with_inverse_bind(self, inverse_bind: Vec<Mat4>) -> Skeleton {
+        if inverse_bind.len() != self.names.len() {
+            panic("{} inverse bind matrices for {} bones", inverse_bind.len(), self.names.len());
+        }
+        Skeleton { inverse_bind, ..self }
+    }
+
+    /// The skeleton of skin `skin` of a glTF file: its joints in its order, each hanging
+    /// from the nearest joint above it, named by its node and resting as its node does.
+    /// Nodes between two joints (and above a root joint) count as fixed offsets, so clips
+    /// read from the same file ([Clip::from_gltf]) move the bones as the file does. No bones
+    /// when there is no such skin.
+    pub fn from_gltf(document: &Document, skin: usize) -> Skeleton {
+        if skin >= document.skins.len() {
+            return Skeleton::empty();
+        }
+        let skin = &document.skins[skin];
+        Skeleton::from_gltf_joints(document, skin.joints.as_slice(), skin.inverse_bind.as_slice())
+    }
+
+    /// The node hierarchy of an animation-only glTF that has no skin.
+    pub fn from_gltf_nodes(document: &Document) -> Skeleton {
+        let mut joints = Vec::with_capacity(document.nodes.len());
+        for i in 0..document.nodes.len() {
+            joints.push(i);
+        }
+        Skeleton::from_gltf_joints(document, joints.as_slice(), [].as_slice())
+    }
+
+    fn from_gltf_joints(document: &Document, joints: [usize], binds: [Mat4]) -> Skeleton {
+        let n = joints.len();
+        let mut names: Vec<String> = Vec::with_capacity(n);
+        let mut parents: Vec<i32> = Vec::with_capacity(n);
+        let mut rest: Vec<Transform> = Vec::with_capacity(n);
+        let mut offsets: Vec<Transform> = Vec::with_capacity(n);
+        let mut inverse_bind: Vec<Mat4> = Vec::with_capacity(n);
+        for j in 0..n {
+            let node = joints[j];
+            if node >= document.nodes.len() {
+                return Skeleton::empty();
+            }
+            names.push(document.nodes[node].name.clone());
+            rest.push(document.nodes[node].local);
+            // the nearest joint above, and the fixed nodes on the way to it
+            let mut parent = -1i32;
+            let mut between = Mat4::IDENTITY;
+            let mut up = document.nodes[node].parent;
+            let mut steps = 0;
+            while let Some(p) = up {
+                steps += 1;
+                if steps > document.nodes.len() {
+                    return Skeleton::empty();
+                }
+                if let Some(k) = joints.iter().position(|q| *q == p) {
+                    parent = k as i32;
+                    break;
+                }
+                between = document.nodes[p].local.to_matrix() * between;
+                up = document.nodes[p].parent;
+            }
+            parents.push(parent);
+            offsets.push(Transform::from_matrix(between));
+            inverse_bind.push(if j < binds.len() { binds[j] } else { Mat4::IDENTITY });
+        }
+        let order = match order_of(parents.as_slice()) {
+            Some(order) => order,
+            None => return Skeleton::empty(),
+        };
+        let mut skeleton = Skeleton { names, parents, rest, offsets, inverse_bind, order, nodes: joints.to_vec() };
+        if binds.len() < n {
+            for j in binds.len()..n {
+                skeleton.inverse_bind[j] = document.world(joints[j]).inverse();
+            }
+        }
+        skeleton
+    }
+
+    /// How many bones it has.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether it has no bones.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The name of bone `bone`.
+    pub fn name(&self, bone: usize) -> str {
+        self.names[bone].as_str()
+    }
+
+    /// The bone named `name`.
+    pub fn find(&self, name: str) -> Option<usize> {
+        self.names.iter().position(|n| n.as_str() == name)
+    }
+
+    /// The bone `bone` hangs from; `None` for a root.
+    pub fn parent(&self, bone: usize) -> Option<usize> {
+        let p = self.parents[bone];
+        if p < 0 { None } else { Some(p as usize) }
+    }
+
+    /// Whether `bone` hangs, directly or not, from `ancestor`, or is it.
+    pub fn is_within(&self, bone: usize, ancestor: usize) -> bool {
+        let mut at = Some(bone);
+        while let Some(b) = at {
+            if b == ancestor {
+                return true;
+            }
+            at = self.parent(b);
+        }
+        false
+    }
+
+    /// Where bone `bone` rests relative to its parent.
+    pub fn rest(&self, bone: usize) -> Transform {
+        self.rest[bone]
+    }
+
+    /// The fixed transform between bone `bone`'s parent and the bone's own (identity but for
+    /// nodes between joints in a glTF file).
+    pub fn offset(&self, bone: usize) -> Transform {
+        self.offsets[bone]
+    }
+
+    /// The inverse bind matrix of bone `bone`.
+    pub fn inverse_bind(&self, bone: usize) -> Mat4 {
+        self.inverse_bind[bone]
+    }
+
+    /// The bones, each after the bone it hangs from.
+    pub fn order(&self) -> [u32] {
+        self.order.as_slice()
+    }
+
+    /// The glTF node of bone `bone`, for a skeleton read from a file.
+    pub fn node(&self, bone: usize) -> Option<usize> {
+        if bone < self.nodes.len() { Some(self.nodes[bone]) } else { None }
+    }
+
+    /// Where each bone rests in the model's space.
+    pub fn rest_model(&self) -> Vec<Transform> {
+        let mut model: Vec<Transform> = Vec::with_capacity(self.len());
+        for _ in 0..self.len() {
+            model.push(Transform::IDENTITY);
+        }
+        for i in &self.order {
+            let b = *i as usize;
+            let here = self.offsets[b].mul_transform(self.rest[b]);
+            model[b] = match self.parent(b) {
+                Some(p) => model[p].mul_transform(here),
+                None => here,
+            };
+        }
+        model
+    }
+}
+
+/// The bones in an order where each comes after its parent, or `None` for a circle.
+fn order_of(parents: [i32]) -> Option<Vec<u32>> {
+    let n = parents.len();
+    let mut placed: Vec<bool> = Vec::with_capacity(n);
+    for _ in 0..n {
+        placed.push(false);
+    }
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    while order.len() < n {
+        let before = order.len();
+        for i in 0..n {
+            if !placed[i] && (parents[i] < 0 || placed[parents[i] as usize]) {
+                placed[i] = true;
+                order.push(i as u32);
+            }
+        }
+        if order.len() == before {
+            return None;
+        }
+    }
+    Some(order)
+}

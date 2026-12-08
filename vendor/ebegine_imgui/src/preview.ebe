@@ -1,0 +1,124 @@
+// An offscreen picture in a tool window: an editor's map preview, a material swatch.
+
+use ebegine::gpu::{Filter, Format, Gpu, Texture, TextureDesc, TextureView};
+use imgui;
+
+/// A texture the game draws into and a tool window shows, made again at the size the window
+/// gives it. Each frame: [Preview::resize] to the room in the window, draw into
+/// [Preview::view] (a `sprite::Scene2d`, a 3D view, anything that draws to a target), then
+/// [Preview::show]:
+///
+/// ```ebe no_run
+/// # use core::math3d::{Vec2, Vec4};
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::gpu::{ColorAttachment, Filter, Format, PassDesc};
+/// # use ebegine::sprite::{Scene2d, View2d};
+/// # let mut app = App::new(&AppDesc::new("Tools", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let mut tools = Imgui::new(&app)?;
+/// # let gpu = app.gpu();
+/// # let mut preview = Preview::new(Format::Rgba8Srgb, Filter::Linear);
+/// # let mut scene = Scene2d::new(gpu, Format::Rgba8Srgb, 1)?;
+/// # let view = View2d::fixed_height(Vec2::ZERO, 360.0);
+/// # let time = frame.time as f32;
+/// # let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(preview.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+/// let room = imgui::content_region_avail();
+/// preview.resize(gpu, &mut tools, room.x as u32, room.y as u32);
+/// scene.begin(gpu, preview.width(), preview.height(), view, time);
+/// // ... sprites, then in a pass whose colour target is preview.view():
+/// scene.draw(gpu, &pass);
+/// preview.show(room);
+/// ```
+///
+/// The texture has the format the preview was made with, which is what the pass drawing into
+/// it must target; it is shown as it is sampled, as [Imgui::texture] shows a texture.
+pub struct Preview {
+    format: Format,
+    filter: Filter,
+    target: Option<Texture>,
+    image: Option<Image>,
+}
+
+impl Preview {
+    /// A preview of textures in `format`, read smoothly or texel by texel as `filter` says.
+    /// It has no texture until [Preview::resize].
+    pub fn new(format: Format, filter: Filter) -> Preview {
+        Preview { format, filter, target: None, image: None }
+    }
+
+    /// Make the texture `width` by `height` texels (at least 1 by 1). `true` when it was made
+    /// again, so that what was drawn in it is gone; the same size keeps it.
+    pub fn resize(&mut self, gpu: &Gpu, tools: &mut Imgui, width: u32, height: u32) -> bool {
+        let width = width.max(1);
+        let height = height.max(1);
+        match &self.target {
+            Some(t) => {
+                if t.width() == width && t.height() == height {
+                    return false;
+                }
+            }
+            None => {}
+        }
+        self.release(tools);
+        let target = gpu.texture(&TextureDesc::target(width, height, self.format));
+        self.image = Some(tools.texture(gpu, target.view(), self.filter));
+        self.target = Some(target);
+        true
+    }
+
+    /// Whether it has a texture.
+    pub fn is_ready(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// The texture's width in texels; 0 before [Preview::resize].
+    pub fn width(&self) -> u32 {
+        match &self.target {
+            Some(t) => t.width(),
+            None => 0,
+        }
+    }
+
+    /// The texture's height in texels; 0 before [Preview::resize].
+    pub fn height(&self) -> u32 {
+        match &self.target {
+            Some(t) => t.height(),
+            None => 0,
+        }
+    }
+
+    /// The texture, to draw into or read back. Before [Preview::resize] there is none: it
+    /// panics.
+    pub fn texture(&self) -> &Texture {
+        self.target.as_ref().unwrap()
+    }
+
+    /// The texture's view, to be a pass's colour target.
+    pub fn view(&self) -> &TextureView {
+        self.texture().view()
+    }
+
+    /// The image ImGui knows the texture by, for `imgui::sys` or [image_part].
+    pub fn image(&self) -> Option<Image> {
+        self.image
+    }
+
+    /// A widget that is the texture, `size` of ImGui's units big; an empty space of that size
+    /// before [Preview::resize].
+    pub fn show(&self, size: imgui::Vec2) {
+        match self.image {
+            Some(shown) => image(shown, size),
+            None => imgui::dummy(size),
+        }
+    }
+
+    /// Make ImGui forget the texture and let it go; [Preview::resize] makes another.
+    pub fn release(&mut self, tools: &mut Imgui) {
+        match self.image {
+            Some(image) => tools.forget(image),
+            None => {}
+        }
+        self.image = None;
+        self.target = None;
+    }
+}

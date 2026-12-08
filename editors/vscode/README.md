@@ -1,7 +1,7 @@
 # Ebe for Visual Studio Code
 
-Language support for [Ebe](https://github.com/ebe-lang/ebe). Like the Zed extension in
-`editors/zed`, it starts `ebe lsp`, a thin bridge to the per-workspace Ebe daemon, which does all
+Language support for [Ebe](https://github.com/Leinnan/ebe). Like the Zed extension in
+`editors/zed`, it starts `ebe lsp`, a thin bridge to the selected workspace daemon, which does all
 the real work:
 
 - live diagnostics (syntax, resolution, types, exhaustiveness, moves) for unsaved buffers
@@ -13,7 +13,8 @@ the real work:
 
 It also adds the CLI's commands: **Ebe: Run**, **Build**, **Check** and **Test** (also offered
 as `ebe` tasks, with a problem matcher for the compiler's errors), **Run test** and **Debug**
-lenses above each `#[test]` function (debugging with the CodeLLDB extension), and **Ebe:
+lenses above each `#[test]` function (debugging with the CodeLLDB extension), **Run doc
+test** at each example of a doc comment, **Run example** above an example's `fn main`, and **Ebe:
 Restart Language Server**.
 
 ## Requirements
@@ -44,14 +45,21 @@ per `ebe.toml`. The server starts when you open the first file of that project. 
 by its nearest `ebe.toml`, as the `ebe` CLI would choose, so a folder holding many projects (like
 this repository's `examples/`) works. A file with no `ebe.toml` above it gets highlighting only.
 
+The Ebe status item shows the active target and features. By default the editor follows the
+workspace’s most recent `ebe run`, `ebe build`, or `ebe bundle`. Click the status item or run
+**Ebe: Select LSP Configuration** to pin a configuration or resume following builds.
+The command saves the pin for the VS Code workspace folder. For a loose file outside a
+workspace folder, the choice lasts for the current editor session.
+
 ## Settings
 
 | Setting | Default | |
 |---|---|---|
 | `ebe.path` | `""` | The `ebe` executable. Empty means look it up on `PATH`. |
 | `ebe.trace.server` | `off` | Log LSP traffic to the "Ebe Trace" output channel. |
+| `ebe.lsp.configuration` | `null` | Follow recent builds, or pin an object such as `{"target":"ios-sim","features":["editor"],"noDefaultFeatures":true}`. |
 | `ebe.build.backend` | `""` | `--backend` for Build and Run: `cranelift` or `llvm`. |
-| `ebe.testCodeLens` | `true` | Show **Run test** and **Debug** (with CodeLLDB) above `#[test]` functions. |
+| `ebe.testCodeLens` | `true` | Show **Run test** and **Debug** (with CodeLLDB) above `#[test]` functions, **Run doc test** at doc examples and **Run example** above an example's `fn main`. |
 
 To format on save:
 

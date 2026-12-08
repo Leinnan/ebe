@@ -1,0 +1,664 @@
+// A JSON value of any shape: what JSON-RPC messages and tools' arguments are, before a
+// tool reads them into a type of its own.
+
+use core::char_from;
+use core::json;
+
+/// A JSON value of any shape.
+///
+/// A number written as digits alone is kept whole, so every `i64` and `u64` goes through
+/// exactly: [Json::Int], or [Json::UInt] above the largest `i64`. One with a fraction or an
+/// exponent is a [Json::Number]. [Json::as_f64], [Json::as_i64] and [Json::as_u64] read any
+/// of the three.
+pub enum Json {
+    /// `null`.
+    Null,
+    /// `true` or `false`.
+    Bool(bool),
+    /// A number with a fraction or an exponent, or one made with [Json::num]. A whole one
+    /// below 2^53 is written without a fraction.
+    Number(f64),
+    /// A whole number.
+    Int(i64),
+    /// A whole number above the largest `i64`.
+    UInt(u64),
+    /// A string.
+    Str(String),
+    /// An array, its values in order.
+    Array(Vec<Json>),
+    /// The members in the order they were written or added.
+    Object(Vec<Member>),
+}
+
+/// A member of a JSON object.
+pub struct Member {
+    /// The member's name.
+    pub key: String,
+    /// Its value.
+    pub value: Json,
+}
+
+impl Clone for Member {
+    fn clone(&self) -> Member {
+        Member { key: self.key.clone(), value: self.value.clone() }
+    }
+}
+
+impl Clone for Json {
+    fn clone(&self) -> Json {
+        match self {
+            Json::Null => Json::Null,
+            Json::Bool(b) => Json::Bool(*b),
+            Json::Number(n) => Json::Number(*n),
+            Json::Int(n) => Json::Int(*n),
+            Json::UInt(n) => Json::UInt(*n),
+            Json::Str(s) => Json::Str(s.clone()),
+            Json::Array(items) => {
+                let mut out: Vec<Json> = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(item.clone());
+                }
+                Json::Array(out)
+            }
+            Json::Object(members) => {
+                let mut out: Vec<Member> = Vec::with_capacity(members.len());
+                for m in members.iter() {
+                    out.push(m.clone());
+                }
+                Json::Object(out)
+            }
+        }
+    }
+}
+
+impl Fmt for Json {
+    fn fmt(&self, out: &mut String) {
+        self.write_to(out, None, 0);
+    }
+}
+
+impl Json {
+    /// An object with no members.
+    pub fn object() -> Json {
+        Json::Object(Vec::new())
+    }
+
+    /// An array with no items.
+    pub fn array() -> Json {
+        Json::Array(Vec::new())
+    }
+
+    /// A string.
+    pub fn str(text: str) -> Json {
+        Json::Str(String::from(text))
+    }
+
+    /// A number.
+    pub fn num(value: f64) -> Json {
+        Json::Number(value)
+    }
+
+    /// A whole number, exactly.
+    pub fn int(value: i64) -> Json {
+        Json::Int(value)
+    }
+
+    /// A whole number that is not negative, exactly: an id, a count, a hash.
+    pub fn uint(value: u64) -> Json {
+        if value <= i64::MAX as u64 { Json::Int(value as i64) } else { Json::UInt(value) }
+    }
+
+    /// This object with `key` set to `value`, replacing a member of that name: for building
+    /// objects in one expression. Not an object, it is given back as it was.
+    pub fn with(self, key: str, value: Json) -> Json {
+        let mut out = self;
+        out.set(key, value);
+        out
+    }
+
+    /// This array with `value` at its end. Not an array, it is given back as it was.
+    pub fn push(self, value: Json) -> Json {
+        let mut out = self;
+        if let Json::Array(items) = &mut out {
+            items.push(value);
+        }
+        out
+    }
+
+    /// Sets member `key` of an object to `value`, replacing one of that name.
+    pub fn set(&mut self, key: str, value: Json) {
+        if let Json::Object(members) = self {
+            for m in members.iter_mut() {
+                if m.key.as_str() == key {
+                    m.value = value;
+                    return;
+                }
+            }
+            members.push(Member { key: String::from(key), value });
+        }
+    }
+
+    /// Member `key` of an object; `None` for another kind of value or a missing member.
+    pub fn get(&self, key: str) -> Option<&Json> {
+        if let Json::Object(members) = self {
+            for m in members.iter() {
+                if m.key.as_str() == key {
+                    return Some(&m.value);
+                }
+            }
+        }
+        None
+    }
+
+    /// Item `index` of an array.
+    pub fn at(&self, index: usize) -> Option<&Json> {
+        if let Json::Array(items) = self {
+            if index < items.len() {
+                return Some(&items[index]);
+            }
+        }
+        None
+    }
+
+    /// How many items an array has, or members an object; 0 for anything else.
+    pub fn len(&self) -> usize {
+        match self {
+            Json::Array(items) => items.len(),
+            Json::Object(members) => members.len(),
+            _ => 0,
+        }
+    }
+
+    /// Whether it is `null`.
+    pub fn is_null(&self) -> bool {
+        match self {
+            Json::Null => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is an object.
+    pub fn is_object(&self) -> bool {
+        match self {
+            Json::Object(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The text of a string.
+    pub fn as_str(&self) -> Option<str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// A number; a whole one beyond 2^53 as the nearest `f64`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Number(n) => Some(*n),
+            Json::Int(n) => Some(*n as f64),
+            Json::UInt(n) => Some(*n as f64),
+            _ => None,
+        }
+    }
+
+    /// A whole number that fits an `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Number(n) => {
+                if n.floor() == *n && n.abs() < 9.0e18 { Some(*n as i64) } else { None }
+            }
+            Json::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// A whole number that is not negative: every `u64` that was written as digits comes
+    /// back as it was.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Number(n) => {
+                if n.floor() == *n && *n >= 0.0 && *n < 1.8e19 { Some(*n as u64) } else { None }
+            }
+            Json::Int(n) => if *n >= 0 { Some(*n as u64) } else { None },
+            Json::UInt(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a number of any kind.
+    pub fn is_number(&self) -> bool {
+        match self {
+            Json::Number(_) => true,
+            Json::Int(_) => true,
+            Json::UInt(_) => true,
+            _ => false,
+        }
+    }
+
+    /// A boolean.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The items of an array.
+    pub fn items(&self) -> [Json] {
+        match self {
+            Json::Array(items) => items.as_slice(),
+            _ => [].as_slice(),
+        }
+    }
+
+    /// The members of an object.
+    pub fn members(&self) -> [Member] {
+        match self {
+            Json::Object(members) => members.as_slice(),
+            _ => [].as_slice(),
+        }
+    }
+
+    /// The value written compactly, without spaces.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out, None, 0);
+        out
+    }
+
+    /// The value written with members and items on lines of their own, indented by two.
+    pub fn to_pretty(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out, Some(2), 0);
+        out
+    }
+
+    /// Reads a JSON text, all of it.
+    pub fn parse(text: str) -> Result<Json, String> {
+        let mut reader = Reader { bytes: text.bytes(), at: 0, depth: 0 };
+        reader.space();
+        let value = reader.value()?;
+        reader.space();
+        if reader.at < reader.bytes.len() {
+            return Err(format("more after the value at byte {}", reader.at));
+        }
+        Ok(value)
+    }
+
+    /// The JSON of a value of a `#[reflect]` type, as `core::json` writes it.
+    pub fn from_value<T>(value: &T) -> Result<Json, String> {
+        let text = match json::to_string(value) {
+            Ok(text) => text,
+            Err(e) => return Err(format("{}", e)),
+        };
+        Json::parse(text.as_str())
+    }
+
+    /// Reads the value as a `#[reflect]` type, as `core::json` reads it: members the type has
+    /// no field for are skipped and a missing `Option` field is `None`.
+    pub fn decode<T>(&self) -> Result<T, String> {
+        let text = self.to_text();
+        match json::from_str::<T>(text.as_str()) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(format("{}", e.message)),
+        }
+    }
+
+    fn write_to(&self, out: &mut String, indent: Option<usize>, depth: usize) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Number(n) => write_number(out, *n),
+            Json::Int(n) => format_into(out, "{}", *n),
+            Json::UInt(n) => format_into(out, "{}", *n),
+            Json::Str(s) => write_string(out, s.as_str()),
+            Json::Array(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push_char('[');
+                for i in 0..items.len() {
+                    if i > 0 {
+                        out.push_char(',');
+                    }
+                    line(out, indent, depth + 1);
+                    items[i].write_to(out, indent, depth + 1);
+                }
+                line(out, indent, depth);
+                out.push_char(']');
+            }
+            Json::Object(members) => {
+                if members.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                out.push_char('{');
+                for i in 0..members.len() {
+                    if i > 0 {
+                        out.push_char(',');
+                    }
+                    line(out, indent, depth + 1);
+                    write_string(out, members[i].key.as_str());
+                    out.push_char(':');
+                    if indent.is_some() {
+                        out.push_char(' ');
+                    }
+                    members[i].value.write_to(out, indent, depth + 1);
+                }
+                line(out, indent, depth);
+                out.push_char('}');
+            }
+        }
+    }
+}
+
+fn line(out: &mut String, indent: Option<usize>, depth: usize) {
+    if let Some(width) = indent {
+        out.push_char('\n');
+        for _ in 0..width * depth {
+            out.push_char(' ');
+        }
+    }
+}
+
+fn write_number(out: &mut String, n: f64) {
+    if !n.is_finite() {
+        out.push_str("null");
+    } else if n.floor() == n && n.abs() < 9007199254740992.0 {
+        format_into(out, "{}", n as i64);
+    } else {
+        format_into(out, "{}", n);
+    }
+}
+
+fn write_string(out: &mut String, text: str) {
+    out.push_char('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                let code = c as u32;
+                if code < 0x20 {
+                    format_into(out, "\\u{}", hex4(code));
+                } else {
+                    out.push_char(c);
+                }
+            }
+        }
+    }
+    out.push_char('"');
+}
+
+fn hex4(code: u32) -> String {
+    let digits = "0123456789abcdef".bytes();
+    let mut s = String::new();
+    let mut shift: u32 = 12;
+    loop {
+        s.push_char(digits[((code >> shift) & 15) as usize] as char);
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+    s
+}
+
+/// How deep arrays and objects may nest.
+const MAX_NESTING: usize = 128;
+
+struct Reader {
+    bytes: [u8],
+    at: usize,
+    depth: usize,
+}
+
+impl Reader {
+    fn peek(&self) -> u8 {
+        if self.at < self.bytes.len() { self.bytes[self.at] } else { 0 }
+    }
+
+    fn space(&mut self) {
+        while self.at < self.bytes.len() {
+            let b = self.bytes[self.at];
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn fail<T>(&self, what: str) -> Result<T, String> {
+        Err(format("{} at byte {}", what, self.at))
+    }
+
+    fn word(&mut self, word: str, value: Json) -> Result<Json, String> {
+        let w = word.bytes();
+        if self.at + w.len() > self.bytes.len() {
+            return self.fail("unexpected end");
+        }
+        for i in 0..w.len() {
+            if self.bytes[self.at + i] != w[i] {
+                return self.fail("unexpected character");
+            }
+        }
+        self.at += w.len();
+        Ok(value)
+    }
+
+    fn value(&mut self) -> Result<Json, String> {
+        match self.peek() {
+            0 => self.fail("unexpected end"),
+            110 => self.word("null", Json::Null),
+            116 => self.word("true", Json::Bool(true)),
+            102 => self.word("false", Json::Bool(false)),
+            34 => {
+                let s = self.string()?;
+                Ok(Json::Str(s))
+            }
+            91 => self.array(),
+            123 => self.object(),
+            _ => self.number(),
+        }
+    }
+
+    fn deeper(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return self.fail("nested too deeply");
+        }
+        Ok(())
+    }
+
+    fn array(&mut self) -> Result<Json, String> {
+        self.deeper()?;
+        self.at += 1;
+        let mut items: Vec<Json> = Vec::new();
+        self.space();
+        if self.peek() == 93 {
+            self.at += 1;
+            self.depth -= 1;
+            return Ok(Json::Array(items));
+        }
+        loop {
+            self.space();
+            items.push(self.value()?);
+            self.space();
+            match self.peek() {
+                44 => self.at += 1,
+                93 => {
+                    self.at += 1;
+                    break;
+                }
+                _ => return self.fail("expected `,` or `]`"),
+            }
+        }
+        self.depth -= 1;
+        Ok(Json::Array(items))
+    }
+
+    fn object(&mut self) -> Result<Json, String> {
+        self.deeper()?;
+        self.at += 1;
+        let mut members: Vec<Member> = Vec::new();
+        self.space();
+        if self.peek() == 125 {
+            self.at += 1;
+            self.depth -= 1;
+            return Ok(Json::Object(members));
+        }
+        loop {
+            self.space();
+            if self.peek() != 34 {
+                return self.fail("expected a member's name");
+            }
+            let key = self.string()?;
+            self.space();
+            if self.peek() != 58 {
+                return self.fail("expected `:`");
+            }
+            self.at += 1;
+            self.space();
+            let value = self.value()?;
+            members.push(Member { key, value });
+            self.space();
+            match self.peek() {
+                44 => self.at += 1,
+                125 => {
+                    self.at += 1;
+                    break;
+                }
+                _ => return self.fail("expected `,` or `}`"),
+            }
+        }
+        self.depth -= 1;
+        Ok(Json::Object(members))
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        if self.peek() == 45 {
+            self.at += 1;
+        }
+        let digits_from = self.at;
+        while self.at < self.bytes.len() {
+            let b = self.bytes[self.at];
+            if (b >= 48 && b <= 57) || b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        if self.at == digits_from {
+            return self.fail("unexpected character");
+        }
+        let text = unchecked { str_from_raw(self.bytes.ptr().add(start), self.at - start) };
+        // digits alone are a whole number, kept exactly when an `i64` or a `u64` holds it
+        let mut whole = true;
+        for i in digits_from..self.at {
+            if self.bytes[i] < 48 || self.bytes[i] > 57 {
+                whole = false;
+                break;
+            }
+        }
+        if whole {
+            match text.parse_int() {
+                Ok(n) => return Ok(Json::Int(n)),
+                Err(_) => {}
+            }
+            match text.parse_uint() {
+                Ok(n) => return Ok(Json::UInt(n)),
+                Err(_) => {}
+            }
+        }
+        match text.parse_float() {
+            Ok(n) => Ok(Json::Number(n)),
+            Err(_) => Err(format("bad number `{}` at byte {}", text, start)),
+        }
+    }
+
+    fn hex(&mut self) -> Result<u32, String> {
+        if self.at + 4 > self.bytes.len() {
+            return self.fail("unexpected end in an escape");
+        }
+        let mut v: u32 = 0;
+        for _ in 0..4 {
+            let b = self.bytes[self.at];
+            let d = if b >= 48 && b <= 57 {
+                b - 48
+            } else if b >= 97 && b <= 102 {
+                b - 87
+            } else if b >= 65 && b <= 70 {
+                b - 55
+            } else {
+                return self.fail("bad `\\u` escape");
+            };
+            v = v * 16 + d as u32;
+            self.at += 1;
+        }
+        Ok(v)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.at += 1;
+        let mut out = String::new();
+        let mut run = self.at;
+        loop {
+            if self.at >= self.bytes.len() {
+                return self.fail("unterminated string");
+            }
+            let b = self.bytes[self.at];
+            if b == 34 {
+                out.push_str(unchecked { str_from_raw(self.bytes.ptr().add(run), self.at - run) });
+                self.at += 1;
+                return Ok(out);
+            }
+            if b < 32 {
+                return self.fail("a control character in a string");
+            }
+            if b != 92 {
+                self.at += 1;
+                continue;
+            }
+            out.push_str(unchecked { str_from_raw(self.bytes.ptr().add(run), self.at - run) });
+            self.at += 1;
+            let e = self.peek();
+            self.at += 1;
+            match e {
+                34 => out.push_char('"'),
+                92 => out.push_char('\\'),
+                47 => out.push_char('/'),
+                98 => out.push_char(char_from(8)),
+                102 => out.push_char(char_from(12)),
+                110 => out.push_char('\n'),
+                114 => out.push_char('\r'),
+                116 => out.push_char('\t'),
+                117 => {
+                    let mut code = self.hex()?;
+                    // a pair of surrogates is one character
+                    if code >= 0xD800 && code < 0xDC00 && self.peek() == 92 && self.at + 1 < self.bytes.len() && self.bytes[self.at + 1] == 117 {
+                        self.at += 2;
+                        let low = self.hex()?;
+                        if low >= 0xDC00 && low < 0xE000 {
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                        } else {
+                            code = 0xFFFD;
+                        }
+                    } else if code >= 0xD800 && code < 0xE000 {
+                        code = 0xFFFD;
+                    }
+                    out.push_char(char_from(code));
+                }
+                _ => return self.fail("bad escape"),
+            }
+            run = self.at;
+        }
+    }
+}

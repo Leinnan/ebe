@@ -1,0 +1,235 @@
+//! Player inputs on their way to the server: the client's [InputSender] sends each input
+//! several times over, as datagrams get lost, and the server's [InputQueue] hands it out on
+//! the tick it is for.
+
+/// An input a client sends for each tick: what the buttons and sticks were. It should be
+/// small; it is sent several times over.
+pub trait NetInput: Clone {
+    /// Write the input.
+    fn write(&self, w: &mut Writer);
+    /// Read an input [NetInput::write] wrote.
+    fn read(r: &mut Reader) -> Result<Self, CodecError>;
+}
+
+/// How many ticks of inputs a client keeps, and a server can hold ahead.
+const INPUT_WINDOW: u32 = 256;
+
+/// The client's inputs by tick: the ones to send, and the ones to replay after a correction.
+///
+/// An input sampled on tick `t` is for tick `t + delay`: a delay of a tick or two gives it
+/// time to reach the server before that tick is simulated, at the cost of that much lag
+/// for the player.
+pub struct InputSender<I> {
+    delay: u32,
+    redundancy: u32,
+    // inputs for ticks first..first+inputs.len(), oldest first
+    first: Tick,
+    inputs: Vec<I>,
+}
+
+impl<I: NetInput> InputSender<I> {
+    /// A sender whose inputs are for `delay` ticks after they are sampled, and which sends
+    /// the last `redundancy` of them in every packet (6 rides out a few lost datagrams).
+    pub fn new(delay: u32, redundancy: u32) -> InputSender<I> {
+        InputSender { delay, redundancy: redundancy.clamp(1, 64), first: 0, inputs: Vec::new() }
+    }
+
+    /// The ticks between sampling an input and using it.
+    pub fn delay(&self) -> u32 {
+        self.delay
+    }
+
+    /// Record the input sampled on tick `now`, and say the tick it is for. A tick skipped
+    /// since the last call gets the last input again; going back (after
+    /// [TickSync::jump]) forgets the inputs from there on.
+    pub fn push(&mut self, now: Tick, input: I) -> Tick {
+        let tick = now + self.delay;
+        if self.inputs.is_empty() || tick < self.first {
+            self.first = tick;
+            self.inputs.clear();
+        } else {
+            let end = self.first + self.inputs.len() as u32;
+            if tick < end {
+                self.inputs.truncate((tick - self.first) as usize);
+            } else if tick > end + INPUT_WINDOW {
+                self.first = tick;
+                self.inputs.clear();
+            } else {
+                while self.first + (self.inputs.len() as u32) < tick {
+                    let last = self.inputs[self.inputs.len() - 1].clone();
+                    self.inputs.push(last);
+                }
+            }
+        }
+        self.inputs.push(input);
+        if self.inputs.len() as u32 > INPUT_WINDOW {
+            let drop = self.inputs.len() - INPUT_WINDOW as usize;
+            self.inputs.drain(0..drop);
+            self.first += drop as u32;
+        }
+        tick
+    }
+
+    /// The input for `tick`, if it is still kept: for simulating the tick, and replaying it.
+    pub fn get(&self, tick: Tick) -> Option<I> {
+        if tick < self.first || tick >= self.first + self.inputs.len() as u32 {
+            return None;
+        }
+        Some(self.inputs[(tick - self.first) as usize].clone())
+    }
+
+    /// The tick of the newest input, if there is one.
+    pub fn newest(&self) -> Option<Tick> {
+        if self.inputs.is_empty() { None } else { Some(self.first + self.inputs.len() as u32 - 1) }
+    }
+
+    /// Forget the inputs for ticks before `tick`, once the server has confirmed them.
+    pub fn forget_before(&mut self, tick: Tick) {
+        if tick <= self.first {
+            return;
+        }
+        let drop = ((tick - self.first) as usize).min(self.inputs.len());
+        self.inputs.drain(0..drop);
+        self.first += drop as u32;
+    }
+
+    /// Write the newest inputs for a packet: the newest tick, how many, and the inputs,
+    /// newest first. [InputQueue::read] reads it. Send it unreliably, every tick.
+    pub fn write(&self, w: &mut Writer) {
+        let n = (self.inputs.len() as u32).min(self.redundancy);
+        let newest = match self.newest() {
+            Some(t) => t,
+            None => 0,
+        };
+        w.write_varint(newest as u64);
+        w.write_u8(n as u8);
+        for k in 0..n {
+            self.inputs[self.inputs.len() - 1 - k as usize].write(w);
+        }
+    }
+}
+
+/// The inputs of one client on the server, by tick.
+///
+/// [InputQueue::read] takes in packets from [InputSender::write]; [InputQueue::take] gives
+/// the input for the tick being simulated. When none came in time, the last one is used
+/// again (a held button stays held), and [InputQueue::missed] counts it.
+pub struct InputQueue<I> {
+    slots: Vec<Option<(Tick, I)>>,
+    last: Option<I>,
+    newest: Option<Tick>,
+    taken: Option<Tick>,
+    lead: f64,
+    missed: u32,
+    received: u32,
+}
+
+impl<I: NetInput> InputQueue<I> {
+    /// An empty queue.
+    pub fn new() -> InputQueue<I> {
+        let mut slots = Vec::new();
+        for _ in 0..INPUT_WINDOW {
+            slots.push(None);
+        }
+        InputQueue { slots, last: None, newest: None, taken: None, lead: 0.0, missed: 0, received: 0 }
+    }
+
+    /// Take in a packet from [InputSender::write] that arrived while the server was about
+    /// to simulate `current`. Inputs for ticks already simulated, or too far ahead, are
+    /// passed over.
+    pub fn read(&mut self, r: &mut Reader, current: Tick) -> Result<(), CodecError> {
+        let newest = r.read_varint()?;
+        if newest > 0xffff_ffff {
+            return Err(CodecError::Invalid("tick out of range".to_string()));
+        }
+        let newest = newest as Tick;
+        let n = r.read_u8()? as u32;
+        if n > newest + 1 {
+            return Err(CodecError::Invalid("more inputs than ticks".to_string()));
+        }
+        for k in 0..n {
+            let input = I::read(r)?;
+            self.insert(newest - k, input, current);
+        }
+        if n > 0 {
+            let lead = newest as f64 - current as f64;
+            let fresh = match self.newest {
+                Some(t) => newest >= t,
+                None => true,
+            };
+            if fresh {
+                self.lead = lead;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add one input for `tick`, as [InputQueue::read] does for each it reads.
+    pub fn insert(&mut self, tick: Tick, input: I, current: Tick) {
+        let done = match self.taken {
+            Some(t) => tick <= t,
+            None => false,
+        };
+        if done || tick >= current + INPUT_WINDOW {
+            return;
+        }
+        let slot = (tick % INPUT_WINDOW) as usize;
+        let have = match &self.slots[slot] {
+            Some((t, _)) => *t == tick,
+            None => false,
+        };
+        if !have {
+            self.slots[slot] = Some((tick, input));
+            self.received += 1;
+            self.newest = match self.newest {
+                Some(t) if t >= tick => Some(t),
+                _ => Some(tick),
+            };
+        }
+    }
+
+    /// The input for `tick`, which the server is simulating: the one sent for it, or the
+    /// last one again. `None` until the first input arrives.
+    pub fn take(&mut self, tick: Tick) -> Option<I> {
+        self.taken = Some(tick);
+        let slot = (tick % INPUT_WINDOW) as usize;
+        let found = match &self.slots[slot] {
+            Some((t, input)) if *t == tick => Some(input.clone()),
+            _ => None,
+        };
+        self.slots[slot] = None;
+        match found {
+            Some(input) => {
+                self.last = Some(input.clone());
+                Some(input)
+            }
+            None => {
+                if self.last.is_some() {
+                    self.missed += 1;
+                }
+                self.last.clone()
+            }
+        }
+    }
+
+    /// How many ticks before it was needed the newest input arrived, when it did: less than
+    /// 0 when late. Send it to the client for its [TickSync::report].
+    pub fn lead(&self) -> f64 {
+        self.lead
+    }
+
+    /// The newest tick an input has arrived for.
+    pub fn newest(&self) -> Option<Tick> {
+        self.newest
+    }
+
+    /// How many ticks had no input of their own and used the last one again.
+    pub fn missed(&self) -> u32 {
+        self.missed
+    }
+
+    /// How many inputs arrived, each counted once.
+    pub fn received(&self) -> u32 {
+        self.received
+    }
+}

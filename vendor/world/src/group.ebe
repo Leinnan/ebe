@@ -1,0 +1,209 @@
+// Groups: tables that keep the entities they share first and in step, after EnTT's owning
+// groups, so that a query over them goes row by row with no lookups and can take slices.
+
+/// Component types whose tables keep the entities that have all of them in their first
+/// `len` rows, in the same order in each.
+struct Group {
+    owned: Vec<u64>,
+    columns: Vec<u32>,
+    len: usize,
+}
+
+impl World {
+    /// Keep the tables of the component types of `S` (a tuple, `(Position, Velocity)`) in
+    /// step: the entities that have all of them come first in each table, in the same order.
+    /// Queries whose required components include all of them then visit those rows with no
+    /// lookups, and can read them as slices ([Query::for_each_slice]). Giving and taking the
+    /// components costs a swap in each table more.
+    ///
+    /// A table can be in one group only: a second group naming one of its types panics.
+    /// Declaring the same group again does nothing.
+    ///
+    /// ```
+    /// use world::{Query, Read, World, Write};
+    ///
+    /// struct Spot { x: f32 }
+    /// struct Drift { x: f32 }
+    ///
+    /// let mut world = World::new();
+    /// world.group::<(Spot, Drift)>();
+    /// for i in 0..4 {
+    ///     world.spawn_with((Spot { x: 0.0 }, Drift { x: i as f32 }));
+    /// }
+    /// Query::<(Write<Spot>, Read<Drift>)>::new().for_each_slice(&mut world, |_world, _entities, columns| {
+    ///     let (mut spots, drifts) = columns;
+    ///     let spots = spots.as_mut_slice();
+    ///     for i in 0..spots.len() {
+    ///         spots[i].x += drifts[i].x;
+    ///     }
+    /// });
+    /// ```
+    pub fn group<S: Components>(&mut self) {
+        self.check_structural();
+        let mut columns: Vec<u32> = Vec::new();
+        S::columns(self, &mut columns);
+        let mut owned: Vec<u64> = Vec::new();
+        for column in &columns {
+            owned.push(self.columns[*column as usize].type_id());
+        }
+        for i in 0..columns.len() {
+            for j in 0..i {
+                if columns[i] == columns[j] {
+                    panic("a group names `{}` more than once", self.columns[columns[i] as usize].type_name());
+                }
+            }
+        }
+        for group in &self.groups {
+            if group.owned.len() == owned.len() && owned.iter().all(|id: &u64| -> bool { group.owned.contains(id) }) {
+                return;
+            }
+        }
+        for column in &columns {
+            if self.columns[*column as usize].group() != NO_GROUP {
+                panic("`{}` is in a group already", self.columns[*column as usize].type_name());
+            }
+        }
+        let g = self.groups.len() as u32;
+        for column in &columns {
+            self.columns[*column as usize].set_group(g);
+        }
+        // the smallest table holds every candidate; members move to its front as found
+        let mut smallest = columns[0];
+        for column in &columns {
+            if self.columns[*column as usize].len() < self.columns[smallest as usize].len() {
+                smallest = *column;
+            }
+        }
+        self.groups.push(Group { owned, columns, len: 0 });
+        let rows = self.columns[smallest as usize].len();
+        let mut row = 0usize;
+        while row < rows {
+            let entity = self.columns[smallest as usize].view().entity_at(row);
+            self.enter_group(entity, g);
+            row += 1;
+        }
+    }
+
+    /// How many entities the group of `S` holds; `None` when there is no such group.
+    pub fn group_len<S: Components>(&self) -> Option<usize> {
+        let mut described: Vec<(u64, str)> = Vec::new();
+        S::describe(&mut described);
+        for group in &self.groups {
+            if group.owned.len() == described.len() && described.iter().all(|d: &(u64, str)| -> bool { group.owned.contains(&d._0) }) {
+                return Some(group.len);
+            }
+        }
+        None
+    }
+
+    /// The group with the most types whose types are all among `required`.
+    fn group_for(&self, required: [u64]) -> Option<&Group> {
+        if self.groups.is_empty() {
+            return None;
+        }
+        let mut best: Option<&Group> = None;
+        for group in &self.groups {
+            if group.owned.iter().all(|id: &u64| -> bool { required.contains(id) }) {
+                let better = match best {
+                    Some(b) => group.owned.len() > b.owned.len(),
+                    None => true,
+                };
+                if better {
+                    best = Some(group);
+                }
+            }
+        }
+        best
+    }
+
+    /// Move `entity` into group `g` when it has all of the group's components.
+    fn enter_group(&mut self, entity: Entity, g: u32) {
+        let group = &mut self.groups[g as usize];
+        for column in &group.columns {
+            if !self.columns[*column as usize].contains(entity.index) {
+                return;
+            }
+        }
+        let first = self.columns[group.columns[0] as usize].slot(entity.index) as usize;
+        if first < group.len {
+            return;
+        }
+        let at = group.len;
+        for column in &group.columns {
+            let table = &mut self.columns[*column as usize];
+            let slot = table.slot(entity.index) as usize;
+            table.swap(slot, at);
+        }
+        group.len += 1;
+    }
+
+    /// Move `entity` out of the group that owns `column`, if it is in it: before one of
+    /// the group's components is taken from it.
+    fn leave_group(&mut self, entity: Entity, column: u32) {
+        let g = self.columns[column as usize].group();
+        if g == NO_GROUP {
+            return;
+        }
+        let group = &mut self.groups[g as usize];
+        let slot = self.columns[column as usize].slot(entity.index);
+        if slot == ABSENT || slot as usize >= group.len {
+            return;
+        }
+        let last = group.len - 1;
+        for owned in &group.columns {
+            let table = &mut self.columns[*owned as usize];
+            let at = table.slot(entity.index) as usize;
+            table.swap(at, last);
+        }
+        group.len -= 1;
+    }
+
+    /// Put the `T`s in the order `compare` gives, smallest first, so that queries driven by
+    /// `T`'s table visit them in that order: draw order, or nearby things together. When a
+    /// group owns the table, its rows are sorted and its other tables follow; the rows
+    /// outside the group keep their place.
+    pub fn sort<T>(&mut self, compare: |&T, &T| -> Ordering) {
+        self.check_structural();
+        let column = match self.column_of(type_id::<T>()) {
+            Some(column) => column,
+            None => return,
+        };
+        let table = self.table_at::<T>(column);
+        let g = table.group;
+        let n = if g == NO_GROUP { table.values.len() } else { self.groups[g as usize].len };
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            order.push(i);
+        }
+        let values = table.values.as_ptr();
+        order.as_mut_slice().sort_by(|a: &usize, b: &usize| -> Ordering {
+            compare(unchecked { &*values.add(*a) }, unchecked { &*values.add(*b) })
+        });
+        let mut columns: Vec<u32> = Vec::new();
+        if g == NO_GROUP {
+            columns.push(column);
+        } else {
+            columns.extend_from_slice(self.groups[g as usize].columns.as_slice());
+        }
+        // follow each cycle of the permutation, swapping into place
+        let mut done: Vec<bool> = Vec::new();
+        done.resize(n, false);
+        for i in 0..n {
+            if done[i] {
+                continue;
+            }
+            let mut j = i;
+            loop {
+                done[j] = true;
+                let k = order[j];
+                if k == i {
+                    break;
+                }
+                for c in &columns {
+                    self.columns[*c as usize].swap(j, k);
+                }
+                j = k;
+            }
+        }
+    }
+}

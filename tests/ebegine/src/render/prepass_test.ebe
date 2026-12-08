@@ -1,0 +1,233 @@
+// How the High tier draws a view: depth, normals and motion first, then the colours of
+// what that left in front.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu::{Format, Texture, Tier};
+use ebegine::render;
+use ebegine::render::{Camera, DrawList, FrameGraph, Instance, Lighting, MaterialDesc, Queue, SceneSettings, View, ViewId, Viewport};
+
+/// The first `count` numbers of the texel at `x`, `y` of a 64 by 64 target of half floats.
+fn halves(stage: &Stage, texture: &Texture, x: usize, y: usize, count: usize) -> Vec<f32> {
+    let bytes = stage.gpu.read_texture(texture, 0, 0).unwrap();
+    let texel = bytes.len() / (64 * 64);
+    let mut numbers: Vec<f32> = Vec::new();
+    for channel in 0..count {
+        let at = (y * 64 + x) * texel + channel * 2;
+        numbers.push(render::half_to_f32(bytes[at] as u16 | (bytes[at + 1] as u16) << 8));
+    }
+    numbers
+}
+
+fn nearly(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.004
+}
+
+/// How far the texel at `x`, `y` moved since the frame before, in parts of the target.
+fn moved(stage: &Stage, motion: &Texture, x: usize, y: usize) -> (f32, f32) {
+    let numbers = halves(stage, motion, x, y, 2);
+    (numbers[0], numbers[1])
+}
+
+fn moved_by(stage: &Stage, motion: &Texture, x: usize, y: usize, by: (f32, f32)) -> bool {
+    let found = moved(stage, motion, x, y);
+    nearly(found.0, by.0) && nearly(found.1, by.1)
+}
+
+#[test]
+fn a_view_is_drawn_after_a_prepass_where_the_tier_has_one() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, red, green) = (plate(&stage, 1.0), red(&stage), green(&stage));
+    let mut list = DrawList::new();
+    // a green plate half behind a red one, drawn before it and again after
+    list.draw(&plate, &green, Mat4::from_translation(Vec3::new(0.5, 0.5, -1.0)));
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    list.draw(&plate, &green, Mat4::from_translation(Vec3::new(0.5, -0.5, -1.0)));
+    let mut graph = FrameGraph::new();
+    let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, 1);
+    assert_eq(graph.passes().len(), 2);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str()), ("scene prepass", "scene"));
+    assert(graph.has("scene normal") && graph.has("scene motion") && graph.has("scene depth"));
+    // nearer is greater in its depth, which shaders can read
+    assert(scene.reversed);
+    assert_eq(scene.depth.format(), Format::Depth32);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq((at(texels.as_slice(), 44, 20), at(texels.as_slice(), 44, 44)), ((255, 0, 0), (255, 0, 0)));
+    assert_eq((at(texels.as_slice(), 56, 20), at(texels.as_slice(), 56, 44)), ((0, 255, 0), (0, 255, 0)));
+    assert_eq(at(texels.as_slice(), 4, 32), (0, 0, 0));
+    // the plates face the camera, and nothing is behind them
+    let normal = match &scene.normal {
+        Some(normal) => normal.clone(),
+        None => panic("no normals"),
+    };
+    let facing = halves(&stage, &normal, 32, 32, 4);
+    assert(nearly(facing[0], 0.0) && nearly(facing[1], 0.0) && nearly(facing[2], 1.0) && facing[3] > 0.0);
+    let empty = halves(&stage, &normal, 4, 32, 4);
+    assert(nearly(empty[0], 0.0) && nearly(empty[2], 0.0) && nearly(empty[3], 0.0));
+    // nothing moved: there was no frame before
+    let motion = match &scene.motion {
+        Some(motion) => motion.clone(),
+        None => panic("no motion"),
+    };
+    assert(moved_by(&stage, &motion, 32, 32, (0.0, 0.0)));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_prepass_draws_the_picture_a_view_without_one_has() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = plate(&stage, 1.0);
+    let (red, green) = (red(&stage), green(&stage));
+    let glass = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 0.5)).with_queue(Queue::Transparent));
+    let over = stage.renderer.material(&stage.gpu, &MaterialDesc { depth_test: false, ..plain(&stage, Vec4::new(1.0, 1.0, 0.0, 1.0)) });
+    let mut list = DrawList::new();
+    list.draw(&plate, &green, Mat4::from_translation(Vec3::new(0.5, 0.5, -1.0)));
+    list.draw(&plate, &red, Mat4::from_rotation_z(0.3));
+    // glass in front of both and behind the red one
+    list.draw(&plate, &glass, Mat4::from_translation(Vec3::new(-0.25, 0.25, 1.0)));
+    list.draw(&plate, &glass, Mat4::from_translation(Vec3::new(0.25, -0.5, -0.5)));
+    // and something that ignores depth, behind everything
+    list.draw(&plate, &over, Mat4::from_translation(Vec3::new(-0.75, -0.75, -3.0)) * Mat4::from_scale(Vec3::new(0.4, 0.4, 1.0)));
+    let mut pictures: Vec<Vec<u8>> = Vec::new();
+    for prepass in [true, false] {
+        let mut graph = FrameGraph::new();
+        graph.begin();
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("frame");
+        let settings = SceneSettings { sky: false, prepass, ..SceneSettings::new().with_format(Format::Rgba8) };
+        let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, &settings);
+        stage.gpu.submit(encoder);
+        assert_eq(scene.normal.is_some(), prepass && stage.gpu.tier().at_least(Tier::High));
+        pictures.push(stage.gpu.read_texture(&scene.color, 0, 0).unwrap());
+    }
+    let (with, without) = (pictures[0].as_slice(), pictures[1].as_slice());
+    let mut different = 0;
+    for i in 0..with.len() {
+        let d = with[i] as i32 - without[i] as i32;
+        if d > 1 || d < -1 {
+            different += 1;
+        }
+    }
+    assert_eq(different, 0);
+    // and it is a picture: red in the middle, the yellow square over what is nearer
+    assert_eq(at(with, 32, 40), (255, 0, 0));
+    assert_eq(at(with, 8, 56), (255, 255, 0));
+    assert(clean(&mut stage));
+}
+
+/// One frame of the plates of the motion test: the one with a key at `keyed`, the one
+/// without at `plain`.
+fn plates_at(stage: &mut Stage, graph: &mut FrameGraph, view: &View, keyed: Vec3, plain: Vec3) -> Texture {
+    let (plate, red) = (plate(stage, 0.5), red(stage));
+    let mut list = DrawList::new();
+    list.draw_instance(&plate, &red, Instance::at(plain));
+    list.draw_instance(&plate, &red, Instance::at(keyed).with_key(7));
+    let scene = frame_of(stage, graph, ViewId::MAIN, view, &Lighting::new(), &list, 1);
+    match &scene.motion {
+        Some(motion) => motion.clone(),
+        None => panic("no motion"),
+    }
+}
+
+#[test]
+fn what_has_a_key_is_known_to_have_moved() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut graph = FrameGraph::new();
+    let (up, down) = (Vec3::new(-0.5, 0.5, 0.0), Vec3::new(-0.5, -0.5, 0.0));
+    let step = Vec3::new(0.25, 0.0, 0.0);
+    // the first frame: nothing is known to have moved
+    let motion = plates_at(&mut stage, &mut graph, &front(), up, down);
+    assert(moved_by(&stage, &motion, 16, 16, (0.0, 0.0)) && moved_by(&stage, &motion, 16, 48, (0.0, 0.0)));
+    // both a quarter of a unit to the right, an eighth of the picture: the one with a key
+    // is known to have come from where it was, the other is taken to be new
+    let motion = plates_at(&mut stage, &mut graph, &front(), up + step, down + step);
+    assert(moved_by(&stage, &motion, 24, 16, (0.125, 0.0)));
+    assert(moved_by(&stage, &motion, 24, 48, (0.0, 0.0)));
+    assert(moved_by(&stage, &motion, 56, 16, (0.0, 0.0)));
+    // staying
+    let motion = plates_at(&mut stage, &mut graph, &front(), up + step, down + step);
+    assert(moved_by(&stage, &motion, 24, 16, (0.0, 0.0)));
+    // up: towards the top of the picture, where its second number is less
+    let motion = plates_at(&mut stage, &mut graph, &front(), up + step + Vec3::new(0.0, 0.25, 0.0), down + step);
+    assert(moved_by(&stage, &motion, 24, 10, (0.0, -0.125)));
+    // the camera a quarter of a unit to the right: everything is further left than it was
+    let aside = Camera::orthographic(2.0).looking_at(Vec3::new(0.25, 0.0, 5.0), Vec3::new(0.25, 0.0, 0.0), Vec3::Y).seen_in(Viewport::new(64, 64));
+    let motion = plates_at(&mut stage, &mut graph, &aside, up + step + Vec3::new(0.0, 0.25, 0.0), down + step);
+    assert(moved_by(&stage, &motion, 16, 10, (-0.125, 0.0)));
+    assert(moved_by(&stage, &motion, 16, 48, (-0.125, 0.0)));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_draws_of_a_thing_with_a_key_are_known_by_their_order() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (bar, plate, red) = (bar(&stage), plate(&stage, 0.4), red(&stage));
+    let mut graph = FrameGraph::new();
+    let mut last: Option<Texture> = None;
+    for frame in 0..2 {
+        let push = 0.25 * frame as f32;
+        let mut list = DrawList::new();
+        // other things come and go before it in the list
+        for _ in 0..frame {
+            list.draw(&plate, &red, Mat4::from_translation(Vec3::new(-0.75, -0.75, 0.0)));
+        }
+        // a thing of two draws: a bar that bends, and a plate that goes with its top
+        list.key(40);
+        let skin = list.skin(pushed(push).as_slice());
+        list.draw_skinned(&bar, &red, Mat4::IDENTITY, skin);
+        list.draw(&plate, &red, Mat4::from_translation(Vec3::new(0.7 + push, 0.7, 0.0)));
+        list.key(0);
+        list.draw(&plate, &red, Mat4::from_translation(Vec3::new(-0.75 + push, 0.75, 0.0)));
+        let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, 1);
+        last = scene.motion.clone();
+    }
+    let motion = last.unwrap();
+    // the top of the bar went an eighth of the picture to the right with its bone, the
+    // bottom stayed
+    assert(moved(&stage, &motion, 36, 9).0 > 0.11);
+    assert(moved_by(&stage, &motion, 32, 50, (0.0, 0.0)));
+    // the plate drawn with it too; the one drawn after the key was put down is new
+    assert(moved_by(&stage, &motion, 62, 10, (0.125, 0.0)));
+    assert(moved_by(&stage, &motion, 16, 8, (0.0, 0.0)));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn far_things_keep_their_order_where_depth_is_a_float_from_the_far_end() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (plate, red, green) = (plate(&stage, 400.0), red(&stage), green(&stage));
+    // nine hundred units away and four thousandths of a unit apart, the near plane a tenth
+    // of a unit from the eye: depth that runs from 0 at the near plane cannot tell them
+    // apart there
+    let camera = Camera::perspective(0.8).with_range(0.1, 1000.0).looking_at(Vec3::new(0.0, 0.0, 900.0), Vec3::ZERO, Vec3::Y);
+    let view = camera.seen_in(Viewport::new(64, 64));
+    let mut graph = FrameGraph::new();
+    for order in 0..2 {
+        let mut list = DrawList::new();
+        if order == 0 {
+            list.draw(&plate, &green, Mat4::from_translation(Vec3::new(0.0, 0.0, -0.004)));
+            list.draw(&plate, &red, Mat4::IDENTITY);
+        } else {
+            list.draw(&plate, &red, Mat4::IDENTITY);
+            list.draw(&plate, &green, Mat4::from_translation(Vec3::new(0.0, 0.0, -0.004)));
+        }
+        let scene = frame_of(&mut stage, &mut graph, ViewId::MAIN, &view, &Lighting::new(), &list, 1);
+        let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+        for place in [(32usize, 32usize), (20, 44), (45, 18)] {
+            assert_eq(at(texels.as_slice(), place.0, place.1), (255, 0, 0));
+        }
+    }
+    assert(clean(&mut stage));
+}

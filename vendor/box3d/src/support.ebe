@@ -3,10 +3,10 @@
 //!
 //! Box3D copies the names it is given (bodies', shapes'), so the wrappers copy their `str`
 //! arguments into one buffer per thread that only grows; the pointers stay valid until the
-//! next wrapper call on the thread.
+//! next wrapper call on the thread. The buffer is freed when its thread ends.
 
 use core::Cell;
-use core::{alloc, grow};
+use core::{alloc, dealloc, grow};
 use box3d::sys;
 
 extern "C" {
@@ -17,6 +17,17 @@ extern "C" {
 struct Scratch {
     ptr: Cell<*u8>,
     cap: Cell<usize>,
+}
+
+// A thread's buffer goes with its thread-local values when the thread ends.
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        unchecked {
+            dealloc(self.ptr.get());
+        }
+        self.ptr.set(null::<u8>());
+        self.cap.set(0);
+    }
 }
 
 #[thread_local]

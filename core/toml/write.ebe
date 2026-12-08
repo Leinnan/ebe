@@ -1,0 +1,408 @@
+// Writing a [Table] as TOML text.
+
+use core::{fmt_float, fmt_float32};
+
+/// How written TOML is laid out.
+///
+/// Plain keys come first, then each table under a `[header]` and each array of tables under
+/// `[[headers]]`. Inside those, a table is written inline (`stats = { hp = 10 }`) and an array of
+/// tables as one inline table to a line, while each fits in `width` characters and holds no
+/// text of several lines. An array is written on one line while it fits, one element to a line
+/// otherwise.
+pub struct Style {
+    /// The longest an array or an inline table may be on one line.
+    pub width: usize,
+    /// Keys whose arrays are always written one element to a line.
+    pub stacked: Vec<String>,
+    /// Keys of the document's own table whose arrays of tables are written inline, one table
+    /// to a line, rather than under `[[headers]]`.
+    pub inline_arrays: Vec<String>,
+}
+
+impl Style {
+    /// Lines of up to 96 characters, nothing stacked or inline by name.
+    pub fn new() -> Style {
+        Style { width: 96, stacked: Vec::new(), inline_arrays: Vec::new() }
+    }
+
+    /// The same, with lines of up to `width` characters.
+    pub fn with_width(mut self, width: usize) -> Style {
+        self.width = width;
+        self
+    }
+
+    /// The same, with arrays under `key` always one element to a line.
+    pub fn stack(mut self, key: str) -> Style {
+        self.stacked.push(String::from(key));
+        self
+    }
+
+    /// The same, with the array of tables under the document's `key` written inline.
+    pub fn inline(mut self, key: str) -> Style {
+        self.inline_arrays.push(String::from(key));
+        self
+    }
+
+    fn is_stacked(&self, key: str) -> bool {
+        self.stacked.iter().any(|k| k.as_str() == key)
+    }
+
+    fn is_inline(&self, key: str) -> bool {
+        self.inline_arrays.iter().any(|k| k.as_str() == key)
+    }
+}
+
+/// The table as a TOML document laid out by `style`.
+///
+/// ```
+/// use core::toml;
+/// use core::toml::{Style, Table, Value};
+///
+/// let mut doc = Table::new();
+/// doc.insert("title", Value::String(String::from("Zacisze")));
+/// assert(toml::write_table(&doc, &Style::new()).as_str() == "title = \"Zacisze\"\n");
+/// ```
+pub fn write_table(table: &Table, style: &Style) -> String {
+    let mut out = String::new();
+    let path: Vec<String> = Vec::new();
+    write_section(table, path.as_slice(), 0, style, &mut out);
+    out
+}
+
+/// Whether `value`, under `key` at `depth` (0 for the document's own table), goes under a
+/// header of its own.
+fn is_section(key: str, value: &Value, depth: usize, style: &Style) -> bool {
+    match value {
+        Value::Table(table) => depth == 0 || !fits_inline(table, style),
+        Value::Array(items) => {
+            if !all_tables(items) {
+                return false;
+            }
+            if depth == 0 && !style.is_inline(key) {
+                return true;
+            }
+            for item in items.iter() {
+                match item {
+                    Value::Table(t) => {
+                        if !fits_inline(t, style) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether `items` is a non-empty array of tables only.
+fn all_tables(items: &Vec<Value>) -> bool {
+    if items.len() == 0 {
+        return false;
+    }
+    for item in items.iter() {
+        match item {
+            Value::Table(_) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn fits_inline(table: &Table, style: &Style) -> bool {
+    if table.entries().iter().any(|e| holds_lines(&e.value)) {
+        return false;
+    }
+    let mut text = String::new();
+    write_inline_table(table, &mut text);
+    text.len() <= style.width
+}
+
+/// Whether the value holds a string of several lines.
+fn holds_lines(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.as_str().contains("\n"),
+        Value::Array(items) => items.iter().any(|v| holds_lines(v)),
+        Value::Table(table) => table.entries().iter().any(|e| holds_lines(&e.value)),
+        _ => false,
+    }
+}
+
+fn write_section(table: &Table, path: [String], depth: usize, style: &Style, out: &mut String) {
+    for e in table.entries().iter() {
+        if is_section(e.key.as_str(), &e.value, depth, style) {
+            continue;
+        }
+        write_key(e.key.as_str(), out);
+        out.push_str(" = ");
+        write_value(e.key.as_str(), &e.value, style, out);
+        out.push_byte(b'\n');
+    }
+    for e in table.entries().iter() {
+        if !is_section(e.key.as_str(), &e.value, depth, style) {
+            continue;
+        }
+        let mut inner: Vec<String> = Vec::with_capacity(path.len() + 1);
+        for p in path.iter() {
+            inner.push(p.clone());
+        }
+        inner.push(e.key.clone());
+        match &e.value {
+            Value::Table(t) => {
+                if out.len() > 0 {
+                    out.push_byte(b'\n');
+                }
+                out.push_byte(b'[');
+                write_path(inner.as_slice(), out);
+                out.push_str("]\n");
+                write_section(t, inner.as_slice(), depth + 1, style, out);
+            }
+            Value::Array(items) => {
+                for item in items.iter() {
+                    match item {
+                        Value::Table(t) => {
+                            if out.len() > 0 {
+                                out.push_byte(b'\n');
+                            }
+                            out.push_str("[[");
+                            write_path(inner.as_slice(), out);
+                            out.push_str("]]\n");
+                            write_section(t, inner.as_slice(), depth + 1, style, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn write_path(path: [String], out: &mut String) {
+    let mut i = 0;
+    while i < path.len() {
+        if i > 0 {
+            out.push_byte(b'.');
+        }
+        write_key(path[i].as_str(), out);
+        i += 1;
+    }
+}
+
+fn write_key(key: str, out: &mut String) {
+    let bytes = key.bytes();
+    let mut bare = bytes.len() > 0;
+    for b in bytes {
+        if !is_bare(b) {
+            bare = false;
+        }
+    }
+    if bare {
+        out.push_str(key);
+    } else {
+        write_basic(key, out);
+    }
+}
+
+/// A value after `key = `: arrays one element to a line when they do not fit, text of
+/// several lines between triple quotes.
+fn write_value(key: str, value: &Value, style: &Style, out: &mut String) {
+    match value {
+        Value::String(s) => {
+            if s.as_str().contains("\n") {
+                write_multiline(s.as_str(), out);
+            } else {
+                write_basic(s.as_str(), out);
+            }
+        }
+        Value::Array(items) => {
+            if items.len() == 0 {
+                out.push_str("[]");
+                return;
+            }
+            let mut one = String::new();
+            write_inline(value, &mut one);
+            if !style.is_stacked(key) && one.len() <= style.width && !holds_lines(value) {
+                out.push_str(one.as_str());
+                return;
+            }
+            out.push_str("[\n");
+            for item in items.iter() {
+                out.push_str("    ");
+                write_inline(item, out);
+                out.push_str(",\n");
+            }
+            out.push_byte(b']');
+        }
+        _ => write_inline(value, out),
+    }
+}
+
+/// A value on one line, as inside an array or an inline table.
+fn write_inline(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => write_basic(s.as_str(), out),
+        Value::Integer(n) => format_into(out, "{}", *n),
+        Value::Float(n) => write_float(*n, out),
+        Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Datetime(s) => out.push_str(s.as_str()),
+        Value::Array(items) => {
+            out.push_byte(b'[');
+            let mut i = 0;
+            while i < items.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_inline(&items[i], out);
+                i += 1;
+            }
+            out.push_byte(b']');
+        }
+        Value::Table(table) => write_inline_table(table, out),
+    }
+}
+
+fn write_inline_table(table: &Table, out: &mut String) {
+    if table.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push_str("{ ");
+    let mut first = true;
+    for e in table.entries().iter() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_key(e.key.as_str(), out);
+        out.push_str(" = ");
+        write_inline(&e.value, out);
+    }
+    out.push_str(" }");
+}
+
+/// A float that reads back as the same number, always with a point or an exponent.
+fn write_float(n: f64, out: &mut String) {
+    if n != n {
+        out.push_str("nan");
+        return;
+    }
+    if n - n != 0.0 {
+        out.push_str(if n > 0.0 { "inf" } else { "-inf" });
+        return;
+    }
+    let start = out.len();
+    fmt_float(out, n);
+    finish_float(out, start);
+}
+
+/// A float that has the value of an `f32`, as short as the `f32` allows: `0.155`, not the
+/// `0.15500000119` its `f64` would print.
+fn float32_value(n: f32) -> f64 {
+    let mut text = String::new();
+    fmt_float32(&mut text, n);
+    match text.as_str().parse_float() {
+        Ok(v) => v,
+        Err(_) => n as f64,
+    }
+}
+
+/// Give a number written from `start` on a decimal point if it has neither point nor exponent.
+fn finish_float(out: &mut String, start: usize) {
+    let bytes = out.as_str().bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' || b == b'e' || b == b'E' || b == b'i' || b == b'n' {
+            return;
+        }
+        i += 1;
+    }
+    out.push_str(".0");
+}
+
+fn write_basic(text: str, out: &mut String) {
+    out.push_byte(b'"');
+    let mut start = 0;
+    let bytes = text.bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 32 && b != b'"' && b != b'\\' && b != 127 {
+            i += 1;
+            continue;
+        }
+        out.push_str(text.slice(start, i));
+        start = i + 1;
+        push_escape(b, out);
+        i += 1;
+    }
+    out.push_str(text.slice(start, bytes.len()));
+    out.push_byte(b'"');
+}
+
+fn push_escape(b: u8, out: &mut String) {
+    if b == b'"' {
+        out.push_str("\\\"");
+    } else if b == b'\\' {
+        out.push_str("\\\\");
+    } else if b == b'\n' {
+        out.push_str("\\n");
+    } else if b == b'\t' {
+        out.push_str("\\t");
+    } else if b == b'\r' {
+        out.push_str("\\r");
+    } else {
+        let digits = "0123456789ABCDEF".bytes();
+        out.push_str("\\u00");
+        out.push_byte(digits[(b >> 4) as usize]);
+        out.push_byte(digits[(b & 15) as usize]);
+    }
+}
+
+/// Text of several lines: between `'''` as it is when it can be, else between `"""` with
+/// escapes.
+fn write_multiline(text: str, out: &mut String) {
+    let bytes = text.bytes();
+    let mut literal = !text.contains("'''") && !(bytes.len() > 0 && bytes[bytes.len() - 1] == b'\'');
+    for b in bytes {
+        if (b < 32 && b != b'\n' && b != b'\t') || b == 127 {
+            literal = false;
+        }
+    }
+    if literal {
+        out.push_str("'''\n");
+        out.push_str(text);
+        out.push_str("'''");
+        return;
+    }
+    out.push_str("\"\"\"\n");
+    let mut quotes = 0;
+    for b in bytes {
+        if b == b'"' {
+            quotes += 1;
+            if quotes == 3 {
+                // three quotes in a row would end the string
+                out.push_str("\\\"");
+                quotes = 0;
+                continue;
+            }
+            out.push_byte(b);
+            continue;
+        }
+        quotes = 0;
+        if b == b'\n' || b == b'\t' || (b >= 32 && b != b'\\' && b != 127) {
+            out.push_byte(b);
+        } else {
+            push_escape(b, out);
+        }
+    }
+    if bytes.len() > 0 && bytes[bytes.len() - 1] == b'"' {
+        // a quote right before the closing ones
+        out.truncate(out.len() - 1);
+        out.push_str("\\\"");
+    }
+    out.push_str("\"\"\"");
+}

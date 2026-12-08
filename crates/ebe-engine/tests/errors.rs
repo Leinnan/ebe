@@ -108,6 +108,119 @@ fn main() {
 }
 
 #[test]
+fn must_use_and_inline() {
+    let out = errors(
+        r#"
+#[must_use("it is the new length")]
+fn grow(n: i32) -> i32 { n + 1 }
+
+#[must_use]
+struct Token { id: i32 }
+
+fn token() -> Token { Token { id: 1 } }
+
+#[must_use]
+fn nothing() {}
+
+#[inline]
+fn small() -> i32 { 1 }
+
+#[inline(never)]
+fn cold() -> i32 { 2 }
+
+#[inline(always)]
+fn wrong() {}
+
+#[must_use]
+const LIMIT: i32 = 3;
+
+fn main() {
+    grow(1);
+    token();
+    nothing();
+    let _ = grow(2);
+    let _t = token();
+    small();
+    cold();
+}
+"#,
+    );
+    assert_contains(&out, ":26: Warning: unused result of `grow`: it is the new length");
+    assert_contains(&out, ":27: Warning: unused `Token`");
+    assert_contains(&out, ":19: Error: `#[inline]` takes nothing, or `never`");
+    assert_contains(&out, ":22: Error: `#[must_use]` is only allowed on functions, structs and enums");
+    for line in [":28:", ":29:", ":30:", ":31:", ":32:"] {
+        assert!(!out.contains(&format!("{line} Warning")), "{line} should not warn:\n{out}");
+    }
+}
+
+#[test]
+fn optimize_takes_a_level() {
+    let out = errors(
+        r#"
+#[optimize(speed)]
+fn hot() -> i32 { 1 }
+
+#[optimize(fast)]
+fn wrong() {}
+
+#[inline]
+#[optimize(none)]
+fn both() {}
+
+#[optimize(size)]
+struct Thing { a: i32 }
+
+fn main() {
+    hot();
+}
+"#,
+    );
+    assert_contains(&out, ":5: Error: `#[optimize]` takes `speed`, `size` or `none`");
+    assert_contains(&out, ":9: Error: a function with `#[optimize(none)]` is never inlined: leave out `#[inline]`");
+    assert_contains(&out, ":12: Error: `#[optimize]` is only allowed on functions outside `extern` blocks");
+    assert!(!out.contains(":2:"), "{out}");
+}
+
+#[test]
+fn deprecated_items_warn_where_used() {
+    let out = common::diagnostics(
+        r#"
+#[deprecated("use `area` instead")]
+fn size(w: i32, h: i32) -> i32 { w * h }
+
+fn area(w: i32, h: i32) -> i32 { w * h }
+
+#[deprecated]
+struct Old { v: i32 }
+
+impl Old {
+    fn make() -> Old { Old { v: size(1, 1) } }
+}
+
+#[deprecated]
+const LIMIT: i32 = 3;
+
+#[deprecated("gone soon")]
+fn older() -> i32 { size(2, 2) }
+
+fn main() {
+    let a = size(2, 3);
+    let o = Old { v: a };
+    let b = LIMIT + area(1, 2) + o.v + older();
+    println("{}", b);
+}
+"#,
+    );
+    assert_contains(&out, ":21: Warning: `size` is deprecated: use `area` instead");
+    assert_contains(&out, ":22: Warning: `Old` is deprecated");
+    assert_contains(&out, ":23: Warning: `LIMIT` is deprecated");
+    assert_contains(&out, ":23: Warning: `older` is deprecated: gone soon");
+    // inside deprecated code, and in the methods of a deprecated type, nothing is said
+    assert!(!out.contains(":11:") && !out.contains(":18:"), "{out}");
+}
+
+#[test]
 fn unchecked_and_copy_rules() {
     let out = errors(
         r#"

@@ -1,0 +1,65 @@
+// KTX2 files made by vendor/texenc, read back by vendor/basisu's reader and put on the GPU
+// by ebegine, so the files are what the engine reads; and the two copies of Basis
+// Universal (texenc's encoder, basisu's transcoder) in one program.
+
+use basisu::Ktx2;
+use ebegine::assets::texture_from_ktx2;
+use ebegine::gpu::Gpu;
+use texenc;
+use texenc::{Format, MipKind, Options, Quality};
+
+fn swirl(width: u32, height: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push((x * 255 / width) as u8);
+            out.push((y * 255 / height) as u8);
+            out.push(((x + y) * 4 % 256) as u8);
+            out.push(255);
+        }
+    }
+    out
+}
+
+#[test]
+fn basisu_reads_the_levels_texenc_writes() {
+    let rgba = swirl(40, 24);
+    for options in [Options::color(), Options::data().with_zstd(None), Options::normal(), Options::color_astc(), Options::data_astc().with_zstd(None)] {
+        let options = options.with_quality(Quality::Fast);
+        let file = texenc::encode_ktx2(40, 24, rgba.as_slice(), &options).unwrap();
+        let read = Ktx2::parse(file.as_slice()).unwrap();
+        assert_eq((read.width, read.height, read.levels), (40u32, 24u32, 6u32));
+        assert_eq(read.vk_format, options.format.vk_format());
+        assert_eq(read.srgb, options.format.is_srgb());
+        assert(!read.is_basis());
+        let chain = texenc::mip_chain(40, 24, rgba.as_slice(), options.mips.unwrap());
+        for l in 0..6 {
+            let level = &chain[l as usize];
+            let want = texenc::encode_level(options.format, level.width, level.height, level.rgba.as_slice(), options.quality);
+            assert_eq(read.level_bytes(l).unwrap().as_slice(), want.as_slice());
+            assert_eq(read.level_size(l), (level.width, level.height));
+        }
+    }
+}
+
+#[test]
+fn ebegine_puts_texenc_files_on_the_gpu() {
+    let gpu = Gpu::headless().unwrap();
+    let rgba = swirl(40, 24);
+    let texels = Options { format: Format::Rgba8Srgb, mips: Some(MipKind::Srgb), quality: Quality::Fast, zstd: Some(3) };
+    let plain = texenc::encode_ktx2(40, 24, rgba.as_slice(), &texels).unwrap();
+    // the engine's textures are not read back: that the levels go on whole is the check
+    assert(texture_from_ktx2(&gpu, "texels", plain.as_slice(), true).is_ok());
+    if gpu.caps().bc {
+        for options in [Options::color(), Options::data(), Options::normal()] {
+            let file = texenc::encode_ktx2(40, 24, rgba.as_slice(), &options.with_quality(Quality::Fast)).unwrap();
+            assert(texture_from_ktx2(&gpu, "blocks", file.as_slice(), options.format.is_srgb()).is_ok());
+        }
+    }
+    // a phone's formats, on the GPUs that read them (Apple's do)
+    for options in [Options::color_astc(), Options::data_astc()] {
+        let file = texenc::encode_ktx2(40, 24, rgba.as_slice(), &options.with_quality(Quality::Fast)).unwrap();
+        let made = texture_from_ktx2(&gpu, "astc", file.as_slice(), options.format.is_srgb());
+        assert_eq(made.is_ok(), gpu.caps().astc);
+    }
+}

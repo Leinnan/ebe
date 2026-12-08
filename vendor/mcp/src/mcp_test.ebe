@@ -1,0 +1,456 @@
+// JSON values, schemas from types, and a server answering a client over HTTP while the test
+// drains its calls, as a program's frames would.
+
+use core::http;
+use core::http::Request;
+use core::sync::{channel, Receiver};
+use core::thread;
+use core::time::Duration;
+
+#[test]
+fn json_reads_and_writes_values_of_any_shape() {
+    let text = "{\"a\": [1, 2.5, -3e2, true, null], \"b\": {\"c\": \"x\\ny \\\"q\\\" \\u00e9\\ud83d\\ude00\"}, \"e\": {}}";
+    let value = Json::parse(text).unwrap();
+    assert_eq(value.get("a").unwrap().len(), 5);
+    assert_eq(value.get("a").unwrap().at(0).unwrap().as_i64(), Some(1));
+    assert_eq(value.get("a").unwrap().at(1).unwrap().as_f64(), Some(2.5));
+    assert_eq(value.get("a").unwrap().at(1).unwrap().as_i64(), None);
+    assert_eq(value.get("a").unwrap().at(2).unwrap().as_f64(), Some(-300.0));
+    assert_eq(value.get("a").unwrap().at(3).unwrap().as_bool(), Some(true));
+    assert(value.get("a").unwrap().at(4).unwrap().is_null());
+    assert_eq(value.get("b").unwrap().get("c").unwrap().as_str(), Some("x\ny \"q\" é😀"));
+    assert(value.get("missing").is_none());
+    let written = value.to_text();
+    assert_eq(written.as_str(), "{\"a\":[1,2.5,-300,true,null],\"b\":{\"c\":\"x\\ny \\\"q\\\" é😀\"},\"e\":{}}");
+    assert_eq(Json::parse(written.as_str()).unwrap().to_text(), written);
+    assert_eq(Json::parse("[1,{\"k\":[]}]").unwrap().to_pretty().as_str(), "[\n  1,\n  {\n    \"k\": []\n  }\n]");
+    // building
+    let built = Json::object().with("n", Json::num(3.0)).with("s", Json::str("t")).with("n", Json::num(4.0));
+    assert_eq(built.to_text().as_str(), "{\"n\":4,\"s\":\"t\"}");
+    let mut control = String::new();
+    control.push_char(core::char_from(1));
+    assert_eq(Json::Str(control).to_text().as_str(), "\"\\u0001\"");
+    // whole numbers are exact, whatever their size
+    let ids = Json::parse("[9007199254740993, 18446744073709551615, -9223372036854775808, 1e3, 18446744073709551616, 7.0]").unwrap();
+    assert_eq(ids.at(0).unwrap().as_u64(), Some(9007199254740993));
+    assert_eq(ids.at(0).unwrap().as_i64(), Some(9007199254740993));
+    assert_eq(ids.at(1).unwrap().as_u64(), Some(18446744073709551615));
+    assert_eq(ids.at(1).unwrap().as_i64(), None);
+    assert_eq(ids.at(2).unwrap().as_i64(), Some(-9223372036854775807 - 1));
+    assert_eq(ids.at(2).unwrap().as_u64(), None);
+    assert_eq(ids.at(3).unwrap().as_u64(), Some(1000));
+    assert(ids.at(4).unwrap().is_number());
+    assert_eq(ids.at(4).unwrap().as_u64(), None);
+    assert_eq(ids.at(5).unwrap().as_i64(), Some(7));
+    assert_eq(ids.to_text().as_str(), "[9007199254740993,18446744073709551615,-9223372036854775808,1000,1.8446744073709552e19,7]");
+    assert_eq(Json::uint(18446744073709551615).to_text().as_str(), "18446744073709551615");
+    assert_eq(Json::uint(5).as_i64(), Some(5));
+    assert_eq(Json::int(-5).to_text().as_str(), "-5");
+    assert_eq(Json::int(-5).as_f64(), Some(-5.0));
+    assert(!Json::str("5").is_number());
+    // errors
+    assert(Json::parse("{\"a\": }").is_err());
+    assert(Json::parse("[1, 2").is_err());
+    assert(Json::parse("1 2").is_err());
+    assert(Json::parse("\"open").is_err());
+    assert(Json::parse("nul").is_err());
+    assert(Json::parse("").is_err());
+}
+
+/// What to spawn.
+#[reflect]
+struct Spawn {
+    /// What kind of unit: `wolf`, `bandit`.
+    kind: String,
+    /// How many, 1 if not given.
+    count: Option<u32>,
+    at: [f32; 2],
+    side: Side,
+    tags: Vec<String>,
+}
+
+#[reflect]
+#[copy]
+enum Side {
+    Friend,
+    Foe,
+}
+
+#[reflect]
+enum Order {
+    Stop,
+    /// Go somewhere.
+    Go(f32, f32),
+    Follow { name: String },
+}
+
+#[test]
+fn schemas_are_made_from_types() {
+    let schema = schema_of::<Spawn>();
+    assert_eq(schema.get("type").unwrap().as_str(), Some("object"));
+    assert_eq(schema.get("description").unwrap().as_str(), Some("What to spawn."));
+    let props = schema.get("properties").unwrap();
+    assert_eq(props.get("kind").unwrap().get("type").unwrap().as_str(), Some("string"));
+    assert_eq(props.get("kind").unwrap().get("description").unwrap().as_str(), Some("What kind of unit: `wolf`, `bandit`."));
+    assert_eq(props.get("count").unwrap().get("type").unwrap().as_str(), Some("integer"));
+    assert_eq(props.get("count").unwrap().get("minimum").unwrap().as_i64(), Some(0));
+    assert_eq(props.get("at").unwrap().get("maxItems").unwrap().as_i64(), Some(2));
+    assert_eq(props.get("at").unwrap().get("items").unwrap().get("type").unwrap().as_str(), Some("number"));
+    assert_eq(props.get("side").unwrap().get("enum").unwrap().to_text().as_str(), "[\"Friend\",\"Foe\"]");
+    assert_eq(props.get("tags").unwrap().get("items").unwrap().get("type").unwrap().as_str(), Some("string"));
+    // every field but the Option is required
+    assert_eq(schema.get("required").unwrap().to_text().as_str(), "[\"kind\",\"at\",\"side\",\"tags\"]");
+
+    let order = schema_of::<Order>();
+    let choices = order.get("oneOf").unwrap();
+    assert_eq(choices.len(), 3);
+    assert_eq(choices.at(0).unwrap().get("const").unwrap().as_str(), Some("Stop"));
+    assert_eq(choices.at(1).unwrap().get("description").unwrap().as_str(), Some("Go somewhere."));
+    assert_eq(choices.at(1).unwrap().get("properties").unwrap().get("Go").unwrap().get("type").unwrap().as_str(), Some("array"));
+    assert_eq(choices.at(2).unwrap().get("properties").unwrap().get("Follow").unwrap().get("required").unwrap().to_text().as_str(), "[\"name\"]");
+
+    // and arguments are read back into the type
+    let args = Json::parse("{\"kind\":\"wolf\",\"at\":[1,2],\"side\":\"Foe\",\"tags\":[\"a\"],\"extra\":1}").unwrap();
+    let spawn: Spawn = args.decode().unwrap();
+    assert_eq(spawn.kind.as_str(), "wolf");
+    assert(spawn.count.is_none());
+    assert_eq(spawn.at[1], 2.0);
+    assert(args.get("side").unwrap().as_str() == Some("Foe"));
+    assert(Json::parse("{\"kind\":3}").unwrap().decode::<Spawn>().is_err());
+    let back = Json::from_value(&spawn).unwrap();
+    assert_eq(back.get("kind").unwrap().as_str(), Some("wolf"));
+}
+
+/// The state a test's tools work on: what a game would be.
+struct Counter {
+    count: i64,
+    waiting: Vec<(u32, u32, Reply)>,
+    frames: u32,
+}
+
+#[reflect]
+struct AddArgs {
+    /// How much to add.
+    by: i64,
+}
+
+fn add(counter: &mut Counter, call: &Call) -> Result<Vec<Content>, String> {
+    let args: AddArgs = call.decode()?;
+    counter.count += args.by;
+    let mut out: Vec<Content> = Vec::new();
+    out.push(Content::text(format("{}", counter.count).as_str()));
+    Ok(out)
+}
+
+fn read(counter: &mut Counter, _call: &Call) -> Result<Vec<Content>, String> {
+    let mut out: Vec<Content> = Vec::new();
+    out.push(Content::Json(Json::object().with("count", Json::num(counter.count as f64))));
+    out.push(Content::Image([137, 80, 78, 71].to_vec()));
+    Ok(out)
+}
+
+fn fail(_counter: &mut Counter, _call: &Call) -> Result<Vec<Content>, String> {
+    Err(String::from("it broke"))
+}
+
+fn wait_frames(counter: &mut Counter, call: &Call, reply: Reply) -> Result<String, String> {
+    let frames = call.opt_i64("frames").unwrap_or(1);
+    if frames < 0 {
+        return Err(String::from("frames must not be negative"));
+    }
+    counter.waiting.push((counter.frames, counter.frames + frames as u32, reply));
+    Ok(format("until frame {}", counter.frames + frames as u32))
+}
+
+fn list_notes(_counter: &Counter) -> Vec<Resource> {
+    let mut out: Vec<Resource> = Vec::new();
+    out.push(Resource::new("counter://notes", "notes", "What the counter is for.", "text/markdown"));
+    out
+}
+
+fn read_notes(counter: &mut Counter, uri: str) -> Option<Result<String, String>> {
+    if uri == "counter://notes" {
+        return Some(Ok(format("# Notes\n\nThe count is {}.", counter.count)));
+    }
+    if uri == "counter://broken" {
+        return Some(Err(String::from("cannot read it")));
+    }
+    None
+}
+
+fn registry() -> Mcp<Counter> {
+    let mut mcp: Mcp<Counter> = Mcp::new("counter");
+    mcp.set_version("1.2.3");
+    mcp.add_instructions("A counter.");
+    mcp.add_instructions("`add` adds to it.");
+    mcp.add_tool(Tool::of::<AddArgs>("add", "Adds to the count."), Handler::Now(add));
+    mcp.add_tool(Tool::plain("read", "The count."), Handler::Now(read));
+    mcp.add_tool(Tool::plain("fail", "Fails."), Handler::Now(fail));
+    mcp.add_tool(Tool::new("wait_frames", "Waits.", object_schema(Json::object().with("frames", property("integer", "How many.")), [].as_slice())), Handler::Later(wait_frames));
+    mcp.add_agent_log_tool();
+    mcp.add_resources(Resources { list: list_notes, read: read_notes });
+    mcp
+}
+
+/// Runs `script` on a thread of its own against the server at `url`, draining the
+/// registry's calls and moving frames on this thread until it is done.
+fn drive(mcp: &mut Mcp<Counter>, counter: &mut Counter, url: String, script: send |String| -> Vec<String>) -> Vec<String> {
+    let (done, finished): (core::sync::Sender<Vec<String>>, Receiver<Vec<String>>) = channel::<Vec<String>>();
+    thread::spawn_with((url, done, script), |job| {
+        let (url, done, script) = job;
+        let _ = done.send(script(url));
+    }).detach();
+    for _ in 0..3000 {
+        mcp.drain(counter, 8);
+        counter.frames += 1;
+        let mut i = 0;
+        while i < counter.waiting.len() {
+            if counter.waiting[i].1 <= counter.frames {
+                let (from, _, reply) = counter.waiting.remove(i);
+                let mut out: Vec<Content> = Vec::new();
+                out.push(Content::text(format("waited {} frames", counter.frames - from).as_str()));
+                reply.send(Ok(out));
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(lines) = finished.recv_timeout(Duration::from_millis(5)) {
+            return lines;
+        }
+    }
+    panic("the script did not finish");
+}
+
+#[test]
+fn a_client_calls_tools_drained_on_the_programs_thread() {
+    let mut mcp = registry();
+    assert_eq(mcp.tools().len(), 5);
+    let url = mcp.serve("127.0.0.1", 0).unwrap();
+    assert(url.as_str().starts_with("http://127.0.0.1:"));
+    assert(url.as_str().ends_with("/mcp"));
+    assert(mcp.serve("0.0.0.0", 0).is_err());
+    let mut counter = Counter { count: 0, waiting: Vec::new(), frames: 0 };
+    let lines = drive(&mut mcp, &mut counter, url.clone(), |url| {
+        let mut out: Vec<String> = Vec::new();
+        let mut client = match Client::connect(url.as_str(), 10.0) {
+            Ok(c) => c,
+            Err(e) => {
+                out.push(format("connect: {}", e));
+                return out;
+            }
+        };
+        out.push(client.instructions().unwrap_or(String::from("none")));
+        out.push(format("{}", client.server.get("serverInfo").unwrap().get("version").unwrap().as_str().unwrap_or("")));
+        let tools = client.list_tools().unwrap();
+        out.push(format("{} tools, add takes {}", tools.len(), tools[0].schema.get("required").unwrap().to_text()));
+        out.push(client.call_text("add", Json::object().with("by", Json::num(5.0))).unwrap());
+        out.push(client.call_text("add", Json::object().with("by", Json::num(-2.0))).unwrap());
+        out.push(format("{}", client.call_text("add", Json::object().with("by", Json::str("x"))).is_err()));
+        let read = client.call_tool("read", Json::object()).unwrap();
+        let content = read.get("content").unwrap();
+        out.push(format("{} {}", content.at(0).unwrap().get("text").unwrap().as_str().unwrap_or("").replace("\n", "").replace(" ", ""), content.at(1).unwrap().get("data").unwrap().as_str().unwrap_or("")));
+        out.push(format("{:?}", client.call_text("fail", Json::object())));
+        out.push(client.call_text("wait_frames", Json::object().with("frames", Json::num(3.0))).unwrap());
+        out.push(format("{:?}", client.call_text("wait_frames", Json::object().with("frames", Json::num(-1.0)))));
+        match client.call_tool("nothing", Json::object()) {
+            Ok(_) => out.push(String::from("unknown tool answered")),
+            Err(e) => out.push(format("{}", e)),
+        }
+        let listed = client.request("resources/list", Json::object()).unwrap();
+        out.push(listed.get("resources").unwrap().at(0).unwrap().get("mimeType").unwrap().as_str().unwrap_or("").to_string());
+        let notes = client.request("resources/read", Json::object().with("uri", Json::str("counter://notes"))).unwrap();
+        out.push(notes.get("contents").unwrap().at(0).unwrap().get("text").unwrap().as_str().unwrap_or("").to_string());
+        match client.request("resources/read", Json::object().with("uri", Json::str("counter://none"))) {
+            Ok(_) => out.push(String::from("found nothing")),
+            Err(e) => out.push(format("{}", e)),
+        }
+        match client.request("prompts/list", Json::object()) {
+            Ok(_) => out.push(String::from("prompts")),
+            Err(e) => out.push(format("{}", e)),
+        }
+        out.push(format("{}", client.request("ping", Json::object()).unwrap().to_text()));
+        let log = client.call_text("agent_log", Json::object().with("last", Json::num(2.0))).unwrap();
+        out.push(format("{}", Json::parse(log.as_str()).unwrap().len()));
+        client.close();
+        out
+    });
+    let expected = [
+        "A counter.\n\n`add` adds to it.",
+        "1.2.3",
+        "5 tools, add takes [\"by\"]",
+        "5",
+        "3",
+        "true",
+        "{\"count\":3} iVBORw==",
+        "Err(\"it broke\")",
+        "waited 3 frames",
+        "Err(\"frames must not be negative\")",
+        "refused: unknown tool: nothing (-32602)",
+        "text/markdown",
+        "# Notes\n\nThe count is 3.",
+        "refused: resource not found: counter://none (-32002)",
+        "refused: method not found: prompts/list (-32601)",
+        "{}",
+        "2",
+    ];
+    for i in 0..expected.len() {
+        assert_eq(lines[i].as_str(), expected[i]);
+    }
+    assert_eq(lines.len(), expected.len());
+    assert_eq(counter.count, 3);
+    // the agent log: every call, with what failed
+    let log = mcp.log();
+    assert_eq(log.len(), 8);
+    assert(log[0].ok && log[0].summary.as_str().starts_with("add {\"by\":5}"));
+    let mut failed = 0;
+    for e in log.iter() {
+        if !e.ok {
+            failed += 1;
+        }
+    }
+    assert_eq(failed, 3);
+    assert(mcp.idle_seconds() < 5.0);
+    mcp.stop();
+    assert(mcp.url().is_none());
+}
+
+/// Posts `body` to `url` with `headers`, and gives the status, the session header and the
+/// body.
+fn post(url: str, body: str, headers: [(str, str)]) -> (u16, String, String) {
+    let mut request = Request::post(url).unwrap().header("Content-Type", "application/json").body_str(body);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let response = http::Client::new().send(request).unwrap();
+    let session = match response.headers.get("Mcp-Session-Id") {
+        Some(s) => String::from(s),
+        None => String::new(),
+    };
+    (response.status, session, response.text_body().unwrap_or(String::new()))
+}
+
+#[test]
+fn the_transport_follows_streamable_http() {
+    let mut mcp = registry();
+    let url = mcp.serve("127.0.0.1", 0).unwrap();
+    let u = url.as_str();
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}";
+    let (status, session, body) = post(u, init, [].as_slice());
+    assert_eq(status, 200);
+    assert_eq(session.len(), 32);
+    let answer = Json::parse(body.as_str()).unwrap();
+    // the version the client asked for, when the server speaks it
+    assert_eq(answer.get("result").unwrap().get("protocolVersion").unwrap().as_str(), Some("2025-03-26"));
+    assert(answer.get("result").unwrap().get("capabilities").unwrap().get("resources").is_some());
+    let s = session.as_str();
+    // a notification is accepted with no body
+    let (status, _, body) = post(u, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", [("Mcp-Session-Id", s)].as_slice());
+    assert_eq((status, body.as_str()), (202, ""));
+    // a request in the session, and a batch
+    let (status, _, body) = post(u, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}", [("Mcp-Session-Id", s)].as_slice());
+    assert_eq(status, 200);
+    assert_eq(Json::parse(body.as_str()).unwrap().get("id").unwrap().as_str(), Some("a"));
+    let (status, _, body) = post(u, "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}]", [("Mcp-Session-Id", s)].as_slice());
+    assert_eq(status, 200);
+    assert_eq(Json::parse(body.as_str()).unwrap().len(), 2);
+    // what is not JSON, an unknown session, a page of another site, a GET, another path
+    let (status, _, body) = post(u, "{oops", [].as_slice());
+    assert_eq(status, 400);
+    assert_eq(Json::parse(body.as_str()).unwrap().get("error").unwrap().get("code").unwrap().as_i64(), Some(-32700));
+    let (status, _, _) = post(u, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}", [("Mcp-Session-Id", "nope")].as_slice());
+    assert_eq(status, 404);
+    let (status, _, _) = post(u, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}", [("Origin", "https://evil.example")].as_slice());
+    assert_eq(status, 403);
+    let (status, _, _) = post(u, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}", [("Origin", "http://localhost:3000")].as_slice());
+    assert_eq(status, 200);
+    let get = http::Client::new().get(u).unwrap();
+    assert_eq(get.status, 405);
+    let (status, _, _) = post(format("{}x", u).as_str(), "{}", [].as_slice());
+    assert_eq(status, 404);
+    // a call nobody drains times out, and says why
+    mcp.set_call_timeout(0.2);
+    let (status, _, body) = post(u, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"read\"}}", [("Mcp-Session-Id", s)].as_slice());
+    assert_eq(status, 200);
+    let result = Json::parse(body.as_str()).unwrap();
+    assert_eq(result.get("result").unwrap().get("isError").unwrap().as_bool(), Some(true));
+    assert(result.to_text().as_str().contains("timed out"));
+    // the session ends
+    let deleted = http::Client::new().send(Request::to(http::Method::Delete, u).unwrap().header("Mcp-Session-Id", s)).unwrap();
+    assert_eq(deleted.status, 200);
+    let (status, _, _) = post(u, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}", [("Mcp-Session-Id", s)].as_slice());
+    assert_eq(status, 404);
+    mcp.stop();
+}
+
+#[test]
+fn the_bridge_serves_a_program_on_standard_input_and_output() {
+    let mut mcp = registry();
+    let url = mcp.serve("127.0.0.1", 0).unwrap();
+    let cache = format("{}", core::env::temp_dir().join(format("mcp-bridge-test-{}.json", url.as_str().len() * 7919 + core::time::Instant::now().elapsed().as_millis() as usize).as_str()));
+    let _ = core::fs::remove_file(cache.as_str());
+    let mut counter = Counter { count: 10, waiting: Vec::new(), frames: 0 };
+    let script_cache = cache.clone();
+    let lines = drive(&mut mcp, &mut counter, url.clone(), |url| {
+        let mut out: Vec<String> = Vec::new();
+        let mut bridge = Bridge::new("test-bridge", url.as_str(), "start it").cache_at(script_cache.as_str());
+        let init = bridge.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}").unwrap();
+        out.push(Json::parse(init.as_str()).unwrap().get("result").unwrap().get("protocolVersion").unwrap().as_str().unwrap_or("").to_string());
+        out.push(format("{:?}", bridge.handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")));
+        let tools = bridge.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").unwrap();
+        out.push(format("{}", Json::parse(tools.as_str()).unwrap().get("result").unwrap().get("tools").unwrap().len()));
+        let call = bridge.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"add\",\"arguments\":{\"by\":1}}}").unwrap();
+        let answer = Json::parse(call.as_str()).unwrap();
+        out.push(format("{} {}", answer.get("id").unwrap().to_text(), answer.get("result").unwrap().get("content").unwrap().at(0).unwrap().get("text").unwrap().as_str().unwrap_or("")));
+        out.push(format("{}", Json::parse(bridge.handle("not json").unwrap().as_str()).unwrap().get("error").unwrap().get("code").unwrap().to_text()));
+        bridge.shutdown();
+        out
+    });
+    assert_eq(lines[0].as_str(), "2024-11-05");
+    assert_eq(lines[1].as_str(), "None");
+    assert_eq(lines[2].as_str(), "5");
+    assert_eq(lines[3].as_str(), "3 11");
+    assert_eq(lines[4].as_str(), "-32700");
+    mcp.stop();
+
+    // with the program gone, the bridge still lists the tools it saw, with its instructions
+    let mut cold = Bridge::new("test-bridge", url.as_str(), "start it").cache_at(cache.as_str());
+    let init = Json::parse(cold.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}").unwrap().as_str()).unwrap();
+    assert_eq(init.get("result").unwrap().get("instructions").unwrap().as_str(), Some("A counter.\n\n`add` adds to it."));
+    let tools = Json::parse(cold.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").unwrap().as_str()).unwrap();
+    assert_eq(tools.get("result").unwrap().get("tools").unwrap().len(), 5);
+    // and a call says how to start the program
+    let call = Json::parse(cold.handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read\"}}").unwrap().as_str()).unwrap();
+    assert(call.get("error").unwrap().get("message").unwrap().as_str().unwrap_or("").contains("start it"));
+    let _ = core::fs::remove_file(cache.as_str());
+}
+
+fn words(items: [str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        out.push(String::from(item));
+    }
+    out
+}
+
+#[test]
+fn a_bridges_arguments_are_read() {
+    let args = parse_bridge_args(words(["bridge", "--url", "http://127.0.0.1:1/mcp", "--name", "mine", "--ready-timeout", "30", "--idle-exit", "7200", "--spawn", "--", "just", "dev", "--size", "512x512"].as_slice()).as_slice(), "http://default/mcp").unwrap().unwrap();
+    assert_eq(args.url.as_str(), "http://127.0.0.1:1/mcp");
+    assert_eq(args.name, Some(String::from("mine")));
+    assert_eq(args.ready_timeout, 30.0);
+    assert_eq(args.idle_exit, 7200.0);
+    assert_eq(args.spawn, words(["just", "dev", "--size", "512x512"].as_slice()));
+    // nothing given: the defaults, and no end by itself
+    let plain = parse_bridge_args(words(["bridge"].as_slice()).as_slice(), "http://default/mcp").unwrap().unwrap();
+    assert_eq(plain.url.as_str(), "http://default/mcp");
+    assert(plain.name.is_none());
+    assert_eq(plain.idle_exit, 0.0);
+    assert(plain.spawn.is_empty());
+    assert_eq(parse_bridge_args(words(["bridge", "--idle-exit", "0"].as_slice()).as_slice(), "u").unwrap().unwrap().idle_exit, 0.0);
+    assert(parse_bridge_args(words(["bridge", "--help"].as_slice()).as_slice(), "u").unwrap().is_none());
+    // what is wrong is said
+    assert_eq(parse_bridge_args(words(["bridge", "--idle-exit", "soon"].as_slice()).as_slice(), "u").err().unwrap().as_str(), "--idle-exit soon: not a number of seconds");
+    assert_eq(parse_bridge_args(words(["bridge", "--url"].as_slice()).as_slice(), "u").err().unwrap().as_str(), "--url needs a value");
+    assert(parse_bridge_args(words(["bridge", "--spawn", "--"].as_slice()).as_slice(), "u").err().unwrap().as_str().contains("--spawn needs a command"));
+    assert_eq(parse_bridge_args(words(["bridge", "--fast"].as_slice()).as_slice(), "u").err().unwrap().as_str(), "unexpected argument `--fast`");
+}

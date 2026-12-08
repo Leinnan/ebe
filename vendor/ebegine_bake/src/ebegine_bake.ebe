@@ -1,0 +1,79 @@
+//! Turnkey asset baker for [ebegine]: runs a [BakeManifest] with built-in [texenc]
+//! KTX2/BC7/BC5/ASTC texture compression alongside `copy`, `premultiply`, `shader_check`,
+//! `[[atlas]]` packing, and `.pak` archive output.
+
+use core::fs;
+use ebegine::assets::{BakeManifest, BakeReport, BakeRule, bake_manifest_for_target};
+use gfx_core::Image;
+use texenc;
+use ufbx;
+use texenc::{Options, Quality};
+
+fn parse_quality(name: str) -> Quality {
+    if name == "fastest" {
+        Quality::Fastest
+    } else if name == "fast" {
+        Quality::Fast
+    } else if name == "default" {
+        Quality::Default
+    } else if name == "slowest" {
+        Quality::Slowest
+    } else {
+        Quality::Slow
+    }
+}
+
+/// Runs an incremental bake of `manifest` rooted at `root_dir`, enabling `ktx2_color`,
+/// `ktx2_data`, `ktx2_normal`, `ktx2_astc_color`, and `ktx2_astc_data` rule kinds via
+/// [texenc].
+pub fn bake(root_dir: str, manifest: &BakeManifest) -> Result<BakeReport, String> {
+    bake_for_target(root_dir, manifest, "")
+}
+
+/// Runs the standard processors with the manifest rules selected for `target`.
+pub fn bake_for_target(root_dir: str, manifest: &BakeManifest, target: str) -> Result<BakeReport, String> {
+    bake_manifest_for_target(root_dir, manifest, target, process)
+}
+
+fn process(rule: &BakeRule, bytes: [u8]) -> Result<Vec<u8>, String> {
+    let kind = rule.kind.as_str();
+    if kind == "fbx_to_glb" {
+        let scene = ufbx::Scene::load(bytes, &ufbx::LoadOptions::new())?;
+        let document = scene.to_document(30.0)?;
+        return Ok(document.to_glb("ebegine_bake"));
+    }
+    if kind == "glb_optimize" {
+        return optimize_glb(bytes);
+    }
+    let quality = if rule.quality.is_empty() { Quality::Default } else { parse_quality(rule.quality.as_str()) };
+    let opts = if kind == "ktx2_color" {
+        Options::color().with_quality(quality)
+    } else if kind == "ktx2_data" {
+        Options::data().with_quality(quality)
+    } else if kind == "ktx2_normal" {
+        Options::normal().with_quality(quality)
+    } else if kind == "ktx2_astc_color" {
+        Options::color_astc().with_quality(quality)
+    } else if kind == "ktx2_astc_data" {
+        Options::data_astc().with_quality(quality)
+    } else {
+        return Err(format("ebegine_bake: unknown rule kind `{}`", kind));
+    };
+    let img = Image::decode(bytes)?;
+    texenc::encode_ktx2(img.width as u32, img.height as u32, img.pixels.as_slice(), &opts)
+}
+
+/// Loads `manifest_path` (an `assets.toml` file) and runs [bake] rooted at `root_dir`.
+pub fn bake_project(root_dir: str, manifest_path: str) -> Result<BakeReport, String> {
+    bake_project_for_target(root_dir, manifest_path, "")
+}
+
+/// Loads a manifest and uses the rules selected for `target`.
+pub fn bake_project_for_target(root_dir: str, manifest_path: str, target: str) -> Result<BakeReport, String> {
+    let text = match fs::read_to_string(manifest_path) {
+        Ok(t) => t,
+        Err(e) => return Err(format("read {}: {}", manifest_path, e)),
+    };
+    let manifest = BakeManifest::from_toml(text.as_str())?;
+    bake_for_target(root_dir, &manifest, target)
+}

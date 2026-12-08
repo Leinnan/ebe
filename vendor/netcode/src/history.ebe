@@ -1,0 +1,114 @@
+//! Where things were on past ticks, for lag compensation: a client aims at what it shows,
+//! which is the server's world a moment ago, so the server judges a hit against where the
+//! target was on the tick the client saw ([rewind_tick]), not where it is now.
+
+/// States of one thing on the last ticks, newest last.
+///
+/// ```
+/// # struct SwingInput { view_tick: u16 }
+/// # let mut history: History<f32> = History::new(32);
+/// # for t in 30u32..41 { history.record(t, t as f32); }
+/// # let tick: Tick = 41;
+/// # let pose = 41.0f32;
+/// # let input = SwingInput { view_tick: 37 };
+/// // the server, each tick after moving things
+/// history.record(tick, pose);
+/// // judging a client's swing, made while it showed tick `input.view_tick`
+/// let then = rewind_tick(tick, input.view_tick, 15); // => 37
+/// let pose = history.at(then).unwrap_or(pose); // => 37.0
+/// ```
+pub struct History<S> {
+    capacity: u32,
+    // states for consecutive-or-not ticks, oldest first, ticks increasing
+    states: Vec<(Tick, S)>,
+}
+
+impl<S: Clone> History<S> {
+    /// A history of the last `capacity` ticks.
+    pub fn new(capacity: u32) -> History<S> {
+        History { capacity: capacity.max(1), states: Vec::new() }
+    }
+
+    /// Keep `state` as the state after tick `tick`; states of that tick and later ones
+    /// (from before a correction) are replaced, and those older than the capacity dropped.
+    pub fn record(&mut self, tick: Tick, state: S) {
+        while !self.states.is_empty() && self.states[self.states.len() - 1]._0 >= tick {
+            self.states.pop();
+        }
+        self.states.push((tick, state));
+        let mut drop = 0;
+        while drop < self.states.len() && self.states[drop]._0 + self.capacity <= tick {
+            drop += 1;
+        }
+        if drop > 0 {
+            self.states.drain(0..drop);
+        }
+    }
+
+    /// The state after tick `tick`, or the newest before it when that tick was not
+    /// recorded; `None` when `tick` is older than everything kept.
+    pub fn at(&self, tick: Tick) -> Option<S> {
+        let mut found: Option<usize> = None;
+        for i in 0..self.states.len() {
+            if self.states[i]._0 <= tick {
+                found = Some(i);
+            } else {
+                break;
+            }
+        }
+        match found {
+            Some(i) => Some(self.states[i]._1.clone()),
+            None => None,
+        }
+    }
+
+    /// The newest tick kept.
+    pub fn newest(&self) -> Option<Tick> {
+        match self.states.last() {
+            Some(s) => Some(s._0),
+            None => None,
+        }
+    }
+
+    /// The oldest tick kept.
+    pub fn oldest(&self) -> Option<Tick> {
+        match self.states.first() {
+            Some(s) => Some(s._0),
+            None => None,
+        }
+    }
+
+    /// How many states are kept.
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Whether nothing is kept.
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    /// Forget everything.
+    pub fn clear(&mut self) {
+        self.states.clear();
+    }
+}
+
+/// The server tick to judge a client's action on: the one the client showed (`view_tick`,
+/// the low 16 bits of its interpolated tick, sent with its input), read near `now`, the
+/// server's tick, and rewound at most `max_rewind` ticks. 0 means "the present" (what a host
+/// client sends); a tick ahead of `now` is the present too.
+pub fn rewind_tick(now: Tick, view_tick: u16, max_rewind: u32) -> Tick {
+    if view_tick == 0 {
+        return now;
+    }
+    // the 16-bit tick nearest `now`: within half the 16-bit range behind or ahead
+    let low = (now & 0xffff) as u16;
+    let behind = low.wrapping_sub(view_tick) as u32;
+    if behind >= 0x8000 {
+        // ahead of the server: never into the future
+        return now;
+    }
+    let back = behind.min(max_rewind).min(now);
+    now - back
+}

@@ -1,0 +1,321 @@
+//! Where packets go: a [Transport] sends and receives datagrams, messages that may be lost,
+//! come twice or come out of order, to and from peers it names by number. The protocol
+//! above it makes connections, acknowledgements and reliable messages out of them, the
+//! same over every transport.
+//!
+//! Two transports are here: [UdpTransport] on a UDP socket, and [LoopbackNet], peers in one
+//! process with the latency, jitter, loss and duplication of a real network made up. The
+//! `netcode_iroh` package adds one on iroh's datagrams.
+
+use core::io;
+use core::io::ErrorKind;
+use core::net::{SocketAddr, UdpSocket};
+use core::rand::Rng;
+use core::sync::{Arc, Mutex};
+
+/// The number a transport gives a peer it sends to or hears from.
+pub type PeerId = u64;
+
+/// A datagram that arrived: who sent it, and its bytes.
+pub struct Datagram {
+    /// The peer it came from.
+    pub from: PeerId,
+    /// What it holds.
+    pub bytes: Vec<u8>,
+}
+
+/// Datagrams to and from peers. Neither call waits: `send` hands the bytes over or drops
+/// them, `recv` gives what has arrived or `None`. `now` is the time in seconds of the
+/// clock the protocol runs on, for transports that make up delays.
+pub trait Transport {
+    /// Send `bytes` to `to`. A datagram that cannot be sent is dropped, as the network
+    /// may drop it.
+    fn send(&mut self, to: PeerId, bytes: [u8], now: f64);
+    /// The next datagram that has arrived, if one has.
+    fn recv(&mut self, now: f64) -> Option<Datagram>;
+    /// The largest datagram it carries whole.
+    fn max_datagram(&self) -> usize;
+    /// The peer, for people to read: an address or a key.
+    fn describe(&self, peer: PeerId) -> String;
+}
+
+// ---------------------------------------------------------------------------------------
+// UDP
+
+/// Datagrams over a UDP socket that does not block. Peers are the addresses heard from or
+/// added with [UdpTransport::peer].
+pub struct UdpTransport {
+    socket: UdpSocket,
+    ids: Map<SocketAddr, PeerId>,
+    addrs: Vec<SocketAddr>,
+    buffer: Vec<u8>,
+}
+
+/// What a UDP datagram can hold without IP splitting it on any usual path: 1200 bytes.
+pub const UDP_MAX_DATAGRAM: usize = 1200;
+
+impl UdpTransport {
+    /// A transport on a port of this machine: `("0.0.0.0", 7777)` for a server every
+    /// interface reaches, `("0.0.0.0", 0)` for a client, which any free port suits.
+    pub fn bind(host: str, port: u16) -> Result<UdpTransport, io::Error> {
+        let socket = UdpSocket::bind(host, port)?;
+        socket.set_nonblocking(true)?;
+        let mut buffer = Vec::new();
+        buffer.resize(2048, 0u8);
+        Ok(UdpTransport { socket, ids: Map::new(), addrs: Vec::new(), buffer })
+    }
+
+    /// The port the socket is bound to.
+    pub fn port(&self) -> u16 {
+        self.socket.port()
+    }
+
+    /// The number of the peer at `addr`, given one if it has none: a client calls this for
+    /// the server's address.
+    pub fn peer(&mut self, addr: SocketAddr) -> PeerId {
+        if let Some(id) = self.ids.get(&addr) {
+            return *id;
+        }
+        let id = self.addrs.len() as PeerId;
+        self.addrs.push(addr);
+        self.ids.insert(addr, id);
+        id
+    }
+
+    /// The address of a peer.
+    pub fn addr_of(&self, peer: PeerId) -> Option<SocketAddr> {
+        if (peer as usize) < self.addrs.len() { Some(self.addrs[peer as usize]) } else { None }
+    }
+}
+
+impl Transport for UdpTransport {
+    fn send(&mut self, to: PeerId, bytes: [u8], _now: f64) {
+        if let Some(addr) = self.addr_of(to) {
+            // a full send buffer or an unreachable peer is a lost datagram
+            let _ = self.socket.send_to(bytes, addr);
+        }
+    }
+
+    fn recv(&mut self, _now: f64) -> Option<Datagram> {
+        // errors other than "nothing yet" are datagrams lost on the way: an ICMP "port
+        // unreachable" for an earlier send shows up here on some systems
+        for _ in 0..64 {
+            match self.socket.recv_from(self.buffer.as_mut_slice()) {
+                Ok(got) => {
+                    let from = self.peer(got.from);
+                    let bytes = self.buffer.as_slice()[0..got.len].to_vec();
+                    return Some(Datagram { from, bytes });
+                }
+                Err(e) => {
+                    if e.is(ErrorKind::WouldBlock) {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn max_datagram(&self) -> usize {
+        UDP_MAX_DATAGRAM
+    }
+
+    fn describe(&self, peer: PeerId) -> String {
+        match self.addr_of(peer) {
+            Some(addr) => format("{}", addr),
+            None => format("unknown peer {}", peer),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Nothing
+
+/// A transport with no network: it sends nowhere and hears nothing. A server on it takes
+/// no remote clients: for a game played alone, whose player is a listen-server's own
+/// (`netcode_world::NetServer::add_host`), with no socket opened.
+pub struct NullTransport {}
+
+impl NullTransport {
+    /// The transport.
+    pub fn new() -> NullTransport {
+        NullTransport {}
+    }
+}
+
+impl Transport for NullTransport {
+    fn send(&mut self, _to: PeerId, _bytes: [u8], _now: f64) {}
+
+    fn recv(&mut self, _now: f64) -> Option<Datagram> {
+        None
+    }
+
+    fn max_datagram(&self) -> usize {
+        UDP_MAX_DATAGRAM
+    }
+
+    fn describe(&self, peer: PeerId) -> String {
+        format("no peer {}", peer)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Loopback
+
+/// What a [LoopbackNet] does to datagrams on their way, as a real network might.
+#[copy]
+pub struct Conditions {
+    /// Seconds each datagram takes, one way.
+    pub latency: f64,
+    /// Up to this many seconds more, at random for each datagram; datagrams overtake one
+    /// another when it is more than the time between them.
+    pub jitter: f64,
+    /// The share of datagrams lost, from 0 to 1.
+    pub loss: f64,
+    /// The share of datagrams that arrive twice, from 0 to 1.
+    pub duplicate: f64,
+}
+
+impl Conditions {
+    /// No delay and no loss.
+    pub const PERFECT: Conditions = Conditions { latency: 0.0, jitter: 0.0, loss: 0.0, duplicate: 0.0 };
+
+    /// `latency` seconds each way, nothing lost.
+    pub fn delayed(latency: f64) -> Conditions {
+        Conditions { latency, jitter: 0.0, loss: 0.0, duplicate: 0.0 }
+    }
+
+    /// A poor connection: 60 ms each way, 15 ms jitter, 5% loss, 1% duplicated.
+    pub fn poor() -> Conditions {
+        Conditions { latency: 0.060, jitter: 0.015, loss: 0.05, duplicate: 0.01 }
+    }
+}
+
+struct InFlight {
+    from: PeerId,
+    to: PeerId,
+    deliver_at: f64,
+    order: u64,
+    bytes: Vec<u8>,
+}
+
+struct LoopState {
+    conditions: Conditions,
+    rng: Rng,
+    in_flight: Vec<InFlight>,
+    endpoints: u64,
+    sent: u64,
+    dropped: u64,
+}
+
+/// A network inside the process: each [LoopbackNet::endpoint] is a peer the others can send
+/// to, by its [LoopbackTransport::id]. Datagrams take the time [Conditions] say, on the
+/// clock the endpoints are given; the same seed and the same calls lose the same datagrams.
+/// A listen-server's own client, and tests, use it.
+pub struct LoopbackNet {
+    state: Arc<Mutex<LoopState>>,
+}
+
+impl LoopbackNet {
+    /// A network that treats datagrams as `conditions` say, its chance decided by `seed`.
+    pub fn new(conditions: Conditions, seed: u64) -> LoopbackNet {
+        let state = LoopState {
+            conditions,
+            rng: Rng::new(seed),
+            in_flight: Vec::new(),
+            endpoints: 0,
+            sent: 0,
+            dropped: 0,
+        };
+        LoopbackNet { state: Arc::new(Mutex::new(state)) }
+    }
+
+    /// A new peer on the network.
+    pub fn endpoint(&self) -> LoopbackTransport {
+        let mut state = self.state.lock();
+        let id = state.endpoints;
+        state.endpoints += 1;
+        LoopbackTransport { state: self.state.share(), id }
+    }
+
+    /// Change what happens to datagrams sent from now on.
+    pub fn set_conditions(&self, conditions: Conditions) {
+        self.state.lock().conditions = conditions;
+    }
+
+    /// How many datagrams were sent, and how many of them were lost.
+    pub fn counts(&self) -> (u64, u64) {
+        let state = self.state.lock();
+        (state.sent, state.dropped)
+    }
+}
+
+/// One peer of a [LoopbackNet].
+pub struct LoopbackTransport {
+    state: Arc<Mutex<LoopState>>,
+    id: PeerId,
+}
+
+impl LoopbackTransport {
+    /// The number other peers send to this one by.
+    pub fn id(&self) -> PeerId {
+        self.id
+    }
+}
+
+/// The most a loopback datagram may hold, as for UDP.
+pub const LOOPBACK_MAX_DATAGRAM: usize = 1200;
+
+impl Transport for LoopbackTransport {
+    fn send(&mut self, to: PeerId, bytes: [u8], now: f64) {
+        let mut state = self.state.lock();
+        state.sent += 1;
+        let c = state.conditions;
+        if to >= state.endpoints || bytes.len() > LOOPBACK_MAX_DATAGRAM || state.rng.float() < c.loss {
+            state.dropped += 1;
+            return;
+        }
+        let copies = if state.rng.float() < c.duplicate { 2 } else { 1 };
+        for _ in 0..copies {
+            let delay = c.latency + c.jitter * state.rng.float();
+            let order = state.sent;
+            state.in_flight.push(InFlight { from: self.id, to, deliver_at: now + delay, order, bytes: bytes.to_vec() });
+        }
+    }
+
+    fn recv(&mut self, now: f64) -> Option<Datagram> {
+        let mut state = self.state.lock();
+        let mut best: Option<usize> = None;
+        for i in 0..state.in_flight.len() {
+            let d = &state.in_flight[i];
+            if d.to != self.id || d.deliver_at > now {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    let o = &state.in_flight[b];
+                    d.deliver_at < o.deliver_at || (d.deliver_at == o.deliver_at && d.order < o.order)
+                }
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+        match best {
+            Some(i) => {
+                let InFlight { from, bytes, .. } = state.in_flight.remove(i);
+                Some(Datagram { from, bytes })
+            }
+            None => None,
+        }
+    }
+
+    fn max_datagram(&self) -> usize {
+        LOOPBACK_MAX_DATAGRAM
+    }
+
+    fn describe(&self, peer: PeerId) -> String {
+        format("loopback peer {}", peer)
+    }
+}

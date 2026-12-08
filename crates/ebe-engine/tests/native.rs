@@ -95,6 +95,40 @@ fn the_library_is_rebuilt_only_when_its_inputs_change() {
     assert_eq!(engine.counters().native, 0);
 }
 
+/// What installing the compiler again does to its vendor packages: every file written anew,
+/// with the same bytes. The archive is kept, and the program is not even linked again.
+#[test]
+fn files_written_again_with_the_same_bytes_keep_the_archive() {
+    let ws = workspace();
+    let engine = ws.engine();
+    assert_eq!(run_engine(&ws, &engine), "115\n");
+    let rewrite = |name: &str| {
+        let path = ws.path(name);
+        let bytes = std::fs::read(&path).unwrap();
+        // a new file renamed over the old one: a new inode and new times
+        let fresh = path.with_extension("fresh");
+        std::fs::write(&fresh, &bytes).unwrap();
+        std::fs::rename(&fresh, &path).unwrap();
+    };
+    rewrite("native/calc.c");
+    rewrite("native/include/calc.h");
+    engine.reset_counters();
+    let again = engine.build();
+    assert!(again.output.is_some(), "{}", render(&ws.root, &again));
+    let counters = engine.counters();
+    assert_eq!((counters.native, counters.links), (0, 0), "{counters:?}");
+    // and the stamps are remembered: a new engine checks them without reading the files
+    drop(engine);
+    let engine = ws.engine();
+    assert_eq!(run_engine(&ws, &engine), "115\n");
+    assert_eq!(engine.counters().native, 0);
+    // a real change still compiles
+    engine.reset_counters();
+    ws.write("native/include/calc.h", "#define SCALE 4\nint calc(int v);\n");
+    assert_eq!(run_engine(&ws, &engine), "120\n");
+    assert_eq!(engine.counters().native, 1);
+}
+
 #[test]
 fn relinking_rebuilds_a_replaced_native_archive() {
     let ws = workspace();

@@ -1,0 +1,135 @@
+// Phase 4 input tests: Touch GestureRecognizer (Tap, DoubleTap, Hold, Drag, Flick, Pinch)
+// and OS file-drop events.
+
+use core::math3d::Vec2;
+use ebegine::input::{Gesture, GestureRecognizer, Input, TouchPhase};
+use sdl3::Event;
+
+#[test]
+fn gesture_recognizer_detects_tap_and_double_tap() {
+    let mut input = Input::new();
+    let mut rec = GestureRecognizer::new();
+
+    // First tap at (100, 100) on a 1000x1000 screen -> normalized (0.1, 0.1)
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 0.1, 0.1);
+    assert_eq(rec.update(input.touches(), 0.016).len(), 0);
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Ended, 0.1, 0.1);
+    let g = rec.update(input.touches(), 0.05);
+    assert_eq(g.len(), 1);
+    match g[0] {
+        Gesture::Tap(p) => assert((p - Vec2::new(100.0, 100.0)).length() < 1.0),
+        _ => panic("expected Gesture::Tap"),
+    }
+
+    // Second tap nearby within double_tap_window
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(2, TouchPhase::Began, 0.105, 0.1);
+    let _ = rec.update(input.touches(), 0.05);
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(2, TouchPhase::Ended, 0.105, 0.1);
+    let g2 = rec.update(input.touches(), 0.05);
+    assert_eq(g2.len(), 1);
+    match g2[0] {
+        Gesture::DoubleTap(_) => {}
+        _ => panic("expected Gesture::DoubleTap"),
+    }
+}
+
+#[test]
+fn gesture_recognizer_detects_hold() {
+    let mut input = Input::new();
+    let mut rec = GestureRecognizer::new();
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 0.2, 0.3);
+    let _ = rec.update(input.touches(), 0.016);
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Moved, 0.2, 0.3);
+    let g = rec.update(input.touches(), 0.6);
+    assert_eq(g.len(), 1);
+    match g[0] {
+        Gesture::Hold(p) => assert((p - Vec2::new(200.0, 300.0)).length() < 1.0),
+        _ => panic("expected Gesture::Hold"),
+    }
+}
+
+#[test]
+fn gesture_recognizer_detects_drag_and_flick() {
+    let mut input = Input::new();
+    let mut rec = GestureRecognizer::new();
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 0.1, 0.5);
+    let _ = rec.update(input.touches(), 0.016);
+
+    // Move fast by 100px in 0.02s -> 5000px/s
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Moved, 0.2, 0.5);
+    let g = rec.update(input.touches(), 0.02);
+    assert_eq(g.len(), 1);
+    match g[0] {
+        Gesture::Drag { delta, .. } => assert(delta.x > 50.0),
+        _ => panic("expected Gesture::Drag"),
+    }
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Ended, 0.3, 0.5);
+    let g2 = rec.update(input.touches(), 0.02);
+    assert_eq(g2.len(), 2);
+    match g2[0] {
+        Gesture::DragComplete(_) => {}
+        _ => panic("expected DragComplete"),
+    }
+    match g2[1] {
+        Gesture::Flick { velocity, .. } => assert(velocity.x > 500.0),
+        _ => panic("expected Flick"),
+    }
+}
+
+#[test]
+fn gesture_recognizer_detects_pinch() {
+    let mut input = Input::new();
+    let mut rec = GestureRecognizer::new();
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Began, 0.4, 0.5);
+    input.feed_touch(2, TouchPhase::Began, 0.6, 0.5);
+    let _ = rec.update(input.touches(), 0.016);
+
+    // Spread fingers from 200px apart to 400px apart -> scale_delta == 2.0
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Moved, 0.3, 0.5);
+    input.feed_touch(2, TouchPhase::Moved, 0.7, 0.5);
+    let g = rec.update(input.touches(), 0.016);
+    assert_eq(g.len(), 1);
+    match g[0] {
+        Gesture::Pinch { scale_delta, .. } => assert((scale_delta - 2.0).abs() < 0.01),
+        _ => panic("expected Gesture::Pinch"),
+    }
+
+    input.begin_frame(1000, 1000, 1.0);
+    input.feed_touch(1, TouchPhase::Ended, 0.3, 0.5);
+    let g2 = rec.update(input.touches(), 0.016);
+    assert(g2.len() >= 1);
+    match g2[0] {
+        Gesture::PinchComplete => {}
+        _ => panic("expected Gesture::PinchComplete"),
+    }
+}
+
+#[test]
+fn input_collects_dropped_files_for_one_frame() {
+    let mut input = Input::new();
+    input.begin_frame(800, 600, 1.0);
+    input.feed(&Event::DropFile { path: String::from("/tmp/level.glb"), window_id: 1 });
+    assert_eq(input.dropped_files().len(), 1);
+    assert_eq(input.dropped_files()[0].as_str(), "/tmp/level.glb");
+
+    input.begin_frame(800, 600, 1.0);
+    assert_eq(input.dropped_files().len(), 0);
+}

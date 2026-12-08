@@ -1,0 +1,662 @@
+// The state, the functions Ebe registers with it and the kinds of handle scripts get.
+
+use core::{Map, alloc, dealloc, replace};
+
+/// What a function registered with Lua does when a script calls it: it reads its arguments
+/// from the [Call], pushes its results onto it and says how many, or fails with a message,
+/// which the script gets as an error raised where it called.
+enum Slot {
+    Function(|&mut Call| -> Result<i32, String>),
+    /// `__index` of a kind of handle: its methods, then its getters.
+    Index(u32),
+    /// `__newindex` of a kind of handle: its setters.
+    NewIndex(u32),
+    /// `__eq` of handles.
+    Equal,
+    /// `__tostring` of a kind of handle.
+    Text(u32),
+}
+
+/// A kind of handle, as [Lua::kind] made it.
+struct KindInfo {
+    name: String,
+    doc: String,
+    /// The metatable every handle of the kind has, in the registry.
+    metatable: i32,
+    /// The functions of the methods, in the registry.
+    methods: Map<String, i32>,
+    getters: Map<String, usize>,
+    setters: Map<String, usize>,
+    method_docs: Vec<(String, Doc)>,
+    field_docs: Vec<(String, Doc)>,
+}
+
+/// What a handle is in Lua: a full userdata of these bytes, with its kind's metatable.
+#[copy]
+struct Payload {
+    kind: u32,
+    id: u64,
+}
+
+/// Everything a state needs besides Lua's own: kept until the state is closed and no
+/// [Table], [Function] or [Opaque] of it is left, so that one dropped late finds it closed
+/// instead of freed.
+struct Inner {
+    l: *u8,
+    open: bool,
+    /// The [State] and every value that holds a reference into the registry.
+    holders: usize,
+    /// Each in a place of its own, so that registering a function while another runs does
+    /// not move the one running.
+    slots: Vec<*Slot>,
+    kinds: Vec<KindInfo>,
+    /// The functions [Lua::register] put in global tables, by path, for [Lua::definitions].
+    registered: Vec<(String, Doc)>,
+    /// Calls into Lua from Ebe that are running; the outermost refills the instruction budget.
+    depth: u32,
+}
+
+unchecked fn release(inner: *Inner) {
+    (*inner).holders -= 1;
+    if (*inner).holders == 0 {
+        drop_in_place(inner);
+        dealloc(inner);
+    }
+}
+
+/// The function every function registered with Lua is called through: `data` is the state's
+/// [Inner] and `index` the place of the [Slot] in it. Returns how many results it pushed, or
+/// -1 with the message on top, which `ebe_lua.c` raises once this has returned.
+fn dispatch(data: *u8, index: i64, l: *u8) -> i32 {
+    unchecked {
+        let inner = data as *Inner;
+        let slot = *(*inner).slots.as_ptr().add(index as usize);
+        let lua = Lua { inner };
+        let mut call = Call { lua, l, args: lua_gettop(l) };
+        let result = run_slot(slot, &mut call);
+        match result {
+            Ok(count) => count,
+            Err(message) => {
+                lua_pushlstring(l, message.as_str().ptr(), message.len());
+                -1
+            }
+        }
+    }
+}
+
+unchecked fn run_slot(slot: *Slot, call: &mut Call) -> Result<i32, String> {
+    match &*slot {
+        Slot::Function(f) => f(call),
+        Slot::Index(kind) => index_handle(call, *kind),
+        Slot::NewIndex(kind) => new_index_handle(call, *kind),
+        Slot::Equal => {
+            let a = call.lua.handle_at(call.l, 1);
+            let b = call.lua.handle_at(call.l, 2);
+            let same = match (a, b) {
+                (Some(x), Some(y)) => x.kind.index == y.kind.index && x.id == y.id,
+                _ => false,
+            };
+            lua_pushboolean(call.l, if same { 1 } else { 0 });
+            Ok(1)
+        }
+        Slot::Text(kind) => {
+            let name = &(*call.lua.inner).kinds[*kind as usize].name;
+            let text = match call.lua.handle_at(call.l, 1) {
+                Some(handle) => format("{}({})", name, handle.id),
+                None => name.clone(),
+            };
+            lua_pushlstring(call.l, text.as_str().ptr(), text.len());
+            Ok(1)
+        }
+    }
+}
+
+unchecked fn index_handle(call: &mut Call, kind: u32) -> Result<i32, String> {
+    let info = &(*call.lua.inner).kinds[kind as usize];
+    let key = match call.str(2) {
+        Ok(k) => k,
+        Err(_) => return Err(format("a {} is indexed by names", info.name)),
+    };
+    match info.methods.get(&key) {
+        Some(reference) => {
+            ebe_lua_registry_get(call.l, *reference);
+            return Ok(1);
+        }
+        None => {}
+    }
+    match info.getters.get(&key) {
+        Some(slot) => {
+            let at = *(*call.lua.inner).slots.as_ptr().add(*slot);
+            run_slot(at, call)
+        }
+        None => Err(format("a {} has no field or method `{}`", info.name, key)),
+    }
+}
+
+unchecked fn new_index_handle(call: &mut Call, kind: u32) -> Result<i32, String> {
+    let info = &(*call.lua.inner).kinds[kind as usize];
+    let key = match call.str(2) {
+        Ok(k) => k,
+        Err(_) => return Err(format("a {} is indexed by names", info.name)),
+    };
+    match info.setters.get(&key) {
+        Some(slot) => {
+            let at = *(*call.lua.inner).slots.as_ptr().add(*slot);
+            run_slot(at, call)?;
+            Ok(0)
+        }
+        None => {
+            if info.getters.get(&key).is_some() {
+                Err(format("the field `{}` of a {} cannot be set", key, info.name))
+            } else {
+                Err(format("a {} has no field `{}`", info.name, key))
+            }
+        }
+    }
+}
+
+/// A Lua interpreter: a sandboxed state that runs scripts, owns what Ebe registers with it,
+/// and is closed when this is dropped. Everything else is done through the [Lua] it
+/// dereferences to, which callbacks get too.
+///
+/// A script reaches the base library (without `dofile` and `loadfile`, and with a `load`
+/// that takes text only), `coroutine`, `table`, `string`, `math` and `utf8`: no files, no
+/// operating system, no modules, no debug library. `math.random` starts from a seed, so a
+/// script makes the same numbers on every run.
+pub struct State {
+    lua: Lua,
+}
+
+impl State {
+    /// A state whose `math.random` is seeded with 0.
+    pub fn new() -> State {
+        State::with_seed(0)
+    }
+
+    /// A state whose `math.random` is seeded with `seed`.
+    pub fn with_seed(seed: u64) -> State {
+        unchecked {
+            ebe_lua_set_dispatch(dispatch);
+            let l = ebe_lua_new(seed as i64);
+            if l.is_null() {
+                panic("no memory for a Lua state");
+            }
+            let inner = alloc::<Inner>(1);
+            let fresh = Inner {
+                l,
+                open: true,
+                holders: 1,
+                slots: Vec::new(),
+                kinds: Vec::new(),
+                registered: Vec::new(),
+                depth: 0,
+            };
+            inner.write(fresh);
+            State { lua: Lua { inner } }
+        }
+    }
+
+    /// What the state is used through.
+    pub fn lua(&self) -> Lua {
+        self.lua
+    }
+}
+
+impl Deref for State {
+    type Target = Lua;
+    fn deref(&self) -> &Lua {
+        &self.lua
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        unchecked {
+            let inner = self.lua.inner;
+            (*inner).open = false;
+            ebe_lua_close((*inner).l);
+            // the closures may hold tables of the state: they find it closed
+            let slots = replace(&mut (*inner).slots, Vec::new());
+            for slot in slots.iter() {
+                drop_in_place(*slot);
+                dealloc(*slot);
+            }
+            release(inner);
+        }
+    }
+}
+
+/// A kind of handle: what [Lua::kind] made, to give scripts values of with [Lua::handle].
+#[copy]
+pub struct Kind {
+    index: u32,
+}
+
+/// A value of the program a script holds: its kind and a number that says which. Scripts
+/// call its methods (`location:set_known()`) and read and set its fields (`location.st = 5`)
+/// as the kind's [Lua::method], [Lua::getter] and [Lua::setter] say, and compare handles
+/// with `==`. What the number stands for (an index, an entity's bits) is the program's.
+#[copy]
+pub struct Handle {
+    /// Its kind, as [Lua::kind] made it.
+    pub kind: Kind,
+    /// Which value of the kind it is; what the number stands for is the program's.
+    pub id: u64,
+}
+
+/// The state seen from Ebe: a copy is as good as the original, and it can be used as long
+/// as the [State] it comes from lives.
+#[copy]
+pub struct Lua {
+    inner: *Inner,
+}
+
+impl Lua {
+    /// The `lua_State *`, for the package's own calls; a closed state is a mistake.
+    fn raw(self) -> *u8 {
+        unchecked {
+            if !(*self.inner).open {
+                panic("the Lua state was closed");
+            }
+            (*self.inner).l
+        }
+    }
+
+    /// The table of global variables.
+    pub fn globals(self) -> Table {
+        let l = self.raw();
+        unchecked {
+            ebe_lua_push_globals(l);
+            Table { r: Ref::pop(self) }
+        }
+    }
+
+    /// A new empty table.
+    pub fn table(self) -> Table {
+        let l = self.raw();
+        unchecked {
+            lua_createtable(l, 0, 0);
+            Table { r: Ref::pop(self) }
+        }
+    }
+
+    /// The global variable `name`.
+    pub fn global(self, name: str) -> Result<Value, Error> {
+        self.globals().get(Value::str(name))
+    }
+
+    /// Set the global variable `name`.
+    pub fn set_global(self, name: str, value: Value) -> Result<(), Error> {
+        self.globals().set(Value::str(name), value)
+    }
+
+    /// Compile `code` without running it: the chunk as a function. `name` is what messages
+    /// call the chunk (`"quests/wolf_hunt.lua"`).
+    pub fn load(self, code: str, name: str) -> Result<Function, Error> {
+        let l = self.raw();
+        let mut chunk_name = String::from("=");
+        chunk_name.push_str(name);
+        chunk_name.push_byte(0);
+        unchecked {
+            let status = ebe_lua_load(l, code.ptr(), code.len(), chunk_name.as_str().ptr());
+            if status != OK {
+                return Err(self.pop_error(status));
+            }
+            Ok(Function { r: Ref::pop(self) })
+        }
+    }
+
+    /// Compile and run `code`: what the chunk returns.
+    pub fn run(self, code: str, name: str) -> Result<Vec<Value>, Error> {
+        let chunk = self.load(code, name)?;
+        let none: Vec<Value> = Vec::new();
+        chunk.call(none)
+    }
+
+    /// A function scripts can call that runs `f`, to keep in a table or hand to a script.
+    pub fn function(self, f: |&mut Call| -> Result<i32, String>) -> Function {
+        let l = self.raw();
+        let index = self.add_slot(Slot::Function(f));
+        unchecked {
+            ebe_lua_push_function(l, self.inner as *u8, index as i64);
+            Function { r: Ref::pop(self) }
+        }
+    }
+
+    /// Make `f` the function scripts call by `path`: a global name (`"spawn"`) or one in a
+    /// global table, made where missing (`"World.closest_location"`). `doc` describes it in
+    /// [Lua::definitions].
+    pub fn register(self, path: str, doc: Doc, f: |&mut Call| -> Result<i32, String>) -> Result<(), Error> {
+        let function = self.function(f);
+        let mut table = self.globals();
+        let mut rest = path;
+        loop {
+            match rest.split_once(".") {
+                Some((head, tail)) => {
+                    let next = match table.raw_get(Value::str(head)) {
+                        Value::Table(t) => t,
+                        Value::Nil => {
+                            let made = self.table();
+                            table.raw_set(Value::str(head), Value::Table(made.clone()));
+                            made
+                        }
+                        _ => return Err(Error::new(format("`{}` in `{}` is not a table", head, path))),
+                    };
+                    table = next;
+                    rest = tail;
+                }
+                None => {
+                    table.raw_set(Value::str(rest), Value::Function(function));
+                    break;
+                }
+            }
+        }
+        unchecked {
+            (*self.inner).registered.push((String::from(path), doc));
+        }
+        Ok(())
+    }
+
+    /// A new kind of handle, called `name` in messages and in [Lua::definitions] (a class of
+    /// that name), with `doc` describing it.
+    pub fn kind(self, name: str, doc: str) -> Kind {
+        let l = self.raw();
+        unchecked {
+            let index = (*self.inner).kinds.len() as u32;
+            lua_createtable(l, 0, 6);
+            let metatable = Table { r: Ref::pop(self) };
+            metatable.raw_set(Value::str("__index"), self.slot_function(Slot::Index(index)));
+            metatable.raw_set(Value::str("__newindex"), self.slot_function(Slot::NewIndex(index)));
+            metatable.raw_set(Value::str("__eq"), self.slot_function(Slot::Equal));
+            metatable.raw_set(Value::str("__tostring"), self.slot_function(Slot::Text(index)));
+            metatable.raw_set(Value::str("__name"), Value::str(name));
+            // getmetatable answers false, and setmetatable refuses to change it
+            metatable.raw_set(Value::str("__metatable"), Value::Bool(false));
+            metatable.r.push();
+            let reference = ebe_lua_ref(l);
+            let info = KindInfo {
+                name: String::from(name),
+                doc: String::from(doc),
+                metatable: reference,
+                methods: Map::new(),
+                getters: Map::new(),
+                setters: Map::new(),
+                method_docs: Vec::new(),
+                field_docs: Vec::new(),
+            };
+            (*self.inner).kinds.push(info);
+            Kind { index }
+        }
+    }
+
+    /// The name [Lua::kind] gave `kind`.
+    pub fn kind_name(self, kind: Kind) -> String {
+        unchecked { (*self.inner).kinds[kind.index as usize].name.clone() }
+    }
+
+    /// Give handles of `kind` the method `name`, called as `handle:name(...)`: the handle is
+    /// argument 1 of the [Call], and [Call::handle] reads it.
+    pub fn method(self, kind: Kind, name: str, doc: Doc, f: |&mut Call| -> Result<i32, String>) {
+        let function = self.function(f);
+        unchecked {
+            function.r.push();
+            let reference = ebe_lua_ref(self.raw());
+            let info = &mut (*self.inner).kinds[kind.index as usize];
+            match info.methods.insert(String::from(name), reference) {
+                Some(old) => ebe_lua_unref(self.raw(), old),
+                None => {}
+            }
+            info.method_docs.push((String::from(name), doc));
+        }
+    }
+
+    /// Give handles of `kind` the field `name`, read as `handle.name`: `f` gets the handle as
+    /// argument 1 and pushes the field's value. `doc` names the field's type in its
+    /// [Doc::returns].
+    pub fn getter(self, kind: Kind, name: str, doc: Doc, f: |&mut Call| -> Result<i32, String>) {
+        let index = self.add_slot(Slot::Function(f));
+        unchecked {
+            let info = &mut (*self.inner).kinds[kind.index as usize];
+            info.getters.insert(String::from(name), index);
+            info.field_docs.push((String::from(name), doc));
+        }
+    }
+
+    /// Let scripts set the field `name` of handles of `kind`, as `handle.name = value`: `f`
+    /// gets the handle as argument 1, the name as 2 and the value as 3.
+    pub fn setter(self, kind: Kind, name: str, f: |&mut Call| -> Result<i32, String>) {
+        let index = self.add_slot(Slot::Function(f));
+        unchecked {
+            let info = &mut (*self.inner).kinds[kind.index as usize];
+            info.setters.insert(String::from(name), index);
+        }
+    }
+
+    /// The handle of `kind` numbered `id`, for a script.
+    pub fn handle(self, kind: Kind, id: u64) -> Value {
+        Value::Handle(Handle { kind, id })
+    }
+
+    /// Stop a script with an error once it has run about `count` instructions in one call
+    /// from Ebe ([Lua::run], [Function::call] and the like); 0, as at first, for no limit.
+    /// It is counted in steps of 1000.
+    pub fn set_instruction_limit(self, count: i64) {
+        unchecked { ebe_lua_set_limit(self.raw(), count) }
+    }
+
+    /// How many bytes the state uses.
+    pub fn memory(self) -> usize {
+        unchecked { ebe_lua_memory(self.raw()) }
+    }
+
+    /// Collect the garbage now, all of it.
+    pub fn collect(self) {
+        unchecked { ebe_lua_collect(self.raw()) }
+    }
+
+    fn slot_function(self, slot: Slot) -> Value {
+        let at = self.add_slot(slot);
+        unchecked {
+            ebe_lua_push_function(self.raw(), self.inner as *u8, at as i64);
+            Value::Function(Function { r: Ref::pop(self) })
+        }
+    }
+
+    fn add_slot(self, slot: Slot) -> usize {
+        unchecked {
+            let at = alloc::<Slot>(1);
+            at.write(slot);
+            (*self.inner).slots.push(at);
+            (*self.inner).slots.len() - 1
+        }
+    }
+
+    /// The error a failed load or call left on top, popped.
+    unchecked fn pop_error(self, status: i32) -> Error {
+        let l = self.raw();
+        let message = match string_at(l, -1) {
+            Some(text) => text,
+            None => String::from("(an error that is not a string)"),
+        };
+        ebe_lua_pop(l, 1);
+        let kind = if status == ERRSYNTAX {
+            ErrorKind::Syntax
+        } else if status == ERRMEM {
+            ErrorKind::Memory
+        } else {
+            ErrorKind::Runtime
+        };
+        Error { kind, message }
+    }
+
+    /// The handle at `index` of the stack, if it is one of this state's.
+    unchecked fn handle_at(self, l: *u8, index: i32) -> Option<Handle> {
+        if lua_type(l, index) != TUSERDATA {
+            return None;
+        }
+        let payload = *(lua_touserdata(l, index) as *Payload);
+        if payload.kind as usize >= (*self.inner).kinds.len() {
+            return None;
+        }
+        if lua_getmetatable(l, index) == 0 {
+            return None;
+        }
+        ebe_lua_registry_get(l, (*self.inner).kinds[payload.kind as usize].metatable);
+        let ours = lua_rawequal(l, -1, -2) != 0;
+        ebe_lua_pop(l, 2);
+        if ours { Some(Handle { kind: Kind { index: payload.kind }, id: payload.id }) } else { None }
+    }
+
+    unchecked fn push_handle(self, l: *u8, handle: Handle) {
+        let at = lua_newuserdatauv(l, 16, 0) as *Payload;
+        at.write(Payload { kind: handle.kind.index, id: handle.id });
+        ebe_lua_registry_get(l, (*self.inner).kinds[handle.kind.index as usize].metatable);
+        lua_setmetatable(l, -2);
+    }
+}
+
+/// The arguments of a call from a script to a function Ebe registered, and the results it
+/// returns: the function reads arguments by their place, from 1, pushes its results and
+/// returns how many it pushed.
+///
+/// ```ebe
+/// # use lua::{Doc, State, Value};
+/// # let state = State::new();
+/// # let lua = state.lua();
+/// lua.register("World.distance", Doc::new("How far apart two points are.")
+///     .param("a", "number").param("b", "number").returns("number"), |call| {
+///     let d = (call.number(1)? - call.number(2)?).abs();
+///     call.push(Value::Float(d));
+///     Ok(1)
+/// })?;
+/// lua.run("return World.distance(1, 4)", "example")? // => [3.0]
+/// ```
+pub struct Call {
+    /// The state the call runs in.
+    pub lua: Lua,
+    l: *u8,
+    args: i32,
+}
+
+impl Call {
+    /// How many arguments the script passed.
+    pub fn len(&self) -> i32 {
+        self.args
+    }
+
+    /// Argument `n`: nil past the last.
+    pub fn value(&self, n: i32) -> Value {
+        if n < 1 || n > self.args {
+            return Value::Nil;
+        }
+        unchecked { value_at(self.lua, self.l, n) }
+    }
+
+    /// Whether argument `n` is nil or missing.
+    pub fn is_nil(&self, n: i32) -> bool {
+        n < 1 || n > self.args || unchecked { lua_type(self.l, n) } <= TNIL
+    }
+
+    /// Argument `n` as an integer: an integer, or a float with no fraction.
+    pub fn int(&self, n: i32) -> Result<i64, String> {
+        let mut is_integer: i32 = 0;
+        let value = unchecked { ebe_lua_to_integer(self.l, n, &mut is_integer as *i32) };
+        if n >= 1 && n <= self.args && is_integer != 0 && unchecked { lua_type(self.l, n) } == TNUMBER {
+            Ok(value)
+        } else {
+            Err(self.bad(n, "an integer"))
+        }
+    }
+
+    /// Argument `n` as a number.
+    pub fn number(&self, n: i32) -> Result<f64, String> {
+        if n >= 1 && n <= self.args && unchecked { lua_type(self.l, n) } == TNUMBER {
+            Ok(unchecked { ebe_lua_to_number(self.l, n) })
+        } else {
+            Err(self.bad(n, "a number"))
+        }
+    }
+
+    /// Argument `n` as Lua takes it in a condition: false only when nil or false.
+    pub fn bool(&self, n: i32) -> bool {
+        n >= 1 && n <= self.args && unchecked { lua_toboolean(self.l, n) } != 0
+    }
+
+    /// Argument `n`, a string.
+    pub fn str(&self, n: i32) -> Result<String, String> {
+        if n >= 1 && n <= self.args {
+            match unchecked { string_at(self.l, n) } {
+                Some(text) => return Ok(text),
+                None => {}
+            }
+        }
+        Err(self.bad(n, "a string"))
+    }
+
+    /// Argument `n`, a table.
+    pub fn table(&self, n: i32) -> Result<Table, String> {
+        match self.value(n) {
+            Value::Table(t) => Ok(t),
+            _ => Err(self.bad(n, "a table")),
+        }
+    }
+
+    /// Argument `n`, a function.
+    pub fn function(&self, n: i32) -> Result<Function, String> {
+        match self.value(n) {
+            Value::Function(f) => Ok(f),
+            _ => Err(self.bad(n, "a function")),
+        }
+    }
+
+    /// The number of argument `n`, a handle of `kind`.
+    pub fn handle(&self, n: i32, kind: Kind) -> Result<u64, String> {
+        if n >= 1 && n <= self.args {
+            match unchecked { self.lua.handle_at(self.l, n) } {
+                Some(handle) => {
+                    if handle.kind.index == kind.index {
+                        return Ok(handle.id);
+                    }
+                }
+                None => {}
+            }
+        }
+        let wanted = self.lua.kind_name(kind);
+        Err(self.bad(n, format("a {}", wanted).as_str()))
+    }
+
+    /// Push a result.
+    pub fn push(&mut self, value: Value) {
+        unchecked {
+            lua_checkstack(self.l, 4);
+            push_value(self.lua, self.l, &value);
+        }
+    }
+
+    /// Push `value` and return 1, for a function of one result: `call.returns(Value::Int(3))`.
+    pub fn returns(&mut self, value: Value) -> Result<i32, String> {
+        self.push(value);
+        Ok(1)
+    }
+
+    fn bad(&self, n: i32, wanted: str) -> String {
+        let found = if n < 1 || n > self.args { "nothing" } else { type_name_at(self.l, n) };
+        format("bad argument #{} ({} expected, got {})", n, wanted, found)
+    }
+}
+
+/// What Lua calls the type of the value at `index`.
+fn type_name_at(l: *u8, index: i32) -> str {
+    match unchecked { lua_type(l, index) } {
+        TNIL => "nil",
+        TBOOLEAN => "boolean",
+        TLIGHTUSERDATA => "userdata",
+        TNUMBER => "number",
+        TSTRING => "string",
+        TTABLE => "table",
+        TFUNCTION => "function",
+        TUSERDATA => "userdata",
+        TTHREAD => "thread",
+        _ => "nothing",
+    }
+}

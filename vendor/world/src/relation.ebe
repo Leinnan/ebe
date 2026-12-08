@@ -1,0 +1,368 @@
+// Relationships: a component on a source entity that names a target entity, kept in step
+// with a component on the target that lists its sources, after Bevy's relationships.
+// [ChildOf] and [Children] are one.
+
+/// A component on a *source* entity that names a *target* entity, kept in step with the
+/// target's `Target` component, the list of its sources. [World::relate] gives a source its
+/// relationship and [World::unrelate] takes it away; the world keeps both sides in step,
+/// and neither component can be inserted, removed or edited by other means.
+///
+/// ```
+/// use world::{Entity, Relationship, World};
+///
+/// #[copy]
+/// struct Likes { whom: Entity }
+/// struct LikedBy { list: Vec<Entity> }
+///
+/// impl Relationship for Likes {
+///     type Target = LikedBy;
+///     fn target(&self) -> Entity { self.whom }
+///     fn to(target: Entity) -> Likes { Likes { whom: target } }
+///     fn sources(target: &LikedBy) -> [Entity] { target.list.as_slice() }
+///     fn sources_mut(target: &mut LikedBy) -> &mut Vec<Entity> { &mut target.list }
+///     fn collection(sources: Vec<Entity>) -> LikedBy { LikedBy { list: sources } }
+///     fn linked() -> bool { false }
+/// }
+///
+/// let mut world = World::new();
+/// let (ada, bo, cy) = (world.spawn(), world.spawn(), world.spawn());
+/// world.relate::<Likes>(ada, cy);
+/// world.relate::<Likes>(bo, cy);
+/// assert(world.sources::<Likes>(cy).len() == 2);
+/// world.despawn(cy);                 // not linked: ada and bo stay, without a Likes
+/// assert(world.is_alive(ada) && world.target::<Likes>(ada).is_none());
+/// ```
+pub trait Relationship {
+    /// The component of the target: the list of its sources.
+    type Target;
+    /// The entity this source names.
+    fn target(&self) -> Entity;
+    /// The relationship to `target`.
+    fn to(target: Entity) -> Self;
+    /// The sources a target lists, in the order they were related.
+    fn sources(target: &Target) -> [Entity];
+    /// The list of sources, to change.
+    fn sources_mut(target: &mut Target) -> &mut Vec<Entity>;
+    /// The target component listing `sources`.
+    fn collection(sources: Vec<Entity>) -> Target;
+    /// Whether despawning a target despawns its sources (as despawning a parent despawns
+    /// its children); otherwise the sources only lose the relationship.
+    fn linked() -> bool {
+        true
+    }
+    /// Whether a chain of the relationship may not come back round to where it started
+    /// (as a parent may not be below its child).
+    fn acyclic() -> bool {
+        false
+    }
+    /// Whether an entity may be related to itself.
+    fn reflexive() -> bool {
+        false
+    }
+}
+
+/// A relationship type the world knows, from [World::relationship].
+#[copy]
+struct RelationInfo {
+    source: u64,
+    target: u64,
+    on_despawn: fn(&mut World, Entity),
+}
+
+fn relation_on_despawn<R: Relationship>(world: &mut World, entity: Entity) {
+    let sources = world.sources::<R>(entity);
+    if !sources.is_empty() {
+        if R::linked() {
+            for source in &sources {
+                world.despawn(*source);
+            }
+        } else {
+            for source in &sources {
+                if world.target::<R>(*source) == Some(entity) {
+                    world.relation_edit = true;
+                    defer {
+                        world.relation_edit = false;
+                    }
+                    world.notify_unrelate::<R>(entity, *source);
+                    world.unlink::<R>(entity, *source);
+                }
+            }
+        }
+    }
+    if let Some(target) = world.target::<R>(entity) {
+        world.unlink_for_despawn::<R>(target, entity);
+    }
+}
+
+impl World {
+    /// Make `R` a relationship the world keeps in step: both its components become
+    /// read-only to other means of change, and despawning an entity on either side updates
+    /// the other. [World::relate] does this the first time it is used; [ChildOf] is known
+    /// from the start.
+    pub fn relationship<R: Relationship>(&mut self) {
+        let source = type_id::<R>();
+        for info in &self.relations {
+            if info.source == source {
+                return;
+            }
+        }
+        self.check_structural();
+        let target = type_id::<R::Target>();
+        let a = self.column::<R>();
+        let b = self.column::<R::Target>();
+        let flags = self.columns[a as usize].flags();
+        self.columns[a as usize].set_flags(flags | RELATION);
+        let flags = self.columns[b as usize].flags();
+        self.columns[b as usize].set_flags(flags | RELATION);
+        self.relations.push(RelationInfo { source, target, on_despawn: relation_on_despawn::<R> });
+    }
+
+    /// Relate `source` to `target`, taking it from the target it had: `source` gets an
+    /// `R` and `target` lists it in its `R::Target`. Panics when either is not alive, when
+    /// `R` refuses the entity itself as its target, or, for an acyclic relationship, when
+    /// this would make a cycle.
+    pub fn relate<R: Relationship>(&mut self, source: Entity, target: Entity) {
+        self.relationship::<R>();
+        self.check_relation_edit::<R>(source, Some(target));
+        if !self.is_alive(source) || !self.is_alive(target) {
+            panic("cannot relate {} to {}: both have to be alive", source, target);
+        }
+        if source == target && !R::reflexive() {
+            panic("cannot relate {} to itself with `{}`", source, type_name::<R>());
+        }
+        let old = self.target::<R>(source);
+        if old == Some(target) {
+            return;
+        }
+        if R::acyclic() {
+            let mut up = Some(target);
+            while let Some(at) = up {
+                if at == source {
+                    panic("cannot make {} a child of {}, which is itself below it", source, target);
+                }
+                up = self.target::<R>(at);
+                if up == Some(at) {
+                    break;
+                }
+            }
+        }
+        self.relation_edit = true;
+        defer {
+            self.relation_edit = false;
+        }
+        if let Some(old) = old {
+            self.notify_unrelate::<R>(old, source);
+            self.unlink::<R>(old, source);
+        }
+        let tick = self.write_tick();
+        self.put(source, R::to(target), tick);
+        let collections = self.table::<R::Target>();
+        let slot = collections.slot_of(target);
+        if slot == ABSENT {
+            let mut list: Vec<Entity> = Vec::new();
+            list.push(source);
+            self.put(target, R::collection(list), tick);
+        } else {
+            R::sources_mut(&mut collections.values[slot as usize]).push(source);
+            collections.stamp(slot as usize, tick);
+        }
+        self.notify_insert(type_id::<R>(), source, true);
+        if slot == ABSENT {
+            self.notify_insert(type_id::<R::Target>(), target, true);
+        }
+    }
+
+    /// Take `source`'s `R` away, and take it from its target's list. The source stays
+    /// alive.
+    pub fn unrelate<R: Relationship>(&mut self, source: Entity) {
+        self.check_relation_edit::<R>(source, None);
+        if let Some(target) = self.target::<R>(source) {
+            self.relation_edit = true;
+            defer {
+                self.relation_edit = false;
+            }
+            self.notify_unrelate::<R>(target, source);
+            self.unlink::<R>(target, source);
+        }
+    }
+
+    /// The entity `source`'s `R` names, if it has one.
+    pub fn target<R: Relationship>(&self, source: Entity) -> Option<Entity> {
+        let table = self.table_if::<R>()?;
+        let slot = table.slot_of(source);
+        if slot == ABSENT { None } else { Some(table.values[slot as usize].target()) }
+    }
+
+    /// A snapshot of the sources related to `target` by `R`, in the order they were related.
+    pub fn sources<R: Relationship>(&self, target: Entity) -> Vec<Entity> {
+        let mut found: Vec<Entity> = Vec::new();
+        if let Some(table) = self.table_if::<R::Target>() {
+            let slot = table.slot_of(target);
+            if slot != ABSENT {
+                found.extend_from_slice(R::sources(&table.values[slot as usize]));
+            }
+        }
+        found
+    }
+
+    /// Call `visit` with each source related to `target` by `R`, without a snapshot. The
+    /// relationship may not change during the visits.
+    pub fn for_each_source<R: Relationship>(&self, target: Entity, visit: |Entity| -> ()) {
+        let table = match self.table_if::<R::Target>() {
+            Some(table) => table,
+            None => return,
+        };
+        let slot = table.slot_of(target);
+        if slot == ABSENT {
+            return;
+        }
+        let list = R::sources(&table.values[slot as usize]);
+        for source in list {
+            visit(source);
+        }
+    }
+
+    /// Every entity related to `entity` through a chain of `R`, nearest first: the
+    /// descendants, for [ChildOf].
+    pub fn related_below<R: Relationship>(&self, entity: Entity) -> Vec<Entity> {
+        let mut found = self.sources::<R>(entity);
+        let mut at = 0;
+        while at < found.len() {
+            let next = found[at];
+            let more = self.sources::<R>(next);
+            for e in &more {
+                if *e != next {
+                    found.push(*e);
+                }
+            }
+            at += 1;
+            if !R::acyclic() && found.len() > self.len() {
+                break;
+            }
+        }
+        found
+    }
+
+    /// The end of the chain of `R` from `entity`: the root, for [ChildOf].
+    pub fn related_root<R: Relationship>(&self, entity: Entity) -> Entity {
+        let mut at = entity;
+        let mut steps = 0usize;
+        while let Some(next) = self.target::<R>(at) {
+            if next == at || steps > self.len() {
+                break;
+            }
+            at = next;
+            steps += 1;
+        }
+        at
+    }
+
+    /// Whether the component type numbered `id` is one side of a relationship.
+    pub fn is_relationship_component(&self, id: u64) -> bool {
+        match self.column_of(id) {
+            Some(column) => (self.columns[column as usize].flags() & RELATION) != 0,
+            None => false,
+        }
+    }
+
+    fn check_relation_id(&self, id: u64) {
+        if self.is_relationship_component(id) {
+            panic("use set_parent or remove_parent (relate or unrelate) to change `{}`", self.component_type_name(id).unwrap_or("relationship components"));
+        }
+    }
+
+    /// Whether `entity` has a component of either side of some relationship.
+    fn in_relation(&self, entity: Entity) -> bool {
+        for column in &self.entities.components[entity.index as usize] {
+            if (self.columns[*column as usize].flags() & RELATION) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Run the despawn handling of every relationship for `entity`.
+    fn despawn_related(&mut self, entity: Entity) {
+        if !self.in_relation(entity) {
+            return;
+        }
+        let mut i = 0;
+        while i < self.relations.len() {
+            let info = self.relations[i];
+            (info.on_despawn)(self, entity);
+            i += 1;
+        }
+    }
+
+    fn check_relation_edit<R: Relationship>(&self, source: Entity, target: Option<Entity>) {
+        self.check_structural();
+        if self.relation_edit {
+            panic("cannot re-enter a hierarchy edit");
+        }
+        if !self.despawning.is_empty()
+            && (self.under_despawn::<R>(source) || target.is_some_and(|next| self.under_despawn::<R>(*next))) {
+                panic("cannot edit a despawning hierarchy");
+            }
+    }
+
+    fn under_despawn<R: Relationship>(&self, entity: Entity) -> bool {
+        let mut next = Some(entity);
+        let mut steps = 0usize;
+        while let Some(at) = next {
+            if self.despawning.contains(&at) {
+                return true;
+            }
+            next = self.target::<R>(at);
+            if next == Some(at) || steps > self.len() {
+                break;
+            }
+            steps += 1;
+        }
+        false
+    }
+
+    fn last_source<R: Relationship>(&self, target: Entity) -> bool {
+        match self.table_if::<R::Target>() {
+            Some(table) => {
+                let slot = table.slot_of(target);
+                slot != ABSENT && R::sources(&table.values[slot as usize]).len() == 1
+            }
+            None => false,
+        }
+    }
+
+    fn notify_unrelate<R: Relationship>(&mut self, target: Entity, source: Entity) {
+        self.notify_remove(type_id::<R>(), source);
+        if self.last_source::<R>(target) {
+            self.notify_remove(type_id::<R::Target>(), target);
+        }
+    }
+
+    fn unlink_for_despawn<R: Relationship>(&mut self, target: Entity, source: Entity) {
+        if !self.despawning.contains(&target) && self.last_source::<R>(target) {
+            self.relation_edit = true;
+            defer {
+                self.relation_edit = false;
+            }
+            self.notify_remove(type_id::<R::Target>(), target);
+        }
+        self.unlink::<R>(target, source);
+    }
+
+    fn unlink<R: Relationship>(&mut self, target: Entity, source: Entity) {
+        self.take::<R>(source);
+        let tick = self.write_tick();
+        if let Some(table) = self.table_if::<R::Target>() {
+            let slot = table.slot_of(target);
+            if slot != ABSENT {
+                let slot = slot as usize;
+                R::sources_mut(&mut table.values[slot]).retain(|e: &Entity| -> bool { *e != source });
+                if R::sources(&table.values[slot]).is_empty() {
+                    self.take::<R::Target>(target);
+                } else {
+                    table.stamp(slot, tick);
+                }
+            }
+        }
+    }
+}

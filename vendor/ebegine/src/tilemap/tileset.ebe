@@ -1,0 +1,169 @@
+//! Tile definitions, sprite-sheet UVs, flip flags, and animated tile sequences for
+//! [TileMap].
+
+use ebegine::kit::Atlas;
+use ebegine::sprite::TextureId;
+use gfx_core::Rect;
+
+/// Flip tile horizontally.
+pub const TILE_FLIP_H: u8 = 1;
+/// Flip tile vertically.
+pub const TILE_FLIP_V: u8 = 2;
+/// Flip tile across its main diagonal (swap X/Y; combines with H/V for all 90° rotations,
+/// matching Tiled's GID flip bits).
+pub const TILE_FLIP_D: u8 = 4;
+
+/// One frame of an animated tile.
+#[copy]
+#[reflect]
+pub struct TileAnimFrame {
+    /// 1-based tile ID in the [TileSet] shown during this frame.
+    pub tile_id: u32,
+    /// Frame duration in seconds.
+    pub duration: f32,
+}
+
+/// Metadata for a single tile in a [TileSet].
+pub struct TileDef {
+    /// Normalized UV rectangle `(x, y, width, height)` in `0..1`.
+    pub uv: Rect,
+    /// Whether this tile blocks movement (used by [TileMap::solid_rects]).
+    pub solid: bool,
+    /// Optional game-defined tag (terrain type, hazard bitmask, footstep material).
+    pub tag: u32,
+    /// Optional frame sequence; empty for static tiles.
+    pub anim: Vec<TileAnimFrame>,
+}
+
+/// A collection of 1-based tile definitions backed by a [Scene2d] [TextureId].
+/// Tile ID `0` is always empty; valid tile IDs start at `1`.
+pub struct TileSet {
+    /// Texture registered with [ebegine::sprite::Scene2d::texture].
+    pub texture: TextureId,
+    /// World width of one tile.
+    pub tile_width: f32,
+    /// World height of one tile.
+    pub tile_height: f32,
+    defs: Vec<TileDef>,
+}
+
+impl TileSet {
+    /// Empty tileset with tile world size `(tile_width, tile_height)`.
+    pub fn new(texture: TextureId, tile_width: f32, tile_height: f32) -> TileSet {
+        TileSet { texture, tile_width, tile_height, defs: Vec::new() }
+    }
+
+    /// Builds a tileset from a regular [kit::Atlas] grid (`1..=atlas.len()`).
+    pub fn from_atlas(texture: TextureId, atlas: &Atlas, tile_width: f32, tile_height: f32) -> TileSet {
+        let mut set = TileSet::new(texture, tile_width, tile_height);
+        let n = atlas.len();
+        let mut i = 0;
+        while i < n {
+            set.add(atlas.uv(i), false, 0);
+            i += 1;
+        }
+        set
+    }
+
+    /// Builds a tileset from a uniform `columns` × `rows` grid of `pixel_w` × `pixel_h`
+    /// tiles inside a texture of `tex_w` × `tex_h` pixels.
+    pub fn from_grid(
+        texture: TextureId,
+        tile_width: f32,
+        tile_height: f32,
+        columns: i32,
+        rows: i32,
+    ) -> TileSet {
+        let atlas = Atlas::grid(tile_width.max(1.0) as i32, tile_height.max(1.0) as i32, columns, rows);
+        TileSet::from_atlas(texture, &atlas, tile_width, tile_height)
+    }
+
+    /// Appends a tile definition and returns its 1-based tile ID.
+    pub fn add(&mut self, uv: Rect, solid: bool, tag: u32) -> u32 {
+        self.defs.push(TileDef { uv, solid, tag, anim: Vec::new() });
+        self.defs.len() as u32
+    }
+
+    /// Number of defined tiles (valid IDs are `1..=len()`).
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+
+    /// Marks 1-based tile `id` as solid or passable.
+    pub fn set_solid(&mut self, id: u32, solid: bool) {
+        if id > 0 && (id as usize) <= self.defs.len() {
+            self.defs[(id - 1) as usize].solid = solid;
+        }
+    }
+
+    /// Sets the custom game tag for 1-based tile `id`.
+    pub fn set_tag(&mut self, id: u32, tag: u32) {
+        if id > 0 && (id as usize) <= self.defs.len() {
+            self.defs[(id - 1) as usize].tag = tag;
+        }
+    }
+
+    /// Attaches an animation frame loop to 1-based tile `id`.
+    pub fn set_animation(&mut self, id: u32, frames: [TileAnimFrame]) {
+        if id > 0 && (id as usize) <= self.defs.len() {
+            let mut v: Vec<TileAnimFrame> = Vec::with_capacity(frames.len());
+            for f in frames.iter() {
+                v.push(*f);
+            }
+            self.defs[(id - 1) as usize].anim = v;
+        }
+    }
+
+    /// Whether 1-based tile `id` is marked solid.
+    pub fn is_solid(&self, id: u32) -> bool {
+        if id == 0 || (id as usize) > self.defs.len() {
+            return false;
+        }
+        self.defs[(id - 1) as usize].solid
+    }
+
+    /// Whether 1-based tile `id` has animation frames.
+    pub fn is_animated(&self, id: u32) -> bool {
+        if id == 0 || (id as usize) > self.defs.len() {
+            return false;
+        }
+        !self.defs[(id - 1) as usize].anim.is_empty()
+    }
+
+    /// Borrows the [TileDef] for 1-based tile `id`.
+    pub fn get(&self, id: u32) -> Option<&TileDef> {
+        if id == 0 || (id as usize) > self.defs.len() {
+            None
+        } else {
+            Some(&self.defs[(id - 1) as usize])
+        }
+    }
+
+    /// Resolves the UV rectangle of 1-based tile `id` at `time` seconds (evaluating
+    /// animation frames when present).
+    pub fn uv_of(&self, id: u32, time: f32) -> Rect {
+        if id == 0 || (id as usize) > self.defs.len() {
+            return Rect::new(0.0, 0.0, 1.0, 1.0);
+        }
+        let def = &self.defs[(id - 1) as usize];
+        if def.anim.is_empty() {
+            return def.uv;
+        }
+        let mut total = 0.0f32;
+        for f in def.anim.iter() {
+            total += f.duration.max(0.001);
+        }
+        let t = if total > 0.0 { time - (time / total).floor() * total } else { 0.0 };
+        let mut acc = 0.0f32;
+        for f in def.anim.iter() {
+            acc += f.duration.max(0.001);
+            if t < acc {
+                if f.tile_id > 0 && (f.tile_id as usize) <= self.defs.len() {
+                    return self.defs[(f.tile_id - 1) as usize].uv;
+                }
+                return def.uv;
+            }
+        }
+        def.uv
+    }
+}

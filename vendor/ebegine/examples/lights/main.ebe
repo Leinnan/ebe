@@ -1,0 +1,238 @@
+//! Light on the ebegine engine (`ebegine::render`): a yard of pillars and balls under a sun
+//! that casts shadows in slices, two lamps that cast theirs to every side, a sky, and fog
+//! in the distance. The surfaces are the built-in `pbr` kind: chalky ground, painted
+//! pillars, a brass ball and a plastic one.
+//!
+//!   ebegine-lights                      a window; Escape quits, F toggles fullscreen,
+//!                                       N turns day into night and back
+//!   ebegine-lights --night              start at night: the lamps alone
+//!   ebegine-lights --frames 60          draw 60 frames and quit
+//!   ebegine-lights --still              time stands still: every frame is the same
+//!   ebegine-lights --headless           no window: draw to a texture
+//!   ebegine-lights --screenshot a.png   save the third frame
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, Cull, DepthAttachment, Gpu, PassDesc, SamplerDesc, Texture};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::render::{Camera, DrawList, Fog, FrameGraph, Instance, Lighting, MaterialDesc, MeshBuilder, Pbr, PointLight, QuadBatch, Queue, Renderer, Shadows, Sky, Sun, Target, Viewport, unlit_params};
+use ebegine::shader::Library;
+use gfx_core::{Color, Rect};
+
+const PILLARS: usize = 8;
+
+/// A checkerboard of 8 by 8 squares, 64 texels across, as sRGB bytes.
+fn checker(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let light = (x / 8 + y / 8) % 2 == 0;
+            texels.extend_from_slice(if light { [235u8, 235, 230, 255].as_slice() } else { [170u8, 170, 170, 255].as_slice() });
+        }
+    }
+    gpu.texture_from_rgba("checker", 64, 64, texels.as_slice(), true, true)
+}
+
+/// A soft round dot: white, less of it towards its edge.
+fn dot(gpu: &Gpu) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32 {
+        for x in 0..32 {
+            let (dx, dy) = ((x as f32 - 15.5) / 16.0, (y as f32 - 15.5) / 16.0);
+            let inside = (1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            texels.extend_from_slice([255u8, 255, 255, (inside * inside * 255.0) as u8].as_slice());
+        }
+    }
+    gpu.texture_from_rgba("dot", 32, 32, texels.as_slice(), true, false)
+}
+
+/// The light of the yard: by day a low sun, the sky and haze; by night the lamps alone
+/// in a little light from everywhere. `lamps` are where the two lamps are.
+fn lighting(night: bool, lamps: [Vec3; 2]) -> Lighting {
+    let mut light = if night {
+        Lighting { ambient: Vec3::new(0.01, 0.012, 0.02), sky: Sky { brightness: 0.02, ..Sky::day() }, fog: Fog::distance(Color::rgb(8, 10, 16), 12.0, 40.0), ..Lighting::dark() }
+    } else {
+        Lighting { sun: Some(Sun { intensity: 0.9, ..Sun::new(Vec3::new(-0.5, -0.8, -0.35)) }), sky: Sky { ambient: 0.35, ..Sky::day() }, fog: Fog::distance(Color::rgb(185, 205, 225), 18.0, 70.0), ..Lighting::dark() }
+    };
+    if night {
+        light.sky.ambient = 0.0;
+    }
+    light.shadows = Shadows { distance: 40.0, ..Shadows::new() };
+    let strength = if night { 3.0 } else { 1.5 };
+    light.points.push(PointLight::new(lamps[0], Color::rgb(255, 170, 90), strength, 9.0).with_shadows());
+    light.points.push(PointLight::new(lamps[1], Color::rgb(120, 170, 255), strength, 9.0).with_shadows());
+    light
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    night: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine lights", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+
+    let mut library = Library::new();
+    let mut renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+
+    let (checker, dot) = (checker(app.gpu()), dot(app.gpu()));
+    let repeating = app.gpu().sampler(&SamplerDesc { anisotropy: 8, ..SamplerDesc::repeat() });
+    let smooth = app.gpu().sampler(&SamplerDesc::linear());
+
+    let pbr = renderer.pbr();
+    let chalk = Pbr::new(Color::rgb(170, 180, 160)).with_metal(0.0, 0.9).with_uv(Vec2::new(8.0, 8.0), Vec2::ZERO);
+    let ground = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(chalk.params().as_slice())).with_texture(0, checker.view(), &repeating));
+    let paint = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::white()).with_metal(0.0, 0.6).params().as_slice())));
+    let brass = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::rgb(230, 180, 90)).with_metal(1.0, 0.35).params().as_slice())));
+    let plastic = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(Pbr::new(Color::rgb(200, 40, 50)).with_metal(0.0, 0.3).params().as_slice())));
+    let glow = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::ONE).as_slice())).with_texture(0, dot.view(), &smooth).with_queue(Queue::Additive).with_cull(Cull::None));
+
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(60.0, 60.0));
+    let floor = builder.build(app.gpu(), "floor");
+    builder.clear();
+    builder.cuboid(Vec3::new(0.0, 1.25, 0.0), Vec3::new(0.6, 2.5, 0.6));
+    let pillar = builder.build(app.gpu(), "pillar");
+    builder.clear();
+    builder.sphere(Vec3::ZERO, 0.8, 24, 32);
+    let ball = builder.build(app.gpu(), "ball");
+    let mut halos = QuadBatch::new("halos");
+
+    let mut graph = FrameGraph::new();
+    let mut list = DrawList::new();
+    let mut night = options.night;
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        if keys.key_pressed(input::KEY_N) {
+            night = !night;
+        }
+        let time = if options.still { 1.0 } else { frame.time as f32 };
+
+        // the camera circles the yard slowly
+        let eye = Vec3::new(10.0 * (time * 0.1).sin(), 4.5, 10.0 * (time * 0.1).cos());
+        let camera = Camera::perspective(0.8).looking_at(eye, Vec3::new(0.0, 0.8, 0.0), Vec3::Y).with_range(0.1, 200.0);
+        let view = camera.seen_in(Viewport::new(frame.width(), frame.height()));
+
+        // one lamp goes round between the pillars, the other bobs in the middle
+        let lamps = [Vec3::new(2.6 * (time * 0.7).cos(), 1.3, 2.6 * (time * 0.7).sin()), Vec3::new(-1.2, 1.0 + 0.5 * (time * 1.3).sin(), 0.4)];
+
+        list.clear();
+        list.draw(&floor, &ground, Mat4::IDENTITY);
+        let mut pillars: Vec<Instance> = Vec::with_capacity(PILLARS);
+        for i in 0..PILLARS {
+            let angle = (i as f32 + 0.5) / PILLARS as f32 * 2.0 * f32::PI;
+            let tint = if i % 2 == 0 { Vec4::new(0.9, 0.85, 0.7, 1.0) } else { Vec4::new(0.55, 0.65, 0.8, 1.0) };
+            pillars.push(Instance::at(Vec3::new(4.5 * angle.cos(), 0.0, 4.5 * angle.sin())).with_tint(tint));
+        }
+        list.draw_instances(&pillar, &paint, pillars.as_slice());
+        list.draw(&ball, &brass, Mat4::from_translation(Vec3::new(1.4, 0.8, -0.6)));
+        list.draw(&ball, &plastic, Mat4::from_translation(Vec3::new(-0.4, 0.8, 1.6)));
+
+        // a halo where each lamp is: light that is added, and casts no shadow
+        halos.clear();
+        halos.billboard(&view, lamps[0], Vec2::new(0.5, 0.5), 0.0, Rect::new(0.0, 0.0, 1.0, 1.0), Color::rgb(255, 190, 120));
+        halos.billboard(&view, lamps[1], Vec2::new(0.5, 0.5), 0.0, Rect::new(0.0, 0.0, 1.0, 1.0), Color::rgb(150, 190, 255));
+        halos.upload(app.gpu());
+        match halos.mesh() {
+            Some(mesh) => list.draw(mesh, &glow, Mat4::IDENTITY),
+            None => {}
+        }
+
+        // the frame: the light, the shadow maps, then the scene with four samples a pixel
+        graph.begin();
+        renderer.begin(app.gpu(), time);
+        renderer.set_lighting(app.gpu(), &lighting(night, lamps), &view);
+        renderer.draw_shadows(app.gpu(), frame.encoder(), &list);
+        let scene = graph.multisampled(app.gpu(), "scene", frame.width(), frame.height(), app.format(), 4);
+        let depth = graph.depth(app.gpu(), "scene depth", frame.width(), frame.height(), 4);
+        {
+            let color = ColorAttachment::resolved(scene.view(), frame.view(), Vec4::new(0.0, 0.0, 0.0, 1.0));
+            let mut pass = graph.pass(frame.encoder(), "scene", &PassDesc::with_depth([color].as_slice(), DepthAttachment::clear(depth.view())));
+            let target = Target::of(scene.view(), Some(depth.view()));
+            renderer.draw_solid(app.gpu(), &pass, target, &view, &list);
+            renderer.draw_sky(app.gpu(), &pass, target, &view);
+            renderer.draw_blended(app.gpu(), &pass, target, &view, &list);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+
+        drawn += 1;
+        if drawn == 2 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 3 {
+            let stats = renderer.stats();
+            let mut wrong = app.gpu().error_count() as usize;
+            for error in renderer.take_errors().iter() {
+                eprintln("ebegine-lights: {}", error);
+                wrong += 1;
+            }
+            println("drawing {}x{}, {} errors", width, height, wrong);
+            println("{} draws from {} views, {} shadow maps", stats.draws, stats.views, renderer.shadow_views());
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the sky, the ground in the sun, and the ground in a pillar's shadow
+                let (sky, sunny, shaded) = (image.get(400, 12), image.get(400, 560), image.get(100, 470));
+                println("sky {} {} {}, ground {} {} {}, shadow {} {} {}", sky.r, sky.g, sky.b, sunny.r, sunny.g, sunny.b, shaded.r, shaded.g, shaded.b);
+            }
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, night: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--night" {
+            options.night = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-lights: {}", why),
+    }
+    println("done");
+}

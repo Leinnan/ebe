@@ -1,0 +1,663 @@
+// Post-processing: the scene is drawn into a texture that holds light as it is, past white,
+// which then glows (bloom), is graded and tone-mapped into the screen's colours, has its
+// corners darkened and its channels parted, and is smoothed at its edges (FXAA).
+
+use core::math3d::Vec3;
+use raylib;
+use raylib::{Color, MultiRenderTexture, Rectangle, RenderTexture, Shader, Texture, Vector2, Vector3};
+
+/// How much a game asks of the GPU, for [PostSettings::preset] and [Shadows::preset]: Low for
+/// weak machines and the browser, High for a desktop GPU.
+#[copy]
+#[reflect]
+pub enum Quality {
+    /// No bloom, two shadow slices of 1024 pixels.
+    Low,
+    /// Bloom of 5 levels, three shadow slices of 1024 pixels.
+    Medium,
+    /// Bloom of 6 levels, four shadow slices of 2048 pixels.
+    High,
+}
+
+/// The glow around bright parts of the scene, made by blurring it at smaller and smaller
+/// sizes and adding the blurs together.
+#[copy]
+#[reflect]
+pub struct Bloom {
+    /// Whether to draw it.
+    pub enabled: bool,
+    /// How much of the glow is in the picture, about 0.05 to 0.5.
+    pub intensity: f32,
+    /// How bright light must be to glow, after the exposure: 0 lets all light glow a little,
+    /// as Bevy's default does, 1 only what is past white.
+    pub threshold: f32,
+    /// How gently light starts to glow around the threshold, 0 to 1.
+    pub knee: f32,
+    /// How far the glow spreads, 0 to 1: how much each wider blur counts against the one
+    /// inside it.
+    pub radius: f32,
+    /// How many times the scene is halved for the blurs, 1 to 8: more spreads wider and costs
+    /// more.
+    pub levels: u32,
+    /// Add the glow to the light, instead of mixing it in: with mixing, which keeps the
+    /// picture's energy and is Bevy's default, the glow takes from the scene what it adds.
+    pub additive: bool,
+}
+
+impl Bloom {
+    /// A soft glow, as Bevy's default bloom.
+    pub fn new() -> Bloom {
+        Bloom { enabled: true, intensity: 0.15, threshold: 0.0, knee: 0.5, radius: 0.7, levels: 5, additive: false }
+    }
+
+    /// No glow.
+    pub fn off() -> Bloom {
+        Bloom { enabled: false, ..Bloom::new() }
+    }
+}
+
+/// How the light is graded before the tone map, in linear light. Each setting leaves the
+/// picture alone at its default.
+#[copy]
+#[reflect]
+pub struct Grading {
+    /// Warmer (towards 1) or cooler (towards -1).
+    pub temperature: f32,
+    /// Towards magenta (1) or green (-1).
+    pub tint: f32,
+    /// How far colours are from grey: 0 grey, 1 as they are, above 1 stronger.
+    pub saturation: f32,
+    /// How far light is pushed from middle grey: 1 as it is.
+    pub contrast: f32,
+    /// Added to the dark parts, per channel: 0 as it is.
+    pub lift: Vec3,
+    /// The power of the middle tones, per channel: 1 as it is, above 1 brighter.
+    pub gamma: Vec3,
+    /// What the light is multiplied by, per channel: 1 as it is.
+    pub gain: Vec3,
+}
+
+impl Grading {
+    /// No grading.
+    pub fn new() -> Grading {
+        Grading { temperature: 0.0, tint: 0.0, saturation: 1.0, contrast: 1.0, lift: Vec3::ZERO, gamma: Vec3::ONE, gain: Vec3::ONE }
+    }
+
+    /// What white balance multiplies each channel by, from the temperature and the tint.
+    fn white_balance(self) -> Vec3 {
+        let t = self.temperature.clamp(-1.0, 1.0);
+        let g = self.tint.clamp(-1.0, 1.0);
+        Vec3::new(1.0 + 0.2 * t + 0.05 * g, 1.0 - 0.1 * g, 1.0 - 0.2 * t + 0.05 * g)
+    }
+}
+
+/// What [PostProcess] does to the scene. The exposure and the tone map are the renderer's own
+/// (`Renderer::exposure` and `Renderer::tonemap`).
+#[copy]
+#[reflect]
+pub struct PostSettings {
+    /// The glow around bright parts.
+    pub bloom: Bloom,
+    /// The grade.
+    pub grading: Grading,
+    /// How dark the corners get, 0 to 1.
+    pub vignette: f32,
+    /// How far the red and blue channels part at the edges, in pixels.
+    pub chromatic_aberration: f32,
+    /// Whether edges are smoothed with FXAA.
+    pub fxaa: bool,
+}
+
+impl PostSettings {
+    /// Bloom, FXAA, and nothing else.
+    pub fn new() -> PostSettings {
+        PostSettings { bloom: Bloom::new(), grading: Grading::new(), vignette: 0.0, chromatic_aberration: 0.0, fxaa: true }
+    }
+
+    /// The settings for a quality: Low has no bloom, Medium 5 levels of it and High 6.
+    pub fn preset(quality: Quality) -> PostSettings {
+        let bloom = match quality {
+            Quality::Low => Bloom::off(),
+            Quality::Medium => Bloom::new(),
+            Quality::High => Bloom { levels: 6, ..Bloom::new() },
+        };
+        PostSettings { bloom, ..PostSettings::new() }
+    }
+}
+
+impl Shadows {
+    /// The shadows for a quality: two slices of 1024 pixels reaching 60 units and hard-edged
+    /// for Low, three of 1024 reaching 100 for Medium, four of 2048 reaching 150 for High.
+    pub fn preset(quality: Quality) -> Shadows {
+        match quality {
+            Quality::Low => Shadows { cascades: 2, size: 1024, distance: 60.0, softness: 0.0, ..Shadows::new() },
+            Quality::Medium => Shadows { cascades: 3, size: 1024, distance: 100.0, ..Shadows::new() },
+            Quality::High => Shadows { cascades: 4, size: 2048, distance: 150.0, ..Shadows::new() },
+        }
+    }
+}
+
+/// The most bloom levels.
+pub const MAX_BLOOM_LEVELS: u32 = 8;
+
+#[copy]
+struct CompositeLocs {
+    bloom_map: i32,
+    bloom_mode: i32,
+    bloom_intensity: i32,
+    exposure: i32,
+    tonemap: i32,
+    output_linear: i32,
+    texel: i32,
+    aberration: i32,
+    vignette: i32,
+    white_balance: i32,
+    saturation: i32,
+    contrast: i32,
+    lift: i32,
+    gamma: i32,
+    gain: i32,
+}
+
+/// Post-processing for a lit scene: draw the scene between [PostProcess::begin] and
+/// [PostProcess::end], then put it on the screen with [PostProcess::draw].
+///
+/// ```no_run
+/// # use core::math3d::Mat4;
+/// # fn post_frame(mut renderer: Renderer, camera: Camera, viewport: Viewport, mesh: GpuMesh, material: PbrMaterial, transform: Mat4) -> Result<(), String> {
+/// let mut post = PostProcess::new(PostSettings::preset(Quality::High))?;
+/// // each frame, after renderer.prepare and the shadows
+/// post.begin(&mut renderer, viewport);
+/// camera.begin(post.viewport());
+/// renderer.draw_sky(camera);
+/// renderer.draw(&mesh, &material, transform);
+/// Camera::end();
+/// post.end(&mut renderer);
+/// raylib::begin_drawing();
+/// post.draw(viewport);
+/// // the UI, at the window's own resolution
+/// raylib::end_drawing();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The scene's texture holds half floats, so light past white keeps its brightness for the
+/// bloom and the tone map; where the GPU cannot draw into them (WebGL 2 without the extension
+/// `EXT_color_buffer_float`), it holds bytes and the light is clamped at white.
+pub struct PostProcess {
+    /// What it does to the scene; change it at any time.
+    pub settings: PostSettings,
+    scene: Option<MultiRenderTexture>,
+    ldr: Option<RenderTexture>,
+    bloom: Vec<RenderTexture>,
+    width: i32,
+    height: i32,
+    format: i32,
+    prefilter: Shader,
+    downsample: Shader,
+    upsample: Shader,
+    composite: Shader,
+    fxaa: Shader,
+    prefilter_locs: (i32, i32, i32, i32),
+    downsample_texel: i32,
+    upsample_locs: (i32, i32),
+    composite_locs: CompositeLocs,
+    fxaa_texel: i32,
+    exposure: f32,
+    tonemap: Tonemap,
+    linear_before: bool,
+}
+
+impl PostProcess {
+    /// Compiles the shaders. The textures are made at the first [PostProcess::begin], at the
+    /// viewport's size. Call after `init_window`.
+    pub fn new(settings: PostSettings) -> Result<PostProcess, String> {
+        let mut library = ShaderLibrary::new();
+        library.add("engine3d/downsample13", DOWNSAMPLE13);
+        let mut shaders: Vec<Shader> = Vec::new();
+        let sources = [PREFILTER_FS, DOWNSAMPLE_FS, UPSAMPLE_FS, COMPOSITE_FS, FXAA_FS];
+        for i in 0..sources.len() {
+            let mut fs = String::from(PASS_HEAD);
+            if i == 3 {
+                fs.push_str(TONEMAP);
+            }
+            fs.push_str(sources[i]);
+            match library.load(PASS_VS, fs.as_str()) {
+                Ok(s) => shaders.push(s),
+                Err(e) => {
+                    for s in shaders.iter() {
+                        raylib::unload_shader(*s);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let (prefilter, downsample, upsample, composite, fxaa) = (shaders[0], shaders[1], shaders[2], shaders[3], shaders[4]);
+        let c = |name: str| -> i32 { raylib::shader_location(composite, name) };
+        let composite_locs = CompositeLocs {
+            bloom_map: c("bloomMap"),
+            bloom_mode: c("bloomMode"),
+            bloom_intensity: c("bloomIntensity"),
+            exposure: c("exposure"),
+            tonemap: c("tonemap"),
+            output_linear: c("outputLinear"),
+            texel: c("texel"),
+            aberration: c("aberration"),
+            vignette: c("vignette"),
+            white_balance: c("whiteBalance"),
+            saturation: c("saturation"),
+            contrast: c("contrast"),
+            lift: c("lift"),
+            gamma: c("gamma"),
+            gain: c("gain"),
+        };
+        raylib::set_shader_value_i32(composite, composite_locs.output_linear, 0);
+        Ok(PostProcess {
+            settings,
+            scene: None,
+            ldr: None,
+            bloom: Vec::new(),
+            width: 0,
+            height: 0,
+            format: raylib::PIXELFORMAT_UNCOMPRESSED_R16G16B16A16,
+            prefilter,
+            downsample,
+            upsample,
+            composite,
+            fxaa,
+            prefilter_locs: (raylib::shader_location(prefilter, "texel"), raylib::shader_location(prefilter, "threshold"), raylib::shader_location(prefilter, "knee"), raylib::shader_location(prefilter, "exposure")),
+            downsample_texel: raylib::shader_location(downsample, "texel"),
+            upsample_locs: (raylib::shader_location(upsample, "texel"), raylib::shader_location(upsample, "radius")),
+            composite_locs,
+            fxaa_texel: raylib::shader_location(fxaa, "texel"),
+            exposure: 1.0,
+            tonemap: Tonemap::AgX,
+            linear_before: false,
+        })
+    }
+
+    /// The size of the scene's texture, in pixels: that of the last viewport given to
+    /// [PostProcess::begin].
+    pub fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    /// Whether the scene's texture holds light past white (half floats) or only up to it.
+    pub fn is_hdr(&self) -> bool {
+        self.format == raylib::PIXELFORMAT_UNCOMPRESSED_R16G16B16A16
+    }
+
+    /// The viewport to draw the scene with between [PostProcess::begin] and
+    /// [PostProcess::end]: all of the scene's texture.
+    pub fn viewport(&self) -> Viewport {
+        Viewport { x: 0, y: 0, width: self.width, height: self.height }
+    }
+
+    /// Starts drawing the scene into the texture, cleared, at the size of `viewport` (the
+    /// part of the screen it will be drawn on), and has `renderer` leave its light linear
+    /// until [PostProcess::end]. Call after `Renderer::prepare` and the shadows, before
+    /// `begin_drawing`.
+    pub fn begin(&mut self, renderer: &mut Renderer, viewport: Viewport) {
+        self.fit(viewport.width.max(1), viewport.height.max(1));
+        self.linear_before = renderer.output_linear;
+        renderer.set_output_linear(true);
+        if let Some(scene) = self.scene {
+            raylib::begin_texture_mode_mrt(scene);
+            raylib::clear_background(Color::black());
+        }
+    }
+
+    /// Stops drawing the scene, puts `renderer` back as it was, and runs the bloom and the
+    /// grade, leaving the picture for [PostProcess::draw].
+    pub fn end(&mut self, renderer: &mut Renderer) {
+        raylib::end_texture_mode();
+        renderer.set_output_linear(self.linear_before);
+        self.exposure = renderer.exposure;
+        self.tonemap = renderer.tonemap;
+        let Some(scene) = self.scene else { return };
+        let source = scene.textures[0];
+        let levels = self.bloom_levels();
+        if levels > 0 {
+            let b = self.settings.bloom;
+            let (texel, threshold, knee, exposure) = self.prefilter_locs;
+            raylib::set_shader_value_vec2(self.prefilter, texel, texel_of(source));
+            raylib::set_shader_value_f32(self.prefilter, threshold, b.threshold.max(0.0));
+            raylib::set_shader_value_f32(self.prefilter, knee, b.knee.clamp(0.0, 1.0) * b.threshold.max(0.0) + 0.00001);
+            raylib::set_shader_value_f32(self.prefilter, exposure, self.exposure);
+            pass(self.prefilter, source, self.bloom[0], false, None);
+            for i in 1..levels {
+                raylib::set_shader_value_vec2(self.downsample, self.downsample_texel, texel_of(self.bloom[i - 1].texture));
+                pass(self.downsample, self.bloom[i - 1].texture, self.bloom[i], false, None);
+            }
+            // from the smallest up, each blur is mixed into the one above it
+            let (up_texel, radius) = self.upsample_locs;
+            raylib::set_shader_value_f32(self.upsample, radius, b.radius.clamp(0.0, 1.0));
+            let mut i = levels - 1;
+            while i > 0 {
+                raylib::set_shader_value_vec2(self.upsample, up_texel, texel_of(self.bloom[i].texture));
+                pass(self.upsample, self.bloom[i].texture, self.bloom[i - 1], true, None);
+                i -= 1;
+            }
+        }
+        if self.settings.fxaa {
+            if let Some(ldr) = self.ldr {
+                self.set_composite(source, levels);
+                pass(self.composite, source, ldr, false, Some((self.composite_locs.bloom_map, self.bloom_texture(levels))));
+            }
+        }
+    }
+
+    /// Draws the picture on the screen over `viewport`, after [PostProcess::end] and inside
+    /// `begin_drawing`.
+    pub fn draw(&self, viewport: Viewport) {
+        let Some(scene) = self.scene else { return };
+        let dest = Rectangle::new(viewport.x as f32, viewport.y as f32, viewport.width as f32, viewport.height as f32);
+        let (shader, texture) = match self.ldr {
+            Some(ldr) if self.settings.fxaa => {
+                raylib::set_shader_value_vec2(self.fxaa, self.fxaa_texel, texel_of(ldr.texture));
+                (self.fxaa, ldr.texture)
+            }
+            _ => {
+                self.set_composite(scene.textures[0], self.bloom_levels());
+                (self.composite, scene.textures[0])
+            }
+        };
+        raylib::begin_shader_mode(shader);
+        if shader.id == self.composite.id {
+            raylib::set_shader_value_texture(shader, self.composite_locs.bloom_map, self.bloom_texture(self.bloom_levels()));
+        }
+        raylib::draw_texture_pro(texture, flipped(texture), dest, Vector2::zero(), 0.0, Color::white());
+        raylib::end_shader_mode();
+    }
+
+    /// Frees the shaders and the textures. Call before `close_window`.
+    pub fn unload(self) {
+        self.free_targets();
+        for s in [self.prefilter, self.downsample, self.upsample, self.composite, self.fxaa].iter() {
+            raylib::unload_shader(*s);
+        }
+    }
+
+    fn bloom_levels(&self) -> usize {
+        let b = self.settings.bloom;
+        if !b.enabled || b.intensity <= 0.0 {
+            return 0;
+        }
+        (b.levels.clamp(1, MAX_BLOOM_LEVELS) as usize).min(self.bloom.len())
+    }
+
+    fn set_composite(&self, scene: Texture, levels: usize) {
+        let s = self.composite;
+        let l = self.composite_locs;
+        let p = self.settings;
+        let g = p.grading;
+        raylib::set_shader_value_i32(s, l.bloom_mode, if levels == 0 { 0 } else if p.bloom.additive { 2 } else { 1 });
+        raylib::set_shader_value_f32(s, l.bloom_intensity, p.bloom.intensity.max(0.0));
+        raylib::set_shader_value_f32(s, l.exposure, self.exposure);
+        raylib::set_shader_value_i32(s, l.tonemap, tonemap_code(self.tonemap));
+        raylib::set_shader_value_vec2(s, l.texel, texel_of(scene));
+        raylib::set_shader_value_f32(s, l.aberration, p.chromatic_aberration.max(0.0));
+        raylib::set_shader_value_f32(s, l.vignette, p.vignette.clamp(0.0, 1.0));
+        raylib::set_shader_value_vec3(s, l.white_balance, Vector3::from_math3d(g.white_balance()));
+        raylib::set_shader_value_f32(s, l.saturation, g.saturation.max(0.0));
+        raylib::set_shader_value_f32(s, l.contrast, g.contrast.max(0.01));
+        raylib::set_shader_value_vec3(s, l.lift, Vector3::from_math3d(g.lift));
+        raylib::set_shader_value_vec3(s, l.gamma, Vector3::from_math3d(g.gamma.max(Vec3::splat(0.01))));
+        raylib::set_shader_value_vec3(s, l.gain, Vector3::from_math3d(g.gain));
+    }
+
+    /// The texture the composite reads the glow from; with no bloom, any texture, as the
+    /// sampler must point at one.
+    fn bloom_texture(&self, levels: usize) -> Texture {
+        if levels > 0 { self.bloom[0].texture } else { self.scene.unwrap().textures[0] }
+    }
+
+    /// Makes the textures for a `width` by `height` scene, unless they are that size.
+    fn fit(&mut self, width: i32, height: i32) {
+        if self.scene.is_some() && width == self.width && height == self.height {
+            return;
+        }
+        self.free_targets();
+        self.scene = None;
+        self.ldr = None;
+        self.bloom.clear();
+        self.width = width;
+        self.height = height;
+        let mut scene = raylib::load_render_texture_mrt(width, height, [self.format].as_slice());
+        if scene.is_err() && self.format != raylib::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 {
+            self.format = raylib::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+            scene = raylib::load_render_texture_mrt(width, height, [self.format].as_slice());
+        }
+        let Ok(scene) = scene else { return };
+        smooth(scene.textures[0]);
+        self.scene = Some(scene);
+        let ldr = raylib::load_render_texture(width, height);
+        smooth(ldr.texture);
+        self.ldr = Some(ldr);
+        let (mut w, mut h) = (width, height);
+        for _ in 0..MAX_BLOOM_LEVELS {
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+            match color_target(w, h, self.format) {
+                Some(t) => self.bloom.push(t),
+                None => break,
+            }
+            if w == 1 && h == 1 {
+                break;
+            }
+        }
+    }
+
+    fn free_targets(&self) {
+        if let Some(s) = self.scene {
+            raylib::unload_render_texture_mrt(s);
+        }
+        if let Some(t) = self.ldr {
+            raylib::unload_render_texture(t);
+        }
+        for t in self.bloom.iter() {
+            raylib::unload_render_texture(*t);
+        }
+    }
+}
+
+/// Draws all of `source` over all of `target` through `shader`; with `mix`, mixed into what
+/// `target` holds by the alpha the shader writes. `extra` is a second texture for the sampler
+/// at that location: raylib forgets such textures each time it draws, so they are bound here.
+fn pass(shader: Shader, source: Texture, target: RenderTexture, mix: bool, extra: Option<(i32, Texture)>) {
+    raylib::begin_texture_mode(target);
+    if !mix {
+        raylib::clear_background(Color::black());
+    }
+    raylib::begin_shader_mode(shader);
+    raylib::begin_blend_mode(raylib::BLEND_ALPHA);
+    if let Some((location, texture)) = extra {
+        raylib::set_shader_value_texture(shader, location, texture);
+    }
+    let dest = Rectangle::new(0.0, 0.0, target.texture.width as f32, target.texture.height as f32);
+    raylib::draw_texture_pro(source, flipped(source), dest, Vector2::zero(), 0.0, Color::white());
+    raylib::end_blend_mode();
+    raylib::end_shader_mode();
+    raylib::end_texture_mode();
+}
+
+/// All of a render texture, which is upside down.
+fn flipped(t: Texture) -> Rectangle {
+    Rectangle::new(0.0, 0.0, t.width as f32, -(t.height as f32))
+}
+
+fn texel_of(t: Texture) -> Vector2 {
+    Vector2::new(1.0 / (t.width.max(1) as f32), 1.0 / (t.height.max(1) as f32))
+}
+
+fn smooth(t: Texture) {
+    raylib::set_texture_filter(t, raylib::TEXTURE_FILTER_BILINEAR);
+    raylib::set_texture_wrap(t, raylib::TEXTURE_WRAP_CLAMP);
+}
+
+/// A render texture of one colour texture in `format` and no depth buffer.
+fn color_target(width: i32, height: i32, format: i32) -> Option<RenderTexture> {
+    unchecked {
+        let id = raylib::rlLoadFramebuffer();
+        if id == 0 {
+            return None;
+        }
+        let tex = raylib::rlLoadTexture(null(), width, height, format, 1);
+        raylib::rlFramebufferAttach(id, tex, raylib::RL_ATTACHMENT_COLOR_CHANNEL0, raylib::RL_ATTACHMENT_TEXTURE2D, 0);
+        let complete = raylib::rlFramebufferComplete(id);
+        let none = Texture { id: 0, width, height, mipmaps: 1, format };
+        let target = RenderTexture { id, texture: Texture { id: tex, ..none }, depth: none };
+        if !complete {
+            raylib::unload_render_texture(target);
+            return None;
+        }
+        smooth(target.texture);
+        Some(target)
+    }
+}
+
+const PASS_VS: str = "
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+uniform mat4 mvp;
+out vec2 fragTexCoord;
+void main() {
+    fragTexCoord = vertexTexCoord;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+";
+
+const PASS_HEAD: str = "
+in vec2 fragTexCoord;
+uniform sampler2D texture0;
+uniform vec2 texel;
+out vec4 finalColor;
+";
+
+// The 13 taps of Jimenez's bloom downsample (Call of Duty, 2014), which keep thin bright
+// lines from flickering as they move.
+const DOWNSAMPLE13: str = "
+vec3 downsample13(vec2 uv) {
+    vec3 a = texture(texture0, uv + texel * vec2(-2.0, 2.0)).rgb;
+    vec3 b = texture(texture0, uv + texel * vec2(0.0, 2.0)).rgb;
+    vec3 c = texture(texture0, uv + texel * vec2(2.0, 2.0)).rgb;
+    vec3 d = texture(texture0, uv + texel * vec2(-2.0, 0.0)).rgb;
+    vec3 e = texture(texture0, uv).rgb;
+    vec3 f = texture(texture0, uv + texel * vec2(2.0, 0.0)).rgb;
+    vec3 g = texture(texture0, uv + texel * vec2(-2.0, -2.0)).rgb;
+    vec3 h = texture(texture0, uv + texel * vec2(0.0, -2.0)).rgb;
+    vec3 i = texture(texture0, uv + texel * vec2(2.0, -2.0)).rgb;
+    vec3 j = texture(texture0, uv + texel * vec2(-1.0, 1.0)).rgb;
+    vec3 k = texture(texture0, uv + texel * vec2(1.0, 1.0)).rgb;
+    vec3 l = texture(texture0, uv + texel * vec2(-1.0, -1.0)).rgb;
+    vec3 m = texture(texture0, uv + texel * vec2(1.0, -1.0)).rgb;
+    return e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+}
+";
+
+const PREFILTER_FS: str = "
+uniform float threshold;
+uniform float knee;
+uniform float exposure;
+#include \"engine3d/downsample13\"
+void main() {
+    // clamped against fireflies and against what is not a number
+    vec3 c = min(downsample13(fragTexCoord) * exposure, vec3(64.0));
+    c = max(c, vec3(0.0));
+    float bright = max(c.r, max(c.g, c.b));
+    float soft = clamp(bright - threshold + knee, 0.0, 2.0 * knee);
+    soft = soft * soft / (4.0 * knee);
+    float keep = max(soft, bright - threshold) / max(bright, 0.00001);
+    finalColor = vec4(c * keep, 1.0);
+}
+";
+
+const DOWNSAMPLE_FS: str = "
+#include \"engine3d/downsample13\"
+void main() {
+    finalColor = vec4(downsample13(fragTexCoord), 1.0);
+}
+";
+
+const UPSAMPLE_FS: str = "
+uniform float radius;
+void main() {
+    vec2 uv = fragTexCoord;
+    vec3 c = texture(texture0, uv).rgb * 4.0;
+    c += (texture(texture0, uv + texel * vec2(-1.0, 0.0)).rgb + texture(texture0, uv + texel * vec2(1.0, 0.0)).rgb
+        + texture(texture0, uv + texel * vec2(0.0, -1.0)).rgb + texture(texture0, uv + texel * vec2(0.0, 1.0)).rgb) * 2.0;
+    c += texture(texture0, uv + texel * vec2(-1.0, -1.0)).rgb + texture(texture0, uv + texel * vec2(1.0, -1.0)).rgb
+        + texture(texture0, uv + texel * vec2(-1.0, 1.0)).rgb + texture(texture0, uv + texel * vec2(1.0, 1.0)).rgb;
+    finalColor = vec4(c / 16.0, radius);
+}
+";
+
+const COMPOSITE_FS: str = "
+uniform sampler2D bloomMap;
+uniform int bloomMode;
+uniform float bloomIntensity;
+uniform float aberration;
+uniform float vignette;
+uniform vec3 whiteBalance;
+uniform float saturation;
+uniform float contrast;
+uniform vec3 lift;
+uniform vec3 gamma;
+uniform vec3 gain;
+
+void main() {
+    vec2 uv = fragTexCoord;
+    vec3 c;
+    if (aberration > 0.0) {
+        vec2 d = (uv - 0.5) * 2.0 * aberration * texel;
+        c = vec3(texture(texture0, uv - d).r, texture(texture0, uv).g, texture(texture0, uv + d).b);
+    } else {
+        c = texture(texture0, uv).rgb;
+    }
+    if (bloomMode == 1) c = mix(c, texture(bloomMap, uv).rgb, bloomIntensity);
+    if (bloomMode == 2) c += texture(bloomMap, uv).rgb * bloomIntensity;
+    c = max(c * whiteBalance, vec3(0.0));
+    c = 0.18 * pow(c / 0.18 + 0.000001, vec3(contrast));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = max(mix(vec3(luma), c, saturation), vec3(0.0));
+    c = pow(max(c * gain + lift, vec3(0.0)), 1.0 / gamma);
+    vec3 o = toScreen(c);
+    o *= 1.0 - vignette * smoothstep(0.4, 1.4, length(uv * 2.0 - 1.0));
+    // against banding in dark gradients
+    float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    o += (noise - 0.5) / 255.0;
+    finalColor = vec4(o, 1.0);
+}
+";
+
+// FXAA after Timothy Lottes: where the picture's brightness changes across an edge, blend
+// along the edge.
+const FXAA_FS: str = "
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    vec2 uv = fragTexCoord;
+    vec3 m = texture(texture0, uv).rgb;
+    float lm = luma(m);
+    float nw = luma(texture(texture0, uv + texel * vec2(-1.0, -1.0)).rgb);
+    float ne = luma(texture(texture0, uv + texel * vec2(1.0, -1.0)).rgb);
+    float sw = luma(texture(texture0, uv + texel * vec2(-1.0, 1.0)).rgb);
+    float se = luma(texture(texture0, uv + texel * vec2(1.0, 1.0)).rgb);
+    float lo = min(lm, min(min(nw, ne), min(sw, se)));
+    float hi = max(lm, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.0312, hi * 0.125)) {
+        finalColor = vec4(m, 1.0);
+        return;
+    }
+    vec2 dir = vec2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    float reduce = max((nw + ne + sw + se) * 0.03125, 0.0078125);
+    float scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * scale, vec2(-8.0), vec2(8.0)) * texel;
+    vec3 a = 0.5 * (texture(texture0, uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture(texture0, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+    vec3 b = a * 0.5 + 0.25 * (texture(texture0, uv - dir * 0.5).rgb + texture(texture0, uv + dir * 0.5).rgb);
+    float lb = luma(b);
+    finalColor = vec4((lb < lo || lb > hi) ? a : b, 1.0);
+}
+";

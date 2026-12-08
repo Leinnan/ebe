@@ -1,0 +1,533 @@
+/// Begin a frame on a named process-wide stream. Different streams may overlap.
+/// A second frame on a busy stream, or a frame begun while tracing is paused, is inert.
+/// Call [TraceFrame::finish] when the work and any pacing for the frame are done.
+#[cfg(not(arch = "wasm32"))]
+pub fn trace_frame(stream: str) -> TraceFrame {
+    unchecked {
+        if atomic_load(&TRACE_STATE as *usize) == TRACE_ON {
+            trace_structure_lock();
+            let frame = trace_frame_begin(stream);
+            trace_structure_unlock();
+            return frame;
+        }
+    }
+    TraceFrame { stream: 0, number: 0 }
+}
+
+#[cfg(arch = "wasm32")]
+pub fn trace_frame(_stream: str) -> TraceFrame {
+    TraceFrame { stream: 0, number: 0 }
+}
+
+/// An open frame. Dropping it leaves an incomplete frame in the trace.
+pub struct TraceFrame {
+    stream: usize,
+    number: u64,
+}
+
+impl TraceFrame {
+    /// Record the frame as complete and capture its heap measurements.
+    pub fn finish(mut self) {
+        self.close(1);
+    }
+
+    /// Omit this frame from the inspector, for example when a loop received a quit event.
+    pub fn discard(mut self) {
+        self.close(3);
+    }
+
+    #[cfg(not(arch = "wasm32"))]
+    fn close(&mut self, status: u8) {
+        if self.stream == 0 {
+            return;
+        }
+        unchecked {
+            trace_structure_lock();
+            if atomic_load(&TRACE_STATE as *usize) == TRACE_ON {
+                let stream = self.stream as *TraceStream;
+                if (*stream).active == self.number {
+                    trace_frame_end(stream, trace_ticks(), status);
+                }
+            }
+            trace_structure_unlock();
+        }
+        self.stream = 0;
+    }
+
+    #[cfg(arch = "wasm32")]
+    fn close(&mut self, _status: u8) {}
+}
+
+impl Drop for TraceFrame {
+    fn drop(&mut self) {
+        self.close(0);
+    }
+}
+
+/// Begin a named region that applies to all frame streams until its guard is dropped.
+/// Frames belong to the region and its ancestors if the frame began inside it.
+#[cfg(not(arch = "wasm32"))]
+pub fn trace_region(name: str) -> TraceRegion {
+    unchecked {
+        if atomic_load(&TRACE_STATE as *usize) == TRACE_ON {
+            trace_structure_lock();
+            let region = trace_region_begin(name);
+            trace_structure_unlock();
+            return region;
+        }
+    }
+    TraceRegion { token: 0 }
+}
+
+#[cfg(arch = "wasm32")]
+pub fn trace_region(_name: str) -> TraceRegion {
+    TraceRegion { token: 0 }
+}
+
+/// A process-wide region. Drop nested regions before their parents.
+pub struct TraceRegion {
+    token: u64,
+}
+
+impl TraceRegion {
+    /// End the region before the guard's scope ends.
+    pub fn finish(mut self) {
+        trace_region_close(self.token);
+        self.token = 0;
+    }
+}
+
+impl Drop for TraceRegion {
+    fn drop(&mut self) {
+        trace_region_close(self.token);
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn trace_region_close(_token: u64) {}
+
+#[cfg(not(arch = "wasm32"))]
+fn trace_region_close(token: u64) {
+    if token == 0 {
+        return;
+    }
+    unchecked {
+        trace_structure_lock();
+        if atomic_load(&TRACE_STATE as *usize) == TRACE_ON {
+            trace_region_end(token);
+        }
+        trace_structure_unlock();
+    }
+}
+
+// The allocator calls through this hook only after a traced entry point enables it. A native
+// hook takes the old address out before free/realloc can let another thread reuse it.
+static TRACE_HEAP_HOOK: usize = 0;
+
+#[optimize(speed)]
+unchecked fn trace_heap_remove(ptr: *u8, release: bool) -> usize {
+    let hook = atomic_load(&TRACE_HEAP_HOOK as *usize);
+    if hook == 0 {
+        return 0;
+    }
+    let call = hook as *u8 as fn(*u8, usize, usize) -> usize;
+    call(ptr, if release { 1 } else { 0 }, 0)
+}
+
+#[optimize(speed)]
+unchecked fn trace_heap_add(ptr: *u8, old: usize, size: usize) {
+    let hook = atomic_load(&TRACE_HEAP_HOOK as *usize);
+    if hook != 0 {
+        let call = hook as *u8 as fn(*u8, usize, usize) -> usize;
+        call(ptr, old, size);
+    }
+}
+
+static TRACE_STRUCTURE_LOST: usize = 0;
+static TRACE_STRUCTURE: usize = 0;
+
+// The structure lock orders marker timestamps and heap changes. Its critical sections only
+// allocate through libc. The writer never takes this lock and can always drain the queue.
+unchecked fn trace_structure_lock() {
+    let lock = &TRACE_MARK_LOCK as *usize;
+    while atomic_cas(lock, 0, 1) != 0 {
+        sched_yield();
+    }
+}
+
+unchecked fn trace_structure_unlock() {
+    atomic_store(&TRACE_MARK_LOCK as *usize, 0);
+}
+
+struct TraceStructure {
+    streams: *TraceStream,
+    first_region: *TraceScope,
+    last_region: *TraceScope,
+    next_id: u64,
+    active_frames: usize,
+    heap: *TraceAllocation,
+    capacity: usize,
+    occupied: usize,
+    entries: usize,
+    heap_lost: bool,
+    live: u64,
+    allocated: u64,
+    allocations: u64,
+}
+
+struct TraceStream {
+    next: *TraceStream,
+    id: u64,
+    name_len: usize,
+    number: u64,
+    active: u64,
+    peak: u64,
+    allocated_at_start: u64,
+    allocations_at_start: u64,
+}
+
+struct TraceScope {
+    parent: *TraceScope,
+    child: *TraceScope,
+    token: u64,
+    visible: u64,
+    name_len: usize,
+}
+
+#[copy]
+struct TraceAllocation {
+    ptr: usize,
+    size: usize,
+}
+
+unchecked fn trace_structure_start() {
+    let state = trace_alloc_raw(size_of::<TraceStructure>(), true) as *TraceStructure;
+    if state.is_null() {
+        atomic_store(&TRACE_STRUCTURE_LOST as *usize, 1);
+        return;
+    }
+    (&TRACE_STRUCTURE as *usize).write(state as usize);
+    atomic_store(&TRACE_HEAP_HOOK as *usize, trace_heap_event as *u8 as usize);
+}
+
+unchecked fn trace_structure_id(state: *TraceStructure) -> u64 {
+    (*state).next_id += 1;
+    (*state).next_id
+}
+
+unchecked fn trace_structure_emit(kind: u8, tick: u64, words: [u64], tail: [u8]) -> bool {
+    while atomic_load(&TRACE_QUEUED as *usize) >= TRACE_MAX_QUEUED && atomic_load(&TRACE_STATE as *usize) == TRACE_ON {
+        trace_sleep_ms(1);
+    }
+    if atomic_load(&TRACE_STATE as *usize) != TRACE_ON {
+        return false;
+    }
+    let payload = words.len() * 8 + tail.len();
+    let size = 5 + payload;
+    let block = trace_alloc_raw(TRACE_BLOCK_HEADER * size_of::<u64>() + size, true) as *u64;
+    if block.is_null() {
+        atomic_store(&TRACE_STRUCTURE_LOST as *usize, 1);
+        return false;
+    }
+    block.add(TRACE_AT_USED).write(size as u64);
+    block.add(TRACE_AT_DROPPED).write(tick);
+    let bytes = block.add(TRACE_BLOCK_HEADER) as *u8;
+    bytes.write(kind);
+    let mut at = 1;
+    let mut length = payload as u64;
+    while at < 5 {
+        bytes.add(at).write((length & 255) as u8);
+        length = length >> 8;
+        at += 1;
+    }
+    for word in words {
+        let mut v = word;
+        for i in 0..8 {
+            bytes.add(at + i).write((v & 255) as u8);
+            v = v >> 8;
+        }
+        at += 8;
+    }
+    if !tail.is_empty() {
+        memcpy(bytes.add(at), tail.ptr(), tail.len());
+    }
+    trace_push(block, TRACE_CLAIM_QUEUED);
+    true
+}
+
+unchecked fn trace_frame_begin(name: str) -> TraceFrame {
+    let empty = TraceFrame { stream: 0, number: 0 };
+    let state = (&TRACE_STRUCTURE as *usize).read() as *TraceStructure;
+    if state.is_null() || atomic_load(&TRACE_STATE as *usize) != TRACE_ON || atomic_load(&TRACE_MARK_COUNT as *usize) % 2 == 1 {
+        return empty;
+    }
+    // Leave room for the fixed-width prefix in the on-disk block length.
+    if name.len() > u32::MAX as usize - 24 {
+        return empty;
+    }
+    let mut stream = (*state).streams;
+    while !stream.is_null() {
+        if (*stream).name_len == name.len() && memcmp(stream.add(1) as *u8, name.ptr(), name.len()) == 0 {
+            break;
+        }
+        stream = (*stream).next;
+    }
+    if stream.is_null() {
+        stream = trace_alloc_raw(size_of::<TraceStream>() + name.len(), true) as *TraceStream;
+        if stream.is_null() {
+            atomic_store(&TRACE_STRUCTURE_LOST as *usize, 1);
+            return empty;
+        }
+        (*stream).id = trace_structure_id(state);
+        if !trace_structure_emit(TRACE_KIND_STREAM, 0, [(*stream).id].as_slice(), name.bytes()) {
+            trace_free_raw(stream as *u8);
+            return empty;
+        }
+        (*stream).name_len = name.len();
+        memcpy(stream.add(1) as *u8, name.ptr(), name.len());
+        (*stream).next = (*state).streams;
+        (*state).streams = stream;
+    }
+    if (*stream).active != 0 {
+        return empty;
+    }
+    let number = (*stream).number + 1;
+    let region = (*state).last_region;
+    let region_id = if region.is_null() { 0 } else { (*region).visible };
+    let tick = trace_ticks();
+    if !trace_structure_emit(TRACE_KIND_FRAME_BEGIN, tick, [(*stream).id, number, tick, region_id].as_slice(), "".bytes()) {
+        return empty;
+    }
+    (*stream).number = number;
+    (*stream).active = number;
+    (*stream).peak = (*state).live;
+    (*stream).allocated_at_start = (*state).allocated;
+    (*stream).allocations_at_start = (*state).allocations;
+    (*state).active_frames += 1;
+    TraceFrame { stream: stream as usize, number: number }
+}
+
+unchecked fn trace_frame_end(stream: *TraceStream, tick: u64, status: u8) {
+    let state = (&TRACE_STRUCTURE as *usize).read() as *TraceStructure;
+    let measured = status == 1 && !(*state).heap_lost;
+    let live = if measured { (*state).live } else { 0 };
+    let peak = if measured { (*stream).peak } else { 0 };
+    let allocated = if measured { (*state).allocated - (*stream).allocated_at_start } else { 0 };
+    let allocations = if measured { (*state).allocations - (*stream).allocations_at_start } else { 0 };
+    let flags = [if measured { 2u8 } else { status }];
+    trace_structure_emit(TRACE_KIND_FRAME_END, tick, [(*stream).id, (*stream).active, tick, live, peak, allocated, allocations].as_slice(), flags.as_slice());
+    (*stream).active = 0;
+    (*state).active_frames -= 1;
+}
+
+unchecked fn trace_region_begin(name: str) -> TraceRegion {
+    let empty = TraceRegion { token: 0 };
+    let state = (&TRACE_STRUCTURE as *usize).read() as *TraceStructure;
+    if state.is_null() || atomic_load(&TRACE_STATE as *usize) != TRACE_ON || name.len() > u32::MAX as usize - 24 {
+        return empty;
+    }
+    let scope = trace_alloc_raw(size_of::<TraceScope>() + name.len(), true) as *TraceScope;
+    if scope.is_null() {
+        atomic_store(&TRACE_STRUCTURE_LOST as *usize, 1);
+        return empty;
+    }
+    let parent = (*state).last_region;
+    (*scope).parent = parent;
+    (*scope).token = trace_structure_id(state);
+    (*scope).name_len = name.len();
+    memcpy(scope.add(1) as *u8, name.ptr(), name.len());
+    if parent.is_null() {
+        (*state).first_region = scope;
+    } else {
+        (*parent).child = scope;
+    }
+    (*state).last_region = scope;
+    if atomic_load(&TRACE_MARK_COUNT as *usize) % 2 == 0 {
+        trace_region_show(state, scope, trace_ticks());
+    }
+    TraceRegion { token: (*scope).token }
+}
+
+unchecked fn trace_region_show(state: *TraceStructure, scope: *TraceScope, tick: u64) {
+    let parent = (*scope).parent;
+    let parent_id = if parent.is_null() { 0 } else { (*parent).visible };
+    let id = trace_structure_id(state);
+    let name = slice_from_raw(scope.add(1) as *u8, (*scope).name_len);
+    if trace_structure_emit(TRACE_KIND_REGION_BEGIN, tick, [id, parent_id, tick].as_slice(), name) {
+        (*scope).visible = id;
+    }
+}
+
+unchecked fn trace_region_hide(scope: *TraceScope, tick: u64, complete: bool) {
+    if (*scope).visible != 0 {
+        let flags = [if complete { 1u8 } else { 0u8 }];
+        trace_structure_emit(TRACE_KIND_REGION_END, tick, [(*scope).visible, tick].as_slice(), flags.as_slice());
+        (*scope).visible = 0;
+    }
+}
+
+unchecked fn trace_region_end(token: u64) {
+    let state = (&TRACE_STRUCTURE as *usize).read() as *TraceStructure;
+    let mut target = (*state).last_region;
+    while !target.is_null() && (*target).token != token {
+        target = (*target).parent;
+    }
+    if target.is_null() {
+        return;
+    }
+    let tick = trace_ticks();
+    let parent = (*target).parent;
+    let mut scope = (*state).last_region;
+    while scope != parent {
+        let prev = (*scope).parent;
+        trace_region_hide(scope, tick, scope == target);
+        trace_free_raw(scope as *u8);
+        scope = prev;
+    }
+    (*state).last_region = parent;
+    if parent.is_null() {
+        (*state).first_region = null();
+    } else {
+        (*parent).child = null();
+    }
+}
+
+unchecked fn trace_structure_pause(paused: bool, tick: u64) {
+    let state = (&TRACE_STRUCTURE as *usize).read() as *TraceStructure;
+    if state.is_null() {
+        return;
+    }
+    if paused {
+        let mut stream = (*state).streams;
+        while !stream.is_null() {
+            if (*stream).active != 0 {
+                trace_frame_end(stream, tick, 0);
+            }
+            stream = (*stream).next;
+        }
+        let mut scope = (*state).last_region;
+        while !scope.is_null() {
+            trace_region_hide(scope, tick, false);
+            scope = (*scope).parent;
+        }
+    } else {
+        let mut scope = (*state).first_region;
+        while !scope.is_null() {
+            trace_region_show(state, scope, tick);
+            scope = (*scope).child;
+        }
+    }
+}
+
+// Open-addressed pointer table. It grows or compacts before tombstones can fill it.
+// The pointer value 1 marks a removed entry. Core allocations are always aligned.
+#[optimize(speed)]
+fn trace_heap_slot(ptr: usize, capacity: usize) -> usize {
+    let bits = ptr >> 4;
+    (bits ^ (bits >> 5) ^ (bits >> 16)).wrapping_mul(0x9E3779B1usize) & (capacity - 1)
+}
+
+#[optimize(speed)]
+unchecked fn trace_heap_find(table: *TraceAllocation, capacity: usize, ptr: usize) -> *TraceAllocation {
+    let mut i = trace_heap_slot(ptr, capacity);
+    let mut removed = null::<TraceAllocation>();
+    loop {
+        let slot = table.add(i);
+        if (*slot).ptr == ptr {
+            return slot;
+        }
+        if (*slot).ptr == 0 {
+            return if removed.is_null() { slot } else { removed };
+        }
+        if (*slot).ptr == 1 && removed.is_null() {
+            removed = slot;
+        }
+        i = (i + 1) & (capacity - 1);
+    }
+}
+
+unchecked fn trace_heap_grow(state: *TraceStructure) -> bool {
+    let before = (*state).capacity;
+    let capacity = if before == 0 { 256 } else if (*state).entries >= before / 2 { before * 2 } else { before };
+    if capacity > isize::MAX as usize / size_of::<TraceAllocation>() {
+        return false;
+    }
+    let table = trace_alloc_raw(capacity * size_of::<TraceAllocation>(), true) as *TraceAllocation;
+    if table.is_null() {
+        return false;
+    }
+    let old = (*state).heap;
+    for i in 0..before {
+        let entry = old.add(i).read();
+        if entry.ptr > 1 {
+            trace_heap_find(table, capacity, entry.ptr).write(entry);
+        }
+    }
+    trace_free_raw(old as *u8);
+    (*state).heap = table;
+    (*state).capacity = capacity;
+    (*state).occupied = (*state).entries;
+    true
+}
+
+#[optimize(speed)]
+fn trace_heap_event(ptr: *u8, old: usize, size: usize) -> usize {
+    unchecked {
+        if atomic_load(&TRACE_STATE as *usize) != TRACE_ON || pthread_self() == atomic_load(&TRACE_WRITER_ID as *usize) {
+            return 0;
+        }
+        trace_structure_lock();
+        let state = (&TRACE_STRUCTURE as *usize).read() as *TraceStructure;
+        let found = if atomic_load(&TRACE_STATE as *usize) == TRACE_ON && !(*state).heap_lost {
+            trace_heap_update(state, ptr as usize, old, size)
+        } else {
+            0
+        };
+        trace_structure_unlock();
+        found
+    }
+}
+
+#[optimize(speed)]
+unchecked fn trace_heap_update(state: *TraceStructure, ptr: usize, old: usize, size: usize) -> usize {
+    if size == 0 {
+        if (*state).entries == 0 {
+            return 0;
+        }
+        let slot = trace_heap_find((*state).heap, (*state).capacity, ptr);
+        if (*slot).ptr != ptr {
+            return 0;
+        }
+        let previous = (*slot).size;
+        (*slot).ptr = 1;
+        (*state).entries -= 1;
+        if old != 0 {
+            (*state).live -= previous as u64;
+        }
+        return previous;
+    }
+    if (*state).occupied >= (*state).capacity / 2 && !trace_heap_grow(state) {
+        (*state).heap_lost = true;
+        return 0;
+    }
+    let slot = trace_heap_find((*state).heap, (*state).capacity, ptr);
+    if (*slot).ptr == 0 {
+        (*state).occupied += 1;
+    }
+    (*state).entries += 1;
+    (*slot).ptr = ptr;
+    (*slot).size = size;
+    (*state).allocated += size as u64;
+    (*state).allocations += 1;
+    (*state).live = (*state).live - old as u64 + size as u64;
+    if size > old && (*state).active_frames != 0 {
+        let mut stream = (*state).streams;
+        while !stream.is_null() {
+            if (*stream).active != 0 {
+                (*stream).peak = max((*stream).peak, (*state).live);
+            }
+            stream = (*stream).next;
+        }
+    }
+    0
+}

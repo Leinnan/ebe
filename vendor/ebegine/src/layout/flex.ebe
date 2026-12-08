@@ -1,0 +1,1114 @@
+// Flexbox, after taffy's implementation of the CSS Flexbox algorithm (its step numbers are
+// the specification's), without right-to-left text and baselines.
+
+struct FlexItem {
+    node: NodeId,
+    order: u32,
+    size: OSize,
+    width_auto: bool,
+    height_auto: bool,
+    min_size: OSize,
+    max_size: OSize,
+    aspect_ratio: Option<f32>,
+    align_self: Align,
+    scroll_container: bool,
+    flex_shrink: f32,
+    flex_grow: f32,
+    flex_basis_is_definite: bool,
+    resolved_minimum_main_size: f32,
+    inset: OSides,
+    margin: Sides,
+    margin_auto: AutoSides,
+    padding: Sides,
+    border: Sides,
+    flex_basis: f32,
+    inner_flex_basis: f32,
+    violation: f32,
+    frozen: bool,
+    content_flex_fraction: f32,
+    hypothetical_inner: Size,
+    hypothetical_outer: Size,
+    target: Size,
+    outer_target: Size,
+    offset_main: f32,
+    offset_cross: f32,
+}
+
+struct FlexLine {
+    start: usize,
+    end: usize,
+    cross_size: f32,
+    offset_cross: f32,
+}
+
+struct FlexConstants {
+    row: bool,
+    reverse: bool,
+    wrap: bool,
+    wrap_reverse: bool,
+    min_size: OSize,
+    max_size: OSize,
+    margin: Sides,
+    border: Sides,
+    content_inset: Sides,
+    scroll_container: bool,
+    gap: Size,
+    align_items: Align,
+    align_content: Justify,
+    justify_content: Justify,
+    node_outer: OSize,
+    node_inner: OSize,
+    known_main_definite: bool,
+    has_definite_main: bool,
+    has_definite_cross: bool,
+    cross_available_definite: bool,
+    container: Size,
+    inner_container: Size,
+}
+
+impl Layout {
+    fn compute_flexbox(&mut self, node: NodeId, input: Input) -> Size {
+        let idx = node.index as usize;
+        let parent_w = input.parent.width;
+        let aspect = self.nodes[idx].style.aspect_ratio;
+        let padding = self.sides(self.nodes[idx].style.padding, parent_w);
+        let border = self.sides(self.nodes[idx].style.border, parent_w);
+        let pb = Size::new(padding.horizontal() + border.horizontal(), padding.vertical() + border.vertical());
+        let min_size = self.min_size_of(idx, input.parent).with_aspect(aspect);
+        let max_size = self.max_size_of(idx, input.parent).with_aspect(aspect);
+        let clamped_style = match input.sizing {
+            Sizing::Inherent => self.size_of(idx, input.parent).with_aspect(aspect).clamp(min_size, max_size),
+            Sizing::Content => OSize::none(),
+        };
+        let min_max_definite = OSize { width: min_if_max_below(min_size.width, max_size.width), height: min_if_max_below(min_size.height, max_size.height) };
+        let styled = input.known.or(min_max_definite.or(clamped_style).max_size(pb));
+        if input.mode == Mode::Size {
+            match (styled.width, styled.height) {
+                (Some(w), Some(h)) => return Size::new(w, h),
+                (Some(w), None) => {
+                    if input.horizontal_only {
+                        return Size::new(w, 0.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let definite = Definite { width: input.definite.width || input.known.width.is_none(), height: input.definite.height || input.known.height.is_none() };
+        let inner = Input { known: styled, definite, ..input };
+        self.flex_preliminary(node, inner)
+    }
+
+    fn flex_preliminary(&mut self, node: NodeId, input: Input) -> Size {
+        let mut c = self.flex_constants(node, input);
+        let mut items = self.flex_items(node, &c);
+        let available = flex_available_space(input.known, input.available, &c);
+        self.flex_base_sizes(&c, available, &mut items);
+        let mut lines = collect_lines(&c, available, &items);
+        match c.node_inner.main(c.row) {
+            Some(inner_main) => {
+                let outer_main = inner_main + c.content_inset.main_sum(c.row);
+                c.inner_container.set_main(c.row, inner_main);
+                c.container.set_main(c.row, outer_main);
+            }
+            None => {
+                self.flex_container_main_size(available, &lines, &mut items, &mut c);
+                c.node_inner.set_main(c.row, Some(c.inner_container.main(c.row)));
+                c.node_outer.set_main(c.row, Some(c.container.main(c.row)));
+                let idx = node.index as usize;
+                let gap_val = if c.row { self.nodes[idx].style.column_gap } else { self.nodes[idx].style.row_gap };
+                let resolved = self.resolve(gap_val, Some(c.inner_container.main(c.row))).unwrap_or(0.0);
+                c.gap.set_main(c.row, resolved);
+            }
+        }
+        for line in lines.iter() {
+            resolve_flexible_lengths(&mut items, line, &c);
+        }
+        for line in lines.iter() {
+            self.flex_hypothetical_cross(&mut items, line, &c, available);
+        }
+        flex_line_cross_sizes(&mut lines, &items, input.known, &c);
+        flex_align_content_stretch(&mut lines, input.known, &c);
+        self.flex_used_cross(&mut items, &lines, &c);
+        flex_main_free_space(&mut items, &lines, &c);
+        flex_cross_auto_margins(&mut items, &lines, &c);
+        let total_line_cross = flex_container_cross_size(&lines, input.known, &mut c);
+        if input.mode == Mode::Size {
+            return c.container;
+        }
+        flex_align_lines(&mut lines, &c, total_line_cross);
+        self.flex_final_pass(&mut items, &lines, &c);
+        self.flex_absolute_children(node, &c);
+        // hidden children
+        let count = self.nodes[node.index as usize].children.len();
+        for order in 0..count {
+            let child = self.nodes[node.index as usize].children[order];
+            match self.nodes[child.index as usize].style.display {
+                Display::None => self.hide(child),
+                _ => {}
+            }
+        }
+        c.container
+    }
+
+    fn flex_constants(&self, node: NodeId, input: Input) -> FlexConstants {
+        let idx = node.index as usize;
+        let style = &self.nodes[idx].style;
+        let row = match style.flex_direction {
+            FlexDirection::Row => true,
+            FlexDirection::RowReverse => true,
+            _ => false,
+        };
+        let reverse = match style.flex_direction {
+            FlexDirection::RowReverse => true,
+            FlexDirection::ColumnReverse => true,
+            _ => false,
+        };
+        let wrap = match style.flex_wrap {
+            FlexWrap::NoWrap => false,
+            _ => true,
+        };
+        let wrap_reverse = match style.flex_wrap {
+            FlexWrap::WrapReverse => true,
+            _ => false,
+        };
+        let aspect = style.aspect_ratio;
+        let parent_w = input.parent.width;
+        let margin = self.sides(style.margin, parent_w);
+        let padding = self.sides(style.padding, parent_w);
+        let border = self.sides(style.border, parent_w);
+        let align_items = match style.align_items {
+            Align::Default => Align::Stretch,
+            other => other,
+        };
+        let align_content = match style.align_content {
+            Justify::Default => Justify::Stretch,
+            other => other,
+        };
+        let scroll_container = style.overflow_x.is_scroll_container() || style.overflow_y.is_scroll_container();
+        let content_inset = padding.add(border);
+        let node_outer = input.known;
+        let node_inner = node_outer.sub(Size::new(content_inset.horizontal(), content_inset.vertical()));
+        let known_main_definite = if row { input.definite.width } else { input.definite.height };
+        let known_cross_definite = if row { input.definite.height } else { input.definite.width };
+        let has_definite_main = known_main_definite && node_outer.main(row).is_some();
+        let has_definite_cross = known_cross_definite && node_outer.cross(row).is_some();
+        let cross_available = if row { input.available.height } else { input.available.width };
+        let cross_available_definite = has_definite_cross || cross_available.is_definite();
+        let gap_basis_w = node_inner.width.unwrap_or(0.0);
+        let gap_basis_h = node_inner.height.unwrap_or(0.0);
+        let gap = Size::new(self.resolve(style.column_gap, Some(gap_basis_w)).unwrap_or(0.0), self.resolve(style.row_gap, Some(gap_basis_h)).unwrap_or(0.0));
+        FlexConstants {
+            row,
+            reverse,
+            wrap,
+            wrap_reverse,
+            min_size: self.min_size_of(idx, input.parent).with_aspect(aspect),
+            max_size: self.max_size_of(idx, input.parent).with_aspect(aspect),
+            margin,
+            border,
+            content_inset,
+            scroll_container,
+            gap,
+            align_items,
+            align_content,
+            justify_content: style.justify_content,
+            node_outer,
+            node_inner,
+            known_main_definite,
+            has_definite_main,
+            has_definite_cross,
+            cross_available_definite,
+            container: Size::zero(),
+            inner_container: Size::zero(),
+        }
+    }
+
+    fn flex_items(&self, node: NodeId, c: &FlexConstants) -> Vec<FlexItem> {
+        let percent_basis = if c.known_main_definite { c.node_inner } else { c.node_inner.with_main(c.row, None) };
+        let mut items: Vec<FlexItem> = Vec::new();
+        let children = &self.nodes[node.index as usize].children;
+        for order in 0..children.len() {
+            let child = children[order];
+            let cs = &self.nodes[child.index as usize].style;
+            match cs.position {
+                Position::Absolute => continue,
+                _ => {}
+            }
+            match cs.display {
+                Display::None => continue,
+                _ => {}
+            }
+            let aspect = cs.aspect_ratio;
+            let w = c.node_inner.width;
+            let align_self = match cs.align_self {
+                Align::Default => c.align_items,
+                other => other,
+            };
+            let item = FlexItem {
+                node: child,
+                order: order as u32,
+                size: self.size_of(child.index as usize, percent_basis).with_aspect(aspect),
+                width_auto: cs.width.is_auto(),
+                height_auto: cs.height.is_auto(),
+                min_size: self.min_size_of(child.index as usize, percent_basis),
+                max_size: self.max_size_of(child.index as usize, percent_basis),
+                aspect_ratio: aspect,
+                align_self,
+                scroll_container: cs.overflow_x.is_scroll_container() || cs.overflow_y.is_scroll_container(),
+                flex_shrink: cs.flex_shrink,
+                flex_grow: cs.flex_grow,
+                flex_basis_is_definite: false,
+                resolved_minimum_main_size: 0.0,
+                inset: OSides { left: self.resolve(cs.inset.left, c.node_inner.width), right: self.resolve(cs.inset.right, c.node_inner.width), top: self.resolve(cs.inset.top, c.node_inner.height), bottom: self.resolve(cs.inset.bottom, c.node_inner.height) },
+                margin: self.sides(cs.margin, w),
+                margin_auto: AutoSides { left: cs.margin.left.is_auto(), right: cs.margin.right.is_auto(), top: cs.margin.top.is_auto(), bottom: cs.margin.bottom.is_auto() },
+                padding: self.sides(cs.padding, w),
+                border: self.sides(cs.border, w),
+                flex_basis: 0.0,
+                inner_flex_basis: 0.0,
+                violation: 0.0,
+                frozen: false,
+                content_flex_fraction: 0.0,
+                hypothetical_inner: Size::zero(),
+                hypothetical_outer: Size::zero(),
+                target: Size::zero(),
+                outer_target: Size::zero(),
+                offset_main: 0.0,
+                offset_cross: 0.0,
+            };
+            items.push(item);
+        }
+        items
+    }
+
+    // 9.2.3: the flex base size and hypothetical main size of each item
+    fn flex_base_sizes(&mut self, c: &FlexConstants, available: SpaceSize, items: &mut Vec<FlexItem>) {
+        let row = c.row;
+        for i in 0..items.len() {
+            let child = &mut items[i];
+            let cross_parent = c.node_inner.cross(row);
+            let child_parent = OSize::from_cross(row, cross_parent);
+            let cross_margin_sum = c.margin.cross_sum(row);
+            let transferred_min = child.min_size.with_aspect(child.aspect_ratio);
+            let transferred_max = child.max_size.with_aspect(child.aspect_ratio);
+            let child_min_cross = oadd(transferred_min.cross(row), cross_margin_sum);
+            let child_max_cross = oadd(transferred_max.cross(row), cross_margin_sum);
+            let cross_available = match available.cross(row) {
+                Space::Definite(v) => Space::Definite(clampf(cross_parent.unwrap_or(v), child_min_cross, child_max_cross)),
+                Space::MinContent => match child_min_cross {
+                    Some(m) => Space::Definite(m),
+                    None => Space::MinContent,
+                },
+                Space::MaxContent => match child_max_cross {
+                    Some(m) => Space::Definite(m),
+                    None => Space::MaxContent,
+                },
+            };
+            let mut known = child.size.with_main(row, None);
+            known.set_cross(row, oclamp(known.cross(row), transferred_min.cross(row), transferred_max.cross(row)));
+            let mut cross_definite = child.size.cross(row).is_some();
+            if child.align_self == Align::Stretch && !child.margin_auto.cross_start(row) && !child.margin_auto.cross_end(row) && known.cross(row).is_none() {
+                known.set_cross(row, osub(cross_available.option(), child.margin.cross_sum(row)));
+                cross_definite = !c.wrap && c.has_definite_cross && cross_parent.is_some();
+            }
+            let percent_main = if c.known_main_definite { c.node_inner.main(row) } else { None };
+            let basis_style = self.nodes[child.node.index as usize].style.flex_basis;
+            let flex_basis = self.resolve(basis_style, percent_main);
+            let mut basis: f32 = 0.0;
+            let mut decided = false;
+            match or(flex_basis, child.size.main(row)) {
+                Some(b) => {
+                    child.flex_basis_is_definite = true;
+                    basis = b;
+                    decided = true;
+                }
+                None => {}
+            }
+            if !decided && cross_definite {
+                match (child.aspect_ratio, known.cross(row)) {
+                    (Some(ratio), Some(cross)) => {
+                        child.flex_basis_is_definite = true;
+                        basis = if row { cross * ratio } else { cross / ratio };
+                        decided = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !decided {
+                let main_space = if available.main(row) == Space::MinContent { Space::MinContent } else { Space::MaxContent };
+                let child_available = SpaceSize::max_content().with_main(row, main_space).with_cross(row, cross_available);
+                basis = self.measure_child(child.node, known, child_parent, child_available, Sizing::Content, row);
+            }
+            let pb_main = child.padding.main_sum(row) + child.border.main_sum(row);
+            child.flex_basis = basis.max(pb_main);
+            child.inner_flex_basis = child.flex_basis - pb_main;
+            let pb = Size::new(child.padding.horizontal() + child.border.horizontal(), child.padding.vertical() + child.border.vertical());
+            let automatic = if child.scroll_container { Some(0.0) } else { None };
+            let style_min_main = or(child.min_size.main(row), automatic);
+            child.resolved_minimum_main_size = match style_min_main {
+                Some(m) => m,
+                None => {
+                    let min_available = SpaceSize::min_content().with_cross(row, cross_available);
+                    let min_content = self.measure_child(child.node, known, child_parent, min_available, Sizing::Content, row);
+                    let clamped = minf(minf(min_content, child.size.main(row)), transferred_max.main(row));
+                    clamped.max(pb.main(row))
+                }
+            };
+            let hypothetical_min = maxf(maxf(child.resolved_minimum_main_size, transferred_min.main(row)), Some(pb.main(row)));
+            let hypothetical_inner = clampf(child.flex_basis, Some(hypothetical_min), transferred_max.main(row));
+            child.hypothetical_inner.set_main(row, hypothetical_inner);
+            child.hypothetical_outer.set_main(row, hypothetical_inner + child.margin.main_sum(row));
+        }
+    }
+
+    // 9.2.4 (when the container's main size is not known): the main size of the container
+    fn flex_container_main_size(&mut self, available: SpaceSize, lines: &Vec<FlexLine>, items: &mut Vec<FlexItem>, c: &mut FlexConstants) {
+        let row = c.row;
+        let main_inset = c.content_inset.main_sum(row);
+        let outer_main = match c.node_outer.main(row) {
+            Some(m) => m,
+            None => match available.main(row) {
+                Space::Definite(space) => {
+                    let longest = longest_line(items, lines, c);
+                    let size = longest + main_inset;
+                    if lines.len() > 1 { size.max(space) } else { size }
+                }
+                Space::MinContent => {
+                    if c.wrap {
+                        longest_line(items, lines, c) + main_inset
+                    } else {
+                        self.flex_intrinsic_main(available, lines, items, c) + main_inset
+                    }
+                }
+                Space::MaxContent => self.flex_intrinsic_main(available, lines, items, c) + main_inset,
+            },
+        };
+        let clamped = clampf(outer_main, c.min_size.main(row), c.max_size.main(row)).max(main_inset);
+        let inner = (clamped - main_inset).max(0.0);
+        c.container.set_main(row, clamped);
+        c.inner_container.set_main(row, inner);
+        c.node_inner.set_main(row, Some(inner));
+    }
+
+    fn flex_intrinsic_main(&mut self, available: SpaceSize, lines: &Vec<FlexLine>, items: &mut Vec<FlexItem>, c: &FlexConstants) -> f32 {
+        let row = c.row;
+        let mut main_size: f32 = 0.0;
+        for line in lines.iter() {
+            for i in line.start..line.end {
+                let style_min = items[i].min_size.main(row);
+                let style_preferred = items[i].size.main(row);
+                let style_max = items[i].max_size.main(row);
+                let clamping_basis = maxf(items[i].flex_basis, style_preferred);
+                let basis_min = if items[i].flex_shrink == 0.0 { Some(clamping_basis) } else { None };
+                let basis_max = if items[i].flex_grow == 0.0 { Some(clamping_basis) } else { None };
+                let min_main = or(omax(style_min, basis_min), basis_min).unwrap_or(items[i].resolved_minimum_main_size).max(items[i].resolved_minimum_main_size);
+                let max_main = or(omin(style_max, basis_max), basis_max).unwrap_or(f32::INFINITY);
+                let margin_main = items[i].margin.main_sum(row);
+                let contribution = if (max_main <= min_main || (style_preferred.is_some() && max_main <= style_preferred.unwrap_or(0.0))) && style_preferred.is_some() {
+                    style_preferred.unwrap_or(0.0).min(max_main).max(min_main) + margin_main
+                } else if max_main <= min_main {
+                    min_main + margin_main
+                } else if items[i].scroll_container {
+                    items[i].flex_basis + margin_main
+                } else {
+                    match style_preferred {
+                        Some(pref) => {
+                            let pb_main = items[i].padding.main_sum(row) + items[i].border.main_sum(row);
+                            let content_main = pref.max(pb_main) + margin_main;
+                            if row { clampf(content_main, style_min, style_max) } else { clampf(content_main.max(items[i].flex_basis), style_min, style_max) }
+                        }
+                        None => {
+                            let cross_parent = c.node_inner.cross(row);
+                            let cross_margin_sum = c.margin.cross_sum(row);
+                            let child_min_cross = oadd(items[i].min_size.cross(row), cross_margin_sum);
+                            let child_max_cross = oadd(items[i].max_size.cross(row), cross_margin_sum);
+                            let cross_space = match available.cross(row) {
+                                Space::Definite(v) => Space::Definite(cross_parent.unwrap_or(v)),
+                                other => other,
+                            };
+                            let cross_space = cross_space.clamp(child_min_cross, child_max_cross);
+                            let child_available = available.with_cross(row, cross_space);
+                            let mut known = items[i].size.with_main(row, None);
+                            if items[i].align_self == Align::Stretch && known.cross(row).is_none() {
+                                known.set_cross(row, osub(cross_space.option(), items[i].margin.cross_sum(row)));
+                            }
+                            let measured = self.measure_child(items[i].node, known, c.node_inner, child_available, Sizing::Content, row);
+                            let transferred = match (items[i].aspect_ratio, known.cross(row)) {
+                                (Some(ratio), Some(cross)) => Some(if row { cross * ratio } else { cross / ratio }),
+                                _ => None,
+                            };
+                            let content_main = maxf(measured, transferred) + margin_main;
+                            if row { clampf(content_main, style_min, style_max) } else { clampf(content_main.max(items[i].flex_basis), style_min, style_max) }
+                        }
+                    }
+                };
+                let diff = contribution - items[i].flex_basis;
+                items[i].content_flex_fraction = if diff > 0.0 {
+                    diff / items[i].flex_grow.max(1.0)
+                } else if diff < 0.0 {
+                    let scaled = items[i].flex_shrink.max(1.0) * items[i].inner_flex_basis;
+                    diff / scaled
+                } else {
+                    0.0
+                };
+            }
+            let mut sum: f32 = 0.0;
+            for i in line.start..line.end {
+                let fraction = items[i].content_flex_fraction;
+                let contribution = if fraction > 0.0 {
+                    items[i].flex_grow.max(1.0) * fraction
+                } else if fraction < 0.0 {
+                    let scaled = items[i].flex_shrink.max(1.0) * items[i].inner_flex_basis;
+                    if scaled == 0.0 { 0.0 } else { scaled * fraction }
+                } else {
+                    0.0
+                };
+                let size = items[i].flex_basis + contribution;
+                items[i].outer_target.set_main(row, size);
+                items[i].target.set_main(row, size);
+                sum += size;
+            }
+            let gaps = sum_gaps(c.gap.main(row), line.end - line.start);
+            main_size = main_size.max(sum + gaps);
+        }
+        main_size
+    }
+
+    // 9.4.7: the hypothetical cross size of each item
+    fn flex_hypothetical_cross(&mut self, items: &mut Vec<FlexItem>, line: &FlexLine, c: &FlexConstants, available: SpaceSize) {
+        let row = c.row;
+        for i in line.start..line.end {
+            let pb_cross = items[i].padding.cross_sum(row) + items[i].border.cross_sum(row);
+            let known_main = Space::Definite(c.container.main(row));
+            let min_cross = items[i].min_size.with_aspect(items[i].aspect_ratio).cross(row);
+            let max_cross = items[i].max_size.with_aspect(items[i].aspect_ratio).cross(row);
+            let child_cross = omax(oclamp(items[i].size.cross(row), min_cross, max_cross), Some(pb_cross));
+            let available_cross = available.cross(row).clamp(min_cross, max_cross).max_value(pb_cross);
+            let inner_cross = match child_cross {
+                Some(v) => v,
+                None => {
+                    let known = if row { OSize { width: Some(items[i].target.width), height: child_cross } } else { OSize { width: child_cross, height: Some(items[i].target.height) } };
+                    let space = if row { SpaceSize { width: known_main, height: available_cross } } else { SpaceSize { width: available_cross, height: known_main } };
+                    let input = Input {
+                        known,
+                        definite: item_definiteness(c, &items[i]),
+                        parent: c.node_inner,
+                        available: space,
+                        mode: Mode::Size,
+                        sizing: Sizing::Content,
+                        horizontal_only: false,
+                    };
+                    let out = self.compute_child(items[i].node, input);
+                    clampf(out.cross(row), min_cross, max_cross).max(pb_cross)
+                }
+            };
+            items[i].hypothetical_inner.set_cross(row, inner_cross);
+            items[i].hypothetical_outer.set_cross(row, inner_cross + items[i].margin.cross_sum(row));
+        }
+    }
+
+    // 9.4.11: the used cross size of each item
+    fn flex_used_cross(&self, items: &mut Vec<FlexItem>, lines: &Vec<FlexLine>, c: &FlexConstants) {
+        let row = c.row;
+        for line in lines.iter() {
+            for i in line.start..line.end {
+                let cross_auto = if row { items[i].height_auto } else { items[i].width_auto };
+                let stretched = !items[i].margin_auto.cross_start(row) && !items[i].margin_auto.cross_end(row) && items[i].align_self == Align::Stretch && cross_auto;
+                let cross = if stretched {
+                    let max_ignoring_aspect = self.max_size_of(items[i].node.index as usize, c.node_inner);
+                    clampf(line.cross_size - items[i].margin.cross_sum(row), items[i].min_size.cross(row), max_ignoring_aspect.cross(row))
+                } else {
+                    items[i].hypothetical_inner.cross(row)
+                };
+                items[i].target.set_cross(row, cross);
+                items[i].outer_target.set_cross(row, cross + items[i].margin.cross_sum(row));
+            }
+        }
+    }
+
+    // 9.6 and on: place each item, laying it out at its size
+    fn flex_final_pass(&mut self, items: &mut Vec<FlexItem>, lines: &Vec<FlexLine>, c: &FlexConstants) {
+        let row = c.row;
+        let mut total_cross = c.content_inset.cross_start(row);
+        let count = lines.len();
+        for k in 0..count {
+            let l = if c.wrap_reverse { count - 1 - k } else { k };
+            let line = &lines[l];
+            let mut total_main = c.content_inset.main_start(row);
+            let n = line.end - line.start;
+            for j in 0..n {
+                let i = if c.reverse { line.end - 1 - j } else { line.start + j };
+                let input = Input {
+                    known: OSize { width: Some(items[i].target.width), height: Some(items[i].target.height) },
+                    definite: item_definiteness(c, &items[i]),
+                    parent: c.node_inner,
+                    available: SpaceSize { width: Space::Definite(c.container.width), height: Space::Definite(c.container.height) },
+                    mode: Mode::Layout,
+                    sizing: Sizing::Content,
+                    horizontal_only: false,
+                };
+                let size = self.compute_child(items[i].node, input);
+                let main_inset = match items[i].inset.main_start(row) {
+                    Some(v) => v,
+                    None => match items[i].inset.main_end(row) {
+                        Some(v) => -v,
+                        None => 0.0,
+                    },
+                };
+                let cross_inset = match items[i].inset.cross_start(row) {
+                    Some(v) => v,
+                    None => match items[i].inset.cross_end(row) {
+                        Some(v) => -v,
+                        None => 0.0,
+                    },
+                };
+                let offset_main = total_main + items[i].offset_main + items[i].margin.main_start(row) + main_inset;
+                let offset_cross = total_cross + items[i].offset_cross + line.offset_cross + items[i].margin.cross_start(row) + cross_inset;
+                let (x, y) = if row { (offset_main, offset_cross) } else { (offset_cross, offset_main) };
+                self.set_layout(items[i].node, items[i].order, x, y, size, items[i].padding, items[i].border);
+                total_main += items[i].offset_main + items[i].margin.main_sum(row) + size.main(row);
+            }
+            total_cross += line.offset_cross + line.cross_size;
+        }
+    }
+
+    fn flex_absolute_children(&mut self, node: NodeId, c: &FlexConstants) {
+        let row = c.row;
+        let container_w = c.container.width;
+        let container_h = c.container.height;
+        let inset_basis = Size::new(c.container.width - c.border.horizontal(), c.container.height - c.border.vertical());
+        let count = self.nodes[node.index as usize].children.len();
+        for order in 0..count {
+            let child = self.nodes[node.index as usize].children[order];
+            let ci = child.index as usize;
+            match self.nodes[ci].style.display {
+                Display::None => continue,
+                _ => {}
+            }
+            match self.nodes[ci].style.position {
+                Position::Absolute => {}
+                _ => continue,
+            }
+            let cs = self.nodes[ci].style.clone();
+            let aspect = cs.aspect_ratio;
+            let align_self = match cs.align_self {
+                Align::Default => c.align_items,
+                other => other,
+            };
+            let margin = OSides { left: self.resolve(cs.margin.left, Some(inset_basis.width)), right: self.resolve(cs.margin.right, Some(inset_basis.width)), top: self.resolve(cs.margin.top, Some(inset_basis.width)), bottom: self.resolve(cs.margin.bottom, Some(inset_basis.width)) };
+            let padding = self.sides(cs.padding, Some(inset_basis.width));
+            let border = self.sides(cs.border, Some(inset_basis.width));
+            let pb = Size::new(padding.horizontal() + border.horizontal(), padding.vertical() + border.vertical());
+            let left = self.resolve(cs.inset.left, Some(inset_basis.width));
+            let right = self.resolve(cs.inset.right, Some(inset_basis.width));
+            let top = self.resolve(cs.inset.top, Some(inset_basis.height));
+            let bottom = self.resolve(cs.inset.bottom, Some(inset_basis.height));
+            let basis = OSize::some(inset_basis);
+            let style_size = self.size_of(ci, basis).with_aspect(aspect);
+            let min_raw = self.min_size_of(ci, basis).with_aspect(aspect);
+            let min_size = OSize { width: Some(maxf(min_raw.width.unwrap_or(pb.width), Some(pb.width))), height: Some(maxf(min_raw.height.unwrap_or(pb.height), Some(pb.height))) };
+            let max_size = self.max_size_of(ci, basis).with_aspect(aspect);
+            let mut known = style_size.clamp(min_size, max_size);
+            match (known.width, left, right) {
+                (None, Some(l), Some(r)) => {
+                    let raw = inset_basis.width - margin.left.unwrap_or(0.0) - margin.right.unwrap_or(0.0) - l - r;
+                    known.width = Some(raw.max(0.0));
+                    known = known.with_aspect(aspect).clamp(min_size, max_size);
+                }
+                _ => {}
+            }
+            match (known.height, top, bottom) {
+                (None, Some(t), Some(b)) => {
+                    let raw = inset_basis.height - margin.top.unwrap_or(0.0) - margin.bottom.unwrap_or(0.0) - t - b;
+                    known.height = Some(raw.max(0.0));
+                    known = known.with_aspect(aspect).clamp(min_size, max_size);
+                }
+                _ => {}
+            }
+            let space = SpaceSize { width: Space::Definite(clampf(container_w, min_size.width, max_size.width)), height: Space::Definite(clampf(container_h, min_size.height, max_size.height)) };
+            let measured = match (known.width, known.height) {
+                (Some(w), Some(h)) => Size::new(w, h),
+                _ => {
+                    let input = Input { known, definite: Definite::both(), parent: c.node_inner, available: space, mode: Mode::Size, sizing: Sizing::Content, horizontal_only: false };
+                    let m = self.compute_child(child, input);
+                    Size::new(known.width.unwrap_or(m.width), known.height.unwrap_or(m.height))
+                }
+            };
+            let final_size = Size::new(clampf(measured.width, min_size.width, max_size.width), clampf(measured.height, min_size.height, max_size.height));
+            let perform = Input { known: OSize::some(final_size), definite: Definite::both(), parent: c.node_inner, available: space, mode: Mode::Layout, sizing: Sizing::Content, horizontal_only: false };
+            self.compute_child(child, perform);
+            let free_w = (c.container.width - final_size.width - margin.left.unwrap_or(0.0) - margin.right.unwrap_or(0.0)).max(0.0);
+            let free_h = (c.container.height - final_size.height - margin.top.unwrap_or(0.0) - margin.bottom.unwrap_or(0.0)).max(0.0);
+            let auto_w = (margin.left.is_none() as i32 + margin.right.is_none() as i32) as f32;
+            let auto_h = (margin.top.is_none() as i32 + margin.bottom.is_none() as i32) as f32;
+            let auto_margin_w = if auto_w > 0.0 && left.is_some() && right.is_some() { free_w / auto_w } else { 0.0 };
+            let auto_margin_h = if auto_h > 0.0 && top.is_some() && bottom.is_some() { free_h / auto_h } else { 0.0 };
+            let m = Sides { left: margin.left.unwrap_or(auto_margin_w), right: margin.right.unwrap_or(auto_margin_w), top: margin.top.unwrap_or(auto_margin_h), bottom: margin.bottom.unwrap_or(auto_margin_h) };
+            let (start_main, end_main) = if row { (left, right) } else { (top, bottom) };
+            let (start_cross, end_cross) = if row { (top, bottom) } else { (left, right) };
+            let offset_main = if start_main.is_some() || end_main.is_some() {
+                match start_main {
+                    Some(s) => s + c.border.main_start(row) + m.main_start(row),
+                    None => c.container.main(row) - c.border.main_end(row) - final_size.main(row) - end_main.unwrap_or(0.0) - m.main_end(row),
+                }
+            } else {
+                let start = c.content_inset.main_start(row) + m.main_start(row);
+                let end = c.container.main(row) - c.content_inset.main_end(row) - final_size.main(row) - m.main_end(row);
+                let center = (c.container.main(row) + c.content_inset.main_start(row) - c.content_inset.main_end(row) - final_size.main(row) + m.main_start(row) - m.main_end(row)) / 2.0;
+                match c.justify_content {
+                    Justify::Start => start,
+                    Justify::End => end,
+                    Justify::FlexEnd => if c.reverse { start } else { end },
+                    Justify::SpaceEvenly => center,
+                    Justify::SpaceAround => center,
+                    Justify::Center => center,
+                    _ => if c.reverse { end } else { start },
+                }
+            };
+            let offset_cross = if start_cross.is_some() || end_cross.is_some() {
+                match start_cross {
+                    Some(s) => s + c.border.cross_start(row) + m.cross_start(row),
+                    None => c.container.cross(row) - c.border.cross_end(row) - final_size.cross(row) - end_cross.unwrap_or(0.0) - m.cross_end(row),
+                }
+            } else {
+                let start = c.content_inset.cross_start(row) + m.cross_start(row);
+                let end = c.container.cross(row) - c.content_inset.cross_end(row) - final_size.cross(row) - m.cross_end(row);
+                let center = (c.container.cross(row) + c.content_inset.cross_start(row) - c.content_inset.cross_end(row) - final_size.cross(row) + m.cross_start(row) - m.cross_end(row)) / 2.0;
+                match align_self {
+                    Align::Start => start,
+                    Align::Baseline => start,
+                    Align::End => end,
+                    Align::FlexEnd => if c.wrap_reverse { start } else { end },
+                    Align::Center => center,
+                    _ => if c.wrap_reverse { end } else { start },
+                }
+            };
+            let (x, y) = if row { (offset_main, offset_cross) } else { (offset_cross, offset_main) };
+            self.set_layout(child, order as u32, x, y, final_size, padding, border);
+        }
+    }
+}
+
+fn min_if_max_below(min: Option<f32>, max: Option<f32>) -> Option<f32> {
+    match (min, max) {
+        (Some(lo), Some(hi)) => if hi <= lo { Some(lo) } else { None },
+        _ => None,
+    }
+}
+
+fn item_definiteness(c: &FlexConstants, item: &FlexItem) -> Definite {
+    let row = c.row;
+    let main_definite = c.has_definite_main || item.flex_basis_is_definite;
+    let cross_auto_margins = item.margin_auto.cross_start(row) || item.margin_auto.cross_end(row);
+    let cross_auto = if row { item.height_auto } else { item.width_auto };
+    let stretched = !cross_auto_margins && item.align_self == Align::Stretch && cross_auto;
+    let cross_definite = stretched || item.size.cross(row).is_some() || (!row && c.cross_available_definite);
+    if row { Definite { width: main_definite, height: cross_definite } } else { Definite { width: cross_definite, height: main_definite } }
+}
+
+fn flex_available_space(known: OSize, outer: SpaceSize, c: &FlexConstants) -> SpaceSize {
+    let width = match known.width {
+        Some(w) => Space::Definite(w - c.content_inset.horizontal()),
+        None => outer.width.sub(c.margin.horizontal()).sub(c.content_inset.horizontal()),
+    };
+    let height = match known.height {
+        Some(h) => Space::Definite(h - c.content_inset.vertical()),
+        None => outer.height.sub(c.margin.vertical()).sub(c.content_inset.vertical()),
+    };
+    SpaceSize { width, height }
+}
+
+// 9.3: items into lines
+fn collect_lines(c: &FlexConstants, available: SpaceSize, items: &Vec<FlexItem>) -> Vec<FlexLine> {
+    let mut lines: Vec<FlexLine> = Vec::new();
+    let n = items.len();
+    if !c.wrap || !c.known_main_definite {
+        lines.push(FlexLine { start: 0, end: n, cross_size: 0.0, offset_cross: 0.0 });
+        return lines;
+    }
+    let main_space = match c.max_size.main(c.row) {
+        Some(max) => {
+            let a = available.main(c.row).option().unwrap_or(max);
+            let a = if c.has_definite_main { a } else { a.min(max) };
+            Space::Definite(maxf(a, c.min_size.main(c.row)))
+        }
+        None => available.main(c.row),
+    };
+    match main_space {
+        Space::MaxContent => lines.push(FlexLine { start: 0, end: n, cross_size: 0.0, offset_cross: 0.0 }),
+        Space::MinContent => {
+            for i in 0..n {
+                lines.push(FlexLine { start: i, end: i + 1, cross_size: 0.0, offset_cross: 0.0 });
+            }
+        }
+        Space::Definite(space) => {
+            let gap = c.gap.main(c.row);
+            let mut start = 0;
+            while start < n {
+                let mut length: f32 = 0.0;
+                let mut end = n;
+                for i in start..n {
+                    let g = if i == start { 0.0 } else { gap };
+                    length += items[i].hypothetical_outer.main(c.row) + g;
+                    if length > space && i != start {
+                        end = i;
+                        break;
+                    }
+                }
+                lines.push(FlexLine { start, end, cross_size: 0.0, offset_cross: 0.0 });
+                start = end;
+            }
+        }
+    }
+    if lines.len() == 0 {
+        lines.push(FlexLine { start: 0, end: 0, cross_size: 0.0, offset_cross: 0.0 });
+    }
+    lines
+}
+
+fn longest_line(items: &Vec<FlexItem>, lines: &Vec<FlexLine>, c: &FlexConstants) -> f32 {
+    let row = c.row;
+    let mut longest: f32 = 0.0;
+    for line in lines.iter() {
+        let mut total: f32 = 0.0;
+        for i in line.start..line.end {
+            let pb = items[i].padding.main_sum(row) + items[i].border.main_sum(row);
+            total += (maxf(items[i].flex_basis, items[i].min_size.main(row)) + items[i].margin.main_sum(row)).max(pb);
+        }
+        total += sum_gaps(c.gap.main(row), line.end - line.start);
+        longest = longest.max(total);
+    }
+    longest
+}
+
+// 9.7: resolving flexible lengths
+fn resolve_flexible_lengths(items: &mut Vec<FlexItem>, line: &FlexLine, c: &FlexConstants) {
+    let row = c.row;
+    let total_gap = sum_gaps(c.gap.main(row), line.end - line.start);
+    let mut hypothetical_sum: f32 = 0.0;
+    for i in line.start..line.end {
+        hypothetical_sum += items[i].hypothetical_outer.main(row);
+    }
+    let used_flex_factor = total_gap + hypothetical_sum;
+    let inner_main = c.node_inner.main(row);
+    let growing = used_flex_factor < inner_main.unwrap_or(0.0);
+    let shrinking = used_flex_factor > inner_main.unwrap_or(0.0);
+    let exactly = !growing && !shrinking;
+    for i in line.start..line.end {
+        let inner_target = items[i].hypothetical_inner.main(row);
+        items[i].target.set_main(row, inner_target);
+        let hyp = items[i].hypothetical_inner.main(row);
+        if exactly || (items[i].flex_grow == 0.0 && items[i].flex_shrink == 0.0) || (growing && items[i].flex_basis > hyp) || (shrinking && items[i].flex_basis < hyp) {
+            items[i].frozen = true;
+            items[i].outer_target.set_main(row, inner_target + items[i].margin.main_sum(row));
+        }
+    }
+    if exactly {
+        return;
+    }
+    let initial_used = used_space(items, line, row, total_gap);
+    let initial_free = match inner_main {
+        Some(m) => m - initial_used,
+        None => 0.0,
+    };
+    loop {
+        let mut all_frozen = true;
+        for i in line.start..line.end {
+            if !items[i].frozen {
+                all_frozen = false;
+            }
+        }
+        if all_frozen {
+            break;
+        }
+        let used = used_space(items, line, row, total_gap);
+        let mut sum_grow: f32 = 0.0;
+        let mut sum_shrink: f32 = 0.0;
+        for i in line.start..line.end {
+            if !items[i].frozen {
+                sum_grow += items[i].flex_grow;
+                sum_shrink += items[i].flex_shrink;
+            }
+        }
+        let free = if growing && sum_grow < 1.0 {
+            minf(initial_free * sum_grow - total_gap, osub(inner_main, used))
+        } else if shrinking && sum_shrink < 1.0 {
+            maxf(initial_free * sum_shrink - total_gap, osub(inner_main, used))
+        } else {
+            match inner_main {
+                Some(m) => m - used,
+                None => used_flex_factor - used,
+            }
+        };
+        if is_normal(free) {
+            if growing && sum_grow > 0.0 {
+                for i in line.start..line.end {
+                    if !items[i].frozen {
+                        let t = items[i].flex_basis + free * (items[i].flex_grow / sum_grow);
+                        items[i].target.set_main(row, t);
+                    }
+                }
+            } else if shrinking && sum_shrink > 0.0 {
+                let mut sum_scaled: f32 = 0.0;
+                for i in line.start..line.end {
+                    if !items[i].frozen {
+                        sum_scaled += items[i].inner_flex_basis * items[i].flex_shrink;
+                    }
+                }
+                if sum_scaled > 0.0 {
+                    for i in line.start..line.end {
+                        if !items[i].frozen {
+                            let scaled = items[i].inner_flex_basis * items[i].flex_shrink;
+                            let t = items[i].flex_basis + free * (scaled / sum_scaled);
+                            items[i].target.set_main(row, t);
+                        }
+                    }
+                }
+            }
+        }
+        let mut total_violation: f32 = 0.0;
+        for i in line.start..line.end {
+            if items[i].frozen {
+                continue;
+            }
+            let t = items[i].target.main(row);
+            let clamped = clampf(t, Some(items[i].resolved_minimum_main_size), items[i].max_size.main(row)).max(0.0);
+            items[i].violation = clamped - t;
+            items[i].target.set_main(row, clamped);
+            items[i].outer_target.set_main(row, clamped + items[i].margin.main_sum(row));
+            total_violation += items[i].violation;
+        }
+        for i in line.start..line.end {
+            if items[i].frozen {
+                continue;
+            }
+            if total_violation > 0.0 {
+                items[i].frozen = items[i].violation > 0.0;
+            } else if total_violation < 0.0 {
+                items[i].frozen = items[i].violation < 0.0;
+            } else {
+                items[i].frozen = true;
+            }
+        }
+    }
+}
+
+fn used_space(items: &Vec<FlexItem>, line: &FlexLine, row: bool, total_gap: f32) -> f32 {
+    let mut used = total_gap;
+    for i in line.start..line.end {
+        used += if items[i].frozen { items[i].outer_target.main(row) } else { items[i].flex_basis + items[i].margin.main_sum(row) };
+    }
+    used
+}
+
+fn is_normal(v: f32) -> bool {
+    v == v && v != 0.0 && v.abs() != f32::INFINITY && v.abs() >= 0.000000000000000000000000000000000000011754944
+}
+
+// 9.4.8: the cross size of each line
+fn flex_line_cross_sizes(lines: &mut Vec<FlexLine>, items: &Vec<FlexItem>, known: OSize, c: &FlexConstants) {
+    let row = c.row;
+    let cross_pb = c.content_inset.cross_sum(row);
+    if !c.wrap && known.cross(row).is_some() {
+        let v = oclamp(known.cross(row), c.min_size.cross(row), c.max_size.cross(row));
+        lines[0].cross_size = omax(osub(v, cross_pb), Some(0.0)).unwrap_or(0.0);
+        return;
+    }
+    for l in 0..lines.len() {
+        let mut size: f32 = 0.0;
+        for i in lines[l].start..lines[l].end {
+            size = size.max(items[i].hypothetical_outer.cross(row));
+        }
+        lines[l].cross_size = size;
+    }
+    if !c.wrap {
+        lines[0].cross_size = clampf(lines[0].cross_size, osub(c.min_size.cross(row), cross_pb), osub(c.max_size.cross(row), cross_pb));
+    }
+}
+
+// 9.4.9: `align-content: stretch` grows the lines to fill the container
+fn flex_align_content_stretch(lines: &mut Vec<FlexLine>, known: OSize, c: &FlexConstants) {
+    if c.align_content != Justify::Stretch {
+        return;
+    }
+    let row = c.row;
+    let cross_pb = c.content_inset.cross_sum(row);
+    let min_inner = omax(osub(oclamp(or(known.cross(row), c.min_size.cross(row)), c.min_size.cross(row), c.max_size.cross(row)), cross_pb), Some(0.0)).unwrap_or(0.0);
+    let total_gap = sum_gaps(c.gap.cross(row), lines.len());
+    let mut total = total_gap;
+    for line in lines.iter() {
+        total += line.cross_size;
+    }
+    if total < min_inner {
+        let addition = (min_inner - total) / lines.len() as f32;
+        for l in 0..lines.len() {
+            lines[l].cross_size += addition;
+        }
+    }
+}
+
+// 9.5: free space along the main axis, auto margins first, then `justify-content`
+fn flex_main_free_space(items: &mut Vec<FlexItem>, lines: &Vec<FlexLine>, c: &FlexConstants) {
+    let row = c.row;
+    for line in lines.iter() {
+        let n = line.end - line.start;
+        let mut used = sum_gaps(c.gap.main(row), n);
+        for i in line.start..line.end {
+            used += items[i].outer_target.main(row);
+        }
+        let mut free = c.inner_container.main(row) - used;
+        let mut auto_margins = 0;
+        for i in line.start..line.end {
+            if items[i].margin_auto.main_start(row) {
+                auto_margins += 1;
+            }
+            if items[i].margin_auto.main_end(row) {
+                auto_margins += 1;
+            }
+        }
+        if free > 0.0 && auto_margins > 0 {
+            let m = free / auto_margins as f32;
+            for i in line.start..line.end {
+                if items[i].margin_auto.main_start(row) {
+                    if row {
+                        items[i].margin.left = m;
+                    } else {
+                        items[i].margin.top = m;
+                    }
+                }
+                if items[i].margin_auto.main_end(row) {
+                    if row {
+                        items[i].margin.right = m;
+                    } else {
+                        items[i].margin.bottom = m;
+                    }
+                }
+            }
+            free = 0.0;
+        }
+        let raw = match c.justify_content {
+            Justify::Default => Justify::FlexStart,
+            other => other,
+        };
+        let mode = alignment_fallback(free, n, raw);
+        for j in 0..n {
+            let i = if c.reverse { line.end - 1 - j } else { line.start + j };
+            items[i].offset_main = alignment_offset(free, n, c.gap.main(row), mode, c.reverse, j == 0);
+        }
+    }
+}
+
+// 9.6: auto margins and `align-self` across each line
+fn flex_cross_auto_margins(items: &mut Vec<FlexItem>, lines: &Vec<FlexLine>, c: &FlexConstants) {
+    let row = c.row;
+    for line in lines.iter() {
+        for i in line.start..line.end {
+            let free = line.cross_size - items[i].outer_target.cross(row);
+            let auto_start = items[i].margin_auto.cross_start(row);
+            let auto_end = items[i].margin_auto.cross_end(row);
+            if auto_start && auto_end {
+                if row {
+                    items[i].margin.top = free / 2.0;
+                    items[i].margin.bottom = free / 2.0;
+                } else {
+                    items[i].margin.left = free / 2.0;
+                    items[i].margin.right = free / 2.0;
+                }
+            } else if auto_start {
+                if row {
+                    items[i].margin.top = free;
+                } else {
+                    items[i].margin.left = free;
+                }
+            } else if auto_end {
+                if row {
+                    items[i].margin.bottom = free;
+                } else {
+                    items[i].margin.right = free;
+                }
+            } else {
+                items[i].offset_cross = match items[i].align_self {
+                    Align::Start => 0.0,
+                    Align::Baseline => if c.wrap_reverse { free } else { 0.0 },
+                    Align::FlexStart => if c.wrap_reverse { free } else { 0.0 },
+                    Align::End => free,
+                    Align::FlexEnd => if c.wrap_reverse { 0.0 } else { free },
+                    Align::Center => free / 2.0,
+                    _ => if c.wrap_reverse { free } else { 0.0 },
+                };
+            }
+        }
+    }
+}
+
+// 9.4.15: the container's cross size
+fn flex_container_cross_size(lines: &Vec<FlexLine>, known: OSize, c: &mut FlexConstants) -> f32 {
+    let row = c.row;
+    let total_gap = sum_gaps(c.gap.cross(row), lines.len());
+    let mut total_lines: f32 = 0.0;
+    for line in lines.iter() {
+        total_lines += line.cross_size;
+    }
+    let pb = c.content_inset.cross_sum(row);
+    let outer = clampf(known.cross(row).unwrap_or(total_lines + total_gap + pb), c.min_size.cross(row), c.max_size.cross(row)).max(pb);
+    let inner = (outer - pb).max(0.0);
+    c.container.set_cross(row, outer);
+    c.inner_container.set_cross(row, inner);
+    total_lines
+}
+
+// 9.6.16: `align-content` places the lines
+fn flex_align_lines(lines: &mut Vec<FlexLine>, c: &FlexConstants, total_cross: f32) {
+    let row = c.row;
+    let n = lines.len();
+    let gap = c.gap.cross(row);
+    let free = c.inner_container.cross(row) - total_cross - sum_gaps(gap, n);
+    let mode = alignment_fallback(free, n, c.align_content);
+    for k in 0..n {
+        let l = if c.wrap_reverse { n - 1 - k } else { k };
+        lines[l].offset_cross = alignment_offset(free, n, gap, mode, c.wrap_reverse, k == 0);
+    }
+}
+
+fn sum_gaps(gap: f32, count: usize) -> f32 {
+    if count <= 1 { 0.0 } else { gap * (count - 1) as f32 }
+}
+
+// Space shared out among `count` items or lines: `space-between` and the like become
+// `flex-start` or `center` when there is no room or only one.
+fn alignment_fallback(free: f32, count: usize, mode: Justify) -> Justify {
+    if count <= 1 || free <= 0.0 {
+        return match mode {
+            Justify::Stretch => Justify::FlexStart,
+            Justify::SpaceBetween => Justify::FlexStart,
+            Justify::SpaceAround => Justify::Center,
+            Justify::SpaceEvenly => Justify::Center,
+            other => other,
+        };
+    }
+    mode
+}
+
+// How far the first item (or line) sits from the start, or how far a later one sits from
+// the one before.
+fn alignment_offset(free: f32, count: usize, gap: f32, mode: Justify, reversed: bool, first: bool) -> f32 {
+    if first {
+        return match mode {
+            Justify::Start => 0.0,
+            Justify::FlexStart => if reversed { free } else { 0.0 },
+            Justify::End => free,
+            Justify::FlexEnd => if reversed { 0.0 } else { free },
+            Justify::Center => free / 2.0,
+            Justify::SpaceAround => if free >= 0.0 { free / count as f32 / 2.0 } else { free / 2.0 },
+            Justify::SpaceEvenly => if free >= 0.0 { free / (count + 1) as f32 } else { free / 2.0 },
+            _ => 0.0,
+        };
+    }
+    let f = free.max(0.0);
+    gap + match mode {
+        Justify::SpaceBetween => f / (count - 1) as f32,
+        Justify::SpaceAround => f / count as f32,
+        Justify::SpaceEvenly => f / (count + 1) as f32,
+        _ => 0.0,
+    }
+}

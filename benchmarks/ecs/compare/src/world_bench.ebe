@@ -1,0 +1,205 @@
+use core::sync::Arc;
+use core::thread::Pool;
+use core::time::Instant;
+use world::{Entity, Query, Read, Schedule, World, Write};
+
+fn populate_world(rows: [Input]) -> (World, Vec<Entity>) {
+    let mut world = World::new();
+    let mut entities = Vec::with_capacity(rows.len());
+    for r in rows {
+        let e = world.spawn();
+        world.insert(e, r.position);
+        world.insert(e, r.velocity);
+        world.insert(e, r.mass);
+        if r.selected {
+            world.insert(e, Selected {});
+        }
+        if r.hidden {
+            world.insert(e, Hidden {});
+        }
+        if r.mask & 1 != 0 {
+            world.insert(e, A {});
+        }
+        if r.mask & 2 != 0 {
+            world.insert(e, B {});
+        }
+        if r.mask & 4 != 0 {
+            world.insert(e, C {});
+        }
+        if r.mask & 8 != 0 {
+            world.insert(e, D {});
+        }
+        if r.mask & 16 != 0 {
+            world.insert(e, E {});
+        }
+        entities.push(e);
+    }
+    (world, entities)
+}
+
+fn run_world(work: Work, rows: [Input]) -> Sample {
+    let (mut world, entities) = populate_world(rows);
+    match work {
+        Work::Single => scan_world(&mut world, false),
+        Work::DenseRows => dense_rows_world(&mut world),
+        Work::DenseBatch => dense_batch_world(&mut world),
+        Work::Join3 => join_world(&mut world),
+        Work::Selective => scan_world(&mut world, true),
+        Work::SmallQueries => small_world(&mut world),
+        Work::Toggle => toggle_world(&mut world, entities.as_slice()),
+        Work::Churn => churn_world(&mut world),
+        Work::Parallel(threads) => system_world(&mut world, threads),
+    }
+}
+
+fn scan_world(world: &mut World, selective: bool) -> Sample {
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    if selective {
+        let query = Query::<Read<Position>>::new().with::<Selected>();
+        for _ in 0..SELECTIVE_PASSES {
+            query.for_each(world, |_w, _entity, p| {
+                *total += p.x as u64;
+            });
+        }
+    } else {
+        let query = Query::<Read<Position>>::new();
+        for _ in 0..PASSES {
+            query.for_each_slice(world, |_w, _entities, positions| {
+                let mut sum = 0u64;
+                for p in &positions {
+                    sum += p.x as u64;
+                }
+                *total += sum;
+            });
+        }
+    }
+    sample(start, check)
+}
+
+fn dense_rows_world(world: &mut World) -> Sample {
+    let query = Query::<(Write<Position>, Read<Velocity>)>::new();
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..PASSES {
+        query.for_each(world, |_w, _entity, row| {
+            let (p, v) = row;
+            p.x += v.x;
+            *total += p.x as u64;
+        });
+    }
+    sample(start, check)
+}
+
+fn dense_batch_world(world: &mut World) -> Sample {
+    world.group::<(Position, Velocity)>();
+    let query = Query::<(Write<Position>, Read<Velocity>)>::new();
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..PASSES {
+        query.for_each_slice(world, |_w, _entities, columns| {
+            let (mut positions, velocities) = columns;
+            let positions = positions.as_mut_slice();
+            let mut sum = 0u64;
+            for i in 0..positions.len() {
+                positions[i].x += velocities[i].x;
+                sum += positions[i].x as u64;
+            }
+            *total += sum;
+        });
+    }
+    sample(start, check)
+}
+
+fn join_world(world: &mut World) -> Sample {
+    world.group::<(Position, Velocity, Mass)>();
+    let query = Query::<(Write<Position>, Read<Velocity>, Read<Mass>)>::new();
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..PASSES {
+        query.for_each_slice(world, |_w, _entities, columns| {
+            let (mut positions, velocities, masses) = columns;
+            let positions = positions.as_mut_slice();
+            let mut sum = 0u64;
+            for i in 0..positions.len() {
+                positions[i].x += velocities[i].x * masses[i].x;
+                sum += positions[i].x as u64;
+            }
+            *total += sum;
+        });
+    }
+    sample(start, check)
+}
+
+fn small_world(world: &mut World) -> Sample {
+    let mut check = 0u64;
+    let total = &mut check;
+    let start = Instant::now();
+    for _ in 0..SMALL_PASSES {
+        Query::<(Write<Position>, Read<Velocity>)>::new().with::<Selected>().without::<Hidden>().for_each(world, |_w, _entity, row| {
+            let (p, v) = row;
+            p.x += v.x;
+            *total += p.x as u64;
+        });
+    }
+    sample(start, check)
+}
+
+fn toggle_world(world: &mut World, entities: [Entity]) -> Sample {
+    let mut check = 0u64;
+    let start = Instant::now();
+    for _ in 0..TOGGLE_PASSES {
+        for entity in &entities {
+            world.insert(*entity, Toggle {});
+        }
+        check += world.count::<Toggle>() as u64;
+        for entity in &entities {
+            world.remove::<Toggle>(*entity);
+        }
+    }
+    let result = sample(start, check);
+    assert_eq(world.count::<Toggle>(), 0);
+    result
+}
+
+fn churn_world(world: &mut World) -> Sample {
+    let mut check = 0u64;
+    let mut last = Entity::placeholder();
+    let start = Instant::now();
+    for i in 0..ENTITIES {
+        last = world.spawn();
+        world.insert(last, Position { x: i as u32 });
+        check += world.component::<Position>(last).unwrap().x as u64;
+        assert(world.despawn(last));
+    }
+    let result = sample(start, check);
+    assert(!world.is_alive(last));
+    result
+}
+
+fn system_world(world: &mut World, threads: i32) -> Sample {
+    let mut schedule = Schedule::new();
+    if threads > 1 {
+        // The schedule also uses its calling thread.
+        schedule.set_pool(Some(Arc::new(Pool::new((threads - 1) as usize))));
+    }
+    schedule.add_par("move", Query::<(Write<Position>, Read<Velocity>)>::new(), |_world, _entity, row| {
+        let (p, v) = row;
+        p.x = movement(p.x, v.x);
+    });
+    let start = Instant::now();
+    for _ in 0..SYSTEM_PASSES {
+        schedule.run(world);
+    }
+    let nanos = start.elapsed().as_nanos();
+    let mut check = 0u64;
+    let total = &mut check;
+    Query::<Read<Position>>::new().for_each(world, |_w, _entity, p| {
+        *total += p.x as u64;
+    });
+    Sample { nanos, checksum: check }
+}

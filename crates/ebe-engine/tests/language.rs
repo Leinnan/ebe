@@ -248,6 +248,78 @@ fn constants_of_structs_and_arrays_are_checked() {
 }
 
 #[test]
+fn struct_update_takes_only_what_it_may() {
+    let out = errors(
+        "enum E { V { a: i32, b: i32 } }\nstruct S { a: i32, b: i32 }\nfn main() {\n    let e = E::V { a: 1, ..E::V { a: 2, b: 3 } };\n    let s = S { a: 1, b: 2 };\n    let t = S { a: 2, ..s, };\n    let u = S { a: 2, ..5 };\n}\n",
+    );
+    assert_contains(&out, ":4: Error: `..` takes the other fields of a struct; an enum variant must name all of its fields");
+    assert_contains(&out, ":6: Error: `..base` must come last, without a comma after it");
+    assert_contains(&out, ":7: Error: mismatched types");
+    let out = errors(
+        "struct Name { text: String }\nimpl Drop for Name {\n    fn drop(&mut self) {}\n}\nstruct Holder { n: Name, k: i32 }\nstruct Outer { inner: Holder }\nfn main() {\n    let n = Name { text: String::new() };\n    let _m = Name { ..n };\n    let o = Outer { inner: Holder { n: Name { text: String::new() }, k: 1 } };\n    let _h = Holder { k: 2, ..o.inner };\n    let s = Holder { n: Name { text: String::new() }, k: 1 };\n    let _t = Holder { k: 3, ..s };\n    let _k = s.k;\n    let _n = Name { text: String::new(), ..n };\n}\n",
+    );
+    assert_contains(&out, ":9: Error: `..` cannot move fields out of `Name` because it has a `drop` method");
+    assert_contains(&out, ":11: Error: cannot move a field of type `Holder` out of its parent");
+    assert_contains(&out, ":14: Error: use of moved value `s`");
+    assert!(!out.contains(":15:"), "naming every field takes nothing from the base:\n{out}");
+}
+
+#[test]
+fn constants_of_an_impl_are_checked() {
+    let out = errors(
+        "struct B<T> { v: T }\nimpl<T> B<T> {\n    const N: i32 = 1;\n}\ntrait Shape {\n    const SIDES: i32;\n}\nstruct M { a: i32 }\nimpl M {\n    const K: i32 = 2;\n    const K: i32 = 3;\n    const len: i32 = 1;\n    fn len(&self) -> i32 { 1 }\n}\nfn main() {\n    let m = M { a: 1 };\n    let n = m.K();\n    let x = M::NOPE;\n}\n",
+    );
+    assert_contains(&out, ":3: Error: a constant is one value, so it belongs in an impl of one type, without type parameters");
+    assert_contains(&out, ":6: Error: a trait cannot have constants yet");
+    assert_contains(&out, ":11: Error: constant `K` is defined more than once");
+    assert_contains(&out, ":12: Error: `len` is defined more than once");
+    assert_contains(&out, ":17: Error: `K` is a constant, not a method; use it as `M::K`");
+    assert_contains(&out, ":18: Error: no variant or associated function named `NOPE` found for type `M`");
+}
+
+#[test]
+fn type_aliases_are_checked() {
+    let out = errors(
+        "type A = Vec<A>;\ntype Two<K, V> = Map<K, V>;\ntype Bound<T: Clone> = Vec<T>;\ntype Meters = f32;\ntype Txt = Clone;\nfn f(m: Two<i32>) {}\nfn main() {\n    let x = Meters::MAX;\n    let t = Two::<i32>::new();\n}\n",
+    );
+    assert_contains(&out, ":1: Error: type alias `A` stands for a type that names it again");
+    assert_contains(&out, ":3: Error: a type alias cannot have bounds");
+    assert_contains(&out, ":5: Error: `Clone` is a trait, not a type");
+    assert_contains(&out, ":6: Error: type alias `Two` takes 2 generic arguments but 1 was supplied");
+    assert_contains(&out, ":8: Error: type alias `Meters` stands for `f32`, which is not a struct or an enum");
+    assert_contains(&out, ":9: Error: type alias `Two` takes 2 generic argument(s), found 1");
+}
+
+#[test]
+fn cfg_predicates_are_checked() {
+    let out = errors(
+        "#[cfg(debug_assertions)]\nfn a() {}\n#[cfg(os = \"plan9\")]\nfn b() {}\n#[cfg(not(unix, windows))]\nfn c() {}\n\
+         #[cfg(maybe(unix))]\nfn d() {}\n#[cfg(feature = \"x\")]\nfn e() {}\nstruct S {\n    #[cfg(test)]\n    f: i32,\n}\n\
+         #[cfg(all(unix, not(windows)), any(os = \"macos\", os = \"linux\", os = \"windows\"))]\nfn kept() -> i32 { 1 }\n\
+         #[cfg(not(all()))]\nfn kept() -> i32 { 2 }\nfn main() {\n    let x = kept();\n    let d = debug_assertions(1);\n}\n",
+    );
+    assert_contains(&out, ":1: Error: `debug_assertions` is not known before code is generated");
+    assert_contains(&out, ":3: Error: unknown `os` `\"plan9\"`");
+    assert_contains(&out, ":5: Error: `not(..)` takes one predicate");
+    assert_contains(&out, ":7: Error: unknown `#[cfg]` combinator `maybe(..)`");
+    assert_contains(&out, ":9: Error: unknown feature `x`: this package's ebe.toml has no `[features]`");
+    assert_contains(&out, ":12: Error: tests live in `_test.ebe` files");
+    assert_contains(&out, ":21: Error:");
+    assert!(!out.contains(":19:"), "{out}");
+}
+
+#[test]
+fn simd_is_for_the_core_library() {
+    let out = errors(
+        "use core::simd::F32x4;\n#[copy]\n#[simd]\nstruct V { x: f32, y: f32, z: f32, w: f32 }\nfn main() {\n    \
+         let a = simd_add::<F32x4>(F32x4::ONE, F32x4::ONE);\n    let b = F32x4::splat(2.0) * F32x4::ONE;\n}\n",
+    );
+    assert_contains(&out, ":4: Error: `#[simd]` is for the types of the core library");
+    assert_contains(&out, ":6: Error: `simd_add` is for the core library");
+    assert!(!out.contains(":7:"), "{out}");
+}
+
+#[test]
 fn from_number_is_for_enums_whose_variants_hold_nothing() {
     let out = errors(
         "enum E { A, B }\nenum F { X(i32), Y }\nfn main() {\n    let a = E::from_number(1.5);\n    let b = F::from_number(1);\n    let c = E::from_number(1, 2);\n}\n",

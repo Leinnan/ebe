@@ -1,0 +1,89 @@
+// What the replication messages look like. Each netcode message starts with a tag:
+//
+// | tag | what | delivery |
+// |---|---|---|
+// | 0 | the game's own bytes ([NetServer::send_raw]) | either |
+// | 1 | a snapshot: packet number (2 bytes), server tick, then entity records | unreliable |
+// | 2 | a client's acknowledgement: newest packet number, and which of the 32 before it arrived | unreliable |
+// | 3 | one component too large for a snapshot: tick, entity, role, number, value | reliable |
+// | 4 | a message: its number, then its value | as its type says |
+// | 5 | welcome: the client's id | reliable |
+//
+// An entity record is its index and generation, a flag byte (role in the low two bits,
+// then spawn and despawn), then components, each as `(number + 1) << 1 | removed` and, if
+// not removed, its value as `core::msgpack` bytes; a 0 ends the record.
+
+use netcode::{seq_diff, seq_newer, CodecError, Reader, Writer};
+use world::Entity;
+
+const TAG_RAW: u8 = 0;
+const TAG_SNAPSHOT: u8 = 1;
+const TAG_ACK: u8 = 2;
+const TAG_COMPONENT: u8 = 3;
+const TAG_MESSAGE: u8 = 4;
+const TAG_WELCOME: u8 = 5;
+
+const FLAG_SPAWN: u8 = 4;
+const FLAG_DESPAWN: u8 = 8;
+
+/// The most bytes one value may have on the wire.
+const MAX_VALUE: usize = 1 << 20;
+
+fn write_entity(w: &mut Writer, bits: u64) {
+    let e = Entity::from_bits(bits);
+    w.write_varint(e.index() as u64);
+    w.write_varint(e.generation() as u64);
+}
+
+fn read_entity(r: &mut Reader) -> Result<u64, CodecError> {
+    let index = r.read_varint()?;
+    let generation = r.read_varint()?;
+    if index > 4294967295 || generation > 4294967295 {
+        return Err(CodecError::Invalid(String::from("an entity number out of range")));
+    }
+    Ok(generation << 32 | index)
+}
+
+/// How many bytes a varint of `v` takes.
+fn varint_len(v: u64) -> usize {
+    let mut n = 1;
+    let mut rest = v >> 7;
+    while rest > 0 {
+        n += 1;
+        rest = rest >> 7;
+    }
+    n
+}
+
+/// Note packet `seq` in an acknowledgement window of the newest and the 32 before it;
+/// false for one seen before or too old to tell.
+fn mark_seen(any: &mut bool, newest: &mut u16, bits: &mut u32, seq: u16) -> bool {
+    if !*any {
+        *any = true;
+        *newest = seq;
+        *bits = 0;
+        return true;
+    }
+    if seq_newer(seq, *newest) {
+        let d = seq_diff(seq, *newest) as u32;
+        *bits = if d > 32 {
+            0
+        } else if d == 32 {
+            1u32 << 31
+        } else {
+            (*bits << d) | (1u32 << (d - 1))
+        };
+        *newest = seq;
+        return true;
+    }
+    let d = seq_diff(*newest, seq);
+    if d <= 0 || d > 32 {
+        return false;
+    }
+    let bit = 1u32 << (d as u32 - 1);
+    if *bits & bit != 0 {
+        return false;
+    }
+    *bits = *bits | bit;
+    true
+}

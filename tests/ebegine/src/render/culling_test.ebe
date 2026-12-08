@@ -1,0 +1,264 @@
+// Culling on the GPU: the solid things of a view tested against it in a compute pass and
+// drawn indirectly from a pool of meshes, the same picture as the CPU draws.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu::{Format, Tier};
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Queue, SceneSettings, ViewId, Viewport};
+
+// a frame of `list` from the front after a prepass, culled on the GPU or not; its texels,
+// and the renderer's draws and instances
+fn culled_frame(stage: &mut Stage, list: &DrawList, on_gpu: bool) -> (Vec<u8>, u32, u32) {
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, gpu_culling: on_gpu, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), list, &settings);
+    stage.gpu.submit(encoder);
+    let stats = stage.renderer.stats();
+    (stage.gpu.read_texture(&scene.color, 0, 0).unwrap(), stats.draws, stats.instances)
+}
+
+// a grid of 12 by 12 small plates from -3 to 3, a third of it in view, red and green in
+// turn, and two meshes of each colour
+fn culled_grid(stage: &Stage) -> DrawList {
+    let (small, smaller) = (plate(stage, 0.3), plate(stage, 0.2));
+    let (red, green) = (red(stage), green(stage));
+    let mut list = DrawList::new();
+    for row in 0..12 {
+        for column in 0..12 {
+            let at = Vec3::new(-2.75 + column as f32 * 0.5, -2.75 + row as f32 * 0.5, 0.0);
+            let material = if (row + column) % 2 == 0 { &red } else { &green };
+            let mesh = if row < 6 { &small } else { &smaller };
+            list.draw(mesh, material, Mat4::from_translation(at));
+        }
+    }
+    list
+}
+
+#[test]
+fn the_gpu_culls_to_the_same_picture_as_the_cpu() {
+    let mut stage = stage(Format::Rgba8);
+    let list = culled_grid(&stage);
+    let (cpu, cpu_draws, cpu_instances) = culled_frame(&mut stage, &list, false);
+    // 4 by 4 plates of the grid are in view, drawn twice where there is a prepass
+    let passes = if stage.gpu.tier().at_least(Tier::High) { 2 } else { 1 };
+    assert_eq(cpu_instances, 16 * passes);
+    assert(stage.renderer.stats().culled > 0);
+    let (gpu, gpu_draws, _) = culled_frame(&mut stage, &list, true);
+    assert_eq(at(cpu.as_slice(), 32, 32), at(gpu.as_slice(), 32, 32));
+    let mut differ = 0;
+    for i in 0..64 * 64 {
+        if cpu[i * 4] != gpu[i * 4] || cpu[i * 4 + 1] != gpu[i * 4 + 1] || cpu[i * 4 + 2] != gpu[i * 4 + 2] {
+            differ += 1;
+        }
+    }
+    assert_eq(differ, 0);
+    if stage.renderer.culls_on_gpu() {
+        // every instance tested, each of the two passes one draw for each material and mesh
+        assert_eq(stage.renderer.stats().gpu_tested, 144);
+        assert_eq(gpu_draws, 2 * 4);
+        let counts = stage.renderer.gpu_culled_counts(&stage.gpu);
+        assert_eq(counts.len(), 4);
+        let mut found = 0;
+        for count in counts.iter() {
+            found += *count;
+        }
+        assert_eq(found * passes, cpu_instances);
+    } else {
+        assert_eq(gpu_draws, cpu_draws);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_the_gpu_cannot_draw_stays_with_the_cpu() {
+    let mut stage = stage(Format::Rgba8);
+    let mut list = culled_grid(&stage);
+    // a see-through plate and one drawn in an order of its own, over the middle
+    let glass = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 0.5)).with_queue(Queue::Transparent));
+    let first = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(1.0, 1.0, 0.0, 1.0)).with_order(-1));
+    let big = plate(&stage, 0.4);
+    list.draw(&big, &glass, Mat4::from_translation(Vec3::new(0.5, 0.5, 1.0)));
+    list.draw(&big, &first, Mat4::from_translation(Vec3::new(-0.5, -0.5, 0.5)));
+    let (cpu, _, _) = culled_frame(&mut stage, &list, false);
+    let (gpu, _, gpu_instances) = culled_frame(&mut stage, &list, true);
+    assert_eq(cpu, gpu);
+    if stage.renderer.culls_on_gpu() {
+        // the ordered plate in both passes, the glass in the second
+        assert_eq(gpu_instances, 3);
+        assert_eq(stage.renderer.stats().gpu_tested, 144);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_frame_of_many_views_culls_each_on_its_own() {
+    let mut stage = stage(Format::Rgba8);
+    let list = culled_grid(&stage);
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, gpu_culling: true, ..SceneSettings::new().with_format(Format::Rgba8) };
+    // one view of the middle, one moved two units right
+    let middle = front();
+    let right = Camera::orthographic(2.0).looking_at(Vec3::new(2.0, 0.0, 5.0), Vec3::new(2.0, 0.0, 0.0), Vec3::Y).seen_in(Viewport::new(64, 64));
+    let a = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &middle, &Lighting::new(), &list, &settings);
+    let b = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::new(1), &right, &Lighting::new(), &list, &settings);
+    stage.gpu.submit(encoder);
+    let (left, moved) = (stage.gpu.read_texture(&a.color, 0, 0).unwrap(), stage.gpu.read_texture(&b.color, 0, 0).unwrap());
+    // the plate at (-0.25, 0.25) in the first; the one at (1.75, 0.25) in the second, which
+    // is where the first view has nothing past its edge
+    assert_eq(at(left.as_slice(), 24, 24), (0, 255, 0));
+    assert_eq(at(moved.as_slice(), 24, 24), (0, 255, 0));
+    assert_eq(at(left.as_slice(), 32, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_big_list_is_collected_on_threads_alike() {
+    let mut stage = stage(Format::Rgba8);
+    // 100 by 100 small plates from -2.475 to 2.475, 40 by 40 of them in view: enough for the
+    // CPU to test them on several threads
+    let (tiny, red) = (plate(&stage, 0.02), red(&stage));
+    let mut list = DrawList::new();
+    for row in 0..100 {
+        for column in 0..100 {
+            list.draw(&tiny, &red, Mat4::from_translation(Vec3::new(-2.475 + column as f32 * 0.05, -2.475 + row as f32 * 0.05, 0.0)));
+        }
+    }
+    let (texels, _, instances) = culled_frame(&mut stage, &list, false);
+    let passes = if stage.gpu.tier().at_least(Tier::High) { 2 } else { 1 };
+    assert_eq(instances, 1600 * passes);
+    // found once for both passes
+    assert_eq(stage.renderer.stats().culled, 10000 - 1600);
+    // the plate at (0.025, 0.025) covers the middle texel's corner
+    assert_eq(at(texels.as_slice(), 32, 31), (255, 0, 0));
+    assert(clean(&mut stage));
+}
+
+// a frame of `list` from the front drawn through `graph`, which keeps what the frame before
+// left, culled on the GPU with what is hidden left out or not; its texels, and how many
+// instances the GPU kept in all and in its second turn
+fn hidden_frame(stage: &mut Stage, graph: &mut FrameGraph, list: &DrawList, occlusion_culling: bool) -> (Vec<u8>, u32, u32) {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, gpu_culling: true, occlusion_culling, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, &front(), &Lighting::new(), list, &settings);
+    stage.gpu.submit(encoder);
+    let (mut kept, mut late) = (0, 0);
+    for count in stage.renderer.gpu_culled_counts(&stage.gpu).iter() {
+        kept += *count;
+    }
+    for count in stage.renderer.gpu_late_counts(&stage.gpu).iter() {
+        late += *count;
+    }
+    (stage.gpu.read_texture(&scene.color, 0, 0).unwrap(), kept, late)
+}
+
+// the grid, and a blue wall in front of its middle that hides the four plates there
+fn hidden_grid(stage: &Stage, walled: bool) -> DrawList {
+    let mut list = culled_grid(stage);
+    if walled {
+        let (wall, blue) = (plate(stage, 1.2), stage.renderer.material(&stage.gpu, &plain(stage, Vec4::new(0.0, 0.0, 1.0, 1.0))));
+        list.draw(&wall, &blue, Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)));
+    }
+    list
+}
+
+#[test]
+fn what_was_hidden_and_still_is_is_left_out() {
+    let mut stage = stage(Format::Rgba8);
+    let list = hidden_grid(&stage, true);
+    let (cpu, _, _) = culled_frame(&mut stage, &list, false);
+    let mut graph = FrameGraph::new();
+    // the first frame has no frame before to know what hides what
+    let (first, kept_first, _) = hidden_frame(&mut stage, &mut graph, &list, true);
+    let (second, kept_second, late) = hidden_frame(&mut stage, &mut graph, &list, true);
+    assert_eq(cpu, first);
+    assert_eq(cpu, second);
+    assert_eq(at(second.as_slice(), 32, 32), (0, 0, 255));
+    if stage.renderer.culls_on_gpu() {
+        // the wall and the plates in view, then without the four behind the wall
+        assert_eq(kept_first, 17);
+        assert_eq(kept_second, 13);
+        assert_eq(late, 0);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_is_no_longer_hidden_is_found_by_the_second_turn() {
+    let mut stage = stage(Format::Rgba8);
+    let (walled, open) = (hidden_grid(&stage, true), hidden_grid(&stage, false));
+    let (cpu, _, _) = culled_frame(&mut stage, &open, false);
+    let mut graph = FrameGraph::new();
+    hidden_frame(&mut stage, &mut graph, &walled, true);
+    hidden_frame(&mut stage, &mut graph, &walled, true);
+    // the wall is gone: the frame before says the middle is hidden, the first turn's
+    // depth says it is not
+    let (gone, kept, late) = hidden_frame(&mut stage, &mut graph, &open, true);
+    assert_eq(cpu, gone);
+    assert_eq(at(gone.as_slice(), 24, 24), (0, 255, 0));
+    if stage.renderer.culls_on_gpu() {
+        assert_eq(kept, 16);
+        assert_eq(late, 4);
+    }
+    // and without it asked for nothing is kept back
+    let (plain, kept_plain, late_plain) = hidden_frame(&mut stage, &mut graph, &walled, false);
+    assert_eq(at(plain.as_slice(), 32, 32), (0, 0, 255));
+    if stage.renderer.culls_on_gpu() {
+        assert_eq(kept_plain, 17);
+        assert_eq(late_plain, 0);
+    }
+    assert(clean(&mut stage));
+}
+
+// a frame as `hidden_frame` draws it, the draws the GPU fills made in runs or not; its
+// texels and the renderer's draw calls
+fn multi_frame(stage: &mut Stage, graph: &mut FrameGraph, list: &DrawList, multi_draw: bool) -> (Vec<u8>, u32) {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, gpu_culling: true, occlusion_culling: true, multi_draw, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, &front(), &Lighting::new(), list, &settings);
+    stage.gpu.submit(encoder);
+    (stage.gpu.read_texture(&scene.color, 0, 0).unwrap(), stage.renderer.stats().draws)
+}
+
+#[test]
+fn draws_of_one_pipeline_and_group_are_made_in_one_call() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.renderer.culls_on_gpu() || !stage.gpu.caps().multi_draw {
+        return;
+    }
+    let (walled, open) = (hidden_grid(&stage, true), hidden_grid(&stage, false));
+    let mut graph = FrameGraph::new();
+    let (cpu, _, _) = culled_frame(&mut stage, &open, false);
+    multi_frame(&mut stage, &mut graph, &walled, false);
+    let (apart, apart_draws) = multi_frame(&mut stage, &mut graph, &walled, false);
+    // each draw of the two meshes of each colour, then of the wall, in the prepass, the
+    // prepass of what the second turn found, and the colours
+    assert_eq(apart_draws, 3 * 5);
+    // a material's two meshes in one call
+    let (runs, run_draws) = multi_frame(&mut stage, &mut graph, &walled, true);
+    assert_eq(runs, apart);
+    assert_eq(run_draws, 3 * 3);
+    // and what comes out from behind the wall is drawn by the runs of the second turn
+    let (gone, _) = multi_frame(&mut stage, &mut graph, &open, true);
+    assert_eq(gone, cpu);
+    // with the materials in one table, all of one pipeline in one call: the three
+    // materials are of one kind
+    if stage.renderer.set_bindless(&stage.gpu, true) {
+        stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+        multi_frame(&mut stage, &mut graph, &walled, true);
+        let (table, table_draws) = multi_frame(&mut stage, &mut graph, &walled, true);
+        assert_eq(table, apart);
+        assert_eq(table_draws, 3 * 1);
+        let (gone, _) = multi_frame(&mut stage, &mut graph, &open, true);
+        assert_eq(gone, cpu);
+    }
+    assert(clean(&mut stage));
+}

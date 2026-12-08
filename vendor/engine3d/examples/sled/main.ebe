@@ -1,0 +1,187 @@
+//! A sled race on procedural mountain terrain, rendered with engine3d and simulated with Box3D.
+//!
+//! The land is a Box3D height field with the road cut into it, and the road a mesh made from a
+//! chain of Bézier curves. Each sled is a box held up by four raycast springs, its runners
+//! biting sideways and gliding along. The simulation runs at a fixed 64 ticks a second and the
+//! frames draw the sleds between ticks. engine3d draws it: the sun with cascaded shadows, fog,
+//! instanced trees with two levels of detail, falling snow, spray and post-processing.
+//!
+//! You drive the red sled: A/D or the arrows steer, W pushes off, S or Space brakes, R puts the
+//! sled back on the road; a gamepad's left stick steers, A pushes, the left trigger brakes.
+//! The other sleds are bots.
+//!
+//!     sled                         race the bots
+//!     sled --split 2               two views (up to 4), each following a sled
+//!     sled --auto                  a bot drives your sled too
+//!     sled --quality low           low, medium or high shadows and post-processing
+//!     sled --no-post               no post-processing
+//!     sled --screenshot shot.png   save the 300th frame (with --auto) and quit
+//!     sled --simulate 3000         run 3000 ticks without a window and print the race
+
+use core::process::ExitCode;
+use engine3d::{FixedStep, Quality};
+use raylib;
+
+fn main(args: Vec<String>) -> ExitCode {
+    let mut screenshot: Option<String> = None;
+    let mut simulate: Option<u64> = None;
+    let mut views = 1;
+    let mut auto = false;
+    let mut post = true;
+    let mut quality = Quality::High;
+    let mut sleds = 4;
+    let mut i = 1;
+    while i < args.len() {
+        let next = if i + 1 < args.len() { Some(args[i + 1].clone()) } else { None };
+        match args[i].as_str() {
+            "--screenshot" => {
+                screenshot = next;
+                auto = true;
+                i += 1;
+            }
+            "--simulate" => {
+                simulate = next.map(|s: String| -> u64 { s.as_str().parse_int().unwrap_or(3000) as u64 });
+                i += 1;
+            }
+            "--split" => {
+                views = next.map(|s: String| -> usize { s.as_str().parse_int().unwrap_or(2) as usize }).unwrap_or(2).clamp(1, 4);
+                i += 1;
+            }
+            "--sleds" => {
+                sleds = next.map(|s: String| -> usize { s.as_str().parse_int().unwrap_or(4) as usize }).unwrap_or(4).clamp(1, 8);
+                i += 1;
+            }
+            "--quality" => {
+                quality = match next {
+                    Some(q) => match q.as_str() {
+                        "low" => Quality::Low,
+                        "medium" => Quality::Medium,
+                        _ => Quality::High,
+                    },
+                    None => Quality::High,
+                };
+                i += 1;
+            }
+            "--auto" => auto = true,
+            "--no-post" => post = false,
+            other => {
+                eprintln("unknown argument `{}`", other);
+                return ExitCode::failure();
+            }
+        }
+        i += 1;
+    }
+    let sleds = sleds.max(views);
+    if let Some(ticks) = simulate {
+        return run_headless(sleds, ticks);
+    }
+
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::set_config_flags(raylib::FLAG_WINDOW_RESIZABLE);
+    raylib::init_window(1280, 720, "Sled");
+    if screenshot.is_none() {
+        raylib::set_target_fps(60);
+    }
+    let mut sim = Sim::new(sleds);
+    let mut scene = Scene::new(&sim, views, quality, post);
+    let mut step = FixedStep::new(TICK_HZ);
+    let mut time = 0.0;
+    let mut frame = 0;
+    while !raylib::window_should_close() {
+        // a screenshot is of the same frame each run
+        let dt = if screenshot.is_some() { 1.0 / 60.0 } else { raylib::frame_time() };
+        time += dt;
+        if raylib::is_key_pressed(raylib::KEY_R) {
+            sim.respawn(0);
+        }
+        for _ in 0..step.advance(dt) {
+            let mut controls = Vec::with_capacity(sim.sleds.len());
+            for i in 0..sim.sleds.len() {
+                controls.push(if i == 0 && !auto { player() } else { sim.drive(i) });
+            }
+            sim.step(controls.as_slice());
+            for i in 0..sim.sleds.len() {
+                scene.poses[i].push(sim.transform(i));
+            }
+        }
+        scene.update(&sim, dt, step.alpha());
+        scene.draw(&sim, step.alpha(), time);
+        frame += 1;
+        if frame == 300 {
+            if let Some(path) = &screenshot {
+                raylib::take_screenshot(path.as_str());
+                break;
+            }
+        }
+    }
+    scene.unload();
+    sim.world.destroy();
+    raylib::close_window();
+    ExitCode::success()
+}
+
+/// The keyboard's and the first gamepad's controls.
+fn player() -> Controls {
+    let key = |k: i32| -> bool { raylib::is_key_down(k) };
+    let mut steer = 0.0;
+    if key(raylib::KEY_A) || key(raylib::KEY_LEFT) {
+        steer -= 1.0;
+    }
+    if key(raylib::KEY_D) || key(raylib::KEY_RIGHT) {
+        steer += 1.0;
+    }
+    let mut push = key(raylib::KEY_W) || key(raylib::KEY_UP);
+    let mut brake = if key(raylib::KEY_S) || key(raylib::KEY_DOWN) || key(raylib::KEY_SPACE) { 1.0 } else { 0.0 };
+    if raylib::is_gamepad_available(0) {
+        let stick = raylib::gamepad_axis_movement(0, raylib::GAMEPAD_AXIS_LEFT_X);
+        if stick.abs() > 0.15 {
+            steer = stick;
+        }
+        push = push || raylib::is_gamepad_button_down(0, raylib::GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+        let trigger = (raylib::gamepad_axis_movement(0, raylib::GAMEPAD_AXIS_LEFT_TRIGGER) + 1.0) * 0.5;
+        if trigger > 0.05 {
+            brake = trigger;
+        }
+    }
+    Controls { steer, push, brake }
+}
+
+/// Runs the race for `ticks` ticks with bots on every sled, printing it each second; fails
+/// unless the leader got at least a third of the way down.
+fn run_headless(sleds: usize, ticks: u64) -> ExitCode {
+    let mut sim = Sim::new(sleds);
+    let mut top = Vec::new();
+    for _ in 0..sleds {
+        top.push(0.0);
+    }
+    println("road {:.0} m to the finish, {} sleds", sim.finish(), sleds);
+    for t in 0..ticks {
+        let mut controls = Vec::with_capacity(sleds);
+        for i in 0..sleds {
+            controls.push(sim.drive(i));
+        }
+        sim.step(controls.as_slice());
+        for i in 0..sleds {
+            top[i] = sim.speed(i).max(top[i]);
+        }
+        if (t + 1) % (TICK_HZ as u64 * 5) == 0 {
+            let mut line = format("{:>5.1} s", (t + 1) as f32 / TICK_HZ);
+            for i in 0..sleds {
+                line.push_str(format("   sled {} {:>4.0} m {:>4.1} m/s", i, sim.distance(i), sim.speed(i)).as_str());
+            }
+            println("{}", line);
+        }
+    }
+    let mut best = 0.0;
+    for i in 0..sleds {
+        let s = &sim.sleds[i];
+        let time = match s.finished {
+            Some(t) => format("finished in {:.1} s", t as f32 / TICK_HZ),
+            None => format("{:.0} m down", sim.distance(i)),
+        };
+        println("sled {}: {}, top speed {:.1} m/s, {} respawns", i, time, top[i], s.respawns);
+        best = sim.distance(i).max(best);
+    }
+    sim.world.destroy();
+    if best >= sim.finish() / 3.0 { ExitCode::success() } else { ExitCode::failure() }
+}

@@ -1,0 +1,48 @@
+// Finding a game on this machine.
+
+use core::time::{Duration, Instant};
+
+#[test]
+fn a_browser_finds_the_games_on_this_machine() {
+    let mut first = Responder::bind(0, "GAME?").unwrap();
+    let port = first.port();
+    // a second game on the same machine answers on the same port
+    let mut second = Responder::bind(port, "GAME?").unwrap();
+    let mut info = LobbyInfo { name: String::from("north"), port: 7777, players: 1, max_players: 4, password: false, protocol: 42, lobby: true, session: String::new(), away: Vec::new() };
+    let id = new_session_id();
+    info.set_session_id(id);
+    info.away.push(String::from("bolek"));
+    let reply = info.to_json();
+    let mut browser = Browser::new(port, "GAME?").unwrap();
+    assert(browser.ping() >= 2);
+    let mut found: Vec<Found> = Vec::new();
+    let started = Instant::now();
+    while found.is_empty() && started.elapsed() < Duration::from_secs(2) {
+        first.answer(reply.as_str().bytes());
+        second.answer("other".bytes());
+        for f in browser.poll().into_iter() {
+            found.push(f);
+        }
+        core::time::sleep(Duration::from_millis(5));
+    }
+    assert(!found.is_empty());
+    let mut north = 0;
+    for f in found.iter() {
+        if f.reply.as_slice() == reply.as_str().bytes() {
+            let back = LobbyInfo::from_json(f.reply.as_slice()).unwrap();
+            assert(back.name.as_str() == "north");
+            assert(back.session_id() == id);
+            assert(back.away.len() == 1 && back.away[0].as_str() == "bolek");
+            north += 1;
+        }
+    }
+    assert(north >= 1);
+    // a query that is not the game's is not answered
+    let mut stranger = Browser::new(port, "OTHER?").unwrap();
+    stranger.ping();
+    core::time::sleep(Duration::from_millis(50));
+    first.answer(reply.as_str().bytes());
+    second.answer("other".bytes());
+    core::time::sleep(Duration::from_millis(20));
+    assert(stranger.poll().is_empty());
+}

@@ -1,0 +1,244 @@
+//! A program to look at in the Tracy profiler: a small particle simulation at 60 frames a
+//! second, with nested zones, frame marks, plots, messages and memory events, and a second
+//! thread that runs jobs now and then.
+//!
+//!     ebe run --example demo         runs until stopped; connect the Tracy 0.15 GUI to it
+//!     ebe run --example demo -- 600  stops after 600 frames
+//!
+//! Without a GUI connected the program runs all the same.
+
+use core::math;
+use core::sync::Atomic;
+use core::thread;
+use core::time::{Duration, Instant, sleep};
+use tracy;
+use tracy::{Plot, PlotFormat};
+
+/// How long a frame lasts, in seconds.
+const DT: f64 = 1.0 / 60.0;
+
+/// Nonzero while the main loop runs; the job thread stops when it is 0.
+static RUNNING: Atomic<u32> = Atomic::new(1);
+
+#[copy]
+struct Particle {
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+}
+
+struct World {
+    particles: Vec<Particle>,
+    /// How many times a particle hit a wall.
+    bounces: u64,
+    /// The state of the random numbers.
+    seed: u64,
+}
+
+impl World {
+    fn new() -> World {
+        World { particles: Vec::new(), bounces: 0, seed: 12345 }
+    }
+
+    /// A number in 0..1, the same ones every run.
+    fn random(&mut self) -> f64 {
+        self.seed = self.seed * 6364136223846793005 + 1442695040888963407;
+        (self.seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Add particles until there are `wanted`.
+fn spawn(world: &mut World, wanted: usize) {
+    let zone = tracy::zone("spawn");
+    let mut added = 0;
+    while world.particles.len() < wanted {
+        let angle = world.random() * 6.283185307179586;
+        let speed = 50.0 + world.random() * 150.0;
+        world.particles.push(Particle { x: 400.0, y: 300.0, vx: math::cos(angle) * speed, vy: math::sin(angle) * speed });
+        added += 1;
+    }
+    zone.value(added);
+}
+
+/// Move the particles one frame and bounce them off the walls of an 800 by 600 box.
+fn integrate(world: &mut World) {
+    let _zone = tracy::zone_colored("integrate", 0x3080f0);
+    let mut bounces = 0;
+    for p in &mut world.particles {
+        p.vy += 98.0 * DT;
+        p.x += p.vx * DT;
+        p.y += p.vy * DT;
+        if p.x < 0.0 || p.x > 800.0 {
+            p.vx = -p.vx;
+            p.x = math::clamp(p.x, 0.0, 800.0);
+            bounces += 1;
+        }
+        if p.y < 0.0 || p.y > 600.0 {
+            p.vy = -p.vy * 0.9;
+            p.y = math::clamp(p.y, 0.0, 600.0);
+            bounces += 1;
+        }
+    }
+    world.bounces += bounces;
+}
+
+/// Push apart particles that are too close, cell by cell of a coarse grid: the expensive
+/// part of a frame.
+fn collide(world: &mut World) {
+    let zone = tracy::zone_colored("collide", 0xf08030);
+    let mut cells: Vec<Vec<usize>> = Vec::new();
+    {
+        let _build = tracy::zone("build grid");
+        let mut c = 0;
+        while c < 16 * 12 {
+            cells.push(Vec::new());
+            c += 1;
+        }
+        let mut i = 0;
+        while i < world.particles.len() {
+            cells[cell_of(world.particles[i])].push(i);
+            i += 1;
+        }
+    }
+    let mut pairs = 0;
+    {
+        let _pairs = tracy::zone("pairs");
+        for cell in &cells {
+            let mut a = 0;
+            while a < cell.len() {
+                let mut b = a + 1;
+                while b < cell.len() {
+                    let (i, j) = (cell[a], cell[b]);
+                    let dx = world.particles[j].x - world.particles[i].x;
+                    let dy = world.particles[j].y - world.particles[i].y;
+                    if dx * dx + dy * dy < 16.0 {
+                        world.particles[i].vx -= dx;
+                        world.particles[j].vx += dx;
+                        pairs += 1;
+                    }
+                    b += 1;
+                }
+                a += 1;
+            }
+        }
+    }
+    zone.text(format("{} cells, {} close pairs", cells.len(), pairs).as_str());
+}
+
+/// The cell of the 16 by 12 grid a particle is in.
+fn cell_of(p: Particle) -> usize {
+    let cx = math::clamp(p.x / 50.0, 0.0, 15.0) as usize;
+    let cy = math::clamp(p.y / 50.0, 0.0, 11.0) as usize;
+    cy * 16 + cx
+}
+
+/// Pretend to draw: put the particles into a vertex buffer, recorded as an allocation of
+/// the pool "vertices".
+fn render(world: &World) -> f64 {
+    let _zone = tracy::zone("render");
+    let mut vertices: Vec<f32> = Vec::with_capacity(world.particles.len() * 2);
+    tracy::memory_alloc_named(vertices.as_ptr() as usize, world.particles.len() * 8, "vertices");
+    for p in &world.particles {
+        vertices.push(p.x as f32);
+        vertices.push(p.y as f32);
+    }
+    let mut sum = 0.0;
+    for v in &vertices {
+        sum += *v as f64;
+    }
+    tracy::memory_free_named(vertices.as_ptr() as usize, "vertices");
+    sum
+}
+
+/// The job thread: a job now and then, each a frame of the set "jobs", until the main loop
+/// ends.
+fn jobs() -> u64 {
+    tracy::set_thread_name("jobs");
+    let mut done: u64 = 0;
+    loop {
+        {
+            let _frame = tracy::frame("jobs");
+            let zone = tracy::zone("job");
+            zone.value(done);
+            let mut x: u64 = done;
+            let mut i = 0;
+            while i < 200000 {
+                x = x * 31 + 7;
+                i += 1;
+            }
+            if x == 0 {
+                tracy::message("a job came to zero");
+            }
+            done += 1;
+        }
+        if RUNNING.load() == 0 {
+            return done;
+        }
+        sleep(Duration::from_millis(40));
+    }
+}
+
+fn main(args: Vec<String>) {
+    // `ebe run --example demo -- 600` stops after 600 frames
+    let limit: u64 = if args.len() > 1 {
+        match args[1].as_str().parse_uint() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln("usage: tracy-demo [frames]");
+                return;
+            }
+        }
+    } else {
+        0
+    };
+
+    tracy::set_thread_name("main");
+    tracy::app_info("tracy-demo: a particle simulation written in Ebe");
+    let frame_ms = Plot::with_config("frame time (ms)", PlotFormat::Number, false, true, 0x40c040);
+    tracy::plot_config("particles", PlotFormat::Number, true, false, 0);
+    let worker = thread::spawn(|| jobs());
+
+    let mut world = World::new();
+    let mut frame: u64 = 0;
+    let mut checksum = 0.0;
+    while limit == 0 || frame < limit {
+        let start = Instant::now();
+        {
+            let _zone = tracy::zone("update");
+            // the number of particles goes up and down, every 10 seconds
+            let wave = (frame / 600) % 4;
+            if wave == 3 && frame % 600 == 0 {
+                world.particles.clear();
+                tracy::message_colored("particles cleared", 0xff4040);
+            }
+            spawn(&mut world, 500 + (wave as usize) * 500);
+            integrate(&mut world);
+            collide(&mut world);
+        }
+        checksum = render(&world);
+        {
+            let _physics = tracy::zone("physics step marks");
+            tracy::frame_mark_named("physics");
+        }
+        tracy::plot("particles", world.particles.len() as f64);
+        tracy::plot_int("bounces", world.bounces as i64);
+        if frame % 60 == 0 {
+            tracy::message(format("second {}", frame / 60).as_str());
+        }
+        frame += 1;
+        tracy::frame_mark();
+
+        let used = start.elapsed().as_secs_f64();
+        frame_ms.set(used * 1000.0);
+        if used < DT {
+            sleep(Duration::from_micros(((DT - used) * 1000000.0) as u64));
+        }
+    }
+
+    RUNNING.store(0);
+    let jobs_done = worker.join();
+    println("tracy enabled: {}", tracy::ENABLED);
+    println("{} frames, {} particles, {} bounces, checksum {}", frame, world.particles.len(), world.bounces, checksum as i64);
+    println("jobs ran: {}", jobs_done > 0);
+}

@@ -49,6 +49,14 @@ suite("Ebe extension", function () {
     assert.deepStrictEqual(roots, [inventory.toLowerCase()]);
   });
 
+  test("the running client reports its LSP configuration", async () => {
+    const extension = vscode.extensions.getExtension<EbeApi>("ebe-lang.ebe")!;
+    const active = await waitFor("the LSP configuration", () => extension.exports.clients.configuration(inventory));
+    assert.strictEqual(active.mode, "follow");
+    assert.ok(active.configuration.target);
+    assert.ok(active.label);
+  });
+
   test("hover shows a type", async () => {
     const offset = document.getText().indexOf("checkout(store") + 2;
     const hovers = await waitFor("hover", async () => {

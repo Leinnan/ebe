@@ -4,8 +4,15 @@
 //! macro constants, without the library's prefix) and, for a library whose headers define
 //! functions inline, a C file that gives each of them a symbol.
 //!
-//! `tests/sdl3.rs` and `tests/box3d.rs` check that the files in the repository are what this
-//! produces, and rewrite them when `UPDATE_EXPECT` is set.
+//! A library with two sets of headers (WebGPU: wgpu-native's on the desktop, Dawn's in the
+//! browser) has a description of each; `merge` makes one of them, in which what only one has
+//! or what differs says so, and becomes a declaration under `#[cfg]`.
+//!
+//! `tests/sdl3.rs`, `tests/box3d.rs` and `tests/wgpu.rs` check that the files in the
+//! repository are what this produces, and rewrite them when `UPDATE_EXPECT` is set.
+
+// each library's test uses a part of this
+#![allow(dead_code)]
 
 pub mod dump;
 
@@ -45,6 +52,19 @@ pub struct Config<'a> {
     /// Bind the functions the headers define inline through a C file that gives each a
     /// symbol of its own.
     pub inline: Option<Inline<'a>>,
+    /// The second description the one given was merged with, for the files' header comment
+    /// (`wgpu_web`); empty when there is one.
+    pub also: &'a str,
+    /// Each C enumeration as an Ebe `enum` (`WGPUAddressMode_Repeat` is
+    /// `AddressMode::Repeat`) instead of a constant for each of its values. The functions
+    /// and structs take its number all the same: `mode as i32`.
+    pub typed_enums: bool,
+    /// C enum names exposed on both targets as Ebe types, with package-level documentation.
+    /// This leaves the native-only C declarations gated.
+    pub portable_enums: &'a [(&'a str, &'a str)],
+    /// Give every struct an `init()`: its members as the library's initializer macro sets
+    /// them where the description has one, and zero otherwise.
+    pub init: bool,
 }
 
 /// The C file that makes a header's inline functions callable from Ebe.
@@ -70,6 +90,8 @@ pub struct Bindings {
 
 pub struct StructInfo {
     pub name: String,
+    /// `desktop` or `web` for a struct only one of two merged descriptions has.
+    pub only: Option<String>,
     /// (Ebe field name, its Ebe type with `sys::` before the package's own type names, C member).
     pub fields: Vec<(String, String, String)>,
 }
@@ -359,8 +381,177 @@ impl<'a> Cx<'a> {
     }
 }
 
+impl<'a> Cx<'a> {
+    /// The Ebe expression of a `ty` as the library initializes it: what the struct's
+    /// initializer macro gives the member at the C path `path`, or zero.
+    fn initial(&self, ty: &Ty, path: &str, values: &Value, ptr: usize) -> String {
+        let given = values[path].as_str();
+        match ty {
+            Ty::Prim("bool") => given.is_some_and(|v| v != "0").to_string(),
+            Ty::Prim(p @ ("f32" | "f64")) => match given {
+                None | Some("0") => "0.0".to_string(),
+                Some("nan") => format!("{p}::NAN"),
+                Some(v) if v.contains(['.', 'e']) => v.to_string(),
+                Some(v) => format!("{v}.0"),
+            },
+            Ty::Prim(p) => {
+                let v = given.unwrap_or("0");
+                // the description is made where a `size_t` has 64 bits
+                let max = match *p {
+                    "u32" => Some(u32::MAX as u64),
+                    "u64" | "usize" => Some(u64::MAX),
+                    _ => None,
+                };
+                if max.is_some_and(|m| v == m.to_string()) { format!("{p}::MAX") } else { v.to_string() }
+            }
+            Ty::Ptr(inner) => {
+                assert!(given.is_none_or(|v| v == "0"), "{path} starts as a pointer to something");
+                match &**inner {
+                    Ty::Void => "null::<u8>()".to_string(),
+                    inner => format!("null::<{}>()", inner.render("")),
+                }
+            }
+            Ty::Fn(..) => {
+                assert!(given.is_none_or(|v| v == "0"), "{path} starts as a function");
+                format!("unchecked {{ null::<u8>() as {} }}", ty.render(""))
+            }
+            Ty::Array(inner, n) => format!("[{}; {n}]", self.initial(inner, path, &Value::Null, ptr)),
+            Ty::Struct(name, _) => {
+                let members: Vec<String> =
+                    self.members(self.record(name), &format!("{path}."), values, ptr).iter().map(|(f, e)| format!("{f}: {e}")).collect();
+                format!("{} {{ {} }}", ty.render(""), members.join(", "))
+            }
+            Ty::Void | Ty::Bytes | Ty::Handle(..) => panic!("{path}: {ty:?} has no value"),
+        }
+    }
+
+    /// The fields of a struct as Ebe declares it, each with its `initial` value. The C
+    /// paths of its members start with `prefix`.
+    fn members(&self, r: &Value, prefix: &str, values: &Value, ptr: usize) -> Vec<(String, String)> {
+        if r["kind"] == "union" {
+            let (size, align) = self.record_layout(r, ptr);
+            return vec![("data".to_string(), format!("[0; {}]", size / align))];
+        }
+        let fields = r["fields"].as_array().unwrap();
+        let anonymous = fields.iter().filter(|f| f["name"].is_null()).count();
+        let mut unnamed = 0;
+        let mut out = Vec::new();
+        for f in fields {
+            let fname = match f["name"].as_str() {
+                Some(cname) => ident(cname),
+                None => {
+                    unnamed += 1;
+                    if anonymous == 1 { "u".to_string() } else { format!("u{}", unnamed - 1) }
+                }
+            };
+            let value = match f.get("record") {
+                Some(nested) => {
+                    let (size, align) = self.record_layout(nested, ptr);
+                    format!("[0; {}]", size / align)
+                }
+                None => match self.ty(&parse(f["type"].as_str().unwrap())) {
+                    Ok(ty) => self.initial(&ty, &format!("{prefix}{}", f["name"].as_str().unwrap()), values, ptr),
+                    Err(_) => "null::<u8>()".to_string(),
+                },
+            };
+            out.push((fname, value));
+        }
+        out
+    }
+}
+
 fn round_up(n: usize, a: usize) -> usize {
     n.div_ceil(a) * a
+}
+
+/// `#[cfg]` for what only one of two merged descriptions has: the desktop's or the
+/// browser's.
+fn cfg(item: &Value) -> &'static str {
+    cfg_of(item["only"].as_str())
+}
+
+fn cfg_of(only: Option<&str>) -> &'static str {
+    match only {
+        Some("desktop") => "#[cfg(not(arch = \"wasm32\"))]\n",
+        Some("web") => "#[cfg(arch = \"wasm32\")]\n",
+        Some(other) => panic!("only {other}"),
+        None => "",
+    }
+}
+
+/// The description without what does not change a declaration: the documentation, and the
+/// header a function is in.
+fn bare(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(map.iter().filter(|(k, _)| *k != "doc" && *k != "header").map(|(k, v)| (k.clone(), bare(v))).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(bare).collect()),
+        other => other.clone(),
+    }
+}
+
+/// One description from a library's two: the desktop's headers and the browser's. What both
+/// have alike is there once; what one has is marked `"only": "desktop"` or `"only": "web"`,
+/// and what differs is there twice, once for each. An enumeration has the constants of
+/// both, marked the same way. Returns the description and the names of what differs, which
+/// the library's test keeps a list of.
+pub fn merge(desktop: &str, web: &str) -> (String, Vec<String>) {
+    let desktop: Value = serde_json::from_str(desktop).unwrap();
+    let web: Value = serde_json::from_str(web).unwrap();
+    let only = |item: &Value, side: &str| {
+        let mut item = item.clone();
+        item["only"] = Value::String(side.to_string());
+        item
+    };
+    let mut differing = Vec::new();
+    let mut out = serde_json::Map::new();
+    for key in ["typedefs", "records", "enums", "functions", "constants", "variables"] {
+        let empty = Vec::new();
+        let ours = desktop[key].as_array().unwrap_or(&empty);
+        let theirs = web[key].as_array().unwrap_or(&empty);
+        let name = |v: &Value| v["name"].as_str().filter(|n| !n.is_empty()).unwrap_or_else(|| panic!("a nameless one of the {key}")).to_string();
+        let by_name: BTreeMap<String, &Value> = theirs.iter().map(|v| (name(v), v)).collect();
+        let mut items = Vec::new();
+        let mut seen = BTreeSet::new();
+        for d in ours {
+            let n = name(d);
+            seen.insert(n.clone());
+            match by_name.get(&n) {
+                None => items.push(only(d, "desktop")),
+                Some(w) if bare(d) == bare(w) => items.push(d.clone()),
+                Some(w) if key == "enums" => {
+                    assert_eq!(d["underlying"], w["underlying"], "{n}");
+                    let theirs: BTreeMap<&str, &Value> = w["constants"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c)).collect();
+                    let mut constants = Vec::new();
+                    let mut seen = BTreeSet::new();
+                    for c in d["constants"].as_array().unwrap() {
+                        let cn = c["name"].as_str().unwrap();
+                        seen.insert(cn);
+                        match theirs.get(cn) {
+                            None => constants.push(only(c, "desktop")),
+                            Some(t) if t["value"] == c["value"] => constants.push(c.clone()),
+                            Some(t) => {
+                                differing.push(cn.to_string());
+                                constants.push(only(c, "desktop"));
+                                constants.push(only(t, "web"));
+                            }
+                        }
+                    }
+                    constants.extend(w["constants"].as_array().unwrap().iter().filter(|c| !seen.contains(c["name"].as_str().unwrap())).map(|c| only(c, "web")));
+                    let mut e = d.clone();
+                    e["constants"] = Value::Array(constants);
+                    items.push(e);
+                }
+                Some(w) => {
+                    differing.push(n);
+                    items.push(only(d, "desktop"));
+                    items.push(only(w, "web"));
+                }
+            }
+        }
+        items.extend(theirs.iter().filter(|w| !seen.contains(&name(w))).map(|w| only(w, "web")));
+        out.insert(key.to_string(), Value::Array(items));
+    }
+    (serde_json::to_string(&Value::Object(out)).unwrap(), differing)
 }
 
 impl Ty {
@@ -408,15 +599,37 @@ fn doc(out: &mut String, indent: &str, item: &Value) {
     }
 }
 
-/// The Ebe name of a C constant.
-fn constant_name(config: &Config, name: &str) -> String {
+/// A C name without the library's prefix.
+fn renamed(config: &Config, name: &str) -> String {
     for (from, to) in config.renames {
         if let Some(rest) = name.strip_prefix(from) {
-            let name = format!("{to}{rest}");
-            return if config.screaming { screaming(&name) } else { name };
+            return format!("{to}{rest}");
         }
     }
     panic!("no rename for {name}")
+}
+
+/// The Ebe name of a C constant.
+fn constant_name(config: &Config, name: &str) -> String {
+    let name = renamed(config, name);
+    if config.screaming { screaming(&name) } else { name }
+}
+
+/// The Ebe name of a constant of the C enumeration `of`, which starts with its name:
+/// `WGPUFilterMode_Linear` is `Linear`. A name cannot start with a digit, so `2DArray` is
+/// `D2Array`. An enumeration that adds values to another names them after that one
+/// (`WGPUSType_DeviceExtras` in `WGPUNativeSType`): what follows the `_` is the name.
+fn variant_name(of: &str, constant: &str) -> String {
+    let name = match constant.strip_prefix(of).and_then(|n| n.strip_prefix('_')) {
+        Some(name) => name,
+        None => constant.split_once('_').unwrap_or_else(|| panic!("{constant} is not named after {of}")).1,
+    };
+    let digits = name.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return name.to_string();
+    }
+    let rest = name[digits..].strip_prefix('D').unwrap_or_else(|| panic!("{constant} starts with a number"));
+    format!("D{}{rest}", &name[..digits])
 }
 
 /// `staticBody` as `STATIC_BODY`, `AABB_Overlap` as `AABB_OVERLAP`, `MAX_WORKERS` as it is.
@@ -440,6 +653,15 @@ fn screaming(name: &str) -> String {
 }
 
 fn header(config: &Config) -> String {
+    if !config.also.is_empty() {
+        return format!(
+            "// Generated by crates/ebe-engine/tests/c_bindings from native/api/{}_api.json and\n\
+             // native/api/{}_api.json, the descriptions of the headers of\n\
+             // {}: do not edit. To regenerate, run\n\
+             // `UPDATE_EXPECT=1 cargo test -p ebe-engine --test {}`.\n",
+            config.package, config.also, config.title, config.test
+        );
+    }
     format!(
         "// Generated by crates/ebe-engine/tests/c_bindings from native/api/{}_api.json, the\n\
          // description of {}'s headers: do not edit. To regenerate, run\n\
@@ -473,23 +695,29 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
     // handles
     for r in api["records"].as_array().unwrap().iter().filter(|r| r["opaque"] == true) {
         doc(&mut ffi, "", r);
-        let _ = writeln!(ffi, "pub struct {} {{\n    _private: u8,\n}}\n", r["name"].as_str().unwrap());
+        let _ = writeln!(ffi, "{}pub struct {} {{\n    _private: u8,\n}}\n", cfg(r), r["name"].as_str().unwrap());
     }
 
     // structs and unions
     for r in api["records"].as_array().unwrap().iter().filter(|r| r["opaque"] != true) {
         let name = r["name"].as_str().unwrap();
-        let mut info = StructInfo { name: name.to_string(), fields: Vec::new() };
+        let mut info = StructInfo { name: name.to_string(), only: r["only"].as_str().map(str::to_string), fields: Vec::new() };
+        // what the struct is for pointers of 8 bytes and of 4, as declarations: one when
+        // they are alike or when only the desktop or the browser has the struct
+        fn variants<'t, T: PartialEq>(r: &Value, wide: &'t T, narrow: &'t T) -> Vec<(&'static str, &'t T)> {
+            match r["only"].as_str() {
+                Some("desktop") => vec![(cfg(r), wide)],
+                Some(_) => vec![(cfg(r), narrow)],
+                None if wide == narrow => vec![("", wide)],
+                None => vec![("#[cfg(arch = \"aarch64\")]\n", wide), ("#[cfg(arch = \"x86_64\")]\n", wide), ("#[cfg(arch = \"wasm32\")]\n", narrow)],
+            }
+        }
         if r["kind"] == "union" {
             let members: Vec<String> = r["fields"].as_array().unwrap().iter().map(|f| format!("`{}`", f["name"].as_str().unwrap())).collect();
             let wide = cx.record_layout(r, 8);
             let narrow = cx.record_layout(r, 4);
             // a union with pointers in it is smaller in the browser, where they have 32 bits
-            let variants: Vec<(&str, (usize, usize))> = if wide == narrow {
-                vec![("", wide)]
-            } else {
-                vec![("#[cfg(arch = \"aarch64\")]\n", wide), ("#[cfg(arch = \"x86_64\")]\n", wide), ("#[cfg(arch = \"wasm32\")]\n", narrow)]
-            };
+            let variants: Vec<(&str, (usize, usize))> = variants(r, &wide, &narrow).into_iter().map(|(cfg, v)| (cfg, *v)).collect();
             for (i, (cfg, (size, align))) in variants.iter().enumerate() {
                 if i == 0 {
                     doc(&mut ffi, "", r);
@@ -547,12 +775,8 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
                 out
             };
             let wide = body(8, &mut info);
-            let narrow = body(4, &mut StructInfo { name: String::new(), fields: Vec::new() });
-            let variants: Vec<(&str, &String)> = if wide == narrow {
-                vec![("", &wide)]
-            } else {
-                vec![("#[cfg(arch = \"aarch64\")]\n", &wide), ("#[cfg(arch = \"x86_64\")]\n", &wide), ("#[cfg(arch = \"wasm32\")]\n", &narrow)]
-            };
+            let narrow = body(4, &mut StructInfo { name: String::new(), only: None, fields: Vec::new() });
+            let variants = variants(r, &wide, &narrow);
             for (i, (cfg, text)) in variants.iter().enumerate() {
                 if i == 0 {
                     doc(&mut ffi, "", r);
@@ -564,6 +788,27 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
             }
         }
         let _ = writeln!(ffi, "}}\n");
+        if config.init {
+            let values = &r["init"]["values"];
+            let init = |ptr: usize| {
+                let mut out = String::new();
+                for (field, value) in cx.members(r, "", values, ptr) {
+                    let _ = writeln!(out, "            {field}: {value},");
+                }
+                out
+            };
+            let (wide, narrow) = (init(8), init(4));
+            let what = match r["init"]["macro"].as_str() {
+                Some(name) => format!("Every field as `{name}` sets it."),
+                None => "Every field zero: numbers 0, pointers null.".to_string(),
+            };
+            for (cfg, text) in variants(r, &wide, &narrow) {
+                let _ = writeln!(
+                    ffi,
+                    "{cfg}impl {name} {{\n    /// {what}\n    pub fn init() -> {name} {{\n        {name} {{\n{text}        }}\n    }}\n}}\n"
+                );
+            }
+        }
         structs.push(info);
     }
 
@@ -587,91 +832,103 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
     }
     let mut functions = BTreeSet::new();
     let mut skipped = Vec::new();
-    ffi.push_str("extern \"C\" {");
-    let mut last_header = String::new();
-    for f in api["functions"].as_array().unwrap() {
-        let name = f["name"].as_str().unwrap();
-        if let Some((_, why)) = config.not_bound.iter().find(|(n, _)| *n == name) {
-            skipped.push((name.to_string(), why.to_string()));
-            continue;
+    // what both of two merged descriptions declare alike, then what only the desktop's
+    // does, then what only the browser's does
+    for side in [None, Some("desktop"), Some("web")] {
+        let of_side: Vec<&Value> = api["functions"].as_array().unwrap().iter().filter(|f| f["only"].as_str() == side).collect();
+        if side.is_some() {
+            if of_side.is_empty() {
+                continue;
+            }
+            ffi.push('\n');
+            ffi.push_str(cfg_of(side));
         }
-        if f["inline"] == true && config.inline.is_none() {
-            skipped.push((name.to_string(), "an inline function of the header, not in the library".to_string()));
-            continue;
-        }
-        let mut params = Vec::new();
-        let mut why = None;
-        for (i, p) in f["params"].as_array().unwrap().iter().enumerate() {
-            let pname = match p["name"].as_str().unwrap() {
-                "" => format!("arg{i}"),
-                n => ident(n),
+        ffi.push_str("extern \"C\" {");
+        let mut last_header = String::new();
+        for f in of_side {
+            let name = f["name"].as_str().unwrap();
+            if let Some((_, why)) = config.not_bound.iter().find(|(n, _)| *n == name) {
+                skipped.push((name.to_string(), why.to_string()));
+                continue;
+            }
+            if f["inline"] == true && config.inline.is_none() {
+                skipped.push((name.to_string(), "an inline function of the header, not in the library".to_string()));
+                continue;
+            }
+            let mut params = Vec::new();
+            let mut why = None;
+            for (i, p) in f["params"].as_array().unwrap().iter().enumerate() {
+                let pname = match p["name"].as_str().unwrap() {
+                    "" => format!("arg{i}"),
+                    n => ident(n),
+                };
+                match cx.ty(&parse(p["type"].as_str().unwrap())) {
+                    Ok(Ty::Array(inner, _)) => params.push(format!("{pname}: *{}", inner.render(""))),
+                    Ok(ty) => params.push(format!("{pname}: {}", ty.render(""))),
+                    Err(w) => why = Some(format!("takes {w}")),
+                }
+            }
+            let ret = match cx.ty(&parse(f["return"].as_str().unwrap())) {
+                Ok(Ty::Void) => String::new(),
+                Ok(ty) => format!(" -> {}", ty.render("")),
+                Err(w) => {
+                    why = Some(format!("returns {w}"));
+                    String::new()
+                }
             };
-            match cx.ty(&parse(p["type"].as_str().unwrap())) {
-                Ok(Ty::Array(inner, _)) => params.push(format!("{pname}: *{}", inner.render(""))),
-                Ok(ty) => params.push(format!("{pname}: {}", ty.render(""))),
-                Err(w) => why = Some(format!("takes {w}")),
+            if let Some(why) = why {
+                skipped.push((name.to_string(), why));
+                continue;
             }
-        }
-        let ret = match cx.ty(&parse(f["return"].as_str().unwrap())) {
-            Ok(Ty::Void) => String::new(),
-            Ok(ty) => format!(" -> {}", ty.render("")),
-            Err(w) => {
-                why = Some(format!("returns {w}"));
-                String::new()
+            if f["variadic"] == true {
+                params.push("...".to_string());
             }
-        };
-        if let Some(why) = why {
-            skipped.push((name.to_string(), why));
-            continue;
-        }
-        if f["variadic"] == true {
-            params.push("...".to_string());
-        }
-        let link_name = match (&config.inline, f["inline"] == true) {
-            (Some(inline), true) => {
-                let c_params: Vec<(String, String)> = f["params"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let pname = match p["name"].as_str().unwrap() {
-                            "" => format!("arg{i}"),
-                            n => n.to_string(),
-                        };
-                        (p["type"].as_str().unwrap().to_string(), pname)
-                    })
-                    .collect();
-                let decls: Vec<String> = c_params.iter().map(|(ty, n)| c_param(ty, n)).collect();
-                let args: Vec<&str> = c_params.iter().map(|(_, n)| n.as_str()).collect();
-                let ret = f["return"].as_str().unwrap();
-                let decls = if decls.is_empty() { "void".to_string() } else { decls.join(", ") };
-                let body = if ret == "void" { "" } else { "return " };
-                let symbol = format!("{}{name}", inline.prefix);
-                let _ = writeln!(
-                    inline_c,
-                    "{} {symbol}({decls}) {{ {body}{name}({}); }}",
-                    ret.trim_end(),
-                    args.join(", ")
-                );
-                Some(symbol)
+            let link_name = match (&config.inline, f["inline"] == true) {
+                (Some(inline), true) => {
+                    let c_params: Vec<(String, String)> = f["params"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let pname = match p["name"].as_str().unwrap() {
+                                "" => format!("arg{i}"),
+                                n => n.to_string(),
+                            };
+                            (p["type"].as_str().unwrap().to_string(), pname)
+                        })
+                        .collect();
+                    let decls: Vec<String> = c_params.iter().map(|(ty, n)| c_param(ty, n)).collect();
+                    let args: Vec<&str> = c_params.iter().map(|(_, n)| n.as_str()).collect();
+                    let ret = f["return"].as_str().unwrap();
+                    let decls = if decls.is_empty() { "void".to_string() } else { decls.join(", ") };
+                    let body = if ret == "void" { "" } else { "return " };
+                    let symbol = format!("{}{name}", inline.prefix);
+                    let _ = writeln!(
+                        inline_c,
+                        "{} {symbol}({decls}) {{ {body}{name}({}); }}",
+                        ret.trim_end(),
+                        args.join(", ")
+                    );
+                    Some(symbol)
+                }
+                _ => None,
+            };
+            let file = f["header"].as_str().unwrap_or_default();
+            if file != last_header {
+                let _ = writeln!(ffi, "\n    // {file}");
+                last_header = file.to_string();
             }
-            _ => None,
-        };
-        let file = f["header"].as_str().unwrap_or_default();
-        if file != last_header {
-            let _ = writeln!(ffi, "\n    // {file}");
-            last_header = file.to_string();
+            ffi.push('\n');
+            doc(&mut ffi, "    ", f);
+            if let Some(symbol) = &link_name {
+                let _ = writeln!(ffi, "    #[link_name(\"{symbol}\")]");
+            }
+            let _ = writeln!(ffi, "    pub fn {name}({}){ret};", params.join(", "));
+            functions.insert(name.to_string());
         }
-        ffi.push('\n');
-        doc(&mut ffi, "    ", f);
-        if let Some(symbol) = &link_name {
-            let _ = writeln!(ffi, "    #[link_name(\"{symbol}\")]");
-        }
-        let _ = writeln!(ffi, "    pub fn {name}({}){ret};", params.join(", "));
-        functions.insert(name.to_string());
+        ffi.push_str("}\n");
     }
-    ffi.push_str("}\n");
     if !skipped.is_empty() {
         ffi.push_str("\n// Not declared:\n");
         for (name, why) in &skipped {
@@ -687,7 +944,34 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
         config.renames.iter().map(|(from, to)| format!("{from}X` is `{to}X")).collect::<Vec<_>>().join("`, `")
     );
     let mut seen = BTreeSet::new();
-    for e in api["enums"].as_array().unwrap() {
+    for e in api["enums"].as_array().unwrap().iter().filter(|_| config.typed_enums) {
+        let ename = e["name"].as_str().unwrap();
+        let name = renamed(config, ename);
+        assert!(seen.insert(name.clone()), "two enumerations are called {name}");
+        enums.push('\n');
+        let platform = if let Some((_, description)) = config.portable_enums.iter().find(|(kind, _)| *kind == ename) {
+            let _ = writeln!(enums, "/// {description}");
+            ""
+        } else {
+            doc(&mut enums, "", e);
+            cfg(e)
+        };
+        let _ = writeln!(enums, "{platform}#[copy]\npub enum {name} {{");
+        for c in e["constants"].as_array().unwrap() {
+            let variant = variant_name(ename, c["name"].as_str().unwrap());
+            // what makes the C enumeration 32 bits wide is no value of it
+            if variant == "Force32" {
+                continue;
+            }
+            doc(&mut enums, "    ", c);
+            if !cfg(c).is_empty() {
+                let _ = write!(enums, "    {}", cfg(c));
+            }
+            let _ = writeln!(enums, "    {variant} = 0x{:08X},", c["value"].as_str().unwrap().parse::<u32>().unwrap());
+        }
+        enums.push_str("}\n");
+    }
+    for e in api["enums"].as_array().unwrap().iter().filter(|_| !config.typed_enums) {
         let ty = enum_type(e);
         enums.push('\n');
         doc(&mut enums, "", e);
@@ -702,6 +986,24 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
             doc(&mut enums, "", c);
             let _ = writeln!(enums, "pub const {name}: {ty} = {};", c["value"].as_str().unwrap());
         }
+    }
+    // the `static const`s of the headers: flags, which C combines with `|`
+    let mut group = String::new();
+    for v in api["variables"].as_array().into_iter().flatten() {
+        let cname = v["name"].as_str().unwrap();
+        if cname.ends_with("_Force32") {
+            continue;
+        }
+        let name = constant_name(config, cname);
+        assert!(seen.insert(name.clone()), "two constants are called {name}");
+        let of = v["of"].as_str().unwrap();
+        if of != group {
+            let _ = writeln!(enums, "\n// {of}");
+            group = of.to_string();
+        }
+        doc(&mut enums, "", v);
+        let value = v["value"].as_str().unwrap().parse::<u64>().unwrap();
+        let _ = writeln!(enums, "{}pub const {name}: {} = 0x{value:08X};", cfg(v), v["type"].as_str().unwrap());
     }
     let mut group = String::new();
     for c in api["constants"].as_array().unwrap() {
@@ -718,13 +1020,17 @@ pub fn generate(json: &str, config: &Config) -> Bindings {
         let value = c["value"].as_str().unwrap();
         let (ty, value) = match ty {
             "str" => ("str".to_string(), format!("{value:?}")),
+            "f32" | "f64" if value == "nan" => (ty.to_string(), format!("{ty}::NAN")),
             "f32" | "f64" => (ty.to_string(), if value.contains(['.', 'e', 'n', 'i']) { value.to_string() } else { format!("{value}.0") }),
             _ => match config.constant_types.iter().find(|(prefix, _)| cname.starts_with(prefix)) {
+                // the description is made where a `size_t` has 64 bits: its largest value
+                // is another one in the browser
+                Some((_, narrow)) if *narrow == "usize" && value == u64::MAX.to_string() => (narrow.to_string(), "usize::MAX".to_string()),
                 Some((_, narrow)) => (narrow.to_string(), value.to_string()),
                 None => (ty.to_string(), value.to_string()),
             },
         };
-        let _ = writeln!(enums, "pub const {name}: {ty} = {value};");
+        let _ = writeln!(enums, "{}pub const {name}: {ty} = {value};", cfg(c));
     }
 
     let inline = config.inline.as_ref().map(|_| inline_c);

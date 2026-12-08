@@ -1,0 +1,122 @@
+//! Mip levels made on the GPU: each level is the one above it drawn at half the size.
+
+use core::math3d::Vec4;
+
+const MIP_WGSL: str = "
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var source_sampler: sampler;
+
+struct Out {
+    @builtin(position) at: vec4f,
+    @location(0) uv: vec2f,
+}
+
+// one triangle that covers the target
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    let corner = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    var out: Out;
+    out.at = vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = vec2f(corner.x, 1.0 - corner.y);
+    return out;
+}
+
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+    return textureSample(source, source_sampler, in.uv);
+}
+";
+
+impl Gpu {
+    /// The pipeline that draws a level of a format from the one above, made once a format.
+    fn mip_blit(&self, format: Format) -> Option<(Pipeline, BindLayout)> {
+        let mut known = self.mips.replace(Vec::new());
+        let mut found: Option<(Pipeline, BindLayout)> = None;
+        for blit in known.iter() {
+            if blit.format == format {
+                found = Some((blit.pipeline.clone(), blit.layout.clone()));
+            }
+        }
+        if found.is_none() {
+            let layout = self.bind_layout("mips", [LayoutEntry::texture(0, 1)].as_slice());
+            let made = match self.shader("mips", MIP_WGSL) {
+                Ok(shader) => self.pipeline(&PipelineDesc { label: "mips", cull: Cull::None, ..PipelineDesc::new(&shader, [&layout].as_slice(), [].as_slice(), [ColorTarget::new(format)].as_slice()) }),
+                Err(error) => Err(error),
+            };
+            match made {
+                Ok(pipeline) => {
+                    found = Some((pipeline.clone(), layout.clone()));
+                    known.push(MipBlit { format, pipeline, layout });
+                }
+                Err(_) => {}
+            }
+        }
+        self.mips.set(known);
+        found
+    }
+
+    /// Fills every level below the first of a texture from the level above it, for each of
+    /// its images. The texture must be a [TextureDesc::target] that shaders read, of a
+    /// format that can be drawn to and filtered (the 8-bit and half-float colour formats).
+    pub fn generate_mips(&self, texture: &Texture) {
+        if texture.mips < 2 || texture.format.is_depth() {
+            return;
+        }
+        let encoder = self.encoder("mips");
+        let mut layer = 0;
+        while layer < texture.layers {
+            self.generate_mips_in(&encoder, texture, layer);
+            layer += 1;
+        }
+        self.submit(encoder);
+    }
+
+    /// Fills every level below the first of the image `layer` of a texture, as
+    /// [Gpu::generate_mips] does, by passes recorded into `encoder`: in their place among
+    /// a frame's. The pipeline is made the first time a format needs it, which waits for
+    /// the GPU: [Gpu::prepare_mips] makes it before a frame.
+    pub fn generate_mips_in(&self, encoder: &Encoder, texture: &Texture, layer: u32) {
+        if texture.mips < 2 || texture.format.is_depth() || layer >= texture.layers {
+            return;
+        }
+        let (pipeline, layout) = match self.mip_blit(texture.format) {
+            Some(blit) => blit,
+            None => return,
+        };
+        let sampler = self.sampler(&SamplerDesc { mip_filter: Filter::Nearest, ..SamplerDesc::linear() });
+        let mut mip = 1;
+        while mip < texture.mips {
+            let from = texture.layer_view(layer, mip - 1);
+            let to = texture.layer_view(layer, mip);
+            let group = self.bind_group("mips", &layout, [Bind::texture(0, &from, 1, &sampler)].as_slice());
+            {
+                let pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(&to, Vec4::new(0.0, 0.0, 0.0, 0.0))].as_slice()));
+                pass.pipeline(&pipeline);
+                pass.bind(0, &group);
+                pass.draw(3, 1);
+            }
+            mip += 1;
+        }
+    }
+
+    /// Draws the texture `from` shows, smoothed to size, into the level `mip` of the image
+    /// `layer` of `to`, by a pass recorded into `encoder`: a copy between textures of
+    /// different sizes or formats. `to` must be a [TextureDesc::target].
+    pub fn draw_texture_in(&self, encoder: &Encoder, from: &TextureView, to: &Texture, layer: u32, mip: u32) {
+        let (pipeline, layout) = match self.mip_blit(to.format) {
+            Some(blit) => blit,
+            None => return,
+        };
+        let sampler = self.sampler(&SamplerDesc { mip_filter: Filter::Nearest, ..SamplerDesc::linear() });
+        let into = to.layer_view(layer, mip);
+        let group = self.bind_group("mips", &layout, [Bind::texture(0, from, 1, &sampler)].as_slice());
+        let pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(&into, Vec4::new(0.0, 0.0, 0.0, 0.0))].as_slice()));
+        pass.pipeline(&pipeline);
+        pass.bind(0, &group);
+        pass.draw(3, 1);
+    }
+
+    /// Makes the pipeline that fills the levels of textures of `format`, which
+    /// [Gpu::generate_mips_in] would otherwise make, and wait for, in the middle of a frame.
+    pub fn prepare_mips(&self, format: Format) {
+        let _ = self.mip_blit(format);
+    }
+}

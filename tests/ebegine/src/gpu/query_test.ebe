@@ -1,0 +1,84 @@
+// What the GPU answers later: texels read back without waiting, and the time of passes.
+
+use core::math3d::Vec4;
+use ebegine::gpu::{Blend, ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+
+#[test]
+fn texels_come_back_some_time_after_they_are_asked_for() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(3, 5, Format::Rgba8));
+    fill(&gpu, &target, None, Blend::Replace, Vec4::new(0.0, 1.0, 0.0, 1.0), [].as_slice());
+    let mut reading = gpu.read_texture_later(&target, 0, 0);
+    assert_eq((reading.width(), reading.height()), (3, 5));
+    assert(!reading.is_finished());
+    // what is drawn after the asking is not in the answer
+    fill(&gpu, &target, None, Blend::Replace, Vec4::new(1.0, 0.0, 0.0, 1.0), [].as_slice());
+    let mut answer: Option<Vec<u8>> = None;
+    let mut tries = 0;
+    while tries < 200 && answer.is_none() {
+        match reading.take(&gpu) {
+            Some(Ok(texels)) => answer = Some(texels),
+            Some(Err(error)) => panic("not read: {}", error.message()),
+            None => gpu.wait_idle(),
+        }
+        tries += 1;
+    }
+    let texels = answer.unwrap();
+    assert_eq(texels.len(), 60);
+    let mut i = 0;
+    while i < 60 {
+        assert_eq((texels[i], texels[i + 1], texels[i + 2], texels[i + 3]), (0, 255, 0, 255));
+        i += 4;
+    }
+    // given once
+    assert(reading.is_finished());
+    assert(reading.take(&gpu).is_none());
+    assert_eq(gpu.read_texture(&target, 0, 0).unwrap()[0], 255);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_timer_says_how_long_passes_took() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let mut timer = gpu.timer(2);
+    assert_eq(timer.is_supported(), gpu.caps().timestamps);
+    assert_eq(timer.times().len(), 0);
+    let mut frames = 0;
+    while frames < 50 && timer.times().len() == 0 {
+        timer.begin(&gpu);
+        let encoder = gpu.encoder("timed");
+        let colors = [ColorAttachment::clear(target.view(), black())];
+        {
+            let mut first = encoder.render_pass(&PassDesc { timing: timer.time("first"), ..PassDesc::new(colors.as_slice()) });
+            first.end();
+            let mut second = encoder.render_pass(&PassDesc { timing: timer.time("second"), ..PassDesc::new(colors.as_slice()) });
+            second.end();
+            // it was made for two passes: a third is not timed
+            assert(timer.time("third").is_none());
+        }
+        timer.resolve(&encoder);
+        gpu.submit(encoder);
+        gpu.wait_idle();
+        frames += 1;
+    }
+    if !timer.is_supported() {
+        // without timestamp queries it times nothing, and nothing goes wrong
+        assert_eq(timer.times().len(), 0);
+        assert(timer.ms("first").is_none());
+        assert_eq(gpu.error_count(), 0);
+        return;
+    }
+    assert_eq(timer.times().len(), 2);
+    assert_eq(timer.times()[0].name.as_str(), "first");
+    assert_eq(timer.times()[1].name.as_str(), "second");
+    let (first, second) = (timer.ms("first").unwrap(), timer.ms("second").unwrap());
+    // clearing 64 by 64 texels takes no time to speak of, and never a second
+    assert(first >= 0.0 && first < 1000.0 && second >= 0.0 && second < 1000.0);
+    assert(timer.total_ms() >= first);
+    assert(timer.ms("third").is_none());
+    for error in gpu.take_errors().iter() {
+        println("gpu: {}", error);
+    }
+    assert_eq(gpu.error_count(), 0);
+}

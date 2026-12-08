@@ -1,0 +1,160 @@
+// Material kinds whose textures are not 2D images: stacks of layers, blocks, cubes, and
+// textures read with `textureLoad`.
+
+use core::math3d::{Mat4, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Format, Sample, SamplerDesc, TextureDesc, TextureKind, Tier};
+use ebegine::render::{DrawList, Instance, KindDesc, MAX_SHAPED_SLOTS, MaterialDesc, Slot};
+
+/// A kind that reads a stack of layers, the layer picked by a number of the draw.
+const STACKED: str = "
+@group(2) @binding(1) var layers: texture_2d_array<f32>;
+@group(2) @binding(2) var layers_sampler: sampler;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = textureSample(layers, layers_sampler, in.uv, i32(in.custom.x)).rgb;
+    return s;
+}
+";
+
+#[test]
+fn a_kind_reads_a_stack_of_layers() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("stacked", STACKED);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("stacked").with(0, 1).with_slot(0, TextureKind::Array)).unwrap();
+    let stack = stage.gpu.texture(&TextureDesc { label: "stack", kind: TextureKind::Array, layers: 3, ..TextureDesc::new(1, 1, Format::Rgba8) });
+    stage.gpu.write_texture(&stack, 0, 0, [255u8, 0, 0, 255].as_slice());
+    stage.gpu.write_texture(&stack, 1, 0, [0u8, 255, 0, 255].as_slice());
+    stage.gpu.write_texture(&stack, 2, 0, [0u8, 0, 255, 255].as_slice());
+    let nearest = stage.gpu.sampler(&SamplerDesc::nearest());
+    let stacked = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_texture(0, stack.view(), &nearest));
+    let plate = plate(&stage, 1.0);
+    let mut list = DrawList::new();
+    for (layer, seen) in [(0.0f32, (255u8, 0u8, 0u8)), (1.0, (0, 255, 0)), (2.0, (0, 0, 255))] {
+        list.clear();
+        list.draw_instance(&plate, &stacked, Instance::new(Mat4::IDENTITY).with_custom(Vec4::new(layer, 0.0, 0.0, 0.0)));
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(at(texels.as_slice(), 32, 32), seen);
+    }
+    // a stack not given is one white layer
+    let bare = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    list.clear();
+    list.draw(&plate, &bare, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 255, 255));
+    assert(clean(&mut stage));
+}
+
+/// A kind with a 2D image, a block and a cube: the colour is all three multiplied.
+const SHAPED: str = "
+@group(2) @binding(1) var tint: texture_2d<f32>;
+@group(2) @binding(2) var tint_sampler: sampler;
+@group(2) @binding(3) var block: texture_3d<f32>;
+@group(2) @binding(4) var block_sampler: sampler;
+@group(2) @binding(5) var around: texture_cube<f32>;
+@group(2) @binding(6) var around_sampler: sampler;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let a = textureSample(tint, tint_sampler, in.uv).rgb;
+    let b = textureSample(block, block_sampler, vec3f(in.uv, in.custom.x)).rgb;
+    let c = textureSample(around, around_sampler, vec3f(0.0, 0.0, 1.0)).rgb;
+    s.color = a * b * c;
+    return s;
+}
+";
+
+#[test]
+fn slots_of_several_shapes_sit_side_by_side_and_are_white_when_not_given() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("shaped", SHAPED);
+    let desc = KindDesc::new("shaped").with(0, 3).with_slot(1, TextureKind::D3).with_slot(2, TextureKind::Cube);
+    assert(desc.slot(0).is_sampled());
+    let block_slot = match desc.slot(1).kind {
+        TextureKind::D3 => true,
+        _ => false,
+    };
+    assert(block_slot);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &desc).unwrap();
+    let plate = plate(&stage, 1.0);
+    let mut list = DrawList::new();
+    let bare = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    list.draw(&plate, &bare, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 255, 255));
+    // a block two deep: yellow in front, cyan behind
+    let block = stage.gpu.texture(&TextureDesc::volume(1, 1, 2, Format::Rgba8));
+    stage.gpu.write_texture(&block, 0, 0, [255u8, 255, 0, 255].as_slice());
+    stage.gpu.write_texture(&block, 1, 0, [0u8, 255, 255, 255].as_slice());
+    let nearest = stage.gpu.sampler(&SamplerDesc::nearest());
+    let blocky = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_texture(1, block.view(), &nearest));
+    for (depth, seen) in [(0.25f32, (255u8, 255u8, 0u8)), (0.75, (0, 255, 255))] {
+        list.clear();
+        list.draw_instance(&plate, &blocky, Instance::new(Mat4::IDENTITY).with_custom(Vec4::new(depth, 0.0, 0.0, 0.0)));
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(at(texels.as_slice(), 32, 32), seen);
+    }
+    assert(clean(&mut stage));
+}
+
+/// A kind that reads whole numbers with `textureLoad`.
+const COUNTED: str = "
+@group(2) @binding(1) var counts: texture_2d<u32>;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let n = textureLoad(counts, vec2i(0, 0), 0).r;
+    s.color = vec3f(f32(n) / 255.0, 0.0, 0.0);
+    return s;
+}
+";
+
+#[test]
+fn a_slot_read_with_texture_load_takes_whole_numbers_on_the_high_tier() {
+    let desc = KindDesc::new("counted").with(0, 1).with_loaded_slot(0, TextureKind::D2, Sample::Uint);
+    assert(!desc.slot(0).is_sampled());
+    let mut low = stage_at(Tier::Baseline);
+    low.library.add("counted", COUNTED);
+    match low.renderer.kind(&low.gpu, &mut low.library, &desc) {
+        Ok(_) => assert(false),
+        Err(error) => assert(error.message().contains("textureLoad")),
+    }
+    let mut stage = stage_at(Tier::High);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    stage.library.add("counted", COUNTED);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &desc).unwrap();
+    let counts = stage.gpu.texture(&TextureDesc::new(1, 1, Format::R32Uint));
+    stage.gpu.write_texture(&counts, 0, 0, 255u32.to_le_bytes().as_slice());
+    let counted = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_texture(0, counts.view(), &stage.gpu.sampler(&SamplerDesc::nearest())));
+    let plate = plate(&stage, 1.0);
+    let mut list = DrawList::new();
+    list.draw(&plate, &counted, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    // whole numbers not given are zeros
+    let bare = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    list.clear();
+    list.draw(&plate, &bare, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_depth_slot_is_refused() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("counted", COUNTED);
+    let desc = KindDesc::new("counted").with(0, 1).with_slot_read(0, Slot::loaded(TextureKind::D2, Sample::Depth));
+    match stage.renderer.kind(&stage.gpu, &mut stage.library, &desc) {
+        Ok(_) => assert(false),
+        Err(error) => assert(error.message().contains("depth")),
+    }
+}
+
+#[test(panics = "is past them")]
+fn only_the_first_slots_are_shaped() {
+    let _ = KindDesc::new("any").with_slot(MAX_SHAPED_SLOTS, TextureKind::Array);
+}

@@ -1,0 +1,127 @@
+//! Files as SDL finds them. `core::fs` is the way to files everywhere; these three reach
+//! the one place it does not: the files packed with an Android app.
+//!
+//! The `resources` of `[metadata]` are in a directory beside the program on a desktop and
+//! in the app's bundle on iOS, and `core::fs` opens them. An Android app's are inside its
+//! package, in no directory at all, and only the system hands them out. SDL asks it: a
+//! relative path is looked for in the app's own directory first and among the packed files
+//! second. On every other system the functions do what `core::fs` does.
+
+use sdl3::sys;
+
+/// The whole of a file, as SDL reads it: on Android also one of the files packed with the
+/// app, by the path it has in the project.
+pub fn load_file(path: str) -> Result<Vec<u8>, String> {
+    let mut size: usize = 0;
+    let data = unchecked { sys::SDL_LoadFile(cstr(path), &mut size as *usize) };
+    if unchecked { data.is_null() } {
+        return Err(error());
+    }
+    let mut bytes = Vec::with_capacity(size);
+    unchecked {
+        bytes.extend_from_slice(slice_from_raw(data, size));
+        sys::SDL_free(data);
+    }
+    Ok(bytes)
+}
+
+/// The length of an Android asset without loading its contents.
+#[cfg(os = "android")]
+pub fn file_size(path: str) -> Result<u64, String> {
+    let (path_c, mode_c) = cstr2(path, "rb");
+    let stream = unchecked { sys::SDL_IOFromFile(path_c, mode_c) };
+    if unchecked { stream.is_null() } {
+        return Err(error());
+    }
+    let length = unchecked { sys::SDL_GetIOSize(stream) };
+    let _ = unchecked { sys::SDL_CloseIO(stream) };
+    if length < 0 { Err(error()) } else { Ok(length as u64) }
+}
+
+/// Read a range from a seekable Android asset. Each call opens its own stream.
+#[cfg(os = "android")]
+pub fn read_file_range(path: str, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+    let (path_c, mode_c) = cstr2(path, "rb");
+    let stream = unchecked { sys::SDL_IOFromFile(path_c, mode_c) };
+    if unchecked { stream.is_null() } {
+        return Err(error());
+    }
+    if unchecked { sys::SDL_SeekIO(stream, offset as i64, IO_SEEK_SET) } != offset as i64 {
+        let reason = error();
+        let _ = unchecked { sys::SDL_CloseIO(stream) };
+        return Err(reason);
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.resize(length, 0);
+    let read = if length == 0 { 0 } else { unchecked { sys::SDL_ReadIO(stream, &mut bytes[0] as *u8, length) } };
+    let _ = unchecked { sys::SDL_CloseIO(stream) };
+    if read != length {
+        return Err(format("short read of {} at {}: got {}, expected {}", path, offset, read, length));
+    }
+    Ok(bytes)
+}
+
+fn kind_of_path(path: str) -> i32 {
+    let mut info = sys::SDL_PathInfo { type_: PATHTYPE_NONE, size: 0, create_time: 0, modify_time: 0, access_time: 0 };
+    let found = unchecked { sys::SDL_GetPathInfo(cstr(path), &mut info as *sys::SDL_PathInfo) };
+    if found { info.type_ } else { PATHTYPE_NONE }
+}
+
+/// Whether `path` is a file, as SDL finds files: on Android also one packed with the app.
+pub fn is_file(path: str) -> bool {
+    kind_of_path(path) == PATHTYPE_FILE
+}
+
+/// Whether `path` is a directory, as SDL finds them: on Android also one of the packed
+/// files' directories.
+pub fn is_dir(path: str) -> bool {
+    kind_of_path(path) == PATHTYPE_DIRECTORY
+}
+
+// SDL calls this for each entry of a directory, with the list the names go to.
+fn entry_listed(names: *u8, _dir: *u8, name: *u8) -> i32 {
+    unchecked {
+        (*(names as *Vec<String>)).push(from_c(name));
+    }
+    ENUM_CONTINUE
+}
+
+#[cfg(os = "android")]
+extern "C" {
+    fn ebe_sdl3_android_list_assets(path: *u8, callback: fn(*u8, *u8, *u8) -> i32, userdata: *u8) -> bool;
+}
+
+/// The names of what is directly in a directory, files and directories alike, sorted: on
+/// Android also of a directory of the files packed with the app, and `""` is the top of
+/// those.
+#[cfg(os = "android")]
+pub fn list_dir(path: str) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
+    let listed = unchecked {
+        if path.is_empty() || path == "." {
+            // SDL would list the app's own directory, which is there always
+            ebe_sdl3_android_list_assets(cstr(""), entry_listed, &mut names as *Vec<String> as *u8)
+        } else {
+            sys::SDL_EnumerateDirectory(cstr(path), entry_listed, &mut names as *Vec<String> as *u8)
+        }
+    };
+    if !listed {
+        return Err(error());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The names of what is directly in a directory, files and directories alike, sorted: on
+/// Android also of a directory of the files packed with the app, and `""` is the top of
+/// those.
+#[cfg(not(os = "android"))]
+pub fn list_dir(path: str) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
+    let listed = unchecked { sys::SDL_EnumerateDirectory(cstr(path), entry_listed, &mut names as *Vec<String> as *u8) };
+    if !listed {
+        return Err(error());
+    }
+    names.sort();
+    Ok(names)
+}

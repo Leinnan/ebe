@@ -17,6 +17,8 @@ pub(crate) enum Read {
     Type(String, String),
     Value(String, String),
     PackageExists(String),
+    /// The name the project's own sources may give their root package (`use imgui::sys;`).
+    SelfName,
     ScopeExists(String),
     Scope(String),
     Scopes,
@@ -35,6 +37,10 @@ pub(crate) enum Read {
     FileImpls(FileId),
     /// The traits a file can call the methods of that declare a method of this name.
     MethodTraits(FileId, String),
+    /// A type alias.
+    Alias(DefId),
+    /// Whether a definition is `#[deprecated]`, and its note.
+    Deprecated(DefId),
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,14 +68,16 @@ impl Read {
             | Self::Constant(id)
             | Self::Static(id)
             | Self::Method(id, _)
-            | Self::Trait(id) => Some(Interface::File(id.file)),
+            | Self::Trait(id)
+            | Self::Alias(id)
+            | Self::Deprecated(id) => Some(Interface::File(id.file)),
             Self::Impl(id) => Some(Interface::File(id.file)),
             Self::FileImpls(file) => Some(Interface::File(*file)),
             Self::PrimitiveMethod(..) => Some(Interface::Package(crate::scope::CORE.to_string())),
             Self::FilePackage(file)
             | Self::Definitions(file)
             | Self::Import(file, _) => Some(Interface::FileMeta(*file)),
-            Self::PackageExists(_) => Some(Interface::PackageList),
+            Self::PackageExists(_) | Self::SelfName => Some(Interface::PackageList),
             Self::Impls(..) => Some(Interface::GlobalImpls),
             Self::MethodTraits(file, _) => Some(Interface::FileTraits(*file)),
             Self::Scope(_) | Self::Scopes => None,

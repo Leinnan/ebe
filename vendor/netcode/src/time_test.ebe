@@ -1,0 +1,215 @@
+// Tests of the game-time layers: fixed ticks, tick sync, inputs, snapshots and prediction.
+
+#[test]
+fn fixed_ticks_run_whole_steps_and_drop_long_frames() {
+    let mut ticks = FixedTicks::new(64.0);
+    let mut run: Vec<Tick> = Vec::new();
+    // ten frames of 1/60 s make 10.67 ticks
+    for _ in 0..10 {
+        ticks.add_time(1.0 / 60.0);
+        while let Some(t) = ticks.next() {
+            run.push(t);
+        }
+    }
+    assert_eq(run.len(), 10);
+    assert_eq((run[0], run[9], ticks.tick()), (0, 9, 10));
+    assert(ticks.alpha() > 0.6 && ticks.alpha() < 0.7);
+    // a frame of a whole second runs 8 ticks, not 64
+    ticks.add_time(1.0);
+    let mut n = 0;
+    while let Some(_) = ticks.next() {
+        n += 1;
+    }
+    assert_eq(n, 8);
+}
+
+#[test]
+fn tick_sync_speeds_up_slows_down_and_jumps() {
+    let mut sync = TickSync::new(2.0);
+    // the first report far out jumps to the target, and the reports in flight are passed over
+    sync.report(-3.0);
+    assert_eq((sync.jump(), sync.is_settled()), (5, false));
+    for _ in 0..10 {
+        sync.report(-3.0);
+    }
+    assert_eq(sync.jump(), 0);
+    sync.report(2.2);
+    assert(sync.is_settled());
+    assert_eq(sync.time_scale(), 1.0);
+    // inputs arrive late: run faster, without jumping
+    for _ in 0..30 {
+        sync.report(-1.0);
+    }
+    assert(sync.time_scale() > 1.0 && sync.time_scale() <= 1.05);
+    assert_eq(sync.jump(), 0);
+    // far too early: jump back
+    for _ in 0..30 {
+        sync.report(40.0);
+    }
+    assert(sync.jump() < -8);
+    assert_eq(sync.jump(), 0);
+    assert_eq(TickSync::start_tick(100, 0.1, 1.0 / 64.0, 2.0), 109);
+}
+
+#[copy]
+struct Pad {
+    x: i8,
+    fire: bool,
+}
+
+impl NetInput for Pad {
+    fn write(&self, w: &mut Writer) {
+        w.write_i8(self.x);
+        w.write_bool(self.fire);
+    }
+
+    fn read(r: &mut Reader) -> Result<Pad, CodecError> {
+        Ok(Pad { x: r.read_i8()?, fire: r.read_bool()? })
+    }
+}
+
+#[test]
+fn inputs_are_delayed_kept_and_replayed() {
+    let mut sender: InputSender<Pad> = InputSender::new(2, 6);
+    assert_eq(sender.push(10, Pad { x: 1, fire: false }), 12);
+    // tick 11 is skipped: tick 13 repeats the input of 12
+    sender.push(12, Pad { x: 3, fire: true });
+    assert_eq(sender.get(13).unwrap().x, 1);
+    assert_eq(sender.get(14).unwrap().x, 3);
+    assert(sender.get(11).is_none());
+    // going back forgets what came after
+    sender.push(11, Pad { x: -4, fire: false });
+    assert_eq((sender.newest(), sender.get(13).unwrap().x), (Some(13), -4));
+    sender.forget_before(13);
+    assert(sender.get(12).is_none());
+}
+
+#[test]
+fn inputs_survive_lost_packets() {
+    // a delay of 6 ticks, and each input sent 6 times
+    let mut sender: InputSender<Pad> = InputSender::new(6, 6);
+    let mut queue: InputQueue<Pad> = InputQueue::new();
+    let mut taken: Vec<i8> = Vec::new();
+    for tick in 0..40u32 {
+        sender.push(tick, Pad { x: tick as i8, fire: tick % 2 == 0 });
+        let mut w = Writer::new();
+        sender.write(&mut w);
+        // four packets in five are lost
+        if tick % 5 == 0 {
+            queue.read(&mut Reader::new(w.bytes()), tick).unwrap();
+        }
+        if let Some(pad) = queue.take(tick) {
+            taken.push(pad.x);
+        }
+    }
+    // every input came through in time: the first is for tick 6, sampled on tick 0
+    assert_eq(taken.len(), 34);
+    for i in 0..34usize {
+        assert_eq(taken[i], i as i8);
+    }
+    assert_eq(queue.missed(), 0);
+    assert_eq(queue.lead(), 6.0);
+
+    // a gap longer than the redundancy repeats the last input
+    let mut gap: InputQueue<Pad> = InputQueue::new();
+    gap.insert(5, Pad { x: 5, fire: false }, 5);
+    assert_eq(gap.take(5).unwrap().x, 5);
+    assert_eq(gap.take(6).unwrap().x, 5);
+    assert_eq(gap.missed(), 1);
+    // inputs for ticks already taken are passed over
+    gap.insert(6, Pad { x: 9, fire: false }, 7);
+    assert_eq(gap.take(7).unwrap().x, 5);
+    let bad = [0u8, 9];
+    assert(gap.read(&mut Reader::new(bad.as_slice()), 7).is_err());
+}
+
+#[copy]
+struct Dot {
+    x: f32,
+    v: f32,
+}
+
+impl Interpolate for Dot {
+    fn interpolate(&self, other: &Dot, t: f32) -> Dot {
+        Dot { x: self.x + (other.x - self.x) * t, v: self.v + (other.v - self.v) * t }
+    }
+
+    fn extrapolate(&self, seconds: f32) -> Dot {
+        Dot { x: self.x + self.v * seconds, v: self.v }
+    }
+}
+
+#[test]
+fn snapshots_blend_and_guess_ahead() {
+    let mut buf: SnapshotBuffer<Dot> = SnapshotBuffer::new(0.1);
+    assert(buf.sample(3.0).is_none());
+    buf.push(10, Dot { x: 0.0, v: 10.0 });
+    buf.push(14, Dot { x: 4.0, v: 10.0 });
+    // late and out of order: goes in its place; a repeat is passed over
+    buf.push(12, Dot { x: 2.5, v: 10.0 });
+    buf.push(12, Dot { x: 100.0, v: 0.0 });
+    assert_eq(buf.len(), 3);
+    assert_eq(buf.sample(9.0).unwrap().x, 0.0);
+    assert_eq(buf.sample(11.0).unwrap().x, 1.25);
+    assert_eq(buf.sample(13.0).unwrap().x, 3.25);
+    // past the newest: 10 units a second, for at most 0.2 seconds
+    assert((buf.sample(15.0).unwrap().x - 5.0).abs() < 1e-4);
+    assert((buf.sample(40.0).unwrap().x - 6.0).abs() < 1e-4);
+    // too old to place
+    buf.push(9, Dot { x: -1.0, v: 0.0 });
+    assert_eq(buf.newest(), Some(14));
+}
+
+#[test]
+fn the_interpolation_clock_follows_the_server() {
+    let step = 1.0 / 64.0;
+    let mut clock = InterpolationClock::new(step, 0.1);
+    assert(!clock.is_known());
+    // the server is 30 ticks ahead of local time zero; snapshots arrive 20 times a second,
+    // some quickly and some late
+    let mut now = 0.0;
+    for i in 0..100 {
+        now = i as f64 * 0.05;
+        let late = if i % 3 == 0 { 0.03 } else { 0.0 };
+        let tick = ((now - late) / step) as Tick + 30;
+        clock.observe(tick, now);
+    }
+    let server = clock.server_tick(now);
+    let truth = now / step + 30.0;
+    assert((server - truth).abs() < 2.0);
+    let render = clock.render_tick(now);
+    assert((server - render - 0.1 / step).abs() < 0.01);
+    // never back
+    clock.set_delay(0.5);
+    assert_eq(clock.render_tick(now), render);
+}
+
+impl Predicted for Dot {
+    fn error(&self, other: &Dot) -> f32 {
+        (self.x - other.x).abs()
+    }
+}
+
+#[test]
+fn predictions_roll_back_when_wrong() {
+    let mut p: Predictor<Dot> = Predictor::new(0.01);
+    for t in 0..10u32 {
+        p.record(t, Dot { x: t as f32, v: 1.0 });
+    }
+    match p.confirm(3, Dot { x: 3.0, v: 1.0 }) {
+        Confirmed::Matched => {}
+        _ => panic("expected a match"),
+    }
+    assert(p.get(2).is_none());
+    match p.confirm(5, Dot { x: 5.5, v: 1.0 }) {
+        Confirmed::Rollback(5, state) => assert_eq(state.x, 5.5),
+        _ => panic("expected a rollback"),
+    }
+    // replaying tick 6 forgets the old 7, 8 and 9
+    p.record(6, Dot { x: 6.5, v: 1.0 });
+    assert_eq((p.newest(), p.rollbacks()), (Some(6), 1));
+    match p.confirm(20, Dot { x: 0.0, v: 0.0 }) {
+        Confirmed::Unknown => {}
+        _ => panic("nothing was predicted for 20"),
+    }
+}

@@ -1,0 +1,157 @@
+//! Lightweight reciprocal velocity-obstacle (RVO) local collision avoidance for 2D/XZ
+//! crowds: steers multiple agents toward their preferred velocities without overlapping.
+
+use core::math3d::Vec2;
+
+/// One mobile agent participating in local crowd avoidance.
+#[copy]
+#[reflect]
+pub struct Agent {
+    /// Current 2D world position.
+    pub position: Vec2,
+    /// Current velocity.
+    pub velocity: Vec2,
+    /// Desired velocity toward the agent's next waypoint.
+    pub preferred: Vec2,
+    /// Collision radius.
+    pub radius: f32,
+    /// Maximum speed.
+    pub max_speed: f32,
+}
+
+impl Agent {
+    /// Creates an agent at `position` with `radius` and `max_speed`.
+    pub fn new(position: Vec2, radius: f32, max_speed: f32) -> Agent {
+        Agent { position, velocity: Vec2::ZERO, preferred: Vec2::ZERO, radius: radius.max(0.05), max_speed: max_speed.max(0.0) }
+    }
+}
+
+/// Tuning parameters for [step_avoidance].
+#[copy]
+#[reflect]
+pub struct AvoidanceSettings {
+    /// Maximum distance at which neighbors influence an agent.
+    pub neighbor_dist: f32,
+    /// Lookahead time horizon in seconds.
+    pub time_horizon: f32,
+    /// Avoidance responsiveness weight (higher = stronger steering away from collisions).
+    pub weight: f32,
+}
+
+impl AvoidanceSettings {
+    /// Balanced defaults for human-scale agents (`neighbor_dist = 4.0`, `time_horizon = 1.5s`).
+    pub fn new() -> AvoidanceSettings {
+        AvoidanceSettings { neighbor_dist: 4.0, time_horizon: 1.5, weight: 2.5 }
+    }
+}
+
+/// Computes reciprocal collision-avoiding velocities for all `agents` and integrates their
+/// positions by `dt` seconds.
+pub fn step_avoidance(agents: [mut Agent], settings: &AvoidanceSettings, dt: f32) {
+    let n = agents.len();
+    if n == 0 || dt <= 0.0 {
+        return;
+    }
+    let nd2 = settings.neighbor_dist * settings.neighbor_dist;
+    let horizon = settings.time_horizon.max(0.05);
+    let mut next_vel: Vec<Vec2> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let a = agents[i];
+        let mut best_v = clamp_len(a.preferred, a.max_speed);
+        let mut steer = Vec2::ZERO;
+
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let b = agents[j];
+            let rel_pos = b.position - a.position;
+            let dist2 = rel_pos.length_squared();
+            if dist2 > nd2 {
+                continue;
+            }
+            let comb_r = a.radius + b.radius;
+            let dist = dist2.sqrt();
+
+            // Direct overlap separation
+            if dist < comb_r {
+                let away = if dist > 1e-4 {
+                    rel_pos * (-1.0 / dist)
+                } else {
+                    // Deterministic tie-breaker when centers coincide
+                    let ang = (i as f32) * 2.3999632;
+                    Vec2::new(ang.cos(), ang.sin())
+                };
+                let pen = comb_r - dist;
+                steer = steer + away * (pen / dt.max(0.016)) * 0.6;
+                continue;
+            }
+
+            // Reciprocal time-to-collision check using half-way velocity obstacle
+            let rvo_rel_v = best_v - (a.velocity + b.velocity) * 0.5;
+            let ttc = time_to_collision(rel_pos, rvo_rel_v, comb_r);
+            if ttc >= 0.0 && ttc < horizon {
+                let urgency = ((horizon - ttc) / horizon) * settings.weight;
+                let dir = rel_pos * (1.0 / dist);
+                // Side-step tangent (right-hand rule breaks symmetric head-on deadlocks cleanly)
+                let tangent = Vec2::new(dir.y, -dir.x);
+                let away = Vec2::new(-dir.x, -dir.y);
+                steer = steer + (tangent * 0.8 + away * 0.5) * (a.max_speed * urgency);
+            }
+        }
+
+        best_v = clamp_len(best_v + steer * dt.min(0.2) * 6.0, a.max_speed);
+        // Smooth velocity update
+        let blended = a.velocity + (best_v - a.velocity) * (dt * 10.0).clamp(0.0, 1.0);
+        next_vel.push(clamp_len(blended, a.max_speed));
+    }
+
+    for i in 0..n {
+        agents[i].velocity = next_vel[i];
+        agents[i].position = agents[i].position + agents[i].velocity * dt;
+    }
+
+    // Final hard non-overlap relaxation pass
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let delta = agents[j].position - agents[i].position;
+            let dist = delta.length();
+            let min_d = agents[i].radius + agents[j].radius;
+            if dist < min_d && dist > 1e-5 {
+                let push = delta * ((min_d - dist) * 0.5 / dist);
+                agents[i].position = agents[i].position - push;
+                agents[j].position = agents[j].position + push;
+            }
+        }
+    }
+}
+
+fn clamp_len(v: Vec2, max_len: f32) -> Vec2 {
+    let l2 = v.length_squared();
+    if l2 > max_len * max_len && l2 > 1e-8 {
+        v * (max_len / l2.sqrt())
+    } else {
+        v
+    }
+}
+
+/// Time until moving point at relative velocity `rv` enters circle at `rp` of radius `r`,
+/// or `-1.0` if no collision occurs.
+fn time_to_collision(rp: Vec2, rv: Vec2, r: f32) -> f32 {
+    let a = rv.dot(rv);
+    if a < 1e-6 {
+        return -1.0;
+    }
+    let b = -rp.dot(rv);
+    let c = rp.dot(rp) - r * r;
+    if c <= 0.0 {
+        return 0.0;
+    }
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return -1.0;
+    }
+    let t = (b - disc.sqrt()) / a;
+    if t >= 0.0 { t } else { -1.0 }
+}

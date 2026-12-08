@@ -1,7 +1,7 @@
 //! The raylib package and the example that uses it.
 //!
 //! The example is compiled from a copy in a temporary directory, so these tests never touch
-//! `examples/flappy/.ebe` or compete with a daemon that is serving it.
+//! `vendor/raylib/.ebe` or compete with a daemon that is serving it.
 
 mod common;
 mod raylib_bindings;
@@ -87,7 +87,7 @@ fn the_structs_are_laid_out_as_in_c() {
     let dir = std::env::temp_dir().join(format!("ebe-raylib-layout-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut c = String::from("#include <stdio.h>\n#include <stddef.h>\n#include \"raylib.h\"\nint main(void) {\n");
-    let mut e = String::from("use core::alloc;\nuse raylib;\n\nfn main() {\n    unchecked {\n");
+    let mut e = String::from("use core::{alloc, dealloc};\nuse raylib;\n\nfn main() {\n    unchecked {\n");
     for s in &bindings.layouts {
         let cname = if s.name == "Quaternion" { "Vector4" } else { s.name.as_str() };
         c.push_str(&format!("    printf(\"{0} %zu %zu\\n\", sizeof({1}), _Alignof({1}));\n", s.name, cname));
@@ -100,6 +100,7 @@ fn the_structs_are_laid_out_as_in_c() {
                 s.name
             ));
         }
+        e.push_str("        dealloc(p);\n");
     }
     c.push_str("    return 0;\n}\n");
     e.push_str("    }\n}\n");
@@ -151,21 +152,14 @@ fn the_structs_are_laid_out_as_in_c() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A copy of `examples/flappy` that points at the package in this repository.
+/// A copy of `vendor/raylib/examples/flappy` that points at the package in this repository.
 fn example() -> Workspace {
     let manifest = format!(
         "[package]\nname = \"flappy\"\n\n[dependencies]\nraylib = {{ path = '{}' }}\n",
         repo("vendor/raylib").display()
     );
-    let main = std::fs::read_to_string(repo("examples/flappy/src/main.ebe")).unwrap();
+    let main = std::fs::read_to_string(repo("vendor/raylib/examples/flappy/main.ebe")).unwrap();
     Workspace::with_manifest(&manifest, &[("src/main.ebe", &main)])
-}
-
-#[test]
-fn the_example_declares_the_package_in_this_repository() {
-    let ws = ebe_engine::Workspace::load(&repo("examples/flappy")).unwrap();
-    assert!(ws.errors.is_empty(), "{:?}", ws.errors);
-    assert_eq!(ws.deps["raylib"].root, repo("vendor/raylib"));
 }
 
 /// The bindings and the game type-check. This needs no C compiler and no display.
@@ -205,8 +199,8 @@ fn the_example_builds_and_links() {
     assert!(result.notes.iter().any(|n| n.contains("compiled native library `raylib`")), "{:?}", result.notes);
 }
 
-/// The package's vector, quaternion and matrix math agrees with raymath's, whose C functions
-/// are compiled into raylib. Builds raylib, so it runs on request.
+/// The package's vector, quaternion and matrix math, and `core::math3d`'s through the
+/// package's conversions, agree with raymath's, whose C functions are compiled into raylib. Builds raylib, so it runs on request.
 #[test]
 #[ignore = "builds raylib from source; needs the system's windowing libraries"]
 fn the_math_agrees_with_raymath() {
@@ -218,6 +212,6 @@ fn the_math_agrees_with_raymath() {
     let ws = Workspace::with_manifest(&manifest, &[("src/main.ebe", &main)]);
     let out = common::run_workspace(&ws);
     assert!(!out.stdout.contains("DIFFERENT"), "{}", out.stdout);
-    assert_eq!(out.stdout.matches(" ok\n").count(), 12, "{}", out.stdout);
+    assert_eq!(out.stdout.matches(" ok\n").count(), 21, "{}", out.stdout);
     assert!(out.stdout.ends_with("71 45 60 255\n5.0 5.0 -0.8\n"), "{}", out.stdout);
 }

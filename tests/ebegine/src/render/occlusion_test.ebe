@@ -1,0 +1,213 @@
+// The light from all around kept out of corners: what a view drawn after a prepass finds
+// in its own depth, the levels that depth is kept at, and what it does to the picture.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu;
+use ebegine::gpu::{Cull, Format, Texture, Tier};
+use ebegine::render::{DrawList, FrameGraph, Lighting, Material, MaterialDesc, Mesh, MeshBuilder, Occlusion, Pbr, SceneSettings, SceneTargets, View, ViewId};
+use gfx_core::Color;
+
+// one frame of the main view under white light from all around, without a sky
+fn occluded_frame(stage: &mut Stage, graph: &mut FrameGraph, view: &View, list: &DrawList, how: Occlusion, samples: u32) -> SceneTargets {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, occlusion: how, ..SceneSettings::new().with_format(Format::Rgba8).multisampled(samples) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, ViewId::MAIN, view, &Lighting::new(), list, &settings);
+    stage.gpu.submit(encoder);
+    scene
+}
+
+// a lit material that scatters half the light: rough, not metal
+fn grey_chalk(stage: &Stage) -> Material {
+    let grey = Pbr::new(Color::rgb(188, 188, 188)).with_metal(0.0, 1.0);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(grey.params().as_slice())).with_cull(Cull::None))
+}
+
+// a wall a fifth of a unit high along the right of the ground: from x = 0.3 to 0.9,
+// which is from texel 41.6 to 60.8
+fn wall(stage: &Stage) -> Mesh {
+    let mut builder = MeshBuilder::new();
+    builder.cuboid(Vec3::new(0.6, 0.0, 0.1), Vec3::new(0.6, 2.0, 0.2));
+    builder.build(&stage.gpu, "wall")
+}
+
+// the floats of level `mip` of a texture of one float a texel
+fn floats_of(stage: &Stage, texture: &Texture, mip: u32) -> Vec<f32> {
+    let bytes = stage.gpu.read_texture(texture, 0, mip).unwrap();
+    let mut floats: Vec<f32> = Vec::with_capacity(bytes.len() / 4);
+    for i in 0..bytes.len() / 4 {
+        floats.push(f32::from_bits(bytes[i * 4] as u32 | (bytes[i * 4 + 1] as u32) << 8 | (bytes[i * 4 + 2] as u32) << 16 | (bytes[i * 4 + 3] as u32) << 24));
+    }
+    floats
+}
+
+// the fourth number of the texel at `x`, `y`
+fn alpha_at(texels: [u8], x: usize, y: usize) -> u8 {
+    texels[(y * 64 + x) * 4 + 3]
+}
+
+#[test]
+fn what_a_view_saw_is_kept_at_every_level() {
+    let mut stage = stage(Format::Rgba8);
+    let (ground, wall, chalk) = (plate(&stage, 2.0), wall(&stage), grey_chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&wall, &chalk, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new(), 1);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        assert(scene.seen.is_none() && scene.occlusion.is_none());
+        assert(clean(&mut stage));
+        return;
+    }
+    let seen = scene.seen.clone().unwrap();
+    // 64, 32, 16, 8, 4, 2 and 1 texels a side
+    assert_eq((seen.format(), seen.width(), seen.mips()), (Format::R32Float, 64, 7));
+    let first = floats_of(&stage, &seen, 0);
+    let second = floats_of(&stage, &seen, 1);
+    let third = floats_of(&stage, &seen, 2);
+    assert_eq((first.len(), second.len(), third.len()), (64 * 64, 32 * 32, 16 * 16));
+    // the wall's top is nearer than the ground, and nearer is more
+    let (ground_depth, wall_depth) = (first[32 * 64 + 10], first[32 * 64 + 50]);
+    assert(wall_depth > ground_depth && ground_depth > 0.0 && wall_depth < 1.0);
+    // a texel of a level is the nearest of the four it covers: where the wall begins
+    // (between the texels 41 and 42, which one texel of the third level covers) as elsewhere
+    let mut wrong = 0;
+    for y in 0..32 {
+        for x in 0..32 {
+            let four = [first[y * 2 * 64 + x * 2], first[y * 2 * 64 + x * 2 + 1], first[(y * 2 + 1) * 64 + x * 2], first[(y * 2 + 1) * 64 + x * 2 + 1]];
+            let nearest = four[0].max(four[1]).max(four[2]).max(four[3]);
+            if second[y * 32 + x] != nearest {
+                wrong += 1;
+            }
+        }
+    }
+    assert_eq(wrong, 0);
+    assert_eq((first[32 * 64 + 40], first[32 * 64 + 42]), (ground_depth, wall_depth));
+    assert_eq((second[16 * 32 + 20], second[16 * 32 + 21], third[8 * 16 + 9], third[8 * 16 + 10]), (ground_depth, wall_depth, ground_depth, wall_depth));
+    // and the last level is the nearest of all the view saw
+    let last = floats_of(&stage, &seen, 6);
+    assert_eq(last.len(), 1);
+    assert_eq(last[0], wall_depth);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn open_ground_keeps_the_light_from_all_around() {
+    let mut stage = stage(Format::Rgba8);
+    let (ground, chalk) = (plate(&stage, 2.0), grey_chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::off(), 1);
+    assert(scene.occlusion.is_none() && !graph.has("scene ao"));
+    let plain = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let lit = at(plain.as_slice(), 32, 32).0;
+    assert(lit > 100);
+    let scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new(), 1);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    // nothing stands on the ground: it is as bright as it was, to its edges
+    for x in [1usize, 10, 32, 50, 62] {
+        assert(within(at(texels.as_slice(), x, 32).0, lit as i32, 2));
+        assert(within(at(texels.as_slice(), 32, x).0, lit as i32, 2));
+    }
+    if !stage.gpu.tier().at_least(Tier::High) {
+        assert(scene.occlusion.is_none());
+        assert(clean(&mut stage));
+        return;
+    }
+    // all the light comes, and the middle of it from the way the ground faces: +Z
+    let around = scene.occlusion.clone().unwrap();
+    assert_eq((around.format(), around.width(), around.height()), (Format::Rgba8, 64, 64));
+    let found = stage.gpu.read_texture(&around, 0, 0).unwrap();
+    for x in [1usize, 10, 32, 50, 62] {
+        assert(alpha_at(found.as_slice(), x, 32) >= 250);
+        let way = at(found.as_slice(), x, 32);
+        assert(within(way.0, 128, 3) && within(way.1, 128, 3) && way.2 >= 250);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_light_from_all_around_is_kept_out_of_a_corner() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let (ground, wall, chalk) = (plate(&stage, 2.0), wall(&stage), grey_chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&wall, &chalk, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::off(), 1);
+    let plain = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let lit = at(plain.as_slice(), 10, 32).0 as i32;
+    // without it the ground is as bright at the foot of the wall as far from it
+    assert(within(at(plain.as_slice(), 40, 32).0, lit, 2));
+    // some frames, for what is found to settle
+    let mut scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new(), 1);
+    assert_eq(graph.passes().len(), 5);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str(), graph.passes()[2].as_str()), ("scene prepass", "scene seen", "scene ao"));
+    assert_eq((graph.passes()[3].as_str(), graph.passes()[4].as_str()), ("scene ao settle", "scene"));
+    for _ in 0..12 {
+        scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new(), 1);
+    }
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    let found = stage.gpu.read_texture(&scene.occlusion.clone().unwrap(), 0, 0).unwrap();
+    // the ground far from the wall, more than half a unit: as it was
+    assert(within(at(texels.as_slice(), 10, 32).0, lit, 3));
+    assert(alpha_at(found.as_slice(), 10, 32) >= 245);
+    // at the foot of the wall the wall hides a part of the sky: darker, and darker the nearer
+    let (foot, near, off) = (at(texels.as_slice(), 40, 32).0 as i32, at(texels.as_slice(), 38, 32).0 as i32, at(texels.as_slice(), 33, 32).0 as i32);
+    assert(foot < lit * 85 / 100);
+    assert(foot <= near && near <= off && off <= lit + 2);
+    assert(alpha_at(found.as_slice(), 40, 32) < 200);
+    // and the middle of the light that comes there is from the side away from the wall
+    let way = at(found.as_slice(), 40, 32);
+    assert(way.0 < 115 && way.2 > 200);
+    assert(within(at(found.as_slice(), 10, 32).0, 128, 3));
+    // the wall's top has nothing over it
+    assert(within(at(texels.as_slice(), 51, 32).0, lit, 4));
+    assert(alpha_at(found.as_slice(), 51, 32) >= 240);
+    // what is found stays as it is from frame to frame
+    let again = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new(), 1);
+    let after = stage.gpu.read_texture(&again.occlusion.clone().unwrap(), 0, 0).unwrap();
+    let mut most = 0;
+    for x in 0..64 {
+        let (a, b) = (alpha_at(found.as_slice(), x, 32) as i32, alpha_at(after.as_slice(), x, 32) as i32);
+        most = most.max((a - b).abs());
+    }
+    assert(most <= 8);
+    // looking less far around, less of the ground is in the wall's shade, and less deep
+    let foot_before = alpha_at(found.as_slice(), 40, 32) as i32;
+    let mut closer = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new().with_radius(0.3), 1);
+    for _ in 0..12 {
+        closer = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new().with_radius(0.3), 1);
+    }
+    let found = stage.gpu.read_texture(&closer.occlusion.clone().unwrap(), 0, 0).unwrap();
+    let foot_now = alpha_at(found.as_slice(), 40, 32) as i32;
+    assert(foot_now < 240 && foot_now > foot_before + 10);
+    assert(alpha_at(found.as_slice(), 36, 32) >= 250);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn nothing_is_found_for_a_view_of_several_samples() {
+    let mut stage = stage(Format::Rgba8);
+    let (ground, wall, chalk) = (plate(&stage, 2.0), wall(&stage), grey_chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    list.draw(&wall, &chalk, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::off(), 4);
+    let plain = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    // there is no prepass to look through: the picture is the one without
+    let scene = occluded_frame(&mut stage, &mut graph, &front(), &list, Occlusion::new(), 4);
+    let texels = stage.gpu.read_texture(&scene.color, 0, 0).unwrap();
+    assert(scene.occlusion.is_none() && scene.seen.is_none() && !graph.has("scene ao"));
+    for x in [10usize, 33, 38, 40, 51] {
+        assert_eq(at(texels.as_slice(), x, 32), at(plain.as_slice(), x, 32));
+    }
+    assert(clean(&mut stage));
+}

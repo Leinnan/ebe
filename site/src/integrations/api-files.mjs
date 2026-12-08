@@ -59,7 +59,12 @@ function copyTree(from, to, skip = () => false) {
   return count;
 }
 
-const TYPES = { '.md': 'text/markdown; charset=utf-8', '.json': 'application/json; charset=utf-8' };
+const TYPES = {
+  '.md': 'text/markdown; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.sh': 'text/x-shellscript; charset=utf-8',
+  '.ps1': 'text/plain; charset=utf-8',
+};
 
 /**
  * @param {{ apiDir: string, repoRoot: string, base: string }} options
@@ -71,6 +76,7 @@ export default function apiFiles({ apiDir, repoRoot, base }) {
   /** The file a dev request is for, if it is one of these. Astro has taken the base off. */
   function devFile(pathname) {
     const sub = decodeURIComponent(pathname);
+    if (sub === '/install.sh' || sub === '/install.ps1') return path.join(repoRoot, 'packaging', sub.slice(1));
     if (sub.startsWith('/api/data/')) return path.join(apiDir, 'json', sub.slice('/api/data/'.length));
     if (sub.startsWith('/api/') && sub.endsWith('.md')) return path.join(apiDir, 'markdown', sub.slice('/api/'.length));
     if (sub.startsWith('/skills/ebe/')) return path.join(skillDir, sub.slice('/skills/ebe/'.length));
@@ -96,6 +102,13 @@ export default function apiFiles({ apiDir, repoRoot, base }) {
         const twins = copyTree(markdown, path.join(distDir, 'api'), (p) => p === path.join(markdown, 'index.md'));
         const data = copyTree(path.join(apiDir, 'json'), path.join(distDir, 'api', 'data'));
         logger.info(`API reference: ${twins} markdown files into api/, ${data} JSON files into api/data/ (from ${apiDir}).`);
+
+        for (const installer of ['install.sh', 'install.ps1']) {
+          const src = path.join(repoRoot, 'packaging', installer);
+          if (fs.existsSync(src)) {
+            fs.copyFileSync(src, path.join(distDir, installer));
+          }
+        }
 
         const skillFile = path.join(skillDir, 'SKILL.md');
         if (!fs.existsSync(skillFile)) {

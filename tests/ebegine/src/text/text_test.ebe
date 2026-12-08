@@ -1,0 +1,339 @@
+// Fonts: measuring and wrapping need no GPU; drawing goes into a texture that is read back.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::draw2d::{Camera2d, Draw2d};
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::text;
+use ebegine::text::Font;
+use gfx_core::Color;
+
+/// Droid Sans, the font of `vendor/ebegine/examples/2d`.
+static DROID: [u8] = include_bytes("../../../../vendor/ebegine/examples/2d/assets/DroidSans.ttf");
+
+fn droid() -> Font {
+    Font::measuring(DROID.to_vec()).unwrap()
+}
+
+/// Every character 10 pixels wide.
+fn monospace(text: str) -> f32 {
+    text.chars().count() as f32 * 10.0
+}
+
+#[test]
+fn bytes_that_are_no_font_are_refused() {
+    assert(Font::measuring(Vec::new()).is_err());
+    let mut zeros: Vec<u8> = Vec::new();
+    zeros.resize(4096, 0);
+    assert(Font::measuring(zeros).is_err());
+    match Font::measuring("this is text, not a font".bytes().to_vec()) {
+        Ok(_) => assert(false),
+        Err(error) => assert_eq(error.message(), "not a TrueType or OpenType font"),
+    }
+}
+
+#[test]
+fn text_measures_as_its_glyphs_side_by_side() {
+    let font = droid();
+    assert_eq(font.measure("", 20.0, 0.0), Vec2::new(0.0, 0.0));
+    let (a, b, ab) = (font.measure("A", 20.0, 0.0), font.measure("b", 20.0, 0.0), font.measure("Ab", 20.0, 0.0));
+    assert(a.x > 5.0 && a.x < 20.0);
+    assert_eq(a.y, 20.0);
+    assert_eq(ab.x, a.x + b.x);
+    assert_eq(font.width("Ab", 20.0, 0.0), ab.x);
+    // spacing goes between glyphs
+    assert_eq(font.measure("Abb", 20.0, 3.0).x, a.x + 2.0 * b.x + 6.0);
+    // a space is as wide as the font says, though it has no pixels
+    assert(font.measure("A b", 20.0, 0.0).x > ab.x + 2.0);
+    // twice the size, about twice the width
+    let big = font.measure("Ab", 40.0, 0.0).x;
+    assert(big > ab.x * 1.8 && big < ab.x * 2.2);
+}
+
+#[test]
+fn lines_are_the_size_and_the_gap_apart() {
+    let mut font = droid();
+    let one = font.measure("wide line", 20.0, 0.0);
+    let two = font.measure("wide line\nline", 20.0, 0.0);
+    assert_eq(two.x, one.x);
+    assert_eq(two.y, 42.0);
+    assert_eq(font.line_height(20.0), 22.0);
+    font.line_gap = 6.0;
+    assert_eq(font.measure("a\nb\nc", 20.0, 0.0).y, 72.0);
+    assert(font.ascent(20.0) > 12.0 && font.ascent(20.0) < 20.0);
+}
+
+#[test]
+fn glyphs_are_drawn_at_the_sizes_listed() {
+    let mut font = droid();
+    // without a list: the size, in whole pixels, within what the atlas takes
+    assert_eq(font.drawn_size(17.2), 18);
+    assert_eq(font.drawn_size(1.0), text::SMALLEST);
+    assert_eq(font.drawn_size(1000.0), text::LARGEST);
+    font.set_sizes([32, 16, 32].as_slice());
+    assert_eq(font.drawn_size(10.0), 16);
+    assert_eq(font.drawn_size(16.0), 16);
+    assert_eq(font.drawn_size(16.5), 32);
+    assert_eq(font.drawn_size(64.0), 32);
+    // text of another size is the listed one, scaled
+    assert_eq(font.measure("Scaled", 8.0, 0.0).x * 2.0, font.measure("Scaled", 16.0, 0.0).x);
+    assert_eq(font.measure("Scaled", 64.0, 0.0).x, font.measure("Scaled", 32.0, 0.0).x * 2.0);
+}
+
+#[test]
+fn a_character_the_font_lacks_is_its_question_mark() {
+    let font = droid();
+    assert(font.has('A') && font.has('ż') && font.has('?'));
+    assert(!font.has('中'));
+    assert_eq(font.measure("中", 20.0, 0.0), font.measure("?", 20.0, 0.0));
+}
+
+#[test]
+fn text_wraps_at_spaces_and_inside_long_words() {
+    let lines = text::wrap_text("the quick brown fox", 100.0, monospace);
+    assert_eq(lines.len(), 2);
+    assert_eq(lines[0].as_str(), "the quick");
+    assert_eq(lines[1].as_str(), "brown fox");
+    let long = text::wrap_text("abcdefghijklmn op", 50.0, monospace);
+    assert_eq(long.len(), 4);
+    assert_eq(long[0].as_str(), "abcde");
+    assert_eq(long[2].as_str(), "klmn");
+    assert_eq(long[3].as_str(), "op");
+    let breaks = text::wrap_text("one\ntwo three", 1000.0, monospace);
+    assert_eq(breaks.len(), 2);
+    assert_eq(breaks[1].as_str(), "two three");
+
+    let font = droid();
+    let words = "Shapes, text and an effect in one batch; lines and solids behind them.";
+    let lines = font.wrap(words, 18.0, 0.0, 200.0);
+    assert(lines.len() >= 3);
+    let mut joined = String::new();
+    for line in lines.iter() {
+        assert(font.width(line.as_str(), 18.0, 0.0) <= 200.0);
+        if !joined.is_empty() {
+            joined.push_str(" ");
+        }
+        joined.push_str(line.as_str());
+    }
+    assert_eq(joined.as_str(), words);
+}
+
+/// The texels of a target of 64 by 64 after `font` wrote `text` at 4, 4 under `camera`.
+fn written(gpu: &Gpu, font: &Font, text: str, size: f32, camera: Option<Camera2d>) -> Vec<u8> {
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let mut draw = Draw2d::new(gpu, Format::Rgba8).unwrap();
+    draw.begin(gpu, 64, 64, 0.0);
+    draw.set_camera(camera);
+    font.draw(&mut draw, text, Vec2::new(4.0, 4.0), size, 0.0, Color::white());
+    let encoder = gpu.encoder("text");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        draw.flush(gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    gpu.read_texture(&target, 0, 0).unwrap()
+}
+
+/// How much ink there is within and outside the rectangle at 4, 4 of the size `box`.
+fn ink(texels: [u8], inside: Vec2) -> (u32, u32) {
+    let (mut within, mut outside) = (0u32, 0u32);
+    for y in 0..64 {
+        for x in 0..64 {
+            let level = texels[(y * 64 + x) * 4] as u32;
+            // a glyph may reach a pixel past its advance
+            if x >= 3 && y >= 3 && (x as f32) < 5.0 + inside.x && (y as f32) < 5.0 + inside.y {
+                within += level;
+            } else {
+                outside += level;
+            }
+        }
+    }
+    (within, outside)
+}
+
+#[test]
+fn text_is_drawn_where_it_measures() {
+    let gpu = Gpu::headless().unwrap();
+    let font = Font::new(&gpu, DROID.to_vec()).unwrap();
+    assert_eq(font.page_count(), 0);
+    let size = font.measure("Hxg", 24.0, 0.0);
+    let texels = written(&gpu, &font, "Hxg", 24.0, None);
+    assert_eq(font.page_count(), 1);
+    let (within, outside) = ink(texels.as_slice(), size);
+    assert(within > 20000);
+    assert_eq(outside, 0);
+    // a font that only measures draws nothing
+    let nothing = written(&gpu, &droid(), "Hxg", 24.0, None);
+    assert_eq(ink(nothing.as_slice(), size), (0, 0));
+    // the same glyphs again are the same texels, from the same page
+    let again = written(&gpu, &font, "Hxg", 24.0, None);
+    assert(again == texels);
+    assert_eq(font.page_count(), 1);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn text_under_a_camera_that_magnifies_is_drawn_at_the_size_it_is_seen_at() {
+    let gpu = Gpu::headless().unwrap();
+    let font = Font::new(&gpu, DROID.to_vec()).unwrap();
+    // 12 units tall, seen twice as big from the same corner: the glyph of 24 pixels itself
+    let lens = Camera2d { zoom: 2.0, ..Camera2d::new(Vec2::new(4.0, 4.0), Vec2::new(4.0, 4.0)) };
+    let magnified = written(&gpu, &font, "H", 12.0, Some(lens));
+    let plain = written(&gpu, &font, "H", 24.0, None);
+    assert(magnified == plain);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn an_atlas_takes_more_pages_when_one_is_full() {
+    let gpu = Gpu::headless().unwrap();
+    let font = Font::new(&gpu, DROID.to_vec()).unwrap();
+    // big glyphs: a page holds a few dozen of them
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let _ = written(&gpu, &font, letters, 200.0, None);
+    assert(font.page_count() >= 1);
+    let _ = written(&gpu, &font, letters, 256.0, None);
+    assert(font.page_count() >= 2 && font.page_count() <= 4);
+    // and what is on the first page is still drawn from it
+    let small = written(&gpu, &font, "H", 24.0, None);
+    assert(ink(small.as_slice(), font.measure("H", 24.0, 0.0)).0 > 5000);
+    assert_eq(gpu.error_count(), 0);
+}
+
+/// Droid Sans with only the space and the capitals: see `fonts/caps.py`.
+static CAPS: [u8] = include_bytes("../../fonts/DroidSansCaps.ttf");
+
+#[test]
+fn pairs_of_letters_are_kerned_when_kerning_is_on() {
+    let mut font = droid();
+    assert(font.kern('A', 'V', 20.0) < 0.0);
+    assert_eq(font.kern('H', 'H', 20.0), 0.0);
+    let plain = font.measure("AVA", 40.0, 0.0);
+    assert_eq(plain.x, font.measure("A", 40.0, 0.0).x * 2.0 + font.measure("V", 40.0, 0.0).x);
+    font.kerning = true;
+    let kerned = font.measure("AVA", 40.0, 0.0);
+    let pairs = font.kern('A', 'V', 40.0) + font.kern('V', 'A', 40.0);
+    assert((kerned.x - (plain.x + pairs)).abs() < 1.0);
+    assert(kerned.x < plain.x - 2.0);
+    assert_eq(font.measure("HH", 40.0, 0.0), font.measure("H", 40.0, 0.0) * Vec2::new(2.0, 1.0));
+    // a measurer measures as the font does
+    assert_eq(font.measurer().measure("AVA", 40.0, 0.0), kerned);
+}
+
+#[test]
+fn a_font_falls_back_to_others_for_what_it_lacks() {
+    let mut caps = Font::measuring(CAPS.to_vec()).unwrap();
+    assert(caps.has('A') && caps.has(' '));
+    assert(!caps.has('b') && !caps.has('?'));
+    // without a question mark a character it lacks takes no room
+    assert_eq(caps.measure("Ab", 20.0, 0.0).x, caps.measure("A", 20.0, 0.0).x);
+    assert(caps.add_fallback(Vec::new()).is_err());
+    caps.add_fallback(DROID.to_vec()).unwrap();
+    assert_eq(caps.fallback_count(), 1);
+    assert(caps.has('b') && caps.has('ż'));
+    for letter in "Zażółć gęślą jaźń".chars() {
+        assert(caps.has(letter), "missing glyph for {}", letter);
+    }
+    let full = droid();
+    assert_eq(caps.measure("Ab ż", 20.0, 0.0), full.measure("Ab ż", 20.0, 0.0));
+    // what no face has is the question mark of a face behind
+    assert(!caps.has('中'));
+    assert_eq(caps.measurer().measure("Ab ż", 20.0, 0.0), full.measure("Ab ż", 20.0, 0.0));
+    assert_eq(caps.measurer().fallback_count(), 1);
+}
+
+#[test]
+fn glyphs_of_a_fallback_are_drawn_on_the_same_baseline() {
+    let gpu = Gpu::headless().unwrap();
+    let mut caps = Font::new(&gpu, CAPS.to_vec()).unwrap();
+    caps.add_fallback(DROID.to_vec()).unwrap();
+    let full = Font::new(&gpu, DROID.to_vec()).unwrap();
+    let mixed = written(&gpu, &caps, "Hxg", 24.0, None);
+    let plain = written(&gpu, &full, "Hxg", 24.0, None);
+    assert(mixed == plain);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn big_text_is_drawn_from_distance_fields() {
+    let gpu = Gpu::headless().unwrap();
+    let mut font = Font::new(&gpu, DROID.to_vec()).unwrap();
+    let plain = written(&gpu, &font, "Hg", 40.0, None);
+    font.set_field(32.0);
+    let size = font.measure("Hg", 40.0, 0.0);
+    let field = written(&gpu, &font, "Hg", 40.0, None);
+    assert(field != plain);
+    let (within, outside) = ink(field.as_slice(), size);
+    let (plain_within, _) = ink(plain.as_slice(), size);
+    assert_eq(outside, 0);
+    // the same letters, about as much ink
+    assert(within as f32 > plain_within as f32 * 0.85 && (within as f32) < plain_within as f32 * 1.15);
+    // the edge is about as soft as that of the glyphs drawn at the size itself
+    let soft = |texels: [u8]| -> u32 {
+        let mut between = 0u32;
+        for i in 0..64 * 64 {
+            if texels[i * 4] > 0 && texels[i * 4] < 255 {
+                between += 1;
+            }
+        }
+        between
+    };
+    assert((soft(field.as_slice()) as f32) < soft(plain.as_slice()) as f32 * 1.3);
+    // text below the size keeps its own glyphs
+    let small = written(&gpu, &font, "Hg", 20.0, None);
+    font.set_field(0.0);
+    assert(small == written(&gpu, &font, "Hg", 20.0, None));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn glyph_boxes_are_where_the_ink_is() {
+    let font = droid();
+    assert(font.glyph_boxes("", 20.0, 0.0).is_empty());
+    // a space has no ink
+    let boxes = font.glyph_boxes("A b", 20.0, 0.0);
+    assert_eq(boxes.len(), 2);
+    let width = font.width("A b", 20.0, 0.0);
+    for b in boxes.iter() {
+        assert(b.width > 2.0 && b.height > 2.0);
+        assert(b.x >= -1.0 && b.x + b.width <= width + 1.0, "inside the line");
+        assert(b.y >= 0.0 && b.y + b.height <= 20.0 + 1.0, "inside the line's height");
+    }
+    assert(boxes[1].x > boxes[0].x + boxes[0].width, "the second letter is past the space");
+    // a capital stands higher than a small letter without an ascender
+    let ax = font.glyph_boxes("Ax", 20.0, 0.0);
+    assert(ax[0].y < ax[1].y);
+    // the second line is a line lower
+    let two = font.glyph_boxes("A\nA", 20.0, 0.0);
+    assert_eq(two.len(), 2);
+    assert_eq(two[1].y - two[0].y, font.line_height(20.0));
+    assert_eq(two[1].x, two[0].x);
+    // spacing moves every glyph after the first
+    let spaced = font.glyph_boxes("AA", 20.0, 3.0);
+    let tight = font.glyph_boxes("AA", 20.0, 0.0);
+    assert_eq(spaced[1].x - tight[1].x, 3.0);
+}
+
+#[test]
+fn glyph_quads_lay_out_into_a_kept_vec() {
+    let gpu = Gpu::headless().unwrap();
+    let font = Font::new(&gpu, DROID.to_vec()).unwrap();
+    let fresh = font.glyph_quads("Hello\nthere", 24.0, 1.0, 1.0);
+    let mut kept: Vec<text::GlyphQuad> = Vec::new();
+    font.glyph_quads_into("Hello\nthere", 24.0, 1.0, 1.0, &mut kept);
+    assert_eq(kept.len(), fresh.len());
+    for i in 0..fresh.len() {
+        assert(kept[i].page == fresh[i].page && kept[i].source == fresh[i].source && kept[i].dest == fresh[i].dest);
+    }
+    // emptied first, and the room it has is used again
+    let room = kept.capacity();
+    font.glyph_quads_into("Hi", 24.0, 1.0, 1.0, &mut kept);
+    assert_eq((kept.len(), kept.capacity()), (2, room));
+    font.field_quads_into("Hi", 24.0, 0.0, &mut kept);
+    assert(kept.len() == 2 && kept[0].field && kept.capacity() == room);
+    assert_eq(font.field_quads("Hi", 24.0, 0.0)[1].dest, kept[1].dest);
+    // a font that only measures lays out nothing
+    droid().glyph_quads_into("Hi", 24.0, 0.0, 1.0, &mut kept);
+    assert(kept.is_empty());
+    assert_eq(gpu.error_count(), 0);
+}

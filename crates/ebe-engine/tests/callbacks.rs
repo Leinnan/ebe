@@ -132,6 +132,14 @@ fn main() {
     let yes = box_closure(|| -> bool { limit > 2 });
     let no = box_closure(|| -> bool { limit > 5 });
     println("ask {} {}", unchecked { cb_ask(on_ask, yes) }, unchecked { cb_ask(on_ask, no) });
+    unchecked {
+        let yes = yes as *|| -> bool;
+        yes.read();
+        dealloc(yes);
+        let no = no as *|| -> bool;
+        no.read();
+        dealloc(no);
+    }
 
     let bonus = 1;
     unchecked {

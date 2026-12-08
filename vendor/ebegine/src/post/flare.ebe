@@ -1,0 +1,366 @@
+//! What a camera's lens does with a bright light: the glints it throws back between its
+//! glasses ([LensFlare]).
+//!
+//! Light that reaches a lens is mostly let through, and a little is thrown back from each
+//! glass to the one before and forward again. A bright light in view leaves, along the line
+//! from it through the middle of the picture, faint copies of itself (ghosts) and a ring
+//! round the middle (the halo), its colours parted a little, as each glass bends each
+//! colour its own way; and what lies on the front glass (dust, smears: the dirt) lights up
+//! where the glints cross it.
+//!
+//! [LensFlare::apply] draws them from the picture itself (after John Chapman, 2013): its
+//! bright parts at a quarter of its size (`flare bright`), the ghosts and the halo of
+//! each (`flare ghosts`), smoothed (`flare smooth`), and laid over the light, brighter
+//! where the dirt is ([LensFlare::set_dirt]) (`flare`). It is all passes of pictures, of
+//! every tier.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::gpu::Format;
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # use core::fs;
+//! # use gfx_core::Image;
+//! # let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! # let light = graph.color(app.gpu(), "light", frame.width(), frame.height(), Format::Rgba16Float);
+//! # let dirt_image = Image::decode(fs::read("lens_dirt.png")?.as_slice())?;
+//! let mut flare = LensFlare::new(app.gpu(), &mut library)?;
+//! flare.set_dirt(app.gpu(), &dirt_image);
+//! // each frame, before the picture is made of the light
+//! let light = flare.apply(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &light, &FlareSettings::new());
+//! ```
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sampler, SamplerDesc, Texture, VertexLayout};
+use ebegine::render::{Error, FrameGraph, ViewId};
+use ebegine::shader::Library;
+use gfx_core::Image;
+
+/// The glints of a lens, as [LensFlare::apply] draws them.
+#[copy]
+pub struct FlareSettings {
+    /// How bright the glints are, as a part of the light they come from: a few hundredths.
+    pub intensity: f32,
+    /// The light past which a part of the picture throws glints: 1 is white paper in
+    /// light the exposure makes white.
+    pub threshold: f32,
+    /// How many ghosts each bright part leaves along the line through the middle.
+    pub ghosts: u32,
+    /// How far apart the ghosts are, as a part of the way from the light to its mirror
+    /// across the middle.
+    pub spacing: f32,
+    /// How wide the halo is, as a part of the picture's height from the middle; 0 for none.
+    pub halo: f32,
+    /// How far the colours of each glint part, as a part of the picture.
+    pub aberration: f32,
+    /// How much brighter the glints are where the dirt is: 0 without dirt.
+    pub dirt: f32,
+}
+
+impl FlareSettings {
+    /// Glints of three hundredths of the light past 1.5, four ghosts a third of the way
+    /// apart, a halo half the picture's height across, colours parted by half of a
+    /// hundredth, and the dirt doubling them where it is thickest.
+    pub fn new() -> FlareSettings {
+        FlareSettings { intensity: 0.03, threshold: 1.5, ghosts: 4, spacing: 0.33, halo: 0.25, aberration: 0.005, dirt: 1.0 }
+    }
+
+    /// Glints `intensity` as bright.
+    pub fn with_intensity(self, intensity: f32) -> FlareSettings {
+        FlareSettings { intensity, ..self }
+    }
+
+    /// Glints from light past `threshold`.
+    pub fn with_threshold(self, threshold: f32) -> FlareSettings {
+        FlareSettings { threshold, ..self }
+    }
+}
+
+// how many numbers the shader's Flare is
+const FLARE_NUMBERS: usize = 16;
+
+// the bind groups of a view's four passes and the light they read
+struct FlareGroups {
+    ids: [u64; 5],
+    bright: BindGroup,
+    ghosts: BindGroup,
+    smooth: BindGroup,
+    whole: BindGroup,
+}
+
+// what is kept for one of a game's views
+struct FlareView {
+    index: u32,
+    values: Buffer,
+    groups: Vec<FlareGroups>,
+}
+
+/// Draws the glints of a lens over a view's light ([FlareSettings]). The pictures it works
+/// in are kept in the [FrameGraph] it is given (`flare bright`, `flare ghosts`, `flare
+/// smoothed` and `flare`, and `flare 1` and so on for the other views).
+pub struct LensFlare {
+    layout: BindLayout,
+    bright: Pipeline,
+    ghosts: Pipeline,
+    smooth: Pipeline,
+    whole: Pipeline,
+    linear: Sampler,
+    dirt: Texture,
+    views: Vec<FlareView>,
+}
+
+fn flare_pipeline(gpu: &Gpu, shader: &gpu::Shader, layout: &BindLayout, label: str, entry: str) -> Result<Pipeline, Error> {
+    let no_buffers: Vec<VertexLayout> = Vec::new();
+    let made = gpu.pipeline(&PipelineDesc {
+        label,
+        vertex_entry: "vs_flare",
+        fragment_entry: entry,
+        cull: Cull::None,
+        ..PipelineDesc::new(shader, [layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba16Float)].as_slice())
+    });
+    match made {
+        Ok(pipeline) => Ok(pipeline),
+        Err(error) => Err(Error::Gpu(error)),
+    }
+}
+
+// the bind group of one pass: `first` the picture it reads, with the light and the dirt
+fn flare_group(gpu: &Gpu, label: str, layout: &BindLayout, values: &Buffer, linear: &Sampler, first: &Texture, light: &Texture, dirt: &Texture) -> BindGroup {
+    gpu.bind_group(label, layout, [Bind::uniform(0, values), Bind::texture(1, first.view(), 2, linear), Bind::texture(3, light.view(), 4, linear), Bind::texture(5, dirt.view(), 6, linear)].as_slice())
+}
+
+// one of the passes: the whole of `into` drawn with `pipeline`
+fn flare_pass(graph: &mut FrameGraph, encoder: &Encoder, name: str, id: ViewId, pipeline: &Pipeline, group: &BindGroup, into: &Texture) {
+    let black = Vec4::new(0.0, 0.0, 0.0, 1.0);
+    let mut pass = graph.pass(encoder, flare_name(name, id).as_str(), &PassDesc::new([ColorAttachment::clear(into.view(), black)].as_slice()));
+    pass.pipeline(pipeline);
+    pass.bind(0, group);
+    pass.draw(3, 1);
+    pass.end();
+}
+
+fn flare_name(name: str, id: ViewId) -> String {
+    if id.index() == 0 { String::from(name) } else { format("{} {}", name, id.index()) }
+}
+
+impl LensFlare {
+    /// What draws the glints, whose shader is put together in `library`, which gets the
+    /// module `post_flare`. Its lens is clean until [LensFlare::set_dirt].
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<LensFlare, Error> {
+        // every pass reads one picture, and the last the light and the dirt besides
+        let layout = gpu.bind_layout("flare", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::texture(1, 2), LayoutEntry::texture(3, 4), LayoutEntry::texture(5, 6)].as_slice());
+        if !library.has("post_flare") {
+            library.add("post_flare", FLARE_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "post_flare", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let bright = flare_pipeline(gpu, &shader, &layout, "flare bright", "fs_flare_bright")?;
+        let ghosts = flare_pipeline(gpu, &shader, &layout, "flare ghosts", "fs_flare_ghosts")?;
+        let smooth = flare_pipeline(gpu, &shader, &layout, "flare smooth", "fs_flare_smooth")?;
+        let whole = flare_pipeline(gpu, &shader, &layout, "flare", "fs_flare")?;
+        let clean = gpu.texture_from_rgba("clean lens", 1, 1, [0u8, 0, 0, 255].as_slice(), false, false);
+        Ok(LensFlare { layout, bright, ghosts, smooth, whole, linear: gpu.sampler(&SamplerDesc::linear()), dirt: clean, views: Vec::new() })
+    }
+
+    /// Puts dirt on the lens: `image`, stretched over the picture, is how much there is at
+    /// each place (its brightness), the glints there as much brighter as
+    /// [FlareSettings::dirt] says.
+    pub fn set_dirt(&mut self, gpu: &Gpu, image: &Image) {
+        self.dirt = gpu.texture_from_rgba("lens dirt", image.width.max(1) as u32, image.height.max(1) as u32, image.pixels.as_slice(), false, true);
+        for view in self.views.iter_mut() {
+            view.groups.clear();
+        }
+    }
+
+    /// Lays the glints of `light`, the light of the view `id` this frame, over it, in four
+    /// passes on `encoder` (`flare bright`, `flare ghosts`, `flare smooth`, `flare`), and
+    /// gives the result: light as half floats of the size of `light`, for the
+    /// post-processing to take in its place. Once a frame for each view. Glints of no
+    /// brightness give `light` back.
+    pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, settings: &FlareSettings) -> Texture {
+        if settings.intensity <= 0.0 || settings.ghosts == 0 && settings.halo <= 0.0 {
+            return light.clone();
+        }
+        let (width, height) = (light.width(), light.height());
+        let (small_width, small_height) = (((width + 3) / 4).max(1), ((height + 3) / 4).max(1));
+        let bright = graph.color(gpu, flare_name("flare bright", id).as_str(), small_width, small_height, Format::Rgba16Float);
+        let ghosts = graph.color(gpu, flare_name("flare ghosts", id).as_str(), small_width, small_height, Format::Rgba16Float);
+        let smoothed = graph.color(gpu, flare_name("flare smoothed", id).as_str(), small_width, small_height, Format::Rgba16Float);
+        let whole = graph.color(gpu, flare_name("flare", id).as_str(), width, height, Format::Rgba16Float);
+
+        let mut at = self.views.len();
+        for index in 0..self.views.len() {
+            if self.views[index].index == id.index() {
+                at = index;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            self.views.push(FlareView { index: id.index(), values: gpu.buffer("flare", BufferKind::Uniform, FLARE_NUMBERS as u64 * 4), groups: Vec::new() });
+        }
+        let kept = &mut self.views[at];
+        let mut numbers: Vec<f32> = Vec::with_capacity(FLARE_NUMBERS);
+        numbers.extend_from_slice([1.0 / width as f32, 1.0 / height as f32, 1.0 / small_width as f32, 1.0 / small_height as f32].as_slice());
+        numbers.extend_from_slice([settings.intensity.max(0.0), settings.threshold.max(0.0), settings.ghosts.min(8) as f32, settings.spacing].as_slice());
+        numbers.extend_from_slice([settings.halo.max(0.0), settings.aberration.max(0.0), settings.dirt.max(0.0), width as f32 / height.max(1) as f32].as_slice());
+        numbers.extend_from_slice([0.0, 0.0, 0.0, 0.0].as_slice());
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of(numbers.as_slice()));
+
+        let ids = [light.view().id(), bright.view().id(), ghosts.view().id(), smoothed.view().id(), whole.view().id()];
+        let mut found = kept.groups.len();
+        for index in 0..kept.groups.len() {
+            let one = &kept.groups[index];
+            if one.ids[0] == ids[0] && one.ids[1] == ids[1] && one.ids[2] == ids[2] && one.ids[3] == ids[3] && one.ids[4] == ids[4] {
+                found = index;
+                break;
+            }
+        }
+        if found == kept.groups.len() {
+            if kept.groups.len() >= 2 {
+                let _ = kept.groups.remove(0);
+            }
+            let (layout, values, linear, dirt) = (&self.layout, &kept.values, &self.linear, &self.dirt);
+            let groups = FlareGroups {
+                ids,
+                bright: flare_group(gpu, "flare bright", layout, values, linear, light, light, dirt),
+                ghosts: flare_group(gpu, "flare ghosts", layout, values, linear, &bright, light, dirt),
+                smooth: flare_group(gpu, "flare smooth", layout, values, linear, &ghosts, light, dirt),
+                whole: flare_group(gpu, "flare", layout, values, linear, &smoothed, light, dirt),
+            };
+            kept.groups.push(groups);
+            found = kept.groups.len() - 1;
+        }
+        let groups = &kept.groups[found];
+        flare_pass(graph, encoder, "flare bright", id, &self.bright, &groups.bright, &bright);
+        flare_pass(graph, encoder, "flare ghosts", id, &self.ghosts, &groups.ghosts, &ghosts);
+        flare_pass(graph, encoder, "flare smooth", id, &self.smooth, &groups.smooth, &smoothed);
+        flare_pass(graph, encoder, "flare", id, &self.whole, &groups.whole, &whole);
+        whole
+    }
+}
+
+/// The module `post_flare`: the glints of a lens, from the picture itself.
+pub const FLARE_WGSL: str = "
+// What the glints go by.
+struct Flare {
+    // one texel of the light (xy) and of the small pictures (zw)
+    texel: vec4f,
+    // how bright the glints are, the light past which they are thrown, how many ghosts, and
+    // how far apart
+    glints: vec4f,
+    // how wide the halo is, how far the colours part, how much the dirt brightens, and the
+    // picture's width over its height
+    lens: vec4f,
+    more: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> flare: Flare;
+@group(0) @binding(1) var flare_source: texture_2d<f32>;
+@group(0) @binding(2) var flare_sampler: sampler;
+@group(0) @binding(3) var flare_light: texture_2d<f32>;
+@group(0) @binding(4) var flare_light_sampler: sampler;
+@group(0) @binding(5) var flare_dirt: texture_2d<f32>;
+@group(0) @binding(6) var flare_dirt_sampler: sampler;
+
+struct FlareOut {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+}
+
+// one triangle over the whole target
+@vertex fn vs_flare(@builtin(vertex_index) index: u32) -> FlareOut {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: FlareOut;
+    out.clip = vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+    out.uv = vec2f(p.x, 1.0 - p.y);
+    return out;
+}
+
+fn flare_read(uv: vec2f) -> vec3f {
+    return max(textureSampleLevel(flare_source, flare_sampler, uv, 0.0).rgb, vec3f(0.0));
+}
+
+// The bright parts of the light at a quarter of its size: four reads, each the mean of
+// four texels, so each texel here is the mean of the sixteen it covers; past the
+// threshold, and nothing below it.
+@fragment fn fs_flare_bright(in: FlareOut) -> @location(0) vec4f {
+    let o = flare.texel.xy;
+    var c = flare_read(in.uv + vec2f(-o.x, -o.y));
+    c += flare_read(in.uv + vec2f(o.x, -o.y));
+    c += flare_read(in.uv + vec2f(-o.x, o.y));
+    c += flare_read(in.uv + vec2f(o.x, o.y));
+    c *= 0.25;
+    let brightest = max(c.r, max(c.g, c.b));
+    let past = max(brightest - flare.glints.y, 0.0);
+    return vec4f(c * (past / max(brightest, 0.0001)), 1.0);
+}
+
+// the bright parts at `uv`, each colour moved its own way along `along`
+fn flare_parted(uv: vec2f, along: vec2f) -> vec3f {
+    let d = along * flare.lens.y;
+    return vec3f(flare_read(uv + d).r, flare_read(uv).g, flare_read(uv - d).b);
+}
+
+// How much of a glint is left where it falls `from_middle` away from the middle: the
+// ghosts fade towards the edges, as a lens's glasses let less through there.
+fn flare_fade(uv: vec2f) -> f32 {
+    let d = length((vec2f(0.5) - uv) * vec2f(flare.lens.w, 1.0)) / 0.70710678;
+    return pow(max(1.0 - d, 0.0), 4.0);
+}
+
+// The glints at each texel: what the bright parts on the line from here through the
+// middle throw back, the ghosts at steps along it and the halo at a fixed distance from
+// the middle; their colours parted, and tinted as a lens's coating tints them, warm near
+// the middle and cool far out.
+@fragment fn fs_flare_ghosts(in: FlareOut) -> @location(0) vec4f {
+    let mirrored = vec2f(1.0) - in.uv;
+    let step = (vec2f(0.5) - mirrored) * flare.glints.w;
+    let along = normalize(step + vec2f(0.000001));
+    var glints = vec3f(0.0);
+    let count = i32(flare.glints.z);
+    for (var i = 0; i < count; i++) {
+        let place = fract(mirrored + step * f32(i));
+        let tint = mix(vec3f(1.0, 0.8, 0.6), vec3f(0.6, 0.8, 1.0), clamp(length(place - vec2f(0.5)) * 2.0, 0.0, 1.0));
+        glints += flare_parted(place, along) * flare_fade(place) * tint;
+    }
+    if (flare.lens.x > 0.0) {
+        // the halo: a ring the light crosses wherever it is
+        let toward = normalize((vec2f(0.5) - in.uv) * vec2f(flare.lens.w, 1.0) + vec2f(0.000001));
+        let ring = in.uv + toward * vec2f(1.0 / flare.lens.w, 1.0) * flare.lens.x;
+        let edge = length((ring - vec2f(0.5)) * vec2f(flare.lens.w, 1.0));
+        let fade = pow(max(1.0 - abs(edge - flare.lens.x) / max(flare.lens.x, 0.0001), 0.0), 5.0);
+        glints += flare_parted(ring, toward) * fade * vec3f(0.8, 0.9, 1.0) * 0.5;
+    }
+    return vec4f(glints, 1.0);
+}
+
+// The glints smoothed: each texel the mean of the nine around it, the middle counting most.
+@fragment fn fs_flare_smooth(in: FlareOut) -> @location(0) vec4f {
+    let o = flare.texel.zw;
+    var c = flare_read(in.uv) * 4.0;
+    c += (flare_read(in.uv + vec2f(o.x, 0.0)) + flare_read(in.uv - vec2f(o.x, 0.0)) + flare_read(in.uv + vec2f(0.0, o.y)) + flare_read(in.uv - vec2f(0.0, o.y))) * 2.0;
+    c += flare_read(in.uv + o) + flare_read(in.uv - o) + flare_read(in.uv + vec2f(o.x, -o.y)) + flare_read(in.uv + vec2f(-o.x, o.y));
+    return vec4f(c / 16.0, 1.0);
+}
+
+// The light with the glints over it, brighter where the dirt is.
+@fragment fn fs_flare(in: FlareOut) -> @location(0) vec4f {
+    let light = textureSampleLevel(flare_light, flare_light_sampler, in.uv, 0.0);
+    let dirt = dot(textureSampleLevel(flare_dirt, flare_dirt_sampler, in.uv, 0.0).rgb, vec3f(0.2126, 0.7152, 0.0722));
+    let glints = flare_read(in.uv) * flare.glints.x * (1.0 + dirt * flare.lens.z);
+    return vec4f(max(light.rgb, vec3f(0.0)) + glints, light.a);
+}
+";

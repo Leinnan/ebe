@@ -14,7 +14,7 @@ import { rewriteDocHref } from './doc-links';
 import { apiPathOf } from './symbol-search';
 
 export type ApiPiece = [string, string | null];
-export type ApiKind = 'struct' | 'enum' | 'trait' | 'prim' | 'fn' | 'const' | 'static';
+export type ApiKind = 'struct' | 'enum' | 'trait' | 'prim' | 'fn' | 'const' | 'static' | 'type';
 
 export interface ApiSource {
   file: string;
@@ -100,6 +100,23 @@ export interface ApiLibrary {
   dir?: string;
   readme_html?: string;
   deps: string[];
+  /** The programs of its `examples/` folder. */
+  examples?: ApiExample[];
+}
+
+/** A program of a library's `examples/` folder, run with `ebe run --example <name>`. */
+export interface ApiExample {
+  /** `raylib/example.flappy`: its page. */
+  id: string;
+  name: string;
+  doc?: string;
+  doc_html?: string;
+  summary?: string;
+  /** The command as seen from the directory `ebe doc` ran in. */
+  command: string;
+  /** The one with `main` first; `html` is the code coloured, with `ebe:` links. */
+  files: Array<{ path: string; source: string; html: string }>;
+  output?: string;
 }
 
 export interface ApiManifest {
@@ -115,7 +132,8 @@ export interface ApiManifest {
 /** A page of the API reference: a package, or a type, trait or primitive type. */
 export type ApiPage =
   | { kind: 'package'; id: string; pkg: ApiPackage; summary: ApiPackageSummary }
-  | { kind: 'item'; id: string; pkg: ApiPackage; summary: ApiPackageSummary; item: ApiItem };
+  | { kind: 'item'; id: string; pkg: ApiPackage; summary: ApiPackageSummary; item: ApiItem }
+  | { kind: 'example'; id: string; pkg: ApiPackage; summary: ApiPackageSummary; library: ApiLibrary; example: ApiExample };
 
 export interface ApiData {
   dir: string;
@@ -168,6 +186,15 @@ export function loadApi(): ApiData {
       if (TYPE_KINDS.has(item.kind) && !item.id.includes('#')) {
         pages.set(item.id, { kind: 'item', id: item.id, pkg, summary, item });
       }
+    }
+  }
+  // an example's page sits below its library's top package
+  for (const library of manifest.libraries) {
+    const pkg = packages.get(library.name);
+    const summary = summaries.get(library.name);
+    if (!pkg || !summary) continue;
+    for (const example of library.examples ?? []) {
+      pages.set(example.id, { kind: 'example', id: example.id, pkg, summary, library, example });
     }
   }
   cache = { dir, manifest, libraries, summaries, packages, pages };
@@ -302,6 +329,19 @@ export function sourceUrl(source: ApiSource | undefined): string | undefined {
   return `${GITHUB_BLOB_BASE}/${repoPathOf(source.file)}#L${source.line}`;
 }
 
+/** What runs an example from the top of the repository: `cd vendor/raylib && ebe run --example flappy`. */
+export function exampleCommand(library: ApiLibrary, example: ApiExample): string {
+  if (!library.dir) return example.command;
+  return `cd ${libraryRepoDir(library.dir)} && ebe run --example ${example.name}`;
+}
+
+/** An example's main file on GitHub. */
+export function exampleSourceUrl(library: ApiLibrary, example: ApiExample): string | undefined {
+  const file = example.files[0]?.path;
+  if (!file || !library.dir) return undefined;
+  return `${GITHUB_BLOB_BASE}/${path.posix.join(libraryRepoDir(library.dir), file)}`;
+}
+
 /** The directory of a package's sources on GitHub. */
 export function packageSourceUrl(pkg: ApiPackage): string | undefined {
   const file = pkg.files[0]?.path;
@@ -383,6 +423,7 @@ const COUNT_WORDS: Array<[ApiKind, string, string]> = [
   ['fn', 'function', 'functions'],
   ['const', 'constant', 'constants'],
   ['static', 'static', 'statics'],
+  ['type', 'type alias', 'type aliases'],
 ];
 
 /** `72 structs · 29 traits · 55 functions` */
@@ -400,7 +441,9 @@ const KIND_WORDS: Record<string, string> = {
   fn: 'function',
   const: 'constant',
   static: 'static',
+  type: 'type alias',
   package: 'package',
+  example: 'example',
   catalog: 'API reference',
 };
 

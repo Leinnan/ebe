@@ -1,0 +1,633 @@
+// Running a dialogue: the machine, what it tells the game, and the game's answers.
+
+use core::{Map, replace};
+use core::rand::Rng;
+use core::sync::Arc;
+
+/// A line for the player: its id, its text with markup taken out and the attributes the
+/// markup made, and its hashtags.
+pub struct Line {
+    /// `line:start_1`.
+    pub id: String,
+    /// The text with its markup taken out, and the attributes the markup made.
+    pub markup: Markup,
+    /// The values put in for its `{0}`, `{1}`, ..
+    pub substitutions: Vec<String>,
+    /// The line's hashtags without the `#`, its `line:` id left out.
+    pub tags: Vec<String>,
+}
+
+impl Line {
+    /// The text, markup taken out, the speaker's name in front if it has one.
+    pub fn text(&self) -> str {
+        self.markup.text.as_str()
+    }
+
+    /// Who speaks the line: `Mayor` of `Mayor: Hello`.
+    pub fn character(&self) -> Option<str> {
+        self.markup.character()
+    }
+
+    /// The text without the speaker's name in front.
+    pub fn text_without_character(&self) -> String {
+        self.markup.text_without_character()
+    }
+
+    /// The attribute called `name`.
+    pub fn attribute(&self, name: str) -> Option<&Attribute> {
+        self.markup.attribute(name)
+    }
+
+    /// Whether the line has hashtag `tag` (without its `#`).
+    pub fn has_tag(&self, tag: str) -> bool {
+        for t in self.tags.iter() {
+            if t.as_str() == tag {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Clone for Line {
+    fn clone(&self) -> Line {
+        let markup = Markup { text: self.markup.text.clone(), attributes: self.markup.attributes.clone() };
+        Line { id: self.id.clone(), markup, substitutions: self.substitutions.clone(), tags: self.tags.clone() }
+    }
+}
+
+/// One of the options a dialogue offers.
+pub struct DialogueOption {
+    /// What to give [Dialogue::select_option] to pick it: its place in the list.
+    pub index: usize,
+    /// The line to show for it.
+    pub line: Line,
+    /// The node or label it leads to.
+    pub destination: String,
+    /// False when its `<<if>>` condition failed: the game may show it greyed out or leave
+    /// it out, and must not pick it.
+    pub available: bool,
+}
+
+impl Clone for DialogueOption {
+    fn clone(&self) -> DialogueOption {
+        DialogueOption { index: self.index, line: self.line.clone(), destination: self.destination.clone(), available: self.available }
+    }
+}
+
+/// A `<<command>>` for the game: `<<play_sound "bell ringing" 2>>` is `play_sound` with
+/// arguments `bell ringing` and `2`.
+pub struct Command {
+    /// The first word: `play_sound`.
+    pub name: String,
+    /// The words after the name, quotes taken off.
+    pub args: Vec<String>,
+    /// The whole text between `<<` and `>>`, values put in.
+    pub raw: String,
+}
+
+impl Command {
+    /// `text` split at spaces, a run in double quotes kept whole (`\"` and `\\` inside it
+    /// are a quote and a backslash), the first word the name.
+    pub fn parse(text: str) -> Command {
+        let mut words: Vec<String> = Vec::new();
+        let mut word = String::new();
+        let mut quoted = false;
+        let mut in_word = false;
+        let mut escaped = false;
+        for c in text.chars() {
+            if quoted {
+                if escaped {
+                    word.push_char(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    quoted = false;
+                } else {
+                    word.push_char(c);
+                }
+            } else if c == '"' {
+                quoted = true;
+                in_word = true;
+            } else if c.is_whitespace() {
+                if in_word {
+                    words.push(replace(&mut word, String::new()));
+                    in_word = false;
+                }
+            } else {
+                word.push_char(c);
+                in_word = true;
+            }
+        }
+        if in_word {
+            words.push(word);
+        }
+        let name = if words.len() > 0 { words.remove(0) } else { String::new() };
+        Command { name, args: words, raw: String::from(text) }
+    }
+}
+
+/// What a dialogue tells the game as it runs.
+pub enum Event {
+    /// Show a line; call [Dialogue::advance] when the player has read it.
+    Line(Line),
+    /// Offer these options; call [Dialogue::select_option] with the player's pick, then
+    /// [Dialogue::advance].
+    Options(Vec<DialogueOption>),
+    /// Do a `<<command>>`; call [Dialogue::advance] when it is done.
+    Command(Command),
+    /// A node starts.
+    NodeStart(String),
+    /// A node is over.
+    NodeComplete(String),
+    /// The dialogue is over.
+    DialogueComplete,
+    /// The lines a node may show, as it starts, for a game that loads voice-over ahead
+    /// ([Dialogue::set_line_hints]).
+    LineHints(Vec<String>),
+}
+
+enum Run {
+    Stopped,
+    Running,
+    WaitingForContinue,
+    WaitingOnOption,
+}
+
+enum Store {
+    Memory(MemoryStorage),
+    Custom(Box<dyn Storage>),
+}
+
+/// A dialogue running a [Project]: [Dialogue::set_node] picks where it starts, and
+/// [Dialogue::advance] runs it until it has something for the game.
+///
+/// ```ebe
+/// # use core::sync::Arc;
+/// # let project = Arc::new(Project::from_json(include_str("../fixtures/village.json"))?);
+/// let mut dialogue = Dialogue::new(project.share());
+/// # dialogue.add_function("wolves", |_args: [Value]| -> Result<Value, Error> { Ok(Value::Number(3.0)) });
+/// dialogue.set_node("Start")?;
+/// 'talk: loop {
+///     for event in dialogue.advance()?.into_iter() {
+///         match event {
+///             Event::Line(line) => println("{}", line.text()),
+///             Event::Options(options) => dialogue.select_option(0)?,
+///             Event::DialogueComplete => break 'talk,
+///             _ => {}
+///         }
+///     }
+/// }
+/// ```
+pub struct Dialogue {
+    project: Arc<Project>,
+    store: Store,
+    functions: Map<String, Function>,
+    language: String,
+    rng: Rng,
+    line_hints: bool,
+    node: Option<usize>,
+    pc: usize,
+    stack: Vec<Value>,
+    options: Vec<DialogueOption>,
+    run: Run,
+    events: Vec<Event>,
+}
+
+impl Dialogue {
+    /// A dialogue over `project`, its variables kept in a [MemoryStorage], its language
+    /// English, `random` and `dice` seeded with 0.
+    pub fn new(project: Arc<Project>) -> Dialogue {
+        Dialogue {
+            project,
+            store: Store::Memory(MemoryStorage::new()),
+            functions: Map::new(),
+            language: String::from("en"),
+            rng: Rng::new(0),
+            line_hints: false,
+            node: None,
+            pc: 0,
+            stack: Vec::new(),
+            options: Vec::new(),
+            run: Run::Stopped,
+            events: Vec::new(),
+        }
+    }
+
+    /// Keep variables in `storage` (the game's own state) in place of a [MemoryStorage].
+    pub fn with_storage(self, storage: Box<dyn Storage>) -> Dialogue {
+        let mut dialogue = self;
+        dialogue.store = Store::Custom(storage);
+        dialogue
+    }
+
+    /// The variables, when they are kept in a [MemoryStorage]: what a save keeps.
+    pub fn memory(&self) -> Option<&MemoryStorage> {
+        match &self.store {
+            Store::Memory(memory) => Some(memory),
+            Store::Custom(_) => None,
+        }
+    }
+
+    /// Put back variables a save kept.
+    pub fn set_memory(&mut self, memory: MemoryStorage) {
+        self.store = Store::Memory(memory);
+    }
+
+    /// The project the dialogue runs.
+    pub fn project(&self) -> &Project {
+        &*self.project
+    }
+
+    /// Show lines in `language` (`"pl"`): their texts from [Project::with_texts], and the
+    /// plural rules of `plural` and `ordinal` markers.
+    pub fn set_language(&mut self, language: str) {
+        self.language = String::from(language);
+    }
+
+    /// The language lines are shown in: `"en"` unless [Dialogue::set_language] changed it.
+    pub fn language(&self) -> str {
+        self.language.as_str()
+    }
+
+    /// Seed `random`, `random_range` and `dice`.
+    pub fn seed(&mut self, seed: u64) {
+        self.rng = Rng::new(seed);
+    }
+
+    /// Send [Event::LineHints] as each node starts.
+    pub fn set_line_hints(&mut self, on: bool) {
+        self.line_hints = on;
+    }
+
+    /// Let programs call `name`, in place of a standard function of that name if there is
+    /// one. Its arguments come as the program passes them; the compiler checked their types
+    /// against the declarations it was given.
+    pub fn add_function(&mut self, name: str, function: Function) {
+        self.functions.insert(String::from(name), function);
+    }
+
+    /// Whether a program can call `name`.
+    pub fn has_function(&self, name: str) -> bool {
+        if self.functions.contains_key(&String::from(name)) {
+            return true;
+        }
+        if name == "visited" || name == "visited_count" {
+            return true;
+        }
+        for standard_name in standard_names().iter() {
+            if *standard_name == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The value of variable `name` (with its `$`): what it was set to, or what the
+    /// program declares it starts with.
+    pub fn variable(&self, name: str) -> Option<Value> {
+        match self.stored(name) {
+            Some(value) => Some(value),
+            None => match self.project.initial_value(name) {
+                Some(value) => Some(value.clone()),
+                None => None,
+            },
+        }
+    }
+
+    /// Set variable `name`.
+    pub fn set_variable(&mut self, name: str, value: Value) {
+        match &mut self.store {
+            Store::Memory(memory) => memory.set(name, value),
+            Store::Custom(storage) => storage.set(name, value),
+        }
+    }
+
+    /// How many times node `name` has been run to its end, as `visited_count` counts.
+    pub fn visit_count(&self, name: str) -> f32 {
+        match self.stored(format("$Yarn.Internal.Visiting.{}", name).as_str()) {
+            Some(value) => match value.to_number() {
+                Ok(n) => n,
+                Err(_) => 0.0,
+            },
+            None => 0.0,
+        }
+    }
+
+    /// Start at node `name`. Whatever was running stops without a [Event::DialogueComplete].
+    pub fn set_node(&mut self, name: str) -> Result<(), Error> {
+        let index = match self.project.node_index(name) {
+            Some(i) => i,
+            None => return Err(Error::new(format("there is no node called {}", name))),
+        };
+        self.reset();
+        self.node = Some(index);
+        self.run = Run::WaitingForContinue;
+        self.events.push(Event::NodeStart(String::from(name)));
+        if self.line_hints {
+            let mut ids: Vec<String> = Vec::new();
+            for op in self.project.nodes[index].ops.iter() {
+                match op {
+                    Op::RunLine(id, _) => ids.push(id.clone()),
+                    Op::AddOption(id, _, _, _) => ids.push(id.clone()),
+                    _ => {}
+                }
+            }
+            self.events.push(Event::LineHints(ids));
+        }
+        Ok(())
+    }
+
+    /// The name of the node running, if any.
+    pub fn current_node(&self) -> Option<str> {
+        match self.node {
+            Some(i) => Some(self.project.nodes[i].name.as_str()),
+            None => None,
+        }
+    }
+
+    /// Whether a node is running (or waiting for the game).
+    pub fn is_active(&self) -> bool {
+        match self.run {
+            Run::Stopped => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the dialogue waits for [Dialogue::select_option].
+    pub fn is_waiting_for_option(&self) -> bool {
+        match self.run {
+            Run::WaitingOnOption => true,
+            _ => false,
+        }
+    }
+
+    /// The options on offer while the dialogue waits for a pick.
+    pub fn options(&self) -> &Vec<DialogueOption> {
+        &self.options
+    }
+
+    /// Pick option `index` of those on offer; [Dialogue::advance] then goes on from it.
+    pub fn select_option(&mut self, index: usize) -> Result<(), Error> {
+        match self.run {
+            Run::WaitingOnOption => {}
+            _ => return Err(Error::new(String::from("the dialogue is not waiting for an option"))),
+        }
+        if index >= self.options.len() {
+            return Err(Error::new(format("there is no option {} of {}", index, self.options.len())));
+        }
+        if !self.options[index].available {
+            return Err(Error::new(format("option {} is not available", index)));
+        }
+        let destination = self.options[index].destination.clone();
+        self.stack.push(Value::Str(destination));
+        self.options.clear();
+        self.run = Run::WaitingForContinue;
+        Ok(())
+    }
+
+    /// Stop: the events end with [Event::DialogueComplete].
+    pub fn stop(&mut self) -> Vec<Event> {
+        self.reset();
+        self.events.push(Event::DialogueComplete);
+        replace(&mut self.events, Vec::new())
+    }
+
+    /// Run until the dialogue has a line, options or a command for the game, or ends: the
+    /// events on the way, that one last.
+    pub fn advance(&mut self) -> Result<Vec<Event>, Error> {
+        let index = match self.node {
+            Some(i) => i,
+            None => return Err(Error::new(String::from("no node is set to run"))),
+        };
+        match self.run {
+            Run::WaitingOnOption => return Err(Error::new(String::from("the dialogue waits for an option to be picked"))),
+            _ => {}
+        }
+        let mut node = index;
+        self.run = Run::Running;
+        loop {
+            match self.run {
+                Run::Running => {}
+                _ => break,
+            }
+            let project = self.project.share();
+            let code = &project.nodes[node];
+            if self.pc >= code.ops.len() {
+                self.events.push(Event::NodeComplete(code.name.clone()));
+                self.reset();
+                self.events.push(Event::DialogueComplete);
+                break;
+            }
+            match self.step(code) {
+                Ok(_) => {}
+                Err(error) => {
+                    let message = format("node {}: {}", code.name, error.message);
+                    self.reset();
+                    self.events.clear();
+                    return Err(Error::new(message));
+                }
+            }
+            match self.node {
+                Some(i) => node = i,
+                None => {}
+            }
+        }
+        Ok(replace(&mut self.events, Vec::new()))
+    }
+
+    fn reset(&mut self) {
+        self.run = Run::Stopped;
+        self.node = None;
+        self.pc = 0;
+        self.stack.clear();
+        self.options.clear();
+    }
+
+    fn stored(&self, name: str) -> Option<Value> {
+        match &self.store {
+            Store::Memory(memory) => memory.get(name),
+            Store::Custom(storage) => storage.get(name),
+        }
+    }
+
+    fn pop(&mut self) -> Result<Value, Error> {
+        match self.stack.pop() {
+            Some(value) => Ok(value),
+            None => Err(Error::new(String::from("the stack is empty"))),
+        }
+    }
+
+    fn peek(&self) -> Result<&Value, Error> {
+        if self.stack.len() == 0 {
+            return Err(Error::new(String::from("the stack is empty")));
+        }
+        Ok(&self.stack[self.stack.len() - 1])
+    }
+
+    fn pop_texts(&mut self, count: usize) -> Result<Vec<String>, Error> {
+        let mut texts: Vec<String> = Vec::with_capacity(count);
+        for _ in 0..count {
+            texts.push(self.pop()?.to_text());
+        }
+        texts.reverse();
+        Ok(texts)
+    }
+
+    fn line(&self, id: str, substitutions: Vec<String>) -> Result<Line, Error> {
+        let text = match self.project.text(id, self.language.as_str()) {
+            Some(t) => put_substitutions(t, &substitutions),
+            None => return Err(Error::new(format("there is no text for line {}", id))),
+        };
+        let markup = parse_markup(text.as_str(), self.language.as_str())?;
+        let mut tags: Vec<String> = Vec::new();
+        match self.project.line(id) {
+            Some(info) => {
+                for tag in info.tags.iter() {
+                    if !tag.as_str().starts_with("line:") {
+                        tags.push(tag.clone());
+                    }
+                }
+            }
+            None => {}
+        }
+        Ok(Line { id: String::from(id), markup, substitutions, tags })
+    }
+
+    fn call(&mut self, name: str) -> Result<(), Error> {
+        let count = self.pop()?.to_number()? as usize;
+        let mut args: Vec<Value> = Vec::with_capacity(count);
+        for _ in 0..count {
+            args.push(self.pop()?);
+        }
+        args.reverse();
+        let key = String::from(name);
+        let custom = match self.functions.get(&key) {
+            Some(f) => Some(f(args.as_slice())),
+            None => None,
+        };
+        let result = match custom {
+            Some(r) => r?,
+            None => {
+                if name == "visited" || name == "visited_count" {
+                    if args.len() != 1 {
+                        return Err(Error::new(format("{} takes 1 argument, not {}", name, args.len())));
+                    }
+                    let count = self.visit_count(args[0].to_text().as_str());
+                    if name == "visited" { Value::Bool(count > 0.0) } else { Value::Number(count) }
+                } else {
+                    match standard(name, args.as_slice(), &mut self.rng) {
+                        Some(r) => r?,
+                        None => return Err(Error::new(format("there is no function {}", name))),
+                    }
+                }
+            }
+        };
+        self.stack.push(result);
+        Ok(())
+    }
+
+    fn step(&mut self, code: &NodeCode) -> Result<(), Error> {
+        let op = &code.ops[self.pc];
+        match op {
+            Op::JumpTo(at) => {
+                self.pc = *at;
+                return Ok(());
+            }
+            Op::Jump => {
+                let label = self.peek()?.to_text();
+                match code.labels.get(&label) {
+                    Some(at) => {
+                        self.pc = *at;
+                        return Ok(());
+                    }
+                    None => return Err(Error::new(format("no label {}", label))),
+                }
+            }
+            Op::RunLine(id, count) => {
+                let substitutions = self.pop_texts(*count)?;
+                let line = self.line(id.as_str(), substitutions)?;
+                self.events.push(Event::Line(line));
+                self.run = Run::WaitingForContinue;
+            }
+            Op::RunCommand(text, count) => {
+                let substitutions = self.pop_texts(*count)?;
+                let command = Command::parse(put_substitutions(text.as_str(), &substitutions).as_str());
+                self.events.push(Event::Command(command));
+                self.run = Run::WaitingForContinue;
+            }
+            Op::AddOption(id, destination, count, has_condition) => {
+                let substitutions = self.pop_texts(*count)?;
+                let line = self.line(id.as_str(), substitutions)?;
+                let available = if *has_condition { self.pop()?.to_bool()? } else { true };
+                let index = self.options.len();
+                self.options.push(DialogueOption { index, line, destination: destination.clone(), available });
+            }
+            Op::ShowOptions => {
+                if self.options.len() == 0 {
+                    self.reset();
+                    self.events.push(Event::DialogueComplete);
+                    return Ok(());
+                }
+                self.events.push(Event::Options(self.options.clone()));
+                self.run = Run::WaitingOnOption;
+            }
+            Op::PushString(text) => self.stack.push(Value::Str(text.clone())),
+            Op::PushFloat(n) => self.stack.push(Value::Number(*n)),
+            Op::PushBool(b) => self.stack.push(Value::Bool(*b)),
+            Op::JumpIfFalse(at) => {
+                if !self.peek()?.to_bool()? {
+                    self.pc = *at;
+                    return Ok(());
+                }
+            }
+            Op::Pop => {
+                self.pop()?;
+            }
+            Op::CallFunc(name) => self.call(name.as_str())?,
+            Op::PushVariable(name) => {
+                let value = match self.stored(name.as_str()) {
+                    Some(v) => v,
+                    None => match self.project.initial_value(name.as_str()) {
+                        Some(v) => {
+                            let initial = v.clone();
+                            self.set_variable(name.as_str(), initial.clone());
+                            initial
+                        }
+                        None => return Err(Error::new(format("variable {} has no value and is not declared", name))),
+                    },
+                };
+                self.stack.push(value);
+            }
+            Op::StoreVariable(name) => {
+                let value = self.peek()?.clone();
+                self.set_variable(name.as_str(), value);
+            }
+            Op::Stop => {
+                self.events.push(Event::NodeComplete(code.name.clone()));
+                self.reset();
+                self.events.push(Event::DialogueComplete);
+                return Ok(());
+            }
+            Op::RunNode => {
+                let name = self.pop()?.to_text();
+                self.events.push(Event::NodeComplete(code.name.clone()));
+                self.set_node(name.as_str())?;
+                self.run = Run::Running;
+                return Ok(());
+            }
+        }
+        self.pc += 1;
+        Ok(())
+    }
+}
+
+// `{0}`, `{1}`, .. of `text` as `values` has them; a number with no value stays as it is.
+fn put_substitutions(text: str, values: &Vec<String>) -> String {
+    let mut out = String::from(text);
+    for i in 0..values.len() {
+        out = out.as_str().replace(format("{{{}}}", i).as_str(), values[i].as_str());
+    }
+    out
+}

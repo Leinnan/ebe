@@ -1,0 +1,227 @@
+//! Reorders index data without rewriting the glTF document.
+
+use core::json;
+use gltf::read_u32;
+use gltf;
+use meshopt;
+
+#[reflect]
+struct Object {}
+
+#[reflect]
+struct Attributes {
+    #[json(rename = "POSITION")]
+    position: Option<usize>,
+}
+
+#[reflect]
+struct Primitive {
+    attributes: Attributes,
+    indices: Option<usize>,
+    mode: Option<u32>,
+    material: Option<usize>,
+    targets: Option<Vec<Object>>,
+    extensions: Option<Object>,
+}
+
+#[reflect]
+struct Mesh {
+    primitives: Vec<Primitive>,
+}
+
+#[reflect]
+#[json(rename_all = "camelCase")]
+struct Accessor {
+    buffer_view: Option<usize>,
+    byte_offset: Option<usize>,
+    component_type: u32,
+    count: usize,
+    #[json(rename = "type")]
+    shape: String,
+    sparse: Option<Object>,
+}
+
+#[reflect]
+#[json(rename_all = "camelCase")]
+struct BufferView {
+    buffer: u32,
+    byte_offset: Option<usize>,
+    byte_length: usize,
+    byte_stride: Option<usize>,
+    extensions: Option<Object>,
+}
+
+#[reflect]
+#[json(rename_all = "camelCase")]
+struct Material {
+    alpha_mode: Option<String>,
+}
+
+#[reflect]
+#[json(rename_all = "camelCase")]
+struct Glb {
+    #[default]
+    meshes: Vec<Mesh>,
+    #[default]
+    accessors: Vec<Accessor>,
+    #[default]
+    buffer_views: Vec<BufferView>,
+    #[default]
+    materials: Vec<Material>,
+}
+
+#[copy]
+struct Stream {
+    offset: usize,
+    stride: usize,
+}
+
+impl Glb {
+    fn stream(&self, accessor: &Accessor, size: usize, binary_length: usize) -> Option<Stream> {
+        let view = self.buffer_views.get(accessor.buffer_view?)?;
+        if view.buffer != 0 || view.extensions.is_some() || accessor.sparse.is_some() {
+            return None;
+        }
+        let base = view.byte_offset.unwrap_or(0);
+        let start = accessor.byte_offset.unwrap_or(0);
+        let stride = view.byte_stride.unwrap_or(size);
+        if base > binary_length || view.byte_length > binary_length - base || stride < size ||
+            start > view.byte_length || size > view.byte_length - start || accessor.count == 0 ||
+            accessor.count - 1 > (view.byte_length - start - size) / stride {
+            return None;
+        }
+        Some(Stream { offset: base + start, stride })
+    }
+}
+
+/// Optimizes cache reuse and overdraw in opaque or masked indexed triangle primitives.
+/// Shared or compressed index data, sparse accessors and morph targets are left alone.
+/// The GLB's other chunks and its JSON are preserved byte for byte.
+pub fn optimize_glb(bytes: [u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() < 20 || read_u32(bytes, 0) != 0x46546C67 || read_u32(bytes, 4) != 2 ||
+        read_u32(bytes, 8) as usize != bytes.len() || read_u32(bytes, 16) != 0x4E4F534A {
+        return Err(String::from("invalid GLB 2.0 header"));
+    }
+    let json_len = read_u32(bytes, 12) as usize;
+    if json_len > bytes.len() - 20 {
+        return Err(String::from("GLB JSON extends past the end of the file"));
+    }
+    let json_end = 20 + json_len;
+    let text = str::from_utf8(bytes[20..json_end]).map_err(|_error| String::from("GLB JSON is not UTF-8"))?;
+    let glb = json::from_str::<Glb>(text).map_err(|error| format("GLB JSON: {}", error))?;
+    let mut out = bytes.to_vec();
+    // In GLB 2.0 the optional BIN chunk is second.
+    if bytes.len() - json_end < 8 || read_u32(bytes, json_end + 4) != 0x004E4942 {
+        return Ok(out);
+    }
+    let begin = json_end + 8;
+    let length = read_u32(bytes, json_end) as usize;
+    if length > bytes.len() - begin {
+        return Err(String::from("GLB binary data extends past the end of the file"));
+    }
+    let binary = bytes[begin..begin + length];
+    let mut accessor_uses = Vec::with_capacity(glb.accessors.len());
+    let mut view_uses = Vec::with_capacity(glb.buffer_views.len());
+    for _ in glb.accessors.iter() { accessor_uses.push(0usize); }
+    for _ in glb.buffer_views.iter() { view_uses.push(0usize); }
+    for accessor in glb.accessors.iter() {
+        if let Some(view) = accessor.buffer_view {
+            if view < view_uses.len() {
+                view_uses[view] += 1;
+            }
+        }
+    }
+    for mesh in glb.meshes.iter() {
+        for prim in mesh.primitives.iter() {
+            if let Some(index) = prim.indices {
+                if index < accessor_uses.len() {
+                    accessor_uses[index] += 1;
+                }
+            }
+        }
+    }
+    for mesh in glb.meshes.iter() {
+        for prim in mesh.primitives.iter() {
+            let Some(index) = prim.indices else { continue };
+            let Some(accessor) = glb.accessors.get(index) else { continue };
+            let Some(view) = accessor.buffer_view else { continue };
+            if accessor_uses[index] != 1 || view >= view_uses.len() || view_uses[view] != 1 {
+                continue;
+            }
+            optimize_primitive(&glb, prim, accessor, binary, out.as_mut_slice()[begin..begin + length]);
+        }
+    }
+    Ok(out)
+}
+
+fn optimize_primitive(glb: &Glb, prim: &Primitive, indices: &Accessor, binary: [u8], out: [mut u8]) {
+    if prim.mode.unwrap_or(4) != 4 || prim.targets.is_some() || prim.extensions.is_some() ||
+        indices.shape.as_str() != "SCALAR" || indices.count % 3 != 0 || indices.count < 6 {
+        return;
+    }
+    if let Some(i) = prim.material {
+        let Some(material) = glb.materials.get(i) else { return };
+        if material.alpha_mode.as_ref().is_some_and(|mode| mode.as_str() == "BLEND") {
+            return;
+        }
+    }
+    let Some(position) = prim.attributes.position else { return };
+    let Some(positions) = glb.accessors.get(position) else { return };
+    if positions.component_type != 5126 || positions.shape.as_str() != "VEC3" {
+        return;
+    }
+    let width = match indices.component_type {
+        5121 => 1,
+        5123 => 2,
+        5125 => 4,
+        _ => return,
+    };
+    let Some(index) = glb.stream(indices, width, binary.len()) else { return };
+    let Some(position) = glb.stream(positions, 12, binary.len()) else { return };
+    if index.stride != width {
+        return;
+    }
+    let end = index.offset + indices.count * width;
+    // Do not change index bytes another buffer view can read.
+    for i in 0..glb.buffer_views.len() {
+        let view = &glb.buffer_views[i];
+        let base = view.byte_offset.unwrap_or(0);
+        if Some(i) != indices.buffer_view && view.buffer == 0 && base < end &&
+            view.byte_length > index.offset.saturating_sub(base) {
+            return;
+        }
+    }
+    let mut order = Vec::with_capacity(indices.count);
+    for i in 0..indices.count {
+        let offset = index.offset + i * width;
+        let v = match width {
+            1 => binary[offset] as u32,
+            2 => gltf::read_u16(binary, offset) as u32,
+            _ => read_u32(binary, offset),
+        };
+        if v as usize >= positions.count {
+            return;
+        }
+        order.push(v);
+    }
+    let mut vertices = Vec::with_capacity(positions.count * 3);
+    for i in 0..positions.count {
+        let base = position.offset + i * position.stride;
+        for axis in 0..3 {
+            let value = f32::from_bits(read_u32(binary, base + axis * 4));
+            if !value.is_finite() {
+                return;
+            }
+            vertices.push(value);
+        }
+    }
+    let cached = meshopt::optimize_vertex_cache(order.as_slice(), positions.count);
+    let optimized = meshopt::optimize_overdraw(cached.as_slice(), vertices.as_slice(), 3, 1.05);
+    for i in 0..optimized.len() {
+        let offset = index.offset + i * width;
+        let value = optimized[i].to_le_bytes();
+        for b in 0..width {
+            out[offset + b] = value[b];
+        }
+    }
+}

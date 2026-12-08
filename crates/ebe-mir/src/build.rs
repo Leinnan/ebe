@@ -192,8 +192,12 @@ pub fn lower_body_with_lang(
     if let Some(closure) = &hir.closure
         && let Some(env) = b.map.get(&closure.env).copied()
     {
+        let count = closure.captures.len();
         for (i, captured) in closure.captures.iter().enumerate() {
-            let place = Place::local(env).with(Proj::Deref).with(Proj::Field(i as u32));
+            let mut place = Place::local(env).with(Proj::Deref);
+            for field in hir::capture_path(i, count) {
+                place = place.with(Proj::Field(field));
+            }
             b.captured.insert(*captured, place);
         }
     }
@@ -484,6 +488,21 @@ impl<'a> Builder<'a> {
         self.start(ok);
     }
 
+    /// The tuple of captured variables `fields` as [hir::captures_ty] lays it out, built from
+    /// the innermost tuple of the rest outwards.
+    fn nested_captures(&mut self, stored: &Ty, mut fields: Vec<Operand>) -> LocalIdx {
+        let most = ebe_sema::scope::MAX_TUPLE;
+        if fields.len() > most
+            && let Ty::Adt(_, parts) = stored
+            && let Some(rest_ty) = parts.last()
+        {
+            let rest = fields.split_off(most - 1);
+            let inner = self.nested_captures(rest_ty, rest);
+            fields.push(Operand::Move(Place::local(inner)));
+        }
+        self.temp_op(Rvalue::Aggregate { ty: stored.clone(), variant: None, fields }, stored.clone())
+    }
+
     /// Build a closure value: its code, and the variables it captures moved to the heap.
     fn make_closure(&mut self, index: u32, captures: &[hir::LocalId], ty: &Ty, dest: &Place) {
         let Some(lang) = self.lang else {
@@ -502,10 +521,10 @@ impl<'a> Builder<'a> {
         let copy = |l: LocalIdx| Operand::Copy(Place::local(l));
         // the captured variables, as a tuple on the heap
         let captured_tys: Vec<Ty> = captures.iter().map(|l| self.hir.local(*l).ty.clone()).collect();
-        let tuple = self.env.core_type(&format!("Tuple{}", captures.len()));
+        let env_ref = &self.env;
+        let tuple = hir::captures_ty(&captured_tys, &|name| env_ref.core_type(name));
         let (env, release, stored) = match tuple {
-            Some(tuple) if !captures.is_empty() => {
-                let stored = Ty::Adt(tuple, captured_tys.clone());
+            Some(stored) => {
                 let mut fields = Vec::new();
                 for (local, cty) in captures.iter().zip(&captured_tys) {
                     let place = match (self.captured.get(local), self.map.get(local)) {
@@ -530,10 +549,7 @@ impl<'a> Builder<'a> {
                         fields.push(Operand::Copy(place));
                     }
                 }
-                let values = self.temp_op(
-                    Rvalue::Aggregate { ty: stored.clone(), variant: None, fields },
-                    stored.clone(),
-                );
+                let values = self.nested_captures(&stored, fields);
                 let env = self.raw_local(byte_ptr.clone());
                 self.call(
                     Callee::Fn(lang.closure_env, vec![stored.clone()]),
@@ -757,6 +773,57 @@ impl<'a> Builder<'a> {
                 let ops: Vec<Operand> = fields.iter().map(|f| self.operand(*f)).collect();
                 self.span = span;
                 self.assign(dest.clone(), Rvalue::Aggregate { ty, variant: *variant, fields: ops });
+            }
+            ExprKind::AdtUpdate { adt, fields, base, .. } => {
+                let (adt, fields, base) = (*adt, fields.clone(), *base);
+                // the fields that are named are made first, then the value the rest come from
+                let given: Vec<Option<Operand>> = fields.iter().map(|f| f.map(|f| self.operand(f))).collect();
+                let Some(def) = self.env.adt(adt) else { return };
+                let targs = match &ty {
+                    Ty::Adt(_, targs) => targs.clone(),
+                    _ => Vec::new(),
+                };
+                let ftys: Vec<Ty> = def.fields(None).iter().map(|f| f.ty.subst(&targs)).collect();
+                let (has_drop, name) = (def.drop_fn.is_some(), def.name.clone());
+                let (bty, bspan, base_is_place) = {
+                    let b = self.hir.expr(base);
+                    (b.ty.clone(), b.span, b.kind.is_place())
+                };
+                let mut src = self.place(base);
+                // Only fields that own something move; when every field taken is copy the
+                // base is read in place and stays usable, as with a field access.
+                let moving = !self.const_data.contains(&src.local)
+                    && ftys.iter().zip(&given).any(|(t, g)| g.is_none() && self.droppable(t));
+                if moving && has_drop {
+                    self.error(
+                        bspan,
+                        format!(
+                            "`..` cannot move fields out of `{name}` because it has a `drop` method; \
+                             name every field or take the others from a clone"
+                        ),
+                    );
+                } else if moving && base_is_place {
+                    let op = self.consume(src, &bty, bspan);
+                    let t = self.temp(&bty);
+                    self.assign(Place::local(t), Rvalue::Use(op));
+                    src = Place::local(t);
+                }
+                let ops: Vec<Operand> = given
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, g)| g.unwrap_or_else(|| Operand::Copy(Self::field_place(&src, None, i as u32))))
+                    .collect();
+                self.span = span;
+                self.assign(dest.clone(), Rvalue::Aggregate { ty, variant: None, fields: ops });
+                if moving && !has_drop && src.proj.is_empty() {
+                    // the fields that were named instead are what is left of the base
+                    for (i, fty) in ftys.iter().enumerate() {
+                        if fields[i].is_some() && self.droppable(fty) {
+                            self.emit_drop(Self::field_place(&src, None, i as u32));
+                        }
+                    }
+                    self.push(Stmt::Forget(src.local));
+                }
             }
             ExprKind::Array(elems) => {
                 let ops: Vec<Operand> = elems.iter().map(|f| self.operand(*f)).collect();
@@ -1496,13 +1563,33 @@ impl<'a> Builder<'a> {
         let konst = |c: Const| Rvalue::Use(Operand::Const(c));
         match builtin {
             Builtin::SizeOf => self.assign(dest.clone(), konst(Const::SizeOf(targ))),
+            Builtin::DebugAssertions => self.assign(dest.clone(), konst(Const::DebugAssertions)),
+            Builtin::DevelopmentBuild => self.assign(dest.clone(), konst(Const::DevelopmentBuild)),
             Builtin::AlignOf => self.assign(dest.clone(), konst(Const::AlignOf(targ))),
+            // known now for a concrete type, or once a generic function is compiled for one
+            Builtin::NeedsDrop if !targ.has_param() => {
+                let answer = crate::mono::needs_drop(&targ, self.env);
+                self.assign(dest.clone(), konst(Const::Bool(answer)));
+            }
+            Builtin::IsCopy if !targ.has_param() => {
+                let answer = self.env.is_copy(&targ);
+                self.assign(dest.clone(), konst(Const::Bool(answer)));
+            }
+            Builtin::TypeId | Builtin::TypeName if !targ.has_param() => {
+                let answer = crate::mono::type_const(builtin == Builtin::TypeId, &targ, self.env);
+                self.assign(dest.clone(), konst(answer));
+            }
+            Builtin::TypeId => self.assign(dest.clone(), konst(Const::TypeId(targ))),
+            Builtin::TypeName => self.assign(dest.clone(), konst(Const::TypeName(targ))),
+            Builtin::NeedsDrop => self.assign(dest.clone(), konst(Const::NeedsDrop(targ))),
+            Builtin::IsCopy => self.assign(dest.clone(), konst(Const::IsCopy(targ))),
             Builtin::TypeInfo => self.assign(dest.clone(), konst(Const::TypeInfo(targ))),
             Builtin::Null => self.assign(dest.clone(), konst(Const::Null(Ty::ptr(targ)))),
             Builtin::CallerLocation => {
                 let at = self.location();
                 self.assign(dest.clone(), Rvalue::Use(at));
             }
+            Builtin::FrameAddress => self.assign(dest.clone(), Rvalue::FrameAddress),
             Builtin::AppInfo(field) => {
                 let address = self.raw_local(Ty::ptr(field.ty()));
                 self.span = span;
@@ -1676,6 +1763,11 @@ impl<'a> Builder<'a> {
                 let values: Vec<Operand> = args.iter().map(|a| self.operand(*a)).collect();
                 self.span = span;
                 self.assign(dest.clone(), Rvalue::Int { op, ty: targ, args: values });
+            }
+            Builtin::Simd(op) => {
+                let values: Vec<Operand> = args.iter().map(|a| self.operand(*a)).collect();
+                self.span = span;
+                self.assign(dest.clone(), Rvalue::Simd { op, ty: targ, args: values });
             }
             Builtin::PtrIsNull => {
                 let pty = self.ety(args[0]);

@@ -1,0 +1,212 @@
+// Phase 2C tests: BlendSpace1D, BlendSpace2D, AnimGraph state machine transitions/oneshots/events,
+// and Timeline multi-channel property animation + event markers.
+
+use core::math3d::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
+use ebegine::anim::{AnimGraph, BlendSpace1D, BlendSpace2D, BoneAliasMap, BoneMask, Clip, Condition, Keys, Pose, Skeleton, Timeline, Track};
+use ebegine::kit::Ease;
+use gfx_core::Color;
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.02
+}
+
+fn make_const_clip(name: str, dur: f32, pos: Vec3) -> Clip {
+    let mut tr = Track::new(0, "root");
+    let times = [0.0f32, dur].as_slice().to_vec();
+    let v = Vec4::new(pos.x, pos.y, pos.z, 0.0);
+    let values = [v, v].as_slice().to_vec();
+    tr.translation = Keys::new(times, values, false);
+    let mut tracks: Vec<Track> = Vec::new();
+    tracks.push(tr);
+    Clip::new(name, dur, tracks)
+}
+
+fn make_test_skeleton_and_clips() -> (Skeleton, Vec<Clip>) {
+    let mut names: Vec<String> = Vec::new();
+    names.push(String::from("root"));
+    let skel = Skeleton::new(names, [-1].as_slice().to_vec(), [Transform::IDENTITY].as_slice().to_vec()).unwrap();
+
+    let mut clips: Vec<Clip> = Vec::new();
+    clips.push(make_const_clip("idle", 1.0, Vec3::new(0.0, 0.0, 0.0)));
+    clips.push(make_const_clip("walk", 1.0, Vec3::new(2.0, 0.0, 0.0)));
+    clips.push(make_const_clip("run", 0.5, Vec3::new(6.0, 0.0, 0.0)));
+    clips.push(make_const_clip("swing", 0.4, Vec3::new(0.0, 4.0, 0.0)));
+    (skel, clips)
+}
+
+#[test]
+fn blend_space_1d_and_2d_weights_sum_to_one() {
+    let mut bs1 = BlendSpace1D::new();
+    bs1.add(0.0, 0);
+    bs1.add(2.0, 1);
+    bs1.add(6.0, 2);
+
+    let mid = bs1.evaluate(1.0);
+    assert_eq(mid.len(), 2);
+    assert_eq(mid[0].0, 0);
+    assert(approx(mid[0].1, 0.5));
+    assert_eq(mid[1].0, 1);
+    assert(approx(mid[1].1, 0.5));
+
+    let mut bs2 = BlendSpace2D::new();
+    bs2.add(Vec2::new(0.0, 0.0), 0);
+    bs2.add(Vec2::new(1.0, 0.0), 1);
+    bs2.add(Vec2::new(0.0, 1.0), 2);
+
+    let exact = bs2.evaluate(Vec2::new(1.0, 0.0));
+    assert_eq(exact.len(), 1);
+    assert_eq(exact[0].0, 1);
+    assert(approx(exact[0].1, 1.0));
+
+    let blend = bs2.evaluate(Vec2::new(0.5, 0.5));
+    let mut sum = 0.0f32;
+    for (_, w) in blend.iter() {
+        sum += *w;
+    }
+    assert(approx(sum, 1.0));
+}
+
+#[test]
+fn anim_graph_transitions_blendspace_events_and_oneshot() {
+    let (skel, clips) = make_test_skeleton_and_clips();
+    let mut graph = AnimGraph::new(clips);
+
+    let mut loco = BlendSpace1D::new();
+    loco.add(0.0, 0);
+    loco.add(2.0, 1);
+    loco.add(6.0, 2);
+
+    let s_idle = graph.add_clip_state("idle", 0, true);
+    let s_loco = graph.add_blend1d_state("locomotion", loco, "speed", true);
+    let s_jump = graph.add_clip_state("jump", 3, false);
+
+    graph.add_event(s_loco, 0.25, "footstep", 7);
+
+    // idle -> locomotion when speed > 0.1
+    let mut c1: Vec<Condition> = Vec::new();
+    c1.push(Condition::FloatGt(String::from("speed"), 0.1));
+    graph.add_transition(Some(s_idle), s_loco, 0.2, c1);
+
+    // AnyState -> jump when "jump" trigger fires
+    let mut c2: Vec<Condition> = Vec::new();
+    c2.push(Condition::Triggered(String::from("jump")));
+    graph.add_transition(None, s_jump, 0.0, c2);
+
+    // jump -> idle on ExitTime >= 0.99
+    let mut c3: Vec<Condition> = Vec::new();
+    c3.push(Condition::ExitTime(0.99));
+    graph.add_transition(Some(s_jump), s_idle, 0.0, c3);
+
+    assert(graph.current_state_name() == "idle");
+    graph.set_float("speed", 4.0); // halfway between walk (2) and run (6) -> x = 4.0
+    let _ = graph.update(0.05);
+    assert(graph.current_state_name() == "locomotion");
+
+    // Finish crossfade + cross footstep event at 0.25s
+    let evs = graph.update(0.30);
+    assert_eq(evs.len(), 1);
+    assert(evs[0].name.as_str() == "footstep");
+    assert_eq(evs[0].tag, 7);
+
+    let mut pose = Pose::new(&skel);
+    let mut scratch = Pose::new(&skel);
+    graph.sample(&mut pose, &mut scratch);
+    assert(approx(pose.position(0).x, 4.0));
+
+    // Trigger jump -> instant switch -> completes after 0.45s -> exits back to idle
+    graph.trigger("jump");
+    let _ = graph.update(0.01);
+    assert(graph.current_state_name() == "jump");
+    let _ = graph.update(0.5);
+    assert(graph.current_state_name() == "idle");
+}
+
+#[test]
+fn timeline_samples_tracks_and_fires_events() {
+    let mut tl = Timeline::new(1.0, false);
+    tl.add_f32("alpha", 0.0, 0.0, Ease::Linear);
+    tl.add_f32("alpha", 1.0, 1.0, Ease::Linear);
+    tl.add_vec3("pos", 0.0, Vec3::ZERO, Ease::Linear);
+    tl.add_vec3("pos", 1.0, Vec3::new(10.0, 20.0, 0.0), Ease::Linear);
+    tl.add_quat("rot", 0.0, Quat::IDENTITY, Ease::Linear);
+    tl.add_quat("rot", 1.0, Quat::from_rotation_y(1.5707963), Ease::Linear);
+    tl.add_color("tint", 0.0, Color::rgba(0, 0, 0, 255), Ease::Linear);
+    tl.add_color("tint", 1.0, Color::rgba(200, 100, 50, 255), Ease::Linear);
+    tl.add_event(0.5, "halfway", 1);
+
+    let e1 = tl.update(0.4);
+    assert(e1.is_empty());
+    assert(approx(tl.f32("alpha").unwrap(), 0.4));
+
+    let e2 = tl.update(0.2);
+    assert_eq(e2.len(), 1);
+    assert(e2[0].name.as_str() == "halfway");
+    let p = tl.vec3("pos").unwrap();
+    assert(approx(p.x, 6.0) && approx(p.y, 12.0));
+    let c = tl.color("tint").unwrap();
+    assert(c.r >= 118 && c.r <= 122);
+
+    let _ = tl.update(0.5);
+    assert(tl.is_finished());
+}
+
+#[test]
+fn persistent_layer_crossfades_before_one_shots() {
+    let (skel, clips) = make_test_skeleton_and_clips();
+    let mut graph = AnimGraph::new(clips);
+    graph.add_clip_state("idle", 0, true);
+    let layer = graph.add_layer("aim", BoneMask::all(1), false);
+    assert_eq(graph.find_layer("aim"), Some(layer));
+    graph.set_layer_clip(layer, 1, true, 0.0);
+    graph.set_layer_clip(layer, 2, false, 1.0);
+    graph.set_layer_weight(layer, 0.5);
+    let mut pose = Pose::new(&skel);
+    let mut scratch = Pose::new(&skel);
+
+    let _ = graph.update(0.5);
+    graph.sample(&mut pose, &mut scratch);
+    assert(approx(pose.local(0).translation.x, 2.0));
+    let _ = graph.update(0.75);
+    graph.sample(&mut pose, &mut scratch);
+    assert(approx(pose.local(0).translation.x, 3.0));
+
+    graph.fire_oneshot(3, None, false, 0.0, 0.0);
+    let _ = graph.update(0.1);
+    graph.sample(&mut pose, &mut scratch);
+    assert(approx(pose.local(0).translation.y, 4.0));
+    let _ = graph.update(0.4);
+    graph.sample(&mut pose, &mut scratch);
+    assert(approx(pose.local(0).translation.x, 3.0));
+}
+
+#[test]
+fn humanoid_retarget_transfers_rest_deltas_and_scales_hips_travel() {
+    let names = [String::from("mixamorig:Hips"), String::from("mixamorig:RightHand")];
+    let turn = Quat::from_rotation_x(0.8);
+    let source_rest = [
+        Transform { translation: Vec3::Y, ..Transform::IDENTITY },
+        Transform { rotation: turn, ..Transform::IDENTITY },
+    ];
+    let source = Skeleton::new(names.as_slice().to_vec(), [-1, 0].as_slice().to_vec(), source_rest.as_slice().to_vec()).unwrap();
+    let names = [String::from("Pelvis"), String::from("DEF-hand.R")];
+    let target_rest = [Transform { translation: Vec3::Y * 2.0, ..Transform::IDENTITY }, Transform::IDENTITY];
+    let target = Skeleton::new(names.as_slice().to_vec(), [-1, 0].as_slice().to_vec(), target_rest.as_slice().to_vec()).unwrap();
+
+    let mut hips = Track::new(0, source.name(0));
+    hips.translation = Keys::new([0.0].as_slice().to_vec(), [Vec4::new(0.5, 1.0, 0.0, 0.0)].as_slice().to_vec(), false);
+    let mut hand = Track::new(1, source.name(1));
+    let delta = Quat::from_rotation_z(0.6);
+    let key = turn * delta;
+    hand.rotation = Keys::new([0.0].as_slice().to_vec(), [Vec4::new(key.x, key.y, key.z, key.w)].as_slice().to_vec(), false);
+    let mut tracks = Vec::new();
+    tracks.push(hips);
+    tracks.push(hand);
+    let clip = Clip::new("reach", 1.0, tracks).retarget_humanoid(&source, &target, &BoneAliasMap::humanoid());
+    let mut pose = Pose::new(&target);
+    pose.sample(&clip, 0.0, false);
+    assert(approx(pose.local(0).translation.x, 1.0));
+    assert(approx(pose.local(0).translation.y, 2.0));
+    assert(approx(pose.local(1).rotation.dot(delta).abs(), 1.0));
+    let socket = pose.socket_world(Mat4::from_translation(Vec3::Z), 1, Transform::IDENTITY);
+    assert(approx(socket.transform_point3(Vec3::ZERO).z, 1.0));
+}

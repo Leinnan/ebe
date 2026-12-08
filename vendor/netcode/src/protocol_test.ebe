@@ -1,0 +1,376 @@
+// Tests of connections over the loopback network: handshakes, reliable and unreliable
+// messages under loss and reordering, fragments, timeouts, a full server, and UDP.
+
+use core::net::SocketAddr;
+use core::time::{Duration, Instant};
+
+const TICK: f64 = 1.0 / 60.0;
+
+fn config() -> Config {
+    Config::named("netcode-tests/1")
+}
+
+/// A server and clients on one loopback network, stepped on a made-up clock.
+struct Sim {
+    net: LoopbackNet,
+    server: Server,
+    clients: Vec<Client>,
+    now: f64,
+    server_events: Vec<ServerEvent>,
+    client_events: Vec<Vec<ClientEvent>>,
+}
+
+impl Sim {
+    fn new(conditions: Conditions, cfg: Config, clients: usize) -> Sim {
+        let net = LoopbackNet::new(conditions, 42);
+        let server_end = net.endpoint();
+        let server_id = server_end.id();
+        let server = Server::new(Box::new(server_end), cfg);
+        let mut all = Vec::new();
+        let mut events = Vec::new();
+        for i in 0..clients {
+            let name = format("player{}", i);
+            all.push(Client::new(Box::new(net.endpoint()), server_id, cfg, name.as_str().bytes(), 0.0));
+            events.push(Vec::new());
+        }
+        Sim { net, server, clients: all, now: 0.0, server_events: Vec::new(), client_events: events }
+    }
+
+    fn step(&mut self) {
+        self.now += TICK;
+        self.server.update(self.now);
+        for e in self.server.events().into_iter() {
+            self.server_events.push(e);
+        }
+        for i in 0..self.clients.len() {
+            self.clients[i].update(self.now);
+            for e in self.clients[i].events().into_iter() {
+                self.client_events[i].push(e);
+            }
+        }
+        self.server.flush(self.now);
+        for c in self.clients.iter_mut() {
+            c.flush(self.now);
+        }
+    }
+
+    fn run(&mut self, seconds: f64) {
+        let end = self.now + seconds;
+        while self.now < end {
+            self.step();
+        }
+    }
+
+    fn server_messages(&self) -> Vec<(ClientId, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in self.server_events.iter() {
+            if let ServerEvent::Message(id, bytes) = e {
+                out.push((*id, bytes.clone()));
+            }
+        }
+        out
+    }
+
+    fn client_messages(&self, i: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for e in self.client_events[i].iter() {
+            if let ClientEvent::Message(bytes) = e {
+                out.push(bytes.clone());
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn clients_connect_and_exchange_messages() {
+    let mut sim = Sim::new(Conditions::delayed(0.03), config(), 2);
+    sim.run(0.5);
+    assert(sim.clients[0].is_connected() && sim.clients[1].is_connected());
+    assert_eq(sim.server.clients().len(), 2);
+    let mut names: Vec<String> = Vec::new();
+    for e in sim.server_events.iter() {
+        if let ServerEvent::Connected(_, data) = e {
+            names.push(String::from_utf8(data.as_slice()).unwrap());
+        }
+    }
+    names.sort();
+    assert_eq((names.len(), names[0].as_str(), names[1].as_str()), (2, "player0", "player1"));
+
+    sim.clients[0].send(Delivery::Reliable, "hello".bytes()).unwrap();
+    sim.clients[1].send(Delivery::Unreliable, "ping".bytes()).unwrap();
+    sim.server.broadcast(Delivery::Reliable, "welcome".bytes()).unwrap();
+    sim.run(0.3);
+    assert_eq(sim.server_messages().len(), 2);
+    for i in 0..2usize {
+        let got = sim.client_messages(i);
+        assert_eq(got.len(), 1);
+        assert(got[0].as_slice() == "welcome".bytes());
+    }
+
+    let stats = sim.clients[0].stats().unwrap();
+    // 30 ms each way, plus up to a tick on each side before a packet is read and answered
+    assert(stats.rtt > 0.055 && stats.rtt < 0.11);
+}
+
+fn message(i: u32) -> Vec<u8> {
+    // sizes from a few bytes to several fragments
+    let len = if i % 50 == 7 { 5000 + i as usize } else { 4 + (i as usize * 13) % 300 };
+    let mut bytes = Vec::with_capacity(len);
+    for k in 0..len {
+        bytes.push(((i as usize * 31 + k) % 251) as u8);
+    }
+    bytes
+}
+
+#[test]
+fn reliable_messages_arrive_once_and_in_order_through_loss() {
+    let bad = Conditions { latency: 0.05, jitter: 0.04, loss: 0.25, duplicate: 0.05 };
+    let mut sim = Sim::new(bad, config(), 1);
+    sim.run(2.0);
+    assert(sim.clients[0].is_connected());
+    let id = sim.server.clients()[0];
+    for i in 0..200u32 {
+        sim.clients[0].send(Delivery::Reliable, message(i).as_slice()).unwrap();
+        sim.server.send(id, Delivery::Reliable, message(1000 + i).as_slice()).unwrap();
+        if i % 10 == 0 {
+            sim.step();
+        }
+    }
+    sim.run(10.0);
+    let got = sim.server_messages();
+    assert_eq(got.len(), 200);
+    for i in 0..200usize {
+        assert(got[i].1 == message(i as u32));
+    }
+    let back = sim.client_messages(0);
+    assert_eq(back.len(), 200);
+    for i in 0..200usize {
+        assert(back[i] == message(1000 + i as u32));
+    }
+    let stats = sim.server.stats(id).unwrap();
+    assert(stats.resent > 0);
+    assert_eq(stats.unacked, 0);
+    assert(stats.loss > 0.1 && stats.loss < 0.45);
+}
+
+#[test]
+fn unreliable_messages_may_be_lost_but_never_doubled() {
+    let lossy = Conditions { latency: 0.02, jitter: 0.0, loss: 0.3, duplicate: 0.3 };
+    let mut sim = Sim::new(lossy, config(), 1);
+    sim.run(2.0);
+    for i in 0..300u32 {
+        let mut w = Writer::new();
+        w.write_u32(i);
+        sim.clients[0].send(Delivery::Unreliable, w.bytes()).unwrap();
+        sim.step();
+    }
+    sim.run(0.5);
+    let got = sim.server_messages();
+    let mut seen: Vec<u32> = Vec::new();
+    for m in got.iter() {
+        seen.push(Reader::new(m.1.as_slice()).read_u32().unwrap());
+    }
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq(unique.len(), seen.len());
+    assert(seen.len() > 150 && seen.len() < 260);
+}
+
+#[test]
+fn an_unreliable_message_must_fit_a_datagram() {
+    let mut sim = Sim::new(Conditions::PERFECT, config(), 1);
+    sim.run(0.2);
+    let big: Vec<u8> = Vec::with_capacity(2000);
+    let mut filled = big;
+    filled.resize(2000, 7u8);
+    match sim.clients[0].send(Delivery::Unreliable, filled.as_slice()) {
+        Err(SendError::TooLarge(2000, most)) => assert_eq(most, 1175),
+        _ => panic("expected TooLarge"),
+    }
+    assert_eq((sim.server.max_unreliable(), sim.clients[0].max_unreliable()), (1175, 1175));
+    sim.clients[0].send(Delivery::Reliable, filled.as_slice()).unwrap();
+    sim.run(0.2);
+    assert_eq(sim.server_messages()[0].1.len(), 2000);
+}
+
+#[test]
+fn a_full_server_turns_clients_away() {
+    let mut cfg = config();
+    cfg.max_clients = 1;
+    let mut sim = Sim::new(Conditions::delayed(0.01), cfg, 2);
+    sim.run(0.5);
+    let connected = sim.clients[0].is_connected() as u32 + sim.clients[1].is_connected() as u32;
+    assert_eq(connected, 1);
+    let mut full = 0;
+    for events in sim.client_events.iter() {
+        for e in events.iter() {
+            if let ClientEvent::Disconnected(DisconnectReason::ServerFull) = e {
+                full += 1;
+            }
+        }
+    }
+    assert_eq(full, 1);
+}
+
+#[test]
+fn silence_times_out_and_leaving_is_heard() {
+    let mut cfg = config();
+    cfg.timeout = 1.0;
+    let mut sim = Sim::new(Conditions::delayed(0.02), cfg, 2);
+    sim.run(0.5);
+    let ids = sim.server.clients();
+    assert_eq(ids.len(), 2);
+
+    // client 1 leaves politely
+    sim.clients[1].disconnect(sim.now);
+    sim.run(0.2);
+    // client 0 goes silent: the network drops everything
+    sim.net.set_conditions(Conditions { latency: 0.02, jitter: 0.0, loss: 1.0, duplicate: 0.0 });
+    sim.run(1.5);
+    let mut reasons: Vec<String> = Vec::new();
+    for e in sim.server_events.iter() {
+        if let ServerEvent::Disconnected(_, reason) = e {
+            reasons.push(format("{}", reason));
+        }
+    }
+    assert_eq((reasons.len(), reasons[0].as_str(), reasons[1].as_str()), (2, "closed by the other side", "timed out"));
+    match sim.clients[0].state() {
+        ClientState::Disconnected(DisconnectReason::TimedOut) => {}
+        _ => panic("client 0 should have timed out"),
+    }
+}
+
+#[test]
+fn another_protocol_never_connects() {
+    let net = LoopbackNet::new(Conditions::PERFECT, 1);
+    let server_end = net.endpoint();
+    let server_id = server_end.id();
+    let mut server = Server::new(Box::new(server_end), Config::named("game-a/1"));
+    let mut cfg = Config::named("game-a/2");
+    cfg.connect_timeout = 1.0;
+    let mut client = Client::new(Box::new(net.endpoint()), server_id, cfg, "x".bytes(), 0.0);
+    let mut now = 0.0;
+    while now < 1.5 {
+        now += TICK;
+        server.update(now);
+        client.update(now);
+        server.flush(now);
+        client.flush(now);
+    }
+    assert(server.events().is_empty());
+    match client.state() {
+        ClientState::Disconnected(DisconnectReason::ConnectTimedOut) => {}
+        _ => panic("expected ConnectTimedOut"),
+    }
+}
+
+#[test]
+fn a_server_kicks_and_shuts_down() {
+    let mut sim = Sim::new(Conditions::delayed(0.01), config(), 2);
+    sim.run(0.3);
+    let first = sim.server.clients()[0];
+    sim.server.disconnect(first, sim.now);
+    sim.run(0.1);
+    sim.server.shutdown(sim.now);
+    sim.run(0.1);
+    for c in sim.clients.iter() {
+        match c.state() {
+            ClientState::Disconnected(DisconnectReason::Closed) => {}
+            _ => panic("both clients should be closed by the server"),
+        }
+    }
+    assert(sim.server.clients().is_empty());
+}
+
+#[test]
+fn connections_work_over_udp() {
+    let server_udp = UdpTransport::bind("127.0.0.1", 0).unwrap();
+    let port = server_udp.port();
+    let mut server = Server::new(Box::new(server_udp), config());
+    let mut client_udp = UdpTransport::bind("127.0.0.1", 0).unwrap();
+    let to = client_udp.peer(SocketAddr::parse(format("127.0.0.1:{}", port).as_str()).unwrap());
+    let start = Instant::now();
+    let mut client = Client::new(Box::new(client_udp), to, config(), "udp".bytes(), 0.0);
+    let mut got: Vec<u8> = Vec::new();
+    let mut sent = false;
+    while start.elapsed().as_secs_f64() < 3.0 && got.is_empty() {
+        let now = start.elapsed().as_secs_f64();
+        server.update(now);
+        for e in server.events().into_iter() {
+            if let ServerEvent::Message(id, bytes) = e {
+                server.send(id, Delivery::Reliable, bytes.as_slice()).unwrap();
+            }
+        }
+        client.update(now);
+        for e in client.events().into_iter() {
+            if let ClientEvent::Message(bytes) = e {
+                got = bytes;
+            }
+        }
+        if client.is_connected() && !sent {
+            client.send(Delivery::Reliable, "echo me".bytes()).unwrap();
+            sent = true;
+        }
+        server.flush(now);
+        client.flush(now);
+        core::time::sleep(Duration::from_millis(2));
+    }
+    assert_eq(got, "echo me".bytes().to_vec());
+}
+
+#[test]
+fn a_keyed_server_takes_only_clients_with_its_key() {
+    let keyed = config().with_passphrase("open sesame");
+    assert(keyed.is_keyed());
+    assert(!config().with_passphrase("").is_keyed());
+    // the right key, over a lossy network
+    let mut sim = Sim::new(Conditions::poor(), keyed, 2);
+    sim.run(1.0);
+    assert(sim.clients[0].is_connected() && sim.clients[1].is_connected());
+    let mut names: Vec<String> = Vec::new();
+    for e in sim.server_events.iter() {
+        if let ServerEvent::Connected(_, data) = e {
+            names.push(String::from_utf8(data.as_slice()).unwrap());
+        }
+    }
+    assert_eq(names.len(), 2);
+
+    // a wrong key, and none at all, are refused
+    for other in [config().with_passphrase("guess"), config()] {
+        let net = LoopbackNet::new(Conditions::delayed(0.01), 1);
+        let server_end = net.endpoint();
+        let server_id = server_end.id();
+        let mut server = Server::new(Box::new(server_end), keyed);
+        let mut client = Client::new(Box::new(net.endpoint()), server_id, other, "x".bytes(), 0.0);
+        let mut now = 0.0;
+        let mut refused = false;
+        for _ in 0..60 {
+            now += TICK;
+            server.update(now);
+            assert(server.events().is_empty());
+            client.update(now);
+            for e in client.events().into_iter() {
+                if let ClientEvent::Disconnected(DisconnectReason::Unauthorized) = e {
+                    refused = true;
+                }
+            }
+            server.flush(now);
+            client.flush(now);
+        }
+        assert(refused);
+        assert(!client.is_connected());
+    }
+}
+
+#[test]
+fn a_silent_client_is_seen_to_be_silent() {
+    let mut sim = Sim::new(Conditions::PERFECT, config(), 1);
+    sim.run(0.5);
+    assert(sim.server.silent_for(1, sim.now).unwrap() < 0.2);
+    // the client stops sending
+    let now = sim.now + 3.0;
+    assert(sim.server.silent_for(1, now).unwrap() > 2.9);
+    assert(sim.server.silent_for(7, now).is_none());
+}

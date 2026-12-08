@@ -164,9 +164,9 @@ fn e() {}
 fn main() {}
 "#,
     );
-    assert_contains(&out, ":2: Error: expected `#[cfg(os = \"macos\")]`, `#[cfg(os = \"linux\")]`");
-    assert_contains(&out, ":5: Error: expected `#[cfg(os = \"macos\")]`, `#[cfg(os = \"linux\")]`");
-    assert_eq!(out.matches("Error").count(), 2, "{out}");
+    // `windows` and `unix` stand for `family = ".."`
+    assert_contains(&out, ":2: Error: unknown `os` `\"beos\"`; it is one of `\"macos\"`, `\"linux\"`, `\"windows\"`");
+    assert_eq!(out.matches("Error").count(), 1, "{out}");
 }
 
 #[test]
@@ -219,7 +219,7 @@ fn failed_buffered_writes_preserve_the_ledger_save() {
     let ws = common::Workspace::with_manifest(
         "[package]\nname = \"app\"\n[native]\nsources = [\"limit.c\"]\n",
         &[
-            ("src/ledger.ebe", include_str!("../../../examples/ledger/src/ledger.ebe")),
+            ("src/ledger.ebe", include_str!("../../../vendor/libui/examples/ledger/ledger.ebe")),
             (
                 "limit.c",
                 r#"

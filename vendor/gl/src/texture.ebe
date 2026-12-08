@@ -1,0 +1,447 @@
+//! Textures: 2D, cube maps, 2D arrays and 3D, with their formats, filters and wrapping.
+
+/// How a texture stores its texels.
+#[copy]
+#[reflect]
+pub enum Format {
+    /// Bytes, linear: data maps, normal maps, masks.
+    Rgba8,
+    /// Bytes in sRGB, read back in linear light: colour textures.
+    Srgba8,
+    /// Two byte channels.
+    Rg8,
+    /// One byte channel.
+    R8,
+    /// Half floats: light past white.
+    Rgba16F,
+    /// Two half floats.
+    Rg16F,
+    /// One half float.
+    R16F,
+    /// Floats.
+    Rgba32F,
+    /// One float.
+    R32F,
+    /// Packed small floats, no alpha: light past white at half the cost.
+    R11G11B10F,
+    /// Three floats sharing a five-bit exponent, no alpha: a tone-map LUT, an HDR image.
+    Rgb9e5,
+    /// Depth, 24 bits.
+    Depth24,
+    /// Depth, a float.
+    Depth32F,
+}
+
+impl Format {
+    /// GL's internal format.
+    pub fn internal(self) -> u32 {
+        match self {
+            Format::Rgba8 => RGBA8,
+            Format::Srgba8 => SRGB8_ALPHA8,
+            Format::Rg8 => RG8,
+            Format::R8 => R8,
+            Format::Rgba16F => RGBA16F,
+            Format::Rg16F => RG16F,
+            Format::R16F => R16F,
+            Format::Rgba32F => RGBA32F,
+            Format::R32F => R32F,
+            Format::R11G11B10F => R11F_G11F_B10F,
+            Format::Rgb9e5 => RGB9_E5,
+            Format::Depth24 => DEPTH_COMPONENT24,
+            Format::Depth32F => DEPTH_COMPONENT32F,
+        }
+    }
+
+    /// The pixel format and type data for it is given in.
+    pub fn transfer(self) -> (u32, u32) {
+        match self {
+            Format::Rgba8 => (RGBA, UNSIGNED_BYTE),
+            Format::Srgba8 => (RGBA, UNSIGNED_BYTE),
+            Format::Rg8 => (RG, UNSIGNED_BYTE),
+            Format::R8 => (RED, UNSIGNED_BYTE),
+            Format::Rgba16F => (RGBA, HALF_FLOAT),
+            Format::Rg16F => (RG, HALF_FLOAT),
+            Format::R16F => (RED, HALF_FLOAT),
+            Format::Rgba32F => (RGBA, FLOAT),
+            Format::R32F => (RED, FLOAT),
+            Format::R11G11B10F => (RGB, HALF_FLOAT),
+            Format::Rgb9e5 => (RGB, UNSIGNED_INT_5_9_9_9_REV),
+            Format::Depth24 => (DEPTH_COMPONENT, UNSIGNED_INT),
+            Format::Depth32F => (DEPTH_COMPONENT, FLOAT),
+        }
+    }
+
+    /// Bytes a texel takes in the data given to [Texture::new_2d].
+    pub fn bytes_per_texel(self) -> usize {
+        match self {
+            Format::Rgba8 => 4,
+            Format::Srgba8 => 4,
+            Format::Rg8 => 2,
+            Format::R8 => 1,
+            Format::Rgba16F => 8,
+            Format::Rg16F => 4,
+            Format::R16F => 2,
+            Format::Rgba32F => 16,
+            Format::R32F => 4,
+            Format::R11G11B10F => 6,
+            Format::Rgb9e5 => 4,
+            Format::Depth24 => 4,
+            Format::Depth32F => 4,
+        }
+    }
+
+    /// Whether it holds depth.
+    pub fn is_depth(self) -> bool {
+        match self {
+            Format::Depth24 => true,
+            Format::Depth32F => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it holds floats.
+    pub fn is_float(self) -> bool {
+        match self {
+            Format::Rgba16F => true,
+            Format::Rg16F => true,
+            Format::R16F => true,
+            Format::Rgba32F => true,
+            Format::R32F => true,
+            Format::R11G11B10F => true,
+            Format::Rgb9e5 => true,
+            Format::Depth32F => true,
+            _ => false,
+        }
+    }
+}
+
+/// How a texture is sampled between and across its texels.
+#[copy]
+#[reflect]
+pub enum Filter {
+    /// The nearest texel.
+    Nearest,
+    /// Blended between the four nearest; the largest mip level only.
+    Linear,
+    /// Blended within and between mip levels.
+    Trilinear,
+    /// Trilinear, and sharper at grazing angles, with this many samples (2 to 16) where the
+    /// GPU can.
+    Anisotropic(u32),
+}
+
+/// What a texture is outside 0 to 1.
+#[copy]
+#[reflect]
+pub enum Wrap {
+    /// Repeats.
+    Repeat,
+    /// Repeats mirrored.
+    Mirror,
+    /// The edge texel.
+    Clamp,
+}
+
+/// A texture on the GPU. A plain handle, as raylib's: copies refer to the same texture, and
+/// [Texture::unload] frees it.
+#[copy]
+#[reflect]
+pub struct Texture {
+    /// GL's name of it; 0 for none.
+    pub id: u32,
+    /// Texels across.
+    pub width: i32,
+    /// Texels down.
+    pub height: i32,
+    /// Layers of a 2D array, texels deep of a 3D texture, 1 otherwise.
+    pub depth: i32,
+    /// Mip levels.
+    pub mipmaps: i32,
+    /// How it stores its texels.
+    pub format: Format,
+    /// [TEXTURE_2D], [TEXTURE_CUBE_MAP], [TEXTURE_2D_ARRAY] or [TEXTURE_3D].
+    pub target: u32,
+}
+
+impl Texture {
+    /// No texture.
+    pub fn none() -> Texture {
+        Texture { id: 0, width: 0, height: 0, depth: 0, mipmaps: 0, format: Format::Rgba8, target: TEXTURE_2D }
+    }
+
+    /// Wraps a 2D texture GL already has (one raylib made, say), without owning it more than
+    /// any copy does.
+    pub fn from_raw_2d(id: u32, width: i32, height: i32, mipmaps: i32, format: Format) -> Texture {
+        Texture { id, width, height, depth: 1, mipmaps, format, target: TEXTURE_2D }
+    }
+
+    /// Whether it is no texture.
+    pub fn is_none(self) -> bool {
+        self.id == 0
+    }
+
+    /// A 2D texture of `width` by `height` texels in `format`, from `data` (rows bottom to top
+    /// as GL reads them, tightly packed) or empty for `None`. With `mipmaps` the levels are
+    /// made from the data and it is filtered trilinear; otherwise linear. Wraps by clamping.
+    pub fn new_2d(width: i32, height: i32, format: Format, data: Option<[u8]>, mipmaps: bool) -> Texture {
+        let id = gen();
+        let (pf, ty) = format.transfer();
+        unchecked {
+            glBindTexture(TEXTURE_2D, id);
+            glPixelStorei(UNPACK_ALIGNMENT, 1);
+            let ptr = match data {
+                Some(d) => d.ptr(),
+                None => null::<u8>(),
+            };
+            glTexImage2D(TEXTURE_2D, 0, format.internal() as i32, width, height, 0, pf, ty, ptr);
+        }
+        let levels = if mipmaps { mip_count(width, height) } else { 1 };
+        let t = Texture { id, width, height, depth: 1, mipmaps: levels, format, target: TEXTURE_2D };
+        if mipmaps && data.is_some() {
+            unchecked { glGenerateMipmap(TEXTURE_2D) };
+        }
+        t.apply_filter(if mipmaps { Filter::Trilinear } else { Filter::Linear });
+        t.apply_wrap(Wrap::Clamp);
+        unchecked { glBindTexture(TEXTURE_2D, 0) };
+        t
+    }
+
+    /// A 2D texture from mip levels given one by one, largest first, each half the size of the
+    /// one before (at least 1).
+    pub fn new_2d_levels(width: i32, height: i32, format: Format, levels: [[u8]]) -> Texture {
+        let id = gen();
+        let (pf, ty) = format.transfer();
+        let (mut w, mut h) = (width, height);
+        unchecked {
+            glBindTexture(TEXTURE_2D, id);
+            glPixelStorei(UNPACK_ALIGNMENT, 1);
+            for i in 0..levels.len() {
+                glTexImage2D(TEXTURE_2D, i as i32, format.internal() as i32, w, h, 0, pf, ty, levels[i].ptr());
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+            }
+            glTexParameteri(TEXTURE_2D, TEXTURE_MAX_LEVEL, (levels.len() as i32 - 1).max(0));
+        }
+        let t = Texture { id, width, height, depth: 1, mipmaps: levels.len() as i32, format, target: TEXTURE_2D };
+        t.apply_filter(if levels.len() > 1 { Filter::Trilinear } else { Filter::Linear });
+        t.apply_wrap(Wrap::Repeat);
+        unchecked { glBindTexture(TEXTURE_2D, 0) };
+        t
+    }
+
+    /// A cube map of `size` texels a side with `levels` mip levels; `faces(level, face)` gives
+    /// each face's data (+X, -X, +Y, -Y, +Z, -Z), or `None` to leave it empty.
+    pub fn new_cube(size: i32, format: Format, levels: i32, faces: |i32, i32| -> Option<Vec<u8>>) -> Texture {
+        let id = gen();
+        let (pf, ty) = format.transfer();
+        unchecked {
+            glBindTexture(TEXTURE_CUBE_MAP, id);
+            glPixelStorei(UNPACK_ALIGNMENT, 1);
+        }
+        let mut s = size;
+        for level in 0..levels.max(1) {
+            for face in 0..6 {
+                let data = faces(level, face);
+                unchecked {
+                    let ptr = match &data {
+                        Some(d) => d.as_ptr(),
+                        None => null::<u8>(),
+                    };
+                    glTexImage2D(TEXTURE_CUBE_MAP_POSITIVE_X + face as u32, level, format.internal() as i32, s, s, 0, pf, ty, ptr);
+                }
+            }
+            s = (s / 2).max(1);
+        }
+        unchecked { glTexParameteri(TEXTURE_CUBE_MAP, TEXTURE_MAX_LEVEL, levels.max(1) - 1) };
+        let t = Texture { id, width: size, height: size, depth: 1, mipmaps: levels.max(1), format, target: TEXTURE_CUBE_MAP };
+        t.apply_filter(if levels > 1 { Filter::Trilinear } else { Filter::Linear });
+        t.apply_wrap(Wrap::Clamp);
+        unchecked { glBindTexture(TEXTURE_CUBE_MAP, 0) };
+        t
+    }
+
+    /// A 3D texture (`array` false) or 2D array (`array` true) of `width` by `height` by
+    /// `depth`, from `data` or empty. Linear, clamped.
+    pub fn new_3d(width: i32, height: i32, depth: i32, format: Format, data: Option<[u8]>, array: bool) -> Texture {
+        let id = gen();
+        let target = if array { TEXTURE_2D_ARRAY } else { TEXTURE_3D };
+        let (pf, ty) = format.transfer();
+        unchecked {
+            glBindTexture(target, id);
+            glPixelStorei(UNPACK_ALIGNMENT, 1);
+            let ptr = match data {
+                Some(d) => d.ptr(),
+                None => null::<u8>(),
+            };
+            glTexImage3D(target, 0, format.internal() as i32, width, height, depth, 0, pf, ty, ptr);
+        }
+        let t = Texture { id, width, height, depth, mipmaps: 1, format, target };
+        t.apply_filter(Filter::Linear);
+        t.apply_wrap(Wrap::Clamp);
+        unchecked { glBindTexture(target, 0) };
+        t
+    }
+
+    /// A 1x1 white texture, for samplers that need something bound.
+    pub fn white() -> Texture {
+        let px: [u8; 4] = [255, 255, 255, 255];
+        let t = Texture::new_2d(1, 1, Format::Rgba8, Some(px.as_slice()), false);
+        t.set_wrap(Wrap::Repeat);
+        t
+    }
+
+    /// A 1x1 cube map of black, for cube samplers that need something bound.
+    pub fn black_cube() -> Texture {
+        Texture::new_cube(1, Format::Rgba8, 1, |_l: i32, _f: i32| -> Option<Vec<u8>> {
+            let mut v: Vec<u8> = Vec::new();
+            v.push(0);
+            v.push(0);
+            v.push(0);
+            v.push(255);
+            Some(v)
+        })
+    }
+
+    /// Replaces the texels of the rectangle at `x`, `y` of `width` by `height` of level 0 with
+    /// `data`, in the texture's format.
+    pub fn update(self, x: i32, y: i32, width: i32, height: i32, data: [u8]) {
+        let (pf, ty) = self.format.transfer();
+        unchecked {
+            glBindTexture(TEXTURE_2D, self.id);
+            glPixelStorei(UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(TEXTURE_2D, 0, x, y, width, height, pf, ty, data.ptr());
+            glBindTexture(TEXTURE_2D, 0);
+        }
+    }
+
+    /// Replaces layer `layer` of a 2D array (or slice of a 3D texture) with `data`.
+    pub fn update_layer(self, layer: i32, data: [u8]) {
+        let (pf, ty) = self.format.transfer();
+        unchecked {
+            glBindTexture(self.target, self.id);
+            glPixelStorei(UNPACK_ALIGNMENT, 1);
+            glTexSubImage3D(self.target, 0, 0, 0, layer, self.width, self.height, 1, pf, ty, data.ptr());
+            glBindTexture(self.target, 0);
+        }
+    }
+
+    /// Makes the mip levels from level 0 and returns the texture with their count.
+    pub fn generate_mipmaps(self) -> Texture {
+        unchecked {
+            glBindTexture(self.target, self.id);
+            glGenerateMipmap(self.target);
+            glBindTexture(self.target, 0);
+        }
+        Texture { mipmaps: mip_count(self.width, self.height), ..self }
+    }
+
+    /// Sets how it is sampled. Trilinear and anisotropic need mip levels.
+    pub fn set_filter(self, filter: Filter) {
+        unchecked { glBindTexture(self.target, self.id) };
+        self.apply_filter(filter);
+        unchecked { glBindTexture(self.target, 0) };
+    }
+
+    /// Sets what it is outside 0 to 1, in every direction.
+    pub fn set_wrap(self, wrap: Wrap) {
+        unchecked { glBindTexture(self.target, self.id) };
+        self.apply_wrap(wrap);
+        unchecked { glBindTexture(self.target, 0) };
+    }
+
+    /// Makes a depth texture compare against the depth it is looked up with, for a
+    /// `sampler2DShadow`, or read as plain depth again.
+    pub fn set_compare(self, on: bool) {
+        unchecked {
+            glBindTexture(self.target, self.id);
+            glTexParameteri(self.target, TEXTURE_COMPARE_MODE, if on { COMPARE_REF_TO_TEXTURE as i32 } else { NONE as i32 });
+            glTexParameteri(self.target, TEXTURE_COMPARE_FUNC, LEQUAL as i32);
+            glBindTexture(self.target, 0);
+        }
+    }
+
+    /// Binds it to texture unit `unit` (0 for none bound there of its target).
+    pub fn bind(self, unit: u32) {
+        unchecked {
+            glActiveTexture(TEXTURE0 + unit);
+            glBindTexture(self.target, self.id);
+        }
+    }
+
+    /// Unbinds `target` from unit `unit`.
+    pub fn unbind(unit: u32, target: u32) {
+        unchecked {
+            glActiveTexture(TEXTURE0 + unit);
+            glBindTexture(target, 0);
+        }
+    }
+
+    /// Frees it.
+    pub fn unload(self) {
+        if self.id != 0 {
+            let id = self.id;
+            unchecked { glDeleteTextures(1, &id as *u32) };
+        }
+    }
+
+    fn apply_filter(self, filter: Filter) {
+        let mipmapped = self.mipmaps > 1;
+        let (min, mag) = match filter {
+            Filter::Nearest => (if mipmapped { NEAREST_MIPMAP_NEAREST } else { NEAREST }, NEAREST),
+            Filter::Linear => (LINEAR, LINEAR),
+            _ => (if mipmapped { LINEAR_MIPMAP_LINEAR } else { LINEAR }, LINEAR),
+        };
+        unchecked {
+            glTexParameteri(self.target, TEXTURE_MIN_FILTER, min as i32);
+            glTexParameteri(self.target, TEXTURE_MAG_FILTER, mag as i32);
+        }
+        if let Filter::Anisotropic(n) = filter {
+            let max = max_anisotropy();
+            if max > 1.0 {
+                unchecked { glTexParameterf(self.target, TEXTURE_MAX_ANISOTROPY, (n as f32).clamp(1.0, max)) };
+            }
+        }
+    }
+
+    fn apply_wrap(self, wrap: Wrap) {
+        let w = match wrap {
+            Wrap::Repeat => REPEAT,
+            Wrap::Mirror => MIRRORED_REPEAT,
+            Wrap::Clamp => CLAMP_TO_EDGE,
+        } as i32;
+        unchecked {
+            glTexParameteri(self.target, TEXTURE_WRAP_S, w);
+            glTexParameteri(self.target, TEXTURE_WRAP_T, w);
+            if self.target != TEXTURE_2D {
+                glTexParameteri(self.target, TEXTURE_WRAP_R, w);
+            }
+        }
+    }
+}
+
+/// How many mip levels a texture of `width` by `height` has, down to 1x1.
+pub fn mip_count(width: i32, height: i32) -> i32 {
+    let mut n = 1;
+    let mut s = width.max(height);
+    while s > 1 {
+        s /= 2;
+        n += 1;
+    }
+    n
+}
+
+/// The most samples anisotropic filtering takes here; 1 when the GPU has none.
+pub fn max_anisotropy() -> f32 {
+    let mut v = 0.0f32;
+    unchecked {
+        glGetFloatv(MAX_TEXTURE_MAX_ANISOTROPY, &mut v as *f32);
+        glGetError();
+    }
+    v.max(1.0)
+}
+
+fn gen() -> u32 {
+    let mut id = 0u32;
+    unchecked { glGenTextures(1, &mut id as *u32) };
+    id
+}

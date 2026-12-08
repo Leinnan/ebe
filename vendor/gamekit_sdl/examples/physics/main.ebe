@@ -1,0 +1,204 @@
+//! Crates and balls fall onto the ground, stepped by Box3D and drawn on SDL3 and OpenGL:
+//! gamekit_sdl opens the window and reads the keys, engine3d_sdl lights the meshes with the
+//! sun's shadows, box3d_canvas draws what Box3D's debug drawing sees, and imgui_sdl3_gl puts a
+//! small window over it all, in the same GL context. Tab shows the debug drawing, the arrow
+//! keys turn the camera, Space or the button drops another ball, Escape quits.
+//!
+//! `physics-sdl --frames N` quits after N frames, dropping a ball on the 30th.
+
+use box3d::{Body, BodyDef, DrawOptions, ShapeDef, Sphere, Vec3, World, WorldDef};
+use box3d_canvas::CanvasDraw;
+use canvas;
+use core::math3d;
+use core::math3d::Mat4;
+use core::process::ExitCode;
+use engine3d_sdl;
+use engine3d_sdl::{Camera, GpuMesh, MeshBuilder, PbrMaterial, Renderer, Viewport};
+use gamekit_sdl;
+use gfx_core::{Color, Rect};
+use gl;
+use imgui;
+use imgui::vec2;
+use imgui_sdl3_gl;
+use sdl3;
+
+const BALL_RADIUS: f32 = 0.4;
+
+/// A body and which mesh and material draw it.
+struct Thing {
+    body: Body,
+    ball: bool,
+    material: usize,
+}
+
+/// The ground and a stack of crates.
+fn build(world: &World) -> Vec<Thing> {
+    let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+    ground.add_box(&ShapeDef::new(), Vec3::new(15.0, 0.5, 15.0));
+    let mut things = Vec::new();
+    for row in 0..5 {
+        for i in 0..(5 - row) {
+            let x = (i as f32 - (5 - row) as f32 * 0.5 + 0.5) * 1.05;
+            let body = world.create_body(&BodyDef::dynamic(Vec3::new(x, 0.5 + row as f32 * 1.01, 0.0)));
+            body.add_box(&ShapeDef::new(), Vec3::splat(0.5));
+            things.push(Thing { body, ball: false, material: 1 });
+        }
+    }
+    things
+}
+
+/// A ball dropped from above the stack, a little to one side each time.
+fn drop_ball(world: &World, things: &mut Vec<Thing>) {
+    let x = (things.len() % 7) as f32 * 0.3 - 0.9;
+    let body = world.create_body(&BodyDef::dynamic(Vec3::new(x, 9.0, 0.2)));
+    let mut bouncy = ShapeDef::new();
+    bouncy.material.restitution = 0.5;
+    bouncy.density = 4000.0;
+    body.add_sphere(&bouncy, Sphere::new(Vec3::zero(), BALL_RADIUS));
+    things.push(Thing { body, ball: true, material: 2 });
+}
+
+// ImGui reads SDL's events before the game does.
+fn on_event(event: *sdl3::sys::SDL_Event) {
+    imgui_sdl3_gl::process_event(event);
+}
+
+fn run(frames: Option<u32>) -> Result<(), String> {
+    gamekit_sdl::open_window("Physics on SDL3", 1100, 680, gamekit_sdl::WindowOptions::default())?;
+    gamekit_sdl::set_target_fps(60);
+    imgui_sdl3_gl::setup(gamekit_sdl::sdl_window().unwrap(), gamekit_sdl::gl_context().unwrap(), true)?;
+    imgui::io().set_ini_filename(None);
+    gamekit_sdl::set_event_hook(Some(on_event));
+    // canvas's batch is drawn before the renderer draws, and every camera starts canvas's
+    // 3D with its own matrices, so the debug drawing lands inside the scene.
+    engine3d_sdl::set_flush(Some(canvas::flush));
+    engine3d_sdl::set_camera_hooks(Some(canvas::begin_3d), Some(canvas::end_3d));
+
+    let mut renderer = Renderer::new()?;
+    // a low sun, so the crates' shadows show
+    renderer.sun.direction = math3d::Vec3::new(-0.6, -0.6, -0.5).normalize();
+    let mut ground_mesh = MeshBuilder::new();
+    ground_mesh.cuboid(math3d::Vec3::new(0.0, -0.5, 0.0), math3d::Vec3::new(30.0, 1.0, 30.0));
+    let mut crate_mesh = MeshBuilder::new();
+    crate_mesh.cuboid(math3d::Vec3::ZERO, math3d::Vec3::ONE);
+    let mut ball_mesh = MeshBuilder::new();
+    ball_mesh.sphere(math3d::Vec3::ZERO, BALL_RADIUS, 16, 24);
+    let mut meshes: Vec<GpuMesh> = Vec::new();
+    meshes.push(ground_mesh.build());
+    meshes.push(crate_mesh.build());
+    meshes.push(ball_mesh.build());
+    let materials = [PbrMaterial::new(Color::rgb(90, 120, 90)).with_metal(0.0, 0.9), PbrMaterial::new(Color::rgb(200, 150, 90)).with_metal(0.0, 0.7), PbrMaterial::new(Color::rgb(220, 70, 60)).with_metal(0.3, 0.3)];
+
+    let world = World::new(&WorldDef::new()).map_err(|e| format("{}", e))?;
+    let mut things = build(&world);
+    let mut debug = false;
+    let mut turn = 0.6f32;
+    let mut frame = 0u32;
+    while !gamekit_sdl::window_should_close() {
+        let dt = gamekit_sdl::frame_tick();
+        let (w, h) = (gamekit_sdl::render_width().max(1), gamekit_sdl::render_height().max(1));
+        engine3d_sdl::set_screen(w, h);
+        canvas::set_screen(w, h, gamekit_sdl::screen_width().max(1) as f32, gamekit_sdl::screen_height().max(1) as f32);
+
+        // the keys are the game's unless an ImGui window has them
+        if !imgui::io().want_capture_keyboard() {
+            if gamekit_sdl::is_key_pressed(gamekit_sdl::KEY_ESCAPE) {
+                gamekit_sdl::request_close();
+            }
+            if gamekit_sdl::is_key_pressed(gamekit_sdl::KEY_TAB) {
+                debug = !debug;
+            }
+            if gamekit_sdl::is_key_pressed(gamekit_sdl::KEY_SPACE) {
+                drop_ball(&world, &mut things);
+            }
+            if gamekit_sdl::is_key_down(gamekit_sdl::KEY_LEFT) {
+                turn -= dt;
+            }
+            if gamekit_sdl::is_key_down(gamekit_sdl::KEY_RIGHT) {
+                turn += dt;
+            }
+        }
+        if frame == 30 && frames.is_some() {
+            drop_ball(&world, &mut things);
+        }
+        world.step(1.0 / 60.0, 4);
+
+        // The sun's shadows first, then the sky and the meshes as the camera sees them.
+        let eye = math3d::Vec3::new(turn.sin() * 14.0, 7.0, turn.cos() * 14.0);
+        let camera = Camera::perspective(0.8).looking_at(eye, math3d::Vec3::new(0.0, 2.0, 0.0), math3d::Vec3::Y);
+        let viewport = Viewport::full();
+        let mut placed: Vec<(usize, usize, Mat4)> = Vec::new();
+        placed.push((0, 0, Mat4::IDENTITY));
+        for thing in things.iter() {
+            let mesh = if thing.ball { 2 } else { 1 };
+            placed.push((mesh, thing.material, thing.body.transform().to_math3d().to_matrix()));
+        }
+        renderer.prepare(camera, viewport.aspect());
+        for c in 0..renderer.shadow_cascades() {
+            renderer.begin_shadow(c);
+            for (mesh, material, at) in placed.iter() {
+                renderer.draw_shadow(&meshes[*mesh], &materials[*material], *at);
+            }
+            renderer.end_shadow();
+        }
+        gl::clear(0.0, 0.0, 0.0, 1.0);
+        camera.begin(viewport);
+        renderer.draw_sky(camera);
+        for (mesh, material, at) in placed.iter() {
+            renderer.draw(&meshes[*mesh], &materials[*material], *at);
+        }
+        let size = canvas::screen_size();
+        let mut draw = CanvasDraw::new(eye, canvas::view_projection(), Rect::new(0.0, 0.0, size.x, size.y));
+        if debug {
+            let mut options = DrawOptions::new();
+            options.contacts = true;
+            world.draw(&mut draw, &options);
+        }
+        Camera::end();
+        draw.draw_labels();
+        canvas::flush();
+
+        imgui_sdl3_gl::begin();
+        imgui::set_next_window_pos(vec2(12.0, 12.0), imgui::COND_FIRST_USE_EVER);
+        imgui::begin("Physics");
+        imgui::text(format("{:.2} ms a frame", dt * 1000.0).as_str());
+        imgui::text(format("{} bodies, {} awake", things.len(), world.awake_body_count()).as_str());
+        if imgui::button("Drop a ball") {
+            drop_ball(&world, &mut things);
+        }
+        imgui::checkbox("Debug drawing (Tab)", &mut debug);
+        imgui::end();
+        imgui_sdl3_gl::end();
+        gamekit_sdl::end_frame();
+
+        frame += 1;
+        if let Some(n) = frames {
+            if frame >= n {
+                println("{} frames, {} bodies, {} awake", frame, things.len(), world.awake_body_count());
+                break;
+            }
+        }
+    }
+    world.destroy();
+    while let Some(mesh) = meshes.pop() {
+        mesh.unload();
+    }
+    renderer.unload();
+    imgui_sdl3_gl::shutdown();
+    gamekit_sdl::close_window();
+    Ok(())
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    let mut frames: Option<u32> = None;
+    if args.len() == 3 && args[1].as_str() == "--frames" {
+        frames = args[2].as_str().parse_uint().ok().map(|n| n as u32);
+    }
+    match run(frames) {
+        Ok(_) => ExitCode::success(),
+        Err(message) => {
+            eprintln("physics-sdl: {}", message);
+            ExitCode::failure()
+        }
+    }
+}

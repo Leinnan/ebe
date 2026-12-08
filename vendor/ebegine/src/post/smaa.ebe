@@ -1,0 +1,372 @@
+//! Edges smoothed by their shapes ([Smaa]): the anti-aliasing for a picture whose frames
+//! are not joined.
+//!
+//! A picture drawn with one sample a texel has stairs along its edges. Where the frames
+//! are joined ([Taa]) they go; where they are not, the stairs can be read off the picture
+//! itself: an edge runs along a row of texels and steps up or down at its ends, and from
+//! how long the run is and which ways it steps, the line it stands for is known, and so
+//! how much of each texel on either side of it lies on the other side of the line. Each
+//! texel then takes that much of the colour across the edge.
+//!
+//! [Smaa::apply] does it in three passes, after Jimenez, Echevarria, Sousa and Gutierrez
+//! (SMAA, 2012): where the edges are (`smaa edges`), how far each runs and how much of
+//! each texel beside it is across its line (`smaa weights`), and each texel mixed with the
+//! ones across its edges by that much (`smaa`). How much is worked out from the run in the
+//! shader, where SMAA reads it from tables made ahead of time. It works on the finished
+//! picture, on every tier.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::gpu::Format;
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let settings = PostSettings::film();
+//! # let time = frame.time as f32;
+//! # let light = graph.color(app.gpu(), "light", frame.width(), frame.height(), Format::Rgba16Float);
+//! let mut smaa = Smaa::new(app.gpu(), &mut library)?;
+//! // the picture made into a target of its own, then smoothed onto the screen
+//! let picture = graph.color(app.gpu(), "picture", frame.width(), frame.height(), Format::Rgba8);
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &light, picture.view(), &settings, time);
+//! smaa.apply(app.gpu(), frame.encoder(), &mut graph, &picture, frame.view());
+//! ```
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Texture, TextureView, VertexLayout};
+use ebegine::render::{Error, FrameGraph};
+use ebegine::shader::Library;
+use core::Map;
+
+// how many numbers the shader's Smaa is
+const SMAA_NUMBERS: usize = 8;
+
+// the bind groups of the three passes and the textures they were made of
+struct SmaaGroups {
+    ids: [u64; 3],
+    edges: BindGroup,
+    weights: BindGroup,
+    blend: BindGroup,
+}
+
+/// Smooths the edges of a finished picture by their shapes. The pictures it works in are
+/// kept in the [FrameGraph] it is given (`smaa edges`, `smaa weights`).
+pub struct Smaa {
+    layout: BindLayout,
+    edges: Pipeline,
+    weights: Pipeline,
+    shader: gpu::Shader,
+    // the last pass's pipelines, by the format they draw into
+    blends: Map<u64, Pipeline>,
+    values: Buffer,
+    groups: Vec<SmaaGroups>,
+    errors: Vec<String>,
+}
+
+fn smaa_pipeline(gpu: &Gpu, shader: &gpu::Shader, layout: &BindLayout, label: str, entry: str, format: Format) -> Result<Pipeline, gpu::Error> {
+    let no_buffers: Vec<VertexLayout> = Vec::new();
+    gpu.pipeline(&PipelineDesc {
+        label,
+        vertex_entry: "vs_smaa",
+        fragment_entry: entry,
+        cull: Cull::None,
+        ..PipelineDesc::new(shader, [layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(format)].as_slice())
+    })
+}
+
+impl Smaa {
+    /// What smooths, whose shader is put together in `library`, which gets the module
+    /// `post_smaa`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Smaa, Error> {
+        let layout = gpu.bind_layout(
+            "smaa",
+            [
+                LayoutEntry::uniform(0, gpu::FRAGMENT),
+                LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(3, gpu::FRAGMENT, Sample::Float),
+            ]
+                .as_slice(),
+        );
+        if !library.has("post_smaa") {
+            library.add("post_smaa", SMAA_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "post_smaa", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let edges = match smaa_pipeline(gpu, &shader, &layout, "smaa edges", "fs_smaa_edges", Format::Rgba8) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        let weights = match smaa_pipeline(gpu, &shader, &layout, "smaa weights", "fs_smaa_weights", Format::Rgba8) {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        Ok(Smaa { layout, edges, weights, shader, blends: Map::new(), values: gpu.buffer("smaa", BufferKind::Uniform, SMAA_NUMBERS as u64 * 4), groups: Vec::new(), errors: Vec::new() })
+    }
+
+    /// Smooths the edges of `picture`, a finished picture of display colours (what
+    /// [Post::apply] made into a target of bytes that does not encode them), into `into`,
+    /// in three passes on `encoder` (`smaa edges`, `smaa weights`, `smaa`). `into` is
+    /// covered whole and may be the screen, of the same size. Once a frame.
+    pub fn apply(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, picture: &Texture, into: &TextureView) {
+        let (width, height) = (picture.width(), picture.height());
+        let edges = graph.color(gpu, "smaa edges", width, height, Format::Rgba8);
+        let weights = graph.color(gpu, "smaa weights", width, height, Format::Rgba8);
+        let target = into.format();
+        let key = target.number();
+        if !self.blends.contains_key(&key) {
+            match smaa_pipeline(gpu, &self.shader, &self.layout, "smaa", "fs_smaa", target) {
+                Ok(pipeline) => {
+                    self.blends.insert(key, pipeline);
+                }
+                Err(error) => {
+                    self.errors.push(format("the pipeline that smooths edges: {}", error.message()));
+                    return;
+                }
+            }
+        }
+        let decode = if target.is_srgb() { 1.0f32 } else { 0.0f32 };
+        gpu.write_buffer(&self.values, 0, gpu::bytes_of([width as f32, height as f32, 1.0 / width as f32, 1.0 / height as f32, decode, 0.1, 16.0, 0.0].as_slice()));
+        let ids = [picture.view().id(), edges.view().id(), weights.view().id()];
+        let mut found = self.groups.len();
+        for index in 0..self.groups.len() {
+            let one = &self.groups[index];
+            if one.ids[0] == ids[0] && one.ids[1] == ids[1] && one.ids[2] == ids[2] {
+                found = index;
+                break;
+            }
+        }
+        if found == self.groups.len() {
+            if self.groups.len() >= 2 {
+                let _ = self.groups.remove(0);
+            }
+            // every pass binds the three, and reads what it needs of them
+            let binds = [Bind::uniform(0, &self.values), Bind::view(1, picture.view()), Bind::view(2, edges.view()), Bind::view(3, weights.view())];
+            let first = gpu.bind_group("smaa edges", &self.layout, [Bind::uniform(0, &self.values), Bind::view(1, picture.view()), Bind::view(2, weights.view()), Bind::view(3, weights.view())].as_slice());
+            let second = gpu.bind_group("smaa weights", &self.layout, [Bind::uniform(0, &self.values), Bind::view(1, picture.view()), Bind::view(2, edges.view()), Bind::view(3, edges.view())].as_slice());
+            let third = gpu.bind_group("smaa", &self.layout, binds.as_slice());
+            self.groups.push(SmaaGroups { ids, edges: first, weights: second, blend: third });
+            found = self.groups.len() - 1;
+        }
+        let nothing = Vec4::new(0.0, 0.0, 0.0, 0.0);
+        {
+            let mut pass = graph.pass(encoder, "smaa edges", &PassDesc::new([ColorAttachment::clear(edges.view(), nothing)].as_slice()));
+            pass.pipeline(&self.edges);
+            pass.bind(0, &self.groups[found].edges);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        {
+            let mut pass = graph.pass(encoder, "smaa weights", &PassDesc::new([ColorAttachment::clear(weights.view(), nothing)].as_slice()));
+            pass.pipeline(&self.weights);
+            pass.bind(0, &self.groups[found].weights);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        let blend = match self.blends.get(&key) {
+            Some(pipeline) => pipeline,
+            None => return,
+        };
+        let mut pass = graph.pass(encoder, "smaa", &PassDesc::new([ColorAttachment::clear(into, Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.pipeline(blend);
+        pass.bind(0, &self.groups[found].blend);
+        pass.draw(3, 1);
+        pass.end();
+    }
+
+    /// What went wrong since it was last asked: pipelines the GPU would not make.
+    pub fn take_errors(&mut self) -> Vec<String> {
+        let errors = self.errors.clone();
+        self.errors.clear();
+        errors
+    }
+}
+
+/// The module `post_smaa`: edges smoothed by their shapes.
+pub const SMAA_WGSL: str = "
+// What smoothing goes by.
+struct Smaa {
+    // the picture's width and height in texels, and one over each
+    size: vec4f,
+    // whether the target encodes what is written (x), how much the brightness must differ
+    // across an edge (y), and how many texels a run is followed each way at most (z)
+    how: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> smaa: Smaa;
+@group(0) @binding(1) var smaa_picture: texture_2d<f32>;
+@group(0) @binding(2) var smaa_first: texture_2d<f32>;
+@group(0) @binding(3) var smaa_second: texture_2d<f32>;
+
+// one triangle over the whole target
+@vertex fn vs_smaa(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+}
+
+fn smaa_last() -> vec2i {
+    return vec2i(smaa.size.xy) - vec2i(1);
+}
+
+fn smaa_color(at: vec2i) -> vec3f {
+    return textureLoad(smaa_picture, clamp(at, vec2i(0), smaa_last()), 0).rgb;
+}
+
+fn smaa_bright(at: vec2i) -> f32 {
+    return dot(smaa_color(at), vec3f(0.2126, 0.7152, 0.0722));
+}
+
+// Where the edges are: in red, whether the brightness differs enough from the texel to the
+// left, in green, from the one above. An edge much fainter than the strongest around it
+// is left out, as the eye does (local contrast adaptation).
+@fragment fn fs_smaa_edges(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let at = vec2i(clip.xy);
+    let here = smaa_bright(at);
+    let left = abs(here - smaa_bright(at + vec2i(-1, 0)));
+    let top = abs(here - smaa_bright(at + vec2i(0, -1)));
+    var edges = step(vec2f(smaa.how.y), vec2f(left, top));
+    if (edges.x + edges.y == 0.0) {
+        return vec4f(0.0);
+    }
+    let right = abs(here - smaa_bright(at + vec2i(1, 0)));
+    let bottom = abs(here - smaa_bright(at + vec2i(0, 1)));
+    let left2 = abs(smaa_bright(at + vec2i(-1, 0)) - smaa_bright(at + vec2i(-2, 0)));
+    let top2 = abs(smaa_bright(at + vec2i(0, -1)) - smaa_bright(at + vec2i(0, -2)));
+    let strongest = max(max(max(left, top), max(right, bottom)), max(left2, top2));
+    edges *= step(vec2f(strongest * 0.5), vec2f(left, top));
+    return vec4f(edges, 0.0, 1.0);
+}
+
+// whether the texel at `at` has an edge on its left (x) and above it (y)
+fn smaa_edge(at: vec2i) -> vec2f {
+    if (at.x < 0 || at.y < 0 || at.x > smaa_last().x || at.y > smaa_last().y) {
+        return vec2f(0.0);
+    }
+    return round(textureLoad(smaa_first, at, 0).xy);
+}
+
+// How much of the texel `x` texels along a run `run` texels long lies across the line
+// the run stands for: above its edge (x) and below it (y). The line leaves the run's
+// first end at `first` (a half above, a half below, or on the edge) and its far end at
+// `far`; it comes to the edge at the middle of the run, or runs straight across where
+// the two ends step opposite ways.
+fn smaa_area(x: f32, run: f32, first: f32, far: f32) -> vec2f {
+    var above = 0.0;
+    var below = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let t = x + (f32(i) + 0.5) * 0.25;
+        var height = 0.0;
+        if (t < run * 0.5) {
+            height = first * (1.0 - 2.0 * t / run);
+        } else {
+            height = far * (2.0 * t / run - 1.0);
+        }
+        above += max(height, 0.0);
+        below += max(-height, 0.0);
+    }
+    return vec2f(above, below) * 0.25;
+}
+
+// which way the line leaves an end: up where an edge crosses the run there above it, down
+// where one crosses below it, along it where both or neither do
+fn smaa_leaves(up: f32, down: f32) -> f32 {
+    return (up - down) * 0.5;
+}
+
+// The weights of the edge above this texel (xy) and of the one to its left (zw): how much
+// of the texel across each edge takes this one's colour (x, z), and how much of this one
+// takes the colour across (y, w).
+@fragment fn fs_smaa_weights(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let at = vec2i(clip.xy);
+    let edge = smaa_edge(at);
+    var weights = vec4f(0.0);
+    let most = i32(smaa.how.z);
+    if (edge.y > 0.5) {
+        // the edge above, followed left and right while it goes on
+        var left = 0;
+        while (left < most && smaa_edge(at - vec2i(left + 1, 0)).y > 0.5) {
+            left += 1;
+        }
+        var right = 0;
+        while (right < most && smaa_edge(at + vec2i(right + 1, 0)).y > 0.5) {
+            right += 1;
+        }
+        let first = at - vec2i(left, 0);
+        let far = at + vec2i(right, 0);
+        // the edges that cross at its ends: on the left of the first texel, in this row
+        // (below) or the row above; on the left of the texel after the far one
+        let first_way = smaa_leaves(smaa_edge(first + vec2i(0, -1)).x, smaa_edge(first).x);
+        let far_way = smaa_leaves(smaa_edge(far + vec2i(1, -1)).x, smaa_edge(far + vec2i(1, 0)).x);
+        let area = smaa_area(f32(left), f32(left + right + 1), first_way, far_way);
+        weights.x = area.x;
+        weights.y = area.y;
+    }
+    if (edge.x > 0.5) {
+        // the edge on the left, followed up and down; the texels to its left are what is
+        // above an edge of a row
+        var up = 0;
+        while (up < most && smaa_edge(at - vec2i(0, up + 1)).x > 0.5) {
+            up += 1;
+        }
+        var down = 0;
+        while (down < most && smaa_edge(at + vec2i(0, down + 1)).x > 0.5) {
+            down += 1;
+        }
+        let first = at - vec2i(0, up);
+        let far = at + vec2i(0, down);
+        let first_way = smaa_leaves(smaa_edge(first + vec2i(-1, 0)).y, smaa_edge(first).y);
+        let far_way = smaa_leaves(smaa_edge(far + vec2i(-1, 1)).y, smaa_edge(far + vec2i(0, 1)).y);
+        let area = smaa_area(f32(up), f32(up + down + 1), first_way, far_way);
+        weights.z = area.x;
+        weights.w = area.y;
+    }
+    return weights;
+}
+
+// light as a display's numbers and back
+fn smaa_light(c: vec3f) -> vec3f {
+    return mix(c / 12.92, pow((c + vec3f(0.055)) / 1.055, vec3f(2.4)), step(vec3f(0.04045), c));
+}
+
+// Each texel mixed with the ones across its edges, as much as the weights say: the one
+// above and the one to the left by this texel's weights, the one below and the one to the
+// right by theirs.
+@fragment fn fs_smaa(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let at = vec2i(clip.xy);
+    let here = textureLoad(smaa_picture, at, 0);
+    let own = textureLoad(smaa_second, at, 0);
+    let below = textureLoad(smaa_second, min(at + vec2i(0, 1), smaa_last()), 0).x;
+    let beside = textureLoad(smaa_second, min(at + vec2i(1, 0), smaa_last()), 0).z;
+    var parts = vec4f(own.y, own.w, below, beside);
+    if (at.y + 1 > smaa_last().y) {
+        parts.z = 0.0;
+    }
+    if (at.x + 1 > smaa_last().x) {
+        parts.w = 0.0;
+    }
+    let total = parts.x + parts.y + parts.z + parts.w;
+    var c = here.rgb;
+    if (total > 0.0) {
+        let scale = 1.0 / max(total, 1.0);
+        let mixed = smaa_color(at + vec2i(0, -1)) * parts.x + smaa_color(at + vec2i(-1, 0)) * parts.y + smaa_color(at + vec2i(0, 1)) * parts.z + smaa_color(at + vec2i(1, 0)) * parts.w;
+        c = here.rgb * (1.0 - min(total, 1.0)) + mixed * scale;
+    }
+    if (smaa.how.x > 0.5) {
+        c = smaa_light(c);
+    }
+    return vec4f(c, here.a);
+}
+";

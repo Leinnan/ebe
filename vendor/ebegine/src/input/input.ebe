@@ -1,0 +1,571 @@
+//! The keyboard, the mouse, touches, typed text, the clipboard, gamepads, and the actions a
+//! game binds to them.
+//!
+//! Nothing here is global: the game owns an [Input] and a [Pads] and brings them up to date
+//! once a frame. [Input::update] takes the events the `App` read for the frame, after which
+//! the input answers what is held, what went down or came up during the frame, what was
+//! typed, where the pointer and the fingers are. [Pads::poll] gives the gamepads as they
+//! are now. Keys are places on the keyboard (`KEY_W` is left of E whatever the layout
+//! prints on it), and they, the mouse buttons and the gamepad's buttons and axes are
+//! numbered as raylib numbers them, which is what saved bindings hold.
+//!
+//! A game seldom asks for keys by number. It names its actions in an [ActionMap], binds
+//! each to keys, mouse buttons and gamepad inputs, and reads them per player through a
+//! [PlayerInput]. The map is rebound at run time ([capture], [ActionMap::rebind]) and saved
+//! as RON. Actions can be put in contexts ([ActionMap::in_context]) that a player turns on
+//! and off ([PlayerInput::switch_to]: play, a menu), and a player can be suspended.
+//!
+//! A pad's snapshot also has its gyroscope and accelerometer, when it has them, and the
+//! fingers on its touchpads ([PadSnapshot::gyro], [PadSnapshot::touches]): aiming by
+//! turning the pad, a Steam Deck's trackpads. [on_steam_deck] tells a Deck, where Steam
+//! Input's virtual pad is the Deck's own controls; under Steam's desktop layout its back
+//! grips come as [KEY_F13] to [KEY_F16].
+//!
+//! ```ebe no_run
+//! # use ebegine::app::{App, AppDesc};
+//! # struct Hero { x: f32, jumping: bool }
+//! # impl Hero {
+//! #     fn jump(&mut self) { self.jumping = true; }
+//! #     fn walk(&mut self, by: f32) { self.x += by; }
+//! # }
+//! # let mut hero = Hero { x: 0.0, jumping: false };
+//! let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! let mut input = Input::new();
+//! let mut pads = Pads::new();
+//! let mut map = ActionMap::new();
+//! let walk = map.axis("walk", [Binding::Keys(KEY_A, KEY_D), Binding::Axis(PAD_AXIS_LEFT_X)].as_slice());
+//! let jump = map.button("jump", [Binding::Key(KEY_SPACE), Binding::Button(PAD_BUTTON_RIGHT_FACE_DOWN)].as_slice());
+//! let mut player = PlayerInput::new(Devices::all());
+//! loop {
+//!     let frame = match app.frame() {
+//!         Some(frame) => frame,
+//!         None => break,
+//!     };
+//!     input.update(&app);
+//!     let snapshots = pads.poll();
+//!     // .. a UI that used the keys or the pointer says so: input.take_keyboard() ..
+//!     player.update(&map, &input, snapshots.as_slice());
+//!     if player.pressed(jump) {
+//!         hero.jump();
+//!     }
+//!     hero.walk(player.value(walk) * frame.dt);
+//!     if input.key_pressed(KEY_ESCAPE) {
+//!         app.quit();
+//!     }
+//!     app.finish(frame);
+//! }
+//! ```
+//!
+//! A layer that draws over the game (a menu, a console, an inspector) reads the same
+//! [Input], and when it used the keyboard or the mouse it takes it for the frame
+//! ([Input::take_keyboard], [Input::take_mouse]). A [PlayerInput] updated after that reads
+//! nothing from a taken device, so typing in a field does not walk the player. A
+//! [TouchPad], the on-screen pad of a touch screen, reads [Input::touches] and presses keys
+//! with [Input::inject_key], which the game then hears like any other.
+
+use core::math3d::Vec2;
+use ebegine::app::App;
+use sdl3;
+use sdl3::Event;
+
+/// A set of key numbers (under [KEY_COUNT]), a bit each.
+#[copy]
+struct KeySet {
+    bits: [u64; 6],
+}
+
+impl KeySet {
+    fn new() -> KeySet {
+        KeySet { bits: [0; 6] }
+    }
+
+    /// Whether `key` is in the set; false for numbers out of range.
+    fn has(&self, key: i32) -> bool {
+        if key <= 0 || key >= KEY_COUNT {
+            return false;
+        }
+        self.bits[(key / 64) as usize] & ((1 as u64) << ((key % 64) as u64)) != 0
+    }
+
+    /// Puts `key` in (`on`) or takes it out.
+    fn set(&mut self, key: i32, on: bool) {
+        if key <= 0 || key >= KEY_COUNT {
+            return;
+        }
+        let i = (key / 64) as usize;
+        let bit = (1 as u64) << ((key % 64) as u64);
+        if on {
+            self.bits[i] = self.bits[i] | bit;
+        } else {
+            self.bits[i] = self.bits[i] & !bit;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bits = [0; 6];
+    }
+}
+
+/// Where a touch is in its life, as of a frame.
+#[copy]
+pub enum TouchPhase {
+    /// The finger came down during the frame.
+    Began,
+    /// The finger has been down since an earlier frame, whether or not it moved.
+    Moved,
+    /// The finger was lifted during the frame. The touch is gone from the next.
+    Ended,
+}
+
+/// A finger on a touch screen.
+#[copy]
+pub struct Touch {
+    /// What tells the finger from the others for as long as it is down.
+    pub id: u64,
+    /// Where the finger is, in the frame's pixels from the top left.
+    pub at: Vec2,
+    /// Whether it came down, stayed down or was lifted during the frame.
+    pub phase: TouchPhase,
+}
+
+/// The keyboard, the mouse and the touch screen, frame by frame. See the package's
+/// description for how it is used.
+///
+/// A frame is what happened between two calls of [Input::update]: a key is "pressed" for
+/// the one frame it went down in and "down" for as long as it is held. A key or a button
+/// that went down and up within one frame is down for that frame and comes up in the next,
+/// so the quickest tap is still seen held once.
+pub struct Input {
+    /// Keys the keyboard holds.
+    held: KeySet,
+    /// Keys held by [Input::inject_key].
+    injected: KeySet,
+    pressed: KeySet,
+    repeated: KeySet,
+    released: KeySet,
+    /// Keys that went down and up within the frame: down until the next.
+    tapped: KeySet,
+    last_key: i32,
+    text: String,
+    mouse: Vec2,
+    mouse_delta: Vec2,
+    wheel: Vec2,
+    /// A bit for each mouse button number.
+    buttons_down: u32,
+    buttons_pressed: u32,
+    buttons_released: u32,
+    /// Buttons that went down and up within the frame: down until the next.
+    buttons_tapped: u32,
+    touches: Vec<Touch>,
+    /// For each touch, whether it began and ended within the frame: it ends in the next.
+    lifted: Vec<bool>,
+    /// File paths dropped onto the window during this frame.
+    dropped_files: Vec<String>,
+    focused: bool,
+    keyboard_taken: bool,
+    mouse_taken: bool,
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+/// The bit of mouse button `button`, or 0 for a number that is not a button's.
+fn button_bit(button: i32) -> u32 {
+    if button < 0 || button >= MOUSE_BUTTON_COUNT { 0 } else { (1 as u32) << (button as u32) }
+}
+
+/// How many pixels of the frame one unit of the window's coordinates, which the mouse is
+/// reported in, is across.
+fn pixels_per_unit(app: &App) -> f32 {
+    match app.window() {
+        Some(window) => {
+            let (units, _) = window.size();
+            if units > 0 { app.size().0 as f32 / units as f32 } else { app.scale() }
+        }
+        None => app.scale(),
+    }
+}
+
+impl Input {
+    /// Nothing held, the pointer at the top left, the window taken to have the focus.
+    pub fn new() -> Input {
+        Input {
+            held: KeySet::new(),
+            injected: KeySet::new(),
+            pressed: KeySet::new(),
+            repeated: KeySet::new(),
+            released: KeySet::new(),
+            tapped: KeySet::new(),
+            last_key: KEY_NULL,
+            text: String::new(),
+            mouse: Vec2::ZERO,
+            mouse_delta: Vec2::ZERO,
+            wheel: Vec2::ZERO,
+            buttons_down: 0,
+            buttons_pressed: 0,
+            buttons_released: 0,
+            buttons_tapped: 0,
+            touches: Vec::new(),
+            lifted: Vec::new(),
+            dropped_files: Vec::new(),
+            focused: true,
+            keyboard_taken: false,
+            mouse_taken: false,
+            width: 1,
+            height: 1,
+            scale: 1.0,
+        }
+    }
+
+    /// Starts a new frame and takes in the events `app` read for it. Call it once a frame,
+    /// after [App::frame]. The pointer and the touches are reported in the pixels of the
+    /// app's frames.
+    pub fn update(&mut self, app: &App) {
+        let (width, height) = app.size();
+        self.begin_frame(width, height, pixels_per_unit(app));
+        let events = app.events();
+        let raw = app.raw_events();
+        for i in 0..events.len() {
+            let event = &events[i];
+            if let Event::Other { kind } = event {
+                // fingers are not among the events SDL's package describes
+                if i < raw.len() {
+                    self.feed_finger(*kind as i32, &raw[i]);
+                }
+            } else {
+                self.feed(event);
+            }
+        }
+    }
+
+    /// Starts a new frame by hand, for a program without an `App` or a test: forgets what
+    /// went down, came up, moved and was typed during the frame before, and lets the
+    /// keyboard and the mouse go if a UI had taken them. What is held stays held.
+    ///
+    /// `width` and `height` are the frame's size in pixels, which touches are placed by;
+    /// `scale` is how many pixels one unit of the window's coordinates is across, which the
+    /// mouse's position and movement are multiplied by. Before the first call the frame is
+    /// 1 by 1 and the scale 1.
+    pub fn begin_frame(&mut self, width: u32, height: u32, scale: f32) {
+        self.width = width;
+        self.height = height;
+        self.scale = scale;
+        self.pressed.clear();
+        self.repeated.clear();
+        self.released = self.tapped;
+        self.tapped.clear();
+        self.last_key = KEY_NULL;
+        self.text.clear();
+        self.mouse_delta = Vec2::ZERO;
+        self.wheel = Vec2::ZERO;
+        self.buttons_pressed = 0;
+        self.buttons_released = self.buttons_tapped;
+        self.buttons_tapped = 0;
+        let mut i = 0;
+        while i < self.touches.len() {
+            if self.touches[i].phase == TouchPhase::Ended {
+                self.touches.remove(i);
+                self.lifted.remove(i);
+            } else {
+                self.touches[i].phase = if self.lifted[i] { TouchPhase::Ended } else { TouchPhase::Moved };
+                self.lifted[i] = false;
+                i += 1;
+            }
+        }
+        self.keyboard_taken = false;
+        self.mouse_taken = false;
+        self.dropped_files.clear();
+    }
+
+    /// Takes in one event of the frame: a key, typed text, the mouse, the window's focus.
+    /// Other events are passed over. [Input::update] calls it for each of the app's events.
+    pub fn feed(&mut self, event: &Event) {
+        match event {
+            Event::KeyDown { scancode, repeat, .. } => {
+                let key = key_from_scancode(*scancode);
+                if *repeat {
+                    self.repeated.set(key, true);
+                } else {
+                    self.key_goes_down(key);
+                }
+                self.held.set(key, true);
+            }
+            Event::KeyUp { scancode, .. } => {
+                let key = key_from_scancode(*scancode);
+                if self.held.has(key) {
+                    self.held.set(key, false);
+                    self.key_goes_up(key);
+                }
+            }
+            Event::TextInput { text, .. } => {
+                self.text.push_str(text.as_str());
+            }
+            Event::MouseMotion { x, y, xrel, yrel, .. } => {
+                self.mouse = Vec2::new(*x * self.scale, *y * self.scale);
+                self.mouse_delta = self.mouse_delta + Vec2::new(*xrel * self.scale, *yrel * self.scale);
+            }
+            Event::MouseButtonDown { button, x, y, .. } => {
+                let bit = button_bit(mouse_button_from_sdl(*button));
+                if (self.buttons_down | self.buttons_tapped) & bit == 0 {
+                    self.buttons_pressed = self.buttons_pressed | bit;
+                }
+                self.buttons_tapped = self.buttons_tapped & !bit;
+                self.buttons_down = self.buttons_down | bit;
+                self.mouse = Vec2::new(*x * self.scale, *y * self.scale);
+            }
+            Event::MouseButtonUp { button, x, y, .. } => {
+                self.buttons_go_up(button_bit(mouse_button_from_sdl(*button)));
+                self.mouse = Vec2::new(*x * self.scale, *y * self.scale);
+            }
+            Event::MouseWheel { x, y, .. } => {
+                self.wheel = self.wheel + Vec2::new(*x, *y);
+            }
+            Event::DropFile { path, .. } => {
+                if !path.is_empty() {
+                    self.dropped_files.push(path.clone());
+                }
+            }
+            Event::Window { kind, .. } => {
+                if *kind == sdl3::EVENT_WINDOW_FOCUS_GAINED {
+                    self.focused = true;
+                } else if *kind == sdl3::EVENT_WINDOW_FOCUS_LOST {
+                    // what is let go while the window is away would stay down for ever
+                    self.focused = false;
+                    for key in 1..KEY_COUNT {
+                        if self.held.has(key) {
+                            self.held.set(key, false);
+                            self.key_goes_up(key);
+                        }
+                    }
+                    self.buttons_go_up(self.buttons_down);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes in what a finger did during the frame: `x` and `y` are where it is, from 0 at
+    /// the left and the top of the frame to 1 at the right and the bottom. A finger that
+    /// moves before it was seen to come down begins there; a touch that begins and ends
+    /// within one frame has begun for that frame and ends in the next.
+    /// [Input::update] calls it for the fingers of a touch screen.
+    pub fn feed_touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32) {
+        let at = Vec2::new(x * self.width as f32, y * self.height as f32);
+        let mut found: Option<usize> = None;
+        for i in 0..self.touches.len() {
+            if self.touches[i].id == id && self.touches[i].phase != TouchPhase::Ended && !self.lifted[i] {
+                found = Some(i);
+                break;
+            }
+        }
+        match found {
+            Some(i) => {
+                self.touches[i].at = at;
+                if phase == TouchPhase::Ended {
+                    if self.touches[i].phase == TouchPhase::Began {
+                        self.lifted[i] = true;
+                    } else {
+                        self.touches[i].phase = TouchPhase::Ended;
+                    }
+                }
+            }
+            None => {
+                if phase != TouchPhase::Ended {
+                    self.touches.push(Touch { id, at, phase: TouchPhase::Began });
+                    self.lifted.push(false);
+                }
+            }
+        }
+    }
+
+    /// Takes in one of SDL's finger events, of kind `kind`; other kinds are passed over.
+    fn feed_finger(&mut self, kind: i32, raw: &sdl3::sys::SDL_Event) {
+        let phase = if kind == sdl3::EVENT_FINGER_DOWN {
+            TouchPhase::Began
+        } else if kind == sdl3::EVENT_FINGER_MOTION {
+            TouchPhase::Moved
+        } else if kind == sdl3::EVENT_FINGER_UP || kind == sdl3::EVENT_FINGER_CANCELED {
+            TouchPhase::Ended
+        } else {
+            return;
+        };
+        let finger = unchecked { *(raw as *sdl3::sys::SDL_Event as *sdl3::sys::SDL_TouchFingerEvent) };
+        // a trackpad reports its fingers too, and they are not on the screen
+        let device = unchecked { sdl3::sys::SDL_GetTouchDeviceType(finger.touchID) };
+        if device == sdl3::TOUCH_DEVICE_INDIRECT_ABSOLUTE || device == sdl3::TOUCH_DEVICE_INDIRECT_RELATIVE {
+            return;
+        }
+        self.feed_touch(finger.fingerID, phase, finger.x, finger.y);
+    }
+
+    /// Presses (`down`) or lets go of `key` as if the keyboard had: what an on-screen pad
+    /// for touch screens does with its buttons. The key is held until it is injected up,
+    /// and [Input::key_down], [Input::key_pressed] and [Input::key_released] tell it like
+    /// one of the keyboard. Pressing a key that is injected already, or letting go of one
+    /// that is not, does nothing, so a pad may call this every frame with each of its
+    /// buttons' state.
+    pub fn inject_key(&mut self, key: i32, down: bool) {
+        if down == self.injected.has(key) {
+            return;
+        }
+        if down {
+            self.key_goes_down(key);
+            self.injected.set(key, true);
+        } else {
+            self.injected.set(key, false);
+            self.key_goes_up(key);
+        }
+    }
+
+    /// Notes that `key` went down, before whoever holds it is noted: pressed, unless
+    /// something holds it already.
+    fn key_goes_down(&mut self, key: i32) {
+        if !self.key_down(key) {
+            self.pressed.set(key, true);
+            if key > 0 && key < KEY_COUNT {
+                self.last_key = key;
+            }
+        }
+        // held again: the tap it began with no longer ends at the next frame
+        self.tapped.set(key, false);
+    }
+
+    /// Notes that one holder of `key` let go of it, after that is noted: released, unless
+    /// another still holds it.
+    fn key_goes_up(&mut self, key: i32) {
+        if self.held.has(key) || self.injected.has(key) {
+            return;
+        }
+        if self.pressed.has(key) {
+            self.tapped.set(key, true);
+        } else {
+            self.released.set(key, true);
+        }
+    }
+
+    /// Lets go of the mouse buttons of `bits` that are down.
+    fn buttons_go_up(&mut self, bits: u32) {
+        let up = bits & self.buttons_down;
+        self.buttons_down = self.buttons_down & !up;
+        self.buttons_tapped = self.buttons_tapped | (up & self.buttons_pressed);
+        self.buttons_released = self.buttons_released | (up & !self.buttons_pressed);
+    }
+
+    /// Whether `key` (`KEY_..`) is held.
+    pub fn key_down(&self, key: i32) -> bool {
+        self.held.has(key) || self.injected.has(key) || self.tapped.has(key)
+    }
+
+    /// Whether `key` went down during the frame. The repeats of a held key do not count.
+    pub fn key_pressed(&self, key: i32) -> bool {
+        self.pressed.has(key)
+    }
+
+    /// Whether `key` went down during the frame or, held, was repeated by the system: what
+    /// moves a cursor or a selection.
+    pub fn key_repeated(&self, key: i32) -> bool {
+        self.pressed.has(key) || self.repeated.has(key)
+    }
+
+    /// Whether `key` came up during the frame.
+    pub fn key_released(&self, key: i32) -> bool {
+        self.released.has(key)
+    }
+
+    /// The key that went down last during the frame, if any did: what a "press a key"
+    /// prompt waits for.
+    pub fn last_key_pressed(&self) -> Option<i32> {
+        if self.last_key == KEY_NULL { None } else { Some(self.last_key) }
+    }
+
+    /// The text typed during the frame, as the keyboard's layout and the system's input
+    /// method make it; empty when there was none. The system sends text only while the
+    /// window takes it (`start_text_input` of `App::window`).
+    pub fn text(&self) -> str {
+        self.text.as_str()
+    }
+
+    /// Where the pointer is, in the frame's pixels from the top left.
+    pub fn mouse(&self) -> Vec2 {
+        self.mouse
+    }
+
+    /// How far the pointer moved during the frame, in the frame's pixels.
+    pub fn mouse_delta(&self) -> Vec2 {
+        self.mouse_delta
+    }
+
+    /// How far the wheel turned during the frame, in notches: `y` is positive away from
+    /// the user (up), `x` to the right. A touchpad gives parts of a notch.
+    pub fn wheel(&self) -> Vec2 {
+        self.wheel
+    }
+
+    /// Whether mouse button `button` (`MOUSE_BUTTON_..`) is held.
+    pub fn mouse_down(&self, button: i32) -> bool {
+        (self.buttons_down | self.buttons_tapped) & button_bit(button) != 0
+    }
+
+    /// Whether mouse button `button` went down during the frame.
+    pub fn mouse_pressed(&self, button: i32) -> bool {
+        self.buttons_pressed & button_bit(button) != 0
+    }
+
+    /// Whether mouse button `button` came up during the frame.
+    pub fn mouse_released(&self, button: i32) -> bool {
+        self.buttons_released & button_bit(button) != 0
+    }
+
+    /// The fingers on the touch screen, in the order they came down. One that was lifted
+    /// during the frame is still here, as [TouchPhase::Ended], and gone from the next.
+    /// SDL also reports the first finger as the mouse with its left button down.
+    pub fn touches(&self) -> [Touch] {
+        self.touches.as_slice()
+    }
+
+    /// File paths dropped onto the window during the current frame (MonoGame
+    /// `Window.FileDrop` parity).
+    pub fn dropped_files(&self) -> [String] {
+        self.dropped_files.as_slice()
+    }
+
+    /// Says that a UI used the keyboard this frame, as when a text field has the focus:
+    /// until the next frame a [PlayerInput] reads no keys and [capture] sees none. The
+    /// input's own answers ([Input::key_down] and the rest) stay as they are, for the UI
+    /// reads them too.
+    pub fn take_keyboard(&mut self) {
+        self.keyboard_taken = true;
+    }
+
+    /// Says that a UI used the mouse this frame, as when the pointer is over a panel: until
+    /// the next frame a [PlayerInput] reads no mouse buttons and [capture] sees none.
+    pub fn take_mouse(&mut self) {
+        self.mouse_taken = true;
+    }
+
+    /// Whether a UI took the keyboard this frame.
+    pub fn keyboard_taken(&self) -> bool {
+        self.keyboard_taken
+    }
+
+    /// Whether a UI took the mouse this frame.
+    pub fn mouse_taken(&self) -> bool {
+        self.mouse_taken
+    }
+
+    /// Whether the window has the keyboard's focus. When it loses it, every key of the
+    /// keyboard and every mouse button comes up.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+}
+
+/// The text on the system's clipboard; empty when there is none.
+pub fn clipboard() -> String {
+    sdl3::clipboard_text()
+}
+
+/// Puts `text` on the system's clipboard. A system that refuses is not reported.
+pub fn set_clipboard(text: str) {
+    let _ = sdl3::set_clipboard_text(text);
+}

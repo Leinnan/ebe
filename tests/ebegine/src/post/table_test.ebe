@@ -1,0 +1,120 @@
+// Colour tables: read from the files colourists keep them in and the strips artists paint,
+// and laid over a picture.
+
+use core::math3d::Vec3;
+use ebegine::post;
+use ebegine::post::{GradingTable, PostSettings};
+
+fn close_to(a: Vec3, b: Vec3, by: f32) -> bool {
+    (a.x - b.x).abs() <= by && (a.y - b.y).abs() <= by && (a.z - b.z).abs() <= by
+}
+
+// a table of two colours to a side that turns each colour to its opposite, as a file
+fn opposite_cube() -> String {
+    let mut text = String::from("# made for a test\nTITLE \"opposite\"\nLUT_3D_SIZE 2\n\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                text.push_str(format("{} {} {}   # one colour\n", 1 - r, 1 - g, 1 - b).as_str());
+            }
+        }
+    }
+    text
+}
+
+#[test]
+fn a_table_is_read_from_a_cube_file() {
+    let table = match post::parse_cube(opposite_cube().as_str()) {
+        Ok(table) => table,
+        Err(error) => panic("{}", error),
+    };
+    assert_eq(table.size, 2);
+    assert_eq(table.colors.len(), 8);
+    // red fastest: the second colour is of red 1, so it became no red
+    assert(close_to(table.colors[1], Vec3::new(0.0, 1.0, 1.0), 0.0001));
+    assert(close_to(table.look_up(Vec3::new(0.25, 0.5, 1.0)), Vec3::new(0.75, 0.5, 0.0), 0.0001));
+    // what is not a table of three dimensions of the right size is not taken
+    assert(post::parse_cube("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").is_err());
+    assert(post::parse_cube("0 0 0\n1 1 1\n").is_err());
+    assert(post::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 1 1\n").is_err());
+    assert(post::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 1 one\n").is_err());
+    assert(post::parse_cube("LUT_3D_SIZE 99\n").is_err());
+    // a table over the colours from 0 to 2 is made one over 0 to 1: what was the
+    // middle of it is now white
+    let mut wide = String::from("LUT_3D_SIZE 3\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n");
+    for b in 0..3 {
+        for g in 0..3 {
+            for r in 0..3 {
+                wide.push_str(format("{} {} {}\n", r as f32 * 0.5, g as f32 * 0.5, b as f32 * 0.5).as_str());
+            }
+        }
+    }
+    let wide = post::parse_cube(wide.as_str()).unwrap();
+    assert(close_to(wide.look_up(Vec3::ONE), Vec3::new(0.5, 0.5, 0.5), 0.0001));
+    assert(close_to(wide.look_up(Vec3::new(0.5, 0.0, 0.0)), Vec3::new(0.25, 0.0, 0.0), 0.0001));
+}
+
+#[test]
+fn a_table_is_read_from_a_painted_strip() {
+    // a strip of 16 squares of 16 by 16, each texel the colour of where it is
+    let mut strip: Vec<u8> = Vec::new();
+    for g in 0..16u32 {
+        for b in 0..16u32 {
+            for r in 0..16u32 {
+                strip.push((r * 17) as u8);
+                strip.push((g * 17) as u8);
+                strip.push((b * 17) as u8);
+                strip.push(255);
+            }
+        }
+    }
+    let table = GradingTable::from_strip(256, 16, strip.as_slice()).unwrap();
+    assert_eq(table.size, 16);
+    for c in [Vec3::new(0.1, 0.5, 0.9), Vec3::new(1.0, 0.0, 0.3), Vec3::ZERO, Vec3::ONE] {
+        assert(close_to(table.look_up(c), c, 0.002));
+    }
+    assert(GradingTable::from_strip(255, 16, strip.as_slice()).is_err());
+    assert(GradingTable::from_strip(256, 16, strip.as_slice()[0..100]).is_err());
+    // and the table that changes nothing
+    let same = GradingTable::identity(17);
+    assert(close_to(same.look_up(Vec3::new(0.3, 0.6, 0.123)), Vec3::new(0.3, 0.6, 0.123), 0.0001));
+}
+
+#[test]
+fn a_picture_is_looked_up_in_a_table_as_much_as_it_is_graded() {
+    let mut bench = bench();
+    assert(!bench.post.has_grading_table());
+    // light of a fifth of white shows as 124 of 255
+    light_up(&bench, flat(&bench, Vec3::new(0.2, 0.2, 0.2)).as_slice());
+    let plain = at(picture(&mut bench, &PostSettings::new(), 0.0).as_slice(), 32, 32);
+    // without a table, being graded changes nothing
+    let graded = PostSettings { graded: 1.0, ..PostSettings::new() };
+    assert_eq(at(picture(&mut bench, &graded, 0.0).as_slice(), 32, 32), plain);
+    // the opposite of each colour
+    bench.post.set_grading_table(&bench.gpu, &post::parse_cube(opposite_cube().as_str()).unwrap());
+    assert(bench.post.has_grading_table());
+    let turned = at(picture(&mut bench, &graded, 0.0).as_slice(), 32, 32);
+    println("plain {:?}, through the table {:?}", plain, turned);
+    assert(near(turned.0, 255 - plain.0 as i32, 2) && near(turned.1, 255 - plain.1 as i32, 2) && near(turned.2, 255 - plain.2 as i32, 2));
+    // half of it: grey in the middle
+    let half = at(picture(&mut bench, &PostSettings { graded: 0.5, ..PostSettings::new() }, 0.0).as_slice(), 32, 32);
+    assert(near(half.0, 128, 2) && near(half.1, 128, 2));
+    // none of it
+    assert_eq(at(picture(&mut bench, &PostSettings::new(), 0.0).as_slice(), 32, 32), plain);
+    // a table that changes nothing, of many colours, changes nothing
+    bench.post.set_grading_table(&bench.gpu, &GradingTable::identity(33));
+    let same = at(picture(&mut bench, &graded, 0.0).as_slice(), 32, 32);
+    assert(near(same.0, plain.0 as i32, 1) && near(same.1, plain.1 as i32, 1) && near(same.2, plain.2 as i32, 1));
+    // a colour between the table's own: red only, through a table that swaps red and blue
+    let mut swap = GradingTable::identity(9);
+    for i in 0..swap.colors.len() {
+        let c = swap.colors[i];
+        swap.colors[i] = Vec3::new(c.z, c.y, c.x);
+    }
+    bench.post.set_grading_table(&bench.gpu, &swap);
+    light_up(&bench, flat(&bench, Vec3::new(0.2, 0.0, 0.0)).as_slice());
+    let swapped = at(picture(&mut bench, &graded, 0.0).as_slice(), 32, 32);
+    assert(swapped.0 <= 1 && swapped.1 <= 1 && near(swapped.2, plain.0 as i32, 2));
+    bench.post.clear_grading_table();
+    assert(!bench.post.has_grading_table());
+}

@@ -4,7 +4,7 @@
 
 - repository: https://github.com/n0-computer/iroh-c-ffi
 - tag `v0.101.0`, commit `e49b57881af2b5bc787f00bec7982de94d0e7394` (2026-06-15)
-- locks `iroh` 1.0.0
+- locks `iroh` 1.6.0 (lockfile refreshed 2026-12-05; upstream tag locked 1.0.0)
 
 Copied: `Cargo.toml`, `Cargo.lock`, `src/`, `irohnet.h`, `README.md`, `LICENSE-MIT`,
 `LICENSE-APACHE`. Left out: the C examples, CI files, `Makefile`, `deny.toml`.

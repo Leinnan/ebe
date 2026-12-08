@@ -1,0 +1,225 @@
+//! Finding games on the local network: a server's [Responder] answers queries on a known
+//! port, and a [Browser] broadcasts the query to every network the machine is on and
+//! collects the answers. What a server says about itself is up to the game; [LobbyInfo]
+//! is a common shape for it, as JSON.
+
+use core::io;
+use core::io::ErrorKind;
+use core::json;
+use core::net;
+use core::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use core::time;
+
+/// The most bytes of a query or an answer.
+const MAX_DISCOVERY: usize = 1200;
+
+/// Answers discovery queries on a port. The port is shared (`UdpSocket::bind_shared`), so
+/// several games on one machine each answer.
+///
+/// ```no_run
+/// # let info = LobbyInfo { name: String::from("Ada's game"), port: 7777, players: 1, max_players: 4, password: false, protocol: 1, lobby: true, session: String::from("1f"), away: Vec::new() };
+/// let mut responder = Responder::bind(5001, "MYGAME?")?;
+/// // once a frame
+/// responder.answer(info.to_json().as_str().bytes());
+/// ```
+pub struct Responder {
+    socket: UdpSocket,
+    query: Vec<u8>,
+    buffer: Vec<u8>,
+}
+
+impl Responder {
+    /// A responder on `port` of every interface, answering datagrams that are exactly
+    /// `query`.
+    pub fn bind(port: u16, query: str) -> Result<Responder, io::Error> {
+        let socket = UdpSocket::bind_shared("0.0.0.0", port)?;
+        socket.set_nonblocking(true)?;
+        let mut buffer = Vec::new();
+        buffer.resize(MAX_DISCOVERY, 0u8);
+        Ok(Responder { socket, query: query.bytes().to_vec(), buffer })
+    }
+
+    /// The port it answers on.
+    pub fn port(&self) -> u16 {
+        self.socket.port()
+    }
+
+    /// Answer every query that has arrived with `reply`; gives how many were answered.
+    pub fn answer(&mut self, reply: [u8]) -> usize {
+        let mut answered = 0;
+        for _ in 0..64 {
+            match self.socket.recv_from(self.buffer.as_mut_slice()) {
+                Ok(got) => {
+                    if self.buffer.as_slice()[0..got.len] == self.query.as_slice() {
+                        if self.socket.send_to(reply, got.from).is_ok() {
+                            answered += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e.is(ErrorKind::WouldBlock) {
+                        break;
+                    }
+                }
+            }
+        }
+        answered
+    }
+}
+
+/// An answer to a discovery query: who sent it, and what it says.
+pub struct Found {
+    /// Where the answer came from: the server's address (its game port is in the answer).
+    pub from: SocketAddr,
+    /// What the server said about itself.
+    pub reply: Vec<u8>,
+}
+
+/// Sends discovery queries and collects the answers.
+///
+/// ```no_run
+/// let mut browser = Browser::new(5001, "MYGAME?")?;
+/// browser.ping();
+/// // a moment later, and again each frame
+/// for found in browser.poll().iter() {
+///     let info = LobbyInfo::from_json(found.reply.as_slice())?;
+/// }
+/// ```
+pub struct Browser {
+    socket: UdpSocket,
+    port: u16,
+    query: Vec<u8>,
+    buffer: Vec<u8>,
+}
+
+impl Browser {
+    /// A browser for responders on `port` that answer `query`.
+    pub fn new(port: u16, query: str) -> Result<Browser, io::Error> {
+        let socket = UdpSocket::bind("0.0.0.0", 0)?;
+        socket.set_broadcast(true)?;
+        socket.set_nonblocking(true)?;
+        let mut buffer = Vec::new();
+        buffer.resize(MAX_DISCOVERY, 0u8);
+        Ok(Browser { socket, port, query: query.bytes().to_vec(), buffer })
+    }
+
+    /// Send the query to everywhere a server may be: the limited broadcast address, this
+    /// machine, and each interface's own broadcast address (macOS sends the limited one on
+    /// one interface only). Gives how many were sent.
+    pub fn ping(&mut self) -> usize {
+        let mut sent = 0;
+        let mut targets: Vec<Ipv4Addr> = Vec::new();
+        targets.push(Ipv4Addr::broadcast());
+        targets.push(Ipv4Addr::localhost());
+        for a in broadcast_addresses().iter() {
+            if !targets.contains(a) {
+                targets.push(*a);
+            }
+        }
+        for t in targets.iter() {
+            if self.socket.send_to(self.query.as_slice(), SocketAddr::new(IpAddr::V4(*t), self.port)).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// The answers that have arrived since the last call.
+    pub fn poll(&mut self) -> Vec<Found> {
+        let mut out = Vec::new();
+        for _ in 0..256 {
+            match self.socket.recv_from(self.buffer.as_mut_slice()) {
+                Ok(got) => out.push(Found { from: got.from, reply: self.buffer.as_slice()[0..got.len].to_vec() }),
+                Err(e) => {
+                    if e.is(ErrorKind::WouldBlock) {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The broadcast address of each IPv4 interface of this machine that is up and can
+/// broadcast.
+pub fn broadcast_addresses() -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    if let Ok(list) = net::interfaces() {
+        for i in list.iter() {
+            if !i.up || i.loopback {
+                continue;
+            }
+            if let Some(b) = i.broadcast {
+                if !out.contains(&b) {
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A number for one run of a hosted game: a client that remembers it knows, when it finds
+/// the game again, that it is the same session it left (and may rejoin).
+pub fn new_session_id() -> u64 {
+    (time::unix_nanos() as u64) | 1
+}
+
+/// What a server tells browsers about itself: the shape most games need, as JSON.
+#[reflect]
+pub struct LobbyInfo {
+    /// The game's name, as the host typed it.
+    pub name: String,
+    /// The port its server takes connections on.
+    pub port: u16,
+    /// How many players are in it.
+    pub players: u32,
+    /// How many it takes.
+    pub max_players: u32,
+    /// Whether joining needs a password.
+    pub password: bool,
+    /// The protocol id: a browser shows a game of another version as one it cannot join.
+    pub protocol: u32,
+    /// Whether it is still in its lobby, before play starts.
+    pub lobby: bool,
+    /// The session ([new_session_id]), in hexadecimal, as JSON numbers do not hold 64 bits.
+    pub session: String,
+    /// The players who left and may come back as they were.
+    pub away: Vec<String>,
+}
+
+impl LobbyInfo {
+    /// The info as JSON.
+    pub fn to_json(&self) -> String {
+        match json::to_string(self) {
+            Ok(text) => text,
+            Err(_) => String::from("{}"),
+        }
+    }
+
+    /// The info from the JSON [LobbyInfo::to_json] wrote.
+    pub fn from_json(bytes: [u8]) -> Result<LobbyInfo, String> {
+        let text = match str::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(_) => return Err(String::from("not UTF-8")),
+        };
+        match json::from_str::<LobbyInfo>(text) {
+            Ok(info) => Ok(info),
+            Err(e) => Err(format("{}", e)),
+        }
+    }
+
+    /// The session as a number.
+    pub fn session_id(&self) -> u64 {
+        match self.session.as_str().parse_uint_radix(16) {
+            Ok(v) => v,
+            Err(_) => 0,
+        }
+    }
+
+    /// Set the session from a number.
+    pub fn set_session_id(&mut self, id: u64) {
+        self.session = format("{:x}", id);
+    }
+}

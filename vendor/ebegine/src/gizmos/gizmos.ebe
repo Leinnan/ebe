@@ -1,0 +1,445 @@
+//! Lines and plain solids in three dimensions, for what a game shows while it is being
+//! made: bounds, paths, skeletons, the shapes of its physics.
+//!
+//! ```ebe no_run
+//! # use core::math3d::{Mat4, Vec3, Vec4};
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::gpu::{ColorAttachment, DepthAttachment, Format, PassDesc, TextureDesc};
+//! # use gfx_core::Color;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let depth = app.gpu().texture(&TextureDesc::depth(frame.width(), frame.height()));
+//! # let pass = frame.encoder().render_pass(&PassDesc::with_depth([ColorAttachment::clear(frame.view(), Vec4::new(0.1, 0.1, 0.1, 1.0))].as_slice(), DepthAttachment::clear(depth.view())));
+//! # let projection = Mat4::perspective_rh(1.0, frame.aspect(), 0.1, 100.0);
+//! # let view = Mat4::look_at_rh(Vec3::new(4.0, 3.0, 6.0), Vec3::ZERO, Vec3::Y);
+//! let mut gizmos = Gizmos::new(app.gpu(), app.format(), Some(Format::Depth24), 1)?;
+//! // each frame:
+//! gizmos.begin();
+//! gizmos.grid(20, 1.0, Color::gray(), Color::white());
+//! gizmos.cuboid(Vec3::new(0.0, 0.5, 0.0), Vec3::new(1.0, 1.0, 1.0), Color::yellow());
+//! gizmos.flush(app.gpu(), &pass, projection * view);
+//! ```
+//!
+//! Places are in the world; [Gizmos::flush] is given the matrix that takes the world to
+//! clip space and draws what was added since the last flush into a pass, so two cameras
+//! are two flushes. The pass's colour target has the format and the samples the gizmos
+//! were made for, and a depth target if they were made for one: then things hide what is
+//! behind them, unless [Gizmos::set_xray] is on.
+//!
+//! Colours are [gfx_core::Color] (sRGB bytes), turned into linear light for targets that
+//! hold it.
+
+use core::math3d::{Mat4, Quat, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Blend, Buffer, BufferKind, ColorTarget, Compare, Cull, DepthState, Format, Gpu, Pipeline, PipelineDesc, RenderPass, Topology, VertexAttr, VertexFormat, VertexLayout};
+use gfx_core;
+use gfx_core::Color;
+
+const GIZMOS_WGSL: str = "
+struct GizmoVertex {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec4f,
+}
+
+@vertex fn vs(@location(0) at: vec4f, @location(1) color: vec4f) -> GizmoVertex {
+    var out: GizmoVertex;
+    out.position = at;
+    out.color = color;
+    return out;
+}
+
+@fragment fn fs(in: GizmoVertex) -> @location(0) vec4f {
+    return in.color;
+}
+";
+
+/// Floats of a vertex as it is kept (a place in the world and a colour) and as it is sent
+/// (a place in clip space and a colour).
+const KEPT: usize = 7;
+const SENT: usize = 8;
+
+/// A run of vertices drawn the same way.
+#[copy]
+struct Run {
+    lines: bool,
+    xray: bool,
+    first: usize,
+    count: usize,
+}
+
+/// A batch of debug lines and solids.
+pub struct Gizmos {
+    /// Lines and triangles, each tested against the depth and drawn over everything.
+    pipelines: Vec<Pipeline>,
+    linear: bool,
+    xray: bool,
+    vertices: Vec<f32>,
+    runs: Vec<Run>,
+    buffer: Option<Buffer>,
+    /// Vertices the buffer holds of this frame.
+    used: usize,
+}
+
+impl Gizmos {
+    /// Gizmos for passes whose colour target has this format and this many samples a
+    /// texel, and a depth target of the format `depth`, if any.
+    pub fn new(gpu: &Gpu, format: Format, depth: Option<Format>, samples: u32) -> Result<Gizmos, gpu::Error> {
+        let shader = gpu.shader("gizmos", GIZMOS_WGSL)?;
+        let attrs = [VertexAttr::new(0, VertexFormat::F32x4, 0), VertexAttr::new(1, VertexFormat::F32x4, 16)];
+        let mut pipelines: Vec<Pipeline> = Vec::new();
+        let mut kind = 0;
+        while kind < 4 {
+            let (lines, xray) = (kind % 2 == 0, kind >= 2);
+            let state = match depth {
+                Some(depth) => Some(if xray { DepthState { write: false, compare: Compare::Always, ..DepthState::new(depth) } } else { DepthState { compare: Compare::LessEqual, ..DepthState::new(depth) } }),
+                None => None,
+            };
+            let pipeline = gpu.pipeline(&PipelineDesc {
+                label: "gizmos",
+                cull: Cull::None,
+                topology: if lines { Topology::Lines } else { Topology::Triangles },
+                depth: state,
+                samples,
+                ..PipelineDesc::new(&shader, [].as_slice(), [VertexLayout::new(32, attrs.as_slice())].as_slice(), [ColorTarget::blended(format, Blend::Alpha)].as_slice())
+            })?;
+            pipelines.push(pipeline);
+            kind += 1;
+        }
+        let linear = match format {
+            Format::Rgba8 => false,
+            Format::Bgra8 => false,
+            _ => true,
+        };
+        Ok(Gizmos { pipelines, linear, xray: false, vertices: Vec::new(), runs: Vec::new(), buffer: None, used: 0 })
+    }
+
+    /// Starts a frame: forgets what was added, and what is added hides behind things again.
+    pub fn begin(&mut self) {
+        self.vertices.clear();
+        self.runs.clear();
+        self.used = 0;
+        self.xray = false;
+    }
+
+    /// With `true`, what is added from now on is drawn over everything, whatever is in
+    /// front of it.
+    pub fn set_xray(&mut self, on: bool) {
+        self.xray = on;
+    }
+
+    /// How many vertices are waiting for the next flush.
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len() / KEPT
+    }
+
+    fn vertex(&mut self, lines: bool, at: Vec3, color: Color) {
+        let fits = if self.runs.len() > 0 {
+            let last = self.runs[self.runs.len() - 1];
+            last.lines == lines && last.xray == self.xray
+        } else {
+            false
+        };
+        if !fits {
+            self.runs.push(Run { lines, xray: self.xray, first: self.vertices.len() / KEPT, count: 0 });
+        }
+        let last = self.runs.len() - 1;
+        self.runs[last].count += 1;
+        self.vertices.push(at.x);
+        self.vertices.push(at.y);
+        self.vertices.push(at.z);
+        if self.linear {
+            self.vertices.push(gfx_core::decode_srgb(color.r as f32 / 255.0));
+            self.vertices.push(gfx_core::decode_srgb(color.g as f32 / 255.0));
+            self.vertices.push(gfx_core::decode_srgb(color.b as f32 / 255.0));
+        } else {
+            self.vertices.push(color.r as f32 / 255.0);
+            self.vertices.push(color.g as f32 / 255.0);
+            self.vertices.push(color.b as f32 / 255.0);
+        }
+        self.vertices.push(color.a as f32 / 255.0);
+    }
+
+    /// A line from `from` to `to`.
+    pub fn line(&mut self, from: Vec3, to: Vec3, color: Color) {
+        self.vertex(true, from, color);
+        self.vertex(true, to, color);
+    }
+
+    /// A line through the points, from each to the next.
+    pub fn path(&mut self, points: [Vec3], color: Color) {
+        let mut i = 1;
+        while i < points.len() {
+            self.line(points[i - 1], points[i], color);
+            i += 1;
+        }
+    }
+
+    /// A filled triangle, seen from both sides.
+    pub fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: Color) {
+        self.vertex(false, a, color);
+        self.vertex(false, b, color);
+        self.vertex(false, c, color);
+    }
+
+    /// Three short lines that cross at `at`, `size` long.
+    pub fn cross(&mut self, at: Vec3, size: f32, color: Color) {
+        let h = size * 0.5;
+        self.line(at - Vec3::new(h, 0.0, 0.0), at + Vec3::new(h, 0.0, 0.0), color);
+        self.line(at - Vec3::new(0.0, h, 0.0), at + Vec3::new(0.0, h, 0.0), color);
+        self.line(at - Vec3::new(0.0, 0.0, h), at + Vec3::new(0.0, 0.0, h), color);
+    }
+
+    /// The three axes of something at `at` turned by `rotation`: x red, y green, z blue,
+    /// each `size` long.
+    pub fn axes(&mut self, at: Vec3, rotation: Quat, size: f32) {
+        self.line(at, at + rotation.mul_vec3(Vec3::new(size, 0.0, 0.0)), Color::rgb(230, 60, 60));
+        self.line(at, at + rotation.mul_vec3(Vec3::new(0.0, size, 0.0)), Color::rgb(60, 200, 60));
+        self.line(at, at + rotation.mul_vec3(Vec3::new(0.0, 0.0, size)), Color::rgb(70, 110, 240));
+    }
+
+    /// A line from `from` to `to` with a head at `to`.
+    pub fn arrow(&mut self, from: Vec3, to: Vec3, color: Color) {
+        self.line(from, to, color);
+        let along = to - from;
+        let length = along.length();
+        if length <= 0.0 {
+            return;
+        }
+        let (u, v) = basis(along);
+        let back = to - along * (0.2f32.min(0.25 / length));
+        let wide = length * 0.2f32.min(0.25 / length) * 0.4;
+        self.line(to, back + u * wide, color);
+        self.line(to, back - u * wide, color);
+        self.line(to, back + v * wide, color);
+        self.line(to, back - v * wide, color);
+    }
+
+    /// A grid of `slices` by `slices` squares, each `spacing` wide, on the ground about the
+    /// origin; the two lines through the origin are in `axis_color`.
+    pub fn grid(&mut self, slices: i32, spacing: f32, color: Color, axis_color: Color) {
+        let half = slices / 2;
+        let edge = half as f32 * spacing;
+        for i in -half..=half {
+            let c = if i == 0 { axis_color } else { color };
+            let at = i as f32 * spacing;
+            self.line(Vec3::new(at, 0.0, -edge), Vec3::new(at, 0.0, edge), c);
+            self.line(Vec3::new(-edge, 0.0, at), Vec3::new(edge, 0.0, at), c);
+        }
+    }
+
+    /// The edges of a box of `size` about `center`.
+    pub fn cuboid(&mut self, center: Vec3, size: Vec3, color: Color) {
+        let p = box_corners(center, size);
+        for e in BOX_EDGES {
+            self.line(p[e[0]], p[e[1]], color);
+        }
+    }
+
+    /// The edges of a box of `size` about `center`, turned by `rotation`.
+    pub fn cuboid_turned(&mut self, center: Vec3, rotation: Quat, size: Vec3, color: Color) {
+        let p = box_corners(Vec3::new(0.0, 0.0, 0.0), size);
+        for e in BOX_EDGES {
+            self.line(center + rotation.mul_vec3(p[e[0]]), center + rotation.mul_vec3(p[e[1]]), color);
+        }
+    }
+
+    /// The edges of the box from `min` to `max`.
+    pub fn bounds(&mut self, min: Vec3, max: Vec3, color: Color) {
+        self.cuboid((min + max) * 0.5, max - min, color);
+    }
+
+    /// A filled box of `size` about `center`.
+    pub fn solid_cuboid(&mut self, center: Vec3, size: Vec3, color: Color) {
+        let p = box_corners(center, size);
+        for f in BOX_FACES {
+            self.triangle(p[f[0]], p[f[1]], p[f[2]], color);
+            self.triangle(p[f[0]], p[f[2]], p[f[3]], color);
+        }
+    }
+
+    /// A circle of `radius` about `center` in the plane that `normal` stands on.
+    pub fn circle(&mut self, center: Vec3, normal: Vec3, radius: f32, color: Color) {
+        let (u, v) = basis(normal);
+        let mut i = 0;
+        while i < SEGMENTS {
+            let a0 = (2.0 * f32::PI) * i as f32 / SEGMENTS as f32;
+            let a1 = (2.0 * f32::PI) * (i + 1) as f32 / SEGMENTS as f32;
+            self.line(center + (u * a0.cos() + v * a0.sin()) * radius, center + (u * a1.cos() + v * a1.sin()) * radius, color);
+            i += 1;
+        }
+    }
+
+    /// A sphere of `radius` about `center` as three circles.
+    pub fn sphere(&mut self, center: Vec3, radius: f32, color: Color) {
+        self.circle(center, Vec3::new(1.0, 0.0, 0.0), radius, color);
+        self.circle(center, Vec3::new(0.0, 1.0, 0.0), radius, color);
+        self.circle(center, Vec3::new(0.0, 0.0, 1.0), radius, color);
+    }
+
+    /// A filled sphere of `radius` about `center`.
+    pub fn solid_sphere(&mut self, center: Vec3, radius: f32, color: Color) {
+        let (rings, slices) = (12, 16);
+        for i in 0..rings {
+            let a0 = -90.0 + 180.0 * i as f32 / rings as f32;
+            let a1 = -90.0 + 180.0 * (i + 1) as f32 / rings as f32;
+            for j in 0..slices {
+                let b0 = 360.0 * j as f32 / slices as f32;
+                let b1 = 360.0 * (j + 1) as f32 / slices as f32;
+                let p00 = sphere_point(center, radius, a0, b0);
+                let p01 = sphere_point(center, radius, a0, b1);
+                let p10 = sphere_point(center, radius, a1, b0);
+                let p11 = sphere_point(center, radius, a1, b1);
+                self.triangle(p00, p11, p10, color);
+                self.triangle(p00, p01, p11, color);
+            }
+        }
+    }
+
+    /// A cylinder of `radius` from `from` to `to`: its two ends and lines between them.
+    pub fn cylinder(&mut self, from: Vec3, to: Vec3, radius: f32, color: Color) {
+        let axis = to - from;
+        let (u, v) = basis(axis);
+        self.circle(from, axis, radius, color);
+        self.circle(to, axis, radius, color);
+        let mut i = 0;
+        while i < 8 {
+            let a = (2.0 * f32::PI) * i as f32 / 8.0;
+            let d = (u * a.cos() + v * a.sin()) * radius;
+            self.line(from + d, to + d, color);
+            i += 1;
+        }
+    }
+
+    /// A filled cylinder from `from` to `to`, `start_radius` wide at `from` and
+    /// `end_radius` at `to`: a cone when one of them is 0.
+    pub fn solid_cylinder(&mut self, from: Vec3, to: Vec3, start_radius: f32, end_radius: f32, color: Color) {
+        let (u, v) = basis(to - from);
+        let mut i = 0;
+        while i < SEGMENTS {
+            let a0 = (2.0 * f32::PI) * i as f32 / SEGMENTS as f32;
+            let a1 = (2.0 * f32::PI) * (i + 1) as f32 / SEGMENTS as f32;
+            let d0 = u * a0.cos() + v * a0.sin();
+            let d1 = u * a1.cos() + v * a1.sin();
+            let (s0, s1) = (from + d0 * start_radius, from + d1 * start_radius);
+            let (e0, e1) = (to + d0 * end_radius, to + d1 * end_radius);
+            self.triangle(s0, s1, e1, color);
+            self.triangle(s0, e1, e0, color);
+            if start_radius > 0.0 {
+                self.triangle(from, s1, s0, color);
+            }
+            if end_radius > 0.0 {
+                self.triangle(to, e0, e1, color);
+            }
+            i += 1;
+        }
+    }
+
+    /// A capsule of `radius` about the line from `from` to `to`: a cylinder with a sphere
+    /// at each end.
+    pub fn capsule(&mut self, from: Vec3, to: Vec3, radius: f32, color: Color) {
+        self.cylinder(from, to, radius, color);
+        self.sphere(from, radius, color);
+        self.sphere(to, radius, color);
+    }
+
+    /// The edges of what a camera sees, given the matrix that takes its clip space to the
+    /// world (the inverse of what [Gizmos::flush] is given for it).
+    pub fn frustum(&mut self, world_from_clip: Mat4, color: Color) {
+        let mut p = box_corners(Vec3::new(0.0, 0.0, 0.5), Vec3::new(2.0, 2.0, 1.0));
+        let mut i = 0;
+        while i < 8 {
+            let at = world_from_clip.mul_vec4(Vec4::new(p[i].x, p[i].y, p[i].z, 1.0));
+            let w = if at.w.abs() > 0.000001 { at.w } else { 0.000001 };
+            p[i] = Vec3::new(at.x / w, at.y / w, at.z / w);
+            i += 1;
+        }
+        for e in BOX_EDGES {
+            self.line(p[e[0]], p[e[1]], color);
+        }
+    }
+
+    /// Draws into a pass what was added since the last flush, as the camera with the matrix
+    /// `clip_from_world` (its projection times its view) sees it.
+    pub fn flush(&mut self, gpu: &Gpu, pass: &RenderPass, clip_from_world: Mat4) {
+        let count = self.vertices.len() / KEPT;
+        if count == 0 {
+            return;
+        }
+        let mut sent: Vec<f32> = Vec::with_capacity(count * SENT);
+        let mut i = 0;
+        while i < count {
+            let at = i * KEPT;
+            let clip = clip_from_world.mul_vec4(Vec4::new(self.vertices[at], self.vertices[at + 1], self.vertices[at + 2], 1.0));
+            sent.push(clip.x);
+            sent.push(clip.y);
+            sent.push(clip.z);
+            sent.push(clip.w);
+            sent.push(self.vertices[at + 3]);
+            sent.push(self.vertices[at + 4]);
+            sent.push(self.vertices[at + 5]);
+            sent.push(self.vertices[at + 6]);
+            i += 1;
+        }
+        // what is new goes after what the buffer holds of this frame, or into a bigger one
+        let needed = ((self.used + count) * SENT * 4) as u64;
+        let fits = match &self.buffer {
+            Some(buffer) => buffer.size() >= needed,
+            None => false,
+        };
+        if !fits {
+            self.buffer = Some(gpu.buffer("gizmos", BufferKind::Vertex, (needed * 2).max(65536)));
+            self.used = 0;
+        }
+        match &self.buffer {
+            Some(buffer) => {
+                gpu.write_buffer(buffer, (self.used * SENT * 4) as u64, gpu::bytes_of(sent.as_slice()));
+                pass.vertices(0, buffer);
+                for run in self.runs.iter() {
+                    let pipeline = (if run.lines { 0 } else { 1 }) + (if run.xray { 2 } else { 0 });
+                    pass.pipeline(&self.pipelines[pipeline]);
+                    pass.draw_from((self.used + run.first) as u32, run.count as u32, 1);
+                }
+            }
+            None => {}
+        }
+        self.used += count;
+        self.vertices.clear();
+        self.runs.clear();
+    }
+}
+
+/// The sides of a circle.
+const SEGMENTS: i32 = 32;
+
+const BOX_FACES: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [3, 7, 6, 2], [0, 4, 7, 3], [1, 2, 6, 5]];
+const BOX_EDGES: [[usize; 2]; 12] = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+
+fn box_corners(center: Vec3, size: Vec3) -> [Vec3; 8] {
+    let h = size * 0.5;
+    let c = center;
+    [
+        Vec3::new(c.x - h.x, c.y - h.y, c.z - h.z),
+        Vec3::new(c.x + h.x, c.y - h.y, c.z - h.z),
+        Vec3::new(c.x + h.x, c.y + h.y, c.z - h.z),
+        Vec3::new(c.x - h.x, c.y + h.y, c.z - h.z),
+        Vec3::new(c.x - h.x, c.y - h.y, c.z + h.z),
+        Vec3::new(c.x + h.x, c.y - h.y, c.z + h.z),
+        Vec3::new(c.x + h.x, c.y + h.y, c.z + h.z),
+        Vec3::new(c.x - h.x, c.y + h.y, c.z + h.z),
+    ]
+}
+
+fn sphere_point(center: Vec3, radius: f32, ring: f32, slice: f32) -> Vec3 {
+    let lat = ring.to_radians();
+    let lon = slice.to_radians();
+    center + Vec3::new(lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()) * radius
+}
+
+/// Two directions square to `axis` and to each other.
+fn basis(axis: Vec3) -> (Vec3, Vec3) {
+    let a = axis.normalize_or_zero();
+    let helper = if a.y.abs() < 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let u = a.cross(helper).normalize_or_zero();
+    let v = a.cross(u);
+    (u, v)
+}

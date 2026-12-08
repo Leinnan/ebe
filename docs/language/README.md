@@ -24,7 +24,8 @@ This reference describes what the compiler implements today, in thirteen chapter
 7. [Equality, ordering, hashing, formatting](equality-and-formatting.md): what every type
    gets without an impl, format strings, assertions, panics and `#[track_caller]`.
 8. [Reflection](reflection.md): `#[reflect]` types, `type_info`, values read and built
-   through `core::reflect`, and `core::json`.
+   through `core::reflect`, `core::json`, `core::ron`, `core::toml`, `core::csv` and
+   `core::msgpack`.
 9. [Threads](threads.md): `core::thread`, `Send` and `Sync`, closures that cross threads,
    `Arc`, locks, channels, pools and atomics.
 10. [Tests, documentation and warnings](tests-and-docs.md): `#[test]` and `_test.ebe` files,

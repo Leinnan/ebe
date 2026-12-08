@@ -1,0 +1,263 @@
+//! Docking, from ImGui's docking branch: windows dragged into one another become tabs, or
+//! into a dock space, which splits to hold them side by side.
+//!
+//! [enable_docking] turns it on. A dock space ([dock_space], or [dock_space_over_viewport]
+//! for the whole window) is submitted each frame before the windows it holds; ImGui keeps
+//! what the user arranges in it with the rest of its settings
+//! ([save_ini_settings_to_memory]). A program gives a dock space its first arrangement, or
+//! puts it back, with a [DockLayout]: split nodes and windows docked into them by name.
+
+use imgui::sys;
+
+/// Turns docking on or off for the context (`ImGuiConfigFlags_DockingEnable`). With it on,
+/// a window dragged by its title bar onto another docks there.
+pub fn enable_docking(on: bool) {
+    let io = io();
+    let flags = io.config_flags();
+    io.set_config_flags(if on { flags | CONFIG_FLAGS_DOCKING_ENABLE } else { flags & !CONFIG_FLAGS_DOCKING_ENABLE });
+}
+
+/// Whether docking is on.
+pub fn docking_enabled() -> bool {
+    io().config_flags() & CONFIG_FLAGS_DOCKING_ENABLE != 0
+}
+
+/// A dock space of `size` (0 for the room left in the window, negative for that less so
+/// much) in the current window, `id` from [get_id], with `DOCK_NODE_FLAGS_*`. Returns `id`.
+/// Submit it before the windows it holds. A dock space not submitted in a frame loses its
+/// windows unless it is submitted with `DOCK_NODE_FLAGS_KEEP_ALIVE_ONLY`, which keeps it
+/// without drawing it: a program with several arrangements keeps the others alive so.
+pub fn dock_space(id: u32, size: Vec2, flags: i32) -> u32 {
+    unchecked { sys::ImGui_DockSpaceEx(id, v2(size), flags, null::<sys::ImGuiWindowClass>()) }
+}
+
+/// A dock space over the whole of the main window (less its menu bar), `id` from [get_id]
+/// (0 for ImGui's own), with `DOCK_NODE_FLAGS_*`. `DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE`
+/// leaves the central node unpainted, so the game drawn beneath shows through it.
+pub fn dock_space_over_viewport(id: u32, flags: i32) -> u32 {
+    unchecked { sys::ImGui_DockSpaceOverViewportEx(id, sys::ImGui_GetMainViewport(), flags, null::<sys::ImGuiWindowClass>()) }
+}
+
+/// Docks the next window into node `id` (a dock space or a node a [DockLayout] made), as
+/// `cond` (`COND_*`) says.
+pub fn set_next_window_dock_id(id: u32, cond: i32) {
+    unchecked {
+        sys::ImGui_SetNextWindowDockID(id, cond);
+    }
+}
+
+/// The node the current window is docked in, 0 when it floats.
+pub fn window_dock_id() -> u32 {
+    unchecked { sys::ImGui_GetWindowDockID() }
+}
+
+/// Whether the current window is docked.
+pub fn is_window_docked() -> bool {
+    unchecked { sys::ImGui_IsWindowDocked() }
+}
+
+/// Whether dock space or node `id` exists: made this session, or read from the settings. A
+/// program lays a dock space out ([DockLayout]) only when it does not.
+pub fn dock_node_exists(id: u32) -> bool {
+    unchecked { ebe_imgui_dock_node_exists(id) }
+}
+
+/// Where the central node of dock space `id` is, as `(position, size)` in ImGui's
+/// coordinates: the room the docked windows leave, where a program draws its view. `None`
+/// before the dock space is first submitted.
+pub fn dock_central_rect(id: u32) -> Option<(Vec2, Vec2)> {
+    let mut out: [f32; 4] = [0.0; 4];
+    if unchecked { ebe_imgui_dock_central_rect(id, out.as_mut_slice().ptr()) } {
+        Some((vec2(out[0], out[1]), vec2(out[2], out[3])))
+    } else {
+        None
+    }
+}
+
+/// The main window's work area as `(position, size)`: all of it but its menu bar. What
+/// [dock_space_over_viewport] covers.
+pub fn main_work_rect() -> (Vec2, Vec2) {
+    unchecked {
+        let viewport = sys::ImGui_GetMainViewport();
+        (vec2_of((*viewport).WorkPos), vec2_of((*viewport).WorkSize))
+    }
+}
+
+/// A dock space being laid out: it starts empty, as one node, which [DockLayout::split]
+/// cuts in two and two again; [DockLayout::dock] puts windows, by name, into the nodes.
+/// [DockLayout::finish] ends it. Lay a dock space out during a frame, before submitting it.
+///
+/// ```ebe no_run
+/// use imgui;
+///
+/// let id = imgui::get_id("editor");
+/// if !imgui::dock_node_exists(id) {
+///     let (at, size) = imgui::main_work_rect();
+///     let layout = imgui::DockLayout::new(id, at, size);
+///     let (left, center) = layout.split(layout.root(), imgui::DIR_LEFT, 0.2);
+///     let (bottom, _view) = layout.split(center, imgui::DIR_DOWN, 0.25);
+///     layout.dock("Outliner", left);
+///     layout.dock("Log", bottom);
+///     layout.finish();
+/// }
+/// imgui::dock_space_over_viewport(id, imgui::DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE);
+/// ```
+pub struct DockLayout {
+    root: u32,
+}
+
+impl DockLayout {
+    /// Empties dock space `id` (what was docked in it floats until docked again) and makes
+    /// it one node at `at` of `size`, as the dock space will be when submitted.
+    pub fn new(id: u32, at: Vec2, size: Vec2) -> DockLayout {
+        DockLayout::with_flags(id, at, size, 0)
+    }
+
+    /// [DockLayout::new] with `DOCK_NODE_FLAGS_*` on the dock space.
+    pub fn with_flags(id: u32, at: Vec2, size: Vec2, flags: i32) -> DockLayout {
+        unchecked {
+            ebe_imgui_dock_builder_reset(id, at.x, at.y, size.x, size.y, flags);
+        }
+        DockLayout { root: id }
+    }
+
+    /// The dock space's own node, before it is split.
+    pub fn root(&self) -> u32 {
+        self.root
+    }
+
+    /// Splits `node` in two: the part towards `dir` (`DIR_LEFT`, `DIR_RIGHT`, `DIR_UP`,
+    /// `DIR_DOWN`) takes `ratio` of it. Returns `(that part, the rest)`; the rest keeps
+    /// the central node if `node` had it, so split the view's node each time to leave the
+    /// view in the middle.
+    pub fn split(&self, node: u32, dir: i32, ratio: f32) -> (u32, u32) {
+        let mut rest: u32 = 0;
+        let at = unchecked { ebe_imgui_dock_builder_split(node, dir, ratio, &mut rest as *u32) };
+        (at, rest)
+    }
+
+    /// Docks the window titled `name` (its whole title, `##` part included) into `node`;
+    /// several in one node are its tabs, the first docked shown.
+    pub fn dock(&self, name: str, node: u32) {
+        unchecked {
+            ebe_imgui_dock_builder_dock_window(cstr(name), node);
+        }
+    }
+
+    /// Ends the layout: ImGui works out the nodes' sizes.
+    pub fn finish(self) {
+        unchecked {
+            ebe_imgui_dock_builder_finish(self.root);
+        }
+    }
+}
+
+impl DockLayout {
+    /// [DockLayout::new] for a dock space over the main window
+    /// ([dock_space_over_viewport]): its work area's place and size.
+    pub fn over_viewport(id: u32) -> DockLayout {
+        let (at, size) = main_work_rect();
+        DockLayout::new(id, at, size)
+    }
+}
+
+/// Several arrangements of dock spaces over the main window, one shown at a time (an
+/// editor's modes, each with its own panes). Each frame, lay out the shown one when
+/// [Workspaces::needs_layout] says so, then [Workspaces::submit]: the shown one over the
+/// window with its central node left clear for the game, the others kept alive unseen.
+///
+/// A window is docked in one place only: a pane shown in two workspaces needs a title of
+/// its own in each, such as `Outliner###edit.outliner` and `Outliner###layouts.outliner`.
+pub struct Workspaces {
+    names: Vec<String>,
+    shown: usize,
+    reset: Vec<bool>,
+    flags: i32,
+}
+
+impl Workspaces {
+    /// Workspaces of these names (each a dock space's id string), the first shown. There
+    /// must be at least one.
+    pub fn new(names: [str]) -> Workspaces {
+        assert(names.len() > 0);
+        let mut list: Vec<String> = Vec::new();
+        let mut reset: Vec<bool> = Vec::new();
+        for n in names.iter() {
+            list.push(String::from(*n));
+            reset.push(false);
+        }
+        Workspaces { names: list, shown: 0, reset, flags: DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE }
+    }
+
+    /// With these `DOCK_NODE_FLAGS_*` on the shown dock space instead of
+    /// `DOCK_NODE_FLAGS_PASSTHRU_CENTRAL_NODE`.
+    pub fn with_flags(self, flags: i32) -> Workspaces {
+        Workspaces { flags, ..self }
+    }
+
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// The name of workspace `index`.
+    pub fn name(&self, index: usize) -> str {
+        self.names[index].as_str()
+    }
+
+    /// The one shown.
+    pub fn shown(&self) -> usize {
+        self.shown
+    }
+
+    /// Shows workspace `index` from the next [Workspaces::submit].
+    pub fn show(&mut self, index: usize) {
+        if index < self.names.len() {
+            self.shown = index;
+        }
+    }
+
+    /// The dock space id of workspace `index`. Within a frame.
+    pub fn id(&self, index: usize) -> u32 {
+        get_id(self.names[index].as_str())
+    }
+
+    /// Puts workspace `index` back as the program lays it out: [Workspaces::needs_layout]
+    /// asks for it again when it is next shown.
+    pub fn reset(&mut self, index: usize) {
+        if index < self.reset.len() {
+            self.reset[index] = true;
+        }
+    }
+
+    /// The id of the shown dock space when it needs laying out, before [Workspaces::submit]:
+    /// it has never been seen (nor read from the settings), or was [Workspaces::reset].
+    /// Lay it out with [DockLayout::over_viewport].
+    pub fn needs_layout(&mut self) -> Option<u32> {
+        let id = self.id(self.shown);
+        if self.reset[self.shown] || !dock_node_exists(id) {
+            self.reset[self.shown] = false;
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Submits the dock spaces: the shown one over the main window, the others (those
+    /// shown before or read from the settings) kept alive. Returns the shown one's id
+    /// ([dock_central_rect] says where the view is). Call it before the windows docked in
+    /// them.
+    pub fn submit(&self) -> u32 {
+        // every dock space over the window shares one host window, whose flags the first
+        // call of the frame sets: the shown one goes first, so its own flags hold
+        let shown = dock_space_over_viewport(self.id(self.shown), self.flags);
+        for i in 0..self.names.len() {
+            // one never shown has nothing to keep, and would no longer ask to be laid out
+            let id = self.id(i);
+            if i != self.shown && dock_node_exists(id) {
+                dock_space_over_viewport(id, DOCK_NODE_FLAGS_KEEP_ALIVE_ONLY);
+            }
+        }
+        shown
+    }
+}

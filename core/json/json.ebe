@@ -6,19 +6,31 @@
 //! an object with the name as its only member: `{"Circle": 1.5}`,
 //! `{"Rect": {"w": 2.0, "h": 3.0}}`, `{"Pair": [1, 2]}`.
 //!
-//! `#[json(rename = "other")]` on a field or a variant gives it another name in the text.
+//! Attributes say how a field or variant appears in the text, as `serde`'s do:
+//!
+//! * `#[json(rename = "other")]` on a field or a variant gives it another name.
+//! * `#[json(rename_all = "camelCase")]` on a struct renames its fields, on an enum its
+//!   variants, in any case [core::reflect::recase] knows (`snake_case`, `lowercase`,
+//!   `kebab-case`, `SCREAMING_SNAKE_CASE`, ..).
+//! * `#[json(alias = "old")]` on a field or a variant lets reading take another name too.
+//! * `#[json(skip)]` on a field leaves it out of the text; reading gives it its default.
+//! * `#[default]` on a field gives a missing field its type's `Default::default()`, and
+//!   `#[default(1.5)]` (or `#[default(Medium)]`, `#[default("text")]`) the value that RON
+//!   text is. On a struct it takes every missing field from the struct's own `Default`, as
+//!   `#[serde(default)]` on a struct does.
 //!
 //! [to_string] writes a value and [from_str] reads one; [write] and [read] do the same for
 //! a value known only by its [core::reflect::TypeInfo]. [read_into] changes a value that is
-//! already there, field by field, leaving what the text does not mention as it was. Text is written compactly, without
-//! spaces or line breaks. Reading skips members the type has no field for and leaves a
-//! missing `Option` field `None`; any other missing field is an error. A failure is an
-//! [Error] that says where in the text reading stopped. NaN, the infinities, pointers and
-//! functions cannot be written, and a `str`, a slice or a reference cannot be read, having
-//! nothing to borrow from.
+//! already there, field by field, leaving what the text does not mention as it was. Text is
+//! written compactly, without spaces or line breaks. Reading skips members the type has no
+//! field for and leaves a missing `Option` field `None`; any other missing field without a
+//! default is an error. A failure is an [Error] that says where in the text reading stopped.
+//! NaN, the infinities, pointers and functions cannot be written, and a `str`, a slice or a
+//! reference cannot be read, having nothing to borrow from.
 
 use core::{char_from, fmt_float_json};
 use core::reflect;
+use core::ron;
 use core::reflect::{Attr, Builder, Field, Kind, Mut, Ref, TypeInfo, Value, Variant, VariantKind};
 
 /// Why a value could not be written, or a text could not be read.
@@ -51,17 +63,79 @@ fn built<T>(result: Result<T, reflect::Error>, offset: usize) -> Result<T, Error
     }
 }
 
-/// The name a field or a variant has in the text.
-fn json_name(name: str, attrs: [Attr]) -> str {
+/// The value of `key` in a `#[json(..)]` attribute; `Some("")` for a flag such as `skip`.
+fn json_arg(attrs: [Attr], key: str) -> Option<str> {
     for attr in attrs {
         if attr.name == "json" {
-            match attr.get("rename") {
-                Some(other) => return other,
+            match attr.get(key) {
+                Some(value) => return Some(value),
                 None => {}
             }
         }
     }
-    name
+    None
+}
+
+fn json_flag(attrs: [Attr], key: str) -> bool {
+    json_arg(attrs, key).is_some()
+}
+
+/// The case a type's `rename_all` asks for the names of its fields (a struct) or of its
+/// variants (an enum).
+fn names_case(info: &TypeInfo) -> Option<str> {
+    json_arg(info.attrs, "rename_all")
+}
+
+/// The name a field or a variant has in the text: its own `rename`, or its name in the case
+/// `case` asks for.
+fn json_name(name: str, attrs: [Attr], case: Option<str>) -> String {
+    match json_arg(attrs, "rename") {
+        Some(other) => return String::from(other),
+        None => {}
+    }
+    match case {
+        Some(case) => reflect::recase(name, case),
+        None => String::from(name),
+    }
+}
+
+/// Whether `text` names the field or variant: its name in the text, or one of its
+/// `#[json(alias = "..")]`.
+fn is_named(name: str, attrs: [Attr], case: Option<str>, text: str) -> bool {
+    if json_name(name, attrs, case).as_str() == text {
+        return true;
+    }
+    for attr in attrs {
+        if attr.name == "json" {
+            for arg in attr.args {
+                if arg.key == "alias" && arg.value == text {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The case the fields of a struct are renamed into; the fields of a variant keep theirs, as
+/// `serde`'s `rename_all` on an enum renames only the variants.
+fn fields_case(info: &TypeInfo) -> Option<str> {
+    match info.kind {
+        Kind::Struct => names_case(info),
+        _ => None,
+    }
+}
+
+/// The field of `fields` that `text` names, or `fields.len()`. Skipped fields are never named.
+fn field_named(fields: [Field], case: Option<str>, text: str) -> usize {
+    let mut i = 0;
+    while i < fields.len() {
+        if !json_flag(fields[i].attrs, "skip") && is_named(fields[i].name, fields[i].attrs, case, text) {
+            return i;
+        }
+        i += 1;
+    }
+    fields.len()
 }
 
 // --- writing -----------------------------------------------------------------------------------
@@ -116,13 +190,20 @@ fn write_float(value: f64, out: &mut String) -> Result<(), Error> {
 /// The fields of a struct or of a variant, as the members of an object.
 fn write_members(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> {
     let fields = value.fields();
+    let case = fields_case(value.info());
     out.push_byte(b'{');
+    let mut first = true;
     let mut i = 0;
     while i < fields.len() {
-        if i > 0 {
+        if json_flag(fields[i].attrs, "skip") {
+            i += 1;
+            continue;
+        }
+        if !first {
             out.push_byte(b',');
         }
-        write_string(json_name(fields[i].name, fields[i].attrs), out);
+        first = false;
+        write_string(json_name(fields[i].name, fields[i].attrs, case).as_str(), out);
         out.push_byte(b':');
         write_value(value.field_at(i), out, depth)?;
         i += 1;
@@ -188,7 +269,8 @@ fn write_value(value: Ref, out: &mut String, depth: usize) -> Result<(), Error> 
         Kind::Tuple => write_parts(value, out, next)?,
         Kind::Enum => {
             let variant = value.variant().unwrap();
-            let name = json_name(variant.name, variant.attrs);
+            let named = json_name(variant.name, variant.attrs, names_case(value.info()));
+            let name = named.as_str();
             match variant.kind {
                 VariantKind::Unit => write_string(name, out),
                 VariantKind::Tuple => {
@@ -519,28 +601,24 @@ impl Parser {
         Ok(())
     }
 
-    /// The members of an object, each into the field of `builder` that has its name.
-    /// Members the type has no field for are skipped; an `Option` the text does not
-    /// mention is `None`.
-    fn members(&mut self, builder: &mut Builder) -> Result<(), Error> {
+    /// The members of an object, each into the field of `builder` that has its name. `owner`
+    /// is the struct, or the enum of a variant, the fields belong to; `name` names it in
+    /// messages. Members the type has no field for are skipped; fields the text does not
+    /// mention are filled by [Parser::fill_missing].
+    fn members(&mut self, builder: &mut Builder, owner: &TypeInfo, name: str) -> Result<(), Error> {
+        let at = self.pos;
         self.expect(b'{', "`{`")?;
+        let case = fields_case(owner);
         if !self.eat(b'}') {
             loop {
-                let at = self.pos;
-                let name = self.string()?;
+                let key_at = self.pos;
+                let key = self.string()?;
                 self.expect(b':', "`:`")?;
                 let fields = builder.fields();
-                let mut found = fields.len();
-                let mut i = 0;
-                while i < fields.len() {
-                    if json_name(fields[i].name, fields[i].attrs) == name.as_str() {
-                        found = i;
-                    }
-                    i += 1;
-                }
+                let found = field_named(fields, case, key.as_str());
                 if found < fields.len() {
                     let value = self.value(fields[found].ty)?;
-                    built(builder.set(found, value), at)?;
+                    built(builder.set(found, value), key_at)?;
                 } else {
                     self.skip_value()?;
                 }
@@ -550,17 +628,90 @@ impl Parser {
                 self.expect(b',', "`,` or `}`")?;
             }
         }
-        let mut i = 0;
-        while i < builder.len() {
-            if !builder.is_set(i) {
-                match builder.info_of(i).kind {
-                    Kind::Option => {
-                        let none = built(Value::none(builder.info_of(i)), self.pos)?;
-                        built(builder.set(i, none), self.pos)?;
-                    }
-                    _ => {}
-                }
+        self.fill_missing(builder, owner, name, at)
+    }
+
+    /// The value a missing field gets from its `#[default]`, if it has one.
+    fn field_default(&self, field: Field, at: usize) -> Result<Option<Value>, Error> {
+        let attr = match field.attr("default") {
+            Some(attr) => attr,
+            None => return Ok(None),
+        };
+        if attr.args.len() == 0 {
+            if !field.ty.has_default() {
+                let why = format("`{}` does not implement `Default`", field.ty.name);
+                return fail(format("field `{}` is `#[default]`, but {}", field.name, why), at);
             }
+            return Ok(Some(built(Value::default_of(field.ty), at)?));
+        }
+        // `#[default(1.5)]` and `#[default(Medium)]` keep the text after the name, a
+        // `#[default("text")]` the text inside the quotes; RON reads them, as it does for
+        // every format, so one attribute serves them all
+        let arg = attr.args[0];
+        let text = if arg.value.is_empty() { arg.key } else { arg.value };
+        match field.ty.kind {
+            Kind::String => return Ok(Some(Value::of(String::from(text)))),
+            _ => {}
+        }
+        match ron::read(text, field.ty) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) => fail(format("the default `{}` of field `{}` is not a `{}`: {}", text, field.name, field.ty.name, e.message), at),
+        }
+    }
+
+    /// Give the fields the text left out what their attributes or their type say: their
+    /// `#[default]`, the field of `T::default()` for a struct marked `#[default]`, the default
+    /// of a `skip` field's type, or `None`. Any other missing field is an error.
+    fn fill_missing(&self, builder: &mut Builder, owner: &TypeInfo, name: str, at: usize) -> Result<(), Error> {
+        let fields = builder.fields();
+        let whole_default = match owner.kind {
+            Kind::Struct => owner.attr("default").is_some(),
+            _ => false,
+        };
+        let mut whole: Option<Value> = None;
+        let mut i = 0;
+        while i < fields.len() {
+            if builder.is_set(i) {
+                i += 1;
+                continue;
+            }
+            let field = fields[i];
+            let value = match self.field_default(field, at)? {
+                Some(value) => value,
+                None => {
+                    if whole_default {
+                        if whole.is_none() {
+                            if !owner.has_default() {
+                                let why = format("`{}` does not implement `Default`", owner.name);
+                                return fail(format("`{}` is `#[default]`, but {}", owner.name, why), at);
+                            }
+                            whole = Some(built(Value::default_of(owner), at)?);
+                        }
+                        let copy = match &whole {
+                            Some(made) => made.as_ref().field_at(i).to_value(),
+                            None => None,
+                        };
+                        match copy {
+                            Some(value) => value,
+                            None => {
+                                let why = format("a `{}` cannot be copied", field.ty.name);
+                                return fail(format("missing field `{}` of `{}`: {}", field.name, name, why), at);
+                            }
+                        }
+                    } else if json_flag(field.attrs, "skip") && field.ty.has_default() {
+                        built(Value::default_of(field.ty), at)?
+                    } else {
+                        match field.ty.kind {
+                            Kind::Option => built(Value::none(field.ty), at)?,
+                            _ => {
+                                let shown = json_name(field.name, field.attrs, fields_case(owner));
+                                return fail(format("missing field `{}` of `{}`", shown, name), at);
+                            }
+                        }
+                    }
+                }
+            };
+            built(builder.set(i, value), at)?;
             i += 1;
         }
         Ok(())
@@ -592,7 +743,7 @@ impl Parser {
         let name = self.string()?;
         let mut found: Option<Variant> = None;
         for variant in info.variants {
-            if json_name(variant.name, variant.attrs) == name.as_str() {
+            if is_named(variant.name, variant.attrs, names_case(info), name.as_str()) {
                 found = Some(variant);
             }
         }
@@ -620,7 +771,7 @@ impl Parser {
                         self.parts(&mut builder)?;
                     }
                 }
-                VariantKind::Record => self.members(&mut builder)?,
+                VariantKind::Record => self.members(&mut builder, info, variant.name)?,
             }
             self.expect(b'}', "`}`")?;
         }
@@ -701,7 +852,7 @@ impl Parser {
             }
             Kind::Struct => {
                 let mut builder = built(Builder::new(info), at)?;
-                self.members(&mut builder)?;
+                self.members(&mut builder, info, info.name)?;
                 built(builder.finish(), at)?
             }
             Kind::Tuple | Kind::Array => {
@@ -839,14 +990,7 @@ impl Parser {
                 let name = self.string()?;
                 self.expect(b':', "`:`")?;
                 let fields = target.as_ref().fields();
-                let mut found = fields.len();
-                let mut i = 0;
-                while i < fields.len() {
-                    if json_name(fields[i].name, fields[i].attrs) == name.as_str() {
-                        found = i;
-                    }
-                    i += 1;
-                }
+                let found = field_named(fields, fields_case(target.info()), name.as_str());
                 if found < fields.len() {
                     let inner = if path.is_empty() { name.clone() } else { format("{}.{}", path, name) };
                     let start = self.pos;

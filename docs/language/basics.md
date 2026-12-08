@@ -18,6 +18,23 @@
 | `()` | Unit. `!` is the type of expressions that never return. |
 | structs, enums | User-defined. Generic over types: `struct Pair<A, B> { .. }`. |
 
+`type` gives a type another name, which stands for it wherever it is written. It is not a
+type of its own: values of the two mix freely. An alias can take type parameters, and can
+be `pub` and imported like a type:
+
+```ebe
+pub type Meters = f32;
+pub type ByName<V> = Map<String, V>;
+type Row = [u8; WIDTH];
+
+let mut heights: ByName<Meters> = Map::new();
+let origin = Here { x: 0, y: 0 };   // `type Here = Point;`: values are made, matched
+let zero = Here::ZERO;              // and named through it as through `Point`
+```
+
+An alias cannot name itself, even through another alias, and its type parameters take no
+bounds.
+
 Conversions are explicit with `as` (between numbers, `bool`/`char` to integers, `u8` to
 `char`, pointers and integers, references to raw pointers, an enum without fields to an
 integer).
@@ -110,6 +127,20 @@ const DEFAULT_COLOR: Option<Rgb> = Some(Rgb { r: 255, g: 0, b: 0 });
 let mut p = ORIGIN;          // a copy
 let thousand = POWERS[3];    // read in place
 ```
+
+The impl of a struct or an enum can hold constants too, named like its functions:
+
+```ebe
+impl Point {
+    pub const ZERO: Point = Point { x: 0, y: 0 };
+    pub const UNIT_X: Self = Self { x: 1, y: 0 };
+    pub const DIMENSIONS: usize = 2;
+}
+let coords: [i32; Point::DIMENSIONS] = [Point::UNIT_X.x, Point::ZERO.y];
+```
+
+Inside the impl they are also `Self::NAME`. The impl must be for one type, without type
+parameters, and traits do not have constants yet.
 
 `while let pattern = value { .. }` loops as long as the pattern matches. The compound
 assignments are `+= -= *= /= %= &= |= ^= <<= >>=`.

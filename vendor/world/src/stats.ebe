@@ -1,0 +1,102 @@
+// What a world holds and how much room it takes, for tools and overlays.
+
+/// One component table, from [World::stats].
+pub struct TableStats {
+    /// The component type's name.
+    pub name: str,
+    /// Its number, as [World::with_reflected] takes it.
+    pub id: u64,
+    /// How many entities have one.
+    pub len: usize,
+    /// The bytes the table takes, roughly: components, entities, ticks and the index.
+    pub bytes: usize,
+    /// Whether a group ([World::group]) owns the table.
+    pub grouped: bool,
+    /// Whether hooks or lifecycle observers watch the type.
+    pub hooked: bool,
+    /// Whether the type is one side of a relationship.
+    pub relationship: bool,
+}
+
+/// What a world holds, from [World::stats].
+pub struct WorldStats {
+    /// Entities alive.
+    pub entities: usize,
+    /// Entities reserved for the next [World::apply_deferred].
+    pub reserved: usize,
+    /// The component tables, largest first.
+    pub tables: Vec<TableStats>,
+    /// The bytes all tables take, roughly.
+    pub bytes: usize,
+    /// How many resources there are.
+    pub resources: usize,
+    /// How many observers there are, of every event type.
+    pub observers: usize,
+    /// How many component types have hooks.
+    pub hooked_types: usize,
+    /// The groups, by their types' names, with how many entities each holds.
+    pub groups: Vec<(Vec<str>, usize)>,
+    /// How many relationship types the world keeps in step.
+    pub relationships: usize,
+    /// Changes waiting for [World::apply_deferred].
+    pub deferred: usize,
+}
+
+impl World {
+    /// What the world holds and how much room it takes: for a debug overlay or a log line.
+    pub fn stats(&self) -> WorldStats {
+        let mut tables: Vec<TableStats> = Vec::new();
+        let mut bytes = 0usize;
+        for column in &self.columns {
+            let flags = column.flags();
+            let size = column.bytes();
+            bytes += size;
+            tables.push(TableStats {
+                name: column.type_name(),
+                id: column.type_id(),
+                len: column.len(),
+                bytes: size,
+                grouped: column.group() != NO_GROUP,
+                hooked: (flags & HOOKED) != 0,
+                relationship: (flags & RELATION) != 0,
+            });
+        }
+        tables.as_mut_slice().sort_by(|a: &TableStats, b: &TableStats| -> Ordering {
+            if a.len > b.len { Ordering::Less } else if a.len < b.len { Ordering::Greater } else { Ordering::Equal }
+        });
+        let mut observers = 0usize;
+        for id in self.watchers.sets.keys() {
+            observers += self.observer_count_by_id(*id);
+        }
+        let mut groups: Vec<(Vec<str>, usize)> = Vec::new();
+        for group in &self.groups {
+            let mut names: Vec<str> = Vec::new();
+            for column in &group.columns {
+                names.push(self.columns[*column as usize].type_name());
+            }
+            groups.push((names, group.len));
+        }
+        WorldStats {
+            entities: self.entities.live,
+            reserved: self.entities.reserved.len(),
+            tables,
+            bytes,
+            resources: self.resources.len(),
+            observers,
+            hooked_types: self.watchers.hooks.len(),
+            groups,
+            relationships: self.relations.len(),
+            deferred: self.deferred.len(),
+        }
+    }
+
+    fn observer_count_by_id(&self, id: u64) -> usize {
+        match self.watchers.sets.get(&id) {
+            Some(set) => {
+                let set = unchecked { &mut *(set as *Box<dyn ObserverSet>) };
+                set.live()
+            }
+            None => 0,
+        }
+    }
+}

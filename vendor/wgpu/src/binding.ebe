@@ -1,0 +1,403 @@
+use wgpu::sys;
+
+/// The shape of a bind group: which binding numbers there are, what kind of thing each
+/// takes, and which shader stages see it. Made by [Device::create_bind_group_layout]; a
+/// pipeline without a layout of its own gives the ones it worked out
+/// ([RenderPipeline::get_bind_group_layout]).
+pub struct BindGroupLayout {
+    raw: *sys::WGPUBindGroupLayoutImpl,
+}
+
+impl Drop for BindGroupLayout {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuBindGroupLayoutRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for BindGroupLayout {
+    fn clone(&self) -> BindGroupLayout {
+        unchecked {
+            sys::wgpuBindGroupLayoutAddRef(self.raw);
+        }
+        BindGroupLayout { raw: self.raw }
+    }
+}
+
+impl BindGroupLayout {
+    /// The layout of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUBindGroupLayoutImpl {
+        self.raw
+    }
+}
+
+/// What a binding takes.
+#[copy]
+pub enum BindingType {
+    /// A buffer: `Uniform`, `Storage` or `ReadOnlyStorage`. With `has_dynamic_offset` the
+    /// place in the buffer is given when the group is set ([RenderPass::set_bind_group]).
+    /// `min_binding_size` is the least number of bytes bound, 0 to have it checked at each
+    /// draw instead.
+    Buffer { ty: BufferBindingType, has_dynamic_offset: bool, min_binding_size: u64 },
+    /// A sampler: `Filtering`, `NonFiltering` or `Comparison`.
+    Sampler(SamplerBindingType),
+    /// A texture to sample or load from. `sample_type` is `Float` for a texture a linear
+    /// sampler can read, `Depth` for a shadow map.
+    Texture { sample_type: TextureSampleType, view_dimension: TextureViewDimension, multisampled: bool },
+    /// A texture a shader writes or reads texel by texel.
+    StorageTexture { access: StorageTextureAccess, format: TextureFormat, view_dimension: TextureViewDimension },
+}
+
+/// One binding of a [BindGroupLayout].
+#[copy]
+pub struct BindGroupLayoutEntry {
+    /// The number the shader gives it: `@binding(n)`.
+    pub binding: u32,
+    /// The stages that see it: a sum of `wgpu::SHADER_STAGE_..`.
+    pub visibility: u64,
+    /// What it takes.
+    pub ty: BindingType,
+    /// How many of it a binding array holds (`binding_array<T, N>` in the shader): 0 for one,
+    /// as WebGPU has it. Binding arrays are the desktop's, with
+    /// [NativeFeature::TextureBindingArray]; elsewhere it is not read.
+    pub count: u32,
+}
+
+impl BindGroupLayoutEntry {
+    /// A uniform buffer.
+    pub fn uniform(binding: u32, visibility: u64) -> BindGroupLayoutEntry {
+        BindGroupLayoutEntry { binding, visibility, ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: 0 }, count: 0 }
+    }
+
+    /// A storage buffer the shader reads, and writes unless `read_only`.
+    pub fn storage(binding: u32, visibility: u64, read_only: bool) -> BindGroupLayoutEntry {
+        let ty = if read_only { BufferBindingType::ReadOnlyStorage } else { BufferBindingType::Storage };
+        BindGroupLayoutEntry { binding, visibility, ty: BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: 0 }, count: 0 }
+    }
+
+    /// A sampler that may filter.
+    pub fn sampler(binding: u32, visibility: u64) -> BindGroupLayoutEntry {
+        BindGroupLayoutEntry { binding, visibility, ty: BindingType::Sampler(SamplerBindingType::Filtering), count: 0 }
+    }
+
+    /// A comparison sampler, for shadow maps.
+    pub fn comparison_sampler(binding: u32, visibility: u64) -> BindGroupLayoutEntry {
+        BindGroupLayoutEntry { binding, visibility, ty: BindingType::Sampler(SamplerBindingType::Comparison), count: 0 }
+    }
+
+    /// A 2D colour texture that a filtering sampler reads.
+    pub fn texture(binding: u32, visibility: u64) -> BindGroupLayoutEntry {
+        BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: BindingType::Texture { sample_type: TextureSampleType::Float, view_dimension: TextureViewDimension::D2, multisampled: false },
+            count: 0,
+        }
+    }
+
+    /// A colour texture of another shape: an array, a cube, a volume.
+    pub fn texture_of(binding: u32, visibility: u64, view_dimension: TextureViewDimension) -> BindGroupLayoutEntry {
+        BindGroupLayoutEntry { binding, visibility, ty: BindingType::Texture { sample_type: TextureSampleType::Float, view_dimension, multisampled: false }, count: 0 }
+    }
+
+    /// A depth texture of this shape, for a comparison sampler.
+    pub fn depth_texture(binding: u32, visibility: u64, view_dimension: TextureViewDimension) -> BindGroupLayoutEntry {
+        BindGroupLayoutEntry { binding, visibility, ty: BindingType::Texture { sample_type: TextureSampleType::Depth, view_dimension, multisampled: false }, count: 0 }
+    }
+
+    /// The same binding as an array of `count` of it ([BindGroupLayoutEntry::count]).
+    pub fn with_count(self, count: u32) -> BindGroupLayoutEntry {
+        BindGroupLayoutEntry { count, ..self }
+    }
+
+    fn to_sys(&self) -> sys::WGPUBindGroupLayoutEntry {
+        let mut raw = sys::WGPUBindGroupLayoutEntry { binding: self.binding, visibility: self.visibility, ..sys::WGPUBindGroupLayoutEntry::init() };
+        match self.ty {
+            BindingType::Buffer { ty, has_dynamic_offset, min_binding_size } => {
+                raw.buffer.type_ = ty as i32;
+                raw.buffer.hasDynamicOffset = flag(has_dynamic_offset);
+                raw.buffer.minBindingSize = min_binding_size;
+            }
+            BindingType::Sampler(ty) => {
+                raw.sampler.type_ = ty as i32;
+            }
+            BindingType::Texture { sample_type, view_dimension, multisampled } => {
+                raw.texture.sampleType = sample_type as i32;
+                raw.texture.viewDimension = view_dimension as i32;
+                raw.texture.multisampled = flag(multisampled);
+            }
+            BindingType::StorageTexture { access, format, view_dimension } => {
+                raw.storageTexture.access = access as i32;
+                raw.storageTexture.format = format as i32;
+                raw.storageTexture.viewDimension = view_dimension as i32;
+            }
+        }
+        raw
+    }
+}
+
+/// What a binding of a [BindGroup] is bound to.
+#[copy]
+pub enum BindingResource {
+    /// A part of a buffer: `size` bytes from `offset`, `wgpu::WHOLE_SIZE` for all the rest.
+    Buffer { buffer: &Buffer, offset: u64, size: u64 },
+    /// A sampler.
+    Sampler(&Sampler),
+    /// A view of a texture.
+    TextureView(&TextureView),
+    /// Views of textures, for a binding array of them ([BindGroupLayoutEntry::count]). The
+    /// desktop only.
+    TextureViews([&TextureView]),
+    /// Samplers, for a binding array of them. The desktop only.
+    Samplers([&Sampler]),
+}
+
+/// One binding of a [BindGroup].
+#[copy]
+pub struct BindGroupEntry {
+    /// The number the layout gives it.
+    pub binding: u32,
+    /// What is bound.
+    pub resource: BindingResource,
+}
+
+impl BindGroupEntry {
+    /// A whole buffer.
+    pub fn buffer(binding: u32, buffer: &Buffer) -> BindGroupEntry {
+        BindGroupEntry { binding, resource: BindingResource::Buffer { buffer, offset: 0, size: WHOLE_SIZE } }
+    }
+
+    /// A part of a buffer.
+    pub fn buffer_range(binding: u32, buffer: &Buffer, offset: u64, size: u64) -> BindGroupEntry {
+        BindGroupEntry { binding, resource: BindingResource::Buffer { buffer, offset, size } }
+    }
+
+    /// A sampler.
+    pub fn sampler(binding: u32, sampler: &Sampler) -> BindGroupEntry {
+        BindGroupEntry { binding, resource: BindingResource::Sampler(sampler) }
+    }
+
+    /// A view of a texture.
+    pub fn texture(binding: u32, view: &TextureView) -> BindGroupEntry {
+        BindGroupEntry { binding, resource: BindingResource::TextureView(view) }
+    }
+
+    /// Views of textures, for a binding array of them. The desktop only.
+    pub fn textures(binding: u32, views: [&TextureView]) -> BindGroupEntry {
+        BindGroupEntry { binding, resource: BindingResource::TextureViews(views) }
+    }
+
+    /// Samplers, for a binding array of them. The desktop only.
+    pub fn samplers(binding: u32, samplers: [&Sampler]) -> BindGroupEntry {
+        BindGroupEntry { binding, resource: BindingResource::Samplers(samplers) }
+    }
+
+    fn to_sys(&self) -> sys::WGPUBindGroupEntry {
+        let mut raw = sys::WGPUBindGroupEntry { binding: self.binding, ..sys::WGPUBindGroupEntry::init() };
+        match self.resource {
+            BindingResource::Buffer { buffer, offset, size } => {
+                raw.buffer = buffer.raw;
+                raw.offset = offset;
+                raw.size = size;
+            }
+            BindingResource::Sampler(sampler) => {
+                raw.sampler = sampler.raw;
+            }
+            BindingResource::TextureView(view) => {
+                raw.textureView = view.raw;
+            }
+            // arrays are chained on by the device, which keeps their handles
+            BindingResource::TextureViews(_) => {}
+            BindingResource::Samplers(_) => {}
+        }
+        raw
+    }
+}
+
+/// Buffers, textures and samplers bound together for a shader's `@group(n)`. Made by
+/// [Device::create_bind_group]; it keeps what it binds alive.
+pub struct BindGroup {
+    raw: *sys::WGPUBindGroupImpl,
+}
+
+impl Drop for BindGroup {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuBindGroupRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for BindGroup {
+    fn clone(&self) -> BindGroup {
+        unchecked {
+            sys::wgpuBindGroupAddRef(self.raw);
+        }
+        BindGroup { raw: self.raw }
+    }
+}
+
+impl BindGroup {
+    /// The bind group of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUBindGroupImpl {
+        self.raw
+    }
+}
+
+/// The bind group layouts of a pipeline, one for each `@group`. Made by
+/// [Device::create_pipeline_layout].
+pub struct PipelineLayout {
+    raw: *sys::WGPUPipelineLayoutImpl,
+}
+
+impl Drop for PipelineLayout {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuPipelineLayoutRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for PipelineLayout {
+    fn clone(&self) -> PipelineLayout {
+        unchecked {
+            sys::wgpuPipelineLayoutAddRef(self.raw);
+        }
+        PipelineLayout { raw: self.raw }
+    }
+}
+
+impl PipelineLayout {
+    /// The pipeline layout of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUPipelineLayoutImpl {
+        self.raw
+    }
+}
+
+impl Device {
+    /// Makes the shape of a bind group from its bindings.
+    pub fn create_bind_group_layout(&self, label: str, entries: [BindGroupLayoutEntry]) -> BindGroupLayout {
+        let mut raws = Vec::with_capacity(entries.len());
+        for entry in entries.iter() {
+            raws.push(entry.to_sys());
+        }
+        // the counts of binding arrays, chained on, kept until the layout is made
+        let _counts = layout_counts(entries, &mut raws);
+        let raw = sys::WGPUBindGroupLayoutDescriptor {
+            label: view(label),
+            entryCount: raws.len(),
+            entries: raws.as_ptr(),
+            ..sys::WGPUBindGroupLayoutDescriptor::init()
+        };
+        let made = BindGroupLayout { raw: unchecked { sys::wgpuDeviceCreateBindGroupLayout(self.raw, &raw as *sys::WGPUBindGroupLayoutDescriptor) } };
+        made
+    }
+
+    /// Makes a bind group of a layout: one entry for each of the layout's bindings.
+    pub fn create_bind_group(&self, label: str, layout: &BindGroupLayout, entries: [BindGroupEntry]) -> BindGroup {
+        let mut raws = Vec::with_capacity(entries.len());
+        for entry in entries.iter() {
+            raws.push(entry.to_sys());
+        }
+        // the handles of arrays of views and samplers, chained on, kept until the group is made
+        let _arrays = group_arrays(entries, &mut raws);
+        let raw = sys::WGPUBindGroupDescriptor {
+            label: view(label),
+            layout: layout.raw,
+            entryCount: raws.len(),
+            entries: raws.as_ptr(),
+            ..sys::WGPUBindGroupDescriptor::init()
+        };
+        let made = BindGroup { raw: unchecked { sys::wgpuDeviceCreateBindGroup(self.raw, &raw as *sys::WGPUBindGroupDescriptor) } };
+        made
+    }
+
+    /// Makes a pipeline layout of bind group layouts: the first is `@group(0)`.
+    pub fn create_pipeline_layout(&self, label: str, bind_group_layouts: [&BindGroupLayout]) -> PipelineLayout {
+        let mut raws = Vec::with_capacity(bind_group_layouts.len());
+        for layout in bind_group_layouts.iter() {
+            raws.push(layout.raw);
+        }
+        let raw = sys::WGPUPipelineLayoutDescriptor {
+            label: view(label),
+            bindGroupLayoutCount: raws.len(),
+            bindGroupLayouts: raws.as_ptr(),
+            ..sys::WGPUPipelineLayoutDescriptor::init()
+        };
+        PipelineLayout { raw: unchecked { sys::wgpuDeviceCreatePipelineLayout(self.raw, &raw as *sys::WGPUPipelineLayoutDescriptor) } }
+    }
+}
+
+// the counts of the binding arrays among `entries`, chained onto their `raws`: what is
+// chained on must live until the layout is made
+#[cfg(not(arch = "wasm32"))]
+fn layout_counts(entries: [BindGroupLayoutEntry], raws: &mut Vec<sys::WGPUBindGroupLayoutEntry>) -> Vec<sys::WGPUBindGroupLayoutEntryExtras> {
+    // as many as there are entries, so that none moves once its place is taken
+    let mut extras: Vec<sys::WGPUBindGroupLayoutEntryExtras> = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        extras.push(sys::WGPUBindGroupLayoutEntryExtras { chain: sys::WGPUChainedStruct { next: null::<sys::WGPUChainedStruct>(), sType: NativeSType::BindGroupLayoutEntryExtras as i32 }, count: entry.count });
+    }
+    for i in 0..entries.len() {
+        if entries[i].count > 0 {
+            raws[i].nextInChain = unchecked { extras.as_ptr().add(i) } as *sys::WGPUChainedStruct;
+        }
+    }
+    extras
+}
+
+#[cfg(arch = "wasm32")]
+fn layout_counts(_entries: [BindGroupLayoutEntry], _raws: &mut Vec<sys::WGPUBindGroupLayoutEntry>) -> Vec<u8> {
+    Vec::new()
+}
+
+// what an entry of arrays of views or samplers chains on: the handles, and the extras
+// that point at them
+#[cfg(not(arch = "wasm32"))]
+struct GroupArrays {
+    views: Vec<Vec<*sys::WGPUTextureViewImpl>>,
+    samplers: Vec<Vec<*sys::WGPUSamplerImpl>>,
+    extras: Vec<sys::WGPUBindGroupEntryExtras>,
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn group_arrays(entries: [BindGroupEntry], raws: &mut Vec<sys::WGPUBindGroupEntry>) -> GroupArrays {
+    let mut arrays = GroupArrays { views: Vec::new(), samplers: Vec::new(), extras: Vec::with_capacity(entries.len()) };
+    for i in 0..entries.len() {
+        let mut extra = sys::WGPUBindGroupEntryExtras { chain: sys::WGPUChainedStruct { next: null::<sys::WGPUChainedStruct>(), sType: NativeSType::BindGroupEntryExtras as i32 }, ..sys::WGPUBindGroupEntryExtras::init() };
+        let mut chained = false;
+        match entries[i].resource {
+            BindingResource::TextureViews(views) => {
+                let mut handles: Vec<*sys::WGPUTextureViewImpl> = Vec::with_capacity(views.len());
+                for one in views.iter() {
+                    handles.push(one.raw);
+                }
+                extra.textureViews = handles.as_ptr();
+                extra.textureViewCount = handles.len();
+                arrays.views.push(handles);
+                chained = true;
+            }
+            BindingResource::Samplers(samplers) => {
+                let mut handles: Vec<*sys::WGPUSamplerImpl> = Vec::with_capacity(samplers.len());
+                for one in samplers.iter() {
+                    handles.push(one.raw);
+                }
+                extra.samplers = handles.as_ptr();
+                extra.samplerCount = handles.len();
+                arrays.samplers.push(handles);
+                chained = true;
+            }
+            _ => {}
+        }
+        arrays.extras.push(extra);
+        if chained {
+            raws[i].nextInChain = unchecked { arrays.extras.as_ptr().add(i) } as *sys::WGPUChainedStruct;
+        }
+    }
+    arrays
+}
+
+#[cfg(arch = "wasm32")]
+fn group_arrays(_entries: [BindGroupEntry], _raws: &mut Vec<sys::WGPUBindGroupEntry>) -> Vec<u8> {
+    Vec::new()
+}

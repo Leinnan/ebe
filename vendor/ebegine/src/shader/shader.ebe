@@ -1,0 +1,506 @@
+//! WGSL put together from named modules.
+//!
+//! WGSL has no way to share code between shaders, so the engine's shaders and a game's are
+//! kept as modules in a [Library], and a shader is one module with everything it imports:
+//!
+//! ```ebe no_run
+//! # use ebegine::gpu::Gpu;
+//! # fn main() -> Result<(), Error> {
+//! # let gpu = Gpu::headless().unwrap();
+//! let mut library = Library::new();
+//! library.add("fog", "fn fog(color: vec3f, distance: f32) -> vec3f { .. }");
+//! library.add("ground", "
+//! #import fog
+//! #ifdef SNOW
+//! const WHITENESS = 0.9;
+//! #else
+//! const WHITENESS = 0.0;
+//! #endif
+//! @fragment fn fs() -> @location(0) vec4f { .. }
+//! ");
+//! let shader = library.build(&gpu, "ground", ["SNOW"].as_slice())?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The directives, each on a line of its own:
+//!
+//! - `#import name` puts the module `name` there, once a shader however many modules
+//!   import it;
+//! - `#define NAME` and `#define NAME value` define a name from there on; a name with a
+//!   value is replaced by it wherever it stands as a word;
+//! - `#ifdef NAME`, `#ifndef NAME`, `#else`, `#endif` keep or leave out the lines between
+//!   them, and nest.
+//!
+//! [Library::compose] is a function of the modules and the defines alone: the same ones
+//! give the same text, on every system. So the variants of a shader can be listed and
+//! checked ahead of time, and nothing is generated while a game runs.
+//!
+//! A compiler's error names a line of the composed text; [Composed::explain] puts the
+//! module and its line there instead. On the desktop a library can watch the files its
+//! modules came from ([Library::add_file], [Library::changed]) for reloading shaders while
+//! the game runs.
+
+use core::fs;
+use core::time::SystemTime;
+use ebegine::files;
+use ebegine::gpu;
+use ebegine::gpu::Gpu;
+use ebegine::kit::LoadTimer;
+
+/// Why a shader could not be put together or compiled.
+pub enum Error {
+    /// A module that was asked for or imported is not in the library.
+    Missing(String),
+    /// A directive is wrong: an `#endif` without an `#ifdef`, an unknown one.
+    Directive(String),
+    /// The composed WGSL does not compile. The message names modules and their lines.
+    Compile(String),
+    /// A module's file could not be read.
+    File(String),
+}
+
+impl Error {
+    /// What went wrong.
+    pub fn message(&self) -> str {
+        match self {
+            Error::Missing(text) => text.as_str(),
+            Error::Directive(text) => text.as_str(),
+            Error::Compile(text) => text.as_str(),
+            Error::File(text) => text.as_str(),
+        }
+    }
+
+    // the same error once more
+    fn again(&self) -> Error {
+        match self {
+            Error::Missing(text) => Error::Missing(text.clone()),
+            Error::Directive(text) => Error::Directive(text.clone()),
+            Error::Compile(text) => Error::Compile(text.clone()),
+            Error::File(text) => Error::File(text.clone()),
+        }
+    }
+}
+
+/// A module that came from a file.
+struct Watched {
+    name: String,
+    path: String,
+    stamp: Option<SystemTime>,
+}
+
+/// Named WGSL modules.
+pub struct Library {
+    modules: Map<String, String>,
+    files: Vec<Watched>,
+    wait: f32,
+    /// Seconds between looks at the files of [Library::changed].
+    pub interval: f32,
+}
+
+/// Where a line of composed text came from.
+#[copy]
+struct Origin {
+    module: u32,
+    line: u32,
+}
+
+/// A shader's whole text, and where each of its lines came from.
+pub struct Composed {
+    source: String,
+    modules: Vec<String>,
+    origins: Vec<Origin>,
+}
+
+impl Composed {
+    /// The WGSL.
+    pub fn source(&self) -> str {
+        self.source.as_str()
+    }
+
+    /// The module and the line in it that line `line` of the text (counted from 1) came
+    /// from.
+    pub fn origin(&self, line: u32) -> Option<(str, u32)> {
+        if line == 0 || line as usize > self.origins.len() {
+            return None;
+        }
+        let origin = self.origins[line as usize - 1];
+        Some((self.modules[origin.module as usize].as_str(), origin.line))
+    }
+
+    /// A compiler's message with each place in the composed text (`:12:5`, or `wgsl:12:5`)
+    /// replaced by the module and its line (`fog:3:5`).
+    pub fn explain(&self, message: str) -> String {
+        let bytes = message.bytes();
+        let mut out = String::new();
+        let mut copied = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 58 {
+                let (line, after_line) = number(bytes, i + 1);
+                if after_line > i + 1 && after_line < bytes.len() && bytes[after_line] == 58 {
+                    let (_, after_column) = number(bytes, after_line + 1);
+                    if after_column > after_line + 1 {
+                        match self.origin(line) {
+                            Some((module, at)) => {
+                                // wgpu calls the text `wgsl`: the module's name stands there
+                                let mut until = i;
+                                if until >= copied + 4 && message[until - 4..until] == "wgsl" {
+                                    until -= 4;
+                                }
+                                out.push_str(message[copied..until]);
+                                out.push_str(format("{}:{}", module, at).as_str());
+                                copied = after_line;
+                            }
+                            None => {}
+                        }
+                        i = after_column;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        out.push_str(message[copied..bytes.len()]);
+        out
+    }
+}
+
+/// The number written at `from`, and where it ends (`from` when there is none).
+fn number(bytes: [u8], from: usize) -> (u32, usize) {
+    let mut value = 0u32;
+    let mut at = from;
+    while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 && at - from < 9 {
+        value = value * 10 + (bytes[at] - 48) as u32;
+        at += 1;
+    }
+    (value, at)
+}
+
+fn is_word(byte: u8) -> bool {
+    (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 95
+}
+
+/// A name and what stands for it; an empty value for a name that is only defined.
+struct Define {
+    name: String,
+    value: String,
+}
+
+/// What is being put together.
+struct Work {
+    out: String,
+    modules: Vec<String>,
+    origins: Vec<Origin>,
+    defines: Vec<Define>,
+    /// Whether any define has a value, so that lines are looked through for names.
+    replacing: bool,
+}
+
+impl Work {
+    fn defined(&self, name: str) -> bool {
+        for define in self.defines.iter() {
+            if define.name.as_str() == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn define(&mut self, name: str, value: str) {
+        let mut i = 0;
+        while i < self.defines.len() {
+            if self.defines[i].name.as_str() == name {
+                self.defines[i].value = String::from(value);
+                self.replacing = self.replacing || !value.is_empty();
+                return;
+            }
+            i += 1;
+        }
+        self.defines.push(Define { name: String::from(name), value: String::from(value) });
+        self.replacing = self.replacing || !value.is_empty();
+    }
+
+    /// Writes a line of a module, its defined names replaced by their values.
+    fn emit(&mut self, line: str, module: u32, number: u32) {
+        if self.replacing {
+            let bytes = line.bytes();
+            let mut copied = 0;
+            let mut i = 0;
+            while i < bytes.len() {
+                if !is_word(bytes[i]) || (i > 0 && is_word(bytes[i - 1])) {
+                    i += 1;
+                    continue;
+                }
+                let mut end = i;
+                while end < bytes.len() && is_word(bytes[end]) {
+                    end += 1;
+                }
+                let word = line[i..end];
+                let mut d = 0;
+                while d < self.defines.len() {
+                    if !self.defines[d].value.is_empty() && self.defines[d].name.as_str() == word {
+                        self.out.push_str(line[copied..i]);
+                        let value = self.defines[d].value.clone();
+                        self.out.push_str(value.as_str());
+                        copied = end;
+                        break;
+                    }
+                    d += 1;
+                }
+                i = end;
+            }
+            self.out.push_str(line[copied..bytes.len()]);
+        } else {
+            self.out.push_str(line);
+        }
+        self.out.push_str("\n");
+        self.origins.push(Origin { module, line: number });
+    }
+}
+
+/// The rest of a line after a directive's name, when the line is that directive.
+fn directive(line: str, name: str) -> Option<str> {
+    let rest = line.strip_prefix(name)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    let first = rest.bytes()[0];
+    if first == 32 || first == 9 {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+impl Library {
+    /// No modules.
+    pub fn new() -> Library {
+        Library { modules: Map::new(), files: Vec::new(), wait: 0.0, interval: 0.5 }
+    }
+
+    /// Adds the module `source` as `name`, replacing one of that name:
+    /// `library.add("fog", include_str("shaders/fog.wgsl"))`.
+    pub fn add(&mut self, name: str, source: str) {
+        self.modules.insert(String::from(name), String::from(source));
+    }
+
+    /// Whether there is a module called `name`.
+    pub fn has(&self, name: str) -> bool {
+        self.modules.contains_key(&String::from(name))
+    }
+
+    /// The text of a module.
+    pub fn get(&self, name: str) -> Option<str> {
+        match self.modules.get(&String::from(name)) {
+            Some(source) => Some(source.as_str()),
+            None => None,
+        }
+    }
+
+    /// Adds the module in a file, and remembers the file for [Library::changed].
+    pub fn add_file(&mut self, name: str, path: str) -> Result<(), Error> {
+        let source = match files::read_text(path) {
+            Ok(source) => source,
+            Err(error) => return Err(Error::File(format("cannot read {}: {}", path, error))),
+        };
+        self.add(name, source.as_str());
+        let mut i = 0;
+        while i < self.files.len() {
+            if self.files[i].name.as_str() == name {
+                self.files[i].path = String::from(path);
+                self.files[i].stamp = modified(path);
+                return Ok(());
+            }
+            i += 1;
+        }
+        self.files.push(Watched { name: String::from(name), path: String::from(path), stamp: modified(path) });
+        Ok(())
+    }
+
+    /// Adds every `.wgsl` file of a directory as a module named after the file
+    /// (`fog.wgsl` is `fog`), and remembers them for [Library::changed]. Gives how many
+    /// there were.
+    pub fn add_dir(&mut self, dir: str) -> Result<usize, Error> {
+        let entries = match files::list_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => return Err(Error::File(format("cannot list {}: {}", dir, error))),
+        };
+        // sorted, as the order of a listing differs between systems
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries.iter() {
+            match entry.as_str().strip_suffix(".wgsl") {
+                Some(name) => names.push(String::from(name)),
+                None => {}
+            }
+        }
+        for name in names.iter() {
+            let path = format("{}/{}.wgsl", dir, name);
+            self.add_file(name.as_str(), path.as_str())?;
+        }
+        Ok(names.len())
+    }
+
+    /// Looks at the files modules came from, every [Library::interval] seconds of `dt`, and
+    /// reads again those that changed. True when any did: the shaders built from the
+    /// library are then built again by whoever holds them. A file that cannot be read
+    /// keeps its last text.
+    pub fn changed(&mut self, dt: f32) -> bool {
+        self.wait -= dt;
+        if self.wait > 0.0 || self.files.is_empty() {
+            return false;
+        }
+        self.wait = self.interval;
+        let mut any = false;
+        let mut i = 0;
+        while i < self.files.len() {
+            let stamp = modified(self.files[i].path.as_str());
+            if stamp != self.files[i].stamp {
+                self.files[i].stamp = stamp;
+                match fs::read_to_string(self.files[i].path.as_str()) {
+                    Ok(source) => {
+                        self.modules.insert(self.files[i].name.clone(), source);
+                        any = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            i += 1;
+        }
+        any
+    }
+
+    /// The whole text of the shader whose top module is `root`. Each of `defines` is a
+    /// name (`"SNOW"`) or a name and its value (`"LIGHTS=4"`), defined before the first
+    /// line.
+    pub fn compose(&self, root: str, defines: [str]) -> Result<Composed, Error> {
+        let mut work = Work { out: String::new(), modules: Vec::new(), origins: Vec::new(), defines: Vec::new(), replacing: false };
+        for define in defines.iter() {
+            match define.split_once("=") {
+                Some((name, value)) => work.define(name.trim(), value.trim()),
+                None => work.define(define.trim(), ""),
+            }
+        }
+        self.expand(root, &mut work, 0)?;
+        let Work { out, modules, origins, defines: _, replacing: _ } = work;
+        Ok(Composed { source: out, modules, origins })
+    }
+
+    /// Composes a shader and compiles it. A compiler's error comes back with the modules'
+    /// names and lines in it.
+    pub fn build(&self, device: &Gpu, root: str, defines: [str]) -> Result<gpu::Shader, Error> {
+        let timer = LoadTimer::start();
+        let composed = self.compose(root, defines)?;
+        timer.done("compose", root);
+        match device.shader(root, composed.source()) {
+            Ok(shader) => Ok(shader),
+            Err(error) => Err(Error::Compile(composed.explain(error.message()))),
+        }
+    }
+
+    /// Composes and compiles the shader of `root` once for each set of defines, and waits
+    /// for the GPU's word on them all at once ([Gpu::shaders]): what [Library::build] would
+    /// have given for each set, in their order.
+    pub fn build_all(&self, device: &Gpu, root: str, sets: [Vec<str>]) -> Vec<Result<gpu::Shader, Error>> {
+        let timer = LoadTimer::start();
+        let mut composed: Vec<Result<Composed, Error>> = Vec::with_capacity(sets.len());
+        for defines in sets.iter() {
+            composed.push(self.compose(root, defines.as_slice()));
+        }
+        timer.done("compose", format("{} x{}", root, sets.len()).as_str());
+        let mut sources: Vec<(str, str)> = Vec::new();
+        for one in composed.iter() {
+            match one {
+                Ok(text) => sources.push((root, text.source())),
+                Err(_) => {}
+            }
+        }
+        let mut compiled = device.shaders(sources.as_slice()).into_iter();
+        let mut built: Vec<Result<gpu::Shader, Error>> = Vec::with_capacity(sets.len());
+        for one in composed.iter() {
+            match one {
+                Ok(text) => match compiled.next() {
+                    Some(Ok(shader)) => built.push(Ok(shader)),
+                    Some(Err(error)) => built.push(Err(Error::Compile(text.explain(error.message())))),
+                    None => built.push(Err(Error::Compile(String::from("the GPU did not answer")))),
+                },
+                Err(error) => built.push(Err(error.again())),
+            }
+        }
+        built
+    }
+
+    fn expand(&self, name: str, work: &mut Work, depth: u32) -> Result<(), Error> {
+        if depth > 32 {
+            return Err(Error::Directive(format("imports nest more than 32 deep at `{}`: a module may import itself", name)));
+        }
+        let source = match self.modules.get(&String::from(name)) {
+            Some(source) => source.as_str(),
+            None => return Err(Error::Missing(format("no shader module is called `{}`", name))),
+        };
+        let module = work.modules.len() as u32;
+        work.modules.push(String::from(name));
+        // one entry for each open #ifdef: whether its lines are kept, and whether the
+        // lines around it are
+        let mut kept: Vec<bool> = Vec::new();
+        let mut around: Vec<bool> = Vec::new();
+        let mut active = true;
+        let mut number = 0;
+        for line in source.lines() {
+            number += 1;
+            let trimmed = line.trim();
+            if !trimmed.starts_with("#") {
+                if active {
+                    work.emit(line, module, number);
+                }
+                continue;
+            }
+            if let Some(what) = directive(trimmed, "#ifdef") {
+                around.push(active);
+                kept.push(work.defined(what));
+                active = active && work.defined(what);
+            } else if let Some(what) = directive(trimmed, "#ifndef") {
+                around.push(active);
+                kept.push(!work.defined(what));
+                active = active && !work.defined(what);
+            } else if directive(trimmed, "#else").is_some() {
+                if kept.is_empty() {
+                    return Err(Error::Directive(format("{}:{}: `#else` without an `#ifdef`", name, number)));
+                }
+                let last = kept.len() - 1;
+                kept[last] = !kept[last];
+                active = around[last] && kept[last];
+            } else if directive(trimmed, "#endif").is_some() {
+                if kept.is_empty() {
+                    return Err(Error::Directive(format("{}:{}: `#endif` without an `#ifdef`", name, number)));
+                }
+                kept.pop();
+                active = around.pop().unwrap_or(true);
+            } else if let Some(what) = directive(trimmed, "#import") {
+                if active && !work.modules.contains(&String::from(what)) {
+                    self.expand(what, work, depth + 1)?;
+                }
+            } else if let Some(what) = directive(trimmed, "#define") {
+                if active {
+                    match what.split_once(" ") {
+                        Some((define, value)) => work.define(define, value.trim()),
+                        None => work.define(what, ""),
+                    }
+                }
+            } else {
+                return Err(Error::Directive(format("{}:{}: `{}` is not a directive", name, number, trimmed)));
+            }
+        }
+        if !kept.is_empty() {
+            return Err(Error::Directive(format("{}: an `#ifdef` has no `#endif`", name)));
+        }
+        Ok(())
+    }
+}
+
+fn modified(path: str) -> Option<SystemTime> {
+    match fs::metadata(path) {
+        Ok(data) => Some(data.modified()),
+        Err(_) => None,
+    }
+}

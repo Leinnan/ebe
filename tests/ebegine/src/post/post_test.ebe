@@ -1,0 +1,527 @@
+// The post-processing: a scene of half floats, 64 by 64 unless a test says otherwise, made
+// a picture of bytes that is read back.
+
+use core::math3d::Vec3;
+use ebegine::gpu::{Format, Gpu, Texture, TextureDesc};
+use ebegine::post;
+use ebegine::post::{Bloom, Grading, Post, PostSettings, Tonemap};
+use ebegine::render::{FrameGraph, half_bits};
+use ebegine::shader::Library;
+use gfx_core::Color;
+
+struct Bench {
+    gpu: Gpu,
+    post: Post,
+    graph: FrameGraph,
+    scene: Texture,
+    out: Texture,
+}
+
+fn bench_of(width: u32, height: u32, format: Format) -> Bench {
+    let gpu = Gpu::headless().unwrap();
+    let mut library = Library::new();
+    let post = match Post::new(&gpu, &mut library) {
+        Ok(post) => post,
+        Err(error) => panic("no post-processing: {}", error.message()),
+    };
+    let scene = gpu.texture(&TextureDesc::target(width, height, Format::Rgba16Float));
+    let out = gpu.texture(&TextureDesc::target(64, 64, format));
+    Bench { gpu, post, graph: FrameGraph::new(), scene, out }
+}
+
+fn bench() -> Bench {
+    bench_of(64, 64, Format::Rgba8)
+}
+
+/// A scene of one light everywhere.
+fn flat(bench: &Bench, light: Vec3) -> Vec<Vec3> {
+    let mut lights: Vec<Vec3> = Vec::new();
+    lights.resize((bench.scene.width() * bench.scene.height()) as usize, light);
+    lights
+}
+
+/// Makes the scene's texels `lights`, rows from the top.
+fn light_up(bench: &Bench, lights: [Vec3]) {
+    let mut bytes: Vec<u8> = Vec::new();
+    for light in lights.iter() {
+        for v in [light.x, light.y, light.z, 1.0] {
+            let half = half_bits(v);
+            bytes.push((half & 0xff) as u8);
+            bytes.push((half >> 8) as u8);
+        }
+    }
+    bench.gpu.write_texture(&bench.scene, 0, 0, bytes.as_slice());
+}
+
+/// The picture of the scene.
+fn picture(bench: &mut Bench, settings: &PostSettings, time: f32) -> Vec<u8> {
+    bench.graph.begin();
+    let encoder = bench.gpu.encoder("test");
+    bench.post.apply(&bench.gpu, &encoder, &mut bench.graph, &bench.scene, bench.out.view(), settings, time);
+    bench.gpu.submit(encoder);
+    let texels = bench.gpu.read_texture(&bench.out, 0, 0).unwrap();
+    let errors = bench.post.take_errors();
+    assert(errors.len() == 0);
+    assert_eq(bench.gpu.error_count(), 0);
+    texels
+}
+
+/// The picture of a scene of one light, at its middle.
+fn picture_of(light: Vec3, settings: &PostSettings) -> (u8, u8, u8) {
+    picture_on(&mut bench(), light, settings)
+}
+
+/// The same on a bench a test keeps, for one that looks at many: a device and its pipelines
+/// made once.
+fn picture_on(bench: &mut Bench, light: Vec3, settings: &PostSettings) -> (u8, u8, u8) {
+    light_up(bench, flat(bench, light).as_slice());
+    let texels = picture(bench, settings, 0.0);
+    at(texels.as_slice(), 32, 32)
+}
+
+fn at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 64 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+fn near(value: u8, want: i32, by: i32) -> bool {
+    let v = value as i32;
+    v - want <= by && want - v <= by
+}
+
+fn grey(v: f32) -> Vec3 {
+    Vec3::new(v, v, v)
+}
+
+#[test]
+fn a_scene_is_shown_as_it_is_and_light_past_white_is_white() {
+    // half of white's light is 188 of a display's 255
+    let half = picture_of(grey(0.5), &PostSettings::new());
+    assert(near(half.0, 188, 1) && half.0 == half.1 && half.1 == half.2);
+    assert_eq(picture_of(grey(0.0), &PostSettings::new()), (0, 0, 0));
+    assert_eq(picture_of(Vec3::new(4.0, 1.0, 0.0), &PostSettings::new()), (255, 255, 0));
+
+    // a target that encodes what is written shows the same picture
+    let mut bench = bench_of(64, 64, Format::Rgba8Srgb);
+    light_up(&bench, flat(&bench, Vec3::new(0.5, 0.1, 1.0)).as_slice());
+    let encoded = at(picture(&mut bench, &PostSettings::new(), 0.0).as_slice(), 10, 50);
+    let plain = picture_of(Vec3::new(0.5, 0.1, 1.0), &PostSettings::new());
+    assert(near(encoded.0, plain.0 as i32, 1) && near(encoded.1, plain.1 as i32, 1) && near(encoded.2, plain.2 as i32, 1));
+    assert(near(plain.1, 89, 1));
+}
+
+#[test]
+fn exposure_multiplies_the_light() {
+    let settings = PostSettings { exposure: 2.0, ..PostSettings::new() };
+    assert(near(picture_of(grey(0.25), &settings).0, 188, 1));
+    let settings = PostSettings { exposure: 0.5, ..PostSettings::new() };
+    assert(near(picture_of(grey(1.0), &settings).0, 188, 1));
+}
+
+#[test]
+fn tone_maps_fit_bright_light_into_the_picture() {
+    let mut bench = bench();
+    // AgX: middle grey in the middle, and light past white still tells brighter from
+    // bright
+    let agx = PostSettings { tonemap: Tonemap::AgX, ..PostSettings::new() };
+    let middle = picture_on(&mut bench, grey(0.18), &agx);
+    assert(near(middle.0, 127, 4) && middle.0 == middle.1 && middle.1 == middle.2);
+    let (one, four, sixteen) = (picture_on(&mut bench, grey(1.0), &agx).0, picture_on(&mut bench, grey(4.0), &agx).0, picture_on(&mut bench, grey(16.0), &agx).0);
+    assert(one > middle.0 && four > one && sixteen > four);
+    assert(four < 250);
+    // a bright red goes towards white instead of staying flat red
+    let red = picture_on(&mut bench, Vec3::new(8.0, 0.0, 0.0), &agx);
+    assert(red.0 > 200 && red.1 > 40);
+
+    // ACES filmic: white's light is under white, twice that is brighter
+    let filmic = PostSettings { tonemap: Tonemap::Filmic, ..PostSettings::new() };
+    let one = picture_on(&mut bench, grey(1.0), &filmic).0;
+    assert(near(one, 231, 2));
+    assert(picture_on(&mut bench, grey(2.0), &filmic).0 > one);
+
+    // without its table, Tony McMapface is AgX
+    let tony = PostSettings { tonemap: Tonemap::TonyMcMapface, ..PostSettings::new() };
+    assert_eq(picture_on(&mut bench, grey(0.18), &tony), middle);
+
+    // a scene of display colours is shown as it is: half is half, not light encoded
+    let display = PostSettings { tonemap: Tonemap::Display, ..PostSettings::new() };
+    let half = picture_on(&mut bench, Vec3::new(0.5, 0.25, 2.0), &display);
+    assert(near(half.0, 128, 1) && near(half.1, 64, 1) && half.2 == 255);
+}
+
+/// A table whose colour at (r, g, b) is half of each: the texels of RGB9E5 with the
+/// exponent that makes a mantissa m stand for m / 512.
+fn half_table() -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for b in 0..48u32 {
+        for g in 0..48u32 {
+            for r in 0..48u32 {
+                let mantissa = |index: u32| -> u32 { (index as f32 / 47.0 * 0.5 * 512.0 + 0.5) as u32 };
+                let texel = mantissa(r) | (mantissa(g) << 9) | (mantissa(b) << 18) | (15u32 << 27);
+                for shift in [0u32, 8, 16, 24] {
+                    bytes.push(((texel >> shift) & 0xff) as u8);
+                }
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn a_table_tone_maps() {
+    let table = half_table();
+    let atlas = post::lut_atlas(table.as_slice()).unwrap();
+    assert_eq(atlas.len(), 384 * 288 * 4);
+    // the texel (r 5, g 7, b 9) is in the second row of slices, the second across
+    let from = ((9 * 48 + 7) * 48 + 5) * 4;
+    let to = ((48 + 7) * 384 + 48 + 5) * 4;
+    for i in 0..4 {
+        assert_eq(atlas[to + i], table[from + i]);
+    }
+    assert(post::lut_atlas(table.as_slice()[0..100]).is_err());
+
+    let mut bench = bench();
+    assert(!bench.post.has_lut());
+    bench.post.set_lut(&bench.gpu, table.as_slice()).unwrap();
+    assert(bench.post.has_lut());
+    // light of 1, 3 and 0 is squashed to a half, three quarters and 0 of the table's
+    // side, where the table has half of that; red is between two texels, green and
+    // blue between two slices
+    light_up(&bench, flat(&bench, Vec3::new(1.0, 3.0, 0.0)).as_slice());
+    let settings = PostSettings { tonemap: Tonemap::TonyMcMapface, ..PostSettings::new() };
+    let seen = at(picture(&mut bench, &settings, 0.0).as_slice(), 32, 32);
+    assert(near(seen.0, 137, 2) && near(seen.1, 165, 2) && seen.2 == 0);
+    light_up(&bench, flat(&bench, Vec3::new(0.0, 0.0, 1.0)).as_slice());
+    let seen = at(picture(&mut bench, &settings, 0.0).as_slice(), 32, 32);
+    assert(seen.0 == 0 && seen.1 == 0 && near(seen.2, 137, 2));
+}
+
+/// A dark scene with a square of four texels a side in the middle.
+fn lamp(bench: &Bench, light: f32) -> Vec<Vec3> {
+    let mut lights = flat(bench, grey(0.0));
+    for y in 30..34 {
+        for x in 30..34 {
+            lights[y * 64 + x] = grey(light);
+        }
+    }
+    lights
+}
+
+#[test]
+fn bright_light_glows() {
+    let mut bench = bench();
+    light_up(&bench, lamp(&bench, 20.0).as_slice());
+    // without the glow, the dark beside the lamp is dark
+    let texels = picture(&mut bench, &PostSettings::new(), 0.0);
+    assert_eq(at(texels.as_slice(), 26, 32), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 255, 255));
+    assert(!bench.graph.has("bloom 1"));
+
+    // with it, light spills around the lamp, less the farther
+    let settings = PostSettings { bloom: Bloom::of_lights(1.0, 0.5), ..PostSettings::new() };
+    let texels = picture(&mut bench, &settings, 0.0);
+    let (beside, farther, far) = (at(texels.as_slice(), 27, 32).0, at(texels.as_slice(), 22, 32).0, at(texels.as_slice(), 4, 32).0);
+    assert(beside > 40);
+    assert(farther > 5 && farther < beside);
+    assert(far < farther);
+    // to every side alike
+    assert(near(at(texels.as_slice(), 36, 32).0, beside as i32, 3));
+    assert(near(at(texels.as_slice(), 32, 27).0, beside as i32, 3) && near(at(texels.as_slice(), 32, 36).0, beside as i32, 3));
+    // the scene was halved five times
+    assert(bench.graph.has("bloom 1") && bench.graph.has("bloom 5") && !bench.graph.has("bloom 6"));
+    assert_eq(bench.graph.passes().len(), 10);
+    assert_eq(bench.graph.passes()[0].as_str(), "bloom prefilter");
+    assert_eq(bench.graph.passes()[9].as_str(), "post");
+
+    // a wider radius carries it farther
+    let narrow = PostSettings { bloom: Bloom { radius: 0.2, ..Bloom::of_lights(1.0, 0.5) }, ..PostSettings::new() };
+    let wide = PostSettings { bloom: Bloom { radius: 0.9, ..Bloom::of_lights(1.0, 0.5) }, ..PostSettings::new() };
+    let narrow_far = at(picture(&mut bench, &narrow, 0.0).as_slice(), 16, 32).0;
+    let wide_far = at(picture(&mut bench, &wide, 0.0).as_slice(), 16, 32).0;
+    assert(wide_far > narrow_far);
+
+    // what is under the threshold does not glow
+    light_up(&bench, lamp(&bench, 0.8).as_slice());
+    let hard = PostSettings { bloom: Bloom { knee: 0.0, ..Bloom::of_lights(1.0, 0.5) }, ..PostSettings::new() };
+    let texels = picture(&mut bench, &hard, 0.0);
+    assert_eq(at(texels.as_slice(), 27, 32), (0, 0, 0));
+}
+
+#[test]
+fn a_mixed_glow_keeps_the_light_of_a_scene() {
+    // a scene that is the same everywhere is its own blur
+    let settings = PostSettings { bloom: Bloom::new(), ..PostSettings::new() };
+    let seen = picture_of(grey(0.5), &settings);
+    assert(near(seen.0, 188, 2));
+    // an added glow brightens it
+    let added = PostSettings { bloom: Bloom { additive: true, ..Bloom::new() }, ..PostSettings::new() };
+    assert(picture_of(grey(0.5), &added).0 > seen.0 + 5);
+}
+
+#[test]
+fn glow_levels_follow_the_scene() {
+    assert_eq(post::bloom_levels(&Bloom::off(), 640, 480), 0);
+    assert_eq(post::bloom_levels(&Bloom { intensity: 0.0, ..Bloom::new() }, 640, 480), 0);
+    assert_eq(post::bloom_levels(&Bloom::new(), 640, 480), 5);
+    assert_eq(post::bloom_levels(&Bloom { levels: 20, ..Bloom::new() }, 4096, 4096), 8);
+    // a small scene is not halved past two texels
+    assert_eq(post::bloom_levels(&Bloom::new(), 64, 16), 3);
+    assert_eq(post::bloom_levels(&Bloom::new(), 2, 2), 0);
+    assert_eq(post::scaled(800, 3), 266);
+    assert_eq(post::scaled(2, 3), 1);
+    assert_eq(post::scaled(800, 0), 800);
+}
+
+#[test]
+fn light_is_graded() {
+    let mut bench = bench();
+    assert(Grading::new().is_neutral());
+    // no colour: red is as bright a grey as red is
+    let grading = Grading { saturation: 0.0, ..Grading::new() };
+    assert(!grading.is_neutral());
+    let seen = picture_on(&mut bench, Vec3::new(1.0, 0.0, 0.0), &PostSettings { grading, ..PostSettings::new() });
+    assert(near(seen.0, 127, 2) && seen.0 == seen.1 && seen.1 == seen.2);
+    // gain multiplies each channel
+    let grading = Grading { gain: Vec3::new(1.0, 0.5, 0.0), ..Grading::new() };
+    let seen = picture_on(&mut bench, grey(1.0), &PostSettings { grading, ..PostSettings::new() });
+    assert(seen.0 == 255 && near(seen.1, 188, 1) && seen.2 == 0);
+    // lift is added
+    let grading = Grading { lift: Vec3::new(0.5, 0.0, 0.0), ..Grading::new() };
+    let seen = picture_on(&mut bench, grey(0.0), &PostSettings { grading, ..PostSettings::new() });
+    assert(near(seen.0, 188, 1) && seen.1 == 0);
+    // contrast pushes light from middle grey, which stays
+    let grading = Grading { contrast: 2.0, ..Grading::new() };
+    let settings = PostSettings { grading, ..PostSettings::new() };
+    let middle = picture_on(&mut bench, grey(0.18), &PostSettings::new()).0;
+    assert(near(picture_on(&mut bench, grey(0.18), &settings).0, middle as i32, 1));
+    assert(picture_on(&mut bench, grey(0.09), &settings).0 < picture_on(&mut bench, grey(0.09), &PostSettings::new()).0);
+    assert(picture_on(&mut bench, grey(0.5), &settings).0 > picture_on(&mut bench, grey(0.5), &PostSettings::new()).0);
+    // gamma above one brightens the middle
+    let grading = Grading { gamma: grey(2.0), ..Grading::new() };
+    assert(picture_on(&mut bench, grey(0.25), &PostSettings { grading, ..PostSettings::new() }).0 > picture_on(&mut bench, grey(0.25), &PostSettings::new()).0);
+    // a warm picture has more red than blue, a cool one less
+    let warm = picture_on(&mut bench, grey(0.5), &PostSettings { grading: Grading { temperature: 1.0, ..Grading::new() }, ..PostSettings::new() });
+    assert(warm.0 > warm.1 && warm.1 > warm.2);
+    let cool = picture_on(&mut bench, grey(0.5), &PostSettings { grading: Grading { temperature: -1.0, ..Grading::new() }, ..PostSettings::new() });
+    assert(cool.0 < cool.2);
+    let green = picture_on(&mut bench, grey(0.5), &PostSettings { grading: Grading { tint: -1.0, ..Grading::new() }, ..PostSettings::new() });
+    assert(green.1 > green.0 && green.1 > green.2);
+}
+
+#[test]
+fn a_look_is_laid_over_the_picture() {
+    // colour drained: red is the grey a display has for it
+    let seen = picture_of(Vec3::new(1.0, 0.0, 0.0), &PostSettings { desaturate: 1.0, ..PostSettings::new() });
+    assert(near(seen.0, 76, 1) && seen.0 == seen.1 && seen.1 == seen.2);
+    // darkened by half: half the display's number
+    let seen = picture_of(grey(1.0), &PostSettings { darken: 0.5, ..PostSettings::new() });
+    assert(near(seen.0, 128, 1));
+    // a flash covers the picture by its amount
+    let seen = picture_of(grey(0.0), &PostSettings { flash: Color::rgb(200, 100, 0), flash_amount: 0.5, ..PostSettings::new() });
+    assert(near(seen.0, 100, 1) && near(seen.1, 50, 1) && seen.2 == 0);
+    let seen = picture_of(grey(0.0), &PostSettings { flash: Color::rgb(200, 100, 0), flash_amount: 1.0, ..PostSettings::new() });
+    assert(near(seen.0, 200, 1) && near(seen.1, 100, 1));
+    // black is lifted towards the shadows' tint, and white takes the highlights'
+    let tinted = PostSettings { shadow_tint: Color::rgb(51, 0, 102), highlight_tint: Color::rgb(255, 128, 0), tints: 1.0, ..PostSettings::new() };
+    let seen = picture_of(grey(0.0), &tinted);
+    assert(near(seen.0, 51, 1) && seen.1 == 0 && near(seen.2, 102, 1));
+    let seen = picture_of(grey(1.0), &tinted);
+    assert(seen.0 == 255 && near(seen.1, 128, 1) && seen.2 == 0);
+    // half as strongly
+    let seen = picture_of(grey(0.0), &PostSettings { tints: 0.5, ..tinted });
+    assert(near(seen.0, 26, 1));
+}
+
+#[test]
+fn a_vignette_darkens_the_corners() {
+    let mut bench = bench();
+    light_up(&bench, flat(&bench, grey(1.0)).as_slice());
+    let texels = picture(&mut bench, &PostSettings { vignette: 0.8, ..PostSettings::new() }, 0.0);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 255, 255));
+    let (corner, edge) = (at(texels.as_slice(), 1, 1).0, at(texels.as_slice(), 1, 32).0);
+    // a square picture's corner is two thirds of the way to where it is darkest
+    assert(near(corner, 153, 3));
+    assert(near(edge, 235, 3));
+    assert(near(at(texels.as_slice(), 62, 62).0, corner as i32, 2));
+}
+
+#[test]
+fn grain_moves_with_time_and_dither_is_slight() {
+    let mut bench = bench();
+    light_up(&bench, flat(&bench, grey(0.2)).as_slice());
+    let plain = picture(&mut bench, &PostSettings::new(), 0.0);
+    let grainy = PostSettings { grain: 0.1, ..PostSettings::new() };
+    let first = picture(&mut bench, &grainy, 0.25);
+    let second = picture(&mut bench, &grainy, 0.5);
+    let (mut differ, mut moved, mut sum) = (0, 0, 0i64);
+    for i in 0..64 * 64 {
+        let (was, a, b) = (plain[i * 4] as i64, first[i * 4] as i64, second[i * 4] as i64);
+        assert(a - was <= 14 && was - a <= 14);
+        if a != was {
+            differ += 1;
+        }
+        if a != b {
+            moved += 1;
+        }
+        sum += a - was;
+    }
+    // most texels have some, another at another time, and as much up as down
+    assert(differ > 3000);
+    assert(moved > 3000);
+    assert(sum / 4096 == 0);
+
+    let dithered = picture(&mut bench, &PostSettings { dither: true, ..PostSettings::new() }, 0.0);
+    let mut changed = 0;
+    for i in 0..64 * 64 {
+        let (was, now) = (plain[i * 4] as i32, dithered[i * 4] as i32);
+        assert(now - was <= 1 && was - now <= 1);
+        if now != was {
+            changed += 1;
+        }
+    }
+    assert(changed > 100);
+}
+
+#[test]
+fn red_and_blue_part_at_the_edges() {
+    let mut bench = bench();
+    let mut lights = flat(&bench, grey(0.0));
+    for y in 0..64 {
+        lights[y * 64 + 56] = grey(1.0);
+        lights[y * 64 + 57] = grey(1.0);
+    }
+    light_up(&bench, lights.as_slice());
+    let texels = picture(&mut bench, &PostSettings { aberration: 3.0, ..PostSettings::new() }, 0.0);
+    // towards the middle of the stripe only its red, away from it only its blue
+    let inside = at(texels.as_slice(), 54, 32);
+    assert(inside.0 > 100 && inside.1 == 0 && inside.2 == 0);
+    let outside = at(texels.as_slice(), 59, 32);
+    assert(outside.0 == 0 && outside.1 == 0 && outside.2 > 100);
+    // the green stays
+    assert_eq(at(texels.as_slice(), 56, 32).1, 255);
+}
+
+#[test]
+fn a_small_scene_is_shown_smooth_or_in_big_pixels() {
+    // eight texels a side, the right half white
+    let mut bench = bench_of(8, 8, Format::Rgba8);
+    let mut lights = flat(&bench, grey(0.0));
+    for y in 0..8 {
+        for x in 4..8 {
+            lights[y * 8 + x] = grey(1.0);
+        }
+    }
+    light_up(&bench, lights.as_slice());
+    let smooth = picture(&mut bench, &PostSettings::new(), 0.0);
+    let seam = at(smooth.as_slice(), 31, 32).0;
+    assert(seam > 20 && seam < 235);
+    let blocky = picture(&mut bench, &PostSettings { pixelated: true, ..PostSettings::new() }, 0.0);
+    assert_eq(at(blocky.as_slice(), 31, 32).0, 0);
+    assert_eq(at(blocky.as_slice(), 32, 32).0, 255);
+    assert_eq(at(blocky.as_slice(), 25, 3).0, 0);
+}
+
+#[test]
+fn edges_are_smoothed() {
+    // white below a slanting line, one texel down every two across
+    let mut bench = bench();
+    let mut lights = flat(&bench, grey(0.0));
+    for y in 0..64 {
+        for x in 0..64 {
+            if y > 16 + x / 2 {
+                lights[y * 64 + x] = grey(1.0);
+            }
+        }
+    }
+    light_up(&bench, lights.as_slice());
+    let between = |texels: [u8]| -> i32 {
+        let mut count = 0;
+        for i in 0..64 * 64 {
+            if texels[i * 4] > 8 && texels[i * 4] < 247 {
+                count += 1;
+            }
+        }
+        count
+    };
+    let hard = picture(&mut bench, &PostSettings::new(), 0.0);
+    assert_eq(between(hard.as_slice()), 0);
+    assert(!bench.graph.has("post picture"));
+    let soft = picture(&mut bench, &PostSettings { fxaa: true, ..PostSettings::new() }, 0.0);
+    assert(between(soft.as_slice()) > 40);
+    assert(bench.graph.has("post picture"));
+    assert_eq(bench.graph.passes()[1].as_str(), "fxaa");
+    // away from the line, the picture is as it was
+    assert_eq(at(soft.as_slice(), 5, 5), (0, 0, 0));
+    assert_eq(at(soft.as_slice(), 5, 60), (255, 255, 255));
+
+    // a picture without edges is left alone, and the look still applies once
+    light_up(&bench, flat(&bench, grey(0.5)).as_slice());
+    let seen = at(picture(&mut bench, &PostSettings { fxaa: true, darken: 0.5, ..PostSettings::new() }, 0.0).as_slice(), 32, 32);
+    assert(near(seen.0, 94, 1));
+}
+
+#[test]
+fn pictures_of_one_frame_keep_their_own_settings() {
+    let mut bench = bench();
+    light_up(&bench, flat(&bench, grey(1.0)).as_slice());
+    let other = bench.gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    bench.graph.begin();
+    let encoder = bench.gpu.encoder("test");
+    bench.post.apply(&bench.gpu, &encoder, &mut bench.graph, &bench.scene, bench.out.view(), &PostSettings::new(), 0.0);
+    bench.post.apply(&bench.gpu, &encoder, &mut bench.graph, &bench.scene, other.view(), &PostSettings { darken: 0.5, ..PostSettings::new() }, 0.0);
+    bench.gpu.submit(encoder);
+    let first = bench.gpu.read_texture(&bench.out, 0, 0).unwrap();
+    let second = bench.gpu.read_texture(&other, 0, 0).unwrap();
+    assert_eq(at(first.as_slice(), 32, 32).0, 255);
+    assert(near(at(second.as_slice(), 32, 32).0, 128, 1));
+    assert_eq(bench.gpu.error_count(), 0);
+}
+
+#[test]
+fn pipelines_are_made_ahead_for_a_format() {
+    let mut bench = bench();
+    assert(bench.post.prepare(&bench.gpu, Format::Bgra8Srgb).is_ok());
+    assert(bench.post.prepare(&bench.gpu, Format::Rgba8).is_ok());
+    assert(bench.post.prepare(&bench.gpu, Format::Rgba16Float).is_ok());
+    assert_eq(bench.gpu.error_count(), 0);
+    light_up(&bench, flat(&bench, grey(1.0)).as_slice());
+    let texels = picture(&mut bench, &PostSettings::film(), 0.0);
+    assert(at(texels.as_slice(), 32, 32).0 > 150);
+}
+
+#[test]
+fn a_picture_is_sharpened_where_it_has_edges() {
+    // dark on the left, light on the right
+    let mut bench = bench();
+    let mut lights = flat(&bench, grey(0.2));
+    for y in 0..64 {
+        for x in 32..64 {
+            lights[y * 64 + x] = grey(0.8);
+        }
+    }
+    light_up(&bench, lights.as_slice());
+    let red = |texels: [u8], x: usize| -> i32 { at(texels, x, 32).0 as i32 };
+    let plain = picture(&mut bench, &PostSettings::new(), 0.0);
+    assert(!bench.graph.has("post picture"));
+    let sharp = picture(&mut bench, &PostSettings { sharpen: 1.0, ..PostSettings::new() }, 0.0);
+    assert_eq(bench.graph.passes().len(), 2);
+    assert_eq(bench.graph.passes()[1].as_str(), "sharpen");
+    assert(bench.graph.has("post picture") && !bench.graph.has("post smoothed"));
+    // the dark side of the edge is darker and the light side lighter
+    assert(red(sharp.as_slice(), 31) + 3 < red(plain.as_slice(), 31));
+    assert(red(sharp.as_slice(), 32) > red(plain.as_slice(), 32) + 3);
+    // away from it the picture is as it was
+    for x in [5usize, 30, 33, 58] {
+        assert((red(sharp.as_slice(), x) - red(plain.as_slice(), x)).abs() <= 1);
+    }
+    // half as much is between the two
+    let half = picture(&mut bench, &PostSettings { sharpen: 0.5, ..PostSettings::new() }, 0.0);
+    assert(red(half.as_slice(), 31) > red(sharp.as_slice(), 31) && red(half.as_slice(), 31) < red(plain.as_slice(), 31));
+
+    // with FXAA the edges are smoothed first, and the look still applies once
+    let both = picture(&mut bench, &PostSettings { sharpen: 1.0, fxaa: true, darken: 0.5, ..PostSettings::new() }, 0.0);
+    assert_eq(bench.graph.passes().len(), 3);
+    assert_eq((bench.graph.passes()[1].as_str(), bench.graph.passes()[2].as_str()), ("fxaa", "sharpen"));
+    assert(bench.graph.has("post smoothed"));
+    assert((red(both.as_slice(), 5) * 2 - red(plain.as_slice(), 5)).abs() <= 2);
+}

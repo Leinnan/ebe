@@ -1,0 +1,216 @@
+// Levels of detail made with meshoptimizer and chosen by how many pixels their error
+// covers, their fading, and draws seen between distances.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::Format;
+use ebegine::render::{Camera, DrawList, FrameGraph, Instance, LodDesc, MeshBuilder, MeshLods, Viewport, VisibilityRange, pixels_per_unit};
+use gfx_core::Color;
+
+// a sphere of radius 1 of many triangles
+fn ball() -> MeshBuilder {
+    let mut builder = MeshBuilder::new();
+    builder.sphere(Vec3::ZERO, 1.0, 32, 64);
+    builder
+}
+
+// how many of the texels of a square of 64 by 64 are of each colour: red, green, black
+fn counted(texels: [u8]) -> (usize, usize, usize) {
+    let (mut reds, mut greens, mut blacks) = (0usize, 0usize, 0usize);
+    for i in 0..64 * 64 {
+        let (r, g, b) = (texels[i * 4], texels[i * 4 + 1], texels[i * 4 + 2]);
+        if r > 200 && g < 50 && b < 50 {
+            reds += 1;
+        } else if g > 200 && r < 50 && b < 50 {
+            greens += 1;
+        } else if r < 50 && g < 50 && b < 50 {
+            blacks += 1;
+        }
+    }
+    (reds, greens, blacks)
+}
+
+#[test]
+fn a_mesh_is_simplified_into_levels_of_growing_error() {
+    let stage = stage(Format::Rgba8);
+    let builder = ball();
+    let lods = MeshLods::build(&stage.gpu, "ball", &builder, &LodDesc::new());
+    assert(lods.len() >= 4);
+    assert_eq(lods.level(0).triangle_count(), builder.triangle_count());
+    assert_eq(lods.error(0), 0.0);
+    for level in 1..lods.len() {
+        // about half the triangles of the level before, unless the error asked for (5% of
+        // the ball's size, which is its width of 2) stops it first: the sines of the C
+        // library that place the ball's vertices differ in the last bit from system to
+        // system, and on a ball the simplifier's ties go either way. No more error than
+        // that, and more than the level before.
+        let (before, now) = (lods.level(level - 1).triangle_count(), lods.level(level).triangle_count());
+        assert((now <= before * 6 / 10 || lods.error(level) > 0.05 * 2.0 * 0.8) && now > 0);
+        assert(lods.error(level) >= lods.error(level - 1) && lods.error(level) > 0.0);
+        assert(lods.error(level) <= 0.05 * 2.0 + 0.001);
+        // the same vertices
+        assert_eq(lods.level(level).vertex_count(), lods.level(0).vertex_count());
+    }
+    // a unit as many pixels long as it likes sees every error, and one of a hundredth of a
+    // pixel none
+    assert_eq(lods.level_for(1000000.0, 1.0), 0);
+    assert_eq(lods.level_for(0.01, 1.0), lods.len() - 1);
+    // each level is the simplest whose error is under the threshold
+    let pixels = 1.0 / lods.error(2);
+    assert_eq(lods.level_for(pixels * 0.99, 1.0), 2);
+    assert_eq(lods.level_for(pixels * 1.01, 1.0), 1);
+    // fewer when asked for, and a square of two triangles has nothing simpler
+    assert_eq(MeshLods::build(&stage.gpu, "ball", &builder, &LodDesc::new().with_max_levels(2)).len(), 2);
+    assert_eq(MeshLods::build(&stage.gpu, "plate", &plate_builder(1.0, Color::white()), &LodDesc::new()).len(), 1);
+    // levels made elsewhere keep their order of errors
+    let given = MeshLods::from_levels([lods.level(0).clone(), lods.level(1).clone(), lods.level(2).clone()].as_slice(), [0.5f32, 0.2, 0.1].as_slice());
+    assert_eq((given.error(0), given.error(1), given.error(2)), (0.0, 0.2, 0.2));
+}
+
+#[test]
+fn a_unit_is_fewer_pixels_the_farther_it_is() {
+    let near = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    // half the height over the tangent of half the field of view, over the distance
+    let expected = 32.0 / (0.5f32).tan();
+    assert((pixels_per_unit(&near, 1.0) - expected).abs() < 0.01);
+    assert((pixels_per_unit(&near, 10.0) - expected / 10.0).abs() < 0.01);
+    // the same everywhere without perspective: 64 pixels over 2 units
+    assert((pixels_per_unit(&front(), 1.0) - 32.0).abs() < 0.001);
+    assert((pixels_per_unit(&front(), 100.0) - 32.0).abs() < 0.001);
+}
+
+#[test]
+fn each_instance_is_drawn_at_the_level_its_view_sees() {
+    let mut stage = stage(Format::Rgba8);
+    let lods = MeshLods::build(&stage.gpu, "ball", &ball(), &LodDesc::new());
+    let green = green(&stage);
+    let mut list = DrawList::new();
+    // two balls: one as large as the view, one a tenth of it; the view has 32 pixels a
+    // unit, times each one's scale
+    list.draw_lods_instances(&lods, &green, [Instance::new(Mat4::from_scale(Vec3::new(0.9, 0.9, 0.9))), Instance::new(Mat4::from_translation(Vec3::new(0.5, 0.5, 0.0)) * Mat4::from_scale(Vec3::new(0.09, 0.09, 0.09)))].as_slice());
+    assert_eq((list.len(), list.batch_count()), (2, 1));
+    let texels = show(&mut stage, &front(), &list);
+    let (large, small) = (lods.level_for(32.0 * 0.9, 1.0), lods.level_for(32.0 * 0.09, 1.0));
+    assert(small > large);
+    let stats = stage.renderer.stats();
+    assert_eq(stats.draws, 2);
+    assert_eq(stats.triangles, (lods.level(large).triangle_count() + lods.level(small).triangle_count()) as u64);
+    // still a ball: its middle drawn, the corners not
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 1, 62), (0, 0, 0));
+
+    // more error allowed: the simplest level for both, in one call
+    stage.renderer.set_lod_error(1000.0);
+    show(&mut stage, &front(), &list);
+    let last = lods.len() - 1;
+    assert_eq((stage.renderer.stats().draws, stage.renderer.stats().triangles), (1, lods.level(last).triangle_count() as u64 * 2));
+    // none: the mesh itself
+    stage.renderer.set_lod_error(0.0);
+    show(&mut stage, &front(), &list);
+    assert_eq(stage.renderer.stats().triangles, lods.level(0).triangle_count() as u64 * 2);
+
+    // by distance with perspective: the far ball simpler than the near one of the same size
+    stage.renderer.set_lod_error(1.0);
+    let seen = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    list.clear();
+    list.draw_lods(&lods, &green, Mat4::from_translation(Vec3::new(-1.0, 0.0, 2.0)));
+    list.draw_lods(&lods, &green, Mat4::from_translation(Vec3::new(1.0, 0.0, -40.0)));
+    show(&mut stage, &seen, &list);
+    // each at the level of its nearest point
+    let near_level = lods.level_for(pixels_per_unit(&seen, (Vec3::new(-1.0, 0.0, 3.0) - Vec3::new(0.0, 0.0, 5.0)).length() - 0.0), 1.0);
+    let far_level = lods.level_for(pixels_per_unit(&seen, 44.0), 1.0);
+    assert(far_level > near_level);
+    assert_eq(stage.renderer.stats().draws, 2);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_level_fades_into_the_next_without_holes() {
+    let mut stage = stage(Format::Rgba8);
+    let lods = MeshLods::build(&stage.gpu, "ball", &ball(), &LodDesc::new());
+    let green = green(&stage);
+    let mut list = DrawList::new();
+    list.draw_lods(&lods, &green, Mat4::from_scale(Vec3::new(0.9, 0.9, 0.9)));
+    // a threshold that the second level's error covers 1.25 times: halfway through a fade
+    // over the last half
+    let pixels = lods.error(1) * 32.0 * 0.9;
+    stage.renderer.set_lod_error(pixels / 1.25);
+    let fades = stage.renderer.set_lod_fade(0.5);
+    let whole = show(&mut stage, &front(), &list);
+    assert_eq(stage.renderer.stats().draws, 1);
+    if !fades {
+        // without stored instances levels change at once
+        assert_eq(stage.renderer.stats().triangles, lods.level(0).triangle_count() as u64);
+        assert(clean(&mut stage));
+        return;
+    }
+    // until the shaders that fade are compiled the level going is drawn whole
+    assert(stage.renderer.pending() > 0);
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    let faded = show(&mut stage, &front(), &list);
+    let stats = stage.renderer.stats();
+    assert_eq(stats.draws, 2);
+    assert_eq(stats.instances, 2);
+    // each level draws its half of the pattern: the ball as whole as before, but for a texel
+    // or two of the edge, where the simpler level's outline is not quite the same
+    let (before, now) = (counted(whole.as_slice()), counted(faded.as_slice()));
+    assert(now.1 + 8 >= before.1 && before.1 + 8 >= now.1);
+    // and none left out in its middle
+    for y in 20..44 {
+        for x in 20..44 {
+            assert_eq(at(faded.as_slice(), x, y), (0, 255, 0));
+        }
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_range_shows_a_draw_between_its_distances_and_crosses_with_the_next() {
+    let mut stage = stage(Format::Rgba8);
+    let (red, green) = (red(&stage), green(&stage));
+    let plate = plate(&stage, 0.9);
+    // the camera is 5 from the plate: a range that ends before is not drawn, one past it is
+    let mut list = DrawList::new();
+    list.set_range(Some(VisibilityRange::new(0.0, 4.0)));
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    list.set_range(None);
+    list.draw(&plate, &green, Mat4::from_translation(Vec3::new(0.0, 0.0, -10.0)) * Mat4::from_scale(Vec3::new(0.1, 0.1, 0.1)));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 40, 40), (0, 0, 0));
+    list.clear();
+    list.set_range(Some(VisibilityRange::new(0.0, 6.0)));
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 40, 40), (255, 0, 0));
+
+    // a quarter through where the red one fades out over the green one fading in
+    list.clear();
+    list.set_range(Some(VisibilityRange::new(0.0, 4.5).with_fades(0.0, 2.0)));
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    list.set_range(Some(VisibilityRange::new(6.5, 100.0).with_fades(2.0, 0.0)));
+    list.draw(&plate, &green, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    // without fading (and until the shaders that fade are compiled) the red one alone,
+    // before halfway
+    let (reds, greens, _) = counted(texels.as_slice());
+    assert(reds > 700 && greens == 0);
+    let fading = stage.renderer.pending() > 0;
+    stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+    let texels = show(&mut stage, &front(), &list);
+    let (now_reds, now_greens, _) = counted(texels.as_slice());
+    if fading {
+        // a quarter of the pattern green, the rest red, none left out
+        assert_eq(now_reds + now_greens, reds);
+        assert(now_greens * 4 >= reds * 9 / 10 && now_greens * 4 <= reds * 11 / 10);
+        // the same after a prepass, which leaves out the same texels
+        let mut graph = FrameGraph::new();
+        whole_picture(&mut stage, &mut graph, &list, false);
+        stage.renderer.prepare(&stage.gpu, &stage.library).unwrap();
+        let whole = whole_picture(&mut stage, &mut graph, &list, false);
+        let (whole_reds, whole_greens, _) = counted(whole.as_slice());
+        assert_eq((whole_reds, whole_greens), (now_reds, now_greens));
+    } else {
+        assert_eq((now_reds, now_greens), (reds, 0));
+    }
+    assert(clean(&mut stage));
+}

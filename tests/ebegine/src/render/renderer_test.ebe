@@ -1,0 +1,520 @@
+// The renderer: what a list of meshes with materials looks like through a camera.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, Compare, DepthAttachment, Format, PassDesc, SamplerDesc, StencilState, TextureDesc};
+use ebegine::render::{Camera, DrawList, Instance, KindDesc, MaterialDesc, MeshBuilder, Queue, Target, Viewport, unlit_params};
+use gfx_core::Color;
+
+#[test]
+fn a_mesh_is_drawn_where_the_camera_sees_it() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    assert(list.is_empty());
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    assert_eq((list.len(), list.batch_count()), (1, 1));
+    let texels = show(&mut stage, &front(), &list);
+    // the plate is the middle half of the picture
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 17, 17), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 46, 46), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 14, 32), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 50), (0, 0, 0));
+    let stats = stage.renderer.stats();
+    assert_eq((stats.draws, stats.instances, stats.triangles, stats.culled, stats.views), (1, 1, 2, 0, 1));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_the_camera_does_not_see_is_left_out() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    // beside the view, and behind the camera
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)));
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(0.0, 0.0, 20.0)));
+    // a mesh of nothing is not even listed
+    let nothing = MeshBuilder::new().build(&stage.gpu, "nothing");
+    list.draw(&nothing, &red, Mat4::IDENTITY);
+    assert_eq(list.len(), 3);
+    let _ = show(&mut stage, &front(), &list);
+    let stats = stage.renderer.stats();
+    assert_eq((stats.draws, stats.instances, stats.culled), (1, 1, 2));
+    // nothing in view at all: nothing drawn, nothing wrong
+    list.clear();
+    list.draw(&plate, &red, Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    assert_eq(stage.renderer.stats().draws, 0);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn draws_of_one_mesh_with_one_material_are_one_call() {
+    let mut stage = stage(Format::Rgba8);
+    let small = plate(&stage, 0.25);
+    let white = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::ONE));
+    let red = red(&stage);
+    let mut list = DrawList::new();
+    // the two materials in turn: four runs in the list, two calls on the GPU
+    for i in 0..4 {
+        let x = -0.75 + 0.5 * i as f32;
+        let tint = if i < 2 { Vec4::new(0.0, 1.0, 0.0, 1.0) } else { Vec4::ONE };
+        list.draw_instance(&small, if i % 2 == 0 { &white } else { &red }, Instance::at(Vec3::new(x, 0.0, 0.0)).with_tint(tint));
+    }
+    assert_eq((list.len(), list.batch_count()), (4, 4));
+    let texels = show(&mut stage, &front(), &list);
+    let stats = stage.renderer.stats();
+    assert_eq((stats.draws, stats.instances, stats.triangles), (2, 4, 8));
+    // white tinted green, red tinted green (nothing left), white, red
+    assert_eq(at(texels.as_slice(), 8, 32), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 24, 32), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 40, 32), (255, 255, 255));
+    assert_eq(at(texels.as_slice(), 56, 32), (255, 0, 0));
+
+    // many at once
+    list.clear();
+    let places = [Instance::at(Vec3::new(-0.5, 0.5, 0.0)), Instance::at(Vec3::new(0.5, 0.5, 0.0)), Instance::at(Vec3::new(0.0, -0.5, 0.0))];
+    list.draw_instances(&small, &red, places.as_slice());
+    list.draw(&small, &red, Mat4::IDENTITY);
+    assert_eq((list.len(), list.batch_count()), (4, 1));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq((stage.renderer.stats().draws, stage.renderer.stats().instances), (1, 4));
+    assert_eq(at(texels.as_slice(), 16, 16), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 48, 16), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 48), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 16, 48), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn solid_things_hide_what_is_behind_them_in_any_order() {
+    let mut stage = stage(Format::Rgba8);
+    let (large, small) = (plate(&stage, 1.0), plate(&stage, 0.5));
+    let (red, green) = (red(&stage), green(&stage));
+    let near = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0));
+    for nearest_first in [false, true] {
+        let mut list = DrawList::new();
+        if nearest_first {
+            list.draw(&small, &green, near);
+            list.draw(&large, &red, Mat4::IDENTITY);
+        } else {
+            list.draw(&large, &red, Mat4::IDENTITY);
+            list.draw(&small, &green, near);
+        }
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+        assert_eq(at(texels.as_slice(), 20, 20), (255, 0, 0));
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn see_through_things_are_drawn_from_the_farthest() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = plate(&stage, 1.0);
+    let blue = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 0.5)).with_queue(Queue::Transparent));
+    let ruby = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(1.0, 0.0, 0.0, 0.5)).with_queue(Queue::Transparent));
+    assert(blue.queue().is_blended() && blue.id() != ruby.id());
+    let near = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0));
+    for nearest_first in [false, true] {
+        let mut list = DrawList::new();
+        if nearest_first {
+            list.draw(&plate, &ruby, near);
+            list.draw(&plate, &blue, Mat4::IDENTITY);
+        } else {
+            list.draw(&plate, &blue, Mat4::IDENTITY);
+            list.draw(&plate, &ruby, near);
+        }
+        let texels = show(&mut stage, &front(), &list);
+        // half of blue over black, then half of red over that
+        assert(close(at(texels.as_slice(), 32, 32), (128, 0, 64)));
+    }
+    // light is added to what is there
+    let mut list = DrawList::new();
+    let glow = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 1.0, 0.0, 1.0)).with_queue(Queue::Additive));
+    let solid = red(&stage);
+    list.draw(&plate, &glow, near);
+    list.draw(&plate, &solid, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 255, 0));
+    // the same values in another queue are another material
+    let also_solid = glow.in_queue(Queue::Opaque);
+    assert(also_solid.id() != glow.id() && !also_solid.queue().is_blended());
+    list.clear();
+    list.draw(&plate, &solid, Mat4::IDENTITY);
+    list.draw(&plate, &also_solid, near);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_masked_material_leaves_holes() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = plate(&stage, 1.0);
+    // white on the left, nothing on the right
+    let half = stage.gpu.texture_from_rgba("half", 2, 1, [255u8, 255, 255, 255, 255, 255, 255, 0].as_slice(), false, false);
+    let nearest = stage.gpu.sampler(&SamplerDesc::nearest());
+    let green = green(&stage);
+    let near = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0));
+    let cut = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::ONE).with_texture(0, half.view(), &nearest).with_queue(Queue::Masked));
+    let mut list = DrawList::new();
+    list.draw(&plate, &cut, near);
+    list.draw(&plate, &green, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 24, 32), (255, 255, 255));
+    // through the hole: what is behind, which the hole's depth did not hide
+    assert_eq(at(texels.as_slice(), 40, 32), (0, 255, 0));
+    // the same texture on a solid material has no holes
+    let whole = cut.in_queue(Queue::Opaque);
+    list.clear();
+    list.draw(&plate, &whole, near);
+    list.draw(&plate, &green, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 40, 32), (255, 255, 255));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_colours_of_vertices_tints_and_materials_multiply() {
+    let mut stage = stage(Format::Rgba8Srgb);
+    let brick = plate_builder(1.0, Color::rgb(200, 80, 40)).build(&stage.gpu, "brick");
+    let white = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::ONE));
+    let mut list = DrawList::new();
+    list.draw(&brick, &white, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    // a vertex's colour is what a picture's would be: seen as it was given
+    assert(close(at(texels.as_slice(), 32, 32), (200, 80, 40)));
+    // half the light is less than half the number
+    list.clear();
+    list.draw_instance(&brick, &white, Instance::new(Mat4::IDENTITY).with_tint(Vec4::new(0.5, 0.5, 0.5, 1.0)));
+    let texels = show(&mut stage, &front(), &list);
+    let (r, g, b) = at(texels.as_slice(), 32, 32);
+    assert(r > 140 && r < 152 && g > 50 && g < 62 && b > 22 && b < 32);
+    // a material's values can be written again
+    white.set_params(&stage.gpu, gpu::bytes_of(unlit_params(Vec4::new(0.0, 0.0, 0.0, 1.0)).as_slice()));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+/// A kind of the tests' own: one of two colours by a texture, scaled by a number of the
+/// draw.
+const STRIPES: str = "
+struct Stripes {
+    a: vec4f,
+    b: vec4f,
+}
+@group(2) @binding(0) var<uniform> stripes: Stripes;
+@group(2) @binding(1) var mask: texture_2d<f32>;
+@group(2) @binding(2) var mask_sampler: sampler;
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    let m = textureSample(mask, mask_sampler, in.uv).r;
+    s.color = mix(stripes.a.rgb, stripes.b.rgb, m) * in.custom.x;
+    return s;
+}
+";
+
+#[test]
+fn a_kind_of_the_games_own_reads_its_values_its_textures_and_the_draws_numbers() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("stripes", STRIPES);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("stripes").with(32, 1)).unwrap();
+    let mask = stage.gpu.texture_from_rgba("mask", 2, 1, [0u8, 0, 0, 255, 255, 255, 255, 255].as_slice(), false, false);
+    let nearest = stage.gpu.sampler(&SamplerDesc::nearest());
+    let values = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+    let striped = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_params(gpu::bytes_of(values.as_slice())).with_texture(0, mask.view(), &nearest));
+    let plate = plate(&stage, 1.0);
+    let mut list = DrawList::new();
+    list.draw_instance(&plate, &striped, Instance::new(Mat4::IDENTITY).with_custom(Vec4::new(1.0, 0.0, 0.0, 0.0)));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 24, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 40, 32), (0, 0, 255));
+    list.clear();
+    list.draw_instance(&plate, &striped, Instance::new(Mat4::IDENTITY).with_custom(Vec4::new(0.5, 0.0, 0.0, 0.0)));
+    let texels = show(&mut stage, &front(), &list);
+    assert(close(at(texels.as_slice(), 24, 32), (128, 0, 0)));
+    // a texture that was not given is white
+    let bare = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind).with_params(gpu::bytes_of(values.as_slice())));
+    list.clear();
+    list.draw_instance(&plate, &bare, Instance::new(Mat4::IDENTITY).with_custom(Vec4::new(1.0, 0.0, 0.0, 0.0)));
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 24, 32), (0, 0, 255));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_kind_that_does_not_compile_says_why() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("broken", "fn surface(in: SurfaceIn) -> Surface { return nothing_of_the_kind; }");
+    match stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("broken")) {
+        Ok(_) => assert(false),
+        Err(error) => assert(error.message().len() > 0),
+    }
+    match stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("not there")) {
+        Ok(_) => assert(false),
+        Err(error) => assert(error.message().len() > 0),
+    }
+    // the renderer is none the worse
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+}
+
+/// A kind without values or textures, which moves its vertices and shows the time.
+const SLIDING: str = "
+fn displace(v: Vertex) -> Vertex {
+    var moved = v;
+    moved.position.x += 0.5;
+    return moved;
+}
+
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = vec3f(1.0, view.position.w, 0.0);
+    return s;
+}
+";
+
+#[test]
+fn a_kind_can_move_its_vertices_and_read_the_time() {
+    let mut stage = stage(Format::Rgba8);
+    stage.library.add("sliding", SLIDING);
+    let kind = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("sliding").displaced()).unwrap();
+    let sliding = stage.renderer.material(&stage.gpu, &MaterialDesc::new(kind));
+    let plate = plate(&stage, 0.5);
+    let mut list = DrawList::new();
+    list.draw(&plate, &sliding, Mat4::IDENTITY);
+    let view = front();
+    stage.renderer.begin(&stage.gpu, 0.5);
+    let encoder = stage.gpu.encoder("test");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+        stage.renderer.draw(&stage.gpu, &pass, Target::of(stage.color.view(), Some(stage.depth.view())), &view, &list);
+        pass.end();
+    }
+    stage.gpu.submit(encoder);
+    let texels = stage.gpu.read_texture(&stage.color, 0, 0).unwrap();
+    // half a unit to the right of where the mesh is, and half a second in
+    assert(close(at(texels.as_slice(), 48, 32), (255, 128, 0)));
+    assert_eq(at(texels.as_slice(), 30, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_material_can_ignore_depth_or_leave_it_behind() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = plate(&stage, 1.0);
+    let (red, near) = (red(&stage), Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)));
+    // behind, but drawn last and over whatever is nearer
+    let over = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 1.0, 0.0, 1.0)).without_depth_test().with_order(1));
+    assert_eq(over.order(), 1);
+    let mut list = DrawList::new();
+    list.draw(&plate, &over, Mat4::IDENTITY);
+    list.draw(&plate, &red, near);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+
+    // something that cannot be seen but hides what is behind it: drawn first among the
+    // see-through things, leaving its depth
+    let ghost = plain(&stage, Vec4::new(0.0, 0.0, 0.0, 0.0)).with_queue(Queue::Transparent).with_order(-1);
+    let unseen = stage.renderer.material(&stage.gpu, &ghost);
+    let hiding = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 0.0, 0.0)).with_queue(Queue::Transparent).with_order(-1).with_depth_write(true));
+    let glass = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(1.0, 0.0, 0.0, 1.0)).with_queue(Queue::Transparent));
+    list.clear();
+    list.draw(&plate, &glass, Mat4::IDENTITY);
+    list.draw(&plate, &unseen, near);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    list.clear();
+    list.draw(&plate, &glass, Mat4::IDENTITY);
+    list.draw(&plate, &hiding, near);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+
+    // both sides of a plate seen from behind
+    let back = Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 0.0, -5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let both = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 1.0)).with_cull(gpu::Cull::None));
+    list.clear();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let texels = show(&mut stage, &back, &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    list.clear();
+    list.draw(&plate, &both, Mat4::IDENTITY);
+    let texels = show(&mut stage, &back, &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 255));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn each_view_of_a_frame_has_its_own_part_of_the_target() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = plate(&stage, 8.0);
+    let (red, green) = (red(&stage), green(&stage));
+    let glass = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 1.0, 0.5)).with_queue(Queue::Transparent));
+    let camera = Camera::orthographic(2.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+    let whole = Viewport::new(64, 64);
+    let (left, right) = (camera.seen_in(whole.split(0, 2)), camera.seen_in(whole.split(1, 2)));
+    let (mut first, mut second) = (DrawList::new(), DrawList::new());
+    first.draw(&plate, &red, Mat4::IDENTITY);
+    first.draw(&plate, &glass, Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)));
+    second.draw(&plate, &green, Mat4::IDENTITY);
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("test");
+    {
+        let target = Target::of(stage.color.view(), Some(stage.depth.view()));
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+        // the solid and the see-through things of a view apart: still one view
+        stage.renderer.draw_solid(&stage.gpu, &pass, target, &left, &first);
+        stage.renderer.draw_blended(&stage.gpu, &pass, target, &left, &first);
+        stage.renderer.draw(&stage.gpu, &pass, target, &right, &second);
+        pass.end();
+    }
+    stage.gpu.submit(encoder);
+    let texels = stage.gpu.read_texture(&stage.color, 0, 0).unwrap();
+    assert(close(at(texels.as_slice(), 16, 32), (128, 0, 128)));
+    assert_eq(at(texels.as_slice(), 31, 60), at(texels.as_slice(), 16, 32));
+    assert_eq(at(texels.as_slice(), 32, 4), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 48, 32), (0, 255, 0));
+    let stats = stage.renderer.stats();
+    assert_eq((stats.views, stats.draws), (2, 3));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_frame_can_draw_more_than_the_renderer_had_room_for() {
+    let mut stage = stage(Format::Rgba8);
+    let dot = plate(&stage, 0.02);
+    let white = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::ONE));
+    let mut places: Vec<Instance> = Vec::new();
+    for row in 0..50 {
+        for column in 0..60 {
+            places.push(Instance::at(Vec3::new(-0.9 + 0.03 * column as f32, -0.8 + 0.03 * row as f32, 0.0)));
+        }
+    }
+    let mut list = DrawList::new();
+    list.draw_instances(&dot, &white, places.as_slice());
+    for _ in 0..3 {
+        let texels = show(&mut stage, &front(), &list);
+        let stats = stage.renderer.stats();
+        assert_eq((stats.draws, stats.instances, stats.triangles), (1, 3000, 6000));
+        // some of the dots' light is there, and none beside them
+        let mut lit = 0;
+        for x in 2..60 {
+            let (r, _, _) = at(texels.as_slice(), x, 32);
+            if r > 0 {
+                lit += 1;
+            }
+        }
+        assert(lit > 10);
+        assert_eq(at(texels.as_slice(), 32, 2), (0, 0, 0));
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_target_of_several_samples_is_drawn_and_resolved() {
+    let mut stage = stage(Format::Rgba8);
+    let many = stage.gpu.texture(&TextureDesc::multisampled(64, 64, Format::Rgba8, 4));
+    let depth = stage.gpu.texture(&TextureDesc { samples: 4, ..TextureDesc::depth(64, 64) });
+    let target = Target::of(many.view(), Some(depth.view()));
+    assert_eq(target.samples, 4);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    // turned, so that its edges cross texels
+    list.draw(&plate, &red, Mat4::from_rotation_z(0.5));
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("test");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::resolved(many.view(), stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(depth.view())));
+        stage.renderer.draw(&stage.gpu, &pass, target, &front(), &list);
+        pass.end();
+    }
+    stage.gpu.submit(encoder);
+    let texels = stage.gpu.read_texture(&stage.color, 0, 0).unwrap();
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 2, 2), (0, 0, 0));
+    // along an edge some texels are partly covered
+    let mut soft = 0;
+    for y in 0..64 {
+        for x in 0..64 {
+            let (r, _, _) = at(texels.as_slice(), x, y);
+            if r > 20 && r < 235 {
+                soft += 1;
+            }
+        }
+    }
+    assert(soft > 20);
+    assert(clean(&mut stage));
+}
+
+// the allocations of drawing `list` once, the frame begun and the pass open around it
+fn draw_allocations(stage: &mut Stage, list: &DrawList) -> usize {
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("test");
+    let mut pass = encoder.render_pass(&PassDesc::with_depth([ColorAttachment::clear(stage.color.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice(), DepthAttachment::clear(stage.depth.view())));
+    let before = core::leak_checkpoint();
+    stage.renderer.draw(&stage.gpu, &pass, Target::of(stage.color.view(), Some(stage.depth.view())), &front(), list);
+    let made = core::leak_checkpoint() - before;
+    pass.end();
+    stage.gpu.submit(encoder);
+    made
+}
+
+#[test]
+fn what_a_frame_allocates_does_not_grow_with_what_it_draws() {
+    let mut stage = stage(Format::Rgba8);
+    let small = plate(&stage, 0.05);
+    let white = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::ONE));
+    let red = red(&stage);
+    let mut many = DrawList::new();
+    for i in 0..60 {
+        let x = -0.9 + 0.03 * i as f32;
+        many.draw(&small, if i % 3 == 0 { &white } else { &red }, Mat4::from_translation(Vec3::new(x, 0.0, 0.0)));
+    }
+    let mut few = DrawList::new();
+    few.draw(&small, &red, Mat4::IDENTITY);
+    // the first frames grow what the renderer keeps from one view to the next
+    for _ in 0..3 {
+        let _ = draw_allocations(&mut stage, &many);
+    }
+    let for_many = draw_allocations(&mut stage, &many);
+    let for_few = draw_allocations(&mut stage, &few);
+    assert(for_many <= for_few, "drawing 60 things allocated {} blocks, and one thing {}", for_many, for_few);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn stencil_materials_write_and_test_a_reference_with_custom_depth() {
+    let mut stage = stage(Format::Rgba8);
+    stage.depth = stage.gpu.texture(&TextureDesc::depth_stencil(64, 64));
+    let small = plate(&stage, 0.6);
+    let big = plate(&stage, 1.5);
+    let mask = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(1.0, 0.0, 0.0, 1.0))
+        .with_stencil(StencilState::write_mask(0xff)).with_stencil_reference(3));
+    let green = plain(&stage, Vec4::new(0.0, 1.0, 0.0, 1.0)).with_depth_write(false).with_order(1)
+        .with_stencil(StencilState::test_equal(0xff)).with_stencil_reference(3);
+    let behind = stage.renderer.material(&stage.gpu, &green.clone().with_depth_compare(Compare::Greater));
+    let nearer = stage.renderer.material(&stage.gpu, &green.with_depth_compare(Compare::Less));
+    let mut list = DrawList::new();
+    list.draw(&small, &mask, Mat4::IDENTITY);
+    let z = Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0));
+    list.draw(&big, &nearer, z);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    list.clear();
+    list.draw(&small, &mask, Mat4::IDENTITY);
+    list.draw(&big, &behind, z);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 14, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}

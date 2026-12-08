@@ -1,0 +1,119 @@
+use basisu::{Ktx2, SUPERCOMPRESSION_ZSTD, Target};
+use zstd;
+
+// A picture of 32 by 32 in four quarters, red, green, blue and white from the top left,
+// opaque to x = 24 and half see-through after, with all its levels: as ETC1S, and as UASTC
+// in Zstandard (made with the basisu tool of the same version from a PNG).
+static ETC1S: [u8] = include_bytes("../../../../vendor/basisu/testdata/quarters_etc1s.ktx2");
+static UASTC: [u8] = include_bytes("../../../../vendor/basisu/testdata/quarters_uastc.ktx2");
+
+// the texel at `x`, `y` of rows of 32 texels of four bytes
+fn ktx2_texel(texels: [u8], x: usize, y: usize) -> (i32, i32, i32, i32) {
+    let i = (y * 32 + x) * 4;
+    (texels[i] as i32, texels[i + 1] as i32, texels[i + 2] as i32, texels[i + 3] as i32)
+}
+
+fn ktx2_near(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), by: i32) -> bool {
+    (a.0 - b.0).abs() <= by && (a.1 - b.1).abs() <= by && (a.2 - b.2).abs() <= by && (a.3 - b.3).abs() <= by
+}
+
+#[test]
+fn reads_the_sizes_and_format_of_basis_files() {
+    for bytes in [ETC1S, UASTC] {
+        let file = Ktx2::parse(bytes).unwrap();
+        assert(file.is_basis());
+        assert_eq((file.width, file.height, file.levels, file.layers, file.faces), (32, 32, 6, 1, 1));
+        assert(file.has_alpha());
+        assert(file.srgb);
+        assert_eq(file.level_size(3), (4, 4));
+        assert_eq(file.level_size(5), (1, 1));
+    }
+    assert(!Ktx2::parse(ETC1S).unwrap().is_uastc());
+    let uastc = Ktx2::parse(UASTC).unwrap();
+    assert(uastc.is_uastc());
+    assert_eq(uastc.supercompression, SUPERCOMPRESSION_ZSTD);
+}
+
+#[test]
+fn transcodes_to_texels_near_the_picture() {
+    for pair in [(ETC1S, 48), (UASTC, 24)] {
+        let (bytes, by) = pair;
+        let file = Ktx2::parse(bytes).unwrap();
+        let texels = file.transcode(0, 0, 0, Target::Rgba32).unwrap();
+        assert_eq(texels.len(), 32 * 32 * 4);
+        assert(ktx2_near(ktx2_texel(texels.as_slice(), 4, 4), (255, 0, 0, 255), by));
+        assert(ktx2_near(ktx2_texel(texels.as_slice(), 20, 4), (0, 255, 0, 255), by));
+        assert(ktx2_near(ktx2_texel(texels.as_slice(), 4, 28), (0, 0, 255, 255), by));
+        assert(ktx2_near(ktx2_texel(texels.as_slice(), 20, 20), (255, 255, 255, 255), by));
+        assert(ktx2_near(ktx2_texel(texels.as_slice(), 28, 28), (255, 255, 255, 128), by));
+        // the smallest level is one texel, of about the average
+        let last = file.transcode(5, 0, 0, Target::Rgba32).unwrap();
+        assert_eq(last.len(), 4);
+    }
+}
+
+#[test]
+fn transcodes_to_every_block_format() {
+    let file = Ktx2::parse(UASTC).unwrap();
+    for target in [Target::Bc7, Target::Bc3, Target::Bc1, Target::Bc4, Target::Bc5, Target::Astc4x4, Target::Etc2Rgba] {
+        // 8 by 8 blocks on the first level, one on a level of 2 by 2
+        assert_eq(file.transcode(0, 0, 0, target).unwrap().len(), (64 * target.block_bytes()) as usize);
+        assert_eq(file.transcode(4, 0, 0, target).unwrap().len(), target.block_bytes() as usize);
+    }
+    assert(file.transcode(6, 0, 0, Target::Bc7).is_err());
+    assert(file.transcode(0, 1, 0, Target::Bc7).is_err());
+    assert(file.image(0, 0, 0).is_err());
+}
+
+// a KTX2 file of 2 by 2 RGBA8 texels (Vulkan format 37) and one level, as stored or in
+// Zstandard
+fn ktx2_plain_in(squeezed: bool) -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::new();
+    for b in 0..16 {
+        texels.push(b as u8);
+    }
+    let level = if squeezed { zstd::compress(texels.as_slice(), 3).unwrap() } else { texels };
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice([0xabu8, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a].as_slice());
+    // format, type size, width, height, depth, layers, faces, levels, supercompression
+    for word in [37u32, 1, 2, 2, 0, 0, 1, 1, if squeezed { 2 } else { 0 }] {
+        bytes.extend_from_slice(word.to_le_bytes().as_slice());
+    }
+    // no data format descriptor, key/value data or global data
+    for _word in 0..8 {
+        bytes.extend_from_slice(0u32.to_le_bytes().as_slice());
+    }
+    // the level: at 104, 16 bytes once decompressed
+    for word in [104u64, level.len() as u64, 16] {
+        bytes.extend_from_slice(word.to_le_bytes().as_slice());
+    }
+    bytes.extend_from_slice(level.as_slice());
+    bytes
+}
+
+fn ktx2_plain() -> Vec<u8> {
+    ktx2_plain_in(false)
+}
+
+#[test]
+fn reads_texels_stored_as_they_are() {
+    for squeezed in [false, true] {
+        let bytes = ktx2_plain_in(squeezed);
+        let file = Ktx2::parse(bytes.as_slice()).unwrap();
+        assert(!file.is_basis());
+        assert_eq((file.vk_format, file.width, file.height, file.levels, file.supercompression), (37, 2, 2, 1, if squeezed { 2 } else { 0 }));
+        let image = file.image(0, 0, 0).unwrap();
+        assert_eq(image.len(), 16);
+        assert_eq((image[0], image[15]), (0, 15));
+        assert(file.transcode(0, 0, 0, Target::Rgba32).is_err());
+    }
+}
+
+#[test]
+fn rejects_what_is_not_ktx2() {
+    assert(Ktx2::parse([1u8, 2, 3].as_slice()).is_err());
+    let mut bytes = ktx2_plain();
+    // a level that ends past the file
+    bytes[88] = 100;
+    assert(Ktx2::parse(bytes.as_slice()).is_err());
+}

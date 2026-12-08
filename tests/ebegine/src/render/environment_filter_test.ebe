@@ -1,0 +1,189 @@
+// An image of everything around made an environment by drawing: its levels blurred as
+// rougher and rougher surfaces mirror it, and the soft light gathered into one of them.
+// And the Radiance pictures such images come as.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Texture};
+use ebegine::render;
+use ebegine::render::{DrawList, Environment, EnvironmentFilter, HdrImage, Lighting};
+use gfx_core::Image;
+
+fn filter_of(stage: &mut Stage) -> EnvironmentFilter {
+    match EnvironmentFilter::new(&stage.gpu, &mut stage.library) {
+        Ok(filter) => filter,
+        Err(error) => panic("no filter: {}", error.message()),
+    }
+}
+
+// six faces of 16 by 16, +X -X +Y -Y +Z -Z: the one above white, the others black
+fn lit_from_above() -> Vec<Image> {
+    let mut faces: Vec<Image> = Vec::new();
+    for face in 0..6 {
+        let value: u8 = if face == 2 { 255 } else { 0 };
+        let mut pixels: Vec<u8> = Vec::new();
+        for _ in 0..256 {
+            pixels.extend_from_slice([value, value, value, 255].as_slice());
+        }
+        faces.push(Image { width: 16, height: 16, pixels });
+    }
+    faces
+}
+
+// the red of the texel `x`, `y` of one face of one level of a cube of half floats
+fn red_in(stage: &Stage, cube: &Texture, face: u32, level: u32, x: usize, y: usize) -> f32 {
+    let bytes = stage.gpu.read_texture(cube, face, level).unwrap();
+    let side = (cube.width() >> level) as usize;
+    let at = (y * side + x) * 8;
+    render::half_to_f32(bytes[at] as u16 | (bytes[at + 1] as u16) << 8)
+}
+
+#[test]
+fn a_cube_is_blurred_for_rough_surfaces_and_its_soft_light_gathered() {
+    let mut stage = stage(Format::Rgba8);
+    let filter = filter_of(&mut stage);
+    let plain = Environment::from_faces(&stage.gpu, "above", lit_from_above().as_slice()).unwrap();
+    assert_eq((plain.levels(), plain.soft_level()), (5, None));
+    let environment = filter.of_cube(&stage.gpu, "above", plain.texture(), 32);
+    let cube = environment.texture();
+    // a cube of 32 has six levels: three from smooth to as rough as can be, then the one
+    // of four texels on a side, which holds the soft light
+    assert_eq((cube.width(), cube.mips(), cube.layers(), cube.format()), (32, 6, 6, Format::Rgba16Float));
+    assert_eq((environment.levels(), environment.soft_level()), (3, Some(3)));
+    assert(environment.sh()[0].x == 0.0);
+    // a size that is no power of two is the one below it, and none is under 16
+    assert_eq(filter.of_cube(&stage.gpu, "above", plain.texture(), 100).texture().width(), 64);
+    assert_eq(filter.of_cube(&stage.gpu, "above", plain.texture(), 3).texture().width(), 16);
+
+    // the image as it is in the first level: white above, black to the side
+    assert(red_in(&stage, cube, 2, 0, 16, 16) > 0.98 && red_in(&stage, cube, 0, 0, 16, 16) < 0.01);
+    // the roughest level mirrors much of what is around: looking up not all is light,
+    // some of it is seen from the side, and none from below
+    let (up, aside, down) = (red_in(&stage, cube, 2, 2, 4, 4), red_in(&stage, cube, 0, 2, 4, 4), red_in(&stage, cube, 3, 2, 4, 4));
+    println("rough: up {} aside {} down {}", up, aside, down);
+    assert(up > 0.4 && up < 0.98);
+    assert(aside > 0.02 && aside < up);
+    assert(down < aside && down < 0.05);
+    // and the level between is between
+    let between = red_in(&stage, cube, 2, 1, 8, 8);
+    assert(between > up && between <= 1.001);
+
+    // the soft light: a surface that faces the square of light above gets 0.554 of it
+    // (what a square as wide as it is far twice over takes of everything a surface
+    // faces), one that faces away none, and one on its side what is left, a quarter of
+    // it a side: 0.11, and more the more it leans towards the light
+    let above = red_in(&stage, cube, 2, 3, 1, 1);
+    let below = red_in(&stage, cube, 3, 3, 1, 1);
+    let (leaning_up, leaning_down) = (red_in(&stage, cube, 0, 3, 1, 1), red_in(&stage, cube, 0, 3, 1, 2));
+    println("soft: above {} below {} aside {} {}", above, below, leaning_up, leaning_down);
+    assert(above > 0.44 && above < 0.6);
+    assert(below < 0.04);
+    assert(leaning_up > leaning_down && leaning_up < 0.3 && leaning_down > 0.03);
+    assert((leaning_up + leaning_down) * 0.5 > 0.08 && (leaning_up + leaning_down) * 0.5 < 0.16);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_filtered_environment_lights_a_scene_as_its_coefficients_would() {
+    let mut stage = stage(Format::Rgba8);
+    let filter = filter_of(&mut stage);
+    let plain = Environment::from_faces(&stage.gpu, "above", lit_from_above().as_slice()).unwrap();
+    let filtered = filter.of_cube(&stage.gpu, "above", plain.texture(), 32);
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    let lighting = Lighting::dark();
+    // a white wall under a square of light above: a ninth of the light, as the nine
+    // coefficients of the plain environment say
+    let from_sh = plain.irradiance(Vec3::Z).x;
+    assert(from_sh > 0.08 && from_sh < 0.15);
+    stage.renderer.set_environment(&stage.gpu, Some(plain), false);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let coefficients = at(texels.as_slice(), 32, 32).0;
+    // and as the level of the filtered one that holds the soft light says
+    stage.renderer.set_environment(&stage.gpu, Some(filtered), false);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let level = at(texels.as_slice(), 32, 32).0;
+    println("a wall under light from above: {} by coefficients, {} by the level", coefficients, level);
+    assert(coefficients > 18 && coefficients < 42);
+    assert(within(level, coefficients as i32, 8));
+    // the top of the wall leans no nearer the light than its foot, but a filtered
+    // environment is still one: without it the wall is black
+    stage.renderer.set_environment(&stage.gpu, None, false);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    assert(clean(&mut stage));
+}
+
+// the bytes of a Radiance picture of 8 by 2 whose rows are named by `rows`: the first row
+// packed in runs (red 1, green a half, blue the texel's number over 128), the second as
+// texels, one of them and a count (all 1)
+fn small_hdr(rows: str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice("#?RADIANCE\n# made by a test\nFORMAT=32-bit_rle_rgbe\n\n".bytes());
+    bytes.extend_from_slice(rows.bytes());
+    bytes.extend_from_slice([2u8, 2, 0, 8, 136, 128, 136, 64, 8, 0, 1, 2, 3, 4, 5, 6, 7, 136, 129].as_slice());
+    bytes.extend_from_slice([64u8, 64, 64, 130, 1, 1, 1, 7].as_slice());
+    bytes
+}
+
+fn nearly_light(light: Vec3, r: f32, g: f32, b: f32) -> bool {
+    (light.x - r).abs() < 0.001 && (light.y - g).abs() < 0.001 && (light.z - b).abs() < 0.001
+}
+
+#[test]
+fn a_radiance_picture_is_read_as_light() {
+    let stage = stage(Format::Rgba8);
+    let image = render::decode_hdr(small_hdr("-Y 2 +X 8\n").as_slice()).unwrap();
+    assert_eq((image.width, image.height, image.pixels.len()), (8, 2, 48));
+    assert(nearly_light(image.get(0, 0), 1.0, 0.5, 0.0));
+    assert(nearly_light(image.get(3, 0), 1.0, 0.5, 3.0 / 128.0));
+    assert(nearly_light(image.get(7, 0), 1.0, 0.5, 7.0 / 128.0));
+    assert(nearly_light(image.get(0, 1), 1.0, 1.0, 1.0) && nearly_light(image.get(7, 1), 1.0, 1.0, 1.0));
+    // rows from the bottom, and texels from the right
+    let image = render::decode_hdr(small_hdr("+Y 2 +X 8\n").as_slice()).unwrap();
+    assert(nearly_light(image.get(3, 1), 1.0, 0.5, 3.0 / 128.0) && nearly_light(image.get(3, 0), 1.0, 1.0, 1.0));
+    let image = render::decode_hdr(small_hdr("-Y 2 -X 8\n").as_slice()).unwrap();
+    assert(nearly_light(image.get(4, 0), 1.0, 0.5, 3.0 / 128.0));
+    // as a texture: half floats, with every level
+    let texture = image.texture(&stage.gpu, "small");
+    assert_eq((texture.format(), texture.width(), texture.height(), texture.mips()), (Format::Rgba16Float, 8, 2, 4));
+    // what is something else, what is cut short, and what lies on its side
+    assert(render::decode_hdr("P6 8 2 255".bytes()).is_err());
+    let whole = small_hdr("-Y 2 +X 8\n");
+    assert(render::decode_hdr(whole.as_slice().split_at(whole.len() - 3).0).is_err());
+    assert(render::decode_hdr(whole.as_slice().split_at(30).0).is_err());
+    assert(render::decode_hdr(small_hdr("+X 8 -Y 2\n").as_slice()).is_err());
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_picture_laid_out_flat_is_wrapped_around() {
+    let mut stage = stage(Format::Rgba8);
+    let filter = filter_of(&mut stage);
+    // 16 by 8: light above the horizon and none below, and a brighter stripe a quarter of
+    // the way across, which is ahead
+    let mut pixels: Vec<f32> = Vec::new();
+    for y in 0..8 {
+        for x in 0..16 {
+            let light = if y >= 4 { 0.0f32 } else if x >= 2 && x <= 5 { 8.0 } else { 2.0 };
+            pixels.extend_from_slice([light, light * 0.5, light * 0.25].as_slice());
+        }
+    }
+    let image = HdrImage { width: 16, height: 8, pixels };
+    let environment = filter.of_hdr(&stage.gpu, "stripe", &image, 16);
+    let cube = environment.texture();
+    assert_eq((cube.width(), cube.mips(), environment.levels(), environment.soft_level()), (16, 5, 2, Some(2)));
+    // above and below
+    assert((red_in(&stage, cube, 2, 0, 8, 8) - 2.0).abs() < 0.05 && red_in(&stage, cube, 3, 0, 8, 8) < 0.01);
+    // to the right: the upper part of the face is over the horizon
+    assert((red_in(&stage, cube, 0, 0, 8, 3) - 2.0).abs() < 0.05 && red_in(&stage, cube, 0, 0, 8, 13) < 0.01);
+    // ahead is the stripe, behind is not
+    let (ahead, behind) = (red_in(&stage, cube, 5, 0, 8, 4), red_in(&stage, cube, 4, 0, 8, 4));
+    println("ahead {} behind {}", ahead, behind);
+    assert((ahead - 8.0).abs() < 0.1 && (behind - 2.0).abs() < 0.05);
+    // the soft light keeps its colour: half as much green as red
+    let soft = stage.gpu.read_texture(cube, 2, 2).unwrap();
+    let (r, g) = (render::half_to_f32(soft[0] as u16 | (soft[1] as u16) << 8), render::half_to_f32(soft[2] as u16 | (soft[3] as u16) << 8));
+    assert(r > 1.0 && (g / r - 0.5).abs() < 0.02);
+    assert(clean(&mut stage));
+}

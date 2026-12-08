@@ -67,6 +67,52 @@ impl<'a> Checker<'a> {
         self.finish(root, span)
     }
 
+    /// Why a SIMD operation cannot work on these types, if it cannot.
+    fn simd_problem(&self, op: SimdOp, v: &Ty, r: &Ty) -> Option<String> {
+        let lane = |t: &Ty| -> Result<Option<Ty>, String> {
+            match t {
+                Ty::Error | Ty::Never => Ok(None),
+                Ty::Adt(id, _) => match self.env.adt(*id).and_then(|a| a.simd_lane()) {
+                    Some(lane) => Ok(Some(lane.clone())),
+                    None => Err(format!("`{}` works on `#[simd]` structs, not on a `{}`", op.name(), self.show(t))),
+                },
+                _ => Err(format!("`{}` works on `#[simd]` structs, not on a `{}`", op.name(), self.show(t))),
+            }
+        };
+        let is_int = |t: &Ty| matches!(t, Ty::Int(_));
+        let vl = match lane(v) {
+            Ok(Some(l)) => l,
+            Ok(None) => return None,
+            Err(e) => return Some(e),
+        };
+        match op.lanes() {
+            SimdLanes::Float if is_int(&vl) => {
+                return Some(format!("`{}` works on lanes of `f32`, not of `{}`", op.name(), self.show(&vl)));
+            }
+            SimdLanes::Int if !is_int(&vl) => {
+                return Some(format!("`{}` works on lanes of integers, not of `{}`", op.name(), self.show(&vl)));
+            }
+            _ => {}
+        }
+        if !op.two_types() {
+            return None;
+        }
+        let rl = match lane(r) {
+            Ok(Some(l)) => l,
+            Ok(None) => return None,
+            Err(e) => return Some(e),
+        };
+        if (op.is_comparison() || op == SimdOp::Select) && !is_int(&rl) {
+            let what = if op == SimdOp::Select { "takes" } else { "gives" };
+            return Some(format!(
+                "`{}` {what} a mask with lanes of integers, not of `{}`",
+                op.name(),
+                self.show(&rl)
+            ));
+        }
+        None
+    }
+
     pub(super) fn finish(mut self, root: ExprId, fn_span: Span) -> (Vec<Body>, Vec<Diagnostic>, Vec<IdeRef>) {
         self.infer.apply_defaults();
         let env = self.env;
@@ -91,6 +137,13 @@ impl<'a> Checker<'a> {
                     let t = self.infer.resolve(&t);
                     if let Some(wanted) = op.problem(&t) {
                         let msg = format!("`{}` works on {wanted}, not on a `{}`", op.name(), self.show(&t));
+                        self.error(span, msg);
+                    }
+                }
+                Obligation::Simd(op, v, r, span) => {
+                    let v = self.infer.resolve(&v);
+                    let r = self.infer.resolve(&r);
+                    if let Some(msg) = self.simd_problem(op, &v, &r) {
                         self.error(span, msg);
                     }
                 }
@@ -439,6 +492,7 @@ impl<'a> Checker<'a> {
                 | ExprKind::FnRef(_, targs)
                 | ExprKind::VariantCtor { targs, .. }
                 | ExprKind::Adt { targs, .. }
+                | ExprKind::AdtUpdate { targs, .. }
                 | ExprKind::Try { wrap: Some((_, targs, _)), .. } => {
                     for t in targs.iter_mut() {
                         *t = zonk(t);
@@ -460,7 +514,9 @@ impl<'a> Checker<'a> {
                         None => continue,
                     }
                 }
-                ExprKind::Adt { adt, targs, .. } | ExprKind::VariantCtor { adt, targs, .. }
+                ExprKind::Adt { adt, targs, .. }
+                | ExprKind::AdtUpdate { adt, targs, .. }
+                | ExprKind::VariantCtor { adt, targs, .. }
                     if targs.iter().any(sizeless) =>
                 {
                     match env.adt(*adt) {
@@ -686,6 +742,32 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // Uses of deprecated definitions, except inside deprecated code and a deprecated
+        // type's own methods.
+        let own_id = self.sig.id;
+        let inside_deprecated = env.deprecated(own_id).is_some()
+            || self.sig.parent.is_some_and(|parent| env.deprecated(parent).is_some());
+        if !inside_deprecated {
+            let mut warned = std::collections::HashSet::new();
+            for r in &self.refs {
+                let target = match &r.target {
+                    RefTarget::Symbol(Symbol::Def(d) | Symbol::Variant(d, _)) => *d,
+                    _ => continue,
+                };
+                if r.decl || target == own_id || !warned.insert(r.span) {
+                    continue;
+                }
+                let Some(note) = env.deprecated(target) else { continue };
+                let name = deprecated_name(env, target);
+                let message = if note.is_empty() {
+                    format!("`{name}` is deprecated")
+                } else {
+                    format!("`{name}` is deprecated: {note}")
+                };
+                self.diags.push(Diagnostic::warning(r.span, message).with_code(Code::Deprecated));
+            }
+        }
+
         // A program is built without test code, so only tests may use it.
         if self.check_test_isolation {
             let own_id = self.sig.id;
@@ -761,4 +843,27 @@ impl<'a> Checker<'a> {
         (bodies, self.diags, refs)
     }
 
+}
+
+/// The name a deprecation warning gives a definition.
+fn deprecated_name(env: &Env, id: DefId) -> String {
+    if let Some(sig) = env.fn_sig(id) {
+        return sig.name.clone();
+    }
+    if let Some(adt) = env.adt(id) {
+        return adt.name.clone();
+    }
+    if let Some(t) = env.trait_def(id) {
+        return t.name.clone();
+    }
+    if let Some(c) = env.const_sig(id) {
+        return c.name.clone();
+    }
+    if let Some(s) = env.static_sig(id) {
+        return s.name.clone();
+    }
+    if let Some(a) = env.alias(id) {
+        return a.name.clone();
+    }
+    "this".to_string()
 }

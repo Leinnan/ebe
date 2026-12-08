@@ -12,13 +12,13 @@ fn a_pool_runs_every_job() {
     for _ in 0..200 {
         let (count, ids) = (done.clone(), seen.clone());
         pool.run(|| {
-                count.fetch_add(1);
-                let me = current_id();
-                let mut list = ids.lock();
-                if !list.contains(&me) {
-                    list.push(me);
-                }
-            });
+            count.fetch_add(1);
+            let me = current_id();
+            let mut list = ids.lock();
+            if !list.contains(&me) {
+                list.push(me);
+            }
+        });
     }
     let answer = pool.submit(|| 6 * 7);
     let text = pool.submit(|| String::from("made on a pool thread"));
@@ -78,9 +78,9 @@ fn loops_on_every_processor() {
     let calls: Atomic<u32> = Atomic::new(0);
     let (total, count) = (&sum, &calls);
     par_for_each(items.as_slice(), |item| {
-            total.fetch_add(item.id);
-            count.fetch_add(1);
-        });
+        total.fetch_add(item.id);
+        count.fetch_add(1);
+    });
     assert_eq((sum.load(), calls.load()), (124750, 500));
 
     let mut grid: Vec<u32> = Vec::new();
@@ -90,11 +90,11 @@ fn loops_on_every_processor() {
     let pieces: Atomic<u32> = Atomic::new(0);
     let counted = &pieces;
     par_chunks_mut(grid.as_mut_slice(), 64, |piece, number| {
-            counted.fetch_add(1);
-            for i in 0..piece.len() {
-                piece[i] = (number * 64 + i) as u32;
-            }
-        });
+        counted.fetch_add(1);
+        for i in 0..piece.len() {
+            piece[i] = (number * 64 + i) as u32;
+        }
+    });
     for i in 0..1000 {
         assert_eq(grid[i], i as u32, "cell {}", i);
     }
@@ -104,4 +104,71 @@ fn loops_on_every_processor() {
     assert_eq(format("{}", par_map(nothing.as_slice(), |n| *n + 1)), "[]");
     let one = [5];
     assert_eq(format("{}", par_map(one.as_slice(), |n| *n + 1)), "[6]");
+}
+
+#[test]
+fn loops_on_a_pool_cover_every_element_once() {
+    let pool = Pool::new(3);
+    // many times, as a game runs them: the pool's threads are reused
+    for round in 0..50 {
+        let mut values: Vec<u64> = Vec::new();
+        for i in 0..1000 {
+            values.push(i as u64);
+        }
+        pool.chunks_mut(values.as_mut_slice(), 64, |piece, number| {
+            for value in piece.iter_mut() {
+                *value = *value * 2 + number as u64 * 0;
+            }
+        });
+        let mut i = 0;
+        while i < values.len() {
+            assert_eq(values[i], i as u64 * 2, "round {}", round);
+            i += 1;
+        }
+        let sum: Atomic<u64> = Atomic::new(0);
+        let total = &sum;
+        pool.for_each(values.as_slice(), |value| {
+            total.fetch_add(*value);
+        });
+        assert_eq(sum.load(), 999000);
+    }
+    // nothing, and fewer elements than threads
+    let mut none: Vec<u64> = Vec::new();
+    pool.chunks_mut(none.as_mut_slice(), 8, |_piece, _number| panic("no piece"));
+    let mut one: Vec<u64> = Vec::new();
+    one.push(5);
+    pool.chunks_mut(one.as_mut_slice(), 8, |piece, number| {
+        assert_eq(number, 0);
+        piece[0] = 6;
+    });
+    assert_eq(one[0], 6);
+}
+
+#[test]
+fn a_loop_started_on_a_pool_thread_runs_there() {
+    let pool = Pool::new(2);
+    let shared = Arc::new(pool);
+    let mine = shared.clone();
+    // a job of the pool that starts a loop on the same pool, whose threads may all be busy
+    let task = shared.submit(|| {
+        let count: Atomic<u32> = Atomic::new(0);
+        let seen = &count;
+        let mut items: Vec<u32> = Vec::new();
+        for i in 0..100 {
+            items.push(i);
+        }
+        let here = current_id();
+        let same: Atomic<u32> = Atomic::new(0);
+        let on_this = &same;
+        mine.for_each(items.as_slice(), |_item| {
+            seen.fetch_add(1);
+            if current_id() == here {
+                on_this.fetch_add(1);
+            }
+        });
+        (count.load(), same.load())
+    });
+    let (count, here) = task.wait();
+    assert_eq(count, 100);
+    assert_eq(here, 100);
 }

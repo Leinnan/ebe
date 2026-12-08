@@ -1,0 +1,30 @@
+//! Netcode for games where a server decides what happens and clients predict it, as in
+//! Overwatch or Rocket League.
+//!
+//! The layers, bottom up:
+//!
+//! - [Transport]: datagrams to numbered peers. [UdpTransport] on a socket, [LoopbackNet]
+//!   in the process with made-up latency and loss; `netcode_iroh` adds iroh.
+//! - [Server] and [Client]: connections with a handshake, timeouts and keepalives,
+//!   carrying [Delivery::Reliable] messages (sent until acknowledged, in order, of any size)
+//!   and [Delivery::Unreliable] ones (sent once). [Writer] and [Reader] turn values into
+//!   bytes, quantized where that saves room.
+//! - Game time: [FixedTicks] steps a simulation at a fixed rate, [TickSync] keeps a
+//!   client's ticks ahead of the server's by just enough for its inputs to arrive in time.
+//! - Inputs: [InputSender] sends each tick's input with the ones before it, so a lost
+//!   packet costs nothing; [InputQueue] on the server hands them out by tick and repeats
+//!   the last one when an input is late.
+//! - State: [SnapshotBuffer] keeps what the server sent of other players' objects and
+//!   gives them in between snapshots, a little in the past; [Predictor] keeps the local
+//!   player's predicted states, compares them with the server's, and says when and from
+//!   where to simulate again.
+//!
+//! - Lag compensation: a [History] keeps a thing's states on the last ticks, and
+//!   [rewind_tick] reads the tick a client showed when it acted, so the server judges its
+//!   hit against what it saw.
+//! - Around it: [Config::with_passphrase] makes a server take only clients that prove they
+//!   have its key, by answering a challenge; a [Responder] answers a [Browser]'s broadcast
+//!   queries so players find games on their network ([LobbyInfo]).
+//!
+//! None of it waits or starts threads: a game calls `update`, reads `events`, and calls
+//! `flush` once a tick, with the time in seconds. `netcode_box3d` puts Box3D bodies on top.

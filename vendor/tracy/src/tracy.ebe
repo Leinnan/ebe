@@ -1,0 +1,475 @@
+//! The [Tracy profiler](https://github.com/wolfpld/tracy)'s client, 0.15.0: the program
+//! sends what it does to the Tracy GUI while it runs, which draws it on a timeline.
+//!
+//! ```ebe no_run
+//! # struct Body { id: u64 }
+//! # impl Body { fn step(&mut self) {} }
+//! # struct World { bodies: Vec<Body> }
+//! fn update(world: &mut World) {
+//!     let _zone = tracy::zone("update");     // ends when `_zone` goes out of scope
+//!     for body in &mut world.bodies {
+//!         let z = tracy::zone("integrate");
+//!         z.value(body.id);
+//!         body.step();
+//!     }
+//! }
+//!
+//! fn main() {
+//!     tracy::set_thread_name("main");
+//! #   let mut world = World { bodies: Vec::new() };
+//!     loop {
+//!         update(&mut world);
+//!         tracy::plot("bodies", world.bodies.len() as f64);
+//!         tracy::frame_mark();
+//!     }
+//! }
+//! ```
+//!
+//! - **Zones** are spans of time on a thread: [zone] begins one and the [Zone] it gives ends
+//!   it when dropped. Zones nest, and each knows the file and line it was begun at.
+//! - **Frames** cut the timeline into the frames of a game or the iterations of a loop:
+//!   [frame_mark] at the end of each. [frame_mark_named] and [frame] mark other sets of
+//!   frames, such as physics steps.
+//! - **Plots** draw a number over time ([plot], [Plot]); **messages** are lines of text at
+//!   a point in time ([message]); memory events ([memory_alloc]) feed the memory views.
+//!
+//! The profiler starts with the program and keeps what it records until a GUI connects:
+//! start the program, then connect the Tracy 0.15 GUI to it (GUIs of other versions cannot
+//! connect). `TRACY_NO_EXIT=1` in the environment makes the program wait at exit until the
+//! GUI has the data.
+//!
+//! **Switching it off.** Every function checks [ENABLED] first and does nothing when it is
+//! false; the check is a constant, so it costs nothing. It is false in the browser, where
+//! Tracy does not run. Elsewhere, for now, the Tracy client is compiled into every program
+//! that depends on this package, and runs: until packages have features, profiling is
+//! switched off by leaving the dependency out (or by setting [ENABLED] to false here).
+//!
+//! [tracy::sys] is the C API under it.
+
+use core::sync::Mutex;
+use tracy::sys;
+
+/// Whether the package talks to Tracy. Each function checks it first and does nothing
+/// when it is false, so with it false the calls cost nothing. False in the browser and on
+/// iOS and Android, where Tracy does not run; true elsewhere.
+pub const ENABLED: bool = NATIVE;
+
+/// Whether Tracy's client runs where the program is built for.
+#[cfg(not(any(arch = "wasm32", os = "ios", os = "android")))]
+const NATIVE: bool = true;
+
+/// Whether Tracy's client runs where the program is built for.
+#[cfg(any(arch = "wasm32", os = "ios", os = "android"))]
+const NATIVE: bool = false;
+
+/// A zone that has begun: a span of time on this thread, ended when the value is dropped.
+/// Made by [zone]. Keep it in a variable for as long as the zone should last (`let _zone =
+/// tracy::zone("load")`; a bare `_` would end it at once) and drop zones in the reverse
+/// order of beginning them, as leaving nested blocks does. A zone ends on the thread that
+/// began it, so it is not `Send`.
+pub struct Zone {
+    ctx: sys::ZoneCtx,
+    /// Null: a raw pointer, which keeps the zone on its thread.
+    on_this_thread: *u8,
+}
+
+impl Zone {
+    /// Add text to the zone, shown with it in the GUI. Text added before is kept, on a line
+    /// of its own.
+    pub fn text(&self, text: str) {
+        if ENABLED {
+            unchecked {
+                sys::emit_zone_text(self.ctx, text.ptr(), text.len());
+            }
+        }
+    }
+
+    /// Give the zone a name of its own for this run of it, in place of the one it began
+    /// with: the name of the asset being loaded, say.
+    pub fn name(&self, name: str) {
+        if ENABLED {
+            unchecked {
+                sys::emit_zone_name(self.ctx, name.ptr(), name.len());
+            }
+        }
+    }
+
+    /// Attach a number to the zone: an index, a count, an id.
+    pub fn value(&self, value: u64) {
+        if ENABLED {
+            unchecked {
+                sys::emit_zone_value(self.ctx, value);
+            }
+        }
+    }
+
+    /// Draw the zone in a colour, `0xRRGGBB`.
+    pub fn color(&self, color: u32) {
+        if ENABLED {
+            unchecked {
+                sys::emit_zone_color(self.ctx, color);
+            }
+        }
+    }
+
+    /// Whether the zone is being recorded. It always is while [ENABLED] is true.
+    pub fn is_active(&self) -> bool {
+        self.ctx.active != 0
+    }
+}
+
+impl Drop for Zone {
+    /// End the zone.
+    fn drop(&mut self) {
+        if ENABLED {
+            unchecked {
+                sys::emit_zone_end(self.ctx);
+            }
+        }
+    }
+}
+
+/// Begin a zone named `name` on this thread, at the file and line of the call. The zone
+/// ends when the [Zone] is dropped:
+///
+/// ```ebe no_run
+/// fn load(path: str) {
+///     let zone = tracy::zone("load");
+///     zone.text(path);
+///     // .. read the file ..
+/// }                                   // the zone ends here
+/// ```
+///
+/// Zones with the same name, file and line are one zone in the GUI's statistics. The name
+/// may be any text, made at run time too; Tracy copies it.
+#[track_caller]
+pub fn zone(name: str) -> Zone {
+    begin(name, 0, 0, caller_location())
+}
+
+/// [zone], drawn in a colour, `0xRRGGBB`.
+#[track_caller]
+pub fn zone_colored(name: str, color: u32) -> Zone {
+    begin(name, color, 0, caller_location())
+}
+
+/// [zone], with the `depth` innermost frames of the call stack (up to 62), which the GUI
+/// shows with the zone. Collecting them costs a few microseconds.
+#[track_caller]
+pub fn zone_with_callstack(name: str, depth: i32) -> Zone {
+    begin(name, 0, depth, caller_location())
+}
+
+/// Begin a zone at `location`, a `file:line` from `caller_location()`.
+fn begin(name: str, color: u32, depth: i32, location: str) -> Zone {
+    if !ENABLED {
+        return Zone { ctx: sys::ZoneCtx { id: 0, active: 0 }, on_this_thread: null::<u8>() };
+    }
+    let (file, line) = split_location(location);
+    unchecked {
+        // The name stands for the function too: Ebe has no name for the function a call is in.
+        let srcloc = sys::alloc_srcloc_name(line, file.ptr(), file.len(), name.ptr(), name.len(), name.ptr(), name.len(), color);
+        let ctx = if depth > 0 {
+            sys::emit_zone_begin_alloc_callstack(srcloc, depth, 1)
+        } else {
+            sys::emit_zone_begin_alloc(srcloc, 1)
+        };
+        Zone { ctx, on_this_thread: null::<u8>() }
+    }
+}
+
+/// The file and line of a `file:line`.
+fn split_location(location: str) -> (str, u32) {
+    match location.rsplit_once(":") {
+        Some((file, line)) => match line.parse_uint() {
+            Ok(n) => (file, n as u32),
+            Err(_) => (location, 0),
+        },
+        None => (location, 0),
+    }
+}
+
+/// Mark the end of a frame of the program's main loop. The GUI cuts the timeline into
+/// frames at these marks and shows how long each took. Call it once per frame, after the
+/// frame is presented.
+pub fn frame_mark() {
+    if ENABLED {
+        unchecked {
+            sys::emit_frame_mark(null::<u8>());
+        }
+    }
+}
+
+/// Mark the end of a frame of another set of frames, named `name`, that follow one another
+/// without gaps: `frame_mark_named("physics")` after each physics step.
+pub fn frame_mark_named(name: str) {
+    if ENABLED {
+        unchecked {
+            sys::emit_frame_mark(intern(name));
+        }
+    }
+}
+
+/// A frame of a named set whose frames have gaps between them, ended when the value is
+/// dropped. Made by [frame].
+pub struct Frame {
+    name: usize,
+}
+
+impl Drop for Frame {
+    /// End the frame.
+    fn drop(&mut self) {
+        if ENABLED {
+            unchecked {
+                sys::emit_frame_mark_end(self.name as *u8);
+            }
+        }
+    }
+}
+
+/// Begin a frame of the set named `name`, whose frames have gaps between them (a job that
+/// runs now and then); it ends when the [Frame] is dropped. Frames of one set do not
+/// overlap.
+pub fn frame(name: str) -> Frame {
+    if !ENABLED {
+        return Frame { name: 0 };
+    }
+    let name = intern(name);
+    unchecked {
+        sys::emit_frame_mark_start(name);
+    }
+    Frame { name: name as usize }
+}
+
+/// Send a picture of the frame, shown with the frame in the GUI: `width * height` pixels of
+/// four bytes, RGBA, row by row, for the frame `offset` frames before the current one (the
+/// GPU often reads a frame back a few frames later), upside down when `flip` is true, as
+/// OpenGL reads them back. Width and height are multiples of 4; Tracy copies and compresses
+/// the pixels, so keep the picture small (320 by 180).
+pub fn frame_image(pixels: [u8], width: u16, height: u16, offset: u8, flip: bool) {
+    assert(width % 4 == 0 && height % 4 == 0, "tracy::frame_image needs a width and height that are multiples of 4, not {}x{}", width, height);
+    assert(pixels.len() >= width as usize * height as usize * 4, "tracy::frame_image needs {} bytes of pixels, not {}", width as usize * height as usize * 4, pixels.len());
+    if ENABLED {
+        unchecked {
+            sys::emit_frame_image(pixels.ptr(), width, height, offset, if flip { 1 } else { 0 });
+        }
+    }
+}
+
+/// How the GUI shows the values of a plot.
+#[copy]
+pub enum PlotFormat {
+    /// Plain numbers.
+    Number = 0,
+    /// Numbers of bytes, shown in KB, MB and so on.
+    Memory = 1,
+    /// Percentages.
+    Percentage = 2,
+    /// Watts.
+    Watt = 3,
+}
+
+/// Add a value to the plot named `name`, which the GUI draws over time. The first value
+/// makes the plot.
+///
+/// Each call looks the name up behind a lock; a [Plot] kept from one frame to the next
+/// skips that.
+pub fn plot(name: str, value: f64) {
+    if ENABLED {
+        unchecked {
+            sys::emit_plot(intern(name), value);
+        }
+    }
+}
+
+/// Add an integer value to the plot named `name`.
+pub fn plot_int(name: str, value: i64) {
+    if ENABLED {
+        unchecked {
+            sys::emit_plot_int(intern(name), value);
+        }
+    }
+}
+
+/// Configure the plot named `name`: how its values are shown, steps between values rather
+/// than lines (`step`), the area under it filled (`fill`), and its colour, `0xRRGGBB` or 0
+/// for Tracy's choice.
+pub fn plot_config(name: str, format: PlotFormat, step: bool, fill: bool, color: u32) {
+    if ENABLED {
+        unchecked {
+            sys::emit_plot_config(intern(name), format as i32, if step { 1 } else { 0 }, if fill { 1 } else { 0 }, color);
+        }
+    }
+}
+
+/// A plot, named once: [Plot::set] adds a value without looking the name up. It can be kept
+/// anywhere, a static included, and used from any thread.
+///
+/// ```ebe no_run
+/// # let dt = 1.0 / 60.0;
+/// let fps = tracy::Plot::new("fps");
+/// loop {
+///     // .. update and draw the frame ..
+///     fps.set(1.0 / dt);
+/// }
+/// ```
+#[copy]
+pub struct Plot {
+    name: usize,
+}
+
+impl Plot {
+    /// The plot named `name`.
+    pub fn new(name: str) -> Plot {
+        if !ENABLED {
+            return Plot { name: 0 };
+        }
+        Plot { name: intern(name) as usize }
+    }
+
+    /// The plot named `name`, configured as [plot_config] does.
+    pub fn with_config(name: str, format: PlotFormat, step: bool, fill: bool, color: u32) -> Plot {
+        plot_config(name, format, step, fill, color);
+        Plot::new(name)
+    }
+
+    /// Add a value to the plot.
+    pub fn set(self, value: f64) {
+        if ENABLED {
+            unchecked {
+                sys::emit_plot(self.name as *u8, value);
+            }
+        }
+    }
+
+    /// Add an integer value to the plot.
+    pub fn set_int(self, value: i64) {
+        if ENABLED {
+            unchecked {
+                sys::emit_plot_int(self.name as *u8, value);
+            }
+        }
+    }
+}
+
+/// Send a line of text, shown at this point of the timeline and in the GUI's list of
+/// messages.
+pub fn message(text: str) {
+    if ENABLED {
+        unchecked {
+            sys::emit_log_string(sys::SEVERITY_INFO, 0, 0, text.len(), text.ptr());
+        }
+    }
+}
+
+/// [message], in a colour, `0xRRGGBB`.
+pub fn message_colored(text: str, color: u32) {
+    if ENABLED {
+        unchecked {
+            sys::emit_log_string(sys::SEVERITY_INFO, color as i32, 0, text.len(), text.ptr());
+        }
+    }
+}
+
+/// Describe the program: text the GUI shows with the trace's information, such as its
+/// version or the settings it runs with. It can be sent more than once.
+pub fn app_info(text: str) {
+    if ENABLED {
+        unchecked {
+            sys::emit_message_appinfo(text.ptr(), text.len());
+        }
+    }
+}
+
+/// Name the calling thread in the GUI (and for the system, where it can be named), in
+/// place of its number.
+pub fn set_thread_name(name: str) {
+    if ENABLED {
+        let mut bytes: Vec<u8> = Vec::with_capacity(name.len() + 1);
+        bytes.extend_from_slice(name.bytes());
+        bytes.push(0);
+        unchecked {
+            sys::set_thread_name(bytes.as_ptr());
+        }
+    }
+}
+
+/// Whether a Tracy GUI is connected to the program now.
+pub fn is_connected() -> bool {
+    if !ENABLED {
+        return false;
+    }
+    unchecked { sys::connected() != 0 }
+}
+
+/// Record that `size` bytes were allocated at `address`, for the GUI's memory views. Every
+/// allocation recorded is matched by a [memory_free] of the same address.
+pub fn memory_alloc(address: usize, size: usize) {
+    if ENABLED {
+        unchecked {
+            sys::emit_memory_alloc(address as *u8, size);
+        }
+    }
+}
+
+/// Record that the allocation at `address` was freed.
+pub fn memory_free(address: usize) {
+    if ENABLED {
+        unchecked {
+            sys::emit_memory_free(address as *u8);
+        }
+    }
+}
+
+/// [memory_alloc] for the memory pool named `pool`, which the GUI shows apart from others.
+pub fn memory_alloc_named(address: usize, size: usize, pool: str) {
+    if ENABLED {
+        unchecked {
+            sys::emit_memory_alloc_named(address as *u8, size, intern(pool));
+        }
+    }
+}
+
+/// [memory_free] for the memory pool named `pool`.
+pub fn memory_free_named(address: usize, pool: str) {
+    if ENABLED {
+        unchecked {
+            sys::emit_memory_free_named(address as *u8, intern(pool));
+        }
+    }
+}
+
+/// Record that every allocation of the memory pool named `pool` was freed at once, as when
+/// an arena is reset.
+pub fn memory_discard(pool: str) {
+    if ENABLED {
+        unchecked {
+            sys::emit_memory_discard(intern(pool));
+        }
+    }
+}
+
+/// The names given to Tracy so far: each is a key that views its own NUL-terminated copy,
+/// which is never freed, and maps to that copy's address.
+static NAMES: Mutex<Map<str, usize>> = Mutex::new(Map::new());
+
+/// A NUL-terminated copy of `name` that lives as long as the program, at the same address
+/// for the same text every time: what Tracy needs for the names of plots, frames and pools.
+fn intern(name: str) -> *u8 {
+    let mut names = NAMES.lock();
+    if let Some(address) = names.get(&name) {
+        return *address as *u8;
+    }
+    unchecked {
+        let copy = core::alloc::<u8>(name.len() + 1);
+        let mut i = 0;
+        let bytes = name.bytes();
+        while i < bytes.len() {
+            copy.add(i).write(bytes[i]);
+            i += 1;
+        }
+        copy.add(name.len()).write(0);
+        names.insert(str_from_raw(copy, name.len()), copy as usize);
+        copy
+    }
+}

@@ -1,0 +1,510 @@
+use core::simd::F32x4;
+
+/// A 4D vector of `f32`s, worked on with the vector unit: 16 bytes, aligned to 16.
+#[copy]
+#[reflect]
+#[simd]
+pub struct Vec4 {
+    /// The first component.
+    pub x: f32,
+    /// The second component.
+    pub y: f32,
+    /// The third component.
+    pub z: f32,
+    /// The fourth component.
+    pub w: f32,
+}
+
+impl Vec4 {
+    /// (0, 0, 0, 0).
+    pub const ZERO: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
+    /// (1, 1, 1, 1).
+    pub const ONE: Vec4 = Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 };
+    /// (-1, -1, -1, -1).
+    pub const NEG_ONE: Vec4 = Vec4 { x: -1.0, y: -1.0, z: -1.0, w: -1.0 };
+    /// (1, 0, 0, 0).
+    pub const X: Vec4 = Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 };
+    /// (0, 1, 0, 0).
+    pub const Y: Vec4 = Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 };
+    /// (0, 0, 1, 0).
+    pub const Z: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 };
+    /// (0, 0, 0, 1).
+    pub const W: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+
+    /// A vector from its components.
+    pub fn new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+        Vec4 { x, y, z, w }
+    }
+
+    /// All components set to `v`.
+    pub fn splat(v: f32) -> Vec4 {
+        simd_splat::<Vec4>(v)
+    }
+
+    /// The vector of an array `[x, y, z, w]`.
+    pub fn from_array(a: [f32; 4]) -> Vec4 {
+        Vec4 { x: a[0], y: a[1], z: a[2], w: a[3] }
+    }
+
+    /// The components as an array `[x, y, z, w]`.
+    pub fn to_array(self) -> [f32; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    /// The same four lanes as a `core::simd::F32x4`.
+    pub fn to_f32x4(self) -> F32x4 {
+        simd_bits::<Vec4, F32x4>(self)
+    }
+
+    /// The vector of the four lanes of a `core::simd::F32x4`.
+    pub fn from_f32x4(v: F32x4) -> Vec4 {
+        simd_bits::<F32x4, Vec4>(v)
+    }
+
+    /// `x`, `y` and `z`, without `w`.
+    pub fn truncate(self) -> Vec3 {
+        Vec3 { x: self.x, y: self.y, z: self.z }
+    }
+
+    /// `x`, `y` and `z`.
+    pub fn xyz(self) -> Vec3 {
+        Vec3 { x: self.x, y: self.y, z: self.z }
+    }
+
+    /// The vector with `x` replaced.
+    pub fn with_x(self, x: f32) -> Vec4 {
+        Vec4 { x, y: self.y, z: self.z, w: self.w }
+    }
+
+    /// The vector with `y` replaced.
+    pub fn with_y(self, y: f32) -> Vec4 {
+        Vec4 { x: self.x, y, z: self.z, w: self.w }
+    }
+
+    /// The vector with `z` replaced.
+    pub fn with_z(self, z: f32) -> Vec4 {
+        Vec4 { x: self.x, y: self.y, z, w: self.w }
+    }
+
+    /// The vector with `w` replaced.
+    pub fn with_w(self, w: f32) -> Vec4 {
+        Vec4 { x: self.x, y: self.y, z: self.z, w }
+    }
+
+    /// The dot product.
+    pub fn dot(self, rhs: Vec4) -> f32 {
+        (self * rhs).element_sum()
+    }
+
+    /// The length.
+    pub fn length(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    /// The length squared, cheaper than the length.
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    /// One divided by the length.
+    pub fn length_recip(self) -> f32 {
+        1.0 / self.length()
+    }
+
+    /// The distance between two points.
+    pub fn distance(self, rhs: Vec4) -> f32 {
+        (self - rhs).length()
+    }
+
+    /// The distance between two points, squared.
+    pub fn distance_squared(self, rhs: Vec4) -> f32 {
+        (self - rhs).length_squared()
+    }
+
+    /// The vector of length 1 in the same direction; NaN or infinite for a zero vector.
+    pub fn normalize(self) -> Vec4 {
+        self * self.length_recip()
+    }
+
+    /// The vector of length 1 in the same direction, or `None` for a vector too short or
+    /// not finite.
+    pub fn try_normalize(self) -> Option<Vec4> {
+        let rcp = self.length_recip();
+        if rcp.is_finite() && rcp > 0.0 { Some(self * rcp) } else { None }
+    }
+
+    /// The vector of length 1 in the same direction, or `fallback` for a vector too short.
+    pub fn normalize_or(self, fallback: Vec4) -> Vec4 {
+        match self.try_normalize() {
+            Some(v) => v,
+            None => fallback,
+        }
+    }
+
+    /// The vector of length 1 in the same direction, or zero for a vector too short.
+    pub fn normalize_or_zero(self) -> Vec4 {
+        self.normalize_or(Vec4::ZERO)
+    }
+
+    /// Whether the length is 1, give or take 1e-4.
+    pub fn is_normalized(self) -> bool {
+        (self.length_squared() - 1.0).abs() <= 2e-4
+    }
+
+    /// The point the fraction `t` of the way from `self` to `rhs`.
+    pub fn lerp(self, rhs: Vec4, t: f32) -> Vec4 {
+        simd_mul_add::<Vec4>(rhs - self, simd_splat::<Vec4>(t), self)
+    }
+
+    /// Each component without its sign.
+    pub fn abs(self) -> Vec4 {
+        simd_abs::<Vec4>(self)
+    }
+
+    /// The sign of each component: 1, -1, or NaN.
+    pub fn signum(self) -> Vec4 {
+        Vec4 { x: self.x.signum(), y: self.y.signum(), z: self.z.signum(), w: self.w.signum() }
+    }
+
+    /// The smaller of each pair of components.
+    pub fn min(self, rhs: Vec4) -> Vec4 {
+        simd_min::<Vec4>(self, rhs)
+    }
+
+    /// The larger of each pair of components.
+    pub fn max(self, rhs: Vec4) -> Vec4 {
+        simd_max::<Vec4>(self, rhs)
+    }
+
+    /// Each component kept between those of `lo` and `hi`.
+    pub fn clamp(self, lo: Vec4, hi: Vec4) -> Vec4 {
+        self.max(lo).min(hi)
+    }
+
+    /// The smallest component.
+    pub fn min_element(self) -> f32 {
+        self.x.min(self.y).min(self.z.min(self.w))
+    }
+
+    /// The largest component.
+    pub fn max_element(self) -> f32 {
+        self.x.max(self.y).max(self.z.max(self.w))
+    }
+
+    /// The sum of the components.
+    pub fn element_sum(self) -> f32 {
+        (self.x + self.y) + (self.z + self.w)
+    }
+
+    /// The product of the components.
+    pub fn element_product(self) -> f32 {
+        (self.x * self.y) * (self.z * self.w)
+    }
+
+    /// Each component rounded down.
+    pub fn floor(self) -> Vec4 {
+        simd_floor::<Vec4>(self)
+    }
+
+    /// Each component rounded up.
+    pub fn ceil(self) -> Vec4 {
+        simd_ceil::<Vec4>(self)
+    }
+
+    /// Each component rounded to the nearest whole number, halves away from zero.
+    pub fn round(self) -> Vec4 {
+        Vec4 { x: self.x.round(), y: self.y.round(), z: self.z.round(), w: self.w.round() }
+    }
+
+    /// Each component without its fraction.
+    pub fn trunc(self) -> Vec4 {
+        simd_trunc::<Vec4>(self)
+    }
+
+    /// The fraction of each component, with its sign: `self - self.trunc()`.
+    pub fn fract(self) -> Vec4 {
+        self - self.trunc()
+    }
+
+    /// The square root of each component.
+    pub fn sqrt(self) -> Vec4 {
+        simd_sqrt::<Vec4>(self)
+    }
+
+    /// One divided by each component.
+    pub fn recip(self) -> Vec4 {
+        Vec4::ONE / self
+    }
+
+    /// `self * a + b`, in one step where the processor can.
+    pub fn mul_add(self, a: Vec4, b: Vec4) -> Vec4 {
+        simd_mul_add::<Vec4>(self, a, b)
+    }
+
+    /// Whether every component is a finite number.
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+    }
+
+    /// Whether some component is NaN.
+    pub fn is_nan(self) -> bool {
+        self.x.is_nan() || self.y.is_nan() || self.z.is_nan() || self.w.is_nan()
+    }
+
+    /// Whether each component differs from that of `rhs` by `max_abs_diff` at most.
+    pub fn abs_diff_eq(self, rhs: Vec4, max_abs_diff: f32) -> bool {
+        (self - rhs).abs().max_element() <= max_abs_diff
+    }
+}
+
+impl Add<Vec4> for Vec4 {
+    type Output = Vec4;
+    fn add(self, rhs: Vec4) -> Vec4 {
+        simd_add::<Vec4>(self, rhs)
+    }
+}
+
+impl Sub<Vec4> for Vec4 {
+    type Output = Vec4;
+    fn sub(self, rhs: Vec4) -> Vec4 {
+        simd_sub::<Vec4>(self, rhs)
+    }
+}
+
+impl Mul<Vec4> for Vec4 {
+    type Output = Vec4;
+    fn mul(self, rhs: Vec4) -> Vec4 {
+        simd_mul::<Vec4>(self, rhs)
+    }
+}
+
+impl Mul<f32> for Vec4 {
+    type Output = Vec4;
+    fn mul(self, rhs: f32) -> Vec4 {
+        simd_mul::<Vec4>(self, simd_splat::<Vec4>(rhs))
+    }
+}
+
+impl Mul<Vec4> for f32 {
+    type Output = Vec4;
+    fn mul(self, rhs: Vec4) -> Vec4 {
+        simd_mul::<Vec4>(simd_splat::<Vec4>(self), rhs)
+    }
+}
+
+impl Div<Vec4> for Vec4 {
+    type Output = Vec4;
+    fn div(self, rhs: Vec4) -> Vec4 {
+        simd_div::<Vec4>(self, rhs)
+    }
+}
+
+impl Div<f32> for Vec4 {
+    type Output = Vec4;
+    fn div(self, rhs: f32) -> Vec4 {
+        simd_div::<Vec4>(self, simd_splat::<Vec4>(rhs))
+    }
+}
+
+impl Neg for Vec4 {
+    type Output = Vec4;
+    fn neg(self) -> Vec4 {
+        simd_neg::<Vec4>(self)
+    }
+}
+
+impl Default for Vec4 {
+    fn default() -> Vec4 {
+        Vec4::ZERO
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Vec3A
+
+/// A 3D vector of `f32`s in 16 bytes, aligned to 16, worked on with the vector unit: the
+/// [Vec3] of hot loops. The fourth lane is padding that the methods keep at zero and leave
+/// out of every result.
+#[copy]
+#[simd]
+pub struct Vec3A {
+    /// The first component.
+    pub x: f32,
+    /// The second component.
+    pub y: f32,
+    /// The third component.
+    pub z: f32,
+    pad: f32,
+}
+
+impl Vec3A {
+    /// (0, 0, 0).
+    pub const ZERO: Vec3A = Vec3A { x: 0.0, y: 0.0, z: 0.0, pad: 0.0 };
+    /// (1, 1, 1).
+    pub const ONE: Vec3A = Vec3A { x: 1.0, y: 1.0, z: 1.0, pad: 0.0 };
+    /// (1, 0, 0).
+    pub const X: Vec3A = Vec3A { x: 1.0, y: 0.0, z: 0.0, pad: 0.0 };
+    /// (0, 1, 0): up.
+    pub const Y: Vec3A = Vec3A { x: 0.0, y: 1.0, z: 0.0, pad: 0.0 };
+    /// (0, 0, 1).
+    pub const Z: Vec3A = Vec3A { x: 0.0, y: 0.0, z: 1.0, pad: 0.0 };
+    /// (0, 0, -1): forward.
+    pub const NEG_Z: Vec3A = Vec3A { x: 0.0, y: 0.0, z: -1.0, pad: 0.0 };
+
+    /// A vector from its components.
+    pub fn new(x: f32, y: f32, z: f32) -> Vec3A {
+        Vec3A { x, y, z, pad: 0.0 }
+    }
+
+    /// All components set to `v`.
+    pub fn splat(v: f32) -> Vec3A {
+        Vec3A { x: v, y: v, z: v, pad: 0.0 }
+    }
+
+    /// The vector as a plain [Vec3].
+    pub fn to_vec3(self) -> Vec3 {
+        Vec3 { x: self.x, y: self.y, z: self.z }
+    }
+
+    /// A [Vec4] of this vector and `w`.
+    pub fn extend(self, w: f32) -> Vec4 {
+        Vec4 { x: self.x, y: self.y, z: self.z, w }
+    }
+
+    /// The dot product.
+    pub fn dot(self, rhs: Vec3A) -> f32 {
+        let p = simd_mul::<Vec3A>(self, rhs);
+        p.x + p.y + p.z
+    }
+
+    /// The cross product, by the right-hand rule.
+    pub fn cross(self, rhs: Vec3A) -> Vec3A {
+        Vec3A::new(self.y * rhs.z - rhs.y * self.z, self.z * rhs.x - rhs.z * self.x, self.x * rhs.y - rhs.x * self.y)
+    }
+
+    /// The length.
+    pub fn length(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    /// The length squared, cheaper than the length.
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    /// The distance between two points.
+    pub fn distance(self, rhs: Vec3A) -> f32 {
+        (self - rhs).length()
+    }
+
+    /// The vector of length 1 in the same direction; NaN or infinite for a zero vector.
+    pub fn normalize(self) -> Vec3A {
+        self * (1.0 / self.length())
+    }
+
+    /// The vector of length 1 in the same direction, or zero for a vector too short.
+    pub fn normalize_or_zero(self) -> Vec3A {
+        let rcp = 1.0 / self.length();
+        if rcp.is_finite() && rcp > 0.0 { self * rcp } else { Vec3A::ZERO }
+    }
+
+    /// The point the fraction `t` of the way from `self` to `rhs`.
+    pub fn lerp(self, rhs: Vec3A, t: f32) -> Vec3A {
+        simd_mul_add::<Vec3A>(rhs - self, simd_splat::<Vec3A>(t), self)
+    }
+
+    /// Each component without its sign.
+    pub fn abs(self) -> Vec3A {
+        simd_abs::<Vec3A>(self)
+    }
+
+    /// The smaller of each pair of components.
+    pub fn min(self, rhs: Vec3A) -> Vec3A {
+        simd_min::<Vec3A>(self, rhs)
+    }
+
+    /// The larger of each pair of components.
+    pub fn max(self, rhs: Vec3A) -> Vec3A {
+        simd_max::<Vec3A>(self, rhs)
+    }
+
+    /// The smallest component.
+    pub fn min_element(self) -> f32 {
+        self.x.min(self.y).min(self.z)
+    }
+
+    /// The largest component.
+    pub fn max_element(self) -> f32 {
+        self.x.max(self.y).max(self.z)
+    }
+
+    /// Whether each component differs from that of `rhs` by `max_abs_diff` at most.
+    pub fn abs_diff_eq(self, rhs: Vec3A, max_abs_diff: f32) -> bool {
+        (self - rhs).abs().max_element() <= max_abs_diff
+    }
+
+    /// `self * a + b`, in one step where the processor can.
+    pub fn mul_add(self, a: Vec3A, b: Vec3A) -> Vec3A {
+        simd_mul_add::<Vec3A>(self, a, b)
+    }
+}
+
+impl Add<Vec3A> for Vec3A {
+    type Output = Vec3A;
+    fn add(self, rhs: Vec3A) -> Vec3A {
+        simd_add::<Vec3A>(self, rhs)
+    }
+}
+
+impl Sub<Vec3A> for Vec3A {
+    type Output = Vec3A;
+    fn sub(self, rhs: Vec3A) -> Vec3A {
+        simd_sub::<Vec3A>(self, rhs)
+    }
+}
+
+impl Mul<Vec3A> for Vec3A {
+    type Output = Vec3A;
+    fn mul(self, rhs: Vec3A) -> Vec3A {
+        simd_mul::<Vec3A>(self, rhs)
+    }
+}
+
+impl Mul<f32> for Vec3A {
+    type Output = Vec3A;
+    fn mul(self, rhs: f32) -> Vec3A {
+        simd_mul::<Vec3A>(self, simd_splat::<Vec3A>(rhs))
+    }
+}
+
+impl Div<Vec3A> for Vec3A {
+    type Output = Vec3A;
+    fn div(self, rhs: Vec3A) -> Vec3A {
+        // 0 / 0 in the padding would make equal vectors compare unequal
+        let mut out = simd_div::<Vec3A>(self, rhs);
+        out.pad = 0.0;
+        out
+    }
+}
+
+impl Div<f32> for Vec3A {
+    type Output = Vec3A;
+    fn div(self, rhs: f32) -> Vec3A {
+        let mut out = simd_div::<Vec3A>(self, simd_splat::<Vec3A>(rhs));
+        out.pad = 0.0;
+        out
+    }
+}
+
+impl Neg for Vec3A {
+    type Output = Vec3A;
+    fn neg(self) -> Vec3A {
+        simd_neg::<Vec3A>(self)
+    }
+}
+
+impl Default for Vec3A {
+    fn default() -> Vec3A {
+        Vec3A::ZERO
+    }
+}

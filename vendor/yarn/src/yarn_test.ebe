@@ -1,0 +1,343 @@
+// The package's tests: a compiled village dialogue run through, its markup, commands,
+// functions and variables.
+
+use core::Map;
+use core::sync::Arc;
+
+fn village() -> Arc<Project> {
+    match Project::from_json(include_str("../fixtures/village.json")) {
+        Ok(project) => Arc::new(project),
+        Err(error) => panic("the fixture does not load: {}", error.message),
+    }
+}
+
+// Runs from `node` to the end, picking options from `picks` in turn, and writes down what
+// happened, one event a line.
+fn transcript(dialogue: &mut Dialogue, node: str, picks: [usize]) -> String {
+    dialogue.set_node(node).unwrap();
+    let mut out = String::new();
+    let mut pick = 0;
+    loop {
+        let events = match dialogue.advance() {
+            Ok(events) => events,
+            Err(error) => panic("the dialogue failed: {}", error.message),
+        };
+        let mut done = false;
+        for event in events.into_iter() {
+            match event {
+                Event::Line(line) => out.push_str(format("line {}\n", line.text()).as_str()),
+                Event::Command(command) => {
+                    out.push_str(format("command {}", command.name).as_str());
+                    for arg in command.args.iter() {
+                        out.push_str(format(" <{}>", arg).as_str());
+                    }
+                    out.push_str("\n");
+                }
+                Event::Options(options) => {
+                    out.push_str("options");
+                    for option in options.iter() {
+                        let mark = if option.available { "" } else { " (unavailable)" };
+                        out.push_str(format(" [{}{}]", option.line.text(), mark).as_str());
+                    }
+                    out.push_str("\n");
+                    dialogue.select_option(picks[pick]).unwrap();
+                    pick += 1;
+                }
+                Event::NodeStart(name) => out.push_str(format("start {}\n", name).as_str()),
+                Event::NodeComplete(name) => out.push_str(format("end {}\n", name).as_str()),
+                Event::DialogueComplete => {
+                    out.push_str("complete\n");
+                    done = true;
+                }
+                Event::LineHints(ids) => out.push_str(format("hints {}\n", ids.len()).as_str()),
+            }
+        }
+        if done {
+            return out;
+        }
+    }
+}
+
+fn with_wolves(project: Arc<Project>) -> Dialogue {
+    let mut dialogue = Dialogue::new(project);
+    let wolves = |_args: [Value]| -> Result<Value, Error> { Ok(Value::Number(1.0)) };
+    dialogue.add_function("wolves", wolves);
+    dialogue
+}
+
+#[test]
+fn the_village_runs_through_its_first_node() {
+    let mut dialogue = with_wolves(village());
+    let picks = [1];
+    let got = transcript(&mut dialogue, "Start", picks.as_slice());
+    let want = "start Start\nline Mayor: Welcome to Zacisze, traveller!\nline Mayor: I do not think we have met.\ncommand play_sound <bell ringing> <2>\noptions [Ask about work] [Buy bread for 3 gold] [Leave]\nline Baker: Fresh from the oven. You have 7 gold left.\nline Mayor: Safe travels.\nend Start\ncomplete\n";
+    assert_eq(got.as_str(), want);
+    assert(dialogue.variable("$gold") == Some(Value::Number(7.0)));
+    assert(dialogue.variable("$met") == Some(Value::Bool(true)));
+    assert_eq(dialogue.visit_count("Start"), 1.0);
+    // a second time round the mayor remembers
+    let again = transcript(&mut dialogue, "Start", [2].as_slice());
+    assert(again.as_str().contains("line Mayor: Back again?\n"));
+    assert(again.as_str().ends_with("options [Ask about work] [Buy bread for 3 gold] [Leave]\nend Start\ncomplete\n"));
+}
+
+#[test]
+fn a_failed_condition_leaves_an_option_unavailable() {
+    let mut dialogue = with_wolves(village());
+    dialogue.set_variable("$gold", Value::Number(2.0));
+    let got = transcript(&mut dialogue, "Start", [2].as_slice());
+    assert(got.as_str().contains("options [Ask about work] [Buy bread for 3 gold (unavailable)] [Leave]\n"));
+    // and it cannot be picked
+    dialogue.set_node("Start").unwrap();
+    loop {
+        let events = dialogue.advance().unwrap();
+        if dialogue.is_waiting_for_option() {
+            break;
+        }
+        assert(events.len() > 0);
+    }
+    assert(dialogue.select_option(1).is_err());
+    assert(dialogue.select_option(7).is_err());
+    assert(dialogue.advance().is_err());
+    dialogue.select_option(0).unwrap();
+}
+
+#[test]
+fn work_jumps_to_its_node_and_runs_functions_and_markup() {
+    let mut dialogue = with_wolves(village());
+    let got = transcript(&mut dialogue, "Start", [0, 0].as_slice());
+    let want = "start Start\nline Mayor: Welcome to Zacisze, traveller!\nline Mayor: I do not think we have met.\ncommand play_sound <bell ringing> <2>\noptions [Ask about work] [Buy bread for 3 gold] [Leave]\nend Start\nstart Work\nline Mayor: The wolves took 1 sheep this week, that is 1 sheep too many.\nline Mayor: You are the 3rd to ask.\nline Mayor: Hunt them, quickly.\nline Mayor: The reward is a purse.\nline Mayor: Visits here: 0, half of 7 is 3.5, and 7 mod 2 is 1.\noptions [I will do it.] [Not now. (unavailable)]\nline Mayor: Gold: 15. Escaped [brackets] and [not markup].\nend Work\ncomplete\n";
+    assert_eq(got.as_str(), want);
+    assert_eq(dialogue.visit_count("Work"), 1.0);
+}
+
+#[test]
+fn lines_carry_attributes_tags_and_their_speaker() {
+    let mut dialogue = with_wolves(village());
+    dialogue.set_node("Work").unwrap();
+    let mut lines: Vec<Line> = Vec::new();
+    while lines.len() < 4 {
+        for event in dialogue.advance().unwrap().into_iter() {
+            match event {
+                Event::Line(line) => lines.push(line),
+                _ => {}
+            }
+        }
+    }
+    // Work was not reached from Start, so the wolves line is skipped
+    assert_eq(lines[0].id.as_str(), "line:work_ordinal");
+    let markup = &lines[1];
+    assert_eq(markup.character(), Some("Mayor"));
+    assert_eq(markup.text_without_character().as_str(), "Hunt them, quickly.");
+    let bold = markup.attribute("b").unwrap();
+    assert_eq(bold.text_in(markup.text()).as_str(), "Hunt");
+    let wave = markup.attribute("wave").unwrap();
+    assert_eq(wave.text_in(markup.text()).as_str(), "quickly");
+    assert_eq(wave.property("size").unwrap().as_number(), Some(2.5));
+    let character = markup.attribute("character").unwrap();
+    assert_eq(character.length, 7);
+    assert(lines[3].has_tag("lastline"));
+    assert(!lines[3].has_tag("line:work_numbers"));
+    assert_eq(lines[3].substitutions.len(), 3);
+}
+
+#[test]
+fn the_project_knows_its_nodes_lines_and_headers() {
+    let project = village();
+    assert(project.has_node("Work"));
+    assert(!project.has_node("Mill"));
+    let names = project.node_names();
+    assert_eq(names.len(), 2);
+    assert_eq(project.node_header("Start", "mood"), Some("warm"));
+    let tags = project.node_tags("Start").unwrap();
+    assert_eq(tags.len(), 2);
+    assert_eq(project.line_ids().len(), 16);
+    assert_eq(project.line("line:start_leave").unwrap().line, 21);
+    assert(project.line("line:start_leave").unwrap().tags[1].as_str() == "escape");
+    assert(project.initial_value("$name") == Some(&Value::str("traveller")));
+    assert_eq(project.warnings().len(), 0);
+}
+
+#[test]
+fn translations_replace_texts_and_plurals_follow_the_language() {
+    let mut polish: Map<String, String> = Map::new();
+    polish.insert(String::from("start_welcome"), String::from("Burmistrz: Witaj w Zaciszu, {0}!"));
+    polish.insert(String::from("line:work_wolves"), String::from("Burmistrz: Wilki porwały [plural value={1} one=\"% owcę\" few=\"% owce\" many=\"% owiec\" /]."));
+    let project = Arc::new(Project::from_json(include_str("../fixtures/village.json")).unwrap().with_texts("pl", polish));
+    let mut dialogue = Dialogue::new(project.share());
+    let five = |_args: [Value]| -> Result<Value, Error> { Ok(Value::Number(5.0)) };
+    dialogue.add_function("wolves", five);
+    dialogue.set_language("pl");
+    let got = transcript(&mut dialogue, "Start", [0, 0].as_slice());
+    assert(got.as_str().contains("line Burmistrz: Witaj w Zaciszu, traveller!\n"));
+    assert(got.as_str().contains("line Burmistrz: Wilki porwały 5 owiec.\n"));
+    // untranslated lines keep their text, but markers follow the dialogue's language:
+    // Polish ordinals have only `other`
+    assert(got.as_str().contains("line Mayor: You are the 3th to ask.\n"));
+}
+
+#[test]
+fn markup_parses_as_yarn_spinner_does() {
+    let m = parse_markup("[a]one [b x=1 y=\"two \\\"2\\\"\" z=true w=word]two[/b] three[/a]", "en").unwrap();
+    assert_eq(m.text.as_str(), "one two three");
+    assert_eq(m.attributes.len(), 2);
+    assert_eq(m.attributes[0].name.as_str(), "a");
+    assert_eq(m.attributes[0].length, 13);
+    let b = &m.attributes[1];
+    assert_eq(b.position, 4);
+    assert_eq(b.length, 3);
+    assert_eq(b.property("x").unwrap().as_number(), Some(1.0));
+    assert_eq(b.property("y").unwrap().as_str(), Some("two \"2\""));
+    assert_eq(b.property("z").unwrap().as_bool(), Some(true));
+    assert_eq(b.property("w").unwrap().as_str(), Some("word"));
+    // a lone self-closing marker takes one space with it
+    let pause = parse_markup("Wait [pause=500 /] here", "en").unwrap();
+    assert_eq(pause.text.as_str(), "Wait here");
+    assert_eq(pause.attributes[0].position, 5);
+    assert_eq(pause.attributes[0].length, 0);
+    let kept = parse_markup("Wait [pause trimwhitespace=false /] here", "en").unwrap();
+    assert_eq(kept.text.as_str(), "Wait  here");
+    // close-all, and markers left open have no attribute
+    let all = parse_markup("[x][y]both[/] [z]open", "en").unwrap();
+    assert_eq(all.text.as_str(), "both open");
+    assert_eq(all.attributes.len(), 2);
+    assert(parse_markup("[/q] nothing", "en").is_err());
+    assert(parse_markup("broken [marker", "en").is_err());
+    // an explicit character attribute wins over the colon
+    let named = parse_markup("[character name=\"Baba Jaga\"]Baba Jaga: [/character]Boo", "en").unwrap();
+    assert_eq(named.character(), Some("Baba Jaga"));
+    assert_eq(named.attributes.len(), 1);
+    // no colon, no character
+    assert(parse_markup("No speaker here", "en").unwrap().character().is_none());
+}
+
+#[test]
+fn plural_and_ordinal_cases_follow_the_cldr() {
+    assert_eq(plural_case("en", "1"), "one");
+    assert_eq(plural_case("en", "1.0"), "other");
+    assert_eq(plural_case("en", "2"), "other");
+    assert_eq(plural_case("pl", "1"), "one");
+    assert_eq(plural_case("pl", "3"), "few");
+    assert_eq(plural_case("pl", "13"), "many");
+    assert_eq(plural_case("pl", "22"), "few");
+    assert_eq(plural_case("pl", "25"), "many");
+    assert_eq(plural_case("pl-PL", "1.5"), "other");
+    assert_eq(plural_case("ru", "21"), "one");
+    assert_eq(plural_case("ru", "11"), "many");
+    assert_eq(plural_case("cs", "3"), "few");
+    assert_eq(plural_case("fr", "0"), "one");
+    assert_eq(plural_case("ja", "1"), "other");
+    assert_eq(ordinal_case("en", "1"), "one");
+    assert_eq(ordinal_case("en", "11"), "other");
+    assert_eq(ordinal_case("en", "22"), "two");
+    assert_eq(ordinal_case("en", "103"), "few");
+    assert_eq(ordinal_case("pl", "3"), "other");
+}
+
+#[test]
+fn commands_split_at_spaces_keeping_quoted_runs() {
+    let c = Command::parse("walk  \"old Mayor\" to \"the \\\"well\\\"\" 2.5");
+    assert_eq(c.name.as_str(), "walk");
+    assert_eq(c.args.len(), 4);
+    assert_eq(c.args[0].as_str(), "old Mayor");
+    assert_eq(c.args[2].as_str(), "the \"well\"");
+    assert_eq(c.args[3].as_str(), "2.5");
+    let open = Command::parse("say \"to the end");
+    assert_eq(open.args[0].as_str(), "to the end");
+    let empty = Command::parse("say \"\"");
+    assert_eq(empty.args.len(), 1);
+    assert_eq(empty.args[0].len(), 0);
+}
+
+#[test]
+fn values_convert_and_print_as_yarn_spinner_does() {
+    assert_eq(Value::Number(3.0).to_text().as_str(), "3");
+    assert_eq(Value::Number(3.5).to_text().as_str(), "3.5");
+    assert_eq(Value::Number(-0.25).to_text().as_str(), "-0.25");
+    assert_eq(Value::Bool(true).to_text().as_str(), "true");
+    assert_eq(Value::str("2.5").to_number().unwrap(), 2.5);
+    assert(Value::str("wolf").to_number().is_err());
+    assert_eq(Value::Number(0.0).to_bool().unwrap(), false);
+    assert_eq(Value::str("true").to_bool().unwrap(), true);
+    assert(Value::str("yes").to_bool().is_err());
+}
+
+#[test]
+fn standard_functions_and_operators() {
+    let mut rng = core::rand::Rng::new(3);
+    let call = |name: str, args: [Value], rng: &mut core::rand::Rng| -> Value {
+        match standard(name, args, rng) {
+            Some(Ok(v)) => v,
+            Some(Err(error)) => panic("{} failed: {}", name, error.message),
+            None => panic("no {}", name),
+        }
+    };
+    assert(call("Number.Modulo", [Value::Number(7.0), Value::Number(2.0)].as_slice(), &mut rng) == Value::Number(1.0));
+    assert(call("String.Add", [Value::str("a"), Value::str("b")].as_slice(), &mut rng) == Value::str("ab"));
+    assert(call("Bool.Xor", [Value::Bool(true), Value::Bool(true)].as_slice(), &mut rng) == Value::Bool(false));
+    assert(call("round_places", [Value::Number(2.345), Value::Number(2.0)].as_slice(), &mut rng) == Value::Number(2.35));
+    assert(call("inc", [Value::Number(2.5)].as_slice(), &mut rng) == Value::Number(3.0));
+    assert(call("inc", [Value::Number(2.0)].as_slice(), &mut rng) == Value::Number(3.0));
+    assert(call("dec", [Value::Number(2.5)].as_slice(), &mut rng) == Value::Number(2.0));
+    assert(call("decimal", [Value::Number(2.25)].as_slice(), &mut rng) == Value::Number(0.25));
+    assert(call("int", [Value::Number(-2.7)].as_slice(), &mut rng) == Value::Number(-2.0));
+    assert(call("string", [Value::Number(4.0)].as_slice(), &mut rng) == Value::str("4"));
+    for _ in 0..50 {
+        let die = call("dice", [Value::Number(6.0)].as_slice(), &mut rng).to_number().unwrap();
+        assert(die >= 1.0 && die <= 6.0 && die == die.trunc());
+        let r = call("random_range", [Value::Number(2.0), Value::Number(4.0)].as_slice(), &mut rng).to_number().unwrap();
+        assert(r >= 2.0 && r <= 4.0 && r == r.trunc());
+        let f = call("random", [].as_slice(), &mut rng).to_number().unwrap();
+        assert(f >= 0.0 && f < 1.0);
+    }
+    assert(standard("no_such", [].as_slice(), &mut rng).is_none());
+    match standard("floor", [].as_slice(), &mut rng) {
+        Some(Err(_)) => {}
+        _ => panic("floor with no argument did not fail"),
+    }
+}
+
+#[test]
+fn a_game_can_keep_the_variables() {
+    let mut dialogue = with_wolves(village());
+    transcript(&mut dialogue, "Start", [1].as_slice());
+    let saved = dialogue.memory().unwrap().values.len();
+    assert(saved >= 4);
+    // a save's variables carried to a new dialogue
+    let mut copy = MemoryStorage::new();
+    for entry in dialogue.memory().unwrap().values.iter() {
+        copy.set(entry.0.as_str(), entry.1.clone());
+    }
+    let mut later = with_wolves(village());
+    later.set_memory(copy);
+    let got = transcript(&mut later, "Start", [2].as_slice());
+    assert(got.as_str().contains("Back again?"));
+    // stopping ends the dialogue at once
+    later.set_node("Start").unwrap();
+    later.advance().unwrap();
+    let events = later.stop();
+    assert_eq(events.len(), 1);
+    assert(!later.is_active());
+    assert(later.advance().is_err());
+}
+
+#[test]
+fn errors_name_the_node_and_line_hints_list_the_lines() {
+    // without `wolves` registered the Work node fails where it calls it
+    let mut dialogue = Dialogue::new(village());
+    dialogue.set_variable("$Yarn.Internal.Visiting.Start", Value::Number(1.0));
+    dialogue.set_node("Work").unwrap();
+    match dialogue.advance() {
+        Err(error) => assert(error.message.as_str().contains("node Work: there is no function wolves")),
+        Ok(_) => panic("an unknown function ran"),
+    }
+    assert(dialogue.set_node("Mill").is_err());
+    let mut hinted = with_wolves(village());
+    hinted.set_line_hints(true);
+    hinted.set_node("Start").unwrap();
+    let events = hinted.advance().unwrap();
+    match &events[1] {
+        Event::LineHints(ids) => assert_eq(ids.len(), 8),
+        _ => panic("no line hints"),
+    }
+}

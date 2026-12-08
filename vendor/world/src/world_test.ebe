@@ -1,0 +1,479 @@
+// Tests of entities, components, queries, resources, messages and deferred changes.
+
+struct Position {
+    x: f32,
+    y: f32,
+}
+
+struct Velocity {
+    x: f32,
+    y: f32,
+}
+
+struct Health {
+    hp: i32,
+}
+
+struct Player {}
+
+struct Dead {}
+
+/// Counts its drops through a pointer to a counter the test owns.
+struct Tracked {
+    drops: *u32,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        unchecked {
+            self.drops.write(self.drops.read() + 1);
+        }
+    }
+}
+
+#[test]
+fn entities_are_spawned_and_despawned_with_generations() {
+    let mut w = World::new();
+    let a = w.spawn();
+    let b = w.spawn();
+    assert(a != b);
+    assert_eq(w.len(), 2);
+    assert(w.despawn(a));
+    assert(!w.despawn(a));
+    assert(!w.is_alive(a));
+    // the slot comes back with a newer generation, and the old entity does not find it
+    let c = w.spawn();
+    assert_eq(c.index(), a.index());
+    assert_eq(c.generation(), a.generation() + 1);
+    assert(!w.is_alive(a) && w.is_alive(c));
+    assert_eq(w.entities(), [c, b].as_slice().to_vec());
+    assert_eq(Entity::from_bits(c.to_bits()), c);
+    assert_eq(format("{}", c), "0v1");
+}
+
+#[test]
+fn components_are_inserted_got_and_removed() {
+    let mut w = World::new();
+    let e = w.spawn();
+    assert(w.insert(e, Health { hp: 10 }).is_none());
+    assert_eq(w.insert(e, Health { hp: 7 }).unwrap().hp, 10);
+    assert(w.has::<Health>(e));
+    assert(!w.has::<Player>(e));
+    assert_eq(w.component::<Health>(e).unwrap().hp, 7);
+    w.edit_component::<Health, ()>(e, |value| {
+        value.hp -= 2;
+    }).unwrap();
+    assert_eq(w.component::<Health>(e).unwrap().hp, 5);
+    assert_eq(w.remove::<Health>(e).unwrap().hp, 5);
+    assert(w.component::<Health>(e).is_none());
+    assert(w.remove::<Health>(e).is_none());
+    // a component of a despawned entity is gone, also for the entity in its slot after it
+    w.insert(e, Health { hp: 1 });
+    w.despawn(e);
+    let f = w.spawn();
+    assert(!w.has::<Health>(f));
+    assert(w.component::<Health>(e).is_none());
+}
+
+#[test]
+fn despawning_drops_the_components() {
+    let mut drops = 0u32;
+    let counter = &mut drops as *u32;
+    let mut w = World::new();
+    let a = w.spawn();
+    w.insert(a, Tracked { drops: counter });
+    let b = w.spawn();
+    w.insert(b, Tracked { drops: counter });
+    w.insert(a, Tracked { drops: counter });
+    assert_eq(drops, 1);
+    w.despawn(a);
+    assert_eq(drops, 2);
+    let taken = w.remove::<Tracked>(b);
+    assert_eq(drops, 2);
+    forget(taken);
+    let entity = w.spawn();
+    w.insert(entity, Tracked { drops: counter });
+    {
+        let _gone = w;
+    }
+    assert_eq(drops, 3);
+}
+
+#[test]
+fn many_entities_spread_over_pages_stay_found() {
+    let mut w = World::new();
+    let mut all: Vec<Entity> = Vec::new();
+    let mut i = 0;
+    while i < 2000 {
+        let e = w.spawn();
+        if i % 3 == 0 {
+            w.insert(e, Health { hp: i });
+        }
+        all.push(e);
+        i += 1;
+    }
+    // take every other one away, from the front, which moves the last ones into their places
+    let mut j = 0;
+    while j < 2000 {
+        if j % 6 == 0 {
+            w.remove::<Health>(all[j]);
+        }
+        j += 1;
+    }
+    let mut k = 0;
+    while k < 2000 {
+        let expected = k % 3 == 0 && k % 6 != 0;
+        assert_eq(w.has::<Health>(all[k]), expected, "entity {}", k);
+        if expected {
+            assert_eq(w.component::<Health>(all[k]).unwrap().hp, k as i32);
+        }
+        k += 1;
+    }
+    assert_eq(w.count::<Health>(), 333);
+}
+
+#[test]
+fn queries_go_through_the_entities_with_the_components() {
+    let mut w = World::new();
+    let ball = w.spawn();
+    w.insert(ball, Position { x: 0.0, y: 0.0 });
+    w.insert(ball, Velocity { x: 1.0, y: 2.0 });
+    let wall = w.spawn();
+    w.insert(wall, Position { x: 9.0, y: 9.0 });
+    let ghost = w.spawn();
+    w.insert(ghost, Position { x: 5.0, y: 5.0 });
+    w.insert(ghost, Velocity { x: 1.0, y: 0.0 });
+    w.insert(ghost, Dead {});
+    Query::<(Write<Position>, Read<Velocity>)>::new().without::<Dead>().for_each(&mut w, |_world, _entity, row| {
+        let (p, v) = row;
+        p.x += v.x;
+        p.y += v.y;
+    });
+    assert_eq(w.component::<Position>(ball).unwrap().y, 2.0);
+    assert_eq(w.component::<Position>(ghost).unwrap().x, 5.0);
+    assert_eq(w.component::<Position>(wall).unwrap().x, 9.0);
+    assert_eq(Query::<Read<Position>>::new().count(&mut w), 3);
+    assert_eq(Query::<Read<Position>>::new().with::<Velocity>().count(&mut w), 2);
+    assert_eq(Query::<Read<Position>>::new().without::<Velocity>().count(&mut w), 1);
+    // a type no entity has makes an empty query, and an empty filter
+    assert_eq(Query::<Read<Player>>::new().count(&mut w), 0);
+    assert_eq(Query::<Read<Position>>::new().with::<Player>().count(&mut w), 0);
+    let found = Query::<Read<Position>>::new().matching(|e| e == wall).find_map::<Entity>(&mut w, |_world, entity, _p| Some(entity));
+    assert_eq(found, Some(wall));
+}
+
+#[test]
+fn queries_of_three_and_four_components() {
+    let mut w = World::new();
+    let mut i = 0;
+    while i < 10 {
+        let e = w.spawn();
+        w.insert(e, Position { x: 0.0, y: 0.0 });
+        w.insert(e, Health { hp: i });
+        if i % 2 == 0 {
+            w.insert(e, Velocity { x: 1.0, y: 1.0 });
+        }
+        if i % 4 == 0 {
+            w.insert(e, Player {});
+        }
+        i += 1;
+    }
+    let mut hp = 0;
+    let total = &mut hp;
+    Query::<(Read<Position>, Read<Velocity>, Read<Health>)>::new().for_each(&mut w, |_world, _entity, row| {
+        *total += row._2.hp;
+    });
+    assert_eq(hp, 0 + 2 + 4 + 6 + 8);
+    let mut players = 0;
+    let total = &mut players;
+    Query::<(Write<Position>, Read<Velocity>, Read<Health>, Read<Player>)>::new().for_each(&mut w, |_world, _entity, row| {
+        let (p, _, h, _) = row;
+        p.x = h.hp as f32;
+        *total += 1;
+    });
+    assert_eq(players, 3);
+    let found = Query::<Read<Position>>::new().find_map::<Entity>(&mut w, |_world, e, p| {
+        if p.x == 8.0 { Some(e) } else { None }
+    });
+    assert(found.is_some());
+}
+
+/// A query whose `with` table is smaller than its own goes through that table: the same
+/// entities either way, with the right components, including a `with` entity that lacks
+/// one of them and a disabled one.
+#[test]
+fn a_small_with_table_leads_the_query() {
+    let mut w = World::new();
+    let mut players: Vec<Entity> = Vec::new();
+    let mut i = 0;
+    while i < 40 {
+        let e = w.spawn();
+        w.insert(e, Position { x: i as f32, y: 0.0 });
+        w.insert(e, Health { hp: i });
+        if i % 3 == 0 {
+            w.insert(e, Velocity { x: 1.0, y: 0.0 });
+        }
+        if i == 6 || i == 7 || i == 30 {
+            w.insert(e, Player {});
+            players.push(e);
+        }
+        i += 1;
+    }
+    // a player without a Position, and a disabled one
+    let lone = w.spawn();
+    w.insert(lone, Player {});
+    w.insert(lone, Health { hp: 99 });
+    w.insert(players[2], Disabled {});
+    let mut seen: Vec<f32> = Vec::new();
+    let selected = &mut seen;
+    Query::<Read<Position>>::new().with::<Player>().for_each(&mut w, |_world, _entity, p| {
+        selected.push(p.x);
+    });
+    assert_eq(seen, [6.0, 7.0].as_slice().to_vec());
+    let mut moved = 0;
+    let expected = players[0];
+    let total = &mut moved;
+    Query::<(Write<Position>, Read<Velocity>)>::new().with::<Player>().for_each(&mut w, |_world, e, row| {
+        let (p, v) = row;
+        assert_eq(e, expected);
+        p.x += v.x;
+        *total += 1;
+    });
+    assert_eq(moved, 1);
+    assert_eq(w.component::<Position>(players[0]).unwrap().x, 7.0);
+    let mut hp = 0;
+    let total = &mut hp;
+    Query::<(Read<Position>, Read<Health>, Read<Velocity>)>::new().with::<Player>().with_disabled().for_each(&mut w, |_world, _entity, row| {
+        *total += row._1.hp;
+    });
+    assert_eq(hp, 6 + 30);
+    assert_eq(Query::<(Read<Health>, Read<Position>)>::new().with::<Player>().without::<Velocity>().count(&mut w), 1);
+    assert_eq(Query::<Read<Health>>::new().with::<Player>().count(&mut w), 3);
+    assert_eq(Query::<Read<Health>>::new().with::<Player>().matching(|e| e == lone).count(&mut w), 1);
+}
+
+#[test(panics = "query names")]
+fn a_query_cannot_name_a_type_twice() {
+    // checked when it runs, even where nothing could match
+    let mut w = World::new();
+    Query::<(Read<Health>, Write<Health>)>::new().with::<Player>().for_each(&mut w, |_w, _e, _row| {});
+}
+
+#[test]
+fn single_and_component_names() {
+    let mut w = World::new();
+    assert(w.single_entity::<Player>().is_none());
+    let hero = w.spawn();
+    w.insert(hero, Player {});
+    w.insert(hero, Health { hp: 3 });
+    let e = w.single_entity::<Player>().unwrap();
+    assert_eq(e, hero);
+    let names = w.component_names(hero);
+    assert_eq(names.len(), 2);
+    assert(names[0].ends_with("Health") && names[1].ends_with("Player"), "{:?}", names);
+    let entity = w.spawn();
+    w.insert(entity, Player {});
+    assert(w.single_entity::<Player>().is_none());
+}
+
+#[test]
+fn resources_are_one_value_of_a_type() {
+    let mut w = World::new();
+    assert(!w.has_resource::<i32>());
+    assert(w.insert_resource(5i32).is_none());
+    assert_eq(*w.resource::<i32>(), 5);
+    *w.resource_mut::<i32>() += 1;
+    assert_eq(w.insert_resource(10i32), Some(6));
+    assert_eq(*w.resource_or_insert_with(|| 99i32), 10);
+    assert_eq(w.resource_or_insert_with(|| String::from("made")).as_str(), "made");
+    assert_eq(w.remove_resource::<i32>(), Some(10));
+    assert(w.get_resource::<i32>().is_none());
+    assert(w.remove_resource::<i32>().is_none());
+}
+
+#[test(panics = "the world has no")]
+fn a_missing_resource_panics() {
+    let w = World::new();
+    let _ = w.resource::<Health>();
+}
+
+#[test]
+fn messages_last_two_updates_and_cursors_read_each_once() {
+    let mut w = World::new();
+    let mut early = Cursor::new();
+    w.send(String::from("a"));
+    w.send(String::from("b"));
+    let first: Vec<str> = w.read::<String>(&mut early).map(|m| m.as_str()).collect();
+    assert_eq(first, ["a", "b"].as_slice().to_vec());
+    w.update_messages();
+    w.send(String::from("c"));
+    // a reader that comes after the update still sees what was sent before it
+    let mut late = Cursor::new();
+    let seen: Vec<str> = w.read::<String>(&mut late).map(|m| m.as_str()).collect();
+    assert_eq(seen, ["a", "b", "c"].as_slice().to_vec());
+    let again: Vec<str> = w.read::<String>(&mut early).map(|m| m.as_str()).collect();
+    assert_eq(again, ["c"].as_slice().to_vec());
+    assert_eq(w.messages::<String>().iter_new().count(), 1);
+    w.update_messages();
+    w.update_messages();
+    assert(w.messages::<String>().is_empty());
+    assert_eq(w.read::<String>(&mut late).count(), 0);
+    w.send(String::from("d"));
+    assert_eq(w.read::<String>(&mut late).count(), 1);
+}
+
+#[test]
+fn deferred_changes_wait_until_applied() {
+    let mut w = World::new();
+    let mut i = 0;
+    while i < 5 {
+        let entity = w.spawn();
+        w.insert(entity, Health { hp: i });
+        i += 1;
+    }
+    Query::<Read<Health>>::new().for_each(&mut w, |world, e, h| {
+        if h.hp % 2 == 0 {
+            world.defer_despawn(e);
+        } else {
+            world.defer_insert(e, Player {});
+        }
+    });
+    assert_eq(w.len(), 5);
+    assert_eq(w.deferred_len(), 5);
+    let later = |w: &mut World| {
+        let e = w.spawn();
+        w.defer_insert(e, Dead {});
+    };
+    w.defer_change(later);
+    w.apply_deferred();
+    assert_eq(w.len(), 3);
+    assert_eq(w.count::<Player>(), 2);
+    assert_eq(w.count::<Dead>(), 1);
+    assert_eq(w.deferred_len(), 0);
+}
+
+#[test]
+fn change_ticks_are_read_by_type_number() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Position { x: 0.0, y: 0.0 });
+    let id = type_id::<Position>();
+    let added = world.added_tick(e, id).unwrap();
+    assert(world.changed_tick(e, id) == Some(added));
+    world.begin_system(0);
+    world.edit_component::<Position, ()>(e, |value| {
+        value.x = 1.0;
+    }).unwrap();
+    assert(world.changed_tick(e, id).unwrap() > added);
+    assert(world.added_tick(e, id) == Some(added));
+    assert(world.changed_tick(e, type_id::<Velocity>()).is_none());
+    world.despawn(e);
+    assert(world.changed_tick(e, id).is_none());
+}
+
+#[test]
+fn scoped_queries_allow_shared_reads_and_disjoint_edits() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Position { x: 2.0, y: 3.0 });
+    world.insert(e, Health { hp: 1 });
+    let stamp = world.changed_tick(e, type_id::<Position>());
+    let query = Query::<Read<Position>>::new();
+    let found = query.find_map::<f32>(&mut world, |w, entity, position| -> Option<f32> {
+        let x = w.with_component::<Position, f32>(entity, |same| -> f32 { same.x }).unwrap();
+        w.edit_component::<Health, ()>(entity, |health| {
+            health.hp += 1;
+        });
+        Some(x + position.y)
+    });
+    assert_eq(found, Some(5.0));
+    assert_eq(world.changed_tick(e, type_id::<Position>()), stamp);
+    assert_eq(world.component::<Health>(e).unwrap().hp, 2);
+    world.insert(e, Position { x: 4.0, y: 0.0 });
+    assert_eq(query.count(&mut world), 1);
+    world.despawn(e);
+    let replacement = world.spawn();
+    world.insert(replacement, Position { x: 8.0, y: 0.0 });
+    assert_eq(replacement.index(), e.index());
+    assert(world.component::<Position>(e).is_none());
+    assert_eq(query.find_map::<Entity>(&mut world, |_w, entity, _p| Some(entity)), Some(replacement));
+}
+
+fn health_of(world: &World, entity: Entity) -> i32 {
+    world.component::<Health>(entity).map(|h| h.hp).unwrap_or(0)
+}
+
+#[test]
+fn a_visit_lends_the_world_to_read_only_helpers() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Position { x: 2.0, y: 3.0 });
+    world.insert(e, Health { hp: 4 });
+    let found = Query::<Read<Position>>::new().find_map::<i32>(&mut world, |w, entity, _position| -> Option<i32> {
+        Some(health_of(w.world(), entity))
+    });
+    assert_eq(found, Some(4));
+}
+
+#[test(panics = "conflicting scoped access")]
+fn a_lent_world_still_cannot_read_what_the_visit_writes() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Health { hp: 1 });
+    Query::<Write<Health>>::new().for_each(&mut world, |w, entity, _health| {
+        health_of(w.world(), entity);
+    });
+}
+
+#[test(panics = "conflicting scoped access")]
+fn a_nested_write_conflicts_with_a_read() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Health { hp: 1 });
+    Query::<Read<Health>>::new().for_each(&mut world, |w, entity, _health| {
+        w.edit_component::<Health, ()>(entity, |health| {
+            health.hp += 1;
+        });
+    });
+}
+
+#[test(panics = "conflicting scoped access")]
+fn a_nested_query_conflicts_with_a_write() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Health { hp: 1 });
+    Query::<Write<Health>>::new().for_each(&mut world, |w, _entity, _health| {
+        w.for_each(&Query::<Read<Health>>::new(), |_world, _entity, _value| {});
+    });
+}
+
+#[test(panics = "cannot change world structure during scoped component access")]
+fn deferred_changes_cannot_be_applied_during_a_visit() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.insert(e, Health { hp: 1 });
+    let alias = &mut world;
+    Query::<Read<Health>>::new().for_each(&mut world, |w, entity, _health| {
+        w.defer_despawn(entity);
+        alias.apply_deferred();
+    });
+}
+
+#[test]
+fn deferred_changes_preserve_order_when_a_command_requests_a_flush() {
+    let mut world = World::new();
+    world.insert_resource(0i32);
+    world.defer_change(|w: &mut World| {
+        *w.resource_mut::<i32>() = 1;
+        w.defer_change(|w: &mut World| {
+            *w.resource_mut::<i32>() = 3;
+        });
+        w.apply_deferred();
+    });
+    world.defer_change(|w: &mut World| {
+        assert_eq(*w.resource::<i32>(), 1);
+        *w.resource_mut::<i32>() = 2;
+    });
+    world.apply_deferred();
+    assert_eq(*world.resource::<i32>(), 3);
+}

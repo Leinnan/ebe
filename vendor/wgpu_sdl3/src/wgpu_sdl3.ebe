@@ -1,0 +1,497 @@
+//! WebGPU in an SDL window: the [wgpu] surface of a [sdl3::Window], and a [WindowSurface]
+//! that keeps it at the window's size and gives a texture to draw each frame into. The same
+//! program runs in a browser, where the window is the page's canvas, and on a phone, where it
+//! is the screen.
+//!
+//! ```ebe no_run
+//! use sdl3::Window;
+//!
+//! sdl3::init(sdl3::INIT_VIDEO)?;
+//! let window = Window::new("Game", 1280, 720, sdl3::WINDOW_RESIZABLE | wgpu_sdl3::window_flags())?;
+//! let instance = wgpu::Instance::new();
+//! let surface = wgpu_sdl3::create_surface(&instance, window)?;
+//! let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions { compatible_surface: Some(&surface), ..wgpu::RequestAdapterOptions::new() })?;
+//! let device = adapter.request_device(&wgpu::DeviceDescriptor::new())?;
+//! let mut screen = WindowSurface::new(surface, &adapter, &device, window, true);
+//! loop {
+//!     // .. events ..
+//!     match screen.acquire() {
+//!         Some(frame) => {
+//!             // .. draw into frame.view, submit ..
+//!             screen.present(frame);
+//!         }
+//!         None => sdl3::delay(10),
+//!     }
+//! }
+//! ```
+
+use sdl3;
+use sdl3::Window;
+use wgpu;
+
+/// The flags a window needs for its surface, to add to those of `Window::new`:
+/// `WINDOW_METAL` on macOS and iOS, nothing elsewhere.
+#[cfg(apple)]
+pub fn window_flags() -> u64 {
+    sdl3::WINDOW_METAL
+}
+
+/// The flags a window needs for its surface, to add to those of `Window::new`:
+/// `WINDOW_METAL` on macOS and iOS, nothing elsewhere.
+#[cfg(not(apple))]
+pub fn window_flags() -> u64 {
+    0
+}
+
+/// Makes the surface of a window: of its Metal layer on macOS and iOS, its `HWND` on
+/// Windows, its X11 window or Wayland surface on Linux (whichever SDL runs on), its native
+/// window on Android, and of its canvas in a browser. The window must outlive the surface.
+#[cfg(apple)]
+pub fn create_surface(instance: &wgpu::Instance, window: Window) -> Result<wgpu::Surface, wgpu::Error> {
+    // the view is the window's from here on: SDL frees it with the window
+    let view = unchecked { sdl3::sys::SDL_Metal_CreateView(window.raw()) };
+    if view.is_null() {
+        return Err(wgpu::Error::Surface(format("SDL made no Metal view of the window: {}", sdl3::error())));
+    }
+    let layer = unchecked { sdl3::sys::SDL_Metal_GetLayer(view) };
+    follow_occlusion(window);
+    instance.create_surface("window", wgpu::SurfaceSource::MetalLayer(layer))
+}
+
+/// wgpu's Metal surface gives no frame while AppKit says the window is covered, and AppKit
+/// can say so of a visible window it has not looked at yet, for a whole run of a program
+/// started from a terminal: `native/occlusion.m` has SDL's windows say they are visible
+/// until AppKit has once found them so.
+#[cfg(os = "macos")]
+fn follow_occlusion(window: Window) {
+    unchecked {
+        let props = sdl3::sys::SDL_GetWindowProperties(window.raw());
+        let nswindow = sdl3::sys::SDL_GetPointerProperty(props, sdl3::cstr(sdl3::PROP_WINDOW_COCOA_WINDOW_POINTER), null::<u8>());
+        ebe_wgpu_sdl3_follow_occlusion(nswindow);
+    }
+}
+
+#[cfg(os = "macos")]
+extern "C" {
+    fn ebe_wgpu_sdl3_follow_occlusion(nswindow: *u8);
+}
+
+#[cfg(os = "ios")]
+fn follow_occlusion(_window: Window) {}
+
+/// Makes the surface of a window: of its Metal layer on macOS and iOS, its `HWND` on
+/// Windows, its X11 window or Wayland surface on Linux (whichever SDL runs on), its native
+/// window on Android, and of its canvas in a browser. The window must outlive the surface.
+#[cfg(os = "windows")]
+pub fn create_surface(instance: &wgpu::Instance, window: Window) -> Result<wgpu::Surface, wgpu::Error> {
+    let hwnd = pointer(window, sdl3::PROP_WINDOW_WIN32_HWND_POINTER);
+    let hinstance = pointer(window, sdl3::PROP_WINDOW_WIN32_INSTANCE_POINTER);
+    if hwnd.is_null() {
+        return Err(wgpu::Error::Surface(String::from("SDL has no HWND for the window")));
+    }
+    instance.create_surface("window", wgpu::SurfaceSource::WindowsHwnd { hinstance, hwnd })
+}
+
+/// Makes the surface of a window: of its Metal layer on macOS and iOS, its `HWND` on
+/// Windows, its X11 window or Wayland surface on Linux (whichever SDL runs on), its native
+/// window on Android, and of its canvas in a browser. The window must outlive the surface.
+#[cfg(all(os = "linux", not(arch = "wasm32")))]
+pub fn create_surface(instance: &wgpu::Instance, window: Window) -> Result<wgpu::Surface, wgpu::Error> {
+    let driver = sdl3::from_c(unchecked { sdl3::sys::SDL_GetCurrentVideoDriver() });
+    if driver.as_str() == "wayland" {
+        let display = pointer(window, sdl3::PROP_WINDOW_WAYLAND_DISPLAY_POINTER);
+        let surface = pointer(window, sdl3::PROP_WINDOW_WAYLAND_SURFACE_POINTER);
+        if display.is_null() || surface.is_null() {
+            return Err(wgpu::Error::Surface(String::from("SDL has no Wayland surface for the window")));
+        }
+        return instance.create_surface("window", wgpu::SurfaceSource::Wayland { display, surface });
+    }
+    if driver.as_str() == "x11" {
+        let display = pointer(window, sdl3::PROP_WINDOW_X11_DISPLAY_POINTER);
+        let (props, name) = unchecked { (sdl3::sys::SDL_GetWindowProperties(window.raw()), sdl3::cstr(sdl3::PROP_WINDOW_X11_WINDOW_NUMBER)) };
+        let xid = unchecked { sdl3::sys::SDL_GetNumberProperty(props, name, 0) };
+        if display.is_null() || xid == 0 {
+            return Err(wgpu::Error::Surface(String::from("SDL has no X11 window for the window")));
+        }
+        return instance.create_surface("window", wgpu::SurfaceSource::Xlib { display, window: xid as u64 });
+    }
+    Err(wgpu::Error::Surface(format("SDL's video driver `{}` has no window wgpu can draw to", driver)))
+}
+
+/// Makes the surface of a window: of its Metal layer on macOS and iOS, its `HWND` on
+/// Windows, its X11 window or Wayland surface on Linux (whichever SDL runs on), its native
+/// window on Android, and of its canvas in a browser. The window must outlive the surface.
+#[cfg(os = "android")]
+pub fn create_surface(instance: &wgpu::Instance, window: Window) -> Result<wgpu::Surface, wgpu::Error> {
+    let native = native_of(window);
+    if native.is_null() {
+        return Err(wgpu::Error::Surface(String::from("the window has nothing to draw to now: the program is off the screen")));
+    }
+    instance.create_surface("window", wgpu::SurfaceSource::AndroidNativeWindow(native))
+}
+
+/// Makes the surface of a window: of its Metal layer on macOS and iOS, its `HWND` on
+/// Windows, its X11 window or Wayland surface on Linux (whichever SDL runs on), its native
+/// window on Android, and of its canvas in a browser. The window must outlive the surface.
+#[cfg(arch = "wasm32")]
+pub fn create_surface(instance: &wgpu::Instance, window: Window) -> Result<wgpu::Surface, wgpu::Error> {
+    let selector = unchecked {
+        let props = sdl3::sys::SDL_GetWindowProperties(window.raw());
+        let (name, fallback) = sdl3::cstr2(sdl3::PROP_WINDOW_EMSCRIPTEN_CANVAS_ID_STRING, "#canvas");
+        sdl3::from_c(sdl3::sys::SDL_GetStringProperty(props, name, fallback))
+    };
+    instance.create_surface("canvas", wgpu::SurfaceSource::Canvas(selector.as_str()))
+}
+
+/// One of the window's own handles, as SDL's properties give it. Null when the window has
+/// none of that name.
+#[cfg(not(any(apple, arch = "wasm32")))]
+fn pointer(window: Window, name: str) -> *u8 {
+    unchecked {
+        let props = sdl3::sys::SDL_GetWindowProperties(window.raw());
+        sdl3::sys::SDL_GetPointerProperty(props, sdl3::cstr(name), null::<u8>())
+    }
+}
+
+/// What a window's surface is made of where the system takes it away and gives another:
+/// Android's `ANativeWindow`, which is gone while the program is off the screen and a new
+/// one when it is back. Null then, and always null elsewhere.
+#[cfg(os = "android")]
+fn native_of(window: Window) -> *u8 {
+    pointer(window, sdl3::PROP_WINDOW_ANDROID_WINDOW_POINTER)
+}
+
+#[cfg(not(os = "android"))]
+fn native_of(_window: Window) -> *u8 {
+    null::<u8>()
+}
+
+#[cfg(arch = "wasm32")]
+extern "C" {
+    fn ebe_wgpu_sdl3_next_frame();
+}
+
+/// Waits until the browser is about to draw the page again, and lets it show what was drawn
+/// to the canvas and take input meanwhile: what a program's loop does once a frame in a
+/// page. On the desktop this does nothing: there [wgpu::Surface::present] shows the frame
+/// and, with vsync, waits.
+#[cfg(arch = "wasm32")]
+pub fn next_frame() {
+    unchecked {
+        ebe_wgpu_sdl3_next_frame();
+    }
+}
+
+/// Waits until the browser is about to draw the page again, and lets it show what was drawn
+/// to the canvas and take input meanwhile: what a program's loop does once a frame in a
+/// page. On the desktop this does nothing: there [wgpu::Surface::present] shows the frame
+/// and, with vsync, waits.
+#[cfg(not(arch = "wasm32"))]
+pub fn next_frame() {}
+
+/// The same format with sRGB encoding, for the two formats windows have.
+fn srgb_of(format: wgpu::TextureFormat) -> wgpu::TextureFormat {
+    match format {
+        wgpu::TextureFormat::BGRA8Unorm => wgpu::TextureFormat::BGRA8UnormSrgb,
+        wgpu::TextureFormat::RGBA8Unorm => wgpu::TextureFormat::RGBA8UnormSrgb,
+        other => other,
+    }
+}
+
+/// The same format without sRGB encoding.
+fn linear_of(format: wgpu::TextureFormat) -> wgpu::TextureFormat {
+    match format {
+        wgpu::TextureFormat::BGRA8UnormSrgb => wgpu::TextureFormat::BGRA8Unorm,
+        wgpu::TextureFormat::RGBA8UnormSrgb => wgpu::TextureFormat::RGBA8Unorm,
+        other => other,
+    }
+}
+
+fn has<T>(list: &Vec<T>, wanted: T) -> bool {
+    for item in list.iter() {
+        if *item == wanted {
+            return true;
+        }
+    }
+    false
+}
+
+/// The window's texture for one frame: draw into `view`, then give the frame back to
+/// [WindowSurface::present].
+pub struct Frame {
+    /// The surface's texture.
+    pub texture: wgpu::Texture,
+    /// A view of it in the format of [WindowSurface::format], to attach to a pass.
+    pub view: wgpu::TextureView,
+}
+
+/// A window's surface, configured for a device and kept at the window's size in pixels.
+pub struct WindowSurface {
+    /// `None` only on Android, when the system took the window's inside away and no surface
+    /// of the new one could be made yet.
+    surface: Option<wgpu::Surface>,
+    /// What made the surface, and makes the next.
+    instance: wgpu::Instance,
+    device: wgpu::Device,
+    window: Window,
+    /// The format the surface's textures are made with.
+    texture_format: wgpu::TextureFormat,
+    /// The format their views are made with: the same, or its sRGB twin.
+    view_format: wgpu::TextureFormat,
+    present_mode: wgpu::PresentMode,
+    /// The present mode changed since the surface was configured: it is configured again
+    /// with the next frame, when no texture of it is held.
+    stale: bool,
+    modes: Vec<wgpu::PresentMode>,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    width: u32,
+    height: u32,
+    /// What of the window the surface was made of: see [native_of].
+    native: *u8,
+}
+
+impl WindowSurface {
+    /// Configures a window's surface for a device, at the window's size, with vsync. With
+    /// `srgb` the colours a pass writes are taken as linear and stored sRGB-encoded, which
+    /// is what lighting wants; without, they are stored as written, which is what a program
+    /// that works in sRGB throughout wants. The system's 8-bit format is taken (BGRA or
+    /// RGBA): [WindowSurface::format] says which.
+    pub fn new(surface: wgpu::Surface, adapter: &wgpu::Adapter, device: &wgpu::Device, window: Window, srgb: bool) -> WindowSurface {
+        let capabilities = surface.capabilities(adapter);
+        // the first 8-bit format the system offers, in the encoding asked for when it is
+        // offered as such; else in the other, with views in the one asked for
+        let mut base = wgpu::TextureFormat::BGRA8Unorm;
+        for format in capabilities.formats.iter() {
+            let linear = linear_of(*format);
+            if linear == wgpu::TextureFormat::BGRA8Unorm || linear == wgpu::TextureFormat::RGBA8Unorm {
+                base = linear;
+                break;
+            }
+        }
+        let wanted = if srgb { srgb_of(base) } else { base };
+        let texture_format = if has(&capabilities.formats, wanted) { wanted } else if has(&capabilities.formats, base) { base } else { srgb_of(base) };
+        let mut alpha_mode = wgpu::CompositeAlphaMode::Auto;
+        if has(&capabilities.alpha_modes, wgpu::CompositeAlphaMode::Opaque) {
+            alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+        }
+        let instance = surface.instance();
+        let mut made = WindowSurface {
+            surface: Some(surface),
+            instance,
+            device: device.clone(),
+            window,
+            texture_format,
+            view_format: wanted,
+            present_mode: wgpu::PresentMode::Fifo,
+            stale: false,
+            modes: capabilities.present_modes.clone(),
+            alpha_mode,
+            width: 0,
+            height: 0,
+            native: native_of(window),
+        };
+        made.resize();
+        made
+    }
+
+    /// The format of the views the frames give: what a pipeline that draws to the window
+    /// names as its target.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.view_format
+    }
+
+    /// The size of the frames in pixels: the window's inside.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// The surface itself. On Android it is another one after the program has been off the
+    /// screen: do not keep it across frames there.
+    pub fn surface(&self) -> &wgpu::Surface {
+        match &self.surface {
+            Some(surface) => surface,
+            None => panic("the window has no surface now: the program is off the screen"),
+        }
+    }
+
+    /// The window.
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    /// Configures the surface again when the window's size in pixels is no longer the
+    /// frames'. [WindowSurface::acquire] does this by itself; call it on SDL's
+    /// `WINDOW_PIXEL_SIZE_CHANGED` to follow a resize at once. True when the size changed.
+    pub fn resize(&mut self) -> bool {
+        sdl3::hold_native_window();
+        let changed = self.fit();
+        sdl3::release_native_window();
+        changed
+    }
+
+    /// [WindowSurface::resize], for a caller that holds the window's native window.
+    fn fit(&mut self) -> bool {
+        if !self.follow_window() {
+            return false;
+        }
+        let (w, h) = self.window.size_in_pixels();
+        let width = if w > 0 { w as u32 } else { 0 };
+        let height = if h > 0 { h as u32 } else { 0 };
+        if width == self.width && height == self.height {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.configure();
+        true
+    }
+
+    /// Whether frames wait for the screen, from the next [WindowSurface::acquire] on (a
+    /// surface cannot be configured while a frame of it is held, which is when a program
+    /// usually decides). Without vsync the system's fastest mode is taken (`Immediate`,
+    /// else `Mailbox`), and vsync stays when it has neither.
+    pub fn set_vsync(&mut self, vsync: bool) {
+        let mut mode = wgpu::PresentMode::Fifo;
+        if !vsync {
+            if has(&self.modes, wgpu::PresentMode::Immediate) {
+                mode = wgpu::PresentMode::Immediate;
+            } else if has(&self.modes, wgpu::PresentMode::Mailbox) {
+                mode = wgpu::PresentMode::Mailbox;
+            }
+        }
+        if mode != self.present_mode {
+            self.present_mode = mode;
+            self.stale = true;
+        }
+    }
+
+    /// Whether frames wait for the screen now.
+    pub fn vsync(&self) -> bool {
+        self.present_mode == wgpu::PresentMode::Fifo
+    }
+
+    fn configure(&mut self) {
+        // a minimised window has no pixels, and a surface of none is an error
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let views = [self.view_format];
+        let none: [wgpu::TextureFormat] = [].as_slice();
+        match &self.surface {
+            Some(surface) => surface.configure(
+                &self.device,
+                &wgpu::SurfaceConfiguration {
+                    view_formats: if self.view_format != self.texture_format { views.as_slice() } else { none },
+                    alpha_mode: self.alpha_mode,
+                    present_mode: self.present_mode,
+                    ..wgpu::SurfaceConfiguration::new(self.texture_format, self.width, self.height)
+                },
+            ),
+            None => {}
+        }
+    }
+
+    /// Makes the surface anew when the system gave the window another inside than the one
+    /// it was made of. False while the window has none. The caller holds the window's native
+    /// window ([sdl3::hold_native_window]) from here until it is done with the surface, so
+    /// that what this found stays true.
+    #[cfg(os = "android")]
+    fn follow_window(&mut self) -> bool {
+        let now = native_of(self.window);
+        if now.is_null() {
+            // the next one is another, even at the same address
+            self.native = now;
+            return false;
+        }
+        if now == self.native && self.surface.is_some() {
+            return true;
+        }
+        // The old surface goes before the new one is made: the new native window draws to
+        // the same queue of frames as the old, and Android lets one surface at a time have it.
+        self.surface = None;
+        match create_surface(&self.instance, self.window) {
+            Ok(surface) => {
+                self.surface = Some(surface);
+                self.native = now;
+                // configured by the caller, at whatever size the new one has
+                self.width = 0;
+                self.height = 0;
+                true
+            }
+            Err(_) => {
+                self.native = null::<u8>();
+                false
+            }
+        }
+    }
+
+    #[cfg(not(os = "android"))]
+    fn follow_window(&mut self) -> bool {
+        true
+    }
+
+    /// The frame to draw now. `None` when there is nothing to draw to: the window is
+    /// minimised or hidden, the program is off a phone's screen, or the system was late.
+    /// Skip the frame then (and wait a little: nothing else paces the loop). A surface that
+    /// no longer fits its window, or was lost, is configured again here; so is the new one
+    /// made when Android gave the window another inside.
+    pub fn acquire(&mut self) -> Option<Frame> {
+        // Android does not take the window's inside away between the look at it and the
+        // texture: a surface whose window is gone cannot be configured
+        sdl3::hold_native_window();
+        let frame = self.next();
+        sdl3::release_native_window();
+        frame
+    }
+
+    fn next(&mut self) -> Option<Frame> {
+        // the surface of a window that is gone is left alone
+        if !self.follow_window() {
+            return None;
+        }
+        if self.fit() {
+            self.stale = false;
+        }
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        if self.stale {
+            self.stale = false;
+            self.configure();
+        }
+        let mut tries = 0;
+        while tries < 2 {
+            let current = match &self.surface {
+                Some(surface) => surface.current_texture(),
+                None => return None,
+            };
+            match current {
+                wgpu::CurrentTexture::Ready { texture, suboptimal: _ } => {
+                    let view = if self.view_format != self.texture_format {
+                        texture.create_view(&wgpu::TextureViewDescriptor { format: self.view_format, ..wgpu::TextureViewDescriptor::new() })
+                    } else {
+                        texture.view()
+                    };
+                    return Some(Frame { texture, view });
+                }
+                wgpu::CurrentTexture::Outdated => self.configure(),
+                wgpu::CurrentTexture::Lost => self.configure(),
+                _ => return None,
+            }
+            tries += 1;
+        }
+        None
+    }
+
+    /// Shows the frame. On the desktop this waits for the screen when vsync is on; in a
+    /// browser it waits for the page's next frame ([next_frame]).
+    pub fn present(&mut self, frame: Frame) {
+        match &self.surface {
+            Some(surface) => surface.present(),
+            None => {}
+        }
+        next_frame();
+        // the frame ends here: its view and its texture are let go before the next is asked for
+        let Frame { texture: _, view: _ } = frame;
+    }
+}

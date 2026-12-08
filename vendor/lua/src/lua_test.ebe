@@ -1,0 +1,483 @@
+// The package's tests: states, values, registered functions, handles, saves, definitions.
+
+use core::msgpack;
+use core::reflect;
+
+// the one result of running `code`
+fn run_one(state: &State, code: str) -> Value {
+    match state.run(code, "test") {
+        Ok(mut values) => {
+            if values.len() == 0 { Value::Nil } else { values.remove(0) }
+        }
+        Err(error) => panic("the script failed: {}", error.message),
+    }
+}
+
+fn two(a: Value, b: Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    out.push(a);
+    out.push(b);
+    out
+}
+
+#[test]
+fn a_chunk_runs_and_returns_its_values() {
+    let state = State::new();
+    let values = state.run("return 1 + 2, 'two', 2.5, true, nil", "sums").unwrap();
+    assert_eq(values.len(), 5);
+    assert_eq(values[0].as_int(), Some(3));
+    assert(values[1].as_str() == Some("two"));
+    assert_eq(values[2].as_number(), Some(2.5));
+    assert_eq(values[3].as_bool(), Some(true));
+    assert(values[4].is_nil());
+    // integers stay integers, floats floats
+    match &values[2] {
+        Value::Float(_) => {}
+        _ => panic("2.5 was not a float"),
+    }
+}
+
+#[test]
+fn failures_say_what_went_wrong_and_where() {
+    let state = State::new();
+    match state.run("return 1 +", "broken.lua") {
+        Err(error) => {
+            assert(matches_kind(error.kind, ErrorKind::Syntax));
+            assert(error.message.as_str().starts_with("broken.lua:1:"));
+        }
+        Ok(_) => panic("a broken chunk compiled"),
+    }
+    match state.run("local t = nil\nreturn t.x", "nil.lua") {
+        Err(error) => {
+            assert(matches_kind(error.kind, ErrorKind::Runtime));
+            assert(error.message.as_str().starts_with("nil.lua:2: attempt to index"));
+            assert(error.message.as_str().contains("stack traceback"));
+        }
+        Ok(_) => panic("indexing nil did not fail"),
+    }
+    // a failed call leaves the state as it was
+    assert_eq(run_one(&state, "return 7").as_int(), Some(7));
+}
+
+fn matches_kind(a: ErrorKind, b: ErrorKind) -> bool {
+    match (a, b) {
+        (ErrorKind::Syntax, ErrorKind::Syntax) => true,
+        (ErrorKind::Runtime, ErrorKind::Runtime) => true,
+        (ErrorKind::Memory, ErrorKind::Memory) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn scripts_reach_no_files_no_system_and_no_modules() {
+    let state = State::new();
+    let reached = run_one(&state, "return tostring(io) .. tostring(os) .. tostring(require) .. tostring(debug) .. tostring(package) .. tostring(dofile) .. tostring(loadfile)");
+    assert(reached.as_str() == Some("nilnilnilnilnilnilnil"));
+    let present = run_one(&state, "return type(string.format) .. type(table.insert) .. type(math.floor) .. type(utf8.char) .. type(coroutine.wrap)");
+    assert(present.as_str() == Some("functionfunctionfunctionfunctionfunction"));
+    // text loads, with an environment of its own; precompiled chunks do not
+    let loaded = run_one(&state, "local f = load('return x * 2', 'chunk', 'b', { x = 21 }) return f()");
+    assert_eq(loaded.as_int(), Some(42));
+    let binary = run_one(&state, "local f, err = load(string.dump(function() return 1 end)) return err");
+    assert(binary.as_str().unwrap().contains("attempt to load a binary chunk"));
+    // an environment given as nil is nil: the chunk cannot even read `print`
+    let no_env = run_one(&state, "local ok = pcall(load('return print', 'chunk', 't', nil)) return ok");
+    assert_eq(no_env.as_bool(), Some(false));
+}
+
+#[test]
+fn math_random_repeats_for_a_seed() {
+    let code = "local t = {} for i = 1, 5 do t[i] = math.random(1000000) end return table.concat(t, ',')";
+    let a = run_one(&State::with_seed(7), code);
+    let b = run_one(&State::with_seed(7), code);
+    let c = run_one(&State::with_seed(8), code);
+    assert(a.as_str() == b.as_str());
+    assert(a.as_str() != c.as_str());
+}
+
+#[test]
+fn tables_with_string_keys_are_visited_in_the_same_order_in_every_state() {
+    let code = "local t = { wolf = 1, bear = 2, raider = 3, toll = 4, letter = 5, heirloom = 6, camp = 7 } local keys = {} for k in pairs(t) do keys[#keys + 1] = k end return table.concat(keys, ',')";
+    let first = run_one(&State::new(), code);
+    let second = run_one(&State::with_seed(99), code);
+    assert(first.as_str() == second.as_str());
+}
+
+#[test]
+fn registered_functions_take_arguments_and_return_results() {
+    let state = State::new();
+    let add = Doc::new("The sum.").param("a", "integer").param("b", "integer").returns("integer");
+    let add_call = |call: &mut Call| -> Result<i32, String> {
+        let sum = call.int(1)? + call.int(2)?;
+        call.returns(Value::Int(sum))
+    };
+    state.register("World.math.add", add, add_call).unwrap();
+    let pair = Doc::new("Two results.").returns("string").returns("number");
+    let pair_call = |call: &mut Call| -> Result<i32, String> {
+        call.push(Value::str("left"));
+        call.push(Value::Float(0.5));
+        Ok(2)
+    };
+    state.register("pair", pair, pair_call).unwrap();
+    assert_eq(run_one(&state, "return World.math.add(2, 40)").as_int(), Some(42));
+    assert(run_one(&state, "local a, b = pair() return a .. b").as_str() == Some("left0.5"));
+    // a float without a fraction is an integer argument; one with is not
+    assert_eq(run_one(&state, "return World.math.add(2.0, 1)").as_int(), Some(3));
+    match state.run("return World.math.add(2.5, 1)", "args.lua") {
+        Err(error) => assert(error.message.as_str().starts_with("args.lua:1: bad argument #1 (an integer expected, got number)")),
+        Ok(_) => panic("a fraction passed for an integer"),
+    }
+    // registering into something that is not a table fails
+    let again = Doc::new("");
+    assert(state.register("pair.inner", again, |_call| Ok(0)).is_err());
+}
+
+struct Counted {
+    count: *i32,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        unchecked { self.count.write(*self.count + 1) }
+    }
+}
+
+#[test]
+fn an_error_from_ebe_is_raised_in_the_script_after_the_ebe_frame_has_dropped_its_values() {
+    let state = State::new();
+    let mut dropped: i32 = 0;
+    let count = &mut dropped as *i32;
+    let fail_call = |_call: &mut Call| -> Result<i32, String> {
+        let _held = Counted { count };
+        Err(String::from("no such wolf"))
+    };
+    state.register("fail", Doc::new("Fails."), fail_call).unwrap();
+    // called by pcall itself there is no line to name; called from a line, the line
+    let caught = run_one(&state, "local ok, err = pcall(fail) return tostring(ok) .. ' ' .. err");
+    assert(caught.as_str() == Some("false no such wolf"));
+    let placed = run_one(&state, "local ok, err = pcall(function() fail() end) return err");
+    assert(placed.as_str() == Some("test:1: no such wolf"));
+    assert_eq(dropped, 2);
+    // uncaught, it fails the whole call
+    match state.run("fail()", "uncaught.lua") {
+        Err(error) => assert(error.message.as_str().starts_with("uncaught.lua:1: no such wolf")),
+        Ok(_) => panic("the error was lost"),
+    }
+    assert_eq(dropped, 3);
+}
+
+#[test]
+fn ebe_and_lua_call_each_other_and_errors_find_their_way_back() {
+    let state = State::new();
+    let twice_call = |call: &mut Call| -> Result<i32, String> {
+        let f = call.function(1)?;
+        let x = call.value(2);
+        let once = match f.call_one(two(x, Value::Nil)) {
+            Ok(v) => v,
+            Err(error) => return Err(format("inner: {}", first_line_of(error.message.as_str()))),
+        };
+        let back = match f.call_one(two(once, Value::Nil)) {
+            Ok(v) => v,
+            Err(error) => return Err(format("inner: {}", first_line_of(error.message.as_str()))),
+        };
+        call.returns(back)
+    };
+    state.register("twice", Doc::new("Calls `f` with `x`, twice."), twice_call).unwrap();
+    assert_eq(run_one(&state, "return twice(function(n) return n * 3 end, 2)").as_int(), Some(18));
+    let failed = run_one(&state, "local ok, err = pcall(twice, function(n) error('too big') end, 2) return err");
+    assert(failed.as_str() == Some("inner: test:1: too big"));
+    // a Lua function called from Ebe
+    let square = state.run("return function(a, b) return a * a + b end", "f").unwrap();
+    let f = square[0].as_function().unwrap();
+    assert_eq(f.call_one(two(Value::Int(5), Value::Int(1))).unwrap().as_int(), Some(26));
+}
+
+fn first_line_of(text: str) -> str {
+    match text.find("\n") {
+        Some(at) => text.slice(0, at),
+        None => text,
+    }
+}
+
+#[test]
+fn handles_have_the_methods_and_fields_their_kind_gives_them() {
+    let state = State::new();
+    let place = state.kind("Location", "A place on the world map.");
+    let unit = state.kind("Unit", "Someone in the world.");
+    // the program's side: a strength per place
+    let mut strength: [i64; 4] = [10, 20, 30, 40];
+    let st = &mut strength as *i64;
+    let get_st = |call: &mut Call| -> Result<i32, String> {
+        let id = call.handle(1, place)?;
+        call.returns(Value::Int(unchecked { *st.add(id as usize) }))
+    };
+    state.getter(place, "st", Doc::new("How strong its people are.").returns("integer"), get_st);
+    let set_st = |call: &mut Call| -> Result<i32, String> {
+        let id = call.handle(1, place)?;
+        let value = call.int(3)?;
+        unchecked { st.add(id as usize).write(value) };
+        Ok(0)
+    };
+    state.setter(place, "st", set_st);
+    let get_id = |call: &mut Call| -> Result<i32, String> {
+        let id = call.handle(1, place)?;
+        call.returns(Value::Int(id as i64))
+    };
+    state.getter(place, "id", Doc::new("Its number.").returns("integer"), get_id);
+    let stronger_call = |call: &mut Call| -> Result<i32, String> {
+        let id = call.handle(1, place)?;
+        let by = call.int(2)?;
+        unchecked { st.add(id as usize).write(*st.add(id as usize) + by) };
+        call.returns(Value::Int(unchecked { *st.add(id as usize) }))
+    };
+    state.method(place, "stronger", Doc::new("Adds to its strength.").param("by", "integer").returns("integer"), stronger_call);
+    let location_call = |call: &mut Call| -> Result<i32, String> {
+        let id = call.int(1)?;
+        call.returns(call.lua.handle(place, id as u64))
+    };
+    state.register("World.location", Doc::new("A place.").param("id", "integer").returns("Location"), location_call).unwrap();
+    assert_eq(run_one(&state, "return World.location(2).st").as_int(), Some(30));
+    assert_eq(run_one(&state, "local loc = World.location(1) loc.st = 5 return loc:stronger(2)").as_int(), Some(7));
+    assert_eq(strength[1], 7);
+    assert_eq(run_one(&state, "return World.location(3) == World.location(3) and World.location(3) ~= World.location(2)").as_bool(), Some(true));
+    assert(run_one(&state, "return tostring(World.location(3))").as_str() == Some("Location(3)"));
+    assert_eq(run_one(&state, "return getmetatable(World.location(0))").as_bool(), Some(false));
+    // fields it has not, fields it cannot set, a handle of the wrong kind
+    let missing = run_one(&state, "local ok, err = pcall(function() return World.location(0).nope end) return err");
+    assert(missing.as_str().unwrap().contains("a Location has no field or method `nope`"));
+    let read_only = run_one(&state, "local ok, err = pcall(function() World.location(0).id = 3 end) return err");
+    assert(read_only.as_str().unwrap().contains("the field `id` of a Location cannot be set"));
+    let refused = run_one(&state, "local ok, err = pcall(function() return World.location(0).stronger({}, 1) end) return err");
+    assert(refused.as_str().unwrap().contains("bad argument #1 (a Location expected, got table)"));
+    // handles come to Ebe as handles
+    let handle = run_one(&state, "return World.location(3)").as_handle().unwrap();
+    assert_eq(handle.id, 3);
+    assert(state.kind_name(handle.kind).as_str() == "Location");
+    assert(state.kind_name(unit).as_str() == "Unit");
+}
+
+#[test]
+fn tables_are_read_and_written_from_ebe_with_and_without_metamethods() {
+    let state = State::new();
+    let t = state.table();
+    t.set_field("name", Value::str("wolf")).unwrap();
+    t.push(Value::Int(1));
+    t.push(Value::Int(2));
+    t.raw_set(Value::Bool(true), Value::str("yes"));
+    assert_eq(t.len(), 2);
+    assert_eq(t.list().len(), 2);
+    assert_eq(t.pairs().len(), 4);
+    state.set_global("t", Value::Table(t.clone())).unwrap();
+    assert(run_one(&state, "return t.name .. t[1] .. t[2] .. t[true]").as_str() == Some("wolf12yes"));
+    // __index and __newindex run for get and set, not for the raw ones
+    let proxy = run_one(&state, "return setmetatable({}, { __index = function(_, k) return k .. '!' end, __newindex = function(_, k, v) error('read only: ' .. k) end })");
+    let proxy = proxy.as_table().unwrap();
+    assert(proxy.field("hey").unwrap().as_str() == Some("hey!"));
+    assert(proxy.raw_get(Value::str("hey")).is_nil());
+    match proxy.set_field("x", Value::Int(1)) {
+        Err(error) => assert(error.message.as_str().contains("read only: x")),
+        Ok(_) => panic("__newindex did not run"),
+    }
+    proxy.raw_set(Value::str("x"), Value::Int(1));
+    assert_eq(proxy.field("x").unwrap().as_int(), Some(1));
+    // a nil key is no key
+    assert(t.raw_get(Value::Nil).is_nil());
+    assert(t.get(Value::Nil).unwrap().is_nil());
+    assert(t.is(&t.clone()));
+    assert(!t.is(&state.table()));
+}
+
+#[test]
+fn values_outlive_their_state_without_harm() {
+    let kept: (Table, Value) = {
+        let state = State::new();
+        let t = state.table();
+        t.push(Value::Int(1));
+        let f = run_one(&state, "return function() end");
+        (t.clone(), f)
+    };
+    // the state is closed; dropping what it left is still fine
+    let _last = kept;
+}
+
+#[test]
+fn scripts_that_run_too_long_are_stopped() {
+    let state = State::new();
+    state.set_instruction_limit(100000);
+    match state.run("while true do end", "loop.lua") {
+        Err(error) => assert(error.message.as_str().contains("ran for more than 100000 instructions")),
+        Ok(_) => panic("the loop was not stopped"),
+    }
+    // each call from Ebe gets the whole budget again
+    assert_eq(run_one(&state, "local n = 0 for i = 1, 1000 do n = n + i end return n").as_int(), Some(500500));
+    state.set_instruction_limit(0);
+    assert_eq(run_one(&state, "local n = 0 for i = 1, 200000 do n = n + 1 end return n").as_int(), Some(200000));
+}
+
+#[test]
+fn a_table_becomes_plain_data_that_a_save_keeps_and_a_new_state_reads() {
+    let first = State::new();
+    let place = first.kind("Location", "");
+    let location_call = |call: &mut Call| -> Result<i32, String> {
+        let id = call.int(1)?;
+        call.returns(call.lua.handle(place, id as u64))
+    };
+    first.register("World.location", Doc::new(""), location_call).unwrap();
+    let state = run_one(&first, "return { stage = 2, target = World.location(9), seen = { 'wolf', 'bear' }, reward = 1.5, done = false, [10] = 'ten' }");
+    let data = first.to_data(&state).unwrap();
+    assert_eq(data.field("stage").unwrap().as_int(), Some(2));
+    let bytes = msgpack::to_vec(&data).unwrap();
+    let back: Data = msgpack::from_slice(bytes.as_slice()).unwrap();
+    // a new state that made its kinds in another order
+    let second = State::new();
+    let _other = second.kind("Unit", "");
+    let place2 = second.kind("Location", "");
+    let location_id_call = |call: &mut Call| -> Result<i32, String> {
+        let id = call.handle(1, place2)?;
+        call.returns(Value::Int(id as i64))
+    };
+    second.register("World.location_id", Doc::new(""), location_id_call).unwrap();
+    let value = second.from_data(&back).unwrap();
+    second.set_global("state", value).unwrap();
+    let read = run_one(&second, "return state.stage .. World.location_id(state.target) .. state.seen[2] .. state.reward .. tostring(state.done) .. state[10]");
+    assert(read.as_str() == Some("29bear1.5falseten"));
+    // what is not data
+    let function = run_one(&first, "return { f = function() end }");
+    assert(first.to_data(&function).is_err());
+    let looped = run_one(&first, "local t = {} t.self = t return t");
+    assert(first.to_data(&looped).is_err());
+}
+
+#[reflect]
+struct Reward {
+    gold: i64,
+    items: Vec<String>,
+    note: Option<String>,
+    weight: f64,
+}
+
+#[test]
+fn reflected_values_go_to_lua_and_back() {
+    let state = State::new();
+    let reward = Reward { gold: 50, items: ["sword".to_string(), "bread".to_string()].to_vec(), note: None, weight: 2.5 };
+    let value = state.to_lua(&reward).unwrap();
+    state.set_global("reward", value).unwrap();
+    assert(run_one(&state, "return reward.gold .. reward.items[2] .. tostring(reward.note) .. reward.weight").as_str() == Some("50breadnil2.5"));
+    let changed = run_one(&state, "reward.gold = reward.gold * 2 reward.note = 'doubled' table.insert(reward.items, 'mead') return reward");
+    let back: Reward = from_lua(&changed).unwrap();
+    assert_eq(back.gold, 100);
+    assert_eq(back.items.len(), 3);
+    assert(back.note.clone().unwrap().as_str() == "doubled");
+    // a field of the wrong type is an error
+    let wrong = run_one(&state, "return { gold = 'lots', items = {}, weight = 1 }");
+    assert(from_lua::<Reward>(&wrong).is_err());
+}
+
+#[test]
+fn definitions_describe_what_was_registered() {
+    let state = State::new();
+    let place = state.kind("Location", "A place on the world map.");
+    state.getter(place, "st", Doc::new("How strong its people are.").returns("integer"), |_call| Ok(0));
+    state.setter(place, "st", |_call| Ok(0));
+    state.getter(place, "name", Doc::new("").returns("string"), |_call| Ok(0));
+    state.method(place, "set_known", Doc::new("Shows it on the map."), |_call| Ok(0));
+    let closest = Doc::new("The nearest location.").param("type", "integer").optional("exclude", "integer[]").returns("Location?");
+    state.register("World.closest_location", closest, |_call| Ok(0)).unwrap();
+    state.register("World.rand", Doc::new("").returns("integer"), |_call| Ok(0)).unwrap();
+    let text = state.definitions();
+    let expected = "---@meta
+-- What the program registers with Lua, written by `Lua::definitions`; do not edit.
+
+---A place on the world map.
+---@class Location
+---@field st integer (writable) How strong its people are.
+---@field name string
+local Location = {}
+
+---Shows it on the map.
+function Location:set_known() end
+
+---@class World
+World = {}
+
+---The nearest location.
+---@param type integer
+---@param exclude? integer[]
+---@return Location?
+function World.closest_location(type, exclude) end
+
+---@return integer
+function World.rand() end
+";
+    assert_eq(text.as_str(), expected);
+}
+
+#[test]
+fn a_quest_scheme_with_instances_and_saved_state_runs() {
+    // the shape of a prelude and a quest script
+    let state = State::new();
+    let quest = state.kind("Quest", "");
+    let mut entries: i32 = 0;
+    let count = &mut entries as *i32;
+    let add_entry_call = |call: &mut Call| -> Result<i32, String> {
+        call.handle(1, quest)?;
+        call.str(2)?;
+        unchecked { count.write(*count + 1) };
+        Ok(0)
+    };
+    state.method(quest, "add_entry", Doc::new("").param("text", "string"), add_entry_call);
+    let mut rolls: i64 = 0;
+    let roll = &mut rolls as *i64;
+    let rand_call = |call: &mut Call| -> Result<i32, String> {
+        unchecked { roll.write(*roll + 7919) };
+        call.returns(Value::Int(unchecked { *roll }))
+    };
+    state.register("World.rand", Doc::new("").returns("integer"), rand_call).unwrap();
+    let prelude = "
+math.random = function(a, b)
+  local r = World.rand()
+  if a == nil then return (r % 1000000) / 1000000 end
+  if b == nil then a, b = 1, a end
+  return a + r % (b - a + 1)
+end
+local Instance = {}
+function scheme(def)
+  def.__index = function(self, key)
+    local own = rawget(Instance, key)
+    if own ~= nil then return own end
+    return def[key]
+  end
+  SCHEME = def
+  return def
+end
+function Instance:stage(name)
+  for i, s in ipairs(SCHEME.progress) do if s == name then return i - 1 end end
+  error('no progress stage ' .. tostring(name))
+end
+function quest_start(q, state)
+  local inst = setmetatable({ quest = q, state = state or {} }, SCHEME)
+  INST = inst
+  return inst
+end
+";
+    state.run(prelude, "prelude.lua").unwrap();
+    let script = "
+local Q = scheme { id = 'wolf_hunt', progress = { 'NONE', 'STARTED', 'DONE' } }
+function Q:startup()
+  self.state.wolves = math.random(3, 6)
+  self.state.stage = self:stage('STARTED')
+  self.quest:add_entry('Hunt the wolves.')
+end
+return Q
+";
+    state.run(script, "wolf_hunt.lua").unwrap();
+    let start = state.global("quest_start").unwrap();
+    let instance = start.as_function().unwrap().call_one(two(state.handle(quest, 4), Value::Nil)).unwrap();
+    let startup = instance.as_table().unwrap().field("startup").unwrap();
+    let results = startup.as_function().unwrap().call(two(instance.clone(), Value::Nil)).unwrap();
+    assert_eq(results.len(), 0);
+    assert_eq(entries, 1);
+    let saved = state.to_data(&instance.as_table().unwrap().field("state").unwrap()).unwrap();
+    assert_eq(saved.field("stage").unwrap().as_int(), Some(1));
+    assert_eq(saved.field("wolves").unwrap().as_int(), Some(3 + 7919 % 4));
+}

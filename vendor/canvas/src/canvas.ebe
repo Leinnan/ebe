@@ -1,0 +1,670 @@
+//! Immediate drawing on OpenGL 3.3 / OpenGL ES 3.0: what raylib's 2D drawing and rlgl's
+//! immediate 3D did, for a program that owns its GL context (SDL3) or shares one.
+//!
+//! Every call adds to one batch, drawn when the texture, shader, blend, scissor, view or
+//! primitive changes, at [flush], or when another renderer asks for it first (give
+//! `canvas::flush` to it as its flush hook).
+//!
+//! ```no_run
+//! # use core::math3d::Vec2;
+//! # use gfx_core::{Color, Rect};
+//! # fn frame(font: Font, fb_width: i32, fb_height: i32, width: i32, height: i32) {
+//! canvas::set_screen(fb_width, fb_height, width as f32, height as f32);
+//! canvas::clear_background(Color::black());
+//! canvas::draw_rectangle_rec(Rect::new(10.0, 10.0, 200.0, 40.0), Color::rgb(30, 30, 40));
+//! canvas::draw_text_ex(font, "Hello", Vec2::new(20.0, 18.0), 24.0, 1.0, Color::white());
+//! canvas::flush();
+//! # }
+//! ```
+//!
+//! - **Coordinates:** 2D is in the window's logical pixels from its top left, mapped over the
+//!   whole framebuffer ([set_screen] gives both sizes). [begin_view_2d] moves the origin to
+//!   a split-screen view and clips to it.
+//! - **Colours** are sRGB bytes, blended as they are (no linear light), as raylib drew them.
+//! - **Shaders** ([load_shader]) take raylib's inputs: `vertexPosition`, `vertexTexCoord`,
+//!   `vertexColor` in, `fragTexCoord` and `fragColor` out of the vertex shader, and
+//!   `texture0`, `colDiffuse` and `mvp`; a source without a `#version` line gets the
+//!   platform's ([gl::glsl]).
+//! - **Text** ([Font], [draw_text_ex], [measure_text_ex]) is laid out exactly as raylib's
+//!   `DrawTextEx` and `MeasureTextEx` (stb_truetype, the size the height from ascent to
+//!   descent, glyphs padded by 4 in their atlas).
+//! - **3D** ([begin_3d] with a camera's matrices): lines, cubes, spheres, cylinders,
+//!   capsules and grids for gizmos and debug drawing, depth-tested.
+//!
+//! A GL context must be current on the thread. The state is per thread.
+
+use core::Cell;
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use gfx_core::{Color, Image, Rect};
+use gl;
+use gl::{Blend, Buffer, Program, Texture, VertexArray};
+
+/// Vertices a batch holds before it is drawn anyway.
+const BATCH_VERTICES: usize = 24576;
+
+/// raylib's default vertex shader (GLSL without its `#version` line).
+pub const DEFAULT_VERTEX_SHADER: str = "
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec4 vertexColor;
+out vec2 fragTexCoord;
+out vec4 fragColor;
+uniform mat4 mvp;
+void main() {
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+";
+
+/// raylib's default fragment shader (GLSL without its `#version` line).
+pub const DEFAULT_FRAGMENT_SHADER: str = "
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D texture0;
+uniform vec4 colDiffuse;
+out vec4 finalColor;
+void main() {
+    finalColor = texture(texture0, fragTexCoord) * colDiffuse * fragColor;
+}
+";
+
+/// A shader program for the batch, with the locations of the uniforms it sets itself.
+#[copy]
+pub struct Shader {
+    /// The linked GL program.
+    pub program: Program,
+    mvp: i32,
+    texture0: i32,
+    col_diffuse: i32,
+}
+
+impl Shader {
+    /// No shader ([Shader::is_none]): drawing with it draws with the default one.
+    pub fn none() -> Shader {
+        Shader { program: Program::none(), mvp: -1, texture0: -1, col_diffuse: -1 }
+    }
+
+    /// Whether it is [Shader::none].
+    pub fn is_none(self) -> bool {
+        self.program.id == 0
+    }
+
+    /// Where the uniform `name` is, or -1.
+    pub fn location(self, name: str) -> i32 {
+        self.program.location(name)
+    }
+}
+
+#[copy]
+struct Gpu {
+    vao: VertexArray,
+    vertices: Buffer,
+    colors: Buffer,
+    shader: Shader,
+    white: Texture,
+}
+
+struct Batch {
+    /// x, y, z, u, v a vertex.
+    vertices: Vec<f32>,
+    /// r, g, b, a a vertex.
+    colors: Vec<u8>,
+    mode: u32,
+    texture: u32,
+    /// The shader of [begin_shader_mode], or none.
+    shader: Shader,
+    /// The textures the shader samples besides `texture0` ([set_shader_value_texture]).
+    textures: Vec<(i32, Texture)>,
+}
+
+#[copy]
+struct Frame {
+    fb_width: i32,
+    fb_height: i32,
+    width: f32,
+    height: f32,
+    /// The 2D origin, in logical pixels ([begin_view_2d]).
+    origin: Vec2,
+    view: Mat4,
+    projection: Mat4,
+    in_3d: bool,
+    /// Whether 3D drawing tests and writes depth ([set_depth_test]).
+    depth_test: bool,
+    blend: Blend,
+    scissor: Option<(i32, i32, i32, i32)>,
+    view_scissor: Option<(i32, i32, i32, i32)>,
+    gpu: Option<Gpu>,
+}
+
+#[thread_local]
+static FRAME: Cell<Frame> = Cell::new(Frame { fb_width: 1, fb_height: 1, width: 1.0, height: 1.0, origin: Vec2::ZERO, view: Mat4::IDENTITY, projection: Mat4::IDENTITY, in_3d: false, depth_test: true, blend: Blend::Alpha, scissor: None, view_scissor: None, gpu: None });
+
+#[thread_local]
+static BATCH: Cell<Option<Batch>> = Cell::new(None);
+
+fn take_batch() -> Batch {
+    match BATCH.replace(None) {
+        Some(b) => b,
+        None => Batch { vertices: Vec::new(), colors: Vec::new(), mode: gl::TRIANGLES, texture: 0, shader: Shader::none(), textures: Vec::new() },
+    }
+}
+
+fn put_batch(b: Batch) {
+    BATCH.set(Some(b));
+}
+
+fn gpu() -> Gpu {
+    let mut f = FRAME.get();
+    if let Some(g) = f.gpu {
+        return g;
+    }
+    let vao = VertexArray::new();
+    let vertices = Buffer::with_size(gl::ARRAY_BUFFER, 0, true);
+    let colors = Buffer::with_size(gl::ARRAY_BUFFER, 0, true);
+    vao.attribute(gl::ATTRIB_POSITION, vertices, 3, 20, 0, 0);
+    vao.attribute(gl::ATTRIB_TEXCOORD, vertices, 2, 20, 12, 0);
+    vao.attribute_bytes(gl::ATTRIB_COLOR, colors, 4, 4, 0);
+    VertexArray::unbind();
+    let shader = match load_shader(None, None) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("canvas: the default shader: {}", e);
+            Shader::none()
+        }
+    };
+    let white = Texture::white();
+    let g = Gpu { vao, vertices, colors, shader, white };
+    f.gpu = Some(g);
+    FRAME.set(f);
+    g
+}
+
+/// The default white texture shaders draw shapes with, as raylib's `rlGetTextureIdDefault`.
+pub fn white_texture() -> Texture {
+    gpu().white
+}
+
+/// Sets the framebuffer's size in pixels and the window's in logical pixels, which 2D
+/// coordinates are in. Call at the start of each frame (the window may have changed).
+pub fn set_screen(fb_width: i32, fb_height: i32, width: f32, height: f32) {
+    flush();
+    let mut f = FRAME.get();
+    f.fb_width = fb_width.max(1);
+    f.fb_height = fb_height.max(1);
+    f.width = width.max(1.0);
+    f.height = height.max(1.0);
+    if !f.in_3d {
+        f.projection = ortho(f.width, f.height);
+        f.view = Mat4::from_translation(Vec3::new(f.origin.x, f.origin.y, 0.0));
+    }
+    FRAME.set(f);
+}
+
+fn ortho(width: f32, height: f32) -> Mat4 {
+    Mat4::orthographic_rh_gl(0.0, width, height, 0.0, -1.0, 1.0)
+}
+
+/// The window's size in logical pixels, as [set_screen] gave it.
+pub fn screen_size() -> Vec2 {
+    let f = FRAME.get();
+    Vec2::new(f.width, f.height)
+}
+
+/// The framebuffer's size in pixels, as [set_screen] gave it.
+pub fn framebuffer_size() -> (i32, i32) {
+    let f = FRAME.get();
+    (f.fb_width, f.fb_height)
+}
+
+/// Framebuffer pixels per logical pixel.
+pub fn pixel_scale() -> f32 {
+    let f = FRAME.get();
+    f.fb_width as f32 / f.width
+}
+
+/// Clears the bound framebuffer (colour and depth) to `color`.
+pub fn clear_background(color: Color) {
+    flush();
+    gl::clear(color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0, color.a as f32 / 255.0);
+}
+
+/// Draws what is batched.
+pub fn flush() {
+    let mut b = take_batch();
+    if b.vertices.is_empty() {
+        put_batch(b);
+        return;
+    }
+    let f = FRAME.get();
+    let mut g = gpu();
+    let shader = if b.shader.is_none() { g.shader } else { b.shader };
+    if !shader.is_none() {
+        gl::set_blend(f.blend);
+        gl::set_depth(f.in_3d && f.depth_test, f.in_3d && f.depth_test);
+        gl::set_cull(false);
+        gl::set_scissor(effective_scissor(f));
+        if !f.in_3d {
+            gl::set_viewport(0, 0, f.fb_width, f.fb_height);
+        }
+        shader.program.bind();
+        let mvp = f.projection.mul_mat4(f.view);
+        shader.program.set_mat4(shader.mvp, mvp);
+        shader.program.set_vec4(shader.col_diffuse, 1.0, 1.0, 1.0, 1.0);
+        shader.program.set_i32(shader.texture0, 0);
+        for i in 0..b.textures.len() {
+            let (loc, t) = b.textures[i];
+            let unit = (i + 1) as u32;
+            t.bind(unit);
+            shader.program.set_i32(loc, unit as i32);
+        }
+        unchecked {
+            gl::glActiveTexture(gl::TEXTURE0);
+            gl::glBindTexture(gl::TEXTURE_2D, if b.texture == 0 { g.white.id } else { b.texture });
+        }
+        g.vertices.replace(gl::bytes_of(b.vertices.as_slice()));
+        g.colors.replace(b.colors.as_slice());
+        g.vao.bind();
+        gl::draw_arrays(b.mode, (b.vertices.len() / 5) as i32);
+        VertexArray::unbind();
+        restore_state();
+        let mut fr = FRAME.get();
+        fr.gpu = Some(g);
+        FRAME.set(fr);
+    }
+    b.vertices.clear();
+    b.colors.clear();
+    put_batch(b);
+}
+
+/// Leaves the state as raylib's rlgl keeps it (straight alpha, no depth test, no scissor,
+/// back faces culled), for whatever draws next in the shared context.
+fn restore_state() {
+    gl::set_blend(Blend::Alpha);
+    unchecked {
+        gl::glDisable(gl::DEPTH_TEST);
+        gl::glDepthMask(gl::TRUE);
+        gl::glDisable(gl::SCISSOR_TEST);
+        gl::glEnable(gl::CULL_FACE);
+        gl::glCullFace(gl::BACK);
+        gl::glFrontFace(gl::CCW);
+        gl::glUseProgram(0);
+        gl::glActiveTexture(gl::TEXTURE0);
+    }
+}
+
+fn effective_scissor(f: Frame) -> Option<(i32, i32, i32, i32)> {
+    match (f.scissor, f.view_scissor) {
+        (Some(a), Some(b)) => Some(intersect_scissor(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// The overlap of two GL scissor rectangles (x, y from the bottom left, width, height).
+pub fn intersect_scissor(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+/// Makes room for `count` vertices of `mode` with `texture` (a GL name, 0 for white),
+/// drawing the batch first when they cannot join it.
+fn begin_vertices(b: &mut Batch, mode: u32, texture: u32, count: usize) -> bool {
+    let changed = !b.vertices.is_empty() && (b.mode != mode || b.texture != texture || b.vertices.len() / 5 + count > BATCH_VERTICES);
+    if changed {
+        return false;
+    }
+    b.mode = mode;
+    b.texture = texture;
+    true
+}
+
+/// The batch, ready for `count` vertices of `mode` with `texture`: drawn first when they
+/// cannot join it. Put it back with [put_batch].
+fn batch_for(mode: u32, texture: u32, count: usize) -> Batch {
+    let mut b = take_batch();
+    if !begin_vertices(&mut b, mode, texture, count) {
+        put_batch(b);
+        flush();
+        b = take_batch();
+        b.mode = mode;
+        b.texture = texture;
+    }
+    b
+}
+
+fn vertex(b: &mut Batch, x: f32, y: f32, z: f32, u: f32, v: f32, c: Color) {
+    b.vertices.push(x);
+    b.vertices.push(y);
+    b.vertices.push(z);
+    b.vertices.push(u);
+    b.vertices.push(v);
+    b.colors.push(c.r);
+    b.colors.push(c.g);
+    b.colors.push(c.b);
+    b.colors.push(c.a);
+}
+
+/// Adds triangles: `points` three a triangle, each with its texture coordinate and colour,
+/// with `texture` (none for white).
+pub fn draw_triangles_raw(texture: Option<Texture>, points: [Vec3], uvs: [Vec2], colors: [Color]) {
+    let id = match texture {
+        Some(t) => t.id,
+        None => 0,
+    };
+    let mut b = batch_for(gl::TRIANGLES, id, points.len());
+    for i in 0..points.len() {
+        let p = points[i];
+        let uv = if i < uvs.len() { uvs[i] } else { Vec2::ZERO };
+        let c = if i < colors.len() { colors[i] } else if colors.len() > 0 { colors[0] } else { Color::white() };
+        vertex(&mut b, p.x, p.y, p.z, uv.x, uv.y, c);
+    }
+    put_batch(b);
+}
+
+/// Adds one textured quad: the corners top left, bottom left, bottom right, top right, with
+/// their texture coordinates, in one colour each.
+fn quad(texture: u32, corners: [Vec2; 4], uvs: [Vec2; 4], colors: [Color; 4]) {
+    let mut b = batch_for(gl::TRIANGLES, texture, 6);
+    let order: [usize; 6] = [0, 1, 2, 0, 2, 3];
+    for k in order {
+        let p = corners[k];
+        let uv = uvs[k];
+        vertex(&mut b, p.x, p.y, 0.0, uv.x, uv.y, colors[k]);
+    }
+    put_batch(b);
+}
+
+/// Adds a quad of one colour.
+fn solid_quad(corners: [Vec2; 4], colors: [Color; 4]) {
+    let z = Vec2::ZERO;
+    quad(0, corners, [z, z, z, z], colors);
+}
+
+fn line_vertices(a: Vec3, b3: Vec3, c: Color) {
+    let mut b = batch_for(gl::LINES, 0, 2);
+    vertex(&mut b, a.x, a.y, a.z, 0.0, 0.0, c);
+    vertex(&mut b, b3.x, b3.y, b3.z, 0.0, 0.0, c);
+    put_batch(b);
+}
+
+fn triangle_vertices(p: Vec3, q: Vec3, r: Vec3, c: Color) {
+    let mut b = batch_for(gl::TRIANGLES, 0, 3);
+    vertex(&mut b, p.x, p.y, p.z, 0.0, 0.0, c);
+    vertex(&mut b, q.x, q.y, q.z, 0.0, 0.0, c);
+    vertex(&mut b, r.x, r.y, r.z, 0.0, 0.0, c);
+    put_batch(b);
+}
+
+// --- Shaders -------------------------------------------------------------------------------
+
+fn with_version(source: str) -> String {
+    if source.trim_start().starts_with("#version") { String::from(source) } else { gl::glsl(source) }
+}
+
+/// A shader from a vertex and a fragment source, raylib's defaults for those not given (as
+/// raylib's `LoadShaderFromMemory`). Sources without a `#version` line get the platform's.
+pub fn load_shader(vertex: Option<str>, fragment: Option<str>) -> Result<Shader, String> {
+    let vs = with_version(vertex.unwrap_or(DEFAULT_VERTEX_SHADER));
+    let fs = with_version(fragment.unwrap_or(DEFAULT_FRAGMENT_SHADER));
+    let program = Program::new(vs.as_str(), fs.as_str())?;
+    Ok(Shader { program, mvp: program.location("mvp"), texture0: program.location("texture0"), col_diffuse: program.location("colDiffuse") })
+}
+
+/// Frees `shader`.
+pub fn unload_shader(shader: Shader) {
+    if shader.program.id != 0 {
+        shader.program.unload();
+    }
+}
+
+/// Where the uniform `name` of `shader` is, or -1.
+pub fn shader_location(shader: Shader, name: str) -> i32 {
+    shader.location(name)
+}
+
+/// Draws with `shader` until [end_shader_mode].
+pub fn begin_shader_mode(shader: Shader) {
+    flush();
+    let mut b = take_batch();
+    b.shader = shader;
+    b.textures.clear();
+    put_batch(b);
+}
+
+/// Goes back to the default shader.
+pub fn end_shader_mode() {
+    flush();
+    let mut b = take_batch();
+    b.shader = Shader::none();
+    b.textures.clear();
+    put_batch(b);
+}
+
+fn uniform_program(shader: Shader, location: i32) -> Option<Program> {
+    if location < 0 || shader.program.id == 0 {
+        return None;
+    }
+    flush();
+    shader.program.bind();
+    Some(shader.program)
+}
+
+/// Sets an `int` uniform of `shader`.
+pub fn set_shader_value_i32(shader: Shader, location: i32, value: i32) {
+    if let Some(p) = uniform_program(shader, location) {
+        p.set_i32(location, value);
+        unchecked { gl::glUseProgram(0) };
+    }
+}
+
+/// Sets a `float` uniform of `shader`.
+pub fn set_shader_value_f32(shader: Shader, location: i32, value: f32) {
+    if let Some(p) = uniform_program(shader, location) {
+        p.set_f32(location, value);
+        unchecked { gl::glUseProgram(0) };
+    }
+}
+
+/// Sets a `vec2` uniform of `shader`.
+pub fn set_shader_value_vec2(shader: Shader, location: i32, value: Vec2) {
+    if let Some(p) = uniform_program(shader, location) {
+        p.set_v2(location, value);
+        unchecked { gl::glUseProgram(0) };
+    }
+}
+
+/// Sets a `vec3` uniform of `shader`.
+pub fn set_shader_value_vec3(shader: Shader, location: i32, value: Vec3) {
+    if let Some(p) = uniform_program(shader, location) {
+        p.set_v3(location, value);
+        unchecked { gl::glUseProgram(0) };
+    }
+}
+
+/// Sets a `vec4` uniform of `shader`.
+pub fn set_shader_value_vec4(shader: Shader, location: i32, value: Vec4) {
+    if let Some(p) = uniform_program(shader, location) {
+        p.set_v4(location, value);
+        unchecked { gl::glUseProgram(0) };
+    }
+}
+
+/// Sets a `float[]` uniform of `shader`.
+pub fn set_shader_value_f32s(shader: Shader, location: i32, values: [f32]) {
+    if let Some(p) = uniform_program(shader, location) {
+        p.set_f32s(location, values);
+        unchecked { gl::glUseProgram(0) };
+    }
+}
+
+/// Sets a `vec4[]` uniform of `shader` (four floats an element).
+pub fn set_shader_value_vec4s(shader: Shader, location: i32, values: [f32]) {
+    if let Some(p) = uniform_program(shader, location) {
+        p.set_vec4s(location, values);
+        unchecked { gl::glUseProgram(0) };
+    }
+}
+
+/// Has the sampler at `location` of the shader of [begin_shader_mode] read `texture` (bound
+/// to texture units from 1 up when the batch is drawn), as raylib's `SetShaderValueTexture`.
+pub fn set_shader_value_texture(shader: Shader, location: i32, texture: Texture) {
+    if location < 0 || shader.program.id == 0 {
+        return;
+    }
+    flush();
+    let mut b = take_batch();
+    let mut found = false;
+    for i in 0..b.textures.len() {
+        if b.textures[i].0 == location {
+            b.textures[i] = (location, texture);
+            found = true;
+        }
+    }
+    if !found {
+        b.textures.push((location, texture));
+    }
+    put_batch(b);
+}
+
+// --- Blending, clipping, views -------------------------------------------------------------
+
+/// Draws with `blend` until [end_blend_mode].
+pub fn begin_blend_mode(blend: Blend) {
+    flush();
+    let mut f = FRAME.get();
+    f.blend = blend;
+    FRAME.set(f);
+}
+
+/// Goes back to straight alpha blending.
+pub fn end_blend_mode() {
+    begin_blend_mode(Blend::Alpha);
+}
+
+/// Clips drawing to the rectangle at `x`, `y` of `width` by `height` logical pixels (from
+/// the top left, within the current 2D view) until [end_scissor_mode].
+pub fn begin_scissor_mode(x: i32, y: i32, width: i32, height: i32) {
+    flush();
+    let mut f = FRAME.get();
+    let s = f.fb_width as f32 / f.width;
+    let left = (x as f32 + f.origin.x) * s;
+    let top = (y as f32 + f.origin.y) * s;
+    let w = width as f32 * s;
+    let h = height as f32 * s;
+    f.scissor = Some((left.round() as i32, (f.fb_height as f32 - top - h).round() as i32, w.round() as i32, h.round() as i32));
+    FRAME.set(f);
+}
+
+/// Stops what [begin_scissor_mode] clipped.
+pub fn end_scissor_mode() {
+    flush();
+    let mut f = FRAME.get();
+    f.scissor = None;
+    FRAME.set(f);
+}
+
+/// Starts drawing in the view at `x`, `y` of `width` by `height` framebuffer pixels (from the
+/// top left): its top left is the 2D origin, still in logical pixels, and drawing is clipped
+/// to it. Ends with [end_view_2d].
+pub fn begin_view_2d(x: i32, y: i32, width: i32, height: i32) {
+    flush();
+    let mut f = FRAME.get();
+    let s = f.fb_width as f32 / f.width;
+    f.origin = Vec2::new(x as f32 / s, y as f32 / s);
+    f.view = Mat4::from_translation(Vec3::new(f.origin.x, f.origin.y, 0.0));
+    f.view_scissor = Some((x, f.fb_height - y - height, width, height));
+    FRAME.set(f);
+}
+
+/// Ends what [begin_view_2d] started: the origin goes back to the window's top left.
+pub fn end_view_2d() {
+    flush();
+    let mut f = FRAME.get();
+    f.origin = Vec2::ZERO;
+    f.view = Mat4::IDENTITY;
+    f.view_scissor = None;
+    FRAME.set(f);
+}
+
+/// Draws in 3D with a camera's `view` and `projection` until [end_3d] (inside the viewport
+/// the camera set): depth-tested lines and solids for gizmos.
+pub fn begin_3d(view: Mat4, projection: Mat4) {
+    flush();
+    let mut f = FRAME.get();
+    f.in_3d = true;
+    f.view = view;
+    f.projection = projection;
+    FRAME.set(f);
+}
+
+/// Ends what [begin_3d] started.
+pub fn end_3d() {
+    flush();
+    let mut f = FRAME.get();
+    f.in_3d = false;
+    f.projection = ortho(f.width, f.height);
+    f.view = Mat4::from_translation(Vec3::new(f.origin.x, f.origin.y, 0.0));
+    FRAME.set(f);
+}
+
+/// Turns the depth test of 3D drawing on (the default) or off, for overlays drawn over the
+/// scene; flushes what was batched first (rlgl's `rlEnableDepthTest` / `rlDisableDepthTest`).
+pub fn set_depth_test(on: bool) {
+    flush();
+    let mut f = FRAME.get();
+    f.depth_test = on;
+    FRAME.set(f);
+}
+
+/// Whether drawing is in 3D ([begin_3d]).
+pub fn in_3d() -> bool {
+    FRAME.get().in_3d
+}
+
+/// The view and projection of [begin_3d] combined, for placing 2D labels over 3D points.
+pub fn view_projection() -> Mat4 {
+    let f = FRAME.get();
+    f.projection.mul_mat4(f.view)
+}
+
+// --- The screen ----------------------------------------------------------------------------
+
+/// The framebuffer's pixels (the window's, or the bound target's of the size [set_screen]
+/// gave), top row first, opaque (as raylib's `LoadImageFromScreen`: the window's alpha is
+/// not what was meant).
+pub fn read_screen() -> Image {
+    flush();
+    let (w, h) = framebuffer_size();
+    let mut pixels = gl::read_pixels(0, 0, w, h);
+    let mut i = 3usize;
+    while i < pixels.len() {
+        pixels[i] = 255;
+        i += 4;
+    }
+    Image::from_rgba(w, h, pixels).flipped()
+}
+
+/// Frees the batch's GL objects (before the context goes).
+pub fn shutdown() {
+    BATCH.set(None);
+    let mut f = FRAME.get();
+    if let Some(g) = f.gpu {
+        g.vao.unload();
+        g.vertices.unload();
+        g.colors.unload();
+        unload_shader(g.shader);
+        g.white.unload();
+    }
+    f.gpu = None;
+    FRAME.set(f);
+}
+
+/// A rectangle's four corners (top left, bottom left, bottom right, top right).
+pub fn rect_corners(r: Rect) -> [Vec2; 4] {
+    [Vec2::new(r.x, r.y), Vec2::new(r.x, r.y + r.height), Vec2::new(r.x + r.width, r.y + r.height), Vec2::new(r.x + r.width, r.y)]
+}

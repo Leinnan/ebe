@@ -82,6 +82,22 @@ impl Icon {
         Ok(Some(png))
     }
 
+    /// The icon as a PNG of exactly `size` pixels: scaled up when the PNG is smaller, for
+    /// the systems that take one size and no other.
+    pub fn exactly(&mut self, size: u32) -> Result<Vec<u8>, String> {
+        if let Some(png) = self.png(size)? {
+            return Ok(png);
+        }
+        let image = image::load_from_memory_with_format(&self.source, image::ImageFormat::Png)
+            .map_err(|e| format!("cannot read the icon: {e}"))?;
+        let scaled = image::imageops::resize(&image.to_rgba8(), size, size, image::imageops::FilterType::Lanczos3);
+        let mut png = Vec::new();
+        scaled
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("cannot write the icon at {size} pixels: {e}"))?;
+        Ok(png)
+    }
+
     /// The icon at each of `sizes` the PNG is large enough for.
     pub fn pngs(&mut self, sizes: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, String> {
         let mut out = Vec::new();

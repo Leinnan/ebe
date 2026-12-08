@@ -87,6 +87,7 @@ fn sample() -> Docs {
                 ..DocPackage::default()
             },
         ],
+        warnings: Vec::new(),
     }
 }
 
@@ -323,6 +324,13 @@ fn examples_hide_their_hash_lines_and_know_their_attributes() {
 }
 
 #[test]
+fn what_an_example_prints_is_shown_under_it() {
+    let html = markdown("```\nprintln(\"<hi>\");\n// Output:\n// <hi>\n```", None);
+    assert!(html.contains("<div class=\"output\"><span class=\"output-label\">Output</span><pre><code>&lt;hi&gt;\n</code></pre></div>"), "{html}");
+    assert!(!html.contains("// Output:"), "{html}");
+}
+
+#[test]
 fn names_in_brackets_link_to_what_they_name() {
     let mut point = item("Point", DocKind::Struct, vec![plain("pub struct Point")], Some("See [`Point::norm`] and [shapes::Circle]."));
     point.methods = vec![item("norm", DocKind::Fn, vec![plain("pub fn norm(&self) -> f64")], None)];
@@ -336,6 +344,7 @@ fn names_in_brackets_link_to_what_they_name() {
             DocPackage { items: vec![point, size], ..DocPackage::default() },
             DocPackage { path: "shapes".to_string(), items: vec![circle], ..DocPackage::default() },
         ],
+        warnings: Vec::new(),
     };
     let (pages, warnings) = render_with_warnings(&docs);
     let page = |path: &str| pages.iter().find(|p| p.path == path).map(|p| p.contents.clone()).unwrap_or_default();
@@ -406,8 +415,10 @@ fn library() -> Docs {
             dir: Some("deps/geo".to_string()),
             readme: Some("# geo\n\nSee <b>this</b> and [the guide](docs/guide.md).\n".to_string()),
             deps: Vec::new(),
+            examples: Vec::new(),
         }],
         packages: vec![shapes],
+        warnings: Vec::new(),
     }
 }
 
@@ -676,16 +687,28 @@ fn website_fixture() -> Docs {
         dir: Some(format!("../../vendor/{name}")),
         readme: Some(format!("# {name}\n\n{description}\n\nSee [the example](examples/demo.ebe).\n")),
         deps: deps.iter().map(|d| d.to_string()).collect(),
+        examples: Vec::new(),
     };
+    let mut raylib_library = library("raylib", "6.2.0", "raylib 6.2: windows, 2D and 3D drawing, input and audio.", &[]);
+    raylib_library.examples = vec![ebe_doc_model::DocExample {
+        name: "window".to_string(),
+        doc: Some("Opens a window with [init_window] and clears it to a [Color].".to_string()),
+        files: vec![ebe_doc_model::DocExampleFile {
+            path: "examples/window.ebe".to_string(),
+            source: "use raylib::{Color, init_window};\n\nfn main() {\n    init_window(800, 450, \"window\");\n    println(\"open\");\n}\n".to_string(),
+        }],
+        output: Some("open\n".to_string()),
+    }];
     Docs {
         name: "ebe_api".to_string(),
         version: Some("0.0.0".to_string()),
         libraries: vec![
             DocLibrary { name: "core".to_string(), ..DocLibrary::default() },
-            library("raylib", "6.2.0", "raylib 6.2: windows, 2D and 3D drawing, input and audio.", &[]),
+            raylib_library,
             library("sdl3", "3.4.20", "SDL 3: windows, input, audio and 2D rendering.", &[]),
         ],
         packages: vec![core, fs, raylib, sys],
+        warnings: Vec::new(),
     }
 }
 
@@ -747,4 +770,41 @@ fn descriptions_from_several_systems_merge() {
     assert!(page(&md, "geo/shapes.md").contains("Only on macos-aarch64."));
     // one description merges into itself
     assert_eq!(merge(&[("a".to_string(), library())]), library());
+}
+
+#[test]
+fn use_declarations_say_what_their_names_stand_for() {
+    let code = "use raylib::{Color, draw::{self, text as label}, *};\npub use geo::Point;\nfn main() { let x = \"use a::b;\"; }\n";
+    assert_eq!(
+        crate::imported_names(code),
+        [
+            ("Color".to_string(), "raylib::Color".to_string()),
+            ("draw".to_string(), "raylib::draw".to_string()),
+            ("label".to_string(), "raylib::draw::text".to_string()),
+            ("Point".to_string(), "geo::Point".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_dependencys_examples_have_pages_under_its_package() {
+    let docs = website_fixture();
+    let pages = render(&docs);
+    let raylib = page(&pages, "raylib/index.html");
+    assert!(raylib.contains("<a href=\"../raylib/examples/window.html\">window</a>"), "{raylib}");
+    assert!(raylib.contains("<code class=\"command\">cd ../../vendor/raylib &amp;&amp; ebe run --example window</code>"), "{raylib}");
+    let window = page(&pages, "raylib/examples/window.html");
+    assert!(window.contains("<a href=\"../../raylib/struct.Color.html\">Color</a>"), "{window}");
+    assert!(window.contains("<a href=\"../../raylib/index.html#fn.init_window\">init_window</a>(<span class=\"nu\">800"), "{window}");
+    assert!(window.contains("src=\"../../search-index.js\""), "{window}");
+    assert!(window.contains("<p class=\"crumbs\"><a href=\"../index.html\">Package raylib</a></p>"), "{window}");
+    // a library whose files are all in sub-packages gets a page for its examples
+    let mut docs = website_fixture();
+    docs.libraries[2].examples = docs.libraries[1].examples.clone();
+    let pages = render(&docs);
+    assert!(page(&pages, "sdl3/index.html").contains("<h2 id=\"examples\">Examples</h2>"));
+    page(&pages, "sdl3/examples/window.html");
+    let (md, _) = render_markdown(&docs);
+    assert!(page(&md, "sdl3.md").contains("## Examples"));
+    assert!(show(&docs, "raylib::examples::window").unwrap().contains("## Output\n\n```text\nopen\n```"));
 }

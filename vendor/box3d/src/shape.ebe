@@ -181,26 +181,58 @@ impl Mesh {
         Ok(Mesh { data: Arc::new(MeshData { raw }) })
     }
 
-    /// The mesh of `indices.len() / 3` triangles whose corners are `indices` into
-    /// `vertices`, counterclockwise seen from the front.
-    pub fn new(vertices: [Vec3], indices: [i32]) -> Result<Mesh, String> {
-        if vertices.len() < 3 || indices.len() < 3 || indices.len() % 3 != 0 {
-            return Err("a mesh needs 3 vertices or more and 3 indices per triangle".to_string());
-        }
+    /// Box3D's mesh of `triangle_count` triangles, after the indices were checked.
+    fn build(vertices: *sys::b3Vec3, vertex_count: i32, indices: *i32, triangle_count: i32) -> Result<Mesh, String> {
         let def = sys::b3MeshDef {
-            vertices: vertices.ptr() as *sys::b3Vec3,
+            vertices,
             stride: 0,
-            indices: indices.ptr(),
+            indices,
             materialIndices: null::<u8>(),
             weldTolerance: 0.0,
-            vertexCount: vertices.len() as i32,
-            triangleCount: (indices.len() / 3) as i32,
+            vertexCount: vertex_count,
+            triangleCount: triangle_count,
             weldVertices: false,
             useMedianSplit: false,
             identifyEdges: true,
             clockWiseWinding: false,
         };
         Mesh::made(unchecked { sys::b3CreateMesh(&def as *sys::b3MeshDef, null::<i32>(), 0) })
+    }
+
+    /// The mesh of `indices.len() / 3` triangles whose corners are `indices` into
+    /// `vertices`, counterclockwise seen from the front. The edges between triangles are
+    /// found, so a body sliding across the mesh does not catch on them. Fails when an index
+    /// is outside `vertices`.
+    pub fn new(vertices: [Vec3], indices: [i32]) -> Result<Mesh, String> {
+        if vertices.len() < 3 || indices.len() < 3 || indices.len() % 3 != 0 {
+            return Err("a mesh needs 3 vertices or more and 3 indices per triangle".to_string());
+        }
+        for i in indices.iter() {
+            if *i < 0 || *i as usize >= vertices.len() {
+                return Err(format("mesh index {} is outside the {} vertices", *i, vertices.len()));
+            }
+        }
+        Mesh::build(vertices.ptr() as *sys::b3Vec3, vertices.len() as i32, indices.ptr(), (indices.len() / 3) as i32)
+    }
+
+    /// The mesh of plain buffers, as a renderer or a level file holds them: `positions` is
+    /// x, y, z of each vertex one after another, and every three of `indices` are a
+    /// triangle's corners, counterclockwise seen from the front. As [Mesh::new] otherwise.
+    pub fn from_buffers(positions: [f32], indices: [u32]) -> Result<Mesh, String> {
+        if positions.len() % 3 != 0 {
+            return Err(format("{} positions are not x, y, z of whole vertices", positions.len()));
+        }
+        let count = positions.len() / 3;
+        if count < 3 || indices.len() < 3 || indices.len() % 3 != 0 {
+            return Err("a mesh needs 3 vertices or more and 3 indices per triangle".to_string());
+        }
+        for i in indices.iter() {
+            if *i as usize >= count {
+                return Err(format("mesh index {} is outside the {} vertices", *i, count));
+            }
+        }
+        // three floats are a b3Vec3, and an index below the count is the same as an i32
+        Mesh::build(positions.ptr() as *sys::b3Vec3, count as i32, indices.ptr() as *i32, (indices.len() / 3) as i32)
     }
 
     /// A flat grid of `x_count` by `z_count` square cells of `cell_width`, centered on the
@@ -217,6 +249,11 @@ impl Mesh {
     /// How many triangles the mesh has.
     pub fn triangle_count(&self) -> i32 {
         unchecked { (*self.data.raw).triangleCount }
+    }
+
+    /// How many vertices the mesh has.
+    pub fn vertex_count(&self) -> i32 {
+        unchecked { (*self.data.raw).vertexCount }
     }
 
     /// The box around the mesh.
@@ -244,6 +281,18 @@ impl Drop for HeightFieldData {
 
 /// Terrain: heights on a grid in the x-z plane, for static bodies. A copy shares it; Box3D
 /// frees it when the last copy is dropped and no world uses it.
+///
+/// **Layout.** The grid has `count_x` points along x (columns) and `count_z` along z (rows).
+/// Heights are given row after row: the height of the point in column `ix` and row `iz` is
+/// `heights[iz * count_x + ix]`, and it stands at `(ix * cell_x, height * scale_y,
+/// iz * cell_z)` in the body's frame. So the first `count_x` heights are the row at z = 0,
+/// from x = 0 up, and the field covers x from 0 to `(count_x - 1) * cell_x` and z from 0 to
+/// `(count_z - 1) * cell_z` from its body's origin: place the body at the field's corner, or
+/// at `center - HeightField::bounds().center()` (with y kept) to center it. A grid kept as
+/// `heights[ix][iz]` (x-major, as parry's) must be transposed first.
+///
+/// Box3D keeps each height in 16 bits between the lowest and the highest, so a height
+/// comes back within `(highest - lowest) / 65535` of what was given.
 pub struct HeightField {
     data: Arc<HeightFieldData>,
 }
@@ -256,11 +305,15 @@ impl HeightField {
         Ok(HeightField { data: Arc::new(HeightFieldData { raw }) })
     }
 
-    /// The height field of `count_x` by `count_z` grid points, `heights` row after row along
-    /// x, scaled by `scale` (all positive).
+    /// The height field of `count_x` by `count_z` grid points, `heights` row after row (see
+    /// [HeightField]'s layout), with the points `scale.x` apart along x and `scale.z` along z,
+    /// and each height multiplied by `scale.y`. All of `scale` must be positive.
     pub fn new(heights: [f32], count_x: i32, count_z: i32, scale: Vec3) -> Result<HeightField, String> {
         if count_x < 2 || count_z < 2 || heights.len() != (count_x * count_z) as usize {
             return Err(format("a height field of {} by {} points needs {} heights, not {}", count_x, count_z, count_x * count_z, heights.len()));
+        }
+        if scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 {
+            return Err("a height field's scale must be positive".to_string());
         }
         let mut low = heights[0];
         let mut high = heights[0];
@@ -279,6 +332,48 @@ impl HeightField {
             clockwiseWinding: false,
         };
         HeightField::made(unchecked { sys::b3CreateHeightField(&def as *sys::b3HeightFieldDef) })
+    }
+
+    /// The height field of a square grid: `count_x` by `count_z` points `cell_size` apart,
+    /// `heights` row after row (`heights[iz * count_x + ix]`, see [HeightField]'s layout)
+    /// in length units, as they are.
+    pub fn from_grid(heights: [f32], count_x: i32, count_z: i32, cell_size: f32) -> Result<HeightField, String> {
+        HeightField::new(heights, count_x, count_z, Vec3::new(cell_size, 1.0, cell_size))
+    }
+
+    /// How many grid points it has along x: its columns.
+    pub fn count_x(&self) -> i32 {
+        unchecked { (*self.data.raw).columnCount }
+    }
+
+    /// How many grid points it has along z: its rows.
+    pub fn count_z(&self) -> i32 {
+        unchecked { (*self.data.raw).rowCount }
+    }
+
+    /// The distance between grid points along x and z, and what heights are multiplied by
+    /// (y).
+    pub fn scale(&self) -> Vec3 {
+        Vec3::from_c(unchecked { (*self.data.raw).scale })
+    }
+
+    /// The box around it in its body's frame: from the origin to the far corner.
+    pub fn bounds(&self) -> AABB {
+        AABB::from_c(unchecked { (*self.data.raw).aabb })
+    }
+
+    /// The height kept for the grid point in column `ix` and row `iz`, scaled; within
+    /// Box3D's 16-bit precision of what was given.
+    pub fn height(&self, ix: i32, iz: i32) -> f32 {
+        unchecked {
+            let raw = self.data.raw;
+            if ix < 0 || iz < 0 || ix >= (*raw).columnCount || iz >= (*raw).rowCount {
+                panic("height field point ({}, {}) is outside its {} by {} points", ix, iz, (*raw).columnCount, (*raw).rowCount);
+            }
+            let heights = (raw as *u8).add((*raw).heightsOffset as usize) as *u16;
+            let stored = heights.add((iz * (*raw).columnCount + ix) as usize).read();
+            ((*raw).minHeight + (*raw).heightScale * stored as f32) * (*raw).scale.y
+        }
     }
 
     /// A flat grid of `rows` by `columns`, scaled by `scale`, with holes in it when
@@ -303,12 +398,33 @@ pub struct CompoundDef {
     spheres: Vec<sys::b3CompoundSphereDef>,
     capsules: Vec<sys::b3CompoundCapsuleDef>,
     hulls: Vec<sys::b3CompoundHullDef>,
+    meshes: Vec<CompoundMesh>,
+}
+
+/// A mesh of a [CompoundDef], held until it is baked.
+struct CompoundMesh {
+    mesh: Mesh,
+    transform: Transform,
+    scale: Vec3,
+    /// One per material of the mesh, as Box3D wants.
+    materials: Vec<sys::b3SurfaceMaterial>,
 }
 
 impl CompoundDef {
     /// No parts yet.
     pub fn new() -> CompoundDef {
-        CompoundDef { spheres: Vec::new(), capsules: Vec::new(), hulls: Vec::new() }
+        CompoundDef { spheres: Vec::new(), capsules: Vec::new(), hulls: Vec::new(), meshes: Vec::new() }
+    }
+
+    /// Add a triangle mesh, placed by `transform` and scaled by `scale` (whose parts may be
+    /// negative, to mirror it), its triangles all of `material`. [Compound::new] copies it.
+    pub fn add_mesh(&mut self, mesh: &Mesh, transform: Transform, scale: Vec3, material: SurfaceMaterial) {
+        let count = unchecked { (*mesh.data.raw).materialCount }.max(1);
+        let mut materials = Vec::new();
+        for _ in 0..count {
+            materials.push(material.to_c());
+        }
+        self.meshes.push(CompoundMesh { mesh: mesh.clone(), transform, scale, materials });
     }
 
     /// Add a sphere.
@@ -340,8 +456,8 @@ impl Drop for CompoundData {
     }
 }
 
-/// Many spheres, capsules and hulls baked into one shape, for static bodies with many parts.
-/// A copy shares it.
+/// Many spheres, capsules, hulls and meshes baked into one shape, for static bodies with many
+/// parts. A copy shares it.
 pub struct Compound {
     data: Arc<CompoundData>,
 }
@@ -349,13 +465,23 @@ pub struct Compound {
 impl Compound {
     /// Bake the parts of `def`, which are copied.
     pub fn new(def: &CompoundDef) -> Result<Compound, String> {
+        let mut meshes: Vec<sys::b3CompoundMeshDef> = Vec::new();
+        for m in def.meshes.iter() {
+            meshes.push(sys::b3CompoundMeshDef {
+                meshData: m.mesh.data.raw,
+                transform: m.transform.to_c(),
+                scale: m.scale.to_c(),
+                materials: m.materials.as_ptr(),
+                materialCount: m.materials.len() as i32,
+            });
+        }
         let c = sys::b3CompoundDef {
             capsules: def.capsules.as_ptr(),
             capsuleCount: def.capsules.len() as i32,
             hulls: def.hulls.as_ptr(),
             hullCount: def.hulls.len() as i32,
-            meshes: null::<sys::b3CompoundMeshDef>(),
-            meshCount: 0,
+            meshes: meshes.as_ptr(),
+            meshCount: meshes.len() as i32,
             spheres: def.spheres.as_ptr(),
             sphereCount: def.spheres.len() as i32,
         };
@@ -487,14 +613,14 @@ impl Shape {
             return None;
         }
         Some(RayHit {
-                shape: self,
-                point: Vec3::from_c(out.point),
-                normal: Vec3::from_c(out.normal),
-                fraction: out.fraction,
-                triangle_index: out.triangleIndex,
-                child_index: out.childIndex,
-                user_material_id: 0,
-            })
+            shape: self,
+            point: Vec3::from_c(out.point),
+            normal: Vec3::from_c(out.normal),
+            fraction: out.fraction,
+            triangle_index: out.triangleIndex,
+            child_index: out.childIndex,
+            user_material_id: 0,
+        })
     }
 
     /// Make the shape this sphere. The body's mass is not updated.

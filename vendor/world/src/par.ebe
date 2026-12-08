@@ -1,0 +1,424 @@
+// Parallel queries: the rows of a query visited on the threads of a pool, each run of rows
+// with its own command buffer, merged in row order so that the outcome is the same whatever
+// the number of threads.
+
+use core::thread::Pool;
+
+/// What a row callback of a parallel query ([Query::par_for_each], [Schedule::add_par]) can
+/// do besides its row: read components it declared and resources, and queue changes and
+/// messages. The changes are made at the next [World::apply_deferred], in the order of
+/// the rows that asked for them.
+pub struct ParWorld {
+    world: *World,
+    commands: *Vec<send |&mut World| -> ()>,
+    reads: *Vec<u64>,
+    terms: *Terms,
+}
+
+impl ParWorld {
+    fn world(&self) -> &World {
+        unchecked { &*self.world }
+    }
+
+    fn may_read(&self, id: u64) -> bool {
+        let terms = unchecked { &*self.terms };
+        for term in terms.as_slice() {
+            if term.id == id && term.borrows() {
+                return !term.write;
+            }
+        }
+        unchecked { (&*self.reads).contains(&id) }
+    }
+
+    /// Read `entity`'s `T` during `visit`. `T` must be read (not written) by the query, or
+    /// declared with [SystemConfig::reads] (or `reads` of [Query::par_for_each_reading]).
+    pub fn with_component<T, R>(&self, entity: Entity, visit: |&T| -> R) -> Option<R> {
+        if !self.may_read(type_id::<T>()) {
+            panic("a parallel query reads `{}` without declaring it", type_name::<T>());
+        }
+        let world = self.world();
+        let column = world.column_of(type_id::<T>())?;
+        let table = world.table_at::<T>(column);
+        let slot = table.slot_of(entity);
+        if slot == ABSENT {
+            return None;
+        }
+        Some(visit(&table.values[slot as usize]))
+    }
+
+    /// A copy of `entity`'s `T`, under the same rule as [ParWorld::with_component].
+    pub fn component<T: Clone>(&self, entity: Entity) -> Option<T> {
+        self.with_component::<T, T>(entity, |value: &T| -> T { value.clone() })
+    }
+
+    /// Whether `entity` has a `T`.
+    pub fn has<T>(&self, entity: Entity) -> bool {
+        self.world().has::<T>(entity)
+    }
+
+    /// Whether `entity` is alive.
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        self.world().is_alive(entity)
+    }
+
+    /// The world's `T`, to read. Panics when there is none.
+    pub fn resource<T>(&self) -> &T {
+        match self.get_resource::<T>() {
+            Some(value) => value,
+            None => panic("the world has no `{}`", type_name::<T>()),
+        }
+    }
+
+    /// The world's `T`, to read, if it has one.
+    pub fn get_resource<T>(&self) -> Option<&T> {
+        let slot = self.world().slot::<T>()?;
+        slot.value.as_ref()
+    }
+
+    fn push(&mut self, change: send |&mut World| -> ()) {
+        unchecked {
+            (&mut *self.commands).push(change);
+        }
+    }
+
+    /// Run `change` at the next [World::apply_deferred].
+    pub fn defer_change(&mut self, change: send |&mut World| -> ()) {
+        self.push(change);
+    }
+
+    /// Give `entity` a component at the next [World::apply_deferred], if it is alive then.
+    pub fn defer_insert<T: Send>(&mut self, entity: Entity, value: T) {
+        let mut value = Some(value);
+        self.push(|w: &mut World| {
+            if let Some(value) = value.take() {
+                if w.is_alive(entity) {
+                    w.insert(entity, value);
+                }
+            }
+        });
+    }
+
+    /// Take `entity`'s `T` away at the next [World::apply_deferred].
+    pub fn defer_remove<T>(&mut self, entity: Entity) {
+        self.push(|w: &mut World| {
+            w.remove::<T>(entity);
+        });
+    }
+
+    /// Despawn `entity` at the next [World::apply_deferred].
+    pub fn defer_despawn(&mut self, entity: Entity) {
+        self.push(|w: &mut World| {
+            w.despawn(entity);
+        });
+    }
+
+    /// Send a message at the next [World::apply_deferred].
+    pub fn send<T: Send>(&mut self, message: T) {
+        let mut message = Some(message);
+        self.push(|w: &mut World| {
+            if let Some(message) = message.take() {
+                w.send(message);
+            }
+        });
+    }
+}
+
+/// One run of rows of a parallel query, with what it fetches through and what it queued.
+struct Chunk {
+    start: usize,
+    end: usize,
+    fetch: Fetch,
+    commands: Vec<send |&mut World| -> ()>,
+}
+
+/// The rows a chunk takes, at the least.
+const CHUNK_ROWS: usize = 256;
+
+/// A parallel run of one query over one world: planned on the calling thread, its chunks
+/// run on any thread, finished on the calling thread.
+struct ParRun<D> {
+    query: *Query<D>,
+    /// The row callback, a `sync |&mut ParWorld, Entity, D::Item| -> ()` (which a field
+    /// cannot name, since a struct does not bound `D`).
+    visit: *u8,
+    reads: *Vec<u64>,
+    world: *World,
+    plan: Option<Plan>,
+    /// The query's terms, which the rows' [ParWorld]s point to.
+    terms: Terms,
+    chunks: Vec<Chunk>,
+}
+
+// The chunks are handed out once each, and the plan is only read while they run.
+unchecked impl<D> Send for ParRun<D> {}
+unchecked impl<D> Sync for ParRun<D> {}
+
+impl<D: QueryData> ParRun<D> {
+    fn new() -> ParRun<D> {
+        ParRun { query: null(), visit: null(), reads: null(), world: null(), plan: None, terms: Terms::empty(), chunks: Vec::new() }
+    }
+
+    /// Plan the run and split its rows for `threads` threads; how many chunks there are.
+    fn prepare(&mut self, world: &mut World, threads: usize) -> usize {
+        let query = unchecked { &*self.query };
+        if !query.keep.is_empty() {
+            panic("a parallel query cannot use `matching`");
+        }
+        self.world = world as *World;
+        self.chunks.clear();
+        let mut plan = Plan::empty();
+        if query.unchanged(world) || !query.plan(world, false, &mut plan) {
+            self.plan = None;
+            return 0;
+        }
+        self.terms = query.terms();
+        query.begin(world, &mut plan);
+        let rows = plan.rows;
+        let want = if threads <= 1 { rows } else { rows / (threads * 4) + 1 };
+        let size = if want < CHUNK_ROWS { CHUNK_ROWS } else { want };
+        let mut start = 0usize;
+        while start < rows {
+            let end = if start + size > rows { rows } else { start + size };
+            self.chunks.push(Chunk {
+                start,
+                end,
+                fetch: Fetch { tables: plan.fetch.tables, ticks: plan.fetch.ticks },
+                commands: Vec::new(),
+            });
+            start = end;
+        }
+        self.plan = Some(plan);
+        self.chunks.len()
+    }
+
+    /// Visit the rows of chunk `c`. Several chunks may run at once.
+    fn run_chunk(&self, c: usize) {
+        let plan = match &self.plan {
+            Some(plan) => plan,
+            None => return,
+        };
+        // each chunk is handed out once, so this is the only access to it
+        let chunk = unchecked { &mut *(self.chunks.as_ptr().add(c) as *Chunk) };
+        let mut par = ParWorld {
+            world: self.world,
+            commands: &mut chunk.commands as *Vec<send |&mut World| -> ()>,
+            reads: self.reads,
+            terms: &self.terms as *Terms,
+        };
+        let visit = unchecked { &*(self.visit as *sync |&mut ParWorld, Entity, D::Item| -> ()) };
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        let mut row = chunk.start;
+        while row < chunk.end {
+            let entity = plan.lead.entity_at(row);
+            if plan.matches::<D>(row, entity, slots) {
+                let mut at = 0usize;
+                let mut data = D::fetch(&chunk.fetch, slots, &mut at);
+                visit(&mut par, entity, D::item(&mut data));
+            }
+            row += 1;
+        }
+    }
+
+    /// Give back the access, raise the change bounds, and queue the chunks' changes on the
+    /// world in row order.
+    fn finish(&mut self, world: &mut World) {
+        let query = unchecked { &*self.query };
+        if let Some(plan) = &mut self.plan {
+            for chunk in &self.chunks {
+                for i in 0..plan.terms {
+                    if chunk.fetch.ticks[i].wrote {
+                        plan.fetch.ticks[i].wrote = true;
+                    }
+                }
+            }
+            query.end(plan);
+        }
+        self.plan = None;
+        for chunk in self.chunks.iter_mut() {
+            let commands = core::replace(&mut chunk.commands, Vec::new());
+            for command in commands.into_iter() {
+                world.deferred.push(command);
+            }
+        }
+        self.chunks.clear();
+    }
+}
+
+/// A value on the heap whose type the holder does not name, with the function that drops
+/// it.
+struct Erased {
+    ptr: *u8,
+    drop: fn(*u8),
+}
+
+unchecked impl Send for Erased {}
+unchecked impl Sync for Erased {}
+
+impl Drop for Erased {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            (self.drop)(self.ptr);
+            self.ptr = null();
+        }
+    }
+}
+
+fn erase<T>(value: T) -> Erased {
+    let ptr = unchecked { core::alloc::<T>(1) };
+    unchecked {
+        ptr.write(value);
+    }
+    Erased { ptr: ptr as *u8, drop: drop_erased::<T> }
+}
+
+fn drop_erased<T>(ptr: *u8) {
+    let value = unchecked { (ptr as *T).read() };
+    unchecked {
+        core::dealloc(ptr as *T);
+    }
+    let _ = value;
+}
+
+/// A list of things that are safe to share while chunks run.
+struct Shared<T> {
+    ptr: *T,
+}
+
+unchecked impl<T> Send for Shared<T> {}
+unchecked impl<T> Sync for Shared<T> {}
+
+impl<D: QueryData> Query<D> {
+    /// Visit every matching entity on the threads of `pool` and this one. The callback
+    /// must be a `sync` closure: it can read what it captured, count in an `Atomic`, and
+    /// queue changes and messages through its [ParWorld], which are made at the next
+    /// [World::apply_deferred] in the order of the rows, whatever the number of threads.
+    /// The rows are split into chunks of at least 256. `matching` filters are not allowed.
+    ///
+    /// ```
+    /// use core::sync::Atomic;
+    /// use core::thread::Pool;
+    /// use world::{ParWorld, Query, Read, World, Write};
+    ///
+    /// struct Heat { t: f32 }
+    /// struct Cool { rate: f32 }
+    ///
+    /// let mut world = World::new();
+    /// for i in 0..1000 {
+    ///     world.spawn_with((Heat { t: i as f32 }, Cool { rate: 0.5 }));
+    /// }
+    /// let pool = Pool::new(4);
+    /// let hot: Atomic<usize> = Atomic::new(0);
+    /// let count = &hot;
+    /// Query::<(Write<Heat>, Read<Cool>)>::new().par_for_each(&mut world, &pool, |_par, _e, row| {
+    ///     let (heat, cool) = row;
+    ///     heat.t *= cool.rate;
+    ///     if heat.t > 400.0 {
+    ///         count.fetch_add(1);
+    ///     }
+    /// });
+    /// assert(hot.load() == 199);
+    /// ```
+    pub fn par_for_each(&self, world: &mut World, pool: &Pool, visit: sync |&mut ParWorld, Entity, D::Item| -> ()) {
+        let reads: Vec<u64> = Vec::new();
+        self.par_for_each_reading(world, pool, reads.as_slice(), visit);
+    }
+
+    /// [Query::par_for_each] where the callback may also read the component types numbered
+    /// in `reads` (`type_id::<T>()`) through its [ParWorld]. They must not be written by the
+    /// query.
+    pub fn par_for_each_reading(&self, world: &mut World, pool: &Pool, reads: [u64], visit: sync |&mut ParWorld, Entity, D::Item| -> ()) {
+        world.check_structural();
+        let mut allowed: Vec<u64> = Vec::new();
+        let terms = self.terms();
+        for id in reads {
+            for term in terms.as_slice() {
+                if term.id == id && term.write {
+                    panic("a parallel query cannot read `{}`, which it writes", term.name);
+                }
+            }
+            allowed.push(id);
+        }
+        let mut run = ParRun::<D>::new();
+        run.query = self as *Query<D>;
+        run.visit = &visit as *sync |&mut ParWorld, Entity, D::Item| -> () as *u8;
+        run.reads = &allowed as *Vec<u64>;
+        let chunks = run.prepare(world, pool.threads() + 1);
+        if chunks > 1 {
+            let mut numbers: Vec<usize> = Vec::with_capacity(chunks);
+            for c in 0..chunks {
+                numbers.push(c);
+            }
+            let shared = Shared { ptr: &run as *ParRun<D> };
+            let job = &shared;
+            pool.for_each(numbers.as_slice(), |c: &usize| {
+                unchecked {
+                    (&*job.ptr).run_chunk(*c);
+                }
+            });
+        } else if chunks == 1 {
+            run.run_chunk(0);
+        }
+        run.finish(world);
+    }
+}
+
+/// A system of a schedule that runs a query in parallel ([Schedule::add_par]).
+trait ParSystem: Send + Sync {
+    /// Add what the system touches.
+    fn describe(&self, access: &mut SystemAccess);
+    /// Let the rows read the component type numbered `id` as well.
+    fn allow_read(&mut self, id: u64, name: str);
+    /// Plan a run; how many chunks it has.
+    fn prepare(&mut self, world: &mut World, threads: usize) -> usize;
+    /// Run chunk `c`, on any thread.
+    fn run_chunk(&self, c: usize);
+    /// Finish the run, on the calling thread.
+    fn finish(&mut self, world: &mut World);
+}
+
+/// A query and the callback a parallel system runs for each of its rows.
+struct QuerySystem<D> {
+    query: Query<D>,
+    /// The row callback, as [ParRun::visit].
+    visit: Erased,
+    reads: Vec<u64>,
+    run: ParRun<D>,
+}
+
+unchecked impl<D> Send for QuerySystem<D> {}
+unchecked impl<D> Sync for QuerySystem<D> {}
+
+impl<D: QueryData> ParSystem for QuerySystem<D> {
+    fn describe(&self, access: &mut SystemAccess) {
+        let terms = self.query.terms();
+        access.add_terms(terms.as_slice());
+    }
+
+    fn allow_read(&mut self, id: u64, name: str) {
+        let terms = self.query.terms();
+        for term in terms.as_slice() {
+            if term.id == id && term.write {
+                panic("a parallel system cannot read `{}`, which its query writes", name);
+            }
+        }
+        if !self.reads.contains(&id) {
+            self.reads.push(id);
+        }
+    }
+
+    fn prepare(&mut self, world: &mut World, threads: usize) -> usize {
+        self.run.query = &self.query as *Query<D>;
+        self.run.visit = self.visit.ptr;
+        self.run.reads = &self.reads as *Vec<u64>;
+        self.run.prepare(world, threads)
+    }
+
+    fn run_chunk(&self, c: usize) {
+        self.run.run_chunk(c);
+    }
+
+    fn finish(&mut self, world: &mut World) {
+        self.run.finish(world);
+    }
+}

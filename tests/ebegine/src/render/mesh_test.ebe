@@ -1,0 +1,223 @@
+// Meshes: what a builder collects, how its vertices are packed, and what the GPU gets.
+
+use core::math3d::{Aabb3, Mat4, Vec2, Vec3};
+use ebegine::gpu::Gpu;
+use ebegine::render;
+use ebegine::render::{DynamicMesh, MeshBuilder};
+use gfx_core::{Color, Rect};
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.0001
+}
+
+/// A word of packed vertices as the float it is.
+fn word(words: [u32], i: usize) -> f32 {
+    f32::from_bits(words[i])
+}
+
+fn near3(a: Vec3, b: Vec3) -> bool {
+    near(a.x, b.x) && near(a.y, b.y) && near(a.z, b.z)
+}
+
+#[test]
+fn a_cuboid_has_six_faces_of_their_own_vertices() {
+    let mut builder = MeshBuilder::new();
+    assert(builder.is_empty());
+    builder.cuboid(Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 4.0, 6.0));
+    assert_eq((builder.vertex_count(), builder.triangle_count()), (24, 12));
+    let bounds = builder.bounds().unwrap();
+    assert(near3(bounds.center(), Vec3::new(1.0, 0.0, 0.0)));
+    assert(near3(bounds.size(), Vec3::new(2.0, 4.0, 6.0)));
+    // every triangle faces the way its normals point
+    let mut t = 0;
+    while t < builder.indices.len() {
+        let (a, b, c) = (builder.indices[t] as usize, builder.indices[t + 1] as usize, builder.indices[t + 2] as usize);
+        let face = (builder.positions[b] - builder.positions[a]).cross(builder.positions[c] - builder.positions[a]);
+        assert(face.dot(builder.normals[a]) > 0.0);
+        t += 3;
+    }
+    builder.clear();
+    assert_eq((builder.vertex_count(), builder.triangle_count()), (0, 0));
+    assert(builder.bounds().is_none());
+}
+
+#[test]
+fn spheres_planes_and_cylinders_are_closed_shapes_of_the_size_asked() {
+    let mut ball = MeshBuilder::new();
+    ball.sphere(Vec3::ZERO, 2.0, 8, 12);
+    assert_eq((ball.vertex_count(), ball.triangle_count()), (9 * 13, 8 * 12 * 2));
+    assert(near3(ball.bounds().unwrap().size(), Vec3::new(4.0, 4.0, 4.0)));
+    for i in 0..ball.vertex_count() {
+        assert(near(ball.positions[i].length(), 2.0));
+        assert(near(ball.normals[i].length(), 1.0));
+    }
+
+    let mut floor = MeshBuilder::new();
+    floor.plane(Vec3::new(0.0, 1.0, 0.0), Vec2::new(4.0, 2.0));
+    assert_eq((floor.vertex_count(), floor.triangle_count()), (4, 2));
+    let face = (floor.positions[1] - floor.positions[0]).cross(floor.positions[2] - floor.positions[0]);
+    assert(face.y > 0.0);
+
+    let mut pole = MeshBuilder::new();
+    pole.cylinder(Vec3::ZERO, Vec3::new(0.0, 3.0, 0.0), 0.5, 8);
+    // the side, and a fan at each end
+    assert_eq(pole.triangle_count(), 8 * 2 + 8 * 2);
+    let bounds = pole.bounds().unwrap();
+    assert(near(bounds.size().y, 3.0) && near(bounds.size().x, 1.0));
+    let mut t = 0;
+    while t < pole.indices.len() {
+        let (a, b, c) = (pole.indices[t] as usize, pole.indices[t + 1] as usize, pole.indices[t + 2] as usize);
+        let face = (pole.positions[b] - pole.positions[a]).cross(pole.positions[c] - pole.positions[a]);
+        assert(face.dot(pole.normals[a]) > 0.0);
+        t += 3;
+    }
+}
+
+#[test]
+fn a_grid_takes_its_heights_and_normals_from_a_function() {
+    let mut flat = MeshBuilder::new();
+    flat.grid(Vec2::new(4.0, 4.0), 4, 2, |_x: f32, _z: f32| -> f32 { 1.5 });
+    assert_eq((flat.vertex_count(), flat.triangle_count()), (15, 16));
+    for i in 0..flat.vertex_count() {
+        assert(near(flat.positions[i].y, 1.5));
+        assert(near3(flat.normals[i], Vec3::Y));
+    }
+    let mut slope = MeshBuilder::new();
+    slope.grid(Vec2::new(2.0, 2.0), 2, 2, |x: f32, _z: f32| -> f32 { x });
+    // a slope that rises with x leans back against it
+    assert(slope.normals[4].x < -0.5 && slope.normals[4].y > 0.5);
+}
+
+#[test]
+fn a_vertex_is_packed_as_fifteen_words() {
+    let mut builder = MeshBuilder::new();
+    let a = builder.vertex_colored(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 1.0, 0.0), Vec2::new(0.25, 0.75), Color::rgba(10, 20, 30, 40));
+    let b = builder.vertex(Vec3::ZERO, Vec3::Y, Vec2::new(0.5, 0.5));
+    let c = builder.vertex(Vec3::X, Vec3::Y, Vec2::ZERO);
+    builder.triangle(a, b, c);
+    assert_eq(render::VERTEX_SIZE as usize, render::VERTEX_WORDS * 4);
+    let words = builder.packed_vertices();
+    assert_eq(words.len(), 3 * render::VERTEX_WORDS);
+    assert_eq((word(words.as_slice(), 0), word(words.as_slice(), 1), word(words.as_slice(), 2)), (1.0, 2.0, 3.0));
+    assert_eq((word(words.as_slice(), 3), word(words.as_slice(), 4), word(words.as_slice(), 5)), (0.0, 1.0, 0.0));
+    assert_eq((word(words.as_slice(), 6), word(words.as_slice(), 7)), (0.25, 0.75));
+    // red in the lowest byte: what the GPU reads first
+    assert_eq(words[8], 10 | (20 << 8) | (30 << 16) | (40 << 24));
+    assert_eq(render::color_word(Color::white()), 0xffffffff);
+    // no tangent given: along x; no second texture coordinates: the first
+    assert_eq((word(words.as_slice(), 9), word(words.as_slice(), 10), word(words.as_slice(), 11), word(words.as_slice(), 12)), (1.0, 0.0, 0.0, 1.0));
+    assert_eq((word(words.as_slice(), 13), word(words.as_slice(), 14)), (0.25, 0.75));
+    // the second vertex is white
+    assert_eq(words[15 + 8], 0xffffffff);
+
+    builder.set_uv1(c, Vec2::new(9.0, 8.0));
+    let words = builder.packed_vertices();
+    assert_eq((word(words.as_slice(), 30 + 13), word(words.as_slice(), 30 + 14)), (9.0, 8.0));
+    // the ones before it kept their first
+    assert_eq((word(words.as_slice(), 15 + 13), word(words.as_slice(), 15 + 14)), (0.5, 0.5));
+}
+
+#[test]
+fn tangents_follow_the_texture_coordinates() {
+    let h = 1.0;
+    let mut builder = MeshBuilder::new();
+    builder.quad_of([Vec3::new(-h, h, 0.0), Vec3::new(-h, -h, 0.0), Vec3::new(h, -h, 0.0), Vec3::new(h, h, 0.0)], Rect::new(0.0, 0.0, 1.0, 1.0), Color::white());
+    assert(near3(builder.normals[0], Vec3::Z));
+    builder.compute_tangents();
+    assert_eq(builder.tangents.len(), 4);
+    for i in 0..4 {
+        // u grows to the right
+        assert(near3(Vec3::new(builder.tangents[i].x, builder.tangents[i].y, builder.tangents[i].z), Vec3::X));
+        assert(near(builder.tangents[i].w.abs(), 1.0));
+    }
+    // asked for but not worked out: build does it, and the builder is left as it was
+    let mut lazy = MeshBuilder::new();
+    lazy.quad_of([Vec3::new(-h, 0.0, -h), Vec3::new(-h, 0.0, h), Vec3::new(h, 0.0, h), Vec3::new(h, 0.0, -h)], Rect::new(0.0, 0.0, 1.0, 1.0), Color::white());
+    lazy.use_tangents = true;
+    let words = lazy.packed_vertices();
+    assert_eq(lazy.tangents.len(), 0);
+    assert(near(f32::from_bits(words[9]), 1.0) && near(f32::from_bits(words[11]), 0.0));
+}
+
+#[test]
+fn normals_are_the_average_of_the_faces_around() {
+    let mut builder = MeshBuilder::new();
+    let a = builder.vertex(Vec3::new(0.0, 0.0, 0.0), Vec3::ZERO, Vec2::ZERO);
+    let b = builder.vertex(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO, Vec2::ZERO);
+    let c = builder.vertex(Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO, Vec2::ZERO);
+    builder.triangle(a, b, c);
+    builder.compute_normals();
+    for i in 0..3 {
+        assert(near3(builder.normals[i], Vec3::Z));
+    }
+}
+
+#[test]
+fn a_builder_takes_another_placed_by_a_matrix() {
+    let mut one = MeshBuilder::new();
+    one.cuboid(Vec3::ZERO, Vec3::ONE);
+    let mut other = MeshBuilder::new();
+    other.plane(Vec3::ZERO, Vec2::new(1.0, 1.0));
+    other.set_uv1(0, Vec2::new(7.0, 7.0));
+    one.append(&other, Mat4::from_translation(Vec3::new(0.0, 10.0, 0.0)));
+    assert_eq((one.vertex_count(), one.triangle_count()), (28, 14));
+    assert(near(one.positions[24].y, 10.0));
+    assert(near3(one.normals[24], Vec3::Y));
+    // the triangles of the other point at its vertices where they now are
+    assert_eq(one.indices[36], 24);
+    // one of the two had second texture coordinates, so all vertices have
+    assert_eq(one.uvs1.len(), 28);
+    assert_eq(one.uvs1[24], Vec2::new(7.0, 7.0));
+    assert_eq(one.uvs1[0], one.uvs[0]);
+    assert(near(one.bounds().unwrap().size().y, 10.5));
+}
+
+#[test]
+fn a_mesh_on_the_gpu_knows_its_counts_and_its_box() {
+    let gpu = Gpu::headless().unwrap();
+    let mut builder = MeshBuilder::new();
+    builder.cuboid(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0));
+    let mesh = builder.build(&gpu, "box");
+    assert_eq((mesh.vertex_count(), mesh.triangle_count(), mesh.index_count()), (24, 12, 36));
+    assert(near3(mesh.bounds().size(), Vec3::new(2.0, 2.0, 2.0)));
+    assert_eq(mesh.vertex_buffer().size(), 24 * render::VERTEX_SIZE as u64);
+    assert_eq(mesh.index_buffer().size(), 36 * 4);
+    // a copy is the same mesh; another build is another
+    let copy = mesh.clone();
+    assert_eq(copy.id(), mesh.id());
+    let again = builder.build(&gpu, "box");
+    assert(again.id() != mesh.id());
+    let wide = mesh.with_bounds(Aabb3::new(Vec3::new(-9.0, -9.0, -9.0), Vec3::new(9.0, 9.0, 9.0)));
+    assert(near(wide.bounds().size().x, 18.0));
+    assert_eq(wide.index_count(), 36);
+    // nothing at all is a mesh too, that draws nothing
+    let nothing = MeshBuilder::new().build(&gpu, "nothing");
+    assert_eq((nothing.vertex_count(), nothing.triangle_count()), (0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_dynamic_mesh_takes_new_shapes_and_grows() {
+    let gpu = Gpu::headless().unwrap();
+    let mut ribbon = DynamicMesh::new(&gpu, "ribbon", 8, 4);
+    assert_eq((ribbon.triangle_count(), ribbon.capacity()), (0, 8));
+    let id = ribbon.mesh().id();
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, Vec2::new(2.0, 2.0));
+    ribbon.update(&gpu, &builder);
+    assert_eq((ribbon.triangle_count(), ribbon.mesh().vertex_count()), (2, 4));
+    assert(near(ribbon.mesh().bounds().size().x, 2.0));
+    // a copy made now keeps drawing two triangles
+    let before = ribbon.mesh().clone();
+    builder.cuboid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0));
+    ribbon.update(&gpu, &builder);
+    assert_eq((ribbon.triangle_count(), ribbon.mesh().vertex_count()), (14, 28));
+    assert(ribbon.capacity() >= 28);
+    assert_eq(before.triangle_count(), 2);
+    // it is still the same mesh
+    assert_eq(ribbon.mesh().id(), id);
+    builder.clear();
+    ribbon.update(&gpu, &builder);
+    assert_eq(ribbon.triangle_count(), 0);
+    assert_eq(gpu.error_count(), 0);
+}

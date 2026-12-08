@@ -1,0 +1,245 @@
+// Templates in bevy_hui's markup: read, their values understood as bevy_hui reads them,
+// built into a tree with properties, components and slots, and rebuilt when a property
+// changes.
+
+use ebegine::gpu::Gpu;
+use ebegine::input::Input;
+use ebegine::layout::Val;
+use ebegine::ui::{Event, Template, Templates, Tree, parse_color, parse_edges, parse_seconds, parse_val, parse_vec2};
+use gfx_core::{Color, Rect};
+use sdl3::Event as Sdl;
+
+const CARD: str = "
+<template>
+    <!-- a card: a title and what is put in it -->
+    <property name=\"title\">Untitled</property>
+    <property name=\"press_fn\">card_unbound</property>
+    <node width=\"100px\" padding=\"10px 4px\" flex_direction=\"column\" tag:role=\"card\">
+        <button id=\"face\" width=\"100%\" height=\"20px\" on_press=\"{press_fn}\">
+            <text font_size=\"12\" font_color=\"#FFFFFF\"
+                >{title}</text
+            >
+        </button>
+        <slot />
+    </node>
+</template>
+";
+
+#[test]
+fn templates_read_with_properties_comments_and_prefixes() {
+    let t = Template::parse(CARD).unwrap();
+    assert_eq(t.property("title"), Some("Untitled"));
+    assert_eq(t.roots.len(), 1);
+    let root = &t.elements[t.roots[0]];
+    assert_eq(root.tag.as_str(), "node");
+    assert_eq(root.attr("padding"), Some("10px 4px"));
+    assert_eq(root.attrs[3].prefix.as_str(), "tag");
+    assert_eq(root.attrs[3].key.as_str(), "role");
+    assert_eq(root.children.len(), 2);
+    let button = &t.elements[root.children[0]];
+    assert_eq(button.line, 7);
+    let text = &t.elements[button.children[0]];
+    assert_eq(text.text.as_str(), "{title}");
+    assert_eq(t.elements[root.children[1]].tag.as_str(), "slot");
+    let entities = Template::parse("<template><text>a &amp; b &lt;c&gt; &#65;</text></template>").unwrap();
+    assert_eq(entities.elements[0].text.as_str(), "a & b <c> A");
+}
+
+#[test]
+fn mistakes_are_told_with_their_line() {
+    match Template::parse("<template>\n<node>\n<text>x</node>\n</template>") {
+        Ok(_) => assert(false, "a wrong closing tag"),
+        Err(e) => {
+            assert_eq(e.line, 3);
+            assert(e.message.as_str().contains("text"));
+        }
+    }
+    match Template::parse("<template>\n<node width=\"10px>\n</template>") {
+        Ok(_) => assert(false, "an open quote"),
+        Err(_) => {}
+    }
+    match Template::parse("<node/>") {
+        Ok(_) => assert(false, "no template"),
+        Err(e) => assert_eq(e.line, 1),
+    }
+}
+
+#[test]
+fn values_read_as_bevy_hui_reads_them() {
+    assert(parse_color("#FF8000").unwrap() == Color::rgb(255, 128, 0));
+    assert(parse_color("#4CC94CCC").unwrap() == Color::rgba(76, 201, 76, 204));
+    assert(parse_color("#F80").unwrap() == Color::rgb(255, 136, 0));
+    assert(parse_color("#F808").unwrap() == Color::rgba(255, 136, 0, 136));
+    // linear light
+    let linear = parse_color("rgba(1, 0.2140, 0, 0.5)").unwrap();
+    assert(linear.r == 255 && linear.g >= 127 && linear.g <= 128 && linear.b == 0 && linear.a >= 127 && linear.a <= 128);
+    assert(parse_color("blue-ish").is_none());
+    assert(parse_val("12px").unwrap() == Val::Px(12.0));
+    assert(parse_val("6%").unwrap() == Val::Percent(6.0));
+    assert(parse_val("0").unwrap() == Val::Px(0.0));
+    assert(parse_val("auto").unwrap() == Val::Auto);
+    assert(parse_val("2rem").unwrap() == Val::Px(32.0));
+    assert(parse_val("5vmin").unwrap() == Val::VMin(5.0));
+    // two lengths: horizontal, then vertical
+    let e = parse_edges("10px 4px").unwrap();
+    assert(e.left == Val::Px(10.0) && e.right == Val::Px(10.0) && e.top == Val::Px(4.0));
+    let four = parse_edges("1px 2px 3px 4px").unwrap();
+    assert(four.top == Val::Px(1.0) && four.right == Val::Px(2.0) && four.bottom == Val::Px(3.0) && four.left == Val::Px(4.0));
+    assert(parse_edges("1px nope").is_none());
+    assert(near(parse_seconds("0.16s").unwrap(), 0.16));
+    assert(near(parse_seconds("250ms").unwrap(), 0.25));
+    let v = parse_vec2("(0,2)").unwrap();
+    assert(near(v.x, 0.0) && near(v.y, 2.0));
+}
+
+const SCREEN: str = "
+<template>
+    <property name=\"who\">Mira</property>
+    <property name=\"shown\">flex</property>
+    <node width=\"100%\" height=\"100%\" padding=\"20px\" column_gap=\"10px\" display=\"{shown}\">
+        <card title=\"Hello {who}\" press_fn=\"greet\" margin=\"0 5px\" on_spawn=\"count_card, light\">
+            <text id=\"inside\" font_size=\"10\">put in</text>
+        </card>
+        <card />
+    </node>
+</template>
+";
+
+fn stage_with_card() -> (Stage, Templates) {
+    let mut templates = Templates::new();
+    templates.add_text("card", CARD).unwrap();
+    (Stage::new(), templates)
+}
+
+#[test]
+fn components_take_properties_styles_and_children() {
+    let (mut s, templates) = stage_with_card();
+    let screen = Template::parse(SCREEN).unwrap();
+    let root = s.tree.screen();
+    let built = templates.build(&mut s.tree, root, &screen, [].as_slice()).unwrap();
+    s.idle();
+    assert_eq(built.roots.len(), 1);
+    let faces = built.ids("face");
+    assert_eq(faces.len(), 2);
+    // the property is put in from the screen's own
+    let first_text = s.tree.layout.children(faces[0])[0];
+    assert_eq(s.tree.text(first_text), "Hello Mira");
+    let second_text = s.tree.layout.children(faces[1])[0];
+    assert_eq(s.tree.text(second_text), "Untitled");
+    // the card's top node: padding 10 across and 4 down, the margin from its tag, at 20 + 0
+    let cards = built.tagged("role");
+    assert_eq(cards.len(), 2);
+    assert_eq(cards[0].1.as_str(), "card");
+    let card = s.tree.rect(cards[0].0);
+    assert(near(card.x, 20.0) && near(card.y, 25.0) && near(card.width, 100.0));
+    let face = s.tree.rect(faces[0]);
+    assert(near(face.x, 30.0) && near(face.y, 29.0) && near(face.width, 80.0));
+    // the second card sits 10 (the gap) after the first
+    assert(near(s.tree.rect(cards[1].0).x, 130.0));
+    // the children of the tag went where the slot is, under the card
+    let inside = built.id("inside").unwrap();
+    assert(s.tree.layout.parent(inside) == Some(cards[0].0));
+    assert_eq(s.tree.text(inside), "put in");
+    // the spawn actions of the tag are the card's top node's
+    let spawned = built.spawned();
+    assert_eq(spawned.len(), 2);
+    assert(spawned[0].0 == cards[0].0);
+    assert_eq(spawned[1].1.as_str(), "light");
+}
+
+#[test]
+fn clicks_call_the_functions_actions_name() {
+    let (mut s, templates) = stage_with_card();
+    let screen = Template::parse(SCREEN).unwrap();
+    let root = s.tree.screen();
+    let built = templates.build(&mut s.tree, root, &screen, [].as_slice()).unwrap();
+    s.idle();
+    let faces = built.ids("face");
+    let r = s.tree.rect(faces[1]);
+    let events = s.click(r.x + 5.0, r.y + 5.0);
+    let calls = built.actions(events.as_slice());
+    assert_eq(calls.len(), 1);
+    assert(calls[0].0 == faces[1]);
+    assert_eq(calls[0].1.as_str(), "card_unbound");
+    let first = s.tree.rect(faces[0]);
+    let more = built.actions(s.click(first.x + 5.0, first.y + 5.0).as_slice());
+    assert_eq(more[0].1.as_str(), "greet");
+    assert(Tree::happened(events.as_slice(), faces[1], Event::Clicked));
+}
+
+#[test]
+fn changed_properties_rebuild_what_uses_them() {
+    let (mut s, templates) = stage_with_card();
+    let screen = Template::parse(SCREEN).unwrap();
+    let root = s.tree.screen();
+    let mut built = templates.build(&mut s.tree, root, &screen, [("who", "Ola")].as_slice()).unwrap();
+    s.idle();
+    let faces = built.ids("face");
+    let text = s.tree.layout.children(faces[0])[0];
+    assert_eq(s.tree.text(text), "Hello Ola");
+    built.set(&mut s.tree, "who", "Zed");
+    assert_eq(s.tree.text(text), "Hello Zed");
+    assert_eq(built.get("who"), Some("Zed"));
+    // a component's own property, set on its top node
+    let cards = built.tagged("role");
+    assert(built.set_on(&mut s.tree, cards[1].0, "title", "Second"));
+    assert_eq(s.tree.text(s.tree.layout.children(faces[1])[0]), "Second");
+    // a style from a property
+    built.set(&mut s.tree, "shown", "none");
+    s.idle();
+    assert(near(s.tree.rect(faces[0]).width, 0.0));
+}
+
+#[test]
+fn unknown_elements_are_mistakes() {
+    let templates = Templates::new();
+    let mut s = Stage::new();
+    let t = Template::parse("<template>\n<node>\n<missing/></node></template>").unwrap();
+    let root = s.tree.screen();
+    match templates.build(&mut s.tree, root, &t, [].as_slice()) {
+        Ok(_) => assert(false, "no such template"),
+        Err(e) => {
+            assert_eq(e.line, 3);
+            assert(e.message.as_str().contains("missing"));
+        }
+    }
+}
+
+const LOOKS: str = "
+<template>
+    <node width=\"100%\" height=\"100%\" padding=\"8px\">
+        <button width=\"32px\" height=\"32px\" background=\"#0000FF\" hover:background=\"#00FF00\"
+                border=\"2px\" border_color=\"#FF0000\" delay=\"0.05s\" ease=\"cubic_out\" />
+    </node>
+</template>
+";
+
+#[test]
+fn backgrounds_borders_and_hovered_looks_are_drawn() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut tree = Tree::for_ui(&ui);
+    let templates = Templates::new();
+    let t = Template::parse(LOOKS).unwrap();
+    let root = tree.screen();
+    let built = templates.build(&mut tree, root, &t, [].as_slice()).unwrap();
+    assert_eq(built.nodes().len(), 2);
+    let mut input = Input::new();
+    input.begin_frame(64, 64, 1.0);
+    tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(texels.as_slice(), 24, 24), (0, 0, 255)), "the background");
+    assert(ui_close(ui_at(texels.as_slice(), 9, 24), (255, 0, 0)), "the border");
+    for _ in 0..10 {
+        input.begin_frame(64, 64, 1.0);
+        input.feed(&Sdl::MouseMotion { x: 24.0, y: 24.0, xrel: 0.0, yrel: 0.0, buttons: 0, window_id: 1 });
+        tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    }
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let hovered = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(hovered.as_slice(), 24, 24), (0, 255, 0)), "the hovered background");
+    assert_eq(gpu.error_count(), 0);
+}

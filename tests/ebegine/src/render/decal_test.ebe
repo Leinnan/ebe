@@ -1,0 +1,181 @@
+// Decals: a picture laid down a box onto the surfaces in it that face up it, coloured and
+// bending their light before they are lit; in a pass of its own after a prepass on the
+// High tier, and as a flat picture across the middle of the box elsewhere.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Format, SamplerDesc, Texture, Tier};
+use ebegine::render::{Camera, Decal, DecalDesc, DrawList, FrameGraph, Lighting, Material, MaterialDesc, Mesh, MeshBuilder, Pbr, SceneSettings, Sun, View, ViewId, Viewport};
+use gfx_core::Color;
+
+// a texture of 16 by 16 of one texel
+fn laid_texture(stage: &Stage, label: str, texel: [u8; 4]) -> Texture {
+    let mut texels: Vec<u8> = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..256 {
+        texels.extend_from_slice(texel.as_slice());
+    }
+    stage.gpu.texture_from_rgba(label, 16, 16, texels.as_slice(), false, false)
+}
+
+fn laid_plane(stage: &Stage, size: Vec2) -> Mesh {
+    let mut builder = MeshBuilder::new();
+    builder.plane(Vec3::ZERO, size);
+    builder.compute_tangents();
+    builder.build(&stage.gpu, "plane")
+}
+
+fn laid_chalk(stage: &Stage) -> Material {
+    let chalk = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    stage.renderer.material(&stage.gpu, &MaterialDesc::new(stage.renderer.pbr()).with_params(gpu::bytes_of(chalk.params().as_slice())))
+}
+
+fn laid_decal(stage: &Stage, desc: DecalDesc, color: [u8; 4], normal: Option<[u8; 4]>) -> Decal {
+    let picture = laid_texture(stage, "picture", color);
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    match normal {
+        Some(texel) => {
+            let bumps = laid_texture(stage, "bumps", texel);
+            stage.renderer.decal(&stage.gpu, &desc, picture.view(), Some(bumps.view()), &sampler)
+        }
+        None => stage.renderer.decal(&stage.gpu, &desc, picture.view(), None, &sampler),
+    }
+}
+
+// the frame `view` sees of `list`, after a prepass or not
+fn laid_frame(stage: &mut Stage, view: &View, list: &DrawList, lighting: &Lighting, prepass: bool) -> Vec<u8> {
+    let mut graph = FrameGraph::new();
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, shadows: false, prepass, ..SceneSettings::new().with_format(Format::Rgba8) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, view, lighting, list, &settings);
+    stage.gpu.submit(encoder);
+    stage.gpu.read_texture(&scene.color, 0, 0).unwrap()
+}
+
+// the texel of a frame of 64 by 64 that `view` sees `point` at
+fn laid_pixel(view: &View, point: Vec3) -> (usize, usize) {
+    let clip = view.clip_from_world * Vec4::new(point.x, point.y, point.z, 1.0);
+    let (x, y) = (clip.x / clip.w, clip.y / clip.w);
+    (((x * 0.5 + 0.5) * 64.0) as usize, ((0.5 - y * 0.5) * 64.0) as usize)
+}
+
+fn laid_view() -> View {
+    Camera::perspective(0.9).looking_at(Vec3::new(0.0, 1.5, 2.0), Vec3::new(0.0, 0.2, 0.0), Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+fn laid_seen(texels: [u8], view: &View, point: Vec3) -> (u8, u8, u8) {
+    let (x, y) = laid_pixel(view, point);
+    at(texels, x, y)
+}
+
+#[test]
+fn a_decal_colours_what_is_in_its_box_and_faces_up_it() {
+    let mut stage = stage(Format::Rgba8);
+    let plane = laid_plane(&stage, Vec2::new(4.0, 4.0));
+    let wall = laid_plane(&stage, Vec2::new(4.0, 2.0));
+    let chalk = laid_chalk(&stage);
+    let red = laid_decal(&stage, DecalDesc::new(Color::white()), [255u8, 0, 0, 255], None);
+    let view = laid_view();
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(1.0, 1.0, 1.0);
+    let mut list = DrawList::new();
+    list.draw(&plane, &chalk, Mat4::IDENTITY);
+    // a wall standing at the back of the box, facing the camera
+    list.draw(&wall, &chalk, Mat4::from_translation(Vec3::new(0.0, 1.0, -0.4)) * Mat4::from_rotation_x(1.5707964));
+    // a box a unit across and high, its middle on the floor
+    list.decal(&red, Mat4::from_scale(Vec3::new(1.0, 1.0, 1.0)));
+    assert_eq(list.decal_count(), 1);
+    for prepass in [true, false] {
+        let texels = laid_frame(&mut stage, &view, &list, &lighting, prepass);
+        let middle = laid_seen(texels.as_slice(), &view, Vec3::ZERO);
+        let outside = laid_seen(texels.as_slice(), &view, Vec3::new(1.2, 0.0, 0.0));
+        let on_wall = laid_seen(texels.as_slice(), &view, Vec3::new(0.0, 0.3, -0.4));
+        println("after a prepass {}: in the box {:?}, outside it {:?}, the wall in it {:?}", prepass, middle, outside, on_wall);
+        assert(middle.0 > 200 && middle.1 < 40 && middle.2 < 40);
+        assert(outside.0 > 200 && outside.1 > 200 && outside.2 > 200);
+        // the wall stands across the box's y: nothing is laid on it
+        assert(on_wall.1 > 200 && on_wall.2 > 200);
+    }
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_decal_only_covers_as_much_as_its_alpha_and_tint_say() {
+    let mut stage = stage(Format::Rgba8);
+    let plane = laid_plane(&stage, Vec2::new(4.0, 4.0));
+    let chalk = laid_chalk(&stage);
+    // black at half alpha, over white: grey
+    let half = laid_decal(&stage, DecalDesc::new(Color::rgba(255, 255, 255, 128)), [0u8, 0, 0, 255], None);
+    let view = laid_view();
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(1.0, 1.0, 1.0);
+    let mut list = DrawList::new();
+    list.draw(&plane, &chalk, Mat4::IDENTITY);
+    list.decal(&half, Mat4::IDENTITY);
+    for prepass in [true, false] {
+        let texels = laid_frame(&mut stage, &view, &list, &lighting, prepass);
+        let middle = laid_seen(texels.as_slice(), &view, Vec3::ZERO);
+        println("after a prepass {}: {:?}", prepass, middle);
+        // half the light of white (248 in this linear target)
+        assert(middle.0 > 112 && middle.0 < 138);
+    }
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_decal_normal_map_bends_the_light_of_what_it_lies_on() {
+    let mut stage = stage(Format::Rgba8);
+    let plane = laid_plane(&stage, Vec2::new(4.0, 4.0));
+    let chalk = laid_chalk(&stage);
+    // white, so the colour does not change, and leaning 30 degrees towards +u (+x)
+    let leaning = laid_decal(&stage, DecalDesc::new(Color::white()).with_normal_map(1.0).with_roughness(1.0), [255u8, 255, 255, 255], Some([191u8, 128, 238, 255]));
+    let view = laid_view();
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(0.05, 0.05, 0.05);
+    // a sun 45 degrees up, over +x
+    lighting.sun = Some(Sun { direction: Vec3::new(-1.0, -1.0, 0.0), color: Color::white(), intensity: 1.0, shadows: false });
+    let mut bare = DrawList::new();
+    bare.draw(&plane, &chalk, Mat4::IDENTITY);
+    let mut list = DrawList::new();
+    list.draw(&plane, &chalk, Mat4::IDENTITY);
+    list.decal(&leaning, Mat4::IDENTITY);
+    for prepass in [true, false] {
+        let a = laid_seen(laid_frame(&mut stage, &view, &bare, &lighting, prepass).as_slice(), &view, Vec3::ZERO);
+        let b = laid_seen(laid_frame(&mut stage, &view, &list, &lighting, prepass).as_slice(), &view, Vec3::ZERO);
+        println("after a prepass {}: bare {:?}, under the decal {:?}", prepass, a, b);
+        // turned towards the sun: brighter
+        assert(b.0 as i32 > a.0 as i32 + 12);
+    }
+    assert_eq(stage.gpu.error_count(), 0);
+}
+
+#[test]
+fn a_decal_laid_in_its_own_pass_follows_a_bent_surface() {
+    let mut stage = stage(Format::Rgba8);
+    let mut builder = MeshBuilder::new();
+    builder.sphere(Vec3::ZERO, 0.5, 24, 32);
+    let ball = builder.build(&stage.gpu, "ball");
+    let chalk = laid_chalk(&stage);
+    let red = laid_decal(&stage, DecalDesc::new(Color::white()).with_steepest(1.4).with_fade(0.0), [255u8, 0, 0, 255], None);
+    let mut lighting = Lighting::dark();
+    lighting.ambient = Vec3::new(1.0, 1.0, 1.0);
+    let mut list = DrawList::new();
+    list.draw(&ball, &chalk, Mat4::IDENTITY);
+    // a box over the top of the ball, from 0.2 up to 0.8
+    list.decal(&red, Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)) * Mat4::from_scale(Vec3::new(1.2, 0.6, 1.2)));
+    // from the side, level with a point 60 degrees down from the top: below the flat
+    // drawing across the middle of the box, and in the box
+    let point = Vec3::new(0.433, 0.25, 0.0);
+    let view = Camera::perspective(0.9).looking_at(Vec3::new(3.0, 0.25, 0.0), point, Vec3::Y).seen_in(Viewport::new(64, 64));
+    let laid = laid_seen(laid_frame(&mut stage, &view, &list, &lighting, true).as_slice(), &view, point);
+    let flat = laid_seen(laid_frame(&mut stage, &view, &list, &lighting, false).as_slice(), &view, point);
+    println("after a prepass {:?}, without {:?}", laid, flat);
+    if stage.gpu.tier().at_least(Tier::High) {
+        assert(laid.0 > 200 && laid.1 < 40);
+    } else {
+        assert(laid.1 > 200);
+    }
+    assert(flat.1 > 200);
+    assert_eq(stage.gpu.error_count(), 0);
+}

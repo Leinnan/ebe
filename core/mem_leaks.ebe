@@ -1,0 +1,503 @@
+// Leaks: the blocks of the debug allocator that are still in use but that nothing refers to
+// any more. A block is referred to when a word that points into it is in the program's
+// static data, on the stack of the thread that asks, in a block marked with
+// [keep_reachable], or in a block that is itself referred to; everything else is leaked.
+// The words are not known to be pointers, so a number that happens to point into a block
+// keeps it, but a block nothing points into is surely lost.
+//
+// Not looked at: the stacks of other threads, and memory C code allocated. A block that
+// only those refer to is reported; [keep_reachable] says that one is not lost. On Windows
+// and in the browser the static data is not found yet, so nothing is reported there.
+//
+// A program that returns from `main` in a development build reports the blocks nothing
+// refers to then, grouped by where they were allocated; `EBE_LEAKS=0` leaves that out.
+
+/// Where a later check for leaks starts: [leaks_since] and [report_leaks_since] look only at
+/// blocks allocated after it. 0 in a release build.
+pub fn leak_checkpoint() -> usize {
+    if !debug_heap() {
+        return 0;
+    }
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    unchecked { atomic_load(&(*heap).serial as *usize) }
+}
+
+/// How many blocks allocated since `checkpoint` (from [leak_checkpoint], or 0 for every
+/// block) nothing refers to, and how many bytes they hold. Always nothing in a release build,
+/// with `EBE_ALLOC=system`, and on Windows and in the browser.
+pub fn leaks_since(checkpoint: usize) -> (usize, usize) {
+    unchecked { scan_for_leaks(checkpoint, LEAKS_QUIET) }
+}
+
+/// Write to standard error which blocks allocated since `checkpoint` nothing refers to,
+/// grouped by where they were allocated, and say how many there are.
+pub fn report_leaks_since(checkpoint: usize) -> usize {
+    let (blocks, _) = unchecked { scan_for_leaks(checkpoint, LEAKS_SINCE) };
+    blocks
+}
+
+/// [report_leaks_since] the start of the program.
+pub fn report_leaks() -> usize {
+    report_leaks_since(0)
+}
+
+/// Say that the block at `ptr`, from [alloc_bytes], is referred to from where the check for
+/// leaks cannot look, such as memory of C code or another thread, so that it is not reported
+/// as leaked. Does nothing outside the debug allocator.
+pub unchecked fn keep_reachable(ptr: *u8) {
+    if ptr.is_null() || !debug_heap() {
+        return;
+    }
+    let header = checked_header(ptr, "kept reachable", 0);
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    heap_lock(heap);
+    header.add(AT_ALIGN).write(header.add(AT_ALIGN).read() | FLAG_ROOT);
+    heap_unlock(heap);
+}
+
+/// What `main` calls with its exit code once the program's own `main` has returned: the
+/// report of the blocks nothing refers to, in a development build, unless `EBE_LEAKS=0`.
+pub fn main_returned(code: i32) -> i32 {
+    // the stacks of other threads are not searched, so what they hold would be reported
+    if debug_heap() && threads_running() == 0 {
+        let quiet = match env_text("EBE_LEAKS\0") {
+            Some(value) => value == "0",
+            None => false,
+        };
+        if !quiet {
+            unchecked {
+                scan_for_leaks(0, LEAKS_AT_EXIT);
+            }
+        }
+    }
+    code
+}
+
+/// How many threads `thread::spawn` started that have not ended.
+static THREADS_RUNNING: usize = 0;
+
+/// Count a thread that is about to start (`true`), or one that has ended or did not start
+/// (`false`). The stacks of threads still running are not searched for pointers, so there
+/// is no leak report at exit while any runs. `thread::spawn` counts its threads; code that
+/// starts threads through C itself can count them here.
+pub fn count_thread(started: bool) {
+    unchecked {
+        if started {
+            atomic_add(&THREADS_RUNNING as *usize, 1);
+        } else {
+            atomic_sub(&THREADS_RUNNING as *usize, 1);
+        }
+    }
+}
+
+/// How many threads that [count_thread] counted are running: those `thread::spawn`
+/// started that have not ended.
+pub fn threads_running() -> usize {
+    unchecked { atomic_load(&THREADS_RUNNING as *usize) }
+}
+
+/// What a scan says: nothing, how many since a checkpoint, or what was left at the end.
+const LEAKS_QUIET: usize = 0;
+const LEAKS_SINCE: usize = 1;
+const LEAKS_AT_EXIT: usize = 2;
+
+/// How many places of allocation a report tells apart, and how many it shows.
+const LEAK_GROUPS: usize = 64;
+const LEAK_GROUPS_SHOWN: usize = 10;
+
+/// A scan in progress: the headers of the blocks in use sorted by address, the blocks found
+/// whose words are still to be read, and the span of addresses the blocks are in.
+struct LeakScan {
+    blocks: *usize,
+    count: usize,
+    pending: *usize,
+    waiting: usize,
+    low: usize,
+    high: usize,
+}
+
+/// Find the blocks allocated after `checkpoint` that nothing refers to; report them as
+/// `say` asks. The heap stays locked meanwhile, so nothing here may allocate.
+unchecked fn scan_for_leaks(checkpoint: usize, say: usize) -> (usize, usize) {
+    if !debug_heap() {
+        return (0, 0);
+    }
+    let mut ranges: [usize; 32] = [0; 32];
+    let found = static_data(ranges.as_mut_slice());
+    if found == 0 {
+        return (0, 0);
+    }
+    // the stack of the calling thread, from here to its top
+    let here = frame_address() as usize;
+    let top = stack_top();
+    let heap = &DEBUG_HEAP as *DebugHeap;
+    heap_lock(heap);
+    let count = (*heap).live_count;
+    if count == 0 {
+        heap_unlock(heap);
+        return (0, 0);
+    }
+    // from C's allocator: the debug allocator is locked
+    let blocks = malloc(count * size_of::<usize>()) as *usize;
+    let pending = malloc(count * size_of::<usize>()) as *usize;
+    if blocks.is_null() || pending.is_null() {
+        free(blocks as *u8);
+        free(pending as *u8);
+        heap_unlock(heap);
+        return (0, 0);
+    }
+    let mut at = (*heap).live;
+    let mut n = 0;
+    while at != 0 && n < count {
+        let header = at as *usize;
+        header.add(AT_ALIGN).write(header.add(AT_ALIGN).read() & !FLAG_REACHED);
+        blocks.add(n).write(at);
+        n += 1;
+        at = header.add(AT_NEXT).read();
+    }
+    sort_words(blocks, n);
+    let first = blocks.read();
+    let last = blocks.add(n - 1).read() as *usize;
+    let mut scan = LeakScan {
+        blocks,
+        count: n,
+        pending,
+        waiting: 0,
+        low: user_of(first as *usize),
+        high: user_of(last) + last.add(AT_SIZE).read(),
+    };
+    let cx = &mut scan as *LeakScan;
+    let mut i = 0;
+    while i < n {
+        let header = blocks.add(i).read() as *usize;
+        if header.add(AT_ALIGN).read() & FLAG_ROOT != 0 {
+            reach(cx, header);
+        }
+        i += 1;
+    }
+    let mut r = 0;
+    while r < found {
+        scan_words(cx, ranges[2 * r], ranges[2 * r + 1]);
+        r += 1;
+    }
+    if here < top {
+        scan_words(cx, here, top);
+    }
+    while (*cx).waiting > 0 {
+        (*cx).waiting -= 1;
+        let header = (*cx).pending.add((*cx).waiting).read();
+        let user = user_of(header as *usize);
+        scan_words(cx, user, user + (header as *usize).add(AT_SIZE).read());
+    }
+    // what is left: the pending list is free again, and holds the leaked blocks
+    let mut leaked = 0;
+    let mut bytes = 0;
+    i = 0;
+    while i < n {
+        let header = blocks.add(i).read() as *usize;
+        let flags = header.add(AT_ALIGN).read();
+        if flags & FLAG_REACHED == 0 && header.add(AT_SERIAL).read() > checkpoint {
+            pending.add(leaked).write(header as usize);
+            leaked += 1;
+            bytes += header.add(AT_SIZE).read();
+        }
+        header.add(AT_ALIGN).write(flags & !FLAG_REACHED);
+        i += 1;
+    }
+    if leaked > 0 && say != LEAKS_QUIET {
+        report_leaked(pending, leaked, bytes, say);
+    }
+    heap_unlock(heap);
+    free(blocks as *u8);
+    free(pending as *u8);
+    (leaked, bytes)
+}
+
+/// Mark a block found, to read its words later.
+unchecked fn reach(cx: *LeakScan, header: *usize) {
+    let flags = header.add(AT_ALIGN).read();
+    if flags & FLAG_REACHED != 0 {
+        return;
+    }
+    header.add(AT_ALIGN).write(flags | FLAG_REACHED);
+    (*cx).pending.add((*cx).waiting).write(header as usize);
+    (*cx).waiting += 1;
+}
+
+/// Read the words from `low` to `high` and find the blocks they point into.
+unchecked fn scan_words(cx: *LeakScan, low: usize, high: usize) {
+    let word = size_of::<usize>();
+    let mut at = (low + word - 1) & !(word - 1);
+    let (first, last) = ((*cx).low, (*cx).high);
+    while at + word <= high {
+        let value = (at as *usize).read();
+        if value >= first && value < last {
+            let header = block_at(cx, value);
+            if header != 0 {
+                reach(cx, header as *usize);
+            }
+        }
+        at += word;
+    }
+}
+
+/// The header of the block in use that `address` points into, or 0.
+unchecked fn block_at(cx: *LeakScan, address: usize) -> usize {
+    // the last block that starts at or before the address
+    let blocks = (*cx).blocks;
+    let mut low = 0;
+    let mut high = (*cx).count;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if user_of(blocks.add(mid).read() as *usize) <= address {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low == 0 {
+        return 0;
+    }
+    let header = blocks.add(low - 1).read();
+    let user = user_of(header as *usize);
+    if address < user + (header as *usize).add(AT_SIZE).read() { header } else { 0 }
+}
+
+/// Sort `count` words in place, by heapsort: it needs no memory besides them.
+unchecked fn sort_words(words: *usize, count: usize) {
+    if count < 2 {
+        return;
+    }
+    let mut start = count / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(words, start, count);
+    }
+    let mut end = count;
+    while end > 1 {
+        end -= 1;
+        let top = words.read();
+        words.write(words.add(end).read());
+        words.add(end).write(top);
+        sift_down(words, 0, end);
+    }
+}
+
+unchecked fn sift_down(words: *usize, start: usize, end: usize) {
+    let mut root = start;
+    loop {
+        let mut child = 2 * root + 1;
+        if child >= end {
+            return;
+        }
+        if child + 1 < end && words.add(child).read() < words.add(child + 1).read() {
+            child += 1;
+        }
+        if words.add(root).read() >= words.add(child).read() {
+            return;
+        }
+        let kept = words.add(root).read();
+        words.add(root).write(words.add(child).read());
+        words.add(child).write(kept);
+        root = child;
+    }
+}
+
+/// Write which blocks were leaked, grouped by the stack they were allocated from, the
+/// places with the most bytes first.
+unchecked fn report_leaked(leaked: *usize, count: usize, bytes: usize, say: usize) {
+    flush_before_panic();
+    // a group: a block allocated there, how many, how many bytes
+    let mut groups: [usize; 192] = [0; 192];
+    let mut kinds = 0;
+    let mut elsewhere = 0;
+    let mut i = 0;
+    while i < count {
+        let header = leaked.add(i).read() as *usize;
+        let mut g = 0;
+        while g < kinds && !same_place(groups[3 * g] as *usize, header) {
+            g += 1;
+        }
+        if g == kinds {
+            if kinds == LEAK_GROUPS {
+                elsewhere += 1;
+                i += 1;
+                continue;
+            }
+            groups[3 * g] = header as usize;
+            kinds += 1;
+        }
+        groups[3 * g + 1] += 1;
+        groups[3 * g + 2] += header.add(AT_SIZE).read();
+        i += 1;
+    }
+    let mut line = Line::new();
+    if say == LEAKS_AT_EXIT {
+        line.put("ebe: when the program ended, ").number(count).put(if count == 1 { " block (" } else { " blocks (" });
+        line.number(bytes).put(if count == 1 { " bytes) was" } else { " bytes) were" });
+        line.put(" still allocated and nothing referred to them\n");
+    } else {
+        line.put("ebe: ").number(count).put(if count == 1 { " block (" } else { " blocks (" }).number(bytes);
+        line.put(if count == 1 { " bytes) allocated since the checkpoint is" } else { " bytes) allocated since the checkpoint are" });
+        line.put(" not referred to from anywhere\n");
+    }
+    write_whole(2, line.text());
+    let mut shown = 0;
+    while shown < kinds && shown < LEAK_GROUPS_SHOWN {
+        // the group with the most bytes of those left
+        let mut best = shown;
+        let mut g = shown + 1;
+        while g < kinds {
+            if groups[3 * g + 2] > groups[3 * best + 2] {
+                best = g;
+            }
+            g += 1;
+        }
+        let mut k = 0;
+        while k < 3 {
+            let kept = groups[3 * shown + k];
+            groups[3 * shown + k] = groups[3 * best + k];
+            groups[3 * best + k] = kept;
+            k += 1;
+        }
+        let header = groups[3 * shown] as *usize;
+        let mut about = Line::new();
+        about.put("  ").number(groups[3 * shown + 1]).put(if groups[3 * shown + 1] == 1 { " block, " } else { " blocks, " });
+        about.number(groups[3 * shown + 2]).put(" bytes, the first allocation #").number(header.add(AT_SERIAL).read());
+        about.put(", allocated at:\n");
+        write_whole(2, about.text());
+        write_frames(slice_from_raw(header.add(AT_ALLOCATED), ALLOCATED_FRAMES));
+        shown += 1;
+    }
+    if kinds > shown || elsewhere > 0 {
+        let mut rest = Line::new();
+        rest.put("  and more allocated at ").number(kinds - shown + if elsewhere > 0 { 1 } else { 0 }).put(" other places\n");
+        write_whole(2, rest.text());
+    }
+    if say == LEAKS_AT_EXIT {
+        write_whole(2, "  (EBE_LEAKS=0 leaves this report out)\n".bytes());
+    }
+}
+
+/// Whether two blocks were allocated from the same functions, from whichever lines of them.
+unchecked fn same_place(a: *usize, b: *usize) -> bool {
+    let mut f = 0;
+    while f < ALLOCATED_FRAMES {
+        let (x, y) = (a.add(AT_ALLOCATED + f).read(), b.add(AT_ALLOCATED + f).read());
+        if x != y && function_of(x) != function_of(y) {
+            return false;
+        }
+        f += 1;
+    }
+    true
+}
+
+// Where the program's static data is: pairs of start and end addresses written to `out`,
+// and how many pairs there are; 0 where it is not known.
+
+#[cfg(apple)]
+extern "C" {
+    fn _dyld_get_image_header(index: u32) -> *u8;
+    fn getsectiondata(header: *u8, segment: *u8, section: *u8, size: *usize) -> *u8;
+}
+
+#[cfg(apple)]
+fn static_data(out: [mut usize]) -> usize {
+    let mut found = 0;
+    unchecked {
+        // the program itself, the first image
+        let program = _dyld_get_image_header(0);
+        if program.is_null() {
+            return 0;
+        }
+        for section in ["__data\0", "__bss\0", "__common\0"] {
+            let mut size: usize = 0;
+            let start = getsectiondata(program, "__DATA\0".ptr(), section.ptr(), &mut size as *usize);
+            if !start.is_null() && size > 0 && 2 * found + 1 < out.len() {
+                out[2 * found] = start as usize;
+                out[2 * found + 1] = start as usize + size;
+                found += 1;
+            }
+        }
+    }
+    found
+}
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+extern "C" {
+    fn dl_iterate_phdr(callback: fn(*u8, usize, *u8) -> i32, data: *u8) -> i32;
+}
+
+/// What `dl_iterate_phdr` fills in for `static_data`: an address in the program's own
+/// static data, how many pairs it found, and the pairs.
+#[cfg(linux_like, not(arch = "wasm32"))]
+struct DataRanges {
+    inside: usize,
+    found: usize,
+    pairs: [usize; 32],
+}
+
+/// Its address is in the static data of the program, which tells the program from the
+/// libraries loaded with it.
+#[cfg(linux_like, not(arch = "wasm32"))]
+static IN_THE_PROGRAM: usize = 1;
+
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn static_data(out: [mut usize]) -> usize {
+    let inside = unchecked { &IN_THE_PROGRAM as *usize as usize };
+    let mut ranges = DataRanges { inside, found: 0, pairs: [0; 32] };
+    unchecked {
+        dl_iterate_phdr(writable_segments, &mut ranges as *DataRanges as *u8);
+    }
+    let mut i = 0;
+    while i < 2 * ranges.found && i < out.len() {
+        out[i] = ranges.pairs[i];
+        i += 1;
+    }
+    i / 2
+}
+
+/// The writable segments of the object `dl_iterate_phdr` gives, when it is the program
+/// itself, which ends the search. The program is the first object on Linux and comes after
+/// the loader on Android, so it is known by what it holds.
+#[cfg(linux_like, not(arch = "wasm32"))]
+fn writable_segments(info: *u8, size: usize, data: *u8) -> i32 {
+    unchecked {
+        let ranges = data as *DataRanges;
+        // struct dl_phdr_info: the load address, the name, the program headers, their number
+        let base = (info as *usize).read();
+        let headers = (info as *usize).add(2).read() as *u8;
+        let count = (info.add(24) as *u16).read() as usize;
+        let mut ours = false;
+        let mut found = 0;
+        let mut i = 0;
+        while i < count {
+            // Elf64_Phdr: p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz
+            let header = headers.add(i * 56);
+            let kind = (header as *u32).read();
+            let flags = (header.add(4) as *u32).read();
+            // PT_LOAD, PF_W
+            if kind == 1 && flags & 2 != 0 && found < 16 {
+                let start = base + (header.add(16) as *usize).read();
+                let length = (header.add(40) as *usize).read();
+                (*ranges).pairs[2 * found] = start;
+                (*ranges).pairs[2 * found + 1] = start + length;
+                found += 1;
+                if (*ranges).inside >= start && (*ranges).inside < start + length {
+                    ours = true;
+                }
+            }
+            i += 1;
+        }
+        if !ours {
+            return 0;
+        }
+        (*ranges).found = found;
+    }
+    1
+}
+
+#[cfg(any(os = "windows", arch = "wasm32"))]
+fn static_data(out: [mut usize]) -> usize {
+    0
+}

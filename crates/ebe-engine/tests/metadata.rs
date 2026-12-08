@@ -88,6 +88,41 @@ fn mistakes_in_metadata_stop_the_build_in_ebe_toml() {
 }
 
 #[test]
+fn a_program_gets_its_own_directories_from_its_metadata() {
+    let show = "use core::app;\n\
+        fn main() {\n\
+            let dirs = app::project_dirs().unwrap();\n\
+            println(\"{:?} {}\", app::organization(), dirs.project_path());\n\
+        }\n";
+    let ws = Workspace::with_manifest(
+        "[package]\nname = \"game\"\n\n[metadata]\nname = \"Example Game\"\nid = \"dev.example.game\"\n\
+         organization = \"Example Co\"\n",
+        &[("src/main.ebe", show)],
+    );
+    let engine = ws.engine();
+    let result = engine.build();
+    assert!(result.error.is_none(), "{}", render(&ws.root, &result));
+    let path = if cfg!(target_os = "macos") {
+        "dev.example.game"
+    } else if cfg!(windows) {
+        "Example Co\\Example Game"
+    } else {
+        "examplegame"
+    };
+    assert_eq!(stdout(result.output.as_ref().unwrap()), format!("Some(\"Example Co\") {path}\n"));
+
+    // without an organization, Windows has the name alone
+    ws.write("ebe.toml", "[package]\nname = \"game\"\n\n[metadata]\nname = \"Example Game\"\nid = \"dev.example.game\"\n");
+    let path = if cfg!(windows) { "Example Game" } else { path };
+    assert_eq!(stdout(engine.build().output.as_ref().unwrap()), format!("None {path}\n"));
+
+    // it names a folder
+    ws.write("ebe.toml", "[package]\nname = \"game\"\n\n[metadata]\norganization = \"A/B\"\n");
+    let text = render(&ws.root, &engine.build());
+    assert!(text.contains("the organization `A/B` in `[metadata]` names a folder"), "{text}");
+}
+
+#[test]
 fn only_the_core_library_reads_metadata_through_builtins() {
     let ws = Workspace::single("fn main() { println(\"{}\", app_name()); }\n");
     let text = render(&ws.root, &ws.engine().build());

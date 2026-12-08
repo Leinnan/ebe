@@ -1,0 +1,80 @@
+// Phase 5 math & kit tests: Curve (Hermite/Catmull-Rom, tangents, loop modes),
+// BoundingSphere, Containment, and Frustum::corners.
+
+use core::math3d::{Aabb3, Frustum, Mat4, Vec3};
+use ebegine::kit::{BoundingSphere, Containment, Curve, CurveKey, CurveLoop, CurveTangent, aabb_contains, catmull_rom, frustum_contains_aabb, frustum_contains_sphere, frustum_corners, hermite};
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+#[test]
+fn curve_evaluates_hermite_tangents_and_loop_modes() {
+    assert(approx(hermite(0.0, 1.0, 1.0, 1.0, 0.5), 0.5));
+    assert(approx(catmull_rom(0.0, 1.0, 2.0, 3.0, 0.5), 1.5));
+
+    let mut curve = Curve::new();
+    curve.add_key(CurveKey::new(0.0, 0.0));
+    curve.add_key(CurveKey::new(1.0, 10.0));
+    curve.compute_tangents(CurveTangent::Linear);
+
+    assert(approx(curve.evaluate(0.5), 5.0));
+    // Constant outside
+    assert(approx(curve.evaluate(-1.0), 0.0));
+    assert(approx(curve.evaluate(2.0), 10.0));
+
+    // Cycle repeats 0..10
+    curve.post_loop = CurveLoop::Cycle;
+    assert(approx(curve.evaluate(1.25), 2.5));
+
+    // CycleOffset adds +10 per cycle
+    curve.post_loop = CurveLoop::CycleOffset;
+    assert(approx(curve.evaluate(1.25), 12.5));
+
+    // Oscillate ping-pongs down from 10 to 0
+    curve.post_loop = CurveLoop::Oscillate;
+    assert(approx(curve.evaluate(1.25), 7.5));
+
+    // Linear extrapolates along tangent (slope 10)
+    curve.post_loop = CurveLoop::Linear;
+    assert(approx(curve.evaluate(2.0), 20.0));
+}
+
+#[test]
+fn bounding_sphere_containment_and_frustum_corners() {
+    let s1 = BoundingSphere::new(Vec3::ZERO, 5.0);
+    let s_in = BoundingSphere::new(Vec3::new(1.0, 0.0, 0.0), 2.0);
+    let s_hit = BoundingSphere::new(Vec3::new(4.0, 0.0, 0.0), 2.0);
+    let s_out = BoundingSphere::new(Vec3::new(10.0, 0.0, 0.0), 2.0);
+
+    assert(s1.contains_sphere(s_in) == Containment::Contains);
+    assert(s1.contains_sphere(s_hit) == Containment::Intersects);
+    assert(s1.contains_sphere(s_out) == Containment::Disjoint);
+
+    let merged = BoundingSphere::new(Vec3::new(-2.0, 0.0, 0.0), 1.0).merge(BoundingSphere::new(Vec3::new(2.0, 0.0, 0.0), 1.0));
+    assert(approx(merged.center.x, 0.0));
+    assert(approx(merged.radius, 3.0));
+
+    let big = Aabb3::from_center_half_size(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0));
+    let small = Aabb3::from_center_half_size(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0));
+    let edge = Aabb3::from_center_half_size(Vec3::new(10.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+    let far = Aabb3::from_center_half_size(Vec3::new(30.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+    assert(aabb_contains(big, small) == Containment::Contains);
+    assert(aabb_contains(big, edge) == Containment::Intersects);
+    assert(aabb_contains(big, far) == Containment::Disjoint);
+
+    // Orthographic frustum [-10,10] x [-10,10] x [-10,10]
+    let proj = Mat4::orthographic_rh(-10.0, 10.0, -10.0, 10.0, 0.0, 20.0);
+    let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+    let frustum = Frustum::from_view_proj(proj * view);
+    assert(frustum_contains_aabb(frustum, small) == Containment::Contains);
+    assert(frustum_contains_aabb(frustum, far) == Containment::Disjoint);
+    assert(frustum_contains_sphere(frustum, BoundingSphere::new(Vec3::ZERO, 2.0)) == Containment::Contains);
+    let corners = frustum_corners(frustum);
+    assert_eq(corners.len(), 8);
+    // Every corner should sit at |x| ~= 10 and |y| ~= 10
+    for c in corners.iter() {
+        assert(approx(c.x.abs(), 10.0));
+        assert(approx(c.y.abs(), 10.0));
+    }
+}

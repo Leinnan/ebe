@@ -6,6 +6,7 @@ Astro, built to static files in `dist/`. The guides are the repository's `docs/`
 ```bash
 npm ci
 npm run api      # optional: write .api/ with the real API data (needs ebe or cargo)
+npm run play:wasm  # the playground's compiler into public/play-wasm/ (needs wasm-pack)
 npm run build    # astro check, astro build, then the Pagefind index
 npm run audit    # privacy, links, twins, llms.txt, API data, size budgets
 npm test         # unit tests (search ranking)
@@ -18,6 +19,12 @@ npm run dev      # a local server with the same pages
   `EBE_API_RAW` (docs.json files from several systems, separated like `PATH`) it merges them
   with `ebe doc --merge` instead. Without `.api/`, the build uses the small committed fixture
   in `src/api-fixture/`; `EBE_API_DIR` points the build at data written elsewhere.
+- **Built, not committed.** `public/play-wasm/` (the playground's compiler, `npm run
+  play:wasm`) and the `.js` and `.wasm` of the showcase's demos in `public/demos/<name>/`.
+  The workflow unpacks the demos from `site-demos.tar.gz` of the latest nightly; locally,
+  `cargo xtask site-demos --ebe <an ebe with LLVM> --out <dir>` (with `EMSDK` set) builds
+  that archive, to unpack here with `tar -xzf <dir>/site-demos.tar.gz -C public`. A demo
+  without them is left out of the showcase.
 - **What `astro build` adds.** Besides the pages, it copies the API markdown into
   `dist/api/`, the JSON into `dist/api/data/`, and `../skills/ebe/` into `dist/skills/ebe/`
   (`src/integrations/api-files.mjs`).

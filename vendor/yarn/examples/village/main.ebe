@@ -1,0 +1,172 @@
+//! A Yarn Spinner dialogue played in the terminal.
+//!
+//! `dialogue/village.yarn` is compiled ahead by `yarn-compile` (a small Rust program over
+//! the yarnspinner compiler, kept with the game that uses it) into `dialogue/village.json`,
+//! which the program carries in itself:
+//!
+//!     yarn-compile --functions dialogue/functions.json -o dialogue/village.json dialogue/village.yarn
+//! Options are picked by number; `--auto` picks the
+//! first open one each time, and `--language pl` shows Polish plurals. The program's own
+//! messages come from `dialogue/messages.csv` through vendor/i18n, in English or Polish.
+//!
+//!     ebe run --example village
+//!     ebe run --example village -- --auto
+
+use core::io;
+use core::process::ExitCode;
+use core::sync::Arc;
+use i18n::{Catalog, Locale, Translator};
+use yarn::{Attribute, Dialogue, Error, Event, Line, Project, Value};
+
+// How many wolves came this week: a function the dialogue calls as `wolves()`.
+fn wolves(_args: [Value]) -> Result<Value, Error> {
+    Ok(Value::Number(3.0))
+}
+
+// A line with its speaker in front and its `[b]` and `[wave]` stretches marked.
+fn show(line: &Line) {
+    let text = marked(line.text_without_character().as_str(), line, &line.markup.attributes);
+    match line.character() {
+        Some(who) => println("{:>8}: {}", who, text),
+        None => println("          {}", text),
+    }
+}
+
+// `*bold*` and `~wave~` around the attributes of a line's text (without its speaker).
+fn marked(text: str, line: &Line, marks: &Vec<Attribute>) -> String {
+    let skip = match line.attribute("character") {
+        Some(c) => c.length,
+        None => 0,
+    };
+    let mut out = String::new();
+    let mut i = skip;
+    for c in text.chars() {
+        for mark in marks.iter() {
+            if mark.name.as_str() == "b" && mark.position == i {
+                out.push_char('*');
+            }
+            if mark.name.as_str() == "wave" && mark.position == i {
+                out.push_char('~');
+            }
+        }
+        out.push_char(c);
+        i += 1;
+        for mark in marks.iter() {
+            if mark.name.as_str() == "b" && mark.position + mark.length == i {
+                out.push_char('*');
+            }
+            if mark.name.as_str() == "wave" && mark.position + mark.length == i {
+                out.push_char('~');
+            }
+        }
+    }
+    out
+}
+
+// `"bell ringing" "2"`
+fn quoted(args: &Vec<String>) -> String {
+    let mut out = String::new();
+    for arg in args.iter() {
+        if out.len() > 0 {
+            out.push_str(" ");
+        }
+        out.push_str(format("\"{}\"", arg).as_str());
+    }
+    out
+}
+
+fn pick(t: &mut Translator, count: usize, auto: bool, first_open: usize) -> usize {
+    if auto {
+        println("          > {}", first_open + 1);
+        return first_open;
+    }
+    loop {
+        match io::read_line() {
+            Ok(Some(text)) => match text.as_str().trim().parse_int() {
+                Ok(n) => {
+                    if n >= 1 && n as usize <= count {
+                        return n as usize - 1;
+                    }
+                }
+                Err(_) => {}
+            },
+            _ => return first_open,
+        }
+        println("          {}", t.t_args("pick", [("n", format("{}", count).as_str())].as_slice()));
+    }
+}
+
+fn play(t: &mut Translator, dialogue: &mut Dialogue, node: str, auto: bool) -> Result<(), Error> {
+    dialogue.set_node(node)?;
+    loop {
+        for event in dialogue.advance()?.into_iter() {
+            match event {
+                Event::Line(line) => show(&line),
+                Event::Command(command) => println("          ({} {})", command.name, quoted(&command.args)),
+                Event::Options(options) => {
+                    let mut first_open = 0;
+                    let mut found = false;
+                    for option in options.iter() {
+                        let note = if option.available { String::new() } else { format(" {}", t.t("cannot")) };
+                        println("        {}) {}{}", option.index + 1, option.line.text(), note);
+                        if option.available && !found {
+                            first_open = option.index;
+                            found = true;
+                        }
+                    }
+                    let mut chosen = pick(t, options.len(), auto, first_open);
+                    while !options[chosen].available {
+                        println("          {}", t.t("not_open"));
+                        chosen = pick(t, options.len(), auto, first_open);
+                    }
+                    dialogue.select_option(chosen)?;
+                }
+                Event::DialogueComplete => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), Error> {
+    let mut auto = false;
+    let mut language = String::from("en");
+    let mut i = 1;
+    while i < args.len() {
+        if args[i].as_str() == "--auto" {
+            auto = true;
+        } else if args[i].as_str() == "--language" && i + 1 < args.len() {
+            i += 1;
+            language = args[i].clone();
+        }
+        i += 1;
+    }
+    let project = Arc::new(Project::from_json(include_str("dialogue/village.json"))?);
+    let mut dialogue = Dialogue::new(project.share());
+    dialogue.add_function("wolves", wolves);
+    dialogue.set_language(language.as_str());
+    let catalog = Catalog::from_csv(include_str("dialogue/messages.csv")).unwrap();
+    let mut t = Translator::new(catalog, Locale::parse(language.as_str()).unwrap_or(Locale::lang("en")));
+    play(&mut t, &mut dialogue, "Start", auto)?;
+    println("");
+    match dialogue.variable("$gold") {
+        Some(Value::Number(gold)) => println("{}", t.t_n("gold", gold as u64, [("n", format("{}", gold).as_str())].as_slice())),
+        Some(gold) => println("{}", gold),
+        None => {}
+    }
+    // the variables are what a save keeps; a second visit starts from them
+    let kept = dialogue.memory().unwrap().values.len();
+    println("{}", t.t_args("kept", [("n", format("{}", kept).as_str())].as_slice()));
+    println("");
+    play(&mut t, &mut dialogue, "Start", auto)
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    match run(args) {
+        Ok(_) => ExitCode::success(),
+        Err(error) => {
+            eprintln("yarn-village: {}", error.message);
+            ExitCode::failure()
+        }
+    }
+}

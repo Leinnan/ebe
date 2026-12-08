@@ -4,14 +4,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use ebe_engine::{Code, EditorBuffers, Engine, Session, Severity, Span};
 use ebe_ide::{IdeSession, TokenKind};
 use tokio::sync::{Notify, oneshot, watch};
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{Request, Response, Result};
 use tower_lsp::lsp_types::*;
+use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
 use tower_lsp::{Client, LanguageServer, LspService, Server};
+use tower_service::Service;
 
 mod features;
 
@@ -27,8 +30,7 @@ pub(crate) async fn serve(
     let closed_signal = Arc::new(Notify::new());
     let buffers = Arc::new(Mutex::new(Arc::new(OpenBuffers::default())));
     let exit = Arc::new(Notify::new());
-    let exit_for_backend = exit.clone();
-    let (service, socket) = LspService::new(|client| Backend {
+    let (service, socket) = LspService::build(|client| Backend {
         inner: Arc::new(Inner {
             client,
             shared: shared.clone(),
@@ -36,62 +38,45 @@ pub(crate) async fn serve(
             document_changes: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             buffers: buffers.clone(),
-            published: tokio::sync::Mutex::new(HashMap::new()),
             closed: closed.clone(),
             closed_signal: closed_signal.clone(),
-            exit: exit_for_backend,
+            diagnostics_requested: Notify::new(),
+            trace_timings: std::env::var_os("EBE_LSP_TIMINGS").is_some(),
         }),
-    });
-    // tower-lsp keeps serving until the client closes its end of the stream. Editors that wait
-    // for the server process to exit after `shutdown`/`exit` without closing stdin would wait
-    // forever, so the connection is also closed when the client sends `exit` or shortly after
-    // a shutdown has been answered.
-    let read = ExitWatch { inner: read, tail: Vec::new(), exit: exit.clone() };
+    })
+    .custom_method("ebe/slice", Backend::ebe_slice)
+    .finish();
+    let service = ExitService { inner: service, exit: exit.clone() };
     tokio::select! {
         _ = closing.changed() => {}
         _ = Server::new(read, write, socket).serve(service) => {}
-        _ = exit.notified() => {
-            // leave time for a pending shutdown response to be written
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        _ = exit.notified() => {}
     }
     closed.store(true, Ordering::SeqCst);
     closed_signal.notify_one();
     *buffers.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(OpenBuffers::default());
 }
 
-/// Passes the client's bytes through and signals when an `exit` notification goes by.
-/// tower-lsp handles `exit` internally and offers no hook for it.
-struct ExitWatch<R> {
-    inner: R,
-    /// The last few bytes seen, so a match across two reads is still found.
-    tail: Vec<u8>,
+/// The transport keeps reading after tower-lsp handles an exit notification.
+struct ExitService<S> {
+    inner: S,
     exit: Arc<Notify>,
 }
 
-impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ExitWatch<R> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let this = &mut *self;
-        let result = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
-        if let std::task::Poll::Ready(Ok(())) = &result {
-            this.tail.extend_from_slice(&buf.filled()[before..]);
-            // An unescaped `"method":"exit"` can only be the notification itself: inside any
-            // string value the quotes would be escaped.
-            let compact: Vec<u8> =
-                this.tail.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
-            const NEEDLE: &[u8] = b"\"method\":\"exit\"";
-            if compact.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
-                this.exit.notify_one();
-            }
-            let keep = this.tail.len().saturating_sub(64);
-            this.tail.drain(..keep);
+impl<S: Service<Request, Response = Option<Response>>> Service<Request> for ExitService<S> {
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        if request.method() == "exit" && request.id().is_none() && request.params().is_none() {
+            self.exit.notify_one();
         }
-        result
+        self.inner.call(request)
     }
 }
 
@@ -138,15 +123,20 @@ struct Inner {
     /// Bumped on every change; lets a newer request supersede a pending diagnostics run.
     generation: AtomicU64,
     buffers: Arc<Mutex<Arc<OpenBuffers>>>,
-    published: tokio::sync::Mutex<HashMap<PathBuf, PublishedDiagnostics>>,
     closed: Arc<AtomicBool>,
     closed_signal: Arc<Notify>,
-    /// Signalled shortly after `shutdown` to close the connection.
-    exit: Arc<Notify>,
+    diagnostics_requested: Notify,
+    trace_timings: bool,
 }
 
 struct Backend {
     inner: Arc<Inner>,
+}
+
+impl Backend {
+    async fn ebe_slice(&self, params: features::EbeSliceParams) -> Result<Option<features::EbeSliceResponse>> {
+        Ok(features::ebe_slice(&self.inner, params).await)
+    }
 }
 
 /// Converts between byte offsets and LSP positions for one document.
@@ -159,8 +149,16 @@ struct LineIndex<'a> {
 impl<'a> LineIndex<'a> {
     fn new(text: &'a str, utf8: bool) -> Self {
         let mut starts = vec![0u32];
-        starts.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1));
+        starts.extend(text.match_indices(['\r', '\n']).filter_map(|(i, ending)| {
+            (ending == "\n" || text.as_bytes().get(i + 1) != Some(&b'\n')).then_some(i as u32 + 1)
+        }));
         LineIndex { text, starts, utf8 }
+    }
+
+    fn line_end(&self, line: usize) -> usize {
+        let Some(next) = self.starts.get(line + 1) else { return self.text.len() };
+        let start = self.starts[line] as usize;
+        start + self.text[start..*next as usize].trim_end_matches(['\r', '\n']).len()
     }
 
     fn units(&self, s: &str) -> u32 {
@@ -171,7 +169,7 @@ impl<'a> LineIndex<'a> {
         let offset = (offset as usize).min(self.text.len());
         let line = self.starts.partition_point(|s| *s as usize <= offset) - 1;
         let start = self.starts[line] as usize;
-        let mut end = offset;
+        let mut end = offset.min(self.line_end(line));
         while !self.text.is_char_boundary(end) {
             end -= 1;
         }
@@ -186,19 +184,22 @@ impl<'a> LineIndex<'a> {
         let Some(start) = self.starts.get(pos.line as usize).copied() else {
             return self.text.len() as u32;
         };
-        let line_end = self
-            .starts
-            .get(pos.line as usize + 1)
-            .map_or(self.text.len(), |s| *s as usize);
-        let line = &self.text[start as usize..line_end];
+        let line = &self.text[start as usize..self.line_end(pos.line as usize)];
+        if self.utf8 {
+            let mut column = (pos.character as usize).min(line.len());
+            while !line.is_char_boundary(column) {
+                column -= 1;
+            }
+            return start + column as u32;
+        }
         let mut units = 0;
         for (i, ch) in line.char_indices() {
-            if units >= pos.character {
+            units += ch.len_utf16() as u32;
+            if units > pos.character {
                 return start + i as u32;
             }
-            units += if self.utf8 { ch.len_utf8() as u32 } else { ch.len_utf16() as u32 };
         }
-        start + line.trim_end_matches('\n').len() as u32
+        start + line.len() as u32
     }
 }
 
@@ -255,7 +256,28 @@ impl Inner {
         buffers: Arc<OpenBuffers>,
         f: impl FnOnce(&mut Session<'_>) -> T + Send + 'static,
     ) -> Option<T> {
-        self.blocking(move |engine| engine.with_editor(&buffers.text, f)).await
+        self.query_named("query", buffers, f).await
+    }
+
+    async fn query_named<T: Send + 'static>(
+        self: &Arc<Self>,
+        method: &'static str,
+        buffers: Arc<OpenBuffers>,
+        f: impl FnOnce(&mut Session<'_>) -> T + Send + 'static,
+    ) -> Option<T> {
+        let queued = Instant::now();
+        let trace_timings = self.trace_timings;
+        self.blocking(move |engine| engine.with_editor(&buffers.text, |session| {
+            let started = Instant::now();
+            let result = f(session);
+            if trace_timings {
+                log("timing", format_args!(
+                    "{method} queue_us={} analysis_us={}",
+                    (started - queued).as_micros(), started.elapsed().as_micros()
+                ));
+            }
+            result
+        })).await
     }
 
     fn update_buffer(self: &Arc<Self>, path: PathBuf, update: BufferUpdate) {
@@ -281,25 +303,60 @@ impl Inner {
     }
 
     /// Recompute diagnostics shortly after the latest change and publish what differs.
-    fn schedule_diagnostics(self: &Arc<Self>) {
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let this = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            if this.generation.load(Ordering::SeqCst) != generation {
-                return; // superseded by a newer edit
-            }
-            this.publish_diagnostics(generation).await;
-        });
+    fn schedule_diagnostics(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.diagnostics_requested.notify_one();
     }
 
-    async fn publish_diagnostics(self: &Arc<Self>, generation: u64) {
+    async fn diagnostics_loop(self: &Arc<Self>, mut revisions: watch::Receiver<u64>) {
+        let changed = async |revisions: &mut watch::Receiver<u64>| {
+            tokio::select! {
+                _ = self.diagnostics_requested.notified() => {}
+                _ = revisions.changed() => {}
+            }
+        };
+        let mut published = HashMap::new();
+        self.schedule_diagnostics();
+        loop {
+            changed(&mut revisions).await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = changed(&mut revisions) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => break,
+                }
+            }
+            let disk_revision = *revisions.borrow_and_update();
+            let generation = self.generation.load(Ordering::SeqCst);
+            self.publish_diagnostics(generation, disk_revision, &mut published).await;
+        }
+    }
+
+    fn diagnostics_current(&self, generation: u64, disk_revision: u64) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+            && self.generation.load(Ordering::SeqCst) == generation
+            && *self.shared.disk_revision.borrow() == disk_revision
+    }
+
+    async fn publish_diagnostics(
+        self: &Arc<Self>,
+        generation: u64,
+        disk_revision: u64,
+        published: &mut HashMap<PathBuf, PublishedDiagnostics>,
+    ) {
         let utf8 = self.utf8();
         let buffers = self.snapshot();
-        let Some(all) = self
-            .query_with(buffers.clone(), move |session| {
+        if !self.diagnostics_current(generation, disk_revision) {
+            return;
+        }
+        let inner = self.clone();
+        let Some(Some(all)) = self
+            .query_named("diagnostics", buffers.clone(), move |session| {
+                if !inner.diagnostics_current(generation, disk_revision) {
+                    return None;
+                }
                 let diagnostics = session.diagnostics();
-                diagnostics
+                Some(diagnostics
                     .into_iter()
                     .filter(|(_, diags)| !diags.is_empty())
                     .map(|(path, diags)| {
@@ -334,7 +391,13 @@ impl Inner {
                                     source: Some("ebe".to_string()),
                                     message: d.message.clone(),
                                     related_information: related,
-                                    tags: unnecessary.then(|| vec![DiagnosticTag::UNNECESSARY]),
+                                    tags: if unnecessary {
+                                        Some(vec![DiagnosticTag::UNNECESSARY])
+                                    } else if d.code == Some(Code::Deprecated) {
+                                        Some(vec![DiagnosticTag::DEPRECATED])
+                                    } else {
+                                        None
+                                    },
                                     data: d.data.as_ref().and_then(|data| serde_json::to_value(data).ok()),
                                     ..Diagnostic::default()
                                 }
@@ -342,20 +405,18 @@ impl Inner {
                             .collect();
                         (path, lsp)
                     })
-                    .collect::<BTreeMap<_, _>>()
+                    .collect::<BTreeMap<_, _>>())
             })
             .await
         else {
             return;
         };
-        // Serialize publication even when an older computation took longer to finish.
-        let mut published = self.published.lock().await;
         let mut all = all;
         for path in published.keys() {
             all.entry(path.clone()).or_default();
         }
         for (path, diagnostics) in all {
-            if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation {
+            if !self.diagnostics_current(generation, disk_revision) {
                 return;
             }
             let version = buffers.version(&path);
@@ -412,6 +473,10 @@ impl LanguageServer for Backend {
             .text_document
             .as_ref()
             .is_some_and(|t| t.semantic_tokens.is_some());
+        let prepare_rename = params.capabilities.text_document.as_ref()
+            .and_then(|document| document.rename.as_ref())
+            .and_then(|rename| rename.prepare_support)
+            .unwrap_or(false);
         log(
             "initialize",
             format!(
@@ -437,10 +502,15 @@ impl LanguageServer for Backend {
                 )),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
+                type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 document_formatting_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
-                rename_provider: Some(OneOf::Left(true)),
+                rename_provider: Some(if prepare_rename {
+                    OneOf::Right(RenameOptions { prepare_provider: Some(true), work_done_progress_options: WorkDoneProgressOptions::default() })
+                } else {
+                    OneOf::Left(true)
+                }),
                 inlay_hint_provider: Some(OneOf::Left(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
                 code_lens_provider: Some(CodeLensOptions { resolve_provider: Some(false) }),
@@ -449,7 +519,7 @@ impl LanguageServer for Backend {
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
-                    code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+                    code_action_kinds: Some(vec![CodeActionKind::QUICKFIX, CodeActionKind::SOURCE_ORGANIZE_IMPORTS]),
                     ..CodeActionOptions::default()
                 })),
                 execute_command_provider: Some(ExecuteCommandOptions {
@@ -472,6 +542,8 @@ impl LanguageServer for Backend {
                         ..SemanticTokensOptions::default()
                     }),
                 ),
+                call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
+                experimental: Some(serde_json::json!({ "typeHierarchyProvider": true })),
                 ..ServerCapabilities::default()
             },
             server_info: Some(ServerInfo {
@@ -482,30 +554,20 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
-        let mut revisions = self.inner.shared.disk_revision.subscribe();
-        self.inner.schedule_diagnostics();
+        let revisions = self.inner.shared.disk_revision.subscribe();
         let inner = self.inner.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = inner.closed_signal.notified() => break,
-                    revision = revisions.changed() => {
-                        if revision.is_err() { break; }
-                        inner.schedule_diagnostics();
-                    }
-                }
+            tokio::select! {
+                _ = inner.closed_signal.notified() => {}
+                _ = inner.diagnostics_loop(revisions) => {}
             }
         });
     }
 
     async fn shutdown(&self) -> Result<()> {
         log("shutdown", "requested by the client");
-        let exit = self.inner.exit.clone();
-        tokio::spawn(async move {
-            // leave time for the shutdown response (and the client's `exit`) to go through
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            exit.notify_one();
-        });
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.closed_signal.notify_one();
         Ok(())
     }
 
@@ -520,7 +582,7 @@ impl LanguageServer for Backend {
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let Some(path) = file_path(&params.text_document.uri) else { return };
         // full sync: the last change carries the whole document
-        if let Some(change) = params.content_changes.into_iter().last() {
+        if let Some(change) = params.content_changes.into_iter().last().filter(|change| change.range.is_none()) {
             log(
                 "didChange",
                 format!("{} ({} bytes)", shown(&params.text_document.uri), change.text.len()),
@@ -550,7 +612,7 @@ impl LanguageServer for Backend {
         let utf8 = self.inner.utf8();
         let result = self
             .inner
-            .query(move |session| {
+            .query_named("hover", self.inner.snapshot(), move |session| {
                 let text = session.source(&path)?;
                 let index = LineIndex::new(&text, utf8);
                 let hover = session.hover(&path, index.offset(pos.position))?;
@@ -664,6 +726,14 @@ impl LanguageServer for Backend {
         features::rename(&self.inner, params).await
     }
 
+    async fn prepare_rename(&self, params: TextDocumentPositionParams) -> Result<Option<PrepareRenameResponse>> {
+        Ok(features::prepare_rename(&self.inner, params).await)
+    }
+
+    async fn goto_type_definition(&self, params: GotoTypeDefinitionParams) -> Result<Option<GotoTypeDefinitionResponse>> {
+        Ok(features::type_definition(&self.inner, params.text_document_position_params).await.map(GotoDefinitionResponse::Scalar))
+    }
+
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
         Ok(features::code_lens(&self.inner, params).await)
     }
@@ -721,37 +791,49 @@ impl LanguageServer for Backend {
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
-        let Some(path) = file_path(&params.text_document.uri) else { return Ok(None) };
-        let utf8 = self.inner.utf8();
-        let result = self
-            .inner
-            .query(move |session| {
-                let text = session.source(&path)?;
-                let formatted = session.format(&path)?;
-                if formatted == *text {
-                    return Some(Vec::new());
-                }
-                let index = LineIndex::new(&text, utf8);
-                Some(vec![TextEdit {
-                    range: index.range((0, text.len() as u32)),
-                    new_text: formatted,
-                }])
-            })
-            .await
-            .flatten();
-        log(
-            "formatting",
-            format!(
-                "{} -> {}",
-                shown(&params.text_document.uri),
-                match &result {
-                    Some(edits) if edits.is_empty() => "already formatted",
-                    Some(_) => "reformatted",
-                    None => "skipped (syntax errors)",
-                }
-            ),
-        );
-        Ok(result)
+        features::formatting(&self.inner, params).await
+    }
+
+    async fn prepare_call_hierarchy(
+        &self,
+        params: CallHierarchyPrepareParams,
+    ) -> Result<Option<Vec<CallHierarchyItem>>> {
+        Ok(features::prepare_call_hierarchy(&self.inner, params).await)
+    }
+
+    async fn incoming_calls(
+        &self,
+        params: CallHierarchyIncomingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyIncomingCall>>> {
+        Ok(features::incoming_calls(&self.inner, params).await)
+    }
+
+    async fn outgoing_calls(
+        &self,
+        params: CallHierarchyOutgoingCallsParams,
+    ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>> {
+        Ok(features::outgoing_calls(&self.inner, params).await)
+    }
+
+    async fn prepare_type_hierarchy(
+        &self,
+        params: TypeHierarchyPrepareParams,
+    ) -> Result<Option<Vec<TypeHierarchyItem>>> {
+        Ok(features::prepare_type_hierarchy(&self.inner, params).await)
+    }
+
+    async fn supertypes(
+        &self,
+        params: TypeHierarchySupertypesParams,
+    ) -> Result<Option<Vec<TypeHierarchyItem>>> {
+        Ok(features::supertypes(&self.inner, params).await)
+    }
+
+    async fn subtypes(
+        &self,
+        params: TypeHierarchySubtypesParams,
+    ) -> Result<Option<Vec<TypeHierarchyItem>>> {
+        Ok(features::subtypes(&self.inner, params).await)
     }
 }
 
@@ -761,9 +843,12 @@ fn encode_tokens(text: &str, utf8: bool, tokens: &[ebe_ide::SemanticToken]) -> V
     let mut out = Vec::with_capacity(tokens.len());
     let (mut prev_line, mut prev_start) = (0u32, 0u32);
     for token in tokens {
-        let (mut start, end) = (token.span.0 as usize, (token.span.1 as usize).min(text.len()));
-        while start < end {
-            let line_end = text[start..end].find('\n').map_or(end, |i| start + i);
+        let (start, end) = (token.span.0 as usize, (token.span.1 as usize).min(text.len()));
+        let first = index.starts.partition_point(|s| *s as usize <= start) - 1;
+        let last = index.starts.partition_point(|s| (*s as usize) < end);
+        for line in first..last {
+            let start = start.max(index.starts[line] as usize);
+            let line_end = end.min(index.line_end(line));
             if line_end > start {
                 let pos = index.position(start as u32);
                 let length = index.units(&text[start..line_end]);
@@ -780,8 +865,26 @@ fn encode_tokens(text: &str, utf8: bool, tokens: &[ebe_ide::SemanticToken]) -> V
                 prev_line = pos.line;
                 prev_start = pos.character;
             }
-            start = line_end + 1;
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_positions_exclude_line_endings_and_snap_to_character_boundaries() {
+        for (utf8, width) in [(true, 5), (false, 3)] {
+            let index = LineIndex::new("a😀\r\nb\r", utf8);
+            assert_eq!(index.offset(Position::new(0, 2)), 1);
+            assert_eq!(index.offset(Position::new(0, 99)), 5);
+            assert_eq!(index.position(5), Position::new(0, width));
+            assert_eq!(index.position(6), Position::new(0, width));
+            assert_eq!(index.position(7), Position::new(1, 0));
+            assert_eq!(index.offset(Position::new(1, 99)), 8);
+            assert_eq!(index.position(9), Position::new(2, 0));
+        }
+    }
 }

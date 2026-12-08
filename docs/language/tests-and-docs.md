@@ -81,7 +81,7 @@ fn parses_numbers(t: &mut Test) {
 A test runs in a process of its own and a panic ends that process, so when a subtest panics
 or calls `fatal` or `skip`, the test ends there and the subtests after it do not run.
 
-`#[test]` takes two arguments:
+`#[test]` takes three arguments:
 
 ```ebe
 #[test(panics = "index out of bounds")]
@@ -92,6 +92,9 @@ fn indexing_past_the_end() {
 
 #[test(ignore = "needs a display")]
 fn opens_a_window() { .. }
+
+#[test(allow_leaks = "the font cache lives as long as the program")]
+fn draws_text() { .. }
 ```
 
 * `panics = "text"` turns the test around: it passes only when it panics with a message
@@ -100,6 +103,34 @@ fn opens_a_window() { .. }
 * `ignore`, or `ignore = "reason"`, leaves the test out of a run; it is reported as
   ignored, with the reason. `ebe test --ignored` runs only such tests, and
   `--include-ignored` runs them with the others.
+* `allow_leaks = "reason"` lets the test leave memory allocated that nothing refers to
+  (below).
+
+**Leaked memory fails a test.** When a test passes in a development build, the
+[debug allocator](ownership.md#leak-reports) looks for blocks allocated since the test
+began that nothing refers to any more. If there are any, the test fails, and its output
+shows where they were allocated:
+
+```text
+test leaks ... FAILED
+
+---- leaks ----
+ebe: 2 blocks (20 bytes) allocated since the checkpoint are not referred to from anywhere
+  2 blocks, 20 bytes, the first allocation #12, allocated at:
+    grow_for
+    push
+    fmt
+    lose
+    leaks
+    main
+note: test leaked 2 blocks (20 bytes)
+```
+
+Memory a static still owns, such as a cache, is referred to and does not count. A test that
+fails for another reason or is skipped is not looked at, and neither is one whose threads are
+still running when it ends, since their stacks are not searched. `--leaks warn` lets such a
+test pass with a warning and the report, and `--leaks off` does not look. Leaks are looked
+for on macOS and Linux, not in release builds.
 
 Tests run side by side, one per core (`-j N` sets how many), with the project's root as the
 working directory and no standard input. What a test prints, to standard output and standard
@@ -116,12 +147,37 @@ ending with an unusual exit code says so.
 * `--show-output` shows what passing tests printed too.
 * `--format json` reports as JSON lines for tools: a `suite` event with `test_count` first,
   a `test` event per test (`ok`, `failed`, `ignored`, `skipped`, with `name`, `exec_time`,
-  and `output` and `reason` when there are any) after a `subtest` event for each of its
-  subtests, and a `suite` event with the totals last.
+  and `output`, `reason` and `leaked` (`blocks` and `bytes`) when there are any) after a
+  `subtest` event for each of its subtests, and a `suite` event with the totals last.
   Fields may be added later; none will be removed or change meaning.
 * `--release` and `--backend llvm` build the tests as `ebe build` builds programs.
 * `--core` runs the tests of the core library instead of the project's, for work on the
   compiler: they are the `*_test.ebe` files of `core`.
+* `--coverage` counts which lines of the project's own code the tests run (below).
+
+**Coverage.** `ebe test --coverage` builds the tests so that every function of the project
+counts how often each part of it runs, runs them, and prints a table of each file: the share
+of its lines with code that ran, and the lines that did not.
+
+```text
+file           lines      covered  missed lines
+src/main.ebe   66.7%         8/12  3, 16, 19-20
+total          66.7%         8/12
+
+wrote .ebe/coverage/lcov.info
+```
+
+`.ebe/coverage/lcov.info` holds the same in the LCOV format, with how many times each line
+ran and each function was called, for editors (such as the Coverage Gutters extension of VS
+Code) and coverage services. Only the project's own code is counted: not its test files or
+`#[test]` functions, its dependencies or the core library. A line counts as run when any
+code on it ran, so a line with a branch that was never taken still counts. A function the
+tests never call, `main` included, shows as lines not run. A test that panics writes
+nothing of what it ran; one that fails through `Test` or ends with `process::exit` does.
+With `--format json` the table goes to standard error. Coverage works with either backend
+and profile; the build has its own directories, so it does not replace the plain one. With
+`--target ios-sim` or `--target android` the tests count where they run, and what an
+Android device counted is brought back from it.
 
 ## Documentation
 
@@ -171,17 +227,55 @@ one of that name), `[shapes::Circle]` (by its package), `[Circle::area]` (a meth
 variant), with or without backticks inside. `ebe doc` warns about a bracketed path that
 names nothing documented; other text in brackets, such as `[1, 2]`, is left as it is.
 
-**Examples are tests.** `ebe test --doc` builds and runs every Ebe code block in the
-project's doc comments as a test, in a copy of the project under `.ebe/doctest`, so the
-example is code of the package it documents and sees what that package sees:
+**Examples are tests.** `ebe test` builds and runs every Ebe code block in the project's doc
+comments as a test, after the project's `#[test]` functions (`ebe test --doc` runs only the
+examples). They are built in a copy of the project under `.ebe/doctest`, so the example is
+code of the package it documents and sees what that package sees:
 
-* The block's statements are the test's body; its `use` lines go before the test. A block
-  with a `fn main` keeps its items, and the test calls `main`.
+* The block's statements are the test's body; its `use` lines and its items (`struct`,
+  `impl`, `fn` and the rest) go before the test. A block with a `fn main` keeps its items,
+  and the test calls `main` (with no arguments, when it takes the program's).
+* The package and its dependencies can be named without a `use`, as `raylib::init_window(..)`,
+  and a `?` in the block's statements fails the test with the error, whatever its type, so an
+  example reads as its users' code would.
 * After the opening fence, `ignore` leaves the example out, `no_run` only builds it, and
   `should_panic` makes it pass only by panicking. A block that names another language
-  (`text`, `toml`) is not an example.
+  (`text`, `toml`) is not an example. An indented block is one, as it is Ebe on the pages,
+  and so is a fence with no language; a `////` comment is not a doc comment.
 * A line that starts with `# ` is part of the example but not of the page: `# let base =
   3;` sets up what the shown lines use.
+* An example can say what it gives, and the test checks it:
+
+  ```ebe
+  let p = Path::new("src/net/tcp.ebe");
+  p.file_name()                 // => Some("tcp.ebe")
+  let ext = p.extension();      // => Some("ebe")
+  println("{}", p.file_name().unwrap());
+  // Output:
+  // tcp.ebe
+  ```
+
+  A statement followed by `// => text` passes when its value, shown with `{:?}`, is `text`;
+  after `let name = …;` it is `name` that is checked. A closing comment that starts with
+  `// Output:` holds the lines the example prints, `//` alone for an empty one; the test
+  passes only when it prints those lines (spaces at their ends and empty lines at the end
+  aside). The pages show the printed lines under the code, apart from it.
+* A block can show code from a file of the package instead of code of its own, so a longer
+  example stays a real program that is built, formatted and edited like any other:
+
+  ````text
+  /// ```ebe file="examples/blink.ebe" region="open"
+  /// ```
+  ````
+
+  The pages show the lines of `examples/blink.ebe` between `// region: open` and
+  `// endregion` (without `region`, the whole file), less the indentation they share, and
+  say which file they come from. Region markers are left out wherever the file is shown. A
+  file or region that is not there is a warning of `ebe doc`. Such a block is not a test
+  of its own: the file is.
+* `ebe test --doc --core` runs the core library's examples. They are written as its users
+  write them (`use core::json;`), and each is built in a package of its own beside the
+  library's.
 * An error in an example is reported at its line in the doc comment. The tests are named
   after where they are written: `doc_geo_line_12` is the example at line 12 of `geo.ebe`.
 

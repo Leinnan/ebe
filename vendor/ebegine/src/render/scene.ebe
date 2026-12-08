@@ -1,0 +1,733 @@
+//! A whole view of a lit scene in one call: [Renderer::render_view].
+//!
+//! The renderer's own calls ([Renderer::set_lighting], [Renderer::draw_shadows],
+//! [Renderer::draw_solid] and the rest) leave the passes to the game. That is right for a
+//! game that mixes its own drawing in, and it is all a device of the Baseline tier can do.
+//! A device of the High tier draws a view in more passes than a game should have to write
+//! out, and keeps textures from one frame to the next for them; `render_view` owns those
+//! passes and targets, and gives back what it drew into for the game and the
+//! post-processing to go on with.
+
+use core::math3d::{Mat4, Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, DepthAttachment, Encoder, Format, Gpu, PassDesc, Texture, TextureDesc, TextureKind};
+
+/// Which of a game's views a call of [Renderer::render_view] draws: the targets a view is
+/// drawn into, and what is kept of it from frame to frame, are the view's own. A game with
+/// one camera uses [ViewId::MAIN]; a screen split between players gives each a number.
+#[copy]
+pub struct ViewId {
+    index: u32,
+}
+
+impl ViewId {
+    /// The view of a game that has one.
+    pub const MAIN: ViewId = ViewId { index: 0 };
+
+    /// The view number `index`: 0 is [ViewId::MAIN].
+    pub fn new(index: u32) -> ViewId {
+        ViewId { index }
+    }
+
+    /// Its number.
+    pub fn index(self) -> u32 {
+        self.index
+    }
+}
+
+/// How [Renderer::render_view] draws a view.
+#[copy]
+pub struct SceneSettings {
+    /// The format of the scene's colour: half floats for light that post-processing makes
+    /// a picture of ([Format::Rgba16Float]), or the format of what is shown as it is.
+    pub format: Format,
+    /// Samples a texel: 1 without multisampling.
+    pub samples: u32,
+    /// What the target is cleared to before anything is drawn, in linear light.
+    pub clear: Vec4,
+    /// Whether the sky is drawn behind the solid things.
+    pub sky: bool,
+    /// Whether the lights' shadow maps are drawn. Without them, lights that cast shadows
+    /// read the maps of the frame before.
+    pub shadows: bool,
+    /// Whether the view is drawn after a prepass where it can be: on [Tier::High], with
+    /// one sample a texel. The prepass leaves [SceneTargets::normal] and
+    /// [SceneTargets::motion], and depth that shaders can read.
+    pub prepass: bool,
+    /// Whether the picture is moved by a part of a pixel, another each frame
+    /// ([jitter_of]), for the frames to be joined into one that has no stairs along its
+    /// edges ([ebegine::post::Taa]). Only a view drawn after a prepass is moved, since
+    /// only there is it known how to put the frames together again;
+    /// [SceneTargets::jitter] says how far.
+    pub jitter: bool,
+    /// Whether, and how, the light from all around is kept out of corners and creases:
+    /// what stands in its way is looked for in what the view itself saw, so only a view
+    /// drawn after a prepass has it ([SceneTargets::occlusion]).
+    pub occlusion: Occlusion,
+    /// Whether, and how, smooth surfaces mirror what else is in the picture: followed
+    /// through what the view itself saw, so only a view drawn after a prepass has it
+    /// ([SceneTargets::reflections]).
+    pub reflections: Reflections,
+    /// Whether, and how, what is lit in the picture lights what is beside it: followed
+    /// through what the view itself saw, so only a view drawn after a prepass has it
+    /// ([SceneTargets::bounced]).
+    pub bounce: Bounce,
+    /// Whether the light's mist is drawn ([Lighting::mist]), where it can be: on
+    /// [Tier::High].
+    pub mist: bool,
+    /// How see-through things are put over what is behind them: one by one from the
+    /// farthest ([Transparency::Sorted]), or all at once whatever their order
+    /// ([Transparency::Weighted]).
+    pub transparency: Transparency,
+    /// How far in front of the solid things see-through things fade into them, in the
+    /// world's units, so that smoke and glows do not end in a hard line where they meet a
+    /// wall: 0 for not at all. Only a view drawn after a prepass has it.
+    pub soft_edges: f32,
+    /// Whether the GPU finds which solid things are in view and draws them indirectly, one
+    /// draw for each material and mesh, from meshes it keeps together
+    /// ([Renderer::culls_on_gpu]): for scenes of many instances. What is skinned, morphed,
+    /// see-through, refracting, in an order of its own or of a [DynamicMesh] is still
+    /// culled by the CPU. Only a view drawn after a prepass has it.
+    pub gpu_culling: bool,
+    /// With [SceneSettings::gpu_culling], whether what is hidden behind other solid things
+    /// is left out too: first what was hidden in the frame before (against the farthest
+    /// depth of each part of its picture, kept as `scene hzb`), drawn into the prepass, and
+    /// then what of that the solid things now in front do not hide, drawn after it
+    /// (`scene cull late`, `scene prepass late`). The picture stays the same.
+    pub occlusion_culling: bool,
+    /// With [SceneSettings::gpu_culling], on a device with [Caps::multi_draw], whether the
+    /// draws the GPU fills that follow each other with one pipeline and one group of
+    /// textures are made in one call (`multi_draw_indexed_indirect`): those of one
+    /// material, or with [Renderer::set_bindless] all of one pipeline. Fewer calls, the
+    /// same picture. Metal makes the draws of a call one by one all the same.
+    pub multi_draw: bool,
+}
+
+/// How a view puts its see-through things ([Queue::Transparent]) over what is behind them
+/// ([SceneSettings::transparency]). What adds light ([Queue::Additive]) is added in any
+/// order either way.
+#[copy]
+pub enum Transparency {
+    /// One by one, the farthest first: right where they do not cross, wrong where one
+    /// reaches through another, and a thing seen through itself is drawn in its
+    /// triangles' order.
+    Sorted,
+    /// All at once, each one's colour and how much it covers added into sums weighted by
+    /// how near it is, and the sums put over what is behind in a pass after
+    /// (`scene weighted`, `scene weighted over`): the same whatever the order, close for
+    /// things of about the same colour and cover, washed out where a bright thing is
+    /// behind a dark one. With one sample a texel; with more, see-through things are
+    /// sorted.
+    Weighted,
+}
+
+impl SceneSettings {
+    /// Light as half floats, one sample a texel, cleared to black, with the sky and
+    /// shadows, after a prepass where there is one.
+    pub fn new() -> SceneSettings {
+        SceneSettings { format: Format::Rgba16Float, samples: 1, clear: Vec4::new(0.0, 0.0, 0.0, 1.0), sky: true, shadows: true, prepass: true, jitter: false, occlusion: Occlusion::off(), reflections: Reflections::off(), bounce: Bounce::off(), mist: true, transparency: Transparency::Sorted, soft_edges: 0.0, gpu_culling: false, occlusion_culling: false, multi_draw: false }
+    }
+
+    /// With what is lit in the picture lighting what is beside it, as [Bounce::new] finds
+    /// it.
+    pub fn bouncing(self) -> SceneSettings {
+        SceneSettings { bounce: Bounce::new(), ..self }
+    }
+
+    /// With smooth surfaces mirroring what else is in the picture, as [Reflections::new]
+    /// finds it.
+    pub fn mirroring(self) -> SceneSettings {
+        SceneSettings { reflections: Reflections::new(), ..self }
+    }
+
+    /// With the light from all around kept out of corners and creases, as
+    /// [Occlusion::new] finds them.
+    pub fn occluded(self) -> SceneSettings {
+        SceneSettings { occlusion: Occlusion::new(), ..self }
+    }
+
+    /// Moved by a part of a pixel each frame, for [ebegine::post::Taa] to join the frames.
+    pub fn jittered(self) -> SceneSettings {
+        SceneSettings { jitter: true, ..self }
+    }
+
+    /// With `samples` samples a texel.
+    pub fn multisampled(self, samples: u32) -> SceneSettings {
+        SceneSettings { samples, ..self }
+    }
+
+    /// Drawn in `format`.
+    pub fn with_format(self, format: Format) -> SceneSettings {
+        SceneSettings { format, ..self }
+    }
+}
+
+/// What [Renderer::render_view] drew a view into. The textures are the frame graph's: they
+/// are the same ones next frame while the view keeps its size.
+pub struct SceneTargets {
+    /// The scene's colour, resolved where there were several samples a texel.
+    pub color: Texture,
+    /// The scene's depth. Of [SceneSettings::samples] samples.
+    pub depth: Texture,
+    /// The normal of what each texel shows, in the world, and its roughness in alpha.
+    /// `None` where the view was drawn without a prepass.
+    pub normal: Option<Texture>,
+    /// How far what each texel shows moved since the frame before, in parts of the
+    /// target. `None` where the view was drawn without a prepass.
+    pub motion: Option<Texture>,
+    /// How far the picture was moved this frame for the frames to be joined, in pixels:
+    /// to the right and down. Nothing unless [SceneSettings::jitter] asked.
+    pub jitter: Vec2,
+    /// From where a point is in this frame's clip space to where it was in the one
+    /// before's, if it did not move in the world; neither with its frame's jitter. The
+    /// identity for a view that has no frame before.
+    pub clip_before_from_clip: Mat4,
+    /// Whether nearer is greater in `depth`: 1 at the near plane and 0 at the far one.
+    pub reversed: bool,
+    /// What `depth` holds of the solid things, as floats that the scene's own shaders
+    /// read while they draw into `depth`. `None` unless something asked to look through
+    /// what the view saw ([Shadows::contact], [SceneSettings::occlusion],
+    /// [SceneSettings::reflections], [SceneSettings::bounce]) and it was drawn after a
+    /// prepass. For all but the first it has every smaller level, a texel of each the
+    /// nearest of those it covers.
+    pub seen: Option<Texture>,
+    /// How much of the light from all around reaches what each texel shows, in alpha, and
+    /// the way the middle of it comes from, in the world, as a colour (half of each part,
+    /// and a half). `None` unless [SceneSettings::occlusion] asked and the view was drawn
+    /// after a prepass.
+    pub occlusion: Option<Texture>,
+    /// The light each texel mirrors of the picture itself, times how sure of it the
+    /// answer is, and how sure in alpha: nothing where a ray left the picture. `None`
+    /// unless [SceneSettings::reflections] asked and the view was drawn after a prepass.
+    pub reflections: Option<Texture>,
+    /// The light that what else is in the picture throws onto what each texel shows,
+    /// times how much of all the ways the texel faces something in the picture stands in,
+    /// and that part in alpha. `None` unless [SceneSettings::bounce] asked and the view
+    /// was drawn after a prepass.
+    pub bounced: Option<Texture>,
+    /// What the mist between the camera and each cell of what it sees adds to what is
+    /// seen through it, and in alpha how much of that it lets through: a block of cells,
+    /// a cell for every eight pixels and 64 deep. `None` unless the light has mist
+    /// ([Lighting::mist]) and the tier draws it.
+    pub mist: Option<Texture>,
+}
+
+// the place `index` (from 1) of the Halton sequence of `base`: between 0 and 1, and far
+// from the places just before it
+fn halton(index: u32, base: u32) -> f32 {
+    let (mut sum, mut part, mut left) = (0.0f32, 1.0f32, index);
+    while left > 0 {
+        part /= base as f32;
+        sum += part * (left % base) as f32;
+        left /= base;
+    }
+    sum
+}
+
+/// How far the picture of the frame number `frame` is moved for the frames to be joined,
+/// in pixels, each way between -0.5 and 0.5: eight places spread over the pixel, then the
+/// same eight again.
+pub fn jitter_of(frame: u64) -> Vec2 {
+    let index = (frame % 8) as u32 + 1;
+    Vec2::new(halton(index, 2) - 0.5, halton(index, 3) - 0.5)
+}
+
+fn shifted(column: Vec4, x: f32, y: f32) -> Vec4 {
+    Vec4::new(column.x + x * column.w, column.y + y * column.w, column.z, column.w)
+}
+
+// `view` with its picture moved by (x, y) in clip space after the division
+fn moved(view: &View, x: f32, y: f32) -> View {
+    let p = view.clip_from_view;
+    let clip_from_view = Mat4::from_cols(shifted(p.x_axis, x, y), shifted(p.y_axis, x, y), shifted(p.z_axis, x, y), shifted(p.w_axis, x, y));
+    View { clip_from_view, clip_from_world: clip_from_view * view.view_from_world, ..*view }
+}
+
+// from this frame's clip space to the one before's
+fn back(before: Option<Mat4>, now: Mat4) -> Mat4 {
+    match before {
+        Some(before) => before * now.inverse(),
+        None => Mat4::IDENTITY,
+    }
+}
+
+// the name of one of a view's targets or passes: the main view's are `scene`,
+// `scene depth` and so on, another's have its number
+fn scene_name(id: ViewId, what: str) -> String {
+    if id.index == 0 { format("scene{}", what) } else { format("scene {}{}", id.index, what) }
+}
+
+impl Renderer {
+    /// Draws all of `list` that `view` sees, lit by `lighting`, into targets of the
+    /// view's own, of the size of its viewport: the lights' shadow maps first, then the
+    /// solid things, the sky and the see-through things. Each pass is begun through
+    /// `graph`, which also keeps the targets, so they are named and timed with the rest of
+    /// the frame. Between [Renderer::begin] and the passes that show the result.
+    ///
+    /// What comes back is where the picture is: [SceneTargets::color] is what
+    /// post-processing takes, and a game that draws more into the scene (gizmos, a
+    /// selection's outline) begins a pass of its own that keeps `color` and `depth`.
+    ///
+    /// ```ebe no_run
+    /// # use core::math3d::Vec3;
+    /// # use ebegine::app::{App, AppDesc};
+    /// # use ebegine::shader::Library;
+    /// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+    /// # let frame = app.frame().unwrap();
+    /// # let mut library = Library::new();
+    /// # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+    /// # let mut graph = FrameGraph::new();
+    /// # let list = DrawList::new();
+    /// # let camera = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
+    /// # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+    /// # let time = frame.time as f32;
+    /// graph.begin();
+    /// renderer.begin(app.gpu(), time);
+    /// let view = camera.seen_in(Viewport::new(frame.width(), frame.height()));
+    /// let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+    /// // .. post-processing makes the picture of scene.color: Post::apply in ebegine::post ..
+    /// ```
+    ///
+    /// It sets the light itself ([Renderer::set_lighting]), so a frame of several views
+    /// calls it once for each, with a [ViewId] of its own.
+    ///
+    /// Work of the game's own that what is drawn reads, such as a compute pass that finds
+    /// where blades of grass stand and how many ([Crowd::indirect]) or a field of where
+    /// characters pushed them, is begun on `encoder` before the call: the GPU does it
+    /// before any pass of the view, its shadow maps too.
+    ///
+    /// On [Tier::High], with one sample a texel and unless [SceneSettings::prepass] is
+    /// off, the solid things are drawn twice: first their depth alone, with their normals
+    /// and how far they moved since the frame before ([SceneTargets::normal],
+    /// [SceneTargets::motion]), in a pass named `scene prepass`; then their colours, of
+    /// what is exactly as deep as that left it, so that a texel is lit once however many
+    /// things lie behind each other in it. The depth is then a float that runs from 1 at
+    /// the near plane to 0 at the far one ([SceneTargets::reversed]), and shaders can
+    /// read it. A material that does not test or write depth is drawn with the colours
+    /// alone. What moves is known to have moved where its draws have keys
+    /// ([DrawList::key]). With [SceneSettings::jitter] the whole picture is moved by a
+    /// part of a pixel that changes each frame; [SceneTargets::motion] leaves that out.
+    ///
+    /// What the prepass leaves is also where more of the picture is found before the
+    /// colours are drawn: the small shadows of [Shadows::contact], in a copy of its depth
+    /// as floats (`scene seen`), with [SceneSettings::occlusion] how much of the
+    /// light from all around reaches each texel (`scene ao`, `scene ao settle`), with
+    /// [SceneSettings::reflections] what each texel mirrors of the frame before
+    /// (`scene ssr`, `scene ssr settle`), and with [SceneSettings::bounce] the light that
+    /// what was lit in the frame before throws onto it (`scene gi`, `scene gi settle`).
+    /// For those last two the view's colour is one of two textures that take turns, so
+    /// [SceneTargets::color] is another texture each frame.
+    ///
+    /// Where the light has mist ([Lighting::mist], [Lighting::mist_boxes]) it is found
+    /// after the shadow maps are drawn, with or without a prepass, in two compute passes
+    /// (`scene mist`, `scene mist gather`), unless [SceneSettings::mist] is off.
+    pub fn render_view(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, view: &View, lighting: &Lighting, list: &DrawList, settings: &SceneSettings) -> SceneTargets {
+        let (width, height) = (view.viewport.width.max(1) as u32, view.viewport.height.max(1) as u32);
+        // the targets are the view's own: it is drawn over the whole of them
+        let view = View { viewport: Viewport::new(width, height), ..*view };
+        let samples = settings.samples.max(1);
+        let deep = settings.prepass && samples == 1 && self.stored.is_some();
+        // what the scene's shaders read of the view's own depth, where they ask to: with
+        // every smaller level where what stands in the light's way is looked for far around
+        let occluded = deep && settings.occlusion.is_on() && self.occluder.is_some();
+        let mirroring = deep && settings.reflections.is_on() && self.mirrorer.is_some();
+        let bouncing = deep && settings.bounce.is_on() && self.bouncer.is_some();
+        let seen = if occluded || mirroring || bouncing {
+            Some(graph.target(gpu, scene_name(id, " seen").as_str(), &TextureDesc { mips: gpu::mip_count(width, height), storage: true, ..TextureDesc::target(width, height, Format::R32Float) }))
+        } else if deep && (lighting.shadows.contact > 0.0 || settings.soft_edges > 0.0 || any_reading_depth(list)) {
+            Some(graph.target(gpu, scene_name(id, " seen").as_str(), &TextureDesc { storage: true, ..TextureDesc::target(width, height, Format::R32Float) }))
+        } else {
+            None
+        };
+        // and how much of the light from all around comes, which is remembered from frame
+        // to frame
+        let around = if occluded { Some(graph.history(gpu, scene_name(id, " ao").as_str(), &TextureDesc::target(width, height, Format::Rgba8))) } else { None };
+        let open = match &around {
+            Some(history) => Some(history.now.clone()),
+            None => None,
+        };
+        // and what is mirrored and what is thrown back, of the light the view was a frame
+        // ago; and the picture of the solid things, which what refracts shows bent
+        let refracting = deep && any_refracting(list);
+        // the scene's shaders read them from one texture of a layer each, which each is
+        // copied into once it is found: the third with every smaller level, for what
+        // refracts and is rough
+        // and what the decals laid on it, in the fourth (their colour) and fifth (the way they
+        // face)
+        let decaling = deep && list.decals.len() > 0 && self.decaler.is_some();
+        let pictures = if mirroring || bouncing || refracting || decaling {
+            let layers = if decaling { 5 } else if refracting { 3 } else { 2 };
+            let desc = if refracting { TextureDesc { kind: TextureKind::Array, layers, mips: gpu::mip_count(width, height), ..TextureDesc::target(width, height, Format::Rgba16Float) } } else { TextureDesc { kind: TextureKind::Array, layers, ..TextureDesc::target(width, height, Format::Rgba16Float) } };
+            Some(graph.target(gpu, scene_name(id, " pictures").as_str(), &desc))
+        } else {
+            None
+        };
+        let mirror = match &pictures {
+            Some(pictures) => {
+                if mirroring || bouncing {
+                    let lit = graph.history(gpu, scene_name(id, "").as_str(), &TextureDesc::target(width, height, settings.format));
+                    let found = if mirroring { Some(graph.history(gpu, scene_name(id, " ssr").as_str(), &TextureDesc::target(width, height, Format::Rgba16Float))) } else { None };
+                    let thrown = if bouncing { Some(graph.history(gpu, scene_name(id, " gi").as_str(), &TextureDesc::target(width, height, Format::Rgba16Float))) } else { None };
+                    Some(Mirror { lit, found, thrown, pictures: pictures.clone() })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let behind = if refracting { pictures.clone() } else { None };
+        let laid_on = if decaling { pictures.clone() } else { None };
+        // and the mist the view sees, in cells
+        let misty = settings.mist && self.mister.is_some() && any_mist(&lighting.mist, lighting.mist_boxes.as_slice());
+        let mist = if misty { Some(graph.target(gpu, scene_name(id, " mist").as_str(), &mist_target(width, height))) } else { None };
+        self.mist_now = if misty { Vec4::new(mist_reach(&view, &lighting.mist), 0.0, MIST_SLICES as f32, 0.0) } else { Vec4::ZERO };
+        self.light_scene(gpu, lighting, &view, ViewReads { seen: seen.clone(), around: open, pictures, mirrored: mirroring, bounced: bouncing, strength: settings.bounce.strength, mist: mist.clone() });
+        if settings.shadows {
+            self.draw_shadows_in(gpu, encoder, graph, list);
+        }
+        match &mist {
+            Some(gathered) => {
+                let history = graph.history(gpu, scene_name(id, " mist lit").as_str(), &mist_target(width, height));
+                self.find_mist(gpu, encoder, graph, scene_name(id, " mist").as_str(), id.index, &view, lighting, &history, gathered);
+            }
+            None => {}
+        }
+        if deep {
+            return self.render_view_deep(gpu, encoder, graph, id, &view, list, settings, seen, around, mirror, mist, behind, laid_on);
+        }
+        // where the view was a frame ago, for what compares the two
+        let before = match self.seen_before.get(&id.index) {
+            Some(before) => Some(*before),
+            None => None,
+        };
+        self.seen_now.insert(id.index, view.clip_from_world);
+        self.more = ViewMore { before, mist: self.mist_now, ..ViewMore::plain() };
+        let weighing = self.weighing_of(list, settings, samples);
+
+        let color = graph.color(gpu, scene_name(id, "").as_str(), width, height, settings.format);
+        let depth = graph.depth(gpu, scene_name(id, " depth").as_str(), width, height, samples);
+        {
+            let many = if samples > 1 { Some(graph.multisampled(gpu, scene_name(id, " samples").as_str(), width, height, settings.format, samples)) } else { None };
+            let (attachment, target) = match &many {
+                Some(many) => (ColorAttachment::resolved(many.view(), color.view(), settings.clear), Target::of(many.view(), Some(depth.view()))),
+                None => (ColorAttachment::clear(color.view(), settings.clear), Target::of(color.view(), Some(depth.view()))),
+            };
+            let mut pass = graph.pass(encoder, scene_name(id, "").as_str(), &PassDesc::with_depth([attachment].as_slice(), DepthAttachment::clear_and_store(depth.view())));
+            self.draw_solid(gpu, &pass, target, &view, list);
+            if settings.sky {
+                self.draw_sky(gpu, &pass, target, &view);
+            }
+            if !weighing {
+                self.draw_blended(gpu, &pass, target, &view, list);
+            }
+            pass.end();
+        }
+        if weighing {
+            self.weigh(gpu, encoder, graph, id, &view, list, &color, &depth);
+        }
+        self.more = ViewMore::plain();
+        SceneTargets { color, depth, normal: None, motion: None, jitter: Vec2::ZERO, clip_before_from_clip: back(before, view.clip_from_world), reversed: false, seen: None, occlusion: None, reflections: None, bounced: None, mist }
+    }
+}
+
+// whether anything of `list` is solid and refracts, and so is drawn after the picture of
+// the rest is kept
+fn any_refracting(list: &DrawList) -> bool {
+    for material in list.materials.iter() {
+        if material.refracts() && !material.queue().is_blended() {
+            return true;
+        }
+    }
+    false
+}
+
+// whether anything of `list` is see-through and reads the depth of the solid things
+fn any_reading_depth(list: &DrawList) -> bool {
+    for material in list.materials.iter() {
+        if material.reads_depth() && material.queue().is_blended() {
+            return true;
+        }
+    }
+    false
+}
+
+// what a view that looks into its own picture remembers: its light, what was found
+// mirrored, and what light was found thrown back
+struct Mirror {
+    lit: History,
+    found: Option<History>,
+    thrown: Option<History>,
+    // what the scene's shaders read of the two: a layer each
+    pictures: Texture,
+}
+
+// `view` with depth the other way round: 1 at the near plane and 0 at the far one, which is
+// where a float keeps what a far plane a long way off needs
+fn reversed(view: &View) -> View {
+    let p = view.clip_from_view;
+    // every column's depth is taken from its w
+    let x_axis = Vec4::new(p.x_axis.x, p.x_axis.y, p.x_axis.w - p.x_axis.z, p.x_axis.w);
+    let y_axis = Vec4::new(p.y_axis.x, p.y_axis.y, p.y_axis.w - p.y_axis.z, p.y_axis.w);
+    let mut z_axis = Vec4::new(p.z_axis.x, p.z_axis.y, p.z_axis.w - p.z_axis.z, p.z_axis.w);
+    let mut w_axis = Vec4::new(p.w_axis.x, p.w_axis.y, p.w_axis.w - p.w_axis.z, p.w_axis.w);
+    let (near, far) = (view.near, view.far);
+    // a camera with perspective: its two numbers again from the planes, since the
+    // difference of two that are nearly 1 has already lost what was to be kept
+    if p.z_axis.w == -1.0 && p.w_axis.w == 0.0 && near > 0.0 && far > near {
+        let usual = far / (near - far);
+        if (p.z_axis.z - usual).abs() <= 0.0001 * usual.abs() {
+            z_axis = Vec4::new(p.z_axis.x, p.z_axis.y, near / (far - near), -1.0);
+            w_axis = Vec4::new(p.w_axis.x, p.w_axis.y, near * far / (far - near), 0.0);
+        }
+    }
+    let clip_from_view = Mat4::from_cols(x_axis, y_axis, z_axis, w_axis);
+    View { clip_from_view, clip_from_world: clip_from_view * view.view_from_world, ..*view }
+}
+
+impl Renderer {
+    // a view as the High tier draws it: depth, normals and motion first, of the solid
+    // things alone; then the colours of exactly what that left in front, the sky, and the
+    // see-through things
+    fn render_view_deep(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, view: &View, list: &DrawList, settings: &SceneSettings, floats: Option<Texture>, around: Option<History>, mirror: Option<Mirror>, mist: Option<Texture>, behind: Option<Texture>, laid_on: Option<Texture>) -> SceneTargets {
+        let (width, height) = (view.viewport.width as u32, view.viewport.height as u32);
+        let steady = reversed(view);
+        // where the view was a frame ago, for what compares the two: without the jitter of
+        // either frame, so that what stands still is known to
+        let before = match self.seen_before.get(&id.index) {
+            Some(before) => Some(*before),
+            None => None,
+        };
+        let shift_before = match self.shift_before.get(&id.index) {
+            Some(shift) => *shift,
+            None => Vec2::ZERO,
+        };
+        let jitter = if settings.jitter { jitter_of(self.frame) } else { Vec2::ZERO };
+        // pixels to the right and down, as parts of clip space, where up is more
+        let shift = Vec2::new(2.0 * jitter.x / width as f32, -2.0 * jitter.y / height as f32);
+        let view = if settings.jitter { moved(&steady, shift.x, shift.y) } else { steady };
+        self.seen_now.insert(id.index, steady.clip_from_world);
+        self.shift_now.insert(id.index, shift);
+        let levels = match &behind {
+            Some(pictures) => pictures.mips(),
+            None => 0,
+        };
+        self.more = ViewMore { before, steady: Some(steady.clip_from_world), jitter: Vec4::new(shift.x, shift.y, shift_before.x, shift_before.y), reversed: true, mist: self.mist_now, behind: levels, decals: laid_on.is_some(), soft: if floats.is_some() { settings.soft_edges.max(0.0) } else { 0.0 }, depth: floats.is_some() };
+        // what refracts is left out until the picture of the rest is kept
+        self.parting = if behind.is_some() { PARTING_SOLID } else { PARTING_NONE };
+        let weighing = self.weighing_of(list, settings, 1);
+
+        let color = match &mirror {
+            Some(mirror) => mirror.lit.now.clone(),
+            None => graph.color(gpu, scene_name(id, "").as_str(), width, height, settings.format),
+        };
+        let depth = graph.target(gpu, scene_name(id, " depth").as_str(), &TextureDesc { target: true, ..TextureDesc::new(width, height, Format::Depth32) });
+        let normal = graph.color(gpu, scene_name(id, " normal").as_str(), width, height, Format::Rgba16Float);
+        let motion = graph.color(gpu, scene_name(id, " motion").as_str(), width, height, Format::Rg16Float);
+        // what the view sees of the solid things is found and sent once for both passes: by
+        // the GPU, of what it can draw, where it culls
+        // and with what was hidden a frame ago kept for a second turn, where it is asked for
+        let hzb = if settings.gpu_culling && settings.occlusion_culling && self.culls_on_gpu() { Some(graph.history(gpu, scene_name(id, " hzb").as_str(), &hzb_desc(width, height))) } else { None };
+        let hidden = match (&hzb, before) {
+            (Some(history), Some(before)) => if history.fresh { None } else { Some((&history.before, before, view.clip_from_world)) },
+            _ => None,
+        };
+        let mut culled = if settings.gpu_culling { self.cull(gpu, encoder, graph, scene_name(id, " cull").as_str(), &view, list, hidden) } else { None };
+        if settings.multi_draw && gpu.caps().multi_draw {
+            match &mut culled {
+                Some(culled) => culled.multi = true,
+                None => {}
+            }
+        }
+        self.gpu_culled = culled.is_some();
+        let seen = self.collect(&view, list, true, false, false);
+        self.gpu_culled = false;
+        let batch = if seen.len() > 0 { Some(self.upload(gpu, list, seen.as_slice())) } else { None };
+        {
+            let nothing = Vec4::ZERO;
+            let mut pass = graph.pass(encoder, scene_name(id, " prepass").as_str(), &PassDesc::with_depth([ColorAttachment::clear(normal.view(), nothing), ColorAttachment::clear(motion.view(), nothing)].as_slice(), DepthAttachment::clear_to(depth.view(), 0.0)));
+            self.stage = STAGE_PREPASS;
+            match &batch {
+                Some(batch) => self.submit(gpu, &pass, Target::new(Format::Rgba16Float, Some(Format::Depth32)), &view, list, batch, false),
+                None => {}
+            }
+            match &culled {
+                Some(culled) => self.submit_culled(gpu, &pass, Target::new(Format::Rgba16Float, Some(Format::Depth32)), &view, list, culled, false),
+                None => {}
+            }
+            self.stage = STAGE_PLAIN;
+            pass.end();
+        }
+        // what the prepass drew, as what hides things; what the first turn kept back and is
+        // not hidden by it, drawn after
+        match (&culled, &hzb) {
+            (Some(culled), Some(history)) => {
+                self.cull_late(gpu, encoder, graph, scene_name(id, "").as_str(), culled, &depth, &history.now);
+                if culled.late.is_some() {
+                    let mut pass = graph.pass(encoder, scene_name(id, " prepass late").as_str(), &PassDesc::with_depth([ColorAttachment::keep(normal.view()), ColorAttachment::keep(motion.view())].as_slice(), DepthAttachment::keep(depth.view())));
+                    self.stage = STAGE_PREPASS;
+                    self.submit_culled(gpu, &pass, Target::new(Format::Rgba16Float, Some(Format::Depth32)), &view, list, culled, true);
+                    self.stage = STAGE_PLAIN;
+                    pass.end();
+                }
+            }
+            _ => {}
+        }
+        match &floats {
+            Some(floats) => self.copy_depth(gpu, encoder, graph, scene_name(id, " seen").as_str(), &depth, floats),
+            None => {}
+        }
+        // the decals laid on what the prepass saw, for the solid things to be lit with, and
+        // their flat drawings left out
+        match (&mut self.decaler, &laid_on) {
+            (Some(decaler), Some(pictures)) => {
+                decaler.lay(gpu, encoder, graph, scene_name(id, " decals").as_str(), id.index, &view, 0.0, &depth, &normal, pictures, list.decals.as_slice());
+                self.decaled = true;
+            }
+            _ => {}
+        }
+        // what stands in the way of the light from all around, before anything is lit
+        let mut occlusion: Option<Texture> = None;
+        let frame = self.frame;
+        match (&mut self.occluder, &floats, &around) {
+            (Some(occluder), Some(floats), Some(history)) => {
+                let found = graph.color(gpu, scene_name(id, " ao found").as_str(), width, height, Format::Rgba8);
+                occluder.find(gpu, encoder, graph, scene_name(id, " ao").as_str(), id.index, &view, frame, floats, &normal, &motion, &found, history, &settings.occlusion);
+                occlusion = Some(history.now.clone());
+            }
+            _ => {}
+        }
+        // and what is mirrored of the frame before
+        let mut reflections: Option<Texture> = None;
+        match (&mut self.mirrorer, &floats, &mirror) {
+            (Some(mirrorer), Some(floats), Some(mirror)) => match &mirror.found {
+                Some(history) => {
+                    let found = graph.color(gpu, scene_name(id, " ssr found").as_str(), width, height, Format::Rgba16Float);
+                    mirrorer.find(gpu, encoder, graph, scene_name(id, " ssr").as_str(), id.index, &view, frame, floats, &normal, &motion, &mirror.lit.before, mirror.lit.fresh, &found, history, &settings.reflections);
+                    encoder.copy_texture(&history.now, 0, &mirror.pictures, 0, 0);
+                    reflections = Some(history.now.clone());
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        // and the light it throws back: a ray for every fourth texel
+        let mut bounced: Option<Texture> = None;
+        match (&mut self.bouncer, &floats, &mirror) {
+            (Some(bouncer), Some(floats), Some(mirror)) => match &mirror.thrown {
+                Some(history) => {
+                    let found = graph.color(gpu, scene_name(id, " gi found").as_str(), (width / 2).max(1), (height / 2).max(1), Format::Rgba16Float);
+                    bouncer.find(gpu, encoder, graph, scene_name(id, " gi").as_str(), id.index, &view, frame, floats, &normal, &motion, &mirror.lit.before, mirror.lit.fresh, &found, history, &settings.bounce.as_rays());
+                    encoder.copy_texture(&history.now, 0, &mirror.pictures, 1, 0);
+                    bounced = Some(history.now.clone());
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        {
+            let target = Target::of(color.view(), Some(depth.view()));
+            let mut pass = graph.pass(encoder, scene_name(id, "").as_str(), &PassDesc::with_depth([ColorAttachment::clear(color.view(), settings.clear)].as_slice(), DepthAttachment::keep(depth.view())));
+            self.stage = STAGE_AFTER;
+            match &batch {
+                Some(batch) => self.submit(gpu, &pass, target, &view, list, batch, false),
+                None => {}
+            }
+            match &culled {
+                Some(culled) => self.submit_culled(gpu, &pass, target, &view, list, culled, false),
+                None => {}
+            }
+            self.stage = STAGE_PLAIN;
+            if settings.sky {
+                self.draw_sky(gpu, &pass, target, &view);
+            }
+            if behind.is_none() && !weighing {
+                self.draw_blended(gpu, &pass, target, &view, list);
+            }
+            pass.end();
+        }
+        match &behind {
+            Some(pictures) => {
+                // the picture of the solid things and the sky, at every size, and then
+                // what refracts over it, nearer things hiding farther ones, and what is
+                // see-through
+                gpu.draw_texture_in(encoder, color.view(), pictures, 2, 0);
+                gpu.generate_mips_in(encoder, pictures, 2);
+                let target = Target::of(color.view(), Some(depth.view()));
+                let mut pass = graph.pass(encoder, scene_name(id, " refracting").as_str(), &PassDesc::with_depth([ColorAttachment::keep(color.view())].as_slice(), DepthAttachment::keep(depth.view())));
+                self.parting = PARTING_REFRACTING;
+                self.draw_solid(gpu, &pass, target, &view, list);
+                self.parting = PARTING_NONE;
+                if !weighing {
+                    self.draw_blended(gpu, &pass, target, &view, list);
+                }
+                pass.end();
+            }
+            None => {}
+        }
+        if weighing {
+            self.weigh(gpu, encoder, graph, id, &view, list, &color, &depth);
+        }
+        self.parting = PARTING_NONE;
+        self.decaled = false;
+        self.more = ViewMore::plain();
+        SceneTargets { color, depth, normal: Some(normal), motion: Some(motion), jitter, clip_before_from_clip: back(before, steady.clip_from_world), reversed: true, seen: floats, occlusion, reflections, bounced, mist }
+    }
+
+    // whether the see-through things of `list` are put over the view all at once: where the
+    // settings ask for it, with one sample a texel, there is something to sum, and every
+    // shader that sums is compiled
+    fn weighing_of(&mut self, list: &DrawList, settings: &SceneSettings, samples: u32) -> bool {
+        let asked = match settings.transparency {
+            Transparency::Weighted => true,
+            Transparency::Sorted => false,
+        };
+        if !asked || samples > 1 || self.weigher.is_none() {
+            return false;
+        }
+        let mut any = false;
+        for material in list.materials.iter() {
+            if queue_summed(material.queue()) {
+                any = true;
+                break;
+            }
+        }
+        any && self.weighted_ready(list)
+    }
+
+    // the see-through things of `list` over the view's `color`, tested against its `depth`:
+    // the ones that cover summed in a pass of their own, the sums put over the colour, and
+    // what adds light after them
+    fn weigh(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, view: &View, list: &DrawList, color: &Texture, depth: &Texture) {
+        let (width, height) = (view.viewport.width as u32, view.viewport.height as u32);
+        let sum = graph.color(gpu, scene_name(id, " weighted").as_str(), width, height, Format::Rgba16Float);
+        let left = graph.color(gpu, scene_name(id, " weighted left").as_str(), width, height, Format::Rgba8);
+        {
+            let all_left = Vec4::new(1.0, 1.0, 1.0, 1.0);
+            let mut pass = graph.pass(encoder, scene_name(id, " weighted").as_str(), &PassDesc::with_depth([ColorAttachment::clear(sum.view(), Vec4::ZERO), ColorAttachment::clear(left.view(), all_left)].as_slice(), DepthAttachment::keep(depth.view())));
+            let (stage, parting) = (self.stage, self.parting);
+            self.stage = STAGE_WEIGHTED;
+            self.weighing = WEIGHING_SUMMED;
+            self.parting = PARTING_NONE;
+            self.draw_blended(gpu, &pass, Target::of(sum.view(), Some(depth.view())), view, list);
+            self.stage = stage;
+            self.parting = parting;
+            pass.end();
+        }
+        let target = Target::of(color.view(), Some(depth.view()));
+        let mut pass = graph.pass(encoder, scene_name(id, " weighted over").as_str(), &PassDesc::with_depth([ColorAttachment::keep(color.view())].as_slice(), DepthAttachment::keep(depth.view())));
+        let mut errors: Vec<String> = Vec::new();
+        match &mut self.weigher {
+            Some(weigher) => {
+                weigher.put_over(gpu, &pass, target, &sum, &left, &mut errors);
+            }
+            None => {}
+        }
+        for error in errors.iter() {
+            self.errors.push(error.clone());
+        }
+        self.weighing = WEIGHING_ADDED;
+        self.draw_blended(gpu, &pass, target, view, list);
+        self.weighing = WEIGHING_ALL;
+        pass.end();
+    }
+}

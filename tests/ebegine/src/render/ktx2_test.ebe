@@ -1,0 +1,120 @@
+// KTX2 textures on the GPU: Basis data transcoded to a block format the GPU reads, with
+// the file's levels, and glTF pictures of KHR_texture_basisu.
+
+use core::math3d::{Mat4, Vec4};
+use ebegine::assets::{ktx2_target, texture_from_ktx2};
+use ebegine::gpu::{Format, SamplerDesc};
+use ebegine::render::{DrawList, Model};
+use basisu::Target;
+
+// the four quarters of vendor/basisu's test picture: red, green, blue and white from the
+// top left, with all its levels
+static KTX2_UASTC: [u8] = include_bytes("../../../../vendor/basisu/testdata/quarters_uastc.ktx2");
+static KTX2_ETC1S: [u8] = include_bytes("../../../../vendor/basisu/testdata/quarters_etc1s.ktx2");
+
+fn ktx2_near(a: (u8, u8, u8), b: (u8, u8, u8), by: i32) -> bool {
+    let near = |a: u8, b: u8| -> bool { (a as i32 - b as i32).abs() <= by };
+    near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2)
+}
+
+// whether a picture of the whole view shows the four quarters
+fn ktx2_quarters(texels: [u8], by: i32) -> bool {
+    ktx2_near(at(texels, 8, 8), (255, 0, 0), by) && ktx2_near(at(texels, 40, 8), (0, 255, 0), by) && ktx2_near(at(texels, 8, 56), (0, 0, 255), by) && ktx2_near(at(texels, 40, 40), (255, 255, 255), by)
+}
+
+#[test]
+fn basis_data_goes_to_the_gpu_in_a_block_format_it_reads() {
+    let mut stage = stage(Format::Rgba8);
+    let caps = stage.gpu.caps();
+    let plate = plate(&stage, 2.0);
+    let sampler = stage.gpu.sampler(&SamplerDesc::nearest());
+    for file in [(KTX2_UASTC, false, 40), (KTX2_ETC1S, true, 64)] {
+        let (bytes, srgb, by) = file;
+        let texture = texture_from_ktx2(&stage.gpu, "quarters", bytes, srgb).unwrap();
+        let (_, format) = ktx2_target(&caps, 32, 32, srgb);
+        assert(texture.format() == format);
+        assert_eq((texture.width(), texture.height(), texture.mips()), (32, 32, 6));
+        if caps.bc {
+            assert(format == Format::Bc7 || format == Format::Bc7Srgb);
+        }
+        let picture = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::ONE).with_texture(0, texture.view(), &sampler));
+        let mut list = DrawList::new();
+        list.draw(&plate, &picture, Mat4::IDENTITY);
+        let texels = show(&mut stage, &front(), &list);
+        assert(ktx2_quarters(texels.as_slice(), by));
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_gpu_without_block_formats_gets_plain_texels() {
+    let stage = stage(Format::Rgba8);
+    let mut caps = stage.gpu.caps();
+    caps.bc = false;
+    assert_eq(ktx2_target(&caps, 32, 32, true).1 == Format::Bc7Srgb, false);
+    caps.astc = false;
+    caps.etc2 = false;
+    let (target, format) = ktx2_target(&caps, 32, 32, true);
+    assert(format == Format::Rgba8Srgb);
+    assert(match target {
+        Target::Rgba32 => true,
+        _ => false,
+    });
+    // nor does a picture that is not of whole blocks
+    let all = stage.gpu.caps();
+    assert(ktx2_target(&all, 30, 32, false).1 == Format::Rgba8);
+    assert(ktx2_target(&all, 32, 30, false).1 == Format::Rgba8);
+}
+
+fn ktx2_word(bytes: &mut Vec<u8>, word: u32) {
+    bytes.extend_from_slice(word.to_le_bytes().as_slice());
+}
+
+// a square over the whole view, unlit, whose colour is the KTX2 picture of
+// KHR_texture_basisu; the PNG it falls back to is not in the file
+fn ktx2_glb() -> Vec<u8> {
+    let mut bin: Vec<u8> = Vec::new();
+    for n in [-1.0f32, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0] {
+        ktx2_word(&mut bin, n.to_bits());
+    }
+    for pair in [(0u32, 1u32), (2, 0), (2, 3)] {
+        ktx2_word(&mut bin, pair.0 | pair.1 << 16);
+    }
+    let picture_at = bin.len();
+    bin.extend_from_slice(KTX2_UASTC);
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let json = format("{{\"asset\":{{\"version\":\"2.0\"}},\"extensionsUsed\":[\"KHR_texture_basisu\",\"KHR_materials_unlit\"],\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}},\"extensions\":{{\"KHR_materials_unlit\":{{}}}}}}],\"textures\":[{{\"source\":1,\"sampler\":0,\"extensions\":{{\"KHR_texture_basisu\":{{\"source\":0}}}}}}],\"samplers\":[{{\"magFilter\":9728,\"minFilter\":9728}}],\"images\":[{{\"bufferView\":3,\"mimeType\":\"image/ktx2\"}},{{\"uri\":\"quarters.png\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"TEXCOORD_0\":1}},\"indices\":2,\"material\":0}}]}}],\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48}},{{\"buffer\":0,\"byteOffset\":48,\"byteLength\":32}},{{\"buffer\":0,\"byteOffset\":80,\"byteLength\":12}},{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-1,-1,0],\"max\":[1,1,0]}},{{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"}},{{\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}}]}}", bin.len(), picture_at, KTX2_UASTC.len());
+    let mut text: Vec<u8> = Vec::new();
+    text.extend_from_slice(json.as_str().bytes());
+    while text.len() % 4 != 0 {
+        text.push(32);
+    }
+    let mut glb: Vec<u8> = Vec::new();
+    ktx2_word(&mut glb, 0x46546c67);
+    ktx2_word(&mut glb, 2);
+    ktx2_word(&mut glb, (12 + 8 + text.len() + 8 + bin.len()) as u32);
+    ktx2_word(&mut glb, text.len() as u32);
+    ktx2_word(&mut glb, 0x4e4f534a);
+    glb.extend_from_slice(text.as_slice());
+    ktx2_word(&mut glb, bin.len() as u32);
+    ktx2_word(&mut glb, 0x004e4942);
+    glb.extend_from_slice(bin.as_slice());
+    glb
+}
+
+#[test]
+fn a_model_reads_the_ktx2_pictures_of_khr_texture_basisu() {
+    let mut stage = stage(Format::Rgba8);
+    let glb = ktx2_glb();
+    let model = match Model::from_glb(&stage.gpu, &stage.renderer, "basisu", glb.as_slice()) {
+        Ok(model) => model,
+        Err(error) => panic("no model: {}", error),
+    };
+    let mut list = DrawList::new();
+    model.draw(&mut list, Mat4::IDENTITY);
+    let texels = show(&mut stage, &front(), &list);
+    assert(ktx2_quarters(texels.as_slice(), 40));
+    assert(clean(&mut stage));
+}

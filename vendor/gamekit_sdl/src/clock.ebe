@@ -1,0 +1,68 @@
+//! Time through SDL's clock.
+
+use core::Cell;
+use sdl3;
+
+/// Seconds since SDL started counting (the first use of its clock), at nanosecond
+/// resolution. Needs no subsystem.
+pub fn now() -> f64 {
+    let ns = unchecked { sdl3::sys::SDL_GetTicksNS() };
+    ns as f64 / 1000000000.0
+}
+
+/// The longest frame a [FrameClock] reports, so a stall (a breakpoint, a window drag) does
+/// not hand a simulation a huge step.
+pub const MAX_FRAME_SECONDS: f32 = 0.25;
+
+/// Measures frames: [FrameClock::tick] once a frame gives the seconds since the last tick.
+#[copy]
+pub struct FrameClock {
+    last: f64,
+    /// The last frame's length, in seconds.
+    pub dt: f32,
+    /// Ticks so far.
+    pub frames: u64,
+}
+
+impl FrameClock {
+    /// A clock whose first tick reports a 60th of a second.
+    pub fn new() -> FrameClock {
+        FrameClock { last: -1.0, dt: 1.0 / 60.0, frames: 0 }
+    }
+
+    /// Ends a frame: the seconds since the previous tick (at most [MAX_FRAME_SECONDS]).
+    pub fn tick(&mut self) -> f32 {
+        let t = now();
+        self.dt = if self.last < 0.0 { 1.0 / 60.0 } else { ((t - self.last) as f32).clamp(0.0, MAX_FRAME_SECONDS) };
+        self.last = t;
+        self.frames += 1;
+        self.dt
+    }
+
+    /// Frames a second over the last frame (0 before the first).
+    pub fn fps(&self) -> f32 {
+        if self.dt > 0.0 { 1.0 / self.dt } else { 0.0 }
+    }
+}
+
+#[thread_local]
+static THREAD_FRAME: Cell<FrameClock> = Cell::new(FrameClock::new());
+
+/// Ticks this thread's frame clock: call once a frame, in the main loop. The seconds since
+/// the last call.
+pub fn frame_tick() -> f32 {
+    let mut clock = THREAD_FRAME.get();
+    let dt = clock.tick();
+    THREAD_FRAME.set(clock);
+    dt
+}
+
+/// The length of this thread's last frame ([frame_tick]), in seconds.
+pub fn frame_dt() -> f32 {
+    THREAD_FRAME.get().dt
+}
+
+/// Frames a second over this thread's last frame.
+pub fn frame_fps() -> f32 {
+    THREAD_FRAME.get().fps()
+}

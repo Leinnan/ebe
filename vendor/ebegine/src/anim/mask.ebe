@@ -1,0 +1,129 @@
+// Bone masks: how much of a layer each bone takes.
+
+/// A weight for each bone of a skeleton, from 0 (the bone keeps what is under the layer) to 1
+/// (it takes the layer's). Build one from subtrees and named bones, and join them.
+///
+/// ```ebe
+/// # use core::math3d::Transform;
+/// # let mut names: Vec<String> = Vec::new();
+/// # for name in ["root", "spine", "upperarm_l", "upperarm_r"].as_slice().iter() { names.push(String::from(*name)); }
+/// # let parents: Vec<i32> = [-1, 0, 1, 1].as_slice().to_vec();
+/// # let rest: Vec<Transform> = [Transform::IDENTITY, Transform::IDENTITY, Transform::IDENTITY, Transform::IDENTITY].as_slice().to_vec();
+/// # let skeleton = Skeleton::new(names, parents, rest)?;
+/// let upper = BoneMask::subtree(&skeleton, skeleton.find("spine").unwrap());
+/// let left_arm = BoneMask::subtree(&skeleton, skeleton.find("upperarm_l").unwrap());
+/// let swing = upper.minus(&left_arm);       // a sword arm and the chest, the shield arm held
+/// # assert(swing.weight(1) == 1.0 && swing.weight(3) == 1.0 && swing.weight(2) == 0.0);
+/// ```
+pub struct BoneMask {
+    weights: Vec<f32>,
+}
+
+impl BoneMask {
+    /// No bone at all, for a skeleton of `bones` bones.
+    pub fn none(bones: usize) -> BoneMask {
+        let mut weights: Vec<f32> = Vec::with_capacity(bones);
+        for _ in 0..bones {
+            weights.push(0.0);
+        }
+        BoneMask { weights }
+    }
+
+    /// Every bone, for a skeleton of `bones` bones.
+    pub fn all(bones: usize) -> BoneMask {
+        let mut weights: Vec<f32> = Vec::with_capacity(bones);
+        for _ in 0..bones {
+            weights.push(1.0);
+        }
+        BoneMask { weights }
+    }
+
+    /// Bone `bone` of `skeleton` and every bone that hangs from it.
+    pub fn subtree(skeleton: &Skeleton, bone: usize) -> BoneMask {
+        let mut mask = BoneMask::none(skeleton.len());
+        for b in 0..skeleton.len() {
+            if skeleton.is_within(b, bone) {
+                mask.weights[b] = 1.0;
+            }
+        }
+        mask
+    }
+
+    /// The subtrees of the bones named `names`; names the skeleton has not are left out.
+    pub fn subtrees(skeleton: &Skeleton, names: [str]) -> BoneMask {
+        let mut mask = BoneMask::none(skeleton.len());
+        for name in names {
+            if let Some(bone) = skeleton.find(name) {
+                mask = mask.union(&BoneMask::subtree(skeleton, bone));
+            }
+        }
+        mask
+    }
+
+    /// The bones named `names` only, not what hangs from them.
+    pub fn bones(skeleton: &Skeleton, names: [str]) -> BoneMask {
+        let mut mask = BoneMask::none(skeleton.len());
+        for name in names {
+            if let Some(bone) = skeleton.find(name) {
+                mask.weights[bone] = 1.0;
+            }
+        }
+        mask
+    }
+
+    /// How many bones it has a weight for.
+    pub fn len(&self) -> usize {
+        self.weights.len()
+    }
+
+    /// The weight of bone `bone`; 0 past the end.
+    pub fn weight(&self, bone: usize) -> f32 {
+        if bone < self.weights.len() { self.weights[bone] } else { 0.0 }
+    }
+
+    /// The same with bone `bone` at `weight`, from 0 to 1.
+    pub fn with(self, bone: usize, weight: f32) -> BoneMask {
+        let mut mask = self;
+        if bone < mask.weights.len() {
+            mask.weights[bone] = weight.clamp(0.0, 1.0);
+        }
+        mask
+    }
+
+    /// Each bone at the larger of its two weights.
+    pub fn union(&self, other: &BoneMask) -> BoneMask {
+        let n = self.weights.len().max(other.weights.len());
+        let mut weights: Vec<f32> = Vec::with_capacity(n);
+        for b in 0..n {
+            weights.push(self.weight(b).max(other.weight(b)));
+        }
+        BoneMask { weights }
+    }
+
+    /// Each bone's weight less `other`'s, down to 0.
+    pub fn minus(&self, other: &BoneMask) -> BoneMask {
+        let mut weights: Vec<f32> = Vec::with_capacity(self.weights.len());
+        for b in 0..self.weights.len() {
+            weights.push((self.weights[b] - other.weight(b)).max(0.0));
+        }
+        BoneMask { weights }
+    }
+
+    /// Each bone at one less its weight: the rest of the body.
+    pub fn inverted(&self) -> BoneMask {
+        let mut weights: Vec<f32> = Vec::with_capacity(self.weights.len());
+        for w in &self.weights {
+            weights.push(1.0 - *w);
+        }
+        BoneMask { weights }
+    }
+
+    /// Each weight times `factor`, kept from 0 to 1.
+    pub fn scaled(&self, factor: f32) -> BoneMask {
+        let mut weights: Vec<f32> = Vec::with_capacity(self.weights.len());
+        for w in &self.weights {
+            weights.push((*w * factor).clamp(0.0, 1.0));
+        }
+        BoneMask { weights }
+    }
+}

@@ -1,0 +1,125 @@
+// The app without a window: frames go to its own texture, which is read back.
+
+use core::fs;
+use core::math3d::Vec4;
+use core::testing::Test;
+use ebegine::app::{App, AppDesc};
+use ebegine::audio::Mixer;
+use ebegine::gpu::{ColorAttachment, Format, PassDesc};
+use gfx_core::Image;
+use sdl3::Haptic;
+
+/// Draws one frame that is all of one colour; false when the loop has ended.
+fn draw(app: &mut App, color: Vec4) -> bool {
+    let frame = match app.frame() {
+        Some(frame) => frame,
+        None => return false,
+    };
+    {
+        let mut pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), color)].as_slice()));
+        pass.end();
+    }
+    app.finish(frame);
+    true
+}
+
+#[test]
+fn an_app_without_a_window_draws_frames_to_its_texture() {
+    let mut app = App::new(&AppDesc::headless(64, 48)).unwrap();
+    assert_eq(app.size(), (64, 48));
+    assert(app.window().is_none());
+    assert_eq(app.format(), Format::Rgba8Srgb);
+    assert(app.captured().is_err());
+
+    let mut frames = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        assert_eq(frame.number, frames);
+        assert_eq((frame.width(), frame.height()), (64, 48));
+        assert(!frame.on_screen());
+        assert(frame.dt > 0.0 && frame.dt <= 0.25);
+        assert(app.events().is_empty());
+        {
+            let red = frames as f32 / 2.0;
+            let mut pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), Vec4::new(red, 0.0, 1.0, 1.0))].as_slice()));
+            pass.end();
+        }
+        app.finish(frame);
+        frames += 1;
+        if frames == 3 {
+            app.quit();
+        }
+    }
+    assert_eq(frames, 3);
+    assert(!app.is_running());
+
+    // the last frame's colour, encoded as the sRGB texture holds it
+    let image = app.captured().unwrap();
+    assert_eq((image.width, image.height), (64, 48));
+    let texel = image.get(10, 10);
+    assert_eq((texel.r, texel.g, texel.b, texel.a), (255, 0, 255, 255));
+    assert_eq(app.gpu().error_count(), 0);
+}
+
+#[test]
+fn a_screenshot_is_the_next_frame_as_a_png_file(t: &mut Test) {
+    let path = format("{}", t.temp_dir().join("frame.png"));
+    let mut app = App::new(&AppDesc::headless(20, 10)).unwrap();
+    assert(draw(&mut app, Vec4::new(1.0, 0.0, 0.0, 1.0)));
+    assert(!fs::exists(path.as_str()));
+    app.screenshot(path.as_str());
+    assert(draw(&mut app, Vec4::new(0.0, 1.0, 0.0, 1.0)));
+    assert(draw(&mut app, Vec4::new(0.0, 0.0, 1.0, 1.0)));
+
+    let saved = Image::decode(fs::read(path.as_str()).unwrap().as_slice()).unwrap();
+    assert_eq((saved.width, saved.height), (20, 10));
+    let texel = saved.get(19, 9);
+    assert_eq((texel.r, texel.g, texel.b, texel.a), (0, 255, 0, 255));
+    assert_eq(app.gpu().error_count(), 0);
+}
+
+#[test]
+fn a_linear_target_is_asked_for_by_the_description() {
+    let mut app = App::new(&AppDesc { srgb: false, ..AppDesc::headless(4, 4) }).unwrap();
+    assert_eq(app.format(), Format::Rgba8);
+    assert(draw(&mut app, Vec4::new(0.5, 0.0, 0.0, 1.0)));
+    let texel = app.captured().unwrap().get(0, 0);
+    assert(texel.r == 127 || texel.r == 128);
+    app.quit();
+    assert(!draw(&mut app, Vec4::new(0.0, 0.0, 0.0, 1.0)));
+}
+
+// What only a phone has is asked for the same way everywhere, and a desktop has none of it.
+#[cfg(not(any(os = "ios", os = "android")))]
+#[test]
+fn a_desktop_has_no_motor_and_tells_nothing_of_a_phone() {
+    let mut app = App::new(&AppDesc::headless(8, 8)).unwrap();
+    app.haptic(Haptic::Light);
+    app.haptic(Haptic::Heavy);
+    assert(app.accessibility().is_none());
+    assert(app.screen_edges().is_none());
+    // asking the display for a rate does nothing here, and frames go on
+    app.set_display_rate(60.0);
+    assert(draw(&mut app, Vec4::new(0.0, 0.0, 0.0, 1.0)));
+    app.set_display_rate(0.0);
+    assert(draw(&mut app, Vec4::new(0.0, 0.0, 0.0, 1.0)));
+    let mut mixer = Mixer::silent().unwrap();
+    assert(!mixer.set_session(false, true, false));
+    mixer.unload();
+}
+
+// On a phone the system answers an app, whatever it answers; a test in the simulator is a
+// program without a bundle, which has no one to ask.
+#[cfg(any(os = "ios", os = "android"))]
+#[test]
+fn a_phone_tells_an_app_its_accessibility_settings() {
+    let app = App::new(&AppDesc::headless(8, 8)).unwrap();
+    app.haptic(Haptic::Light);
+    if let Some(settings) = app.accessibility() {
+        assert(settings.text_size.len() > 0, "the size of text asked for has a name");
+    }
+    assert(app.screen_edges().is_none(), "no window, no edges");
+}

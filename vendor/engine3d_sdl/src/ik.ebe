@@ -1,0 +1,116 @@
+// Inverse kinematics: turning the joints of a chain so its end reaches a point.
+
+use core::math3d::{Quat, Vec3};
+
+/// The two turns that bring the end of a two-bone limb (a thigh and a shin, an upper arm and a
+/// forearm) to `target`, bending the middle joint toward `pole`: where a knee or an elbow
+/// points. `root`, `mid` and `end` are where the joints are now. The first turn is about
+/// `root` and carries the rest of the limb; the second is about where the middle joint is
+/// after it. Both are in the space the points are given in. A target out of reach leaves the
+/// limb straight toward it; the bones keep their lengths.
+///
+/// ```ebe
+/// # use core::math3d::Vec3;
+/// # let (hip, knee, ankle) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.5, 0.05), Vec3::new(0.0, 0.0, 0.0));
+/// # let foot_target = Vec3::new(0.0, 0.2, 0.3);
+/// # let forward = Vec3::new(0.0, 0.0, 1.0);
+/// let (hip_turn, knee_turn) = two_bone_ik(hip, knee, ankle, foot_target, hip + forward);
+/// ```
+pub fn two_bone_ik(root: Vec3, mid: Vec3, end: Vec3, target: Vec3, pole: Vec3) -> (Quat, Quat) {
+    let a = (mid - root).length();
+    let b = (end - mid).length();
+    let to_target = target - root;
+    let reach = to_target.length();
+    if a < 1e-6 || b < 1e-6 || reach < 1e-6 {
+        return (Quat::IDENTITY, Quat::IDENTITY);
+    }
+    let dir = to_target / reach;
+    // keep a sliver of bend at full stretch, so the pole still decides the plane
+    let c = reach.clamp((a - b).abs() + 1e-4, a + b - 1e-4);
+    // the plane of the bend: toward the pole, else toward where the middle joint is now
+    let mut side = bend_side(pole - root, dir);
+    if side.length_squared() < 1e-12 {
+        side = bend_side(mid - root, dir);
+    }
+    if side.length_squared() < 1e-12 {
+        side = dir.any_orthonormal_vector();
+    }
+    let side = side.normalize();
+    let cos_a = ((a * a + c * c - b * b) / (2.0 * a * c)).clamp(-1.0, 1.0);
+    let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+    let new_mid = root + dir * (a * cos_a) + side * (a * sin_a);
+    let new_end = root + dir * c;
+    let first = arc(mid - root, new_mid - root);
+    let moved_end = root + first * (end - root);
+    let second = arc(moved_end - new_mid, new_end - new_mid);
+    (first, second)
+}
+
+/// The part of `v` across `dir`, a direction of length 1.
+fn bend_side(v: Vec3, dir: Vec3) -> Vec3 {
+    v - dir * v.dot(dir)
+}
+
+/// The shortest turn from the direction of `from` to that of `to`; none if either is zero.
+fn arc(from: Vec3, to: Vec3) -> Quat {
+    let (f, t) = (from.normalize_or_zero(), to.normalize_or_zero());
+    if f.length_squared() == 0.0 || t.length_squared() == 0.0 {
+        return Quat::IDENTITY;
+    }
+    Quat::from_rotation_arc(f, t)
+}
+
+/// Moves the joints of a chain, root first, so its last joint reaches `target`, keeping the
+/// distance between each pair of neighbours (FABRIK: forward and backward reaching). The root
+/// stays put. A target out of reach stretches the chain straight toward it. It stops once the
+/// end is within `tolerance` of the target, or after `max_iterations` passes; whether it got
+/// there. [Pose::fabrik] turns the bones of a skeleton to match.
+pub fn fabrik(joints: [mut Vec3], target: Vec3, tolerance: f32, max_iterations: u32) -> bool {
+    let n = joints.len();
+    if n < 2 {
+        return n == 1 && joints[0].distance(target) <= tolerance;
+    }
+    let mut lengths = Vec::with_capacity(n - 1);
+    let mut total = 0.0;
+    for i in 0..n - 1 {
+        let l = joints[i].distance(joints[i + 1]);
+        lengths.push(l);
+        total += l;
+    }
+    let root = joints[0];
+    if root.distance(target) >= total {
+        let dir = (target - root).normalize_or_zero();
+        for i in 0..n - 1 {
+            joints[i + 1] = joints[i] + dir * lengths[i];
+        }
+        return joints[n - 1].distance(target) <= tolerance;
+    }
+    for _ in 0..max_iterations {
+        if joints[n - 1].distance(target) <= tolerance {
+            return true;
+        }
+        // backward: pin the end to the target and pull each joint toward the one after it
+        joints[n - 1] = target;
+        let mut i = n - 1;
+        while i > 0 {
+            i -= 1;
+            joints[i] = toward(joints[i + 1], joints[i], lengths[i]);
+        }
+        // forward: pin the root back and push each joint from the one before it
+        joints[0] = root;
+        for i in 0..n - 1 {
+            joints[i + 1] = toward(joints[i], joints[i + 1], lengths[i]);
+        }
+    }
+    joints[n - 1].distance(target) <= tolerance
+}
+
+/// The point `length` from `from` in the direction of `to`; `to` itself if they meet.
+fn toward(from: Vec3, to: Vec3, length: f32) -> Vec3 {
+    let d = to - from;
+    let l = d.length();
+    if l < 1e-9 {
+        return to;
+    }
+    from + d * (length / l)
+}

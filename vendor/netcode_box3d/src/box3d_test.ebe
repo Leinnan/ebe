@@ -1,0 +1,193 @@
+// Tests of body states as bytes, snapshots, rollback and correction blending, on real
+// Box3D worlds.
+
+use box3d::{Body, BodyDef, BodyState, KINEMATIC_BODY, Quat, ShapeDef, Sphere, Vec3, World, WorldDef};
+use netcode::{Interpolate, Reader, Writer};
+
+const STEP: f32 = 1.0 / 64.0;
+
+fn world() -> World {
+    let mut def = WorldDef::new();
+    def.workers = 1;
+    let world = World::new(&def).unwrap();
+    let ground = world.create_body(&BodyDef::fixed(Vec3::new(0.0, -0.5, 0.0)));
+    ground.add_box(&ShapeDef::new(), Vec3::new(50.0, 0.5, 50.0));
+    world
+}
+
+fn ball(world: World, at: Vec3) -> Body {
+    let body = world.create_body(&BodyDef::dynamic(at));
+    body.add_sphere(&ShapeDef::new(), Sphere::new(Vec3::zero(), 0.5));
+    body
+}
+
+fn moving() -> BodyState {
+    BodyState {
+        position: Vec3::new(12.25, -3.5, 1000.125),
+        rotation: Quat::from_axis_angle(Vec3::new(1.0, 2.0, -0.5).normalize(), 1.3),
+        linear_velocity: Vec3::new(-20.0, 3.3, 0.01),
+        angular_velocity: Vec3::new(0.5, -7.0, 2.25),
+        awake: true,
+    }
+}
+
+#[test]
+fn states_are_small_and_close() {
+    let format = StateFormat::DEFAULT;
+    let state = moving();
+    let mut w = Writer::new();
+    write_state(&mut w, &state, &format);
+    assert_eq(w.len(), 29);
+    let back = read_state(&mut Reader::new(w.bytes()), &format).unwrap();
+    assert_eq((back.position.x, back.position.y, back.position.z), (12.25, -3.5, 1000.125));
+    assert(angle_between(back.rotation, state.rotation) < 0.002);
+    assert(back.linear_velocity.distance(state.linear_velocity) < 0.005);
+    assert(back.angular_velocity.distance(state.angular_velocity) < 0.003);
+    assert(back.awake);
+    // rounding twice changes nothing
+    let once = quantize(&state, &format);
+    let twice = quantize(&once, &format);
+    assert(once.linear_velocity.distance(twice.linear_velocity) == 0.0);
+
+    // a still body leaves its velocities out
+    let mut still = state;
+    still.linear_velocity = Vec3::zero();
+    still.angular_velocity = Vec3::zero();
+    still.awake = false;
+    let mut s = Writer::new();
+    write_state(&mut s, &still, &format);
+    assert_eq(s.len(), 17);
+    let back = read_state(&mut Reader::new(s.bytes()), &format).unwrap();
+    assert(!back.awake && back.linear_velocity.length() == 0.0);
+    assert(read_state(&mut Reader::new([4u8].as_slice()), &format).is_err());
+    assert(Tolerance::DEFAULT.accepts(&state, &quantize(&state, &format)));
+}
+
+#[test]
+fn snapshots_fit_datagrams_and_reach_the_mirror() {
+    let server = world();
+    let client = world();
+    let mut replicator = Replicator::new(StateFormat::DEFAULT);
+    let mut mirror = Mirror::new(StateFormat::DEFAULT, STEP as f64, 0.05);
+    for i in 0..100 {
+        let at = Vec3::new((i % 10) as f32 * 2.0, 1.0 + (i / 10) as f32 * 2.0, 0.0);
+        let id = replicator.add(ball(server, at));
+        let mut def = BodyDef::dynamic(Vec3::new(0.0, 50.0, 0.0));
+        def.body_type = KINEMATIC_BODY;
+        let mirrored = client.create_body(&def);
+        let role = if i == 0 { Role::Predicted } else { Role::Interpolated };
+        if i != 99 {
+            mirror.add(id, mirrored, role);
+        }
+    }
+    let mut now = 0.0;
+    for tick in 0..32u32 {
+        server.step(STEP, 4);
+        now += STEP as f64;
+        if tick % 2 == 0 {
+            let messages = replicator.snapshots(tick, [7u8].as_slice(), 1175);
+            assert(messages.len() >= 3);
+            for m in messages.iter() {
+                assert(m.len() <= 1175);
+                let mut r = Reader::new(m.as_slice());
+                assert_eq(r.read_u8(), Ok(7));
+                let snapshot = mirror.read_snapshot(&mut r, now).unwrap();
+                assert_eq(snapshot.tick, tick);
+                for id in snapshot.unknown.iter() {
+                    assert_eq(*id, 100);
+                }
+                for (_, state) in snapshot.predicted.iter() {
+                    assert(state.position.x == 0.0);
+                }
+            }
+        }
+    }
+    mirror.place_interpolated(now);
+    // each interpolated body is where its server body was a moment ago: falling, near it
+    let id = replicator.ids()[55];
+    let theirs = replicator.body(id).unwrap().position();
+    let ours = mirror.body(id).unwrap().position();
+    assert(ours.distance(theirs) < 0.5);
+    assert(ours.y > theirs.y);
+    // the predicted one is left to the client
+    assert_eq(mirror.body(replicator.ids()[0]).unwrap().position().y, 50.0);
+    assert(mirror.remove(id).is_some() && mirror.body(id).is_none());
+    server.destroy();
+    client.destroy();
+}
+
+#[test]
+fn a_wrong_prediction_rolls_back_and_steps_again() {
+    // the server and the client drop the same ball; the server's gets a push the client
+    // did not predict
+    let server = world();
+    let client = world();
+    let theirs = ball(server, Vec3::new(0.0, 5.0, 0.0));
+    let ours = ball(client, Vec3::new(0.0, 5.0, 0.0));
+    let mut rewinder = Rewinder::new(Tolerance::DEFAULT);
+    rewinder.track(ours);
+    let mut blend = CorrectionBlend::new();
+    let mut server_states: Vec<BodyState> = Vec::new();
+    for tick in 0..40u32 {
+        if tick == 10 {
+            theirs.apply_linear_impulse_to_center(Vec3::new(4.0 * theirs.mass(), 0.0, 0.0), true);
+        }
+        server.step(STEP, 4);
+        server_states.push(theirs.capture_state());
+        client.step(STEP, 4);
+        rewinder.record(tick);
+    }
+    // the server's states for the ticks before the push agree
+    assert(rewinder.confirm(5, [(ours, server_states[5])].as_slice()).is_none());
+    assert(rewinder.state_at(ours, 4).is_none());
+    // the snapshot of tick 20 says the ball moved: roll back and step 21..39 again
+    blend.before_rollback(rewinder.bodies());
+    let shown = blend.transform(ours).p;
+    let from = rewinder.confirm(20, [(ours, server_states[20])].as_slice()).unwrap();
+    assert_eq((from, rewinder.rollbacks()), (20, 1));
+    let mut tick = from + 1;
+    while tick < 40 {
+        client.step(STEP, 4);
+        rewinder.record(tick);
+        tick += 1;
+    }
+    assert_eq(rewinder.newest(), Some(39));
+    assert(ours.position().distance(theirs.position()) < 0.01);
+    assert(rewinder.take_worst_error() > 0.1);
+    // what is drawn starts where it was and slides to the body
+    blend.after_rollback();
+    assert(blend.transform(ours).p.distance(shown) < 1e-4);
+    blend.update(0.05);
+    let partway = blend.offset(ours);
+    assert(partway > 0.0 && partway < shown.distance(ours.position()));
+    blend.update(0.5);
+    assert_eq(blend.offset(ours), 0.0);
+    assert(blend.transform(ours).p.distance(ours.position()) < 1e-6);
+    server.destroy();
+    client.destroy();
+}
+
+#[test]
+fn far_corrections_snap() {
+    let w = world();
+    let body = ball(w, Vec3::new(0.0, 1.0, 0.0));
+    let mut blend = CorrectionBlend::new();
+    blend.before_rollback([body].as_slice());
+    body.set_transform(Vec3::new(10.0, 1.0, 0.0), Quat::identity());
+    blend.after_rollback();
+    assert_eq(blend.offset(body), 0.0);
+    assert_eq(BlendTiers::DEFAULT.seconds_for(0.1), 0.08);
+    w.destroy();
+}
+
+#[test]
+fn interpolation_follows_velocity_past_the_last_snapshot() {
+    let a = moving();
+    let mut b = a;
+    b.position = a.position + Vec3::new(1.0, 0.0, 0.0);
+    let half = a.interpolate(&b, 0.5);
+    assert(half.position.distance(a.position + Vec3::new(0.5, 0.0, 0.0)) < 1e-4);
+    let ahead = a.extrapolate(0.1);
+    assert(ahead.position.distance(a.position + a.linear_velocity * 0.1) < 1e-3);
+    assert((angle_between(ahead.rotation, a.rotation) - a.angular_velocity.length() * 0.1).abs() < 1e-3);
+}

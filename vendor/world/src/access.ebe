@@ -1,0 +1,141 @@
+// What systems say they touch: checked while they run, compared to find systems whose order
+// matters but is not given, and used to run systems side by side.
+
+/// The component and resource types a system reads and writes, from
+/// [SystemConfig::reads], [SystemConfig::writes] and the others, or from the query of
+/// [Schedule::add_query].
+pub struct SystemAccess {
+    reads: Vec<u64>,
+    writes: Vec<u64>,
+    resource_reads: Vec<u64>,
+    resource_writes: Vec<u64>,
+    names: Vec<(u64, str)>,
+    /// Whether the system touches the world as a whole ([SystemConfig::exclusive]).
+    exclusive: bool,
+    /// Whether anything was declared at all.
+    declared: bool,
+}
+
+impl SystemAccess {
+    fn new() -> SystemAccess {
+        SystemAccess { reads: Vec::new(), writes: Vec::new(), resource_reads: Vec::new(), resource_writes: Vec::new(), names: Vec::new(), exclusive: false, declared: false }
+    }
+
+    fn name_of(&self, id: u64) -> str {
+        for entry in &self.names {
+            if entry._0 == id {
+                return entry._1;
+            }
+        }
+        "?"
+    }
+
+    fn note(&mut self, id: u64, name: str) {
+        self.declared = true;
+        if !self.names.iter().any(|entry: &(u64, str)| -> bool { entry._0 == id }) {
+            self.names.push((id, name));
+        }
+    }
+
+    fn read(&mut self, id: u64, name: str) {
+        self.note(id, name);
+        if !self.reads.contains(&id) {
+            self.reads.push(id);
+        }
+    }
+
+    fn write(&mut self, id: u64, name: str) {
+        self.note(id, name);
+        if !self.writes.contains(&id) {
+            self.writes.push(id);
+        }
+    }
+
+    fn read_resource(&mut self, id: u64, name: str) {
+        self.note(id, name);
+        if !self.resource_reads.contains(&id) {
+            self.resource_reads.push(id);
+        }
+    }
+
+    fn write_resource(&mut self, id: u64, name: str) {
+        self.note(id, name);
+        if !self.resource_writes.contains(&id) {
+            self.resource_writes.push(id);
+        }
+    }
+
+    /// Add the terms of a query.
+    fn add_terms(&mut self, terms: [Access]) {
+        for term in terms {
+            if !term.borrows() {
+                continue;
+            }
+            if term.write {
+                self.write(term.id, term.name);
+            } else {
+                self.read(term.id, term.name);
+            }
+        }
+    }
+
+    fn allows(&self, id: u64, write: bool) -> bool {
+        self.exclusive || self.writes.contains(&id) || (!write && self.reads.contains(&id))
+    }
+
+    fn allows_resource(&self, id: u64, write: bool) -> bool {
+        self.exclusive || self.resource_writes.contains(&id) || (!write && self.resource_reads.contains(&id))
+    }
+
+    /// The types both touch where at least one writes; empty when they can run side by side.
+    fn conflicts(&self, other: &SystemAccess) -> Vec<str> {
+        let mut found: Vec<str> = Vec::new();
+        if self.exclusive || other.exclusive {
+            found.push("the whole world");
+            return found;
+        }
+        for id in &self.writes {
+            if other.writes.contains(id) || other.reads.contains(id) {
+                found.push(self.name_of(*id));
+            }
+        }
+        for id in &self.reads {
+            if other.writes.contains(id) && !self.writes.contains(id) {
+                found.push(self.name_of(*id));
+            }
+        }
+        for id in &self.resource_writes {
+            if other.resource_writes.contains(id) || other.resource_reads.contains(id) {
+                found.push(self.name_of(*id));
+            }
+        }
+        for id in &self.resource_reads {
+            if other.resource_writes.contains(id) && !self.resource_writes.contains(id) {
+                found.push(self.name_of(*id));
+            }
+        }
+        found
+    }
+}
+
+impl World {
+    /// Panic when the running system declared what it touches and `access` is not part of it.
+    fn check_declared(&self, access: &Access) {
+        if let Some(declared) = self.checked {
+            let declared = unchecked { &*declared };
+            if !declared.allows(access.id, access.write) {
+                panic("the system `{}` {} `{}` without declaring it", self.running, if access.write { "writes" } else { "reads" }, access.name);
+            }
+        }
+    }
+
+    /// The same for the resource `T`.
+    fn check_declared_resource<T>(&self, write: bool) {
+        if let Some(declared) = self.checked {
+            let declared = unchecked { &*declared };
+            if !declared.allows_resource(type_id::<T>(), write) {
+                panic("the system `{}` {} the resource `{}` without declaring it", self.running, if write { "writes" } else { "reads" }, type_name::<T>());
+            }
+        }
+    }
+}

@@ -1,0 +1,452 @@
+//! What a lens does: only what is as far away as it is set to is sharp ([Focus]).
+//!
+//! A camera with a hole for a lens draws every point as a point. One with a lens that
+//! lets in light draws a point as a point only at the distance it is focused on; nearer
+//! or farther, the point is a circle on the film, the wider the further from that
+//! distance, the wider the lens is open and the longer it is. [circle_of] says how wide,
+//! from the numbers a photographer knows ([FocusSettings]): the distance in focus, the
+//! stop (f/2.8), and how big the film is. How long the lens is follows from the film and
+//! the view's angle, so the picture's blur is the one a camera with that view would have.
+//!
+//! [Focus::blur] draws it in four passes: the scene at half its size with each texel's
+//! circle beside its light (`focus circles`); every texel there gathering the light of
+//! those around it whose circles reach it, what is behind the sharp distance and what is
+//! in front of it apart, so that neither bleeds over something sharp it is behind and
+//! what is in front spreads over what is sharp (`focus gather`); that smoothed
+//! (`focus smooth`); and the picture at its full size, sharp where the circle is under a
+//! texel and from the blurred one where it is not (`focus`).
+//!
+//! It goes by the depth a prepass leaves, so it is of the High tier.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let settings = PostSettings::film();
+//! # let time = frame.time as f32;
+//! # let mut taa = Taa::new(app.gpu(), &mut library)?;
+//! let mut focus = Focus::new(app.gpu(), &mut library)?;
+//!
+//! // each frame, after the frames were joined and before the picture is made
+//! let joined = taa.resolve(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene, &TaaSettings::new());
+//! let lens = FocusSettings::new(4.0).with_stop(1.4);
+//! let blurred = focus.blur(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &joined, &scene, &view, &lens);
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &blurred, frame.view(), &settings, time);
+//! ```
+
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sample, Sampler, SamplerDesc, Texture, VertexLayout};
+use ebegine::render::{Error, FrameGraph, SceneTargets, View, ViewId};
+use ebegine::shader::Library;
+
+/// A lens, as [Focus::blur] draws through it.
+#[copy]
+pub struct FocusSettings {
+    /// How far in front of the camera what is sharp is, in the world's units (metres).
+    pub distance: f32,
+    /// How far the lens is open, as photographers count it: its length over its width
+    /// (f/2.8 is 2.8). Less is wider, and blurs more.
+    pub stop: f32,
+    /// How tall the film is, in the world's units: 0.024 is the 24 mm of the film most
+    /// lenses are spoken of for. Bigger blurs more, as a bigger camera does.
+    pub film: f32,
+    /// The widest a point is drawn: the radius of its circle as a part of the picture's
+    /// height. What costs time is this many texels squared.
+    pub most: f32,
+}
+
+impl FocusSettings {
+    /// A lens at f/2.8 before film of 24 mm, sharp `distance` in front of the camera,
+    /// no point drawn wider than a fiftieth of the picture's height to each side.
+    pub fn new(distance: f32) -> FocusSettings {
+        FocusSettings { distance, stop: 2.8, film: 0.024, most: 0.02 }
+    }
+
+    /// The lens open to f/`stop`.
+    pub fn with_stop(self, stop: f32) -> FocusSettings {
+        FocusSettings { stop, ..self }
+    }
+
+    /// The lens before film `film` tall.
+    pub fn with_film(self, film: f32) -> FocusSettings {
+        FocusSettings { film, ..self }
+    }
+
+    /// No point drawn wider than `most` of the picture's height to each side.
+    pub fn with_most(self, most: f32) -> FocusSettings {
+        FocusSettings { most, ..self }
+    }
+}
+
+/// How long the lens of `view` is before film `film` tall: what gives that film the
+/// view's angle. Nothing for a view without perspective.
+pub fn lens_length(view: &View, film: f32) -> f32 {
+    if view.clip_from_view.w_axis.w != 0.0 {
+        return 0.0;
+    }
+    film.max(0.0) * 0.5 * view.clip_from_view.y_axis.y.abs()
+}
+
+// the radius of the circle of a point endlessly far away, as a part of the picture's
+// height, before `most` bounds it; and the distance that is sharp
+fn far_circle(view: &View, settings: &FocusSettings) -> (f32, f32) {
+    let length = lens_length(view, settings.film);
+    if length <= 0.0 || settings.stop <= 0.0 {
+        return (0.0, settings.distance);
+    }
+    // no lens is sharp nearer than its own length
+    let sharp = settings.distance.max(length * 1.01);
+    // the circle on the film is (length / stop) * length * (away - sharp) / (away * (sharp - length))
+    // wide; half of that for its radius, over the film's height
+    (0.5 * length * length / (settings.stop * settings.film * (sharp - length)), sharp)
+}
+
+/// The radius of the circle that a point `away` in front of the camera of `view` is drawn
+/// as through the lens of `settings`, as a part of the picture's height: less than
+/// nothing for a point nearer than what is sharp, and no more than
+/// [FocusSettings::most] either way. Nothing for a view without perspective.
+pub fn circle_of(away: f32, view: &View, settings: &FocusSettings) -> f32 {
+    let (far, sharp) = far_circle(view, settings);
+    let most = settings.most.max(0.0);
+    (far * (away - sharp) / away.max(0.0001)).clamp(-most, most)
+}
+
+// how many numbers the shader's Focus is
+const FOCUS_NUMBERS: usize = 16;
+
+// the bind groups of a view's four passes and the textures they were made of
+struct FocusGroups {
+    ids: [u64; 5],
+    circles: BindGroup,
+    gather: BindGroup,
+    smooth: BindGroup,
+    whole: BindGroup,
+}
+
+// what is kept for one of a game's views
+struct FocusView {
+    index: u32,
+    values: Buffer,
+    groups: Vec<FocusGroups>,
+}
+
+/// Draws a view as through a lens ([FocusSettings]): sharp at one distance, and blurred
+/// before and behind it. The pictures it works in are kept in the [FrameGraph] it is
+/// given (`focus circles`, `focus gathered`, `focus smoothed` and `focus`, and
+/// `focus 1` and so on for the other views).
+///
+/// It needs the depth a prepass leaves, so on a device of the Baseline tier, and for a
+/// view of several samples a texel, [Focus::blur] gives the light back as it is.
+pub struct Focus {
+    sharp_layout: BindLayout,
+    soft_layout: BindLayout,
+    whole_layout: BindLayout,
+    circles: Pipeline,
+    gather: Pipeline,
+    smooth: Pipeline,
+    whole: Pipeline,
+    linear: Sampler,
+    views: Vec<FocusView>,
+}
+
+fn focus_pipeline(gpu: &Gpu, shader: &gpu::Shader, layout: &BindLayout, label: str, entry: str) -> Result<Pipeline, Error> {
+    let no_buffers: Vec<VertexLayout> = Vec::new();
+    let made = gpu.pipeline(&PipelineDesc {
+        label,
+        vertex_entry: "vs_focus",
+        fragment_entry: entry,
+        cull: Cull::None,
+        ..PipelineDesc::new(shader, [layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba16Float)].as_slice())
+    });
+    match made {
+        Ok(pipeline) => Ok(pipeline),
+        Err(error) => Err(Error::Gpu(error)),
+    }
+}
+
+fn focus_name(name: str, id: ViewId) -> String {
+    if id.index() == 0 { String::from(name) } else { format("{} {}", name, id.index()) }
+}
+
+impl Focus {
+    /// What blurs, whose shader is put together in `library`, which gets the module
+    /// `post_focus`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Focus, Error> {
+        let sharp_layout = gpu.bind_layout("focus circles", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float), LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Depth)].as_slice());
+        let soft_layout = gpu.bind_layout("focus gather", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::texture(3, 4)].as_slice());
+        let whole_layout = gpu.bind_layout(
+            "focus",
+            [
+                LayoutEntry::uniform(0, gpu::FRAGMENT),
+                LayoutEntry::loaded(1, gpu::FRAGMENT, Sample::Float),
+                LayoutEntry::loaded(2, gpu::FRAGMENT, Sample::Depth),
+                LayoutEntry::texture(3, 4),
+            ]
+                .as_slice(),
+        );
+        if !library.has("post_focus") {
+            library.add("post_focus", FOCUS_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "post_focus", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let circles = focus_pipeline(gpu, &shader, &sharp_layout, "focus circles", "fs_focus_circles")?;
+        let gather = focus_pipeline(gpu, &shader, &soft_layout, "focus gather", "fs_focus_gather")?;
+        let smooth = focus_pipeline(gpu, &shader, &soft_layout, "focus smooth", "fs_focus_smooth")?;
+        let whole = focus_pipeline(gpu, &shader, &whole_layout, "focus", "fs_focus")?;
+        Ok(Focus { sharp_layout, soft_layout, whole_layout, circles, gather, smooth, whole, linear: gpu.sampler(&SamplerDesc::linear()), views: Vec::new() })
+    }
+
+    /// Whether [Focus::blur] would blur `scene` as `view` saw it through the lens of
+    /// `settings`, and not give its light back: it was drawn after a prepass, the view
+    /// has perspective, and the lens blurs at all.
+    pub fn blurs(scene: &SceneTargets, view: &View, settings: &FocusSettings) -> bool {
+        scene.motion.is_some() && settings.most > 0.0 && far_circle(view, settings).0 > 0.0
+    }
+
+    /// Blurs `light`, the light of the view `id` this frame, by how far what each texel
+    /// shows is from the distance that is sharp, in four passes on `encoder` (`focus
+    /// circles`, `focus gather`, `focus smooth`, `focus`), and gives the result: light as
+    /// half floats of the size of `light`, for the post-processing to take in its place.
+    /// `scene` is what [Renderer::render_view] drew the view into and `view` what it saw;
+    /// `light` is `scene.color` or what [Taa::resolve] made of it. Once a frame for each
+    /// view.
+    ///
+    /// Where there is nothing to go by ([Focus::blurs]), `light` comes back.
+    pub fn blur(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, light: &Texture, scene: &SceneTargets, view: &View, settings: &FocusSettings) -> Texture {
+        if !Focus::blurs(scene, view, settings) {
+            return light.clone();
+        }
+        let (width, height) = (light.width(), light.height());
+        let (half_width, half_height) = ((width + 1) / 2, (height + 1) / 2);
+        let circles = graph.color(gpu, focus_name("focus circles", id).as_str(), half_width, half_height, Format::Rgba16Float);
+        let gathered = graph.color(gpu, focus_name("focus gathered", id).as_str(), half_width, half_height, Format::Rgba16Float);
+        let smoothed = graph.color(gpu, focus_name("focus smoothed", id).as_str(), half_width, half_height, Format::Rgba16Float);
+        let whole = graph.color(gpu, focus_name("focus", id).as_str(), width, height, Format::Rgba16Float);
+
+        let (far, sharp) = far_circle(view, settings);
+        // circles are counted in texels of the half picture; no wider than 32 of them,
+        // which is as far apart as the places a texel gathers from may lie
+        let most = (settings.most * half_height as f32).min(32.0);
+        let mut numbers: Vec<f32> = Vec::with_capacity(FOCUS_NUMBERS);
+        numbers.extend_from_slice([width as f32, height as f32, 1.0 / half_width as f32, 1.0 / half_height as f32].as_slice());
+        // depth to 1 at the near plane and 0 at the far one
+        let (times, plus) = if scene.reversed { (1.0f32, 0.0f32) } else { (-1.0f32, 1.0f32) };
+        numbers.extend_from_slice([view.near, view.far, times, plus].as_slice());
+        numbers.extend_from_slice([far * half_height as f32, sharp, most, 0.0].as_slice());
+        numbers.extend_from_slice([scene.depth.width() as f32, scene.depth.height() as f32, 0.0, 0.0].as_slice());
+
+        let mut at = self.views.len();
+        for index in 0..self.views.len() {
+            if self.views[index].index == id.index() {
+                at = index;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            self.views.push(FocusView { index: id.index(), values: gpu.buffer("focus", BufferKind::Uniform, FOCUS_NUMBERS as u64 * 4), groups: Vec::new() });
+        }
+        let kept = &mut self.views[at];
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of(numbers.as_slice()));
+        let ids = [light.view().id(), scene.depth.view().id(), circles.view().id(), gathered.view().id(), smoothed.view().id()];
+        let mut found = kept.groups.len();
+        for index in 0..kept.groups.len() {
+            let one = &kept.groups[index];
+            if one.ids[0] == ids[0] && one.ids[1] == ids[1] && one.ids[2] == ids[2] && one.ids[3] == ids[3] && one.ids[4] == ids[4] {
+                found = index;
+                break;
+            }
+        }
+        if found == kept.groups.len() {
+            // two a view: light that frames were joined into is one of two taking turns
+            if kept.groups.len() >= 2 {
+                let _ = kept.groups.remove(0);
+            }
+            let first = gpu.bind_group("focus circles", &self.sharp_layout, [Bind::uniform(0, &kept.values), Bind::view(1, light.view()), Bind::view(2, scene.depth.view())].as_slice());
+            let second = gpu.bind_group("focus gather", &self.soft_layout, [Bind::uniform(0, &kept.values), Bind::texture(3, circles.view(), 4, &self.linear)].as_slice());
+            let third = gpu.bind_group("focus smooth", &self.soft_layout, [Bind::uniform(0, &kept.values), Bind::texture(3, gathered.view(), 4, &self.linear)].as_slice());
+            let last = gpu.bind_group(
+                "focus",
+                &self.whole_layout,
+                [Bind::uniform(0, &kept.values), Bind::view(1, light.view()), Bind::view(2, scene.depth.view()), Bind::texture(3, smoothed.view(), 4, &self.linear)].as_slice(),
+            );
+            kept.groups.push(FocusGroups { ids, circles: first, gather: second, smooth: third, whole: last });
+            found = kept.groups.len() - 1;
+        }
+        let groups = &kept.groups[found];
+        let black = Vec4::new(0.0, 0.0, 0.0, 1.0);
+        {
+            let mut pass = graph.pass(encoder, focus_name("focus circles", id).as_str(), &PassDesc::new([ColorAttachment::clear(circles.view(), black)].as_slice()));
+            pass.pipeline(&self.circles);
+            pass.bind(0, &groups.circles);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        {
+            let mut pass = graph.pass(encoder, focus_name("focus gather", id).as_str(), &PassDesc::new([ColorAttachment::clear(gathered.view(), black)].as_slice()));
+            pass.pipeline(&self.gather);
+            pass.bind(0, &groups.gather);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        {
+            let mut pass = graph.pass(encoder, focus_name("focus smooth", id).as_str(), &PassDesc::new([ColorAttachment::clear(smoothed.view(), black)].as_slice()));
+            pass.pipeline(&self.smooth);
+            pass.bind(0, &groups.smooth);
+            pass.draw(3, 1);
+            pass.end();
+        }
+        let mut pass = graph.pass(encoder, focus_name("focus", id).as_str(), &PassDesc::new([ColorAttachment::clear(whole.view(), black)].as_slice()));
+        pass.pipeline(&self.whole);
+        pass.bind(0, &groups.whole);
+        pass.draw(3, 1);
+        pass.end();
+        whole
+    }
+}
+
+/// The module `post_focus`: a picture as a lens draws it, sharp at one distance.
+pub const FOCUS_WGSL: str = "
+// What blurring by distance goes by.
+struct Focus {
+    // the picture's width and height in texels, and one over those of the half picture
+    size: vec4f,
+    // the near plane and the far one, and what brings depth to 1 at the near plane and 0
+    // at the far one: times z, plus w
+    planes: vec4f,
+    // the radius of the circle of what is endlessly far away (x) and the widest a circle
+    // is (z), both in texels of the half picture, and the distance that is sharp (y)
+    lens: vec4f,
+    // the width and height of the depth, in texels
+    depth: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> focus: Focus;
+@group(0) @binding(1) var focus_sharp: texture_2d<f32>;
+@group(0) @binding(2) var focus_depth: texture_depth_2d;
+@group(0) @binding(3) var focus_soft: texture_2d<f32>;
+@group(0) @binding(4) var focus_sampler: sampler;
+
+// one triangle over the whole target
+@vertex fn vs_focus(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+}
+
+// The radius of the circle that what is seen at `uv` is drawn as, in texels of the half
+// picture: less than nothing nearer than what is sharp.
+fn focus_circle(uv: vec2f) -> f32 {
+    let at = min(vec2i(uv * focus.depth.xy), vec2i(focus.depth.xy) - vec2i(1));
+    let d = textureLoad(focus_depth, at, 0) * focus.planes.z + focus.planes.w;
+    let away = focus.planes.x * focus.planes.y / (focus.planes.x + d * (focus.planes.y - focus.planes.x));
+    return clamp(focus.lens.x * (away - focus.lens.y) / max(away, 0.0001), -focus.lens.z, focus.lens.z);
+}
+
+// The scene at half its size: the light of four texels, and in alpha the circle of the
+// one furthest from sharp. A texel counts for less the more its circle differs from that
+// one, so that what is sharp at an edge stays out of the blur beside it, and for less
+// the brighter it is, so that one spark does not flicker.
+@fragment fn fs_focus_circles(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let base = vec2i(clip.xy) * 2;
+    let last = vec2i(focus.size.xy) - vec2i(1);
+    var circles: array<f32, 4>;
+    var least = 100000.0;
+    var most = -100000.0;
+    for (var i = 0; i < 4; i++) {
+        let at = min(base + vec2i(i & 1, i >> 1), last);
+        circles[i] = focus_circle((vec2f(at) + vec2f(0.5)) / focus.size.xy);
+        least = min(least, circles[i]);
+        most = max(most, circles[i]);
+    }
+    var circle = least;
+    if (most >= -least) {
+        circle = most;
+    }
+    var light = vec3f(0.0);
+    var weight = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let at = min(base + vec2i(i & 1, i >> 1), last);
+        let c = max(textureLoad(focus_sharp, at, 0).rgb, vec3f(0.0));
+        let w = 1.0 / ((1.0 + max(c.r, max(c.g, c.b))) * (1.0 + abs(circles[i] - circle)));
+        light += c * w;
+        weight += w;
+    }
+    return vec4f(light / weight, circle);
+}
+
+// how much a place `radius` texels away takes of a texel whose circle is `circle` wide
+fn focus_reach(circle: f32, radius: f32) -> f32 {
+    return clamp((circle - radius + 2.0) * 0.5, 0.0, 1.0);
+}
+
+// What each texel of the half picture gathers: the light of 71 places on four rings
+// around it, evenly spread over the widest circle, each for as much as its own circle
+// reaches this far. What is behind the sharp distance is gathered apart from what is
+// before it. The first takes no more of a place than this texel's own circle would, so
+// that nothing behind bleeds over something sharp in front of it. In the second each
+// place stands for its share of the widest circle, spread over its own: how much of this
+// texel it covers, which together is how far what is before lies over what is behind,
+// kept in alpha.
+@fragment fn fs_focus_gather(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let uv = clip.xy * focus.size.zw;
+    let own = textureSampleLevel(focus_soft, focus_sampler, uv, 0.0).a;
+    let share = focus.lens.z * focus.lens.z / 71.0;
+    var behind = vec4f(0.0);
+    var before = vec4f(0.0);
+    for (var ring = 0; ring <= 4; ring++) {
+        let count = max(ring * 7, 1);
+        let radius = focus.lens.z * f32(ring) * 0.25;
+        for (var i = 0; i < count; i++) {
+            let turn = (f32(i) + 0.5 * f32(ring & 1)) / f32(count) * 6.2831853;
+            let there = uv + vec2f(cos(turn), sin(turn)) * radius * focus.size.zw;
+            let s = textureSampleLevel(focus_soft, focus_sampler, there, 0.0);
+            let far = focus_reach(max(min(s.a, own), 0.0), radius);
+            behind += vec4f(s.rgb, 1.0) * far;
+            // a circle under a texel of the half picture covers nothing around it
+            let wide = max(-s.a, 1.0);
+            let near = focus_reach(-s.a, radius) * smoothstep(0.25, 1.0, -s.a) * min(share / (wide * wide), 1.0);
+            before += vec4f(s.rgb, 1.0) * near;
+        }
+    }
+    let over = min(before.a, 1.0);
+    return vec4f(mix(behind.rgb / max(behind.a, 0.0001), before.rgb / max(before.a, 0.0001), over), over);
+}
+
+// What was gathered, each texel the mean of the nine around it with the middle counting
+// most: the gaps between the places gathered from are closed.
+@fragment fn fs_focus_smooth(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let uv = clip.xy * focus.size.zw;
+    let o = focus.size.zw * 0.5;
+    var sum = textureSampleLevel(focus_soft, focus_sampler, uv + vec2f(-o.x, -o.y), 0.0);
+    sum += textureSampleLevel(focus_soft, focus_sampler, uv + vec2f(o.x, -o.y), 0.0);
+    sum += textureSampleLevel(focus_soft, focus_sampler, uv + vec2f(-o.x, o.y), 0.0);
+    sum += textureSampleLevel(focus_soft, focus_sampler, uv + vec2f(o.x, o.y), 0.0);
+    return sum * 0.25;
+}
+
+// The picture at its full size: each texel as it was where its circle is under half a
+// texel, from the blurred picture where it is over two, and between the two in between;
+// and from the blurred one wherever something before the sharp distance spreads over it.
+@fragment fn fs_focus(@builtin(position) clip: vec4f) -> @location(0) vec4f {
+    let sharp = textureLoad(focus_sharp, vec2i(clip.xy), 0);
+    let circle = focus_circle(clip.xy / focus.size.xy) * 2.0;
+    let soft = textureSampleLevel(focus_soft, focus_sampler, clip.xy * 0.5 * focus.size.zw, 0.0);
+    let blurred = smoothstep(0.5, 2.0, abs(circle));
+    let part = blurred + soft.a - blurred * soft.a;
+    return vec4f(mix(max(sharp.rgb, vec3f(0.0)), soft.rgb, part), sharp.a);
+}
+";

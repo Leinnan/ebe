@@ -1,0 +1,994 @@
+// Reading TOML text into a [Table].
+
+use core::char_from;
+
+/// Read a whole TOML document.
+///
+/// ```
+/// use core::toml;
+///
+/// let doc = toml::parse("title = \"Zacisze\"\n[owner]\nname = \"Mira\"\n").unwrap();
+/// assert(doc.at("owner.name").unwrap().as_str() == Some("Mira"));
+/// ```
+pub fn parse(text: str) -> Result<Table, Error> {
+    let mut parser = Parser {
+        text,
+        bytes: text.bytes(),
+        pos: 0,
+        root: Table::new(),
+        current: Vec::new(),
+        current_key: String::new(),
+        defined: Set::new(),
+        dotted: Set::new(),
+        frozen: Set::new(),
+        arrays: Set::new(),
+        depth: 0,
+    };
+    parser.document()?;
+    Ok(core::replace(&mut parser.root, Table::new()))
+}
+
+/// Read one value written as it would stand after `key = `: `1.5`, `"text"`, `[1, 2]`.
+pub fn parse_value(text: str) -> Result<Value, Error> {
+    let mut doc = String::from("v = ");
+    doc.push_str(text);
+    doc.push_byte(b'\n');
+    let mut table = parse(doc.as_str())?;
+    match table.remove("v") {
+        Some(value) => Ok(value),
+        None => fail(String::from("expected a value")),
+    }
+}
+
+/// Values nested deeper than this are refused, so that no text can exhaust the stack.
+const MAX_DEPTH: usize = 128;
+
+struct Parser {
+    text: str,
+    bytes: [u8],
+    pos: usize,
+    root: Table,
+    /// The keys of the table the last header opened; empty for the root.
+    current: Vec<String>,
+    /// `current` as a key of the sets below, with the position of the element taken from each
+    /// array of tables on the way.
+    current_key: String,
+    /// Tables a header opened.
+    defined: Set<String>,
+    /// Tables dotted keys made.
+    dotted: Set<String>,
+    /// Inline tables and arrays: nothing can be added to them afterwards.
+    frozen: Set<String>,
+    /// Arrays made by `[[headers]]`.
+    arrays: Set<String>,
+    depth: usize,
+}
+
+fn is_bare(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn hex_value(b: u8) -> Option<u32> {
+    if is_digit(b) {
+        return Some((b - b'0') as u32);
+    }
+    if b >= b'a' && b <= b'f' {
+        return Some((b - b'a') as u32 + 10);
+    }
+    if b >= b'A' && b <= b'F' {
+        return Some((b - b'A') as u32 + 10);
+    }
+    None
+}
+
+/// The key of a table in the parser's sets: its keys, apart.
+fn join_key(base: str, key: str) -> String {
+    let mut out = String::from(base);
+    out.push_byte(1);
+    out.push_str(key);
+    out
+}
+
+impl Parser {
+    fn fail<T>(&self, message: String) -> Result<T, Error> {
+        self.fail_at(message, self.pos)
+    }
+
+    fn fail_at<T>(&self, message: String, at: usize) -> Result<T, Error> {
+        let mut line = 1;
+        let mut column = 1;
+        let mut i = 0;
+        let end = if at < self.bytes.len() { at } else { self.bytes.len() };
+        while i < end {
+            let b = self.bytes[i];
+            if b == b'\n' {
+                line += 1;
+                column = 1;
+            } else if b < 0x80 || b >= 0xC0 {
+                // the first byte of a character
+                column += 1;
+            }
+            i += 1;
+        }
+        Err(Error { message, line, column })
+    }
+
+    fn peek(&self) -> u8 {
+        if self.pos < self.bytes.len() { self.bytes[self.pos] } else { 0 }
+    }
+
+    fn peek_at(&self, ahead: usize) -> u8 {
+        if self.pos + ahead < self.bytes.len() { self.bytes[self.pos + ahead] } else { 0 }
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn starts_with(&self, word: str) -> bool {
+        let w = word.bytes();
+        if self.pos + w.len() > self.bytes.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < w.len() {
+            if self.bytes[self.pos + i] != w[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Spaces and tabs.
+    fn skip_blank(&mut self) {
+        while self.peek() == b' ' || self.peek() == b'\t' {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_comment(&mut self) -> Result<(), Error> {
+        if self.peek() != b'#' {
+            return Ok(());
+        }
+        while !self.at_end() && self.peek() != b'\n' {
+            let b = self.peek();
+            if (b < 32 && b != b'\t' && b != b'\r') || b == 127 {
+                return self.fail(String::from("a control character in a comment"));
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    /// Blanks, comments and line breaks, as between the elements of an array.
+    fn skip_space(&mut self) -> Result<(), Error> {
+        loop {
+            self.skip_blank();
+            if self.peek() == b'#' {
+                self.skip_comment()?;
+            } else if self.peek() == b'\n' {
+                self.pos += 1;
+            } else if self.peek() == b'\r' && self.peek_at(1) == b'\n' {
+                self.pos += 2;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The rest of a line after a key and its value or a header: blanks, a comment, the
+    /// line break.
+    fn end_of_line(&mut self) -> Result<(), Error> {
+        self.skip_blank();
+        self.skip_comment()?;
+        if self.at_end() {
+            return Ok(());
+        }
+        if self.peek() == b'\n' {
+            self.pos += 1;
+            return Ok(());
+        }
+        if self.peek() == b'\r' && self.peek_at(1) == b'\n' {
+            self.pos += 2;
+            return Ok(());
+        }
+        self.fail(String::from("expected the end of the line"))
+    }
+
+    fn document(&mut self) -> Result<(), Error> {
+        loop {
+            self.skip_blank();
+            if self.at_end() {
+                return Ok(());
+            }
+            let b = self.peek();
+            if b == b'#' || b == b'\n' || b == b'\r' {
+                self.end_of_line()?;
+            } else if b == b'[' {
+                self.header()?;
+            } else {
+                self.key_value()?;
+                self.end_of_line()?;
+            }
+        }
+    }
+
+    // --- keys ----------------------------------------------------------------------------------
+
+    /// A key, dotted or not: its parts.
+    fn keys(&mut self) -> Result<Vec<String>, Error> {
+        let mut keys: Vec<String> = Vec::new();
+        loop {
+            self.skip_blank();
+            let b = self.peek();
+            if b == b'"' {
+                if self.starts_with("\"\"\"") {
+                    return self.fail(String::from("a key cannot be a multi-line string"));
+                }
+                keys.push(self.basic_string()?);
+            } else if b == b'\'' {
+                if self.starts_with("'''") {
+                    return self.fail(String::from("a key cannot be a multi-line string"));
+                }
+                keys.push(self.literal_string()?);
+            } else if is_bare(b) {
+                let start = self.pos;
+                while is_bare(self.peek()) {
+                    self.pos += 1;
+                }
+                keys.push(String::from(self.text.slice(start, self.pos)));
+            } else {
+                return self.fail(String::from("expected a key"));
+            }
+            self.skip_blank();
+            if self.peek() != b'.' {
+                return Ok(keys);
+            }
+            self.pos += 1;
+        }
+    }
+
+    // --- tables --------------------------------------------------------------------------------
+
+    /// The table `keys` lead to from the root, stepping into the last element of each array
+    /// of tables on the way.
+    fn table_at(&mut self, keys: [String]) -> &mut Table {
+        let mut here = &mut self.root;
+        for key in keys.iter() {
+            let next = match here.get_mut(key.as_str()) {
+                Some(Value::Table(t)) => t,
+                Some(Value::Array(items)) => {
+                    let n = items.len();
+                    match &mut items[n - 1] {
+                        Value::Table(t) => t,
+                        _ => return here,
+                    }
+                }
+                _ => return here,
+            };
+            here = next;
+        }
+        here
+    }
+
+    fn header(&mut self) -> Result<(), Error> {
+        let start = self.pos;
+        let array = self.starts_with("[[");
+        self.pos += if array { 2 } else { 1 };
+        let keys = self.keys()?;
+        self.skip_blank();
+        if array {
+            if !self.starts_with("]]") {
+                return self.fail(String::from("expected `]]`"));
+            }
+            self.pos += 2;
+        } else {
+            if self.peek() != b']' {
+                return self.fail(String::from("expected `]`"));
+            }
+            self.pos += 1;
+        }
+        self.end_of_line()?;
+
+        // walk to the table the last key belongs to, making tables on the way
+        let mut walked: Vec<String> = Vec::new();
+        let mut set_key = String::new();
+        let mut i = 0;
+        while i + 1 < keys.len() {
+            let key = keys[i].as_str();
+            set_key = join_key(set_key.as_str(), key);
+            let kind = self.kind_of(walked.as_slice(), key);
+            if kind == 0 {
+                self.table_at(walked.as_slice()).insert(key, Value::Table(Table::new()));
+            } else if kind == 1 {
+                if self.frozen.contains(&set_key) {
+                    return self.fail_at(format("`{}` is an inline table: nothing can be added to it", key), start);
+                }
+            } else if kind == 2 {
+                if !self.arrays.contains(&set_key) {
+                    return self.fail_at(format("`{}` is an array: nothing can be added to it", key), start);
+                }
+                let n = self.array_len(walked.as_slice(), key);
+                format_into(&mut set_key, "#{}", n - 1);
+            } else {
+                return self.fail_at(format("`{}` is already a value, not a table", key), start);
+            }
+            walked.push(String::from(key));
+            i += 1;
+        }
+
+        let last = keys[keys.len() - 1].as_str();
+        set_key = join_key(set_key.as_str(), last);
+        let kind = self.kind_of(walked.as_slice(), last);
+        if array {
+            if kind == 0 {
+                let mut items: Vec<Value> = Vec::new();
+                items.push(Value::Table(Table::new()));
+                self.table_at(walked.as_slice()).insert(last, Value::Array(items));
+                self.arrays.insert(set_key.clone());
+            } else if kind == 2 && self.arrays.contains(&set_key) {
+                match self.table_at(walked.as_slice()).get_mut(last) {
+                    Some(Value::Array(items)) => items.push(Value::Table(Table::new())),
+                    _ => {}
+                }
+            } else {
+                return self.fail_at(format("`{}` is already defined, and not as an array of tables", last), start);
+            }
+            let n = self.array_len(walked.as_slice(), last);
+            format_into(&mut set_key, "#{}", n - 1);
+        } else {
+            if kind == 0 {
+                self.table_at(walked.as_slice()).insert(last, Value::Table(Table::new()));
+            } else if kind == 1 {
+                if self.defined.contains(&set_key) || self.dotted.contains(&set_key) || self.frozen.contains(&set_key) {
+                    return self.fail_at(format("the table `{}` is defined twice", last), start);
+                }
+            } else if kind == 2 && self.arrays.contains(&set_key) {
+                return self.fail_at(format("`{}` is an array of tables: write `[[{}]]`", last, last), start);
+            } else {
+                return self.fail_at(format("`{}` is already a value, not a table", last), start);
+            }
+            self.defined.insert(set_key.clone());
+        }
+        walked.push(String::from(last));
+        self.current = walked;
+        self.current_key = set_key;
+        Ok(())
+    }
+
+    /// What `key` is in the table `keys` lead to: 0 nothing, 1 a table, 2 an array, 3 another
+    /// value.
+    fn kind_of(&mut self, keys: [String], key: str) -> i32 {
+        match self.table_at(keys).get(key) {
+            None => 0,
+            Some(Value::Table(_)) => 1,
+            Some(Value::Array(_)) => 2,
+            Some(_) => 3,
+        }
+    }
+
+    fn array_len(&mut self, keys: [String], key: str) -> usize {
+        match self.table_at(keys).get(key) {
+            Some(Value::Array(items)) => items.len(),
+            _ => 0,
+        }
+    }
+
+    fn key_value(&mut self) -> Result<(), Error> {
+        let start = self.pos;
+        let keys = self.keys()?;
+        if self.peek() != b'=' {
+            return self.fail(String::from("expected `=` after the key"));
+        }
+        self.pos += 1;
+        self.skip_blank();
+        let value = self.value()?;
+
+        let mut walked = self.current.clone();
+        let mut set_key = self.current_key.clone();
+        let mut i = 0;
+        while i + 1 < keys.len() {
+            let key = keys[i].as_str();
+            set_key = join_key(set_key.as_str(), key);
+            let kind = self.kind_of(walked.as_slice(), key);
+            if kind == 0 {
+                self.table_at(walked.as_slice()).insert(key, Value::Table(Table::new()));
+                self.dotted.insert(set_key.clone());
+            } else if kind != 1 || self.frozen.contains(&set_key) || self.defined.contains(&set_key) {
+                return self.fail_at(format("`{}` is already defined", key), start);
+            }
+            walked.push(String::from(key));
+            i += 1;
+        }
+        let last = keys[keys.len() - 1].as_str();
+        set_key = join_key(set_key.as_str(), last);
+        let table = self.table_at(walked.as_slice());
+        if table.contains(last) {
+            return self.fail_at(format("the key `{}` is defined twice", last), start);
+        }
+        let freeze = match &value {
+            Value::Table(_) | Value::Array(_) => true,
+            _ => false,
+        };
+        table.insert(last, value);
+        if freeze {
+            self.frozen.insert(set_key);
+        }
+        Ok(())
+    }
+
+    // --- values --------------------------------------------------------------------------------
+
+    fn value(&mut self) -> Result<Value, Error> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.fail(String::from("the text is nested too deeply"));
+        }
+        let b = self.peek();
+        let value = if b == b'"' {
+            if self.starts_with("\"\"\"") {
+                Value::String(self.multi_basic()?)
+            } else {
+                Value::String(self.basic_string()?)
+            }
+        } else if b == b'\'' {
+            if self.starts_with("'''") {
+                Value::String(self.multi_literal()?)
+            } else {
+                Value::String(self.literal_string()?)
+            }
+        } else if self.starts_with("true") && !is_bare(self.peek_at(4)) {
+            self.pos += 4;
+            Value::Boolean(true)
+        } else if self.starts_with("false") && !is_bare(self.peek_at(5)) {
+            self.pos += 5;
+            Value::Boolean(false)
+        } else if b == b'[' {
+            self.array()?
+        } else if b == b'{' {
+            self.inline_table()?
+        } else if is_digit(b) || b == b'+' || b == b'-' || b == b'i' || b == b'n' {
+            self.number_or_date()?
+        } else {
+            return self.fail(String::from("expected a value"));
+        };
+        self.depth -= 1;
+        Ok(value)
+    }
+
+    fn array(&mut self) -> Result<Value, Error> {
+        self.pos += 1;
+        let mut items: Vec<Value> = Vec::new();
+        loop {
+            self.skip_space()?;
+            if self.peek() == b']' {
+                self.pos += 1;
+                return Ok(Value::Array(items));
+            }
+            items.push(self.value()?);
+            self.skip_space()?;
+            if self.peek() == b',' {
+                self.pos += 1;
+            } else if self.peek() == b']' {
+                self.pos += 1;
+                return Ok(Value::Array(items));
+            } else {
+                return self.fail(String::from("expected `,` or `]`"));
+            }
+        }
+    }
+
+    fn inline_table(&mut self) -> Result<Value, Error> {
+        self.pos += 1;
+        let mut table = Table::new();
+        // tables dotted keys made inside, which further dotted keys may add to
+        let mut made: Vec<String> = Vec::new();
+        loop {
+            self.skip_space()?;
+            if self.peek() == b'}' {
+                self.pos += 1;
+                return Ok(Value::Table(table));
+            }
+            let start = self.pos;
+            let keys = self.keys()?;
+            if self.peek() != b'=' {
+                return self.fail(String::from("expected `=` after the key"));
+            }
+            self.pos += 1;
+            self.skip_blank();
+            let value = self.value()?;
+            let mut here = &mut table;
+            let mut set_key = String::new();
+            let mut i = 0;
+            while i + 1 < keys.len() {
+                let key = keys[i].as_str();
+                set_key = join_key(set_key.as_str(), key);
+                let exists = here.contains(key);
+                if !exists {
+                    here.insert(key, Value::Table(Table::new()));
+                    made.push(set_key.clone());
+                } else if !holds(&made, set_key.as_str()) {
+                    return self.fail_at(format("`{}` is already defined", key), start);
+                }
+                here = match here.get_mut(key) {
+                    Some(Value::Table(t)) => t,
+                    _ => return self.fail_at(format("`{}` is already defined", key), start),
+                };
+                i += 1;
+            }
+            let last = keys[keys.len() - 1].as_str();
+            if here.contains(last) {
+                return self.fail_at(format("the key `{}` is defined twice", last), start);
+            }
+            here.insert(last, value);
+            self.skip_space()?;
+            if self.peek() == b',' {
+                self.pos += 1;
+            } else if self.peek() == b'}' {
+                self.pos += 1;
+                return Ok(Value::Table(table));
+            } else {
+                return self.fail(String::from("expected `,` or `}`"));
+            }
+        }
+    }
+
+    // --- strings -------------------------------------------------------------------------------
+
+    fn control_error<T>(&self) -> Result<T, Error> {
+        self.fail(String::from("a control character inside a string: write it with an escape"))
+    }
+
+    /// The character an escape after a `\` stands for.
+    fn escape(&mut self, out: &mut String) -> Result<(), Error> {
+        let e = self.peek();
+        self.pos += 1;
+        if e == b'b' {
+            out.push_byte(8);
+        } else if e == b't' {
+            out.push_byte(b'\t');
+        } else if e == b'n' {
+            out.push_byte(b'\n');
+        } else if e == b'f' {
+            out.push_byte(12);
+        } else if e == b'r' {
+            out.push_byte(b'\r');
+        } else if e == b'e' {
+            out.push_byte(27);
+        } else if e == b'"' {
+            out.push_byte(b'"');
+        } else if e == b'\\' {
+            out.push_byte(b'\\');
+        } else if e == b'u' || e == b'U' || e == b'x' {
+            let digits = if e == b'u' { 4 } else if e == b'U' { 8 } else { 2 };
+            let mut code: u32 = 0;
+            let mut i = 0;
+            while i < digits {
+                match hex_value(self.peek()) {
+                    Some(d) => code = code * 16 + d,
+                    None => return self.fail(String::from("expected a hexadecimal digit in the escape")),
+                }
+                self.pos += 1;
+                i += 1;
+            }
+            if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+                return self.fail(String::from("the escape is not a Unicode scalar value"));
+            }
+            out.push_char(char_from(code));
+        } else {
+            self.pos -= 1;
+            if e > 32 && e < 127 {
+                return self.fail(format("unknown escape `\\{}`", char_from(e as u32)));
+            }
+            return self.fail(String::from("unknown escape in a string"));
+        }
+        Ok(())
+    }
+
+    fn basic_string(&mut self) -> Result<String, Error> {
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            if self.at_end() || self.peek() == b'\n' {
+                return self.fail(String::from("the string has no closing `\"`"));
+            }
+            let b = self.peek();
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                self.escape(&mut out)?;
+                continue;
+            }
+            if (b < 32 && b != b'\t') || b == 127 {
+                return self.control_error();
+            }
+            let start = self.pos;
+            while !self.at_end() {
+                let next = self.peek();
+                if next == b'"' || next == b'\\' || (next < 32 && next != b'\t') || next == 127 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(self.text.slice(start, self.pos));
+        }
+    }
+
+    fn literal_string(&mut self) -> Result<String, Error> {
+        self.pos += 1;
+        let start = self.pos;
+        loop {
+            if self.at_end() || self.peek() == b'\n' {
+                return self.fail(String::from("the string has no closing `'`"));
+            }
+            let b = self.peek();
+            if b == b'\'' {
+                let text = String::from(self.text.slice(start, self.pos));
+                self.pos += 1;
+                return Ok(text);
+            }
+            if (b < 32 && b != b'\t') || b == 127 {
+                return self.control_error();
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// After the opening quotes of a multi-line string, a line break right away is not part
+    /// of it.
+    fn skip_first_break(&mut self) {
+        if self.peek() == b'\n' {
+            self.pos += 1;
+        } else if self.peek() == b'\r' && self.peek_at(1) == b'\n' {
+            self.pos += 2;
+        }
+    }
+
+    /// How many quotes `quote` close a multi-line string here: 0 when it does not end here,
+    /// otherwise 3, 4 or 5 (one or two quotes in front of the closing three belong to the
+    /// string).
+    fn closing(&self, quote: u8) -> usize {
+        let mut n = 0;
+        while n < 5 && self.peek_at(n) == quote {
+            n += 1;
+        }
+        if n >= 3 { n } else { 0 }
+    }
+
+    fn multi_basic(&mut self) -> Result<String, Error> {
+        self.pos += 3;
+        self.skip_first_break();
+        let mut out = String::new();
+        loop {
+            if self.at_end() {
+                return self.fail(String::from("the string has no closing `\"\"\"`"));
+            }
+            let close = self.closing(b'"');
+            if close > 0 {
+                let mut extra = close - 3;
+                while extra > 0 {
+                    out.push_byte(b'"');
+                    extra -= 1;
+                }
+                self.pos += close;
+                return Ok(out);
+            }
+            let b = self.peek();
+            if b == b'\\' {
+                // a `\` at the end of a line takes the line break and the blanks after it
+                let mut ahead = self.pos + 1;
+                while ahead < self.bytes.len() && (self.bytes[ahead] == b' ' || self.bytes[ahead] == b'\t') {
+                    ahead += 1;
+                }
+                let at_break = ahead < self.bytes.len()
+                    && (self.bytes[ahead] == b'\n' || (self.bytes[ahead] == b'\r' && ahead + 1 < self.bytes.len() && self.bytes[ahead + 1] == b'\n'));
+                if at_break {
+                    self.pos = ahead;
+                    loop {
+                        let c = self.peek();
+                        if c == b' ' || c == b'\t' || c == b'\n' {
+                            self.pos += 1;
+                        } else if c == b'\r' && self.peek_at(1) == b'\n' {
+                            self.pos += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                self.pos += 1;
+                self.escape(&mut out)?;
+                continue;
+            }
+            if b == b'\r' && self.peek_at(1) == b'\n' {
+                out.push_byte(b'\n');
+                self.pos += 2;
+                continue;
+            }
+            if (b < 32 && b != b'\t' && b != b'\n') || b == 127 {
+                return self.control_error();
+            }
+            self.copy_char(&mut out);
+        }
+    }
+
+    /// Copy the character at the position into `out` and step over it.
+    fn copy_char(&mut self, out: &mut String) {
+        let start = self.pos;
+        self.pos += 1;
+        while !self.at_end() && (self.peek() & 0xC0) == 0x80 {
+            self.pos += 1;
+        }
+        out.push_str(self.text.slice(start, self.pos));
+    }
+
+    fn multi_literal(&mut self) -> Result<String, Error> {
+        self.pos += 3;
+        self.skip_first_break();
+        let mut out = String::new();
+        loop {
+            if self.at_end() {
+                return self.fail(String::from("the string has no closing `'''`"));
+            }
+            let close = self.closing(b'\'');
+            if close > 0 {
+                let mut extra = close - 3;
+                while extra > 0 {
+                    out.push_byte(b'\'');
+                    extra -= 1;
+                }
+                self.pos += close;
+                return Ok(out);
+            }
+            let b = self.peek();
+            if b == b'\r' && self.peek_at(1) == b'\n' {
+                out.push_byte(b'\n');
+                self.pos += 2;
+                continue;
+            }
+            if (b < 32 && b != b'\t' && b != b'\n') || b == 127 {
+                return self.control_error();
+            }
+            self.copy_char(&mut out);
+        }
+    }
+
+    // --- numbers and dates ---------------------------------------------------------------------
+
+    /// Whether the `count` bytes from `ahead` on are digits.
+    fn digits_at(&self, ahead: usize, count: usize) -> bool {
+        let mut i = 0;
+        while i < count {
+            if !is_digit(self.peek_at(ahead + i)) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn number_or_date(&mut self) -> Result<Value, Error> {
+        if self.digits_at(0, 4) && self.peek_at(4) == b'-' {
+            return self.datetime();
+        }
+        if self.digits_at(0, 2) && self.peek_at(2) == b':' {
+            return self.datetime();
+        }
+        let start = self.pos;
+        let mut negative = false;
+        if self.peek() == b'+' || self.peek() == b'-' {
+            negative = self.peek() == b'-';
+            self.pos += 1;
+        }
+        if self.starts_with("inf") && !is_bare(self.peek_at(3)) {
+            self.pos += 3;
+            return Ok(Value::Float(if negative { -1.0 / 0.0 } else { 1.0 / 0.0 }));
+        }
+        if self.starts_with("nan") && !is_bare(self.peek_at(3)) {
+            self.pos += 3;
+            return Ok(Value::Float(0.0 / 0.0));
+        }
+        if self.peek() == b'0' && (self.peek_at(1) == b'x' || self.peek_at(1) == b'o' || self.peek_at(1) == b'b') {
+            if self.pos != start {
+                return self.fail_at(String::from("a hexadecimal, octal or binary number cannot have a sign"), start);
+            }
+            let radix: u32 = if self.peek_at(1) == b'x' { 16 } else if self.peek_at(1) == b'o' { 8 } else { 2 };
+            self.pos += 2;
+            let digits = self.digit_run(radix)?;
+            return match digits.as_str().parse_uint_radix(radix) {
+                Ok(n) => {
+                    if n > 9223372036854775807 {
+                        self.fail_at(String::from("the number does not fit in 64 bits"), start)
+                    } else {
+                        Ok(Value::Integer(n as i64))
+                    }
+                }
+                Err(_) => self.fail_at(String::from("expected digits"), start),
+            };
+        }
+        if !is_digit(self.peek()) {
+            return self.fail(String::from("expected a value"));
+        }
+        let leading_zero = self.peek() == b'0';
+        let mut text = String::new();
+        if negative {
+            text.push_byte(b'-');
+        }
+        let whole = self.digit_run(10)?;
+        if leading_zero && whole.len() > 1 {
+            return self.fail_at(String::from("a number cannot start with a zero"), start);
+        }
+        text.push_str(whole.as_str());
+        let mut float = false;
+        if self.peek() == b'.' {
+            self.pos += 1;
+            if !is_digit(self.peek()) {
+                return self.fail(String::from("expected a digit after the decimal point"));
+            }
+            text.push_byte(b'.');
+            text.push_str(self.digit_run(10)?.as_str());
+            float = true;
+        }
+        if self.peek() == b'e' || self.peek() == b'E' {
+            self.pos += 1;
+            text.push_byte(b'e');
+            if self.peek() == b'+' || self.peek() == b'-' {
+                text.push_byte(self.peek());
+                self.pos += 1;
+            }
+            if !is_digit(self.peek()) {
+                return self.fail(String::from("expected a digit in the exponent"));
+            }
+            text.push_str(self.digit_run(10)?.as_str());
+            float = true;
+        }
+        if is_bare(self.peek()) || self.peek() == b'.' {
+            return self.fail(String::from("unexpected character in a number"));
+        }
+        if float {
+            match text.as_str().parse_float() {
+                Ok(n) => Ok(Value::Float(n)),
+                Err(_) => self.fail_at(String::from("expected a number"), start),
+            }
+        } else {
+            match text.as_str().parse_int() {
+                Ok(n) => Ok(Value::Integer(n)),
+                Err(_) => self.fail_at(String::from("the number does not fit in 64 bits"), start),
+            }
+        }
+    }
+
+    /// Digits of a radix with single `_`s between them, without the `_`s.
+    fn digit_run(&mut self, radix: u32) -> Result<String, Error> {
+        let mut out = String::new();
+        let mut last_digit = false;
+        loop {
+            let b = self.peek();
+            let digit = match hex_value(b) {
+                Some(d) => d < radix,
+                None => false,
+            };
+            if digit {
+                out.push_byte(b);
+                last_digit = true;
+                self.pos += 1;
+            } else if b == b'_' {
+                if !last_digit || !hex_value(self.peek_at(1)).is_some_and(|d| *d < radix) {
+                    return self.fail(String::from("`_` must stand between two digits"));
+                }
+                last_digit = false;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if out.len() == 0 {
+            return self.fail(String::from("expected digits"));
+        }
+        Ok(out)
+    }
+
+    /// The decimal number in the `count` digits from `ahead` on.
+    fn number_at(&self, ahead: usize, count: usize) -> u32 {
+        let mut n: u32 = 0;
+        let mut i = 0;
+        while i < count {
+            n = n * 10 + (self.peek_at(ahead + i) - b'0') as u32;
+            i += 1;
+        }
+        n
+    }
+
+    fn datetime(&mut self) -> Result<Value, Error> {
+        let start = self.pos;
+        let mut has_date = false;
+        if self.digits_at(0, 4) && self.peek_at(4) == b'-' {
+            if !(self.digits_at(5, 2) && self.peek_at(7) == b'-' && self.digits_at(8, 2)) {
+                return self.fail(String::from("expected a date as `1979-05-27`"));
+            }
+            let year = self.number_at(0, 4);
+            let month = self.number_at(5, 2);
+            let day = self.number_at(8, 2);
+            if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+                return self.fail(String::from("the date is not in the calendar"));
+            }
+            self.pos += 10;
+            has_date = true;
+            let t = self.peek();
+            let spaced_time = t == b' ' && self.digits_at(1, 2) && self.peek_at(3) == b':';
+            if t == b'T' || t == b't' || spaced_time {
+                self.pos += 1;
+            } else {
+                return Ok(Value::Datetime(String::from(self.text.slice(start, self.pos))));
+            }
+        }
+        // a time: hours and minutes, seconds, a fraction
+        if !(self.digits_at(0, 2) && self.peek_at(2) == b':' && self.digits_at(3, 2)) {
+            return self.fail(String::from("expected a time as `07:32:00`"));
+        }
+        if self.number_at(0, 2) > 23 || self.number_at(3, 2) > 59 {
+            return self.fail(String::from("the time is not on the clock"));
+        }
+        self.pos += 5;
+        if self.peek() == b':' {
+            if !self.digits_at(1, 2) {
+                return self.fail(String::from("expected the seconds of the time"));
+            }
+            if self.number_at(1, 2) > 60 {
+                return self.fail(String::from("the time is not on the clock"));
+            }
+            self.pos += 3;
+        }
+        if self.peek() == b'.' {
+            self.pos += 1;
+            if !is_digit(self.peek()) {
+                return self.fail(String::from("expected digits after the decimal point"));
+            }
+            while is_digit(self.peek()) {
+                self.pos += 1;
+            }
+        }
+        if has_date {
+            let z = self.peek();
+            if z == b'Z' || z == b'z' {
+                self.pos += 1;
+            } else if (z == b'+' || z == b'-') && self.digits_at(1, 2) && self.peek_at(3) == b':' && self.digits_at(4, 2) {
+                if self.number_at(1, 2) > 23 || self.number_at(4, 2) > 59 {
+                    return self.fail(String::from("the time offset is out of range"));
+                }
+                self.pos += 6;
+            }
+        }
+        if is_bare(self.peek()) {
+            return self.fail(String::from("unexpected character in a date or time"));
+        }
+        Ok(Value::Datetime(String::from(self.text.slice(start, self.pos))))
+    }
+}
+
+/// Whether `list` has `text`.
+fn holds(list: &Vec<String>, text: str) -> bool {
+    for item in list.iter() {
+        if item.as_str() == text {
+            return true;
+        }
+    }
+    false
+}
+
+/// The days of `month` (1 to 12) in `year` of the Gregorian calendar.
+fn days_in_month(year: u32, month: u32) -> u32 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        return if leap { 29 } else { 28 };
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}

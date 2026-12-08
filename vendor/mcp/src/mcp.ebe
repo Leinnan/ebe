@@ -1,0 +1,49 @@
+//! The Model Context Protocol, for agents that look at and drive a running program: a
+//! game, an editor, a tool.
+//!
+//! An [Mcp] registry holds the program's tools and resources. [Mcp::serve] answers MCP's
+//! streamable HTTP transport at `http://127.0.0.1:<port>/mcp` from a thread of its own, and
+//! the program runs what agents ask on its own thread, with its own state, when it calls
+//! [Mcp::drain] once a frame: an agent sees and changes exactly what the program shows. A tool
+//! answers at once ([Handler::Now]) or later ([Handler::Later]), after frames have passed or
+//! a picture is saved, through a [Reply].
+//!
+//! ```ebe no_run
+//! # struct Game { units: u32 }
+//! # impl Game {
+//! #     fn spawn(&mut self, kind: str, count: u32) -> u32 { self.units += count; count }
+//! # }
+//! # let mut game = Game { units: 0 };
+//! #[reflect]
+//! struct Spawn {
+//!     /// What to spawn: `wolf`, `bandit`.
+//!     kind: String,
+//!     /// How many, 1 if not given.
+//!     count: Option<u32>,
+//! }
+//!
+//! fn spawn(game: &mut Game, call: &Call) -> Result<Vec<Content>, String> {
+//!     let args: Spawn = call.decode()?;
+//!     let made = game.spawn(args.kind.as_str(), args.count.unwrap_or(1));
+//!     Ok([Content::Text(format("spawned {}", made))].to_vec())
+//! }
+//!
+//! let mut mcp: Mcp<Game> = Mcp::new("game");
+//! mcp.add_instructions("The running game: `spawn` adds units.");
+//! mcp.add_tool(Tool::of::<Spawn>("spawn", "Spawns units near the player."), Handler::Now(spawn));
+//! mcp.serve("127.0.0.1", 15704)?;
+//! loop {
+//!     // .. the frame ..
+//!     mcp.drain(&mut game, 16);
+//! }
+//! ```
+//!
+//! [Tool::of] makes a tool's JSON Schema from a `#[reflect]` type ([schema_of]), with the
+//! fields' `///` comments as descriptions, and [Call::decode] reads the arguments into it.
+//! Values of any shape are [Json]. [Client] talks to a server, for tests and for the
+//! [Bridge], which serves a program's endpoint to a client that starts its servers as
+//! programs on standard input and output ([run_bridge]), starting the program when asked to.
+//!
+//! Only loopback addresses are served unless asked otherwise ([Mcp::serve_anywhere]), and
+//! requests from web pages of other origins are refused: the tools change the program and
+//! nothing checks who calls them.

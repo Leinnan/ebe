@@ -9,23 +9,23 @@ fn messages_over_udp() -> Result<(), io::Error> {
     let server = UdpSocket::bind("127.0.0.1", 0)?;
     let address = server.local_addr()?;
     let answering = thread::spawn_with(server, |server| {
-            let mut buffer: [u8; 64] = [0; 64];
-            let mut answered = 0;
-            while answered < 3 {
-                match server.recv_from(buffer.as_mut_slice()) {
-                    Ok(message) => {
-                        let text = String::from_utf8_lossy(buffer.as_slice()[0..message.len]);
-                        let reply = format("got {}", text);
-                        if server.send_to(reply.as_str().bytes(), message.from).is_err() {
-                            break;
-                        }
+        let mut buffer: [u8; 64] = [0; 64];
+        let mut answered = 0;
+        while answered < 3 {
+            match server.recv_from(buffer.as_mut_slice()) {
+                Ok(message) => {
+                    let text = String::from_utf8_lossy(buffer.as_slice()[0..message.len]);
+                    let reply = format("got {}", text);
+                    if server.send_to(reply.as_str().bytes(), message.from).is_err() {
+                        break;
                     }
-                    Err(_) => break,
                 }
-                answered += 1;
+                Err(_) => break,
             }
-            answered
-        });
+            answered += 1;
+        }
+        answered
+    });
     let client = UdpSocket::bind("127.0.0.1", 0)?;
     client.set_read_timeout(Some(Duration::from_millis(5000)))?;
     let mut buffer: [u8; 64] = [0; 64];
@@ -58,5 +58,24 @@ fn a_udp_receive_gives_up_in_time() -> Result<(), io::Error> {
         Err(e) => assert_eq(format("{}", e), "receiving a message: timed out"),
         Ok(_) => panic("a message from nowhere"),
     }
+    Ok(())
+}
+
+#[test]
+fn two_sockets_share_a_port() -> Result<(), io::Error> {
+    let first = UdpSocket::bind_shared("0.0.0.0", 0)?;
+    let port = first.port();
+    let second = UdpSocket::bind_shared("0.0.0.0", port)?;
+    assert(second.port() == port);
+    // a socket that does not share cannot take it
+    assert(UdpSocket::bind("0.0.0.0", port).is_err());
+    first.set_read_timeout(Some(Duration::from_millis(200)))?;
+    second.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let sender = UdpSocket::bind("127.0.0.1", 0)?;
+    sender.send_to_host("hello".bytes(), "127.0.0.1", port)?;
+    let mut buffer: [u8; 16] = [0; 16];
+    let a = first.recv_from(buffer.as_mut_slice()).is_ok();
+    let b = second.recv_from(buffer.as_mut_slice()).is_ok();
+    assert(a || b);
     Ok(())
 }

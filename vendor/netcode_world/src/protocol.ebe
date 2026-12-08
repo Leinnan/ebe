@@ -1,0 +1,478 @@
+// The protocol: the component and message types both sides know, numbered in the order
+// they are added, and how each travels and is treated on a client.
+
+use core::reflect;
+use core::reflect::{Ref, TypeInfo, Value};
+use netcode::{ClientId, Config, Delivery, Interpolate, Predicted};
+use world::{Entity, World};
+
+/// How often a component goes to clients.
+#[copy]
+pub enum SyncMode {
+    /// Whenever it changes.
+    Always,
+    /// Once, when the client first gets it: for what never changes after it is made (a
+    /// door's number, where a placed thing stands).
+    Once,
+}
+
+/// A component type the protocol carries, with what the replication code does with one
+/// without knowing its type.
+pub struct ComponentRule {
+    info: &TypeInfo,
+    sync: SyncMode,
+    predicted: bool,
+    threshold: f32,
+    interpolated: bool,
+    visit: |&World, Entity, &|Ref| -> ()| -> bool,
+    insert: |&mut World, Entity, Value| -> (),
+    remove: |&mut World, Entity| -> bool,
+    clone: |Ref| -> Value,
+    error: |Ref, Ref| -> f32,
+    blend: |Ref, Ref, f32| -> Value,
+}
+
+impl ComponentRule {
+    /// The description of the type.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// How often it is sent.
+    pub fn sync(&self) -> SyncMode {
+        self.sync
+    }
+
+    /// Whether clients predict it on the entities they predict.
+    pub fn is_predicted(&self) -> bool {
+        self.predicted
+    }
+
+    /// Whether clients blend it between snapshots on the entities they interpolate.
+    pub fn is_interpolated(&self) -> bool {
+        self.interpolated
+    }
+}
+
+/// A message type the protocol carries.
+pub struct MessageRule {
+    info: &TypeInfo,
+    delivery: Delivery,
+    to_server: |&mut World, ClientId, Value| -> (),
+    to_client: |&mut World, Value| -> (),
+}
+
+impl MessageRule {
+    /// The description of the type.
+    pub fn info(&self) -> &TypeInfo {
+        self.info
+    }
+
+    /// How it travels.
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
+    }
+}
+
+/// A message a client sent, as the server's world gets it: read them with
+/// `world.read::<FromClient<T>>(cursor)`.
+pub struct FromClient<T> {
+    /// Who sent it: [HOST] for the host client.
+    pub client: ClientId,
+    /// What it says.
+    pub message: T,
+}
+
+/// The client id of the host client: the player of a listen-server, who shares its world
+/// ([NetServer::add_host]). The server never gives a remote client this number.
+pub const HOST: ClientId = 0;
+
+fn visit_of<T>(world: &World, entity: Entity, visit: &|Ref| -> ()) -> bool {
+    world.with_component::<T, ()>(entity, |value: &T| { visit(reflect::of(value)); }).is_some()
+}
+
+fn insert_of<T>(world: &mut World, entity: Entity, value: Value) {
+    if let Ok(v) = value.take::<T>() {
+        world.insert(entity, v);
+    }
+}
+
+fn remove_of<T>(world: &mut World, entity: Entity) -> bool {
+    world.remove::<T>(entity).is_some()
+}
+
+fn clone_of<T: Clone>(value: Ref) -> Value {
+    Value::of(value.downcast::<T>().unwrap().clone())
+}
+
+fn error_of<T: Predicted>(a: Ref, b: Ref) -> f32 {
+    a.downcast::<T>().unwrap().error(b.downcast::<T>().unwrap())
+}
+
+fn blend_of<T: Interpolate>(a: Ref, b: Ref, t: f32) -> Value {
+    Value::of(a.downcast::<T>().unwrap().interpolate(b.downcast::<T>().unwrap(), t))
+}
+
+fn no_clone(value: Ref) -> Value {
+    match value.to_value() {
+        Some(v) => v,
+        None => panic("a component that is neither predicted nor interpolated was copied"),
+    }
+}
+
+fn no_error(_a: Ref, _b: Ref) -> f32 {
+    0.0
+}
+
+fn no_blend(_a: Ref, b: Ref, _t: f32) -> Value {
+    no_clone(b)
+}
+
+fn to_server_of<T>(world: &mut World, client: ClientId, value: Value) {
+    if let Ok(message) = value.take::<T>() {
+        world.send(FromClient { client, message });
+    }
+}
+
+fn to_client_of<T>(world: &mut World, value: Value) {
+    if let Ok(message) = value.take::<T>() {
+        world.send(message);
+    }
+}
+
+/// The component and message types a game sends, in an order both sides agree on: build
+/// it with the same calls on the server and on every client.
+///
+/// ```
+/// # use netcode::{Delivery, Interpolate, Predicted};
+/// # #[reflect]
+/// # #[copy]
+/// # struct Health { hp: i32 }
+/// # #[reflect]
+/// # #[copy]
+/// # struct DoorId { id: u32 }
+/// # #[reflect]
+/// # #[copy]
+/// # struct Position { x: f32, y: f32 }
+/// # impl Predicted for Position {
+/// #     fn error(&self, other: &Position) -> f32 { (self.x - other.x).abs() + (self.y - other.y).abs() }
+/// # }
+/// # impl Interpolate for Position {
+/// #     fn interpolate(&self, other: &Position, t: f32) -> Position {
+/// #         Position { x: self.x + (other.x - self.x) * t, y: self.y + (other.y - self.y) * t }
+/// #     }
+/// # }
+/// # #[reflect]
+/// # struct ChatSay { text: String }
+/// # #[reflect]
+/// # struct SoundCue { name: String }
+/// let protocol = Protocol::new("example-game/1")
+///     .component::<Health>()
+///     .component_once::<DoorId>()
+///     .component::<Position>().predict::<Position>(0.01).interpolate::<Position>()
+///     .message::<ChatSay>(Delivery::Reliable)
+///     .message::<SoundCue>(Delivery::Unreliable);
+/// ```
+///
+/// Every type must be `#[reflect]`: values travel as `core::msgpack` writes them, and an
+/// `Entity` inside one is changed to the receiver's entity for it.
+pub struct Protocol {
+    name: String,
+    components: Vec<ComponentRule>,
+    by_type: Map<u64, usize>,
+    messages: Vec<MessageRule>,
+    messages_by_type: Map<u64, usize>,
+}
+
+impl Protocol {
+    /// A protocol called `name`, which should say the game and its version.
+    pub fn new(name: str) -> Protocol {
+        Protocol { name: String::from(name), components: Vec::new(), by_type: Map::new(), messages: Vec::new(), messages_by_type: Map::new() }
+    }
+
+    fn add<T>(self, sync: SyncMode) -> Protocol {
+        let info = type_info::<T>();
+        if self.by_type.contains_key(&info.id) {
+            panic("the component `{}` is in the protocol twice", info.path);
+        }
+        let mut out = self;
+        let at = out.components.len();
+        out.by_type.insert(info.id, at);
+        out.components.push(ComponentRule { info, sync, predicted: false, threshold: 0.0, interpolated: false, visit: visit_of::<T>, insert: insert_of::<T>, remove: remove_of::<T>, clone: no_clone, error: no_error, blend: no_blend });
+        out
+    }
+
+    /// Send components of type `T` whenever they change.
+    pub fn component<T>(self) -> Protocol {
+        self.add::<T>(SyncMode::Always)
+    }
+
+    /// Send components of type `T` once, when a client first gets one.
+    pub fn component_once<T>(self) -> Protocol {
+        self.add::<T>(SyncMode::Once)
+    }
+
+    fn rule_index<T>(&self) -> usize {
+        match self.by_type.get(&type_id::<T>()) {
+            Some(at) => *at,
+            None => panic("add `{}` to the protocol with `component` before saying how it is treated", type_name::<T>()),
+        }
+    }
+
+    /// Clients predict components of type `T` on the entities they predict, and roll back
+    /// when the server's differs by more than `threshold` (`Predicted::error`).
+    pub fn predict<T: Predicted>(self, threshold: f32) -> Protocol {
+        let at = self.rule_index::<T>();
+        let mut out = self;
+        let rule = &mut out.components[at];
+        rule.predicted = true;
+        rule.threshold = threshold;
+        rule.clone = clone_of::<T>;
+        rule.error = error_of::<T>;
+        out
+    }
+
+    /// Clients blend components of type `T` between snapshots on the entities they
+    /// interpolate (`Interpolate::interpolate`).
+    pub fn interpolate<T: Interpolate>(self) -> Protocol {
+        let at = self.rule_index::<T>();
+        let mut out = self;
+        let rule = &mut out.components[at];
+        rule.interpolated = true;
+        rule.clone = clone_of::<T>;
+        rule.blend = blend_of::<T>;
+        out
+    }
+
+    /// Carry messages of type `T`, the way `delivery` says. A server's world receives them
+    /// as [FromClient] values, a client's as they are.
+    pub fn message<T>(self, delivery: Delivery) -> Protocol {
+        let info = type_info::<T>();
+        if self.messages_by_type.contains_key(&info.id) {
+            panic("the message `{}` is in the protocol twice", info.path);
+        }
+        let mut out = self;
+        let at = out.messages.len();
+        out.messages_by_type.insert(info.id, at);
+        out.messages.push(MessageRule { info, delivery, to_server: to_server_of::<T>, to_client: to_client_of::<T> });
+        out
+    }
+
+    /// The name it was made with.
+    pub fn name(&self) -> str {
+        self.name.as_str()
+    }
+
+    /// The component types, by their number on the wire.
+    pub fn components(&self) -> [ComponentRule] {
+        self.components.as_slice()
+    }
+
+    /// The message types, by their number on the wire.
+    pub fn messages(&self) -> [MessageRule] {
+        self.messages.as_slice()
+    }
+
+    /// The wire number of component type `T`, if the protocol carries it.
+    pub fn component_number<T>(&self) -> Option<usize> {
+        match self.by_type.get(&type_id::<T>()) {
+            Some(at) => Some(*at),
+            None => None,
+        }
+    }
+
+    fn message_index<T>(&self) -> usize {
+        match self.messages_by_type.get(&type_id::<T>()) {
+            Some(at) => *at,
+            None => panic("the message `{}` is not in the protocol", type_name::<T>()),
+        }
+    }
+
+    /// A number for the name and every type in order with how it travels: two builds with
+    /// different protocols get different numbers, and so never connect.
+    pub fn id(&self) -> u32 {
+        let mut text = String::from(self.name.as_str());
+        for rule in self.components.iter() {
+            text.push_str(format("|c:{}:{}:{}:{}", rule.info.path, match rule.sync {
+                SyncMode::Always => 0,
+                SyncMode::Once => 1,
+            }, rule.predicted, rule.interpolated).as_str());
+        }
+        for rule in self.messages.iter() {
+            text.push_str(format("|m:{}:{}", rule.info.path, match rule.delivery {
+                Delivery::Reliable => 0,
+                Delivery::Unreliable => 1,
+            }).as_str());
+        }
+        Config::named(text.as_str()).protocol_id
+    }
+
+    /// The netcode config for this protocol: `Config::new` with [Protocol::id]. Change its
+    /// limits before giving it to the server and clients.
+    pub fn config(&self) -> Config {
+        Config::new(self.id())
+    }
+}
+
+/// Which clients something is for.
+#[copy]
+#[reflect]
+pub enum Target {
+    /// None of them.
+    Nobody,
+    /// All of them.
+    All,
+    /// Just this one.
+    Only(ClientId),
+    /// All but this one.
+    AllExcept(ClientId),
+    /// The clients in this room ([NetServer::join_room]).
+    Room(u32),
+}
+
+impl Target {
+    /// Whether `client`, in `rooms`, is one of them.
+    pub fn includes(&self, client: ClientId, rooms: [u32]) -> bool {
+        match *self {
+            Target::Nobody => false,
+            Target::All => true,
+            Target::Only(c) => c == client,
+            Target::AllExcept(c) => c != client,
+            Target::Room(r) => {
+                for x in rooms {
+                    if x == r {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+/// How a client treats an entity the server replicates to it.
+#[copy]
+#[reflect]
+pub enum Role {
+    /// Values are put in its world as they arrive.
+    Plain,
+    /// The client simulates it ahead of the server; the server's values check the
+    /// prediction ([NetClient::record], [NetClient::take_rollback]).
+    Predicted,
+    /// Values are shown a little in the past, blended between snapshots
+    /// ([NetClient::interpolate]).
+    Interpolated,
+}
+
+impl Role {
+    /// Whether it is [Role::Predicted].
+    pub fn is_predicted(&self) -> bool {
+        self.bits() == 1
+    }
+
+    /// Whether it is [Role::Interpolated].
+    pub fn is_interpolated(&self) -> bool {
+        self.bits() == 2
+    }
+
+    /// Whether it is [Role::Plain].
+    pub fn is_plain(&self) -> bool {
+        self.bits() == 0
+    }
+
+    fn bits(&self) -> u8 {
+        match self {
+            Role::Plain => 0,
+            Role::Predicted => 1,
+            Role::Interpolated => 2,
+        }
+    }
+
+    fn from_bits(bits: u8) -> Role {
+        match bits & 3 {
+            1 => Role::Predicted,
+            2 => Role::Interpolated,
+            _ => Role::Plain,
+        }
+    }
+}
+
+/// The component that makes the server send an entity: to whom, and how each client
+/// treats it. Its registered components ([Protocol::component]) go along.
+///
+/// ```
+/// # use netcode::ClientId;
+/// # use world::World;
+/// # let mut world = World::new();
+/// # let player = world.spawn();
+/// # let wolf = world.spawn();
+/// # let client: ClientId = 1;
+/// // a player: predicted by its owner, interpolated by everyone else
+/// world.insert(player, Replicate::predicted_by(client));
+/// // a wolf: everyone shows it in the past
+/// world.insert(wolf, Replicate::interpolated());
+/// ```
+#[copy]
+#[reflect]
+pub struct Replicate {
+    /// Who gets it.
+    pub to: Target,
+    /// Who predicts it; anyone else it goes to treats it as [Replicate::interpolate] says.
+    pub predict: Target,
+    /// Who interpolates it; the rest take its values as they come.
+    pub interpolate: Target,
+    /// How soon it goes when there are more changes than a snapshot holds: an entity waits
+    /// less the higher this is (1 by default).
+    pub priority: f32,
+}
+
+impl Replicate {
+    /// To every client, values put in place as they come.
+    pub fn all() -> Replicate {
+        Replicate { to: Target::All, predict: Target::Nobody, interpolate: Target::Nobody, priority: 1.0 }
+    }
+
+    /// To every client, each showing it in the past.
+    pub fn interpolated() -> Replicate {
+        Replicate { to: Target::All, predict: Target::Nobody, interpolate: Target::All, priority: 1.0 }
+    }
+
+    /// To every client: `owner` predicts it, the others show it in the past.
+    pub fn predicted_by(owner: ClientId) -> Replicate {
+        Replicate { to: Target::All, predict: Target::Only(owner), interpolate: Target::AllExcept(owner), priority: 1.0 }
+    }
+
+    /// To the clients `to` names instead.
+    pub fn to(self, to: Target) -> Replicate {
+        Replicate { to, ..self }
+    }
+
+    /// With this priority instead.
+    pub fn priority(self, priority: f32) -> Replicate {
+        Replicate { priority, ..self }
+    }
+
+    /// How `client`, in `rooms`, treats the entity, if it gets it at all.
+    pub fn role_for(&self, client: ClientId, rooms: [u32]) -> Option<Role> {
+        if !self.to.includes(client, rooms) {
+            return None;
+        }
+        if self.predict.includes(client, rooms) {
+            return Some(Role::Predicted);
+        }
+        if self.interpolate.includes(client, rooms) {
+            return Some(Role::Interpolated);
+        }
+        Some(Role::Plain)
+    }
+}
+
+/// What a client's world puts on each entity it got from the server.
+#[copy]
+#[reflect]
+pub struct Replicated {
+    /// The server's entity, as `Entity::to_bits` gives it.
+    pub server: u64,
+    /// How this client treats it.
+    pub role: Role,
+}

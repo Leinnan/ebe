@@ -1,0 +1,180 @@
+//! Virtual resolution, aspect-preserving stretch modes, and crisp integer pixel scaling
+//! (MonoGame `ViewportAdapter` + Godot stretch modes parity), with exact screen↔virtual
+//! coordinate mapping for mouse and touch input.
+
+use core::math3d::Vec2;
+use ebegine::gpu::Filter;
+use gfx_core::Rect;
+
+/// How a fixed virtual resolution maps onto an arbitrary window size.
+#[copy]
+pub enum StretchMode {
+    /// Target matches the window size 1:1 (no virtual scaling).
+    Disabled,
+    /// Uniformly scales to fit inside the window, adding letterbox or pillarbox bars.
+    Letterbox,
+    /// Uniformly scales to cover the entire window, cropping overflow symmetrically.
+    Crop,
+    /// Keeps the virtual height fixed and expands/contracts the virtual width to match the
+    /// window's aspect ratio (zero black bars, zero cropping).
+    Expand,
+    /// Scales by the largest integer multiple (`1x`, `2x`, `3x`...) that fits the window,
+    /// centered with clean bars for pixel-art games.
+    IntegerScale,
+}
+
+/// Computes destination layout and pointer coordinate unprojection for a virtual canvas.
+#[copy]
+pub struct VirtualViewport {
+    /// Designed base width in virtual pixels.
+    pub virtual_width: u32,
+    /// Designed base height in virtual pixels.
+    pub virtual_height: u32,
+    /// Stretch / aspect policy.
+    pub mode: StretchMode,
+    /// Recommended sampling filter (`Filter::Nearest` for pixel art, `Filter::Linear` for HD).
+    pub filter: Filter,
+    /// Last window pixel size passed to [VirtualViewport::update].
+    pub window_width: u32,
+    /// Last window pixel height passed to [VirtualViewport::update].
+    pub window_height: u32,
+    /// Effective offscreen render target dimensions (`logical_width` x `logical_height`).
+    pub logical_width: u32,
+    /// Effective offscreen render target height.
+    pub logical_height: u32,
+    /// Destination rectangle inside the window (in window pixels, top-left origin).
+    pub dest: Rect,
+}
+
+impl VirtualViewport {
+    /// Creates a virtual viewport with `virtual_width` x `virtual_height` and `mode`.
+    /// Defaults to `Filter::Nearest` for [StretchMode::IntegerScale] and `Filter::Linear`
+    /// otherwise.
+    pub fn new(virtual_width: u32, virtual_height: u32, mode: StretchMode) -> VirtualViewport {
+        let vw = virtual_width.max(1);
+        let vh = virtual_height.max(1);
+        let filter = match mode {
+            StretchMode::IntegerScale => Filter::Nearest,
+            _ => Filter::Linear,
+        };
+        let mut vp = VirtualViewport {
+            virtual_width: vw,
+            virtual_height: vh,
+            mode,
+            filter,
+            window_width: vw,
+            window_height: vh,
+            logical_width: vw,
+            logical_height: vh,
+            dest: Rect::new(0.0, 0.0, vw as f32, vh as f32),
+        };
+        vp.update(vw, vh);
+        vp
+    }
+
+    /// Overrides the sampling filter used when presenting to the window.
+    pub fn with_filter(self, filter: Filter) -> VirtualViewport {
+        VirtualViewport { filter, ..self }
+    }
+
+    /// Recomputes [VirtualViewport::logical_width], [VirtualViewport::logical_height], and
+    /// [VirtualViewport::dest] for a window of `window_width` by `window_height` pixels.
+    pub fn update(&mut self, window_width: u32, window_height: u32) {
+        let ww = window_width.max(1);
+        let wh = window_height.max(1);
+        self.window_width = ww;
+        self.window_height = wh;
+        let vw = self.virtual_width.max(1) as f32;
+        let vh = self.virtual_height.max(1) as f32;
+        let fw = ww as f32;
+        let fh = wh as f32;
+
+        match self.mode {
+            StretchMode::Disabled => {
+                self.logical_width = ww;
+                self.logical_height = wh;
+                self.dest = Rect::new(0.0, 0.0, fw, fh);
+            }
+            StretchMode::Letterbox => {
+                self.logical_width = self.virtual_width.max(1);
+                self.logical_height = self.virtual_height.max(1);
+                let scale = (fw / vw).min(fh / vh);
+                let dw = vw * scale;
+                let dh = vh * scale;
+                self.dest = Rect::new((fw - dw) * 0.5, (fh - dh) * 0.5, dw, dh);
+            }
+            StretchMode::Crop => {
+                self.logical_width = self.virtual_width.max(1);
+                self.logical_height = self.virtual_height.max(1);
+                let scale = (fw / vw).max(fh / vh);
+                let dw = vw * scale;
+                let dh = vh * scale;
+                self.dest = Rect::new((fw - dw) * 0.5, (fh - dh) * 0.5, dw, dh);
+            }
+            StretchMode::Expand => {
+                let aspect = fw / fh;
+                self.logical_height = self.virtual_height.max(1);
+                self.logical_width = ((vh * aspect).round() as u32).max(1);
+                self.dest = Rect::new(0.0, 0.0, fw, fh);
+            }
+            StretchMode::IntegerScale => {
+                self.logical_width = self.virtual_width.max(1);
+                self.logical_height = self.virtual_height.max(1);
+                let sx = ww / self.logical_width;
+                let sy = wh / self.logical_height;
+                let factor = sx.min(sy);
+                if factor >= 1 {
+                    let dw = (self.logical_width * factor) as f32;
+                    let dh = (self.logical_height * factor) as f32;
+                    self.dest = Rect::new(((fw - dw) * 0.5).floor(), ((fh - dh) * 0.5).floor(), dw, dh);
+                } else {
+                    // Window smaller than 1x virtual size: gracefully fall back to letterbox
+                    let scale = (fw / vw).min(fh / vh);
+                    let dw = vw * scale;
+                    let dh = vh * scale;
+                    self.dest = Rect::new((fw - dw) * 0.5, (fh - dh) * 0.5, dw, dh);
+                }
+            }
+        }
+    }
+
+    /// Logical render-target dimensions `(logical_width, logical_height)`.
+    pub fn logical_size(self) -> (u32, u32) {
+        (self.logical_width, self.logical_height)
+    }
+
+    /// Maps a window pixel position (e.g. `input.mouse()`) into virtual canvas coordinates.
+    /// Returns `None` if the point lies inside letterbox / pillarbox bars.
+    pub fn to_virtual(self, window_pos: Vec2) -> Option<Vec2> {
+        if self.dest.width <= 0.0 || self.dest.height <= 0.0 {
+            return None;
+        }
+        let u = (window_pos.x - self.dest.x) / self.dest.width;
+        let v = (window_pos.y - self.dest.y) / self.dest.height;
+        if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+            return None;
+        }
+        Some(Vec2::new(u * self.logical_width as f32, v * self.logical_height as f32))
+    }
+
+    /// Like [VirtualViewport::to_virtual], clamping points in letterbox bars to the nearest
+    /// virtual canvas edge.
+    pub fn to_virtual_clamped(self, window_pos: Vec2) -> Vec2 {
+        let u = if self.dest.width > 0.0 { ((window_pos.x - self.dest.x) / self.dest.width).clamp(0.0, 1.0) } else { 0.0 };
+        let v = if self.dest.height > 0.0 { ((window_pos.y - self.dest.y) / self.dest.height).clamp(0.0, 1.0) } else { 0.0 };
+        Vec2::new(u * self.logical_width as f32, v * self.logical_height as f32)
+    }
+
+    /// Maps a virtual canvas position back into window pixels.
+    pub fn to_window(self, virtual_pos: Vec2) -> Vec2 {
+        let u = virtual_pos.x / self.logical_width.max(1) as f32;
+        let v = virtual_pos.y / self.logical_height.max(1) as f32;
+        Vec2::new(self.dest.x + u * self.dest.width, self.dest.y + v * self.dest.height)
+    }
+
+    /// A [Sprite] placing `texture` into [VirtualViewport::dest] for a screen pass begun
+    /// with [View2d::pixels] of the window.
+    pub fn cover(self, texture: TextureId) -> Sprite {
+        Sprite::new(texture, Vec2::new(self.dest.x, self.dest.y), Vec2::new(self.dest.width, self.dest.height)).anchored(Vec2::new(0.0, 0.0))
+    }
+}

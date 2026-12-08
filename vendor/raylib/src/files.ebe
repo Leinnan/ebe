@@ -1,0 +1,99 @@
+// Where raylib reads files from: a game's own function in front of the disk, for assets in an
+// archive or embedded in the program.
+
+use core::fs;
+use core::sync::Mutex;
+
+/// The function [set_file_source] was given.
+static FILE_SOURCE: Mutex<Option<fn(str) -> Option<Vec<u8>>>> = Mutex::new(None);
+
+/// Read every file raylib loads through `source`, which is given the path as the program
+/// passed it and returns the file's bytes, or `None` to read it from the disk as usual. With
+/// it, `load_texture("env/sky.png")`, `load_model`, `load_font`, `load_sound`, `load_wave`
+/// and `load_shader` read from a zip archive ([core::zip::Archive]) or from bytes embedded
+/// with `include_bytes`, and glTF models find their buffers and textures the same way.
+///
+/// The function cannot capture anything, so it reads the archive from a `static` of the
+/// game's. Music streams read their files on their own as they play: give them the archive's
+/// bytes with [load_music_stream_from_memory].
+///
+/// ```ebe
+/// use core::sync::Mutex;
+/// use core::zip::Archive;
+///
+/// static PAK: Mutex<Option<Archive>> = Mutex::new(None);
+///
+/// fn from_pak(path: str) -> Option<Vec<u8>> {
+///     match PAK.lock().as_ref() {
+///         Some(pak) => pak.read_file(path).ok(),
+///         None => None,
+///     }
+/// }
+///
+/// raylib::set_file_source(from_pak);
+/// ```
+pub fn set_file_source(source: fn(str) -> Option<Vec<u8>>) {
+    *FILE_SOURCE.lock() = Some(source);
+    unchecked {
+        SetLoadFileDataCallback(load_file_data);
+        SetLoadFileTextCallback(load_file_text);
+    }
+}
+
+/// Read every file from the disk again.
+pub fn clear_file_source() {
+    *FILE_SOURCE.lock() = None;
+}
+
+/// A file's bytes from the source, or else the disk.
+fn file_bytes(path: str) -> Option<Vec<u8>> {
+    let source = *FILE_SOURCE.lock();
+    if let Some(read) = source {
+        if let Some(bytes) = read(path) {
+            return Some(bytes);
+        }
+    }
+    fs::read(path).ok()
+}
+
+/// The bytes in memory raylib frees with `MemFree`, with `extra` zero bytes after them.
+fn raylib_copy(bytes: [u8], extra: usize) -> *u8 {
+    let copy = unchecked { MemAlloc((bytes.len() + extra) as u32) };
+    unchecked {
+        for i in 0..bytes.len() {
+            copy.add(i).write(bytes[i]);
+        }
+        for i in 0..extra {
+            copy.add(bytes.len() + i).write(0);
+        }
+    }
+    copy
+}
+
+/// raylib's callback for `LoadFileData`.
+fn load_file_data(file_name: *u8, data_size: *i32) -> *u8 {
+    let path = from_c(file_name);
+    match file_bytes(path.as_str()) {
+        Some(bytes) => {
+            unchecked {
+                data_size.write(bytes.len() as i32);
+            }
+            raylib_copy(bytes.as_slice(), 0)
+        }
+        None => {
+            unchecked {
+                data_size.write(0);
+            }
+            null::<u8>()
+        }
+    }
+}
+
+/// raylib's callback for `LoadFileText`, which wants the text with a NUL after it.
+fn load_file_text(file_name: *u8) -> *u8 {
+    let path = from_c(file_name);
+    match file_bytes(path.as_str()) {
+        Some(bytes) => raylib_copy(bytes.as_slice(), 1),
+        None => null::<u8>(),
+    }
+}

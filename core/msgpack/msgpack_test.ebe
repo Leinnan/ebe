@@ -1,0 +1,311 @@
+// Tests of MessagePack values and of `#[reflect]` types written as `rmp-serde` writes them.
+// The expected bytes come from `rmp_serde::to_vec` and `to_vec_named` (rmp-serde 1.3.1) on
+// Rust types declared as the ones here are.
+
+use core::reflect;
+
+fn unhex(text: str) -> Vec<u8> {
+    let digits = text.bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < digits.len() {
+        out.push((nibble(digits[i]) << 4) | nibble(digits[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= b'a' { c - b'a' + 10 } else { c - b'0' }
+}
+
+fn hex(bytes: [u8]) -> String {
+    let mut out = String::new();
+    for b in bytes {
+        format_into(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+fn outcome<T>(result: Result<T, Error>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(e) => format("{}", e),
+    }
+}
+
+#[reflect]
+struct Player {
+    name: String,
+    level: u8,
+    gold: Option<u32>,
+}
+
+#[test]
+fn a_struct_is_an_array_of_its_fields() {
+    let bytes = to_vec(&Player { name: String::from("Ana"), level: 3, gold: None }).unwrap();
+    assert(bytes.as_slice() == [0x93, 0xa3, b'A', b'n', b'a', 3, 0xc0].as_slice());
+    let back: Player = from_slice(bytes.as_slice()).unwrap();
+    assert(back.name.as_str() == "Ana" && back.level == 3 && back.gold.is_none());
+    let named = to_vec_named(&Player { name: String::from("Bo"), level: 200, gold: Some(70000) }).unwrap();
+    assert_eq(hex(named.as_slice()), "83a46e616d65a2426fa56c6576656cccc8a4676f6c64ce00011170");
+    let back: Player = from_slice(named.as_slice()).unwrap();
+    assert(back.level == 200 && back.gold == Some(70000));
+}
+
+#[reflect]
+struct Numbers {
+    small: Vec<i64>,
+    big: Vec<u64>,
+    f: f32,
+    d: f64,
+    c: char,
+    unit: (),
+    pair: (u8, String),
+}
+
+#[test]
+fn numbers_take_the_fewest_bytes_that_hold_them() {
+    let mut small: Vec<i64> = Vec::new();
+    for n in [0, 127, 128, 255, 256, 65535, 65536, 4294967295, 4294967296, -1, -32, -33, -128, -129, -32768, -32769, -2147483648, -2147483649, i64::MIN, i64::MAX] {
+        small.push(n);
+    }
+    let mut big: Vec<u64> = Vec::new();
+    big.push(u64::MAX);
+    let mut x31 = String::new();
+    for _ in 0..31 {
+        x31.push_byte(b'x');
+    }
+    let numbers = Numbers { small, big, f: 1.5, d: -0.1, c: 'ż', unit: (), pair: (7, x31) };
+    let expected = "97dc0014007fcc80ccffcd0100cdffffce00010000ceffffffffcf0000000100000000ffe0d0dfd080d1ff7fd18000d2ffff7fffd280000000d3ffffffff7fffffffd38000000000000000cf7fffffffffffffff91cfffffffffffffffffca3fc00000cbbfb999999999999aa2c5bcc09207bf78787878787878787878787878787878787878787878787878787878787878";
+    let bytes = to_vec(&numbers).unwrap();
+    assert_eq(hex(bytes.as_slice()), expected);
+    let back: Numbers = from_slice(bytes.as_slice()).unwrap();
+    assert(back.small.as_slice() == numbers.small.as_slice());
+    assert_eq(back.big[0], u64::MAX);
+    assert(back.f == 1.5 && back.d == -0.1 && back.c == 'ż' && back.pair._1.len() == 31);
+}
+
+#[test]
+fn lengths_choose_their_headers() {
+    let mut texts: Vec<String> = Vec::new();
+    for k in [0, 31, 32, 255, 256, 65536] {
+        let mut s = String::new();
+        for _ in 0..k {
+            s.push_byte(b'a');
+        }
+        texts.push(s);
+    }
+    // 1 + (1) + (1 + 31) + (2 + 32) + (2 + 255) + (3 + 256) + (5 + 65536)
+    assert_eq(to_vec(&texts).unwrap().len(), 66125);
+    let mut lists: (Vec<u8>, Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..15 {
+        lists._0.push(1);
+    }
+    for _ in 0..16 {
+        lists._1.push(1);
+    }
+    for _ in 0..65536 {
+        lists._2.push(1);
+    }
+    let bytes = to_vec(&lists).unwrap();
+    assert_eq(hex(bytes.split_at(3)._0), "939f01");
+    assert_eq(hex(bytes.split_at(17)._1.split_at(3)._0), "dc0010");
+    assert_eq(bytes.len(), 65577);
+    let back: (Vec<u8>, Vec<u8>, Vec<u8>) = from_slice(bytes.as_slice()).unwrap();
+    assert_eq(back._2.len(), 65536);
+}
+
+#[reflect]
+#[msgpack(rename_all = "snake_case")]
+enum Weather {
+    ClearSky,
+    HeavyRain,
+}
+
+#[reflect]
+enum Shape {
+    Dot,
+    Circle(f32),
+    Line(i32, i32),
+    Box { w: u16, h: u16 },
+}
+
+#[reflect]
+#[msgpack(transparent)]
+struct Id {
+    value: u32,
+}
+
+#[reflect]
+struct Save {
+    id: Id,
+    weather: Weather,
+    shapes: Vec<Shape>,
+    counts: Map<String, u32>,
+    by_number: Map<i32, bool>,
+    nested: Option<Option<u8>>,
+    #[msgpack(skip_empty)]
+    #[default]
+    tail: Vec<u8>,
+}
+
+fn sample() -> Save {
+    let mut shapes: Vec<Shape> = Vec::new();
+    shapes.push(Shape::Dot);
+    shapes.push(Shape::Circle(2.0));
+    shapes.push(Shape::Line(-1, 1));
+    shapes.push(Shape::Box { w: 3, h: 4 });
+    let mut counts: Map<String, u32> = Map::new();
+    counts.insert(String::from("pigs"), 3);
+    counts.insert(String::from("cows"), 300);
+    let mut by_number: Map<i32, bool> = Map::new();
+    by_number.insert(1000, true);
+    by_number.insert(-5, true);
+    by_number.insert(2, false);
+    Save { id: Id { value: 42 }, weather: Weather::HeavyRain, shapes, counts, by_number, nested: Some(None), tail: Vec::new() }
+}
+
+const SAVE: str = "962aaa68656176795f7261696e94a3446f7481a6436972636c65ca4000000081a44c696e6592ff0181a3426f7892030482a4636f7773cd012ca4706967730383fbc302c2cd03e8c3c0";
+const SAVE_NAMED: str = "86a269642aa777656174686572aa68656176795f7261696ea673686170657394a3446f7481a6436972636c65ca4000000081a44c696e6592ff0181a3426f7882a17703a16804a6636f756e747382a4636f7773cd012ca47069677303a962795f6e756d62657283fbc302c2cd03e8c3a66e6573746564c0";
+
+#[test]
+fn enums_maps_newtypes_and_left_out_fields_are_written_as_rmp_serde_writes_them() {
+    assert_eq(hex(to_vec(&sample()).unwrap().as_slice()), SAVE);
+    assert_eq(hex(to_vec_named(&sample()).unwrap().as_slice()), SAVE_NAMED);
+    let with_tail = Save { tail: [9u8].as_slice().to_vec(), ..sample() };
+    let bytes = to_vec(&with_tail).unwrap();
+    assert_eq(bytes[0], 0x97);
+    let back: Save = from_slice(bytes.as_slice()).unwrap();
+    assert(back.tail.as_slice() == [9u8].as_slice());
+}
+
+#[test]
+fn what_rmp_serde_wrote_reads_back() {
+    for text in [SAVE, SAVE_NAMED] {
+        let save: Save = from_slice(unhex(text).as_slice()).unwrap();
+        assert_eq(save.id.value, 42);
+        assert(save.weather == Weather::HeavyRain);
+        assert_eq(save.shapes.len(), 4);
+        match &save.shapes[3] {
+            Shape::Box { w, h } => assert(*w == 3 && *h == 4),
+            _ => assert(false),
+        }
+        match &save.shapes[2] {
+            Shape::Line(a, b) => assert(*a == -1 && *b == 1),
+            _ => assert(false),
+        }
+        assert(save.counts.get(&String::from("cows")) == Some(&300));
+        assert(save.by_number.get(&-5) == Some(&true));
+        // `Some(None)` is nil, as `None` is
+        assert(save.nested.is_none());
+        assert_eq(save.tail.len(), 0);
+    }
+}
+
+#[reflect]
+struct Old {
+    name: String,
+}
+
+#[reflect]
+struct Grown {
+    name: String,
+    #[default(5)]
+    hp: i32,
+    #[default]
+    tags: Vec<String>,
+    note: Option<String>,
+    #[msgpack(skip)]
+    #[default]
+    cache: u32,
+}
+
+#[test]
+fn structs_grow_at_their_end_and_skip_what_they_do_not_know() {
+    let old = to_vec(&Old { name: String::from("Ana") }).unwrap();
+    let grown: Grown = from_slice(old.as_slice()).unwrap();
+    assert(grown.name.as_str() == "Ana" && grown.hp == 5 && grown.tags.len() == 0 && grown.note.is_none());
+    // a newer writer's fields past the end are skipped, in arrays and in maps
+    let newer = to_vec(&Grown { name: String::from("Bo"), hp: 9, tags: Vec::new(), note: Some(String::from("n")), cache: 77 }).unwrap();
+    assert_eq(newer[0], 0x94);
+    let shrunk: Old = from_slice(newer.as_slice()).unwrap();
+    assert(shrunk.name.as_str() == "Bo");
+    let newer_named = to_vec_named(&Grown { name: String::from("Cy"), hp: 1, tags: Vec::new(), note: None, cache: 3 }).unwrap();
+    let shrunk: Old = from_slice(newer_named.as_slice()).unwrap();
+    assert(shrunk.name.as_str() == "Cy");
+    let back: Grown = from_slice(newer.as_slice()).unwrap();
+    assert(back.hp == 9 && back.cache == 0 && back.note == Some(String::from("n")));
+}
+
+#[test]
+fn what_does_not_fit_says_where() {
+    let bytes = to_vec(&(String::from("x"), 300u32)).unwrap();
+    assert_eq(outcome(from_slice::<(String, u8)>(bytes.as_slice())), "[1]: 300 does not fit in a `u8`");
+    assert_eq(outcome(from_slice::<(i8, i16)>(unhex("92d0807f").as_slice())), "ok");
+    assert_eq(outcome(from_slice::<(i8, i16)>(unhex("92d1ff7f00").as_slice())), "[0]: -129 does not fit in an `i8`");
+    assert_eq(outcome(from_slice::<(i8, i16)>(unhex("92cc80cd8000").as_slice())), "[0]: 128 does not fit in an `i8`");
+    assert_eq(outcome(from_slice::<Player>(unhex("93a141").as_slice())), "the data ends in the middle of a value, at byte 3");
+    assert_eq(outcome(from_slice::<Player>(unhex("93a141ffc0").as_slice())), "level: -1 is negative, which a `u8` cannot be");
+    assert_eq(outcome(from_slice::<Player>(unhex("91a141").as_slice())), "missing field `level` of `Player`");
+    assert_eq(outcome(from_slice::<Save>(unhex("962aa3666f67").as_slice())), "weather: `Weather` has no variant `fog`");
+    assert_eq(outcome(from_slice::<Player>(unhex("93a14103c0c0").as_slice())), "1 bytes follow the value");
+    assert_eq(outcome(from_slice::<Player>(unhex("c1").as_slice())), "byte 0 (0xc1) does not start a MessagePack value");
+    assert_eq(outcome(from_slice::<Shape>(unhex("81a54369726336c0").as_slice())), "`Shape` has no variant `Circ6`");
+    assert_eq(outcome(from_slice::<Shape>(unhex("a6436972636c65").as_slice())), "variant `Circle` has fields, which are missing");
+    // variants may be named by their numbers, as older writers did
+    let shape: Shape = from_slice(unhex("8101ca3f800000").as_slice()).unwrap();
+    match shape {
+        Shape::Circle(r) => assert(r == 1.0),
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn values_read_and_write_any_message_pack() {
+    let bytes = unhex(SAVE_NAMED);
+    let value = parse(bytes.as_slice()).unwrap();
+    assert(value.get("id").unwrap().as_u64() == Some(42));
+    assert(value.get("weather").unwrap().as_str() == Some("heavy_rain"));
+    assert(value.get("shapes").unwrap().at(1).unwrap().get("Circle").unwrap().as_f64() == Some(2.0));
+    assert(value.to_bytes().as_slice() == bytes.as_slice());
+    assert(value == value.clone());
+    let text = format("{}", parse(unhex("83a161c0a162c4020aff01d6ff00000001").as_slice()).unwrap());
+    assert_eq(text, "{\"a\": nil, \"b\": bin:0aff, 1: ext(-1):00000001}");
+    let mut out: Vec<u8> = Vec::new();
+    write_array_len(&mut out, 3);
+    write_int(&mut out, -200);
+    write_f32(&mut out, 0.5);
+    write_bin(&mut out, [1u8, 2].as_slice());
+    let mut reader = Reader::new(out.as_slice());
+    match reader.head().unwrap() {
+        Head::Array(n) => assert_eq(n, 3),
+        _ => assert(false),
+    }
+    match reader.head().unwrap() {
+        Head::Int(n) => assert_eq(n, -200),
+        _ => assert(false),
+    }
+    reader.skip().unwrap();
+    assert(reader.value().unwrap() == Value::Bin([1u8, 2].as_slice().to_vec()));
+    assert(reader.is_done());
+    // a length far past the data is refused without allocating it
+    assert_eq(outcome(parse(unhex("dd7fffffff").as_slice())), "the data ends in the middle of a value, at byte 5");
+}
+
+#[reflect]
+struct Packet {
+    bytes: Vec<u8>,
+    text: String,
+}
+
+#[test]
+fn bytes_and_strings_also_read_from_binary_data() {
+    let mut out: Vec<u8> = Vec::new();
+    write_array_len(&mut out, 2);
+    write_bin(&mut out, [5u8, 6, 7].as_slice());
+    write_bin(&mut out, "hej".bytes());
+    let packet: Packet = from_slice(out.as_slice()).unwrap();
+    assert(packet.bytes.as_slice() == [5u8, 6, 7].as_slice());
+    assert(packet.text.as_str() == "hej");
+}

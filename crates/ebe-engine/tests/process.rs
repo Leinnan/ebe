@@ -108,6 +108,29 @@ fn main() {
     assert_ne!(out.code, 0);
 }
 
+#[test]
+fn a_panic_calls_the_hook_once_before_it_aborts() {
+    let out = run(
+        r#"
+fn note(message: str, location: str) {
+    eprintln("hook: {} at {}", message, location);
+    panic("inside the hook");
+}
+
+fn main() {
+    core::set_panic_hook(note);
+    panic("the first {}", 1);
+}
+"#,
+    );
+    let first = out.stderr.find("panic at src/main.ebe:9: the first 1\n").expect(&out.stderr);
+    let hook = out.stderr.find("hook: the first 1 at src/main.ebe:9\n").expect(&out.stderr);
+    let second = out.stderr.find("panic at src/main.ebe:4: inside the hook\n").expect(&out.stderr);
+    assert!(first < hook && hook < second, "{}", out.stderr);
+    assert_eq!(out.stderr.matches("hook: ").count(), 1, "{}", out.stderr);
+    assert_ne!(out.code, 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn lines_from_two_threads_do_not_mix() {

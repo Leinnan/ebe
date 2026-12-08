@@ -1,5 +1,5 @@
 use super::*;
-use super::consts::{AggCx, ConstCx};
+use super::consts::{AggCx, AliasCx, ConstCx};
 use super::extern_abi::{extern_ty_problem, number_variants, reflect_blocker, stores_inline};
 
 /// Longest prefix of `path` that names an existing package.
@@ -7,12 +7,53 @@ fn package_prefix_len(path: &[String], packages: &BTreeSet<String>) -> usize {
     (1..=path.len()).rev().find(|k| packages.contains(&path[..*k].join("/"))).unwrap_or(0)
 }
 
+/// The path of a `use` in the project's own sources without the project's name in front
+/// (`use imgui::sys;` inside imgui is `sys`): `None` when it does not start with that name.
+/// What is left is empty for the root package itself.
+pub fn without_self_name<'a>(path: &'a [String], self_name: Option<&str>, packages: &BTreeSet<String>) -> Option<&'a [String]> {
+    let name = self_name?;
+    (path.first().is_some_and(|first| first == name) && !packages.contains(name)).then(|| &path[1..])
+}
+
+/// The package a path of an example's own names, from the example's root package
+/// (`use store::Item;` in `examples/inventory` is `examples/inventory/store`), and how many
+/// of the path's segments that takes.
+fn from_example_root(pkg: &str, path: &[String], has: impl Fn(&str) -> bool) -> Option<(String, usize)> {
+    let root = example_root(pkg)?;
+    let mut full: Vec<String> = root.split('/').map(str::to_string).collect();
+    let skip = full.len();
+    full.extend(path.iter().cloned());
+    (skip + 1..=full.len()).rev().find(|k| has(&full[..*k].join("/"))).map(|k| (full[..k].join("/"), k - skip))
+}
+
+/// The package a `use` path names and how many of its segments that takes, `self_name`
+/// put before the project's own paths (see [without_self_name]), and an example's own
+/// packages found from its root.
+fn package_of_use(pkg: &str, path: &[String], self_name: Option<&str>, packages: &BTreeSet<String>) -> Option<(String, usize)> {
+    if let Some(found) = from_example_root(pkg, path, |p| packages.contains(p)) {
+        return Some(found);
+    }
+    match without_self_name(path, self_name, packages) {
+        Some(rest) => match package_prefix_len(rest, packages) {
+            0 => packages.contains("").then(|| (String::new(), 1)),
+            k => Some((rest[..k].join("/"), k + 1)),
+        },
+        None => match package_prefix_len(path, packages) {
+            0 => None,
+            k => Some((path[..k].join("/"), k)),
+        },
+    }
+}
+
 /// Packages a package depends on, derived from its `use` declarations. Every package other
-/// than `core` implicitly depends on `core`.
+/// than `core` implicitly depends on `core`. `self_name` is the project's own name for a
+/// package of the project's own sources (`None` for a dependency's), which they may put
+/// before their paths.
 pub fn package_deps(
     pkg: &str,
     trees: &[&ItemTree],
     packages: &BTreeSet<String>,
+    self_name: Option<&str>,
 ) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     if pkg != CORE && packages.contains(CORE) {
@@ -20,12 +61,10 @@ pub fn package_deps(
     }
     for tree in trees {
         for u in &tree.uses {
-            let k = package_prefix_len(&u.path, packages);
-            if k > 0 {
-                let dep = u.path[..k].join("/");
-                if dep != pkg {
-                    deps.insert(dep);
-                }
+            if let Some((dep, _)) = package_of_use(pkg, &u.path, self_name, packages)
+                && dep != pkg
+            {
+                deps.insert(dep);
             }
         }
     }
@@ -45,6 +84,15 @@ pub struct PackageInput<'a> {
     /// Packages of the project that are programs of their own (`[bin]` in `ebe.toml`), with
     /// the name of each: no other package may import them.
     pub binaries: BTreeMap<String, String>,
+    /// The features of the manifest the package belongs to, and which are turned on.
+    pub features: crate::cfg::Features,
+    /// First path segments only the package's test files may import (all of its files, in
+    /// an example): the project's dev-dependencies.
+    pub dev_roots: BTreeSet<String>,
+    /// The package is a dependency's that depends on the project back (a dev-dependency's,
+    /// such as `imgui_sdl3` for imgui): it names the project's packages by the project's
+    /// name, as the project's own sources may.
+    pub names_project: bool,
 }
 
 pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
@@ -56,6 +104,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     // `struct Box<T: ?Sized>`: the type parameters a `dyn` type can stand in for
     let mut own_unsized: HashMap<DefId, Vec<u32>> = HashMap::new();
     let mut def_info = BTreeMap::new();
+    let mut deprecated = BTreeMap::new();
 
     // 1. names
     for (file, tree) in &input.files {
@@ -65,6 +114,9 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         for (index, def) in tree.defs.iter().enumerate() {
             let id = DefId { file: *file, index: tree.def_index(index) };
             def_info.insert(id, DefInfo { name_span: def.name_span, doc: def.doc.clone() });
+            if let Some(note) = &def.deprecated {
+                deprecated.insert(id, note.clone());
+            }
             if def.parent_impl.is_some() || def.parent_trait.is_some() {
                 continue;
             }
@@ -77,7 +129,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     }
                     &mut types
                 }
-                DefKind::Trait(_) => &mut types,
+                DefKind::Trait(_) | DefKind::TypeAlias(_) => &mut types,
                 DefKind::Fn(_) | DefKind::Const(_) | DefKind::Static(_) => &mut values,
             };
             if table.contains_key(&def.name) {
@@ -102,17 +154,75 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     for (file, tree) in &input.files {
         let table = imports.entry(*file).or_default();
         for u in &tree.uses {
-            let k = env.package_prefix_len(&u.path);
             let mut import = Import { span: u.span, ..Import::default() };
-            if k == 0 {
+            // the project's own sources may name themselves as code that uses them does
+            let own = if input.owner.is_empty() || input.names_project {
+                env.self_name().filter(|n| u.path.first().is_some_and(|f| f == n) && !env.has_package(n))
+            } else {
+                None
+            };
+            let rooted = if own.is_none() { from_example_root(&input.path, &u.path, |p| env.has_package(p)) } else { None };
+            let (pkg, k) = if let Some(found) = rooted.clone() {
+                found
+            } else if own.is_some() {
+                let rest = &u.path[1..];
+                match env.package_prefix_len(rest) {
+                    0 => (String::new(), 1),
+                    k => (rest[..k].join("/"), k + 1),
+                }
+            } else {
+                let k = env.package_prefix_len(&u.path);
+                if k == 0 {
+                    diags.push((
+                        *file,
+                        Diagnostic::error(u.span, format!("unknown package `{}`", u.path[0])),
+                    ));
+                    continue;
+                }
+                (u.path[..k].join("/"), k)
+            };
+            // an example is a program that uses the package; nothing imports it
+            if let Some(example) = example_root(&pkg)
+                && example_root(&input.path) != Some(example)
+            {
                 diags.push((
                     *file,
-                    Diagnostic::error(u.span, format!("unknown package `{}`", u.path[0])),
+                    Diagnostic::error(
+                        u.span,
+                        format!(
+                            "`{}` is the example `{}`, and an example cannot be imported; move what is \
+                             shared to the package's `src/`",
+                            u.path.join("::"),
+                            &example[EXAMPLES.len() + 1..]
+                        ),
+                    ),
                 ));
                 continue;
             }
-            let pkg = u.path[..k].join("/");
-            if let Some(visible) = &input.visible_roots
+            let dev_ok = input.test_files.contains(file) || example_root(&input.path).is_some();
+            if own.is_none()
+                && rooted.is_none()
+                && input.dev_roots.contains(&u.path[0])
+                && !dev_ok
+            {
+                diags.push((
+                    *file,
+                    Diagnostic::error(
+                        u.span,
+                        format!(
+                            "package `{}` is a dev-dependency of this project, which only its examples, \
+                             tests (`_test.ebe` files) and doc examples may use; move it to \
+                             `[dependencies]` in ebe.toml to use it here",
+                            u.path[0]
+                        ),
+                    ),
+                ));
+                continue;
+            }
+            if own.is_none()
+                && rooted.is_none()
+                && !input.dev_roots.contains(&u.path[0])
+                && let Some(visible) = &input.visible_roots
                 && !visible.contains(&u.path[0])
             {
                 let (whose, manifest) = if input.owner.is_empty() {
@@ -120,20 +230,25 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 } else {
                     (format!("`{}`", input.owner), "its ebe.toml".to_string())
                 };
-                diags.push((
-                    *file,
-                    Diagnostic::error(
-                        u.span,
-                        format!(
-                            "package `{}` is not a dependency of {whose}; add it to \
-                             `[dependencies]` in {manifest}",
-                            u.path[0]
-                        ),
-                    ),
-                ));
+                // an example sees the package's own code as its users do, by the package's name
+                let mut message = format!(
+                    "package `{}` is not a dependency of {whose}; add it to `[dependencies]` in {manifest}",
+                    u.path[0]
+                );
+                if let Some(name) = env.self_name()
+                    && example_root(&input.path).is_some()
+                {
+                    message.push_str(&format!(
+                        ", or, for the package's own code, name it as its users do: `use {name}::{}`",
+                        u.path.join("::")
+                    ));
+                }
+                diags.push((*file, Diagnostic::error(u.span, message)));
                 continue;
             }
-            if pkg == input.path {
+            // through its own name a package may import itself as a user does (`use lua;`,
+            // `use lua::State;` inside lua), so code written for its users builds in it
+            if pkg == input.path && own.is_none() {
                 diags.push((
                     *file,
                     Diagnostic::error(
@@ -183,6 +298,37 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 )),
                 _ => {}
             }
+            // the package itself, through its own name: its scope is the one being built, so
+            // what it names comes from its definitions collected above
+            if pkg == input.path {
+                if k == u.path.len() {
+                    import.package = Some(pkg);
+                } else if k + 1 == u.path.len() {
+                    let name = &u.path[k];
+                    import.ty = types.get(name).copied();
+                    import.value = values.get(name).copied();
+                    if import.ty.is_none() && import.value.is_none() {
+                        diags.push((
+                            *file,
+                            Diagnostic::error(u.span, format!("cannot find `{name}` in package `{}`", u.path[0])),
+                        ));
+                        continue;
+                    }
+                } else {
+                    diags.push((*file, Diagnostic::error(u.span, format!("cannot resolve `{}`", u.path.join("::")))));
+                    continue;
+                }
+                match table.entry(u.local_name().to_string()) {
+                    std::collections::btree_map::Entry::Occupied(e) => diags.push((
+                        *file,
+                        Diagnostic::error(u.span, format!("`{}` is imported more than once", e.key())),
+                    )),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(import);
+                    }
+                }
+                continue;
+            }
             let Some(scope) = env.scopes.get(&pkg) else {
                 // the import that closes a cycle: the package has no scope yet, and what is
                 // reached through it fails without a word (see `CUT_BY_CYCLE`)
@@ -209,6 +355,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                         || scope.consts.get(&id).map(|c| c.is_pub).unwrap_or(false)
                         || scope.statics.get(&id).map(|s| s.is_pub).unwrap_or(false)
                         || scope.traits.get(&id).map(|t| t.is_pub).unwrap_or(false)
+                        || scope.aliases.get(&id).is_some_and(|a| a.is_pub)
                 };
                 if ty.is_none() && value.is_none() {
                     diags.push((
@@ -265,6 +412,71 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         }
     }
 
+    // Type aliases, as far as they can be without the constants an array length in one may
+    // name: the types of constants may be aliases. They are worked out again, fully, once
+    // the constants are known.
+    let no_assoc_consts = BTreeMap::new();
+    let early_aliases = {
+        let mut cx = AliasCx {
+            input,
+            env,
+            types: &types,
+            values: &values,
+            imports: &imports,
+            own_arity: &own_arity,
+            own_traits: &own_traits,
+            own_unsized: &own_unsized,
+            own_consts: None,
+            assoc_consts: &no_assoc_consts,
+            done: BTreeMap::new(),
+            visiting: Vec::new(),
+            diags: Vec::new(),
+        };
+        cx.define_all();
+        cx.done
+    };
+
+    // The constants of impls, by the type each impl is for: `Vec3::ZERO`. Found before the
+    // constants are worked out, since one may name another this way.
+    let mut assoc_consts: BTreeMap<DefId, BTreeMap<String, DefId>> = BTreeMap::new();
+    for (file, tree) in &input.files {
+        let resolver = Resolver {
+            env,
+            pkg: &input.path,
+            file: None,
+            types: &types,
+            values: &values,
+            imports: imports.get(file),
+            own_arity: Some(&own_arity),
+            own_consts: None,
+            own_traits: Some(&own_traits),
+            own_trait_defs: None,
+            own_unsized: Some(&own_unsized),
+            own_assoc_consts: None,
+            own_aliases: Some(&early_aliases),
+        };
+        for (index, def) in tree.defs.iter().enumerate() {
+            let (DefKind::Const(_), Some(imp)) = (&def.kind, def.parent_impl) else { continue };
+            let TypeRef::Path { segments, .. } = &tree.impls[imp as usize].target else { continue };
+            // a type of another package, or none, is reported with the impl itself
+            let Ok(adt) = resolver.resolve_type_path(segments) else { continue };
+            let adt = resolver.alias_target(adt).map_or(adt, |(adt, _)| adt);
+            if !own_arity.contains_key(&adt) {
+                continue;
+            }
+            let id = DefId { file: *file, index: tree.def_index(index) };
+            let table = assoc_consts.entry(adt).or_default();
+            if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(def.name.clone()) {
+                slot.insert(id);
+            } else {
+                diags.push((
+                    *file,
+                    Diagnostic::error(def.name_span, format!("constant `{}` is defined more than once", def.name)),
+                ));
+            }
+        }
+    }
+
     // 3. type definitions
     // Constants come before types: an array length may be one.
     let consts = {
@@ -276,6 +488,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             imports: &imports,
             own_arity: &own_arity,
             own_traits: &own_traits,
+            assoc_consts: &assoc_consts,
+            aliases: &early_aliases,
             done: BTreeMap::new(),
             visiting: Vec::new(),
             diags: Vec::new(),
@@ -293,6 +507,27 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     };
     let (mut consts, pending_consts) = consts;
 
+    let aliases = {
+        let mut cx = AliasCx {
+            input,
+            env,
+            types: &types,
+            values: &values,
+            imports: &imports,
+            own_arity: &own_arity,
+            own_traits: &own_traits,
+            own_unsized: &own_unsized,
+            own_consts: Some(&consts),
+            assoc_consts: &assoc_consts,
+            done: BTreeMap::new(),
+            visiting: Vec::new(),
+            diags: Vec::new(),
+        };
+        cx.define_all();
+        diags.append(&mut cx.diags);
+        cx.done
+    };
+
     let mut adts: BTreeMap<DefId, AdtDef> = BTreeMap::new();
     for (file, tree) in &input.files {
         let resolver = Resolver {
@@ -307,6 +542,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             own_traits: Some(&own_traits),
             own_trait_defs: None,
             own_unsized: Some(&own_unsized),
+            own_assoc_consts: Some(&assoc_consts),
+            own_aliases: Some(&aliases),
         };
         for (index, def) in tree.defs.iter().enumerate() {
             let id = DefId { file: *file, index: tree.def_index(index) };
@@ -344,13 +581,18 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                      bound on the functions and impls that need it",
                 ));
             }
+            let mut simd = false;
             let (kind, copy, reflect, type_attrs) = match &def.kind {
-                DefKind::Struct(s) => (
-                    AdtKind::Struct(resolve_fields(&s.fields, &mut local)),
-                    s.copy,
-                    s.reflect,
-                    s.attrs.clone(),
-                ),
+                DefKind::Struct(s) => {
+                    let fields = resolve_fields(&s.fields, &mut local);
+                    if s.simd {
+                        match simd_problem(&input.path, s, &fields, &def.generics) {
+                            Some(problem) => local.push(Diagnostic::error(def.name_span, problem)),
+                            None => simd = true,
+                        }
+                    }
+                    (AdtKind::Struct(fields), s.copy, s.reflect, s.attrs.clone())
+                }
                 DefKind::Enum(e) => {
                     let mut seen = BTreeSet::new();
                     let variants = e
@@ -427,6 +669,12 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     package: input.path.clone(),
                     doc: def.doc.clone(),
                     attrs: type_attrs,
+                    simd,
+                    must_use: match &def.kind {
+                        DefKind::Struct(s) => s.must_use.clone(),
+                        DefKind::Enum(e) => e.must_use.clone(),
+                        _ => None,
+                    },
                 },
             );
         }
@@ -461,6 +709,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 own_traits: Some(&own_traits),
                 own_trait_defs: None,
                 own_unsized: Some(&own_unsized),
+                own_assoc_consts: Some(&assoc_consts),
+                own_aliases: Some(&aliases),
             };
             let cx = TyCx::new(&generics, Some(&Ty::Param(0)));
             let mut local = Vec::new();
@@ -549,6 +799,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             imports: &imports,
             own_arity: &own_arity,
             own_traits: &own_traits,
+            assoc_consts: &assoc_consts,
+            aliases: &aliases,
             adts: &adts,
             consts: &mut consts,
             visiting: Vec::new(),
@@ -585,6 +837,8 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
             own_traits: Some(&own_traits),
             own_trait_defs: Some(&traits),
             own_unsized: Some(&own_unsized),
+            own_assoc_consts: Some(&assoc_consts),
+            own_aliases: Some(&aliases),
         };
         // impl targets
         let mut impl_targets: Vec<Option<ImplTarget>> = Vec::new();
@@ -1039,6 +1293,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     },
                     test: f.test.clone(),
                     track_caller: f.track_caller,
+                    must_use: f.must_use.clone(),
+                    inline: f.inline,
+                    cold: f.cold,
+                    optimize: f.optimize,
                     package: input.path.clone(),
                     impl_arity,
                     self_ty,
@@ -1168,6 +1426,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     prim_self: None,
                     test: None,
                     track_caller: false,
+                    must_use: None,
+                    inline: None,
+                    cold: false,
+                    optimize: None,
                     package: input.path.clone(),
                     impl_arity: 0,
                     self_ty: None,
@@ -1230,6 +1492,21 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         };
         if slot.is_none() {
             *slot = method;
+        }
+    }
+
+    // A type's constants are named like its functions, `Type::NAME`, and kept with them.
+    for (adt, table) in &assoc_consts {
+        let own = methods.entry(*adt).or_default();
+        for (name, id) in table {
+            if own.contains_key(name) {
+                diags.push((
+                    id.file,
+                    Diagnostic::error(def_info[id].name_span, format!("`{name}` is defined more than once")),
+                ));
+            } else {
+                own.insert(name.clone(), *id);
+            }
         }
     }
 
@@ -1315,6 +1592,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         fns,
         consts,
         statics,
+        aliases,
         methods,
         prim_methods,
         imports,
@@ -1323,8 +1601,10 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
         impls,
         impl_spans,
         def_info,
+        deprecated,
         def_keys: input.files.iter().map(|(file, tree)| (*file, tree.keys.clone())).collect(),
         test_files: input.test_files.clone(),
+        features: input.features.clone(),
         diagnostics: diags.into_iter().filter(|(_, d)| d.message != crate::ty::CUT_BY_CYCLE).collect(),
         interface_hash: [0; 32],
         meta_hash: [0; 32],
@@ -1334,6 +1614,30 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
     scope.meta_hash = meta_hash(&scope);
     scope.impls_hash = impls_hash(&scope);
     scope
+}
+
+/// Why a struct cannot be `#[simd]`, if it cannot: it must be of the core library, copy, not
+/// generic, and made of four fields of one of `f32`, `i32` and `u32`.
+fn simd_problem(
+    package: &str,
+    decl: &crate::item_tree::StructDecl,
+    fields: &[FieldDef],
+    generics: &[String],
+) -> Option<&'static str> {
+    if !is_core_package(package) {
+        return Some("`#[simd]` is for the types of the core library; use `core::simd` or `core::math3d`");
+    }
+    if !decl.copy || !generics.is_empty() {
+        return Some("a `#[simd]` struct is `#[copy]` and has no type parameters");
+    }
+    let lane = fields.first().map(|f| &f.ty);
+    let lanes_ok = fields.len() == 4
+        && fields.iter().all(|f| Some(&f.ty) == lane)
+        && matches!(lane, Some(Ty::Float(crate::ty::FloatTy::F32) | Ty::Int(crate::ty::IntTy::I32 | crate::ty::IntTy::U32)));
+    if !lanes_ok {
+        return Some("a `#[simd]` struct has four fields of one type: `f32`, `i32` or `u32`");
+    }
+    None
 }
 
 /// `?Sized`: not a bound but the lifting of one, the rule that a type parameter stands for a
@@ -1448,12 +1752,15 @@ fn interface_hash(scope: &PackageScope) -> [u8; 32] {
             &scope.adts,
             &scope.fns,
             &scope.consts,
+            &scope.aliases,
             &scope.methods,
             &scope.prim_methods,
             &scope.owner,
             &scope.traits,
             &scope.impls,
             &scope.test_files,
+            &scope.features,
+            &scope.deprecated,
         ),
         &mut hasher,
     );

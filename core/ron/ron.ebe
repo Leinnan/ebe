@@ -1,0 +1,1506 @@
+//! RON, Rusty Object Notation, for any type marked `#[reflect]`, written and read through its
+//! description. Files written by Rust's `ron` crate for `serde` types read unchanged into
+//! Ebe types with the same fields, and what is written here reads back there.
+//!
+//! A struct is `(name: value, ..)`, optionally with its name in front: `Point(x: 1.0, y: 2.0)`.
+//! A tuple and an array are `(a, b)`; a `Vec` is `[a, b]`; a `Map` is `{key: value}` with keys
+//! of any type. An `Option` is `None` or `Some(value)`. An enum variant is its name, followed
+//! by its fields as a tuple or a struct: `Empty`, `Circle(1.5)`, `Rect(w: 2.0, h: 3.0)`. Text
+//! is `"quoted"` with Rust's escapes, or raw as `r#"..."#`; a `char` is `'c'`. Numbers may
+//! have a sign (`+` too), `_` between digits, an exponent, and integers a `0x`, `0o` or `0b`
+//! prefix; floats may be `inf`, `-inf` and `NaN`. Comments (`//` and `/* */`) and trailing
+//! commas are allowed anywhere.
+//!
+//! Attributes say how a field or variant appears in the text:
+//!
+//! * `#[ron(rename = "other")]` on a field or a variant gives it another name.
+//! * `#[ron(skip)]` on a field leaves it out of the text; reading gives it its default, or
+//!   its type's `Default::default()` when it has no other.
+//! * `#[default]` on a field gives a missing field its type's `Default::default()`, and
+//!   `#[default(1.5)]` (or `#[default("text")]`) the value that RON text is. On a struct it
+//!   takes every missing field from the struct's own `Default`. A missing `Option` field is
+//!   `None`; any other missing field is an error. Fields the type does not have are skipped.
+//!
+//! [to_string] writes a value compactly and [to_string_pretty] across lines, four spaces to a
+//! level, the way `ron::ser::to_string_pretty` does; [from_str] reads one. [write],
+//! [write_pretty] and [read] do the same for a value known only by its
+//! [core::reflect::TypeInfo], and [read_into] changes a value that is already there. A failure
+//! is an [Error] that says at which line and column reading stopped. Struct names are not
+//! written. Pointers and functions cannot be written, and a `str`, a slice or a reference
+//! cannot be read, having nothing to borrow from.
+
+use core::{char_from, fmt_float, fmt_float32};
+use core::reflect;
+use core::reflect::{Attr, Builder, Field, Kind, Mut, Ref, TypeInfo, Value, VariantKind};
+
+/// Why a value could not be written, or a text could not be read.
+pub struct Error {
+    /// What went wrong, in words.
+    pub message: String,
+    /// The line where reading stopped, from 1. Zero for a value that cannot be written.
+    pub line: usize,
+    /// The column where reading stopped, in characters from 1. Zero for a value that cannot
+    /// be written.
+    pub column: usize,
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        if self.line == 0 {
+            out.push_str(self.message.as_str());
+        } else {
+            format_into(out, "{} at line {}, column {}", self.message, self.line, self.column);
+        }
+    }
+}
+
+fn fail_write<T>(message: String) -> Result<T, Error> {
+    Err(Error { message, line: 0, column: 0 })
+}
+
+/// The name a field or a variant has in the text.
+fn ron_name(name: str, attrs: [Attr]) -> str {
+    for attr in attrs {
+        if attr.name == "ron" {
+            match attr.get("rename") {
+                Some(other) => return other,
+                None => {}
+            }
+        }
+    }
+    name
+}
+
+/// Whether a field is marked `#[ron(skip)]`: neither written nor read.
+fn is_skipped(attrs: [Attr]) -> bool {
+    for attr in attrs {
+        if attr.name == "ron" && attr.has("skip") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The name of a struct as RON writes it: without its type arguments.
+fn short_name(name: str) -> str {
+    let bytes = name.bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            return name.slice(0, i);
+        }
+        i += 1;
+    }
+    name
+}
+
+// --- writing -----------------------------------------------------------------------------------
+
+/// The value as RON text, compactly: without spaces or line breaks.
+pub fn to_string<T>(value: &T) -> Result<String, Error> {
+    let mut out = String::new();
+    write(reflect::of(value), &mut out)?;
+    Ok(out)
+}
+
+/// The value as RON text across lines: each field of a struct and each element of a list or
+/// a map on a line of its own, indented four spaces a level, with a comma after it. Tuples
+/// stay on one line.
+///
+/// ```
+/// use core::ron;
+///
+/// #[reflect]
+/// struct Window { title: String, size: (u32, u32), tags: Vec<String> }
+///
+/// let window = Window { title: String::from("Main"), size: (800, 600), tags: Vec::new() };
+/// assert(ron::to_string_pretty(&window).unwrap().as_str() == "(\n    title: \"Main\",\n    size: (800, 600),\n    tags: [],\n)");
+/// assert(ron::to_string(&window).unwrap().as_str() == "(title:\"Main\",size:(800,600),tags:[])");
+/// ```
+pub fn to_string_pretty<T>(value: &T) -> Result<String, Error> {
+    let mut out = String::new();
+    write_pretty(reflect::of(value), &mut out)?;
+    Ok(out)
+}
+
+/// Append the value as compact RON text. An error leaves the original text intact.
+pub fn write(value: Ref, out: &mut String) -> Result<(), Error> {
+    write_with(value, out, false)
+}
+
+/// Append the value as RON text across lines, as [to_string_pretty] writes it. An error
+/// leaves the original text intact.
+pub fn write_pretty(value: Ref, out: &mut String) -> Result<(), Error> {
+    write_with(value, out, true)
+}
+
+fn write_with(value: Ref, out: &mut String, pretty: bool) -> Result<(), Error> {
+    let start = out.len();
+    let result = write_value(value, out, pretty, 0, 1);
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+/// A line break, then the indentation of `level`.
+fn new_line(out: &mut String, level: usize) {
+    out.push_byte(b'\n');
+    let mut i = 0;
+    while i < level {
+        out.push_str("    ");
+        i += 1;
+    }
+}
+
+/// Text between `quote`s, with what cannot stand there as an escape.
+fn write_quoted(text: str, quote: u8, out: &mut String) {
+    out.push_byte(quote);
+    let bytes = text.bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 32 && b != 127 && b != quote && b != b'\\' {
+            i += 1;
+            continue;
+        }
+        out.push_str(text.slice(start, i));
+        start = i + 1;
+        if b == quote || b == b'\\' {
+            out.push_byte(b'\\');
+            out.push_byte(b);
+        } else if b == b'\n' {
+            out.push_str("\\n");
+        } else if b == b'\r' {
+            out.push_str("\\r");
+        } else if b == b'\t' {
+            out.push_str("\\t");
+        } else {
+            let digits = "0123456789abcdef".bytes();
+            out.push_str("\\u{");
+            if b >= 16 {
+                out.push_byte(digits[(b >> 4) as usize]);
+            }
+            out.push_byte(digits[(b & 15) as usize]);
+            out.push_byte(b'}');
+        }
+        i += 1;
+    }
+    out.push_str(text.slice(start, bytes.len()));
+    out.push_byte(quote);
+}
+
+/// The fields of a struct or of a variant: `(name: value, ..)`.
+fn write_fields(value: Ref, out: &mut String, pretty: bool, level: usize, depth: usize) -> Result<(), Error> {
+    let fields = value.fields();
+    out.push_byte(b'(');
+    let mut written = 0;
+    let mut i = 0;
+    while i < fields.len() {
+        if !is_skipped(fields[i].attrs) {
+            if pretty {
+                new_line(out, level + 1);
+            } else if written > 0 {
+                out.push_byte(b',');
+            }
+            out.push_str(ron_name(fields[i].name, fields[i].attrs));
+            out.push_str(if pretty { ": " } else { ":" });
+            write_value(value.field_at(i), out, pretty, level + 1, depth)?;
+            if pretty {
+                out.push_byte(b',');
+            }
+            written += 1;
+        }
+        i += 1;
+    }
+    if pretty && written > 0 {
+        new_line(out, level);
+    }
+    out.push_byte(b')');
+    Ok(())
+}
+
+/// The fields of a tuple or of a tuple variant, or the elements of an array, on one line:
+/// `(a, b)`.
+fn write_tuple(value: Ref, out: &mut String, pretty: bool, level: usize, depth: usize) -> Result<(), Error> {
+    let count = match value.kind() {
+        Kind::Array => value.len(),
+        _ => value.fields().len(),
+    };
+    out.push_byte(b'(');
+    let mut i = 0;
+    while i < count {
+        if i > 0 {
+            out.push_str(if pretty { ", " } else { "," });
+        }
+        let part = match value.kind() {
+            Kind::Array => value.at(i),
+            _ => value.field_at(i),
+        };
+        write_value(part, out, pretty, level, depth)?;
+        i += 1;
+    }
+    out.push_byte(b')');
+    Ok(())
+}
+
+/// The elements of a list or a slice: `[a, b]`.
+fn write_list(value: Ref, out: &mut String, pretty: bool, level: usize, depth: usize) -> Result<(), Error> {
+    out.push_byte(b'[');
+    let mut i = 0;
+    while i < value.len() {
+        if pretty {
+            new_line(out, level + 1);
+        } else if i > 0 {
+            out.push_byte(b',');
+        }
+        write_value(value.at(i), out, pretty, level + 1, depth)?;
+        if pretty {
+            out.push_byte(b',');
+        }
+        i += 1;
+    }
+    if pretty && value.len() > 0 {
+        new_line(out, level);
+    }
+    out.push_byte(b']');
+    Ok(())
+}
+
+/// The entries of a map: `{key: value}`, ordered by the compact text of their keys.
+fn write_map(value: Ref, out: &mut String, pretty: bool, level: usize, depth: usize) -> Result<(), Error> {
+    // a map has no order of its own; sorted, the same map is always the same text
+    let entries = value.entries();
+    let mut keys: Vec<(String, usize)> = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let mut text = String::new();
+        write_value(entries[i].key, &mut text, false, 0, depth)?;
+        keys.push((text, i));
+        i += 1;
+    }
+    keys.sort();
+    out.push_byte(b'{');
+    let mut i = 0;
+    while i < keys.len() {
+        if pretty {
+            new_line(out, level + 1);
+        } else if i > 0 {
+            out.push_byte(b',');
+        }
+        if pretty {
+            write_value(entries[keys[i]._1].key, out, true, level + 1, depth)?;
+            out.push_str(": ");
+        } else {
+            out.push_str(keys[i]._0.as_str());
+            out.push_byte(b':');
+        }
+        write_value(entries[keys[i]._1].value, out, pretty, level + 1, depth)?;
+        if pretty {
+            out.push_byte(b',');
+        }
+        i += 1;
+    }
+    if pretty && keys.len() > 0 {
+        new_line(out, level);
+    }
+    out.push_byte(b'}');
+    Ok(())
+}
+
+/// `level` is how deep the line being written is indented, `depth` how deeply the value is
+/// nested, which only grows.
+fn write_value(value: Ref, out: &mut String, pretty: bool, level: usize, depth: usize) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return fail_write(String::from("the value is nested too deeply"));
+    }
+    let next = depth + 1;
+    match value.kind() {
+        Kind::Bool => out.push_str(if value.as_bool().unwrap() { "true" } else { "false" }),
+        Kind::Int => format_into(out, "{}", value.as_i64().unwrap()),
+        Kind::Uint => format_into(out, "{}", value.as_u64().unwrap()),
+        Kind::Float => {
+            // the fewest digits that read back as the same number, `inf` and `NaN` as RON
+            // spells them
+            let number = value.as_f64().unwrap();
+            if value.info().size == 4 {
+                fmt_float32(out, number as f32);
+            } else {
+                fmt_float(out, number);
+            }
+        }
+        Kind::Char => {
+            let mut text = String::new();
+            text.push_char(value.as_char().unwrap());
+            write_quoted(text.as_str(), b'\'', out);
+        }
+        Kind::Str | Kind::String => write_quoted(value.as_str().unwrap(), b'"', out),
+        Kind::Unit => out.push_str("()"),
+        Kind::Struct => write_fields(value, out, pretty, level, next)?,
+        Kind::Tuple | Kind::Array => write_tuple(value, out, pretty, level, next)?,
+        Kind::Enum => {
+            let variant = value.variant().unwrap();
+            out.push_str(ron_name(variant.name, variant.attrs));
+            match variant.kind {
+                VariantKind::Unit => {}
+                VariantKind::Tuple => write_tuple(value, out, pretty, level, next)?,
+                VariantKind::Record => write_fields(value, out, pretty, level, next)?,
+            }
+        }
+        Kind::Option => match value.some() {
+            Some(inner) => {
+                out.push_str("Some(");
+                write_value(inner, out, pretty, level, next)?;
+                out.push_byte(b')');
+            }
+            None => out.push_str("None"),
+        },
+        Kind::List | Kind::Slice => write_list(value, out, pretty, level, next)?,
+        Kind::Map => write_map(value, out, pretty, level, next)?,
+        Kind::Ref => write_value(value.deref(), out, pretty, level, next)?,
+        Kind::Pointer | Kind::Opaque => {
+            return fail_write(format("a `{}` cannot be written as RON", value.info().name));
+        }
+    }
+    Ok(())
+}
+
+// --- reading -----------------------------------------------------------------------------------
+
+/// Values nested deeper than this are refused, so that no text can exhaust the stack.
+const MAX_DEPTH: usize = 256;
+
+struct Parser {
+    bytes: [u8],
+    pos: usize,
+    depth: usize,
+    /// Where a `/*` without its `*/` starts, once one has been met.
+    unclosed: Option<usize>,
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+fn is_blank(b: u8) -> bool {
+    b == b' ' || b == b'\n' || b == b'\r' || b == b'\t'
+}
+
+/// The value of a digit in any base up to 16, or 99 for a byte that is no digit.
+fn digit_value(b: u8) -> u64 {
+    if is_digit(b) {
+        return (b - b'0') as u64;
+    }
+    if b >= b'a' && b <= b'f' {
+        return (b - b'a') as u64 + 10;
+    }
+    if b >= b'A' && b <= b'F' {
+        return (b - b'A') as u64 + 10;
+    }
+    99
+}
+
+/// The line and the column, both from 1 and the column in characters, of a byte of the text.
+fn locate(bytes: [u8], at: usize) -> (usize, usize) {
+    let end = if at < bytes.len() { at } else { bytes.len() };
+    let mut line = 1;
+    let mut column = 1;
+    let mut i = 0;
+    while i < end {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            column = 1;
+        } else if (b & 0xC0) != 0x80 {
+            column += 1;
+        }
+        i += 1;
+    }
+    (line, column)
+}
+
+impl Parser {
+    fn new(text: str) -> Parser {
+        Parser { bytes: text.bytes(), pos: 0, depth: 0, unclosed: None }
+    }
+
+    fn fail_at<T>(&self, message: String, at: usize) -> Result<T, Error> {
+        // whatever went wrong after it, a comment that never ends is the cause
+        let (text, place) = match self.unclosed {
+            Some(start) => (String::from("the comment has no closing `*/`"), start),
+            None => (message, at),
+        };
+        let (line, column) = locate(self.bytes, place);
+        Err(Error { message: text, line, column })
+    }
+
+    fn fail<T>(&self, message: String) -> Result<T, Error> {
+        self.fail_at(message, self.pos)
+    }
+
+    /// A failure of the reflection library as a failure to read at `at`.
+    fn built<T>(&self, result: Result<T, reflect::Error>, at: usize) -> Result<T, Error> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(e) => self.fail_at(e.message(), at),
+        }
+    }
+
+    /// The byte `ahead` places on, or 0 past the end of the text.
+    fn peek_at(&self, ahead: usize) -> u8 {
+        if self.pos + ahead < self.bytes.len() { self.bytes[self.pos + ahead] } else { 0 }
+    }
+
+    /// The next byte, or 0 at the end of the text.
+    fn peek(&self) -> u8 {
+        self.peek_at(0)
+    }
+
+    fn text(&self, start: usize, end: usize) -> str {
+        unchecked { str_from_raw(self.bytes.ptr().add(start), end - start) }
+    }
+
+    /// Skip blanks and comments. Block comments nest, as in Rust.
+    fn skip_space(&mut self) {
+        loop {
+            let b = self.peek();
+            if is_blank(b) {
+                self.pos += 1;
+            } else if b == b'/' && self.peek_at(1) == b'/' {
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else if b == b'/' && self.peek_at(1) == b'*' {
+                let start = self.pos;
+                self.pos += 2;
+                let mut open = 1;
+                while open > 0 && self.pos < self.bytes.len() {
+                    if self.peek() == b'/' && self.peek_at(1) == b'*' {
+                        open += 1;
+                        self.pos += 2;
+                    } else if self.peek() == b'*' && self.peek_at(1) == b'/' {
+                        open -= 1;
+                        self.pos += 2;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                if open > 0 {
+                    self.unclosed = Some(start);
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// What comes next, for an error message: a word, a number or a character in backticks,
+    /// "a string", or "the end of the text".
+    fn found(&mut self) -> String {
+        self.skip_space();
+        if self.pos >= self.bytes.len() {
+            return String::from("the end of the text");
+        }
+        let b = self.peek();
+        if b == b'"' {
+            return String::from("a string");
+        }
+        let start = self.pos;
+        let mut end = start + 1;
+        if is_ident_char(b) {
+            while end < self.bytes.len() && (is_ident_char(self.bytes[end]) || self.bytes[end] == b'.') {
+                end += 1;
+            }
+        } else {
+            // the whole of a character that takes several bytes
+            while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
+                end += 1;
+            }
+        }
+        format("`{}`", self.text(start, end))
+    }
+
+    /// Skip blanks, then take `byte` if it is next.
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_space();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == byte {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take `byte`, which `what` names in the error when it is not next.
+    fn expect(&mut self, byte: u8, what: str) -> Result<(), Error> {
+        if self.eat(byte) {
+            return Ok(());
+        }
+        let found = self.found();
+        self.fail(format("expected {}, found {}", what, found))
+    }
+
+    /// Skip blanks, then take a name if one is next: `field`, `Variant`, or `r#name`.
+    fn ident(&mut self) -> Option<str> {
+        self.skip_space();
+        let b = self.peek();
+        if b == b'r' && self.peek_at(1) == b'#' {
+            if !is_ident_start(self.peek_at(2)) {
+                return None; // a raw string
+            }
+            self.pos += 2;
+        } else if b == b'r' && self.peek_at(1) == b'"' {
+            return None;
+        } else if !is_ident_start(b) {
+            return None;
+        }
+        let start = self.pos;
+        while is_ident_char(self.peek()) {
+            self.pos += 1;
+        }
+        Some(self.text(start, self.pos))
+    }
+
+    /// Skip blanks, then take the name `word` if it is next.
+    fn word(&mut self, word: str) -> bool {
+        let start = self.pos;
+        match self.ident() {
+            Some(name) => {
+                if name == word {
+                    return true;
+                }
+            }
+            None => {}
+        }
+        self.pos = start;
+        false
+    }
+
+    /// `count` hexadecimal digits, or as many as there are up to `count` when `exact` is false.
+    fn hex(&mut self, count: usize, exact: bool) -> Result<u32, Error> {
+        let mut code: u32 = 0;
+        let mut i = 0;
+        while i < count {
+            let digit = digit_value(self.peek());
+            if digit >= 16 {
+                if exact || i == 0 {
+                    return self.fail(String::from("expected a hexadecimal digit"));
+                }
+                return Ok(code);
+            }
+            code = code * 16 + digit as u32;
+            self.pos += 1;
+            i += 1;
+        }
+        Ok(code)
+    }
+
+    /// The character an escape after `\u` names: `{1F600}`, or four digits, with a second
+    /// `\u` for a character beyond the first 65536 as JSON writes it.
+    fn unicode_escape(&mut self, at: usize) -> Result<char, Error> {
+        let mut code: u32 = 0;
+        if self.peek() == b'{' {
+            self.pos += 1;
+            code = self.hex(6, false)?;
+            if self.peek() != b'}' {
+                return self.fail(String::from("expected `}` after the digits of `\\u{`"));
+            }
+            self.pos += 1;
+        } else {
+            code = self.hex(4, true)?;
+            if code >= 0xD800 && code < 0xDC00 && self.peek() == b'\\' && self.peek_at(1) == b'u' {
+                self.pos += 2;
+                let low = self.hex(4, true)?;
+                if low < 0xDC00 || low > 0xDFFF {
+                    return self.fail_at(String::from("half of a `\\u` pair without the other half"), at);
+                }
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            }
+        }
+        if (code >= 0xD800 && code <= 0xDFFF) || code > 0x10FFFF {
+            return self.fail_at(String::from("the escape names no character"), at);
+        }
+        Ok(char_from(code))
+    }
+
+    /// The text up to the closing `quote`, with its escapes replaced. The opening quote has
+    /// been taken.
+    fn quoted(&mut self, quote: u8) -> Result<String, Error> {
+        let open = self.pos - 1;
+        let mut out = String::new();
+        loop {
+            if self.pos >= self.bytes.len() {
+                let what = if quote == b'"' { "the string has no closing `\"`" } else { "the character has no closing `'`" };
+                return self.fail_at(String::from(what), open);
+            }
+            let b = self.bytes[self.pos];
+            if b == quote {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b != b'\\' {
+                let start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != quote && self.bytes[self.pos] != b'\\' {
+                    self.pos += 1;
+                }
+                out.push_str(self.text(start, self.pos));
+                continue;
+            }
+            let at = self.pos;
+            self.pos += 1;
+            let escape = self.peek();
+            self.pos += 1;
+            if escape == b'"' || escape == b'\'' || escape == b'\\' || escape == b'/' {
+                out.push_byte(escape);
+            } else if escape == b'n' {
+                out.push_byte(b'\n');
+            } else if escape == b't' {
+                out.push_byte(b'\t');
+            } else if escape == b'r' {
+                out.push_byte(b'\r');
+            } else if escape == b'0' {
+                out.push_byte(0);
+            } else if escape == b'b' {
+                out.push_byte(8);
+            } else if escape == b'f' {
+                out.push_byte(12);
+            } else if escape == b'x' {
+                let code = self.hex(2, true)?;
+                if code > 0x7F {
+                    return self.fail_at(String::from("a `\\x` escape goes up to `\\x7F`"), at);
+                }
+                out.push_byte(code as u8);
+            } else if escape == b'u' {
+                out.push_char(self.unicode_escape(at)?);
+            } else if escape == b'\n' || escape == b'\r' {
+                // a line break after `\` is left out, with the blanks that start the next line
+                while is_blank(self.peek()) {
+                    self.pos += 1;
+                }
+            } else {
+                return self.fail_at(String::from("unknown escape"), at);
+            }
+        }
+    }
+
+    /// `r"text"` or `r#"text with "quotes""#`, whose text is taken as it is.
+    fn raw_string(&mut self) -> Result<String, Error> {
+        let open = self.pos;
+        self.pos += 1;
+        let mut hashes = 0;
+        while self.peek() == b'#' {
+            hashes += 1;
+            self.pos += 1;
+        }
+        if self.peek() != b'"' {
+            return self.fail(String::from("expected `\"` to start the raw string"));
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            if self.bytes[self.pos] == b'"' {
+                let mut closing = 0;
+                while closing < hashes && self.peek_at(1 + closing) == b'#' {
+                    closing += 1;
+                }
+                if closing == hashes {
+                    let text = String::from(self.text(start, self.pos));
+                    self.pos += 1 + hashes;
+                    return Ok(text);
+                }
+            }
+            self.pos += 1;
+        }
+        self.fail_at(String::from("the raw string has no end"), open)
+    }
+
+    fn string(&mut self) -> Result<String, Error> {
+        self.skip_space();
+        let b = self.peek();
+        if b == b'r' && (self.peek_at(1) == b'"' || self.peek_at(1) == b'#') {
+            return self.raw_string();
+        }
+        if b != b'"' {
+            let found = self.found();
+            return self.fail(format("expected a string, found {}", found));
+        }
+        self.pos += 1;
+        self.quoted(b'"')
+    }
+
+    fn character(&mut self) -> Result<char, Error> {
+        self.skip_space();
+        let at = self.pos;
+        if self.peek() != b'\'' {
+            let found = self.found();
+            return self.fail(format("expected a character in `'`, found {}", found));
+        }
+        self.pos += 1;
+        let text = self.quoted(b'\'')?;
+        let chars = text.as_str().chars().collect::<Vec<_>>();
+        if chars.len() != 1 {
+            return self.fail_at(String::from("expected one character between `'`"), at);
+        }
+        Ok(chars[0])
+    }
+
+    /// Decimal digits, any of them separated by `_`, added to `out`. How many there were.
+    fn digits(&mut self, out: &mut String) -> usize {
+        let mut count = 0;
+        loop {
+            let b = self.peek();
+            if is_digit(b) {
+                out.push_byte(b);
+                count += 1;
+            } else if !(b == b'_' && count > 0) {
+                return count;
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// An integer of the described type: a sign, then decimal digits or `0x`, `0o` or `0b`
+    /// and digits in that base, any of them separated by `_`.
+    fn integer(&mut self, info: &TypeInfo) -> Result<Value, Error> {
+        self.skip_space();
+        let at = self.pos;
+        let mut negative = false;
+        if self.peek() == b'+' {
+            self.pos += 1;
+        } else if self.peek() == b'-' {
+            negative = true;
+            self.pos += 1;
+        }
+        let mut radix: u64 = 10;
+        if self.peek() == b'0' {
+            let letter = self.peek_at(1);
+            if letter == b'x' {
+                radix = 16;
+            } else if letter == b'o' {
+                radix = 8;
+            } else if letter == b'b' {
+                radix = 2;
+            }
+            if radix != 10 {
+                self.pos += 2;
+            }
+        }
+        let mut magnitude: u64 = 0;
+        let mut digits = 0;
+        let mut overflow = false;
+        loop {
+            let b = self.peek();
+            if b == b'_' && digits > 0 {
+                self.pos += 1;
+                continue;
+            }
+            let digit = digit_value(b);
+            if digit >= radix {
+                break;
+            }
+            let room = (18446744073709551615 - digit) / radix;
+            if magnitude > room {
+                overflow = true;
+            } else {
+                magnitude = magnitude * radix + digit;
+            }
+            digits += 1;
+            self.pos += 1;
+        }
+        if digits == 0 {
+            self.pos = at;
+            let found = self.found();
+            return self.fail(format("expected a whole number, found {}", found));
+        }
+        if radix == 10 && (self.peek() == b'.' || self.peek() == b'e' || self.peek() == b'E') {
+            return self.fail_at(format("a `{}` takes a whole number", info.name), at);
+        }
+        let text = self.text(at, self.pos);
+        let too_big = format("`{}` does not fit in a `{}`", text, info.name);
+        if overflow {
+            return self.fail_at(too_big, at);
+        }
+        match info.kind {
+            Kind::Int => {
+                let limit: u64 = 9223372036854775808;
+                if magnitude > limit || (!negative && magnitude == limit) {
+                    return self.fail_at(too_big, at);
+                }
+                let n: i64 = if !negative {
+                    magnitude as i64
+                } else if magnitude == limit {
+                    (0 - 9223372036854775807) - 1
+                } else {
+                    0 - magnitude as i64
+                };
+                match Value::from_i64(info, n) {
+                    Ok(value) => Ok(value),
+                    Err(_) => self.fail_at(too_big, at),
+                }
+            }
+            _ => {
+                if negative && magnitude != 0 {
+                    return self.fail_at(too_big, at);
+                }
+                match Value::from_u64(info, magnitude) {
+                    Ok(value) => Ok(value),
+                    Err(_) => self.fail_at(too_big, at),
+                }
+            }
+        }
+    }
+
+    /// An `f32` or an `f64`: a sign, digits with an optional fraction and exponent, `inf`
+    /// or `NaN`.
+    fn float(&mut self, info: &TypeInfo) -> Result<Value, Error> {
+        self.skip_space();
+        let at = self.pos;
+        let mut negative = false;
+        if self.peek() == b'+' {
+            self.pos += 1;
+        } else if self.peek() == b'-' {
+            negative = true;
+            self.pos += 1;
+        }
+        let mut number = 0.0;
+        // digits that name a number too big for the type, as against `inf`
+        let mut digits = false;
+        if self.word("inf") {
+            number = if negative { 0.0 - f64::INFINITY } else { f64::INFINITY };
+        } else if self.word("NaN") {
+            number = f64::INFINITY - f64::INFINITY;
+        } else {
+            digits = true;
+            let mut text = String::new();
+            if negative {
+                text.push_byte(b'-');
+            }
+            let whole = self.digits(&mut text);
+            let mut fraction = 0;
+            if self.peek() == b'.' && !is_ident_start(self.peek_at(1)) {
+                self.pos += 1;
+                if whole == 0 {
+                    text.push_byte(b'0');
+                }
+                text.push_byte(b'.');
+                fraction = self.digits(&mut text);
+                if fraction == 0 {
+                    text.push_byte(b'0');
+                }
+            }
+            if whole == 0 && fraction == 0 {
+                self.pos = at;
+                let found = self.found();
+                return self.fail(format("expected a number, found {}", found));
+            }
+            if self.peek() == b'e' || self.peek() == b'E' {
+                self.pos += 1;
+                text.push_byte(b'e');
+                if self.peek() == b'+' || self.peek() == b'-' {
+                    text.push_byte(self.peek());
+                    self.pos += 1;
+                }
+                if self.digits(&mut text) == 0 {
+                    return self.fail(String::from("expected a digit in the exponent"));
+                }
+            }
+            number = match text.as_str().parse_float() {
+                Ok(n) => n,
+                Err(_) => return self.fail_at(String::from("expected a number"), at),
+            };
+        }
+        let stored = if info.size == 4 { (number as f32) as f64 } else { number };
+        if digits && stored - stored != 0.0 {
+            return self.fail_at(format("the number does not fit in a `{}`", info.name), at);
+        }
+        self.built(Value::from_f64(info, stored), at)
+    }
+
+    fn enter(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return self.fail(String::from("the text is nested too deeply"));
+        }
+        Ok(())
+    }
+
+    /// Read past a value nobody asked for: that of a field the type does not have.
+    fn skip_value(&mut self) -> Result<(), Error> {
+        self.enter()?;
+        self.skip_space();
+        let b = self.peek();
+        if b == b'"' || (b == b'r' && (self.peek_at(1) == b'"' || (self.peek_at(1) == b'#' && !is_ident_start(self.peek_at(2))))) {
+            self.string()?;
+        } else if b == b'\'' {
+            self.character()?;
+        } else if b == b'(' || b == b'[' || b == b'{' {
+            self.skip_group()?;
+        } else if is_ident_start(b) {
+            // `true`, `None`, a variant, or a struct with its name: `Some(..)`, `Point(..)`
+            self.ident();
+            self.skip_space();
+            if self.peek() == b'(' {
+                self.skip_group()?;
+            }
+        } else if is_digit(b) || b == b'+' || b == b'-' || b == b'.' {
+            let start = self.pos;
+            self.pos += 1;
+            while is_ident_char(self.peek()) || self.peek() == b'.' {
+                let letter = self.peek();
+                self.pos += 1;
+                let hex = self.pos > start + 1 && (self.bytes[start + 1] == b'x' || self.bytes[start + 1] == b'X');
+                if (letter == b'e' || letter == b'E') && !hex && (self.peek() == b'+' || self.peek() == b'-') {
+                    self.pos += 1;
+                }
+            }
+        } else {
+            let found = self.found();
+            return self.fail(format("expected a value, found {}", found));
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// Read past `(..)`, `[..]` or `{..}`: values, each perhaps after a name or a key and `:`.
+    fn skip_group(&mut self) -> Result<(), Error> {
+        let open = self.peek();
+        let close = if open == b'(' {
+            b')'
+        } else if open == b'[' {
+            b']'
+        } else {
+            b'}'
+        };
+        let what = if close == b')' {
+            "`,` or `)`"
+        } else if close == b']' {
+            "`,` or `]`"
+        } else {
+            "`,` or `}`"
+        };
+        self.pos += 1;
+        loop {
+            if self.eat(close) {
+                return Ok(());
+            }
+            self.skip_value()?;
+            if self.eat(b':') {
+                self.skip_value()?;
+            }
+            if self.eat(close) {
+                return Ok(());
+            }
+            self.expect(b',', what)?;
+        }
+    }
+
+    /// The value a missing field gets from its `#[default]`, if it has one.
+    fn field_default(&self, field: Field, at: usize) -> Result<Option<Value>, Error> {
+        let attr = match field.attr("default") {
+            Some(attr) => attr,
+            None => return Ok(None),
+        };
+        if attr.args.len() == 0 {
+            if !field.ty.has_default() {
+                let why = format("`{}` does not implement `Default`", field.ty.name);
+                return self.fail_at(format("field `{}` is `#[default]`, but {}", field.name, why), at);
+            }
+            return Ok(Some(self.built(Value::default_of(field.ty), at)?));
+        }
+        // `#[default(1.5)]` and `#[default(Medium)]` keep the text after the name, a
+        // `#[default("text")]` the text inside the quotes
+        let arg = attr.args[0];
+        let text = if arg.value.is_empty() { arg.key } else { arg.value };
+        match field.ty.kind {
+            Kind::String => return Ok(Some(Value::of(String::from(text)))),
+            _ => {}
+        }
+        match read(text, field.ty) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) => {
+                let what = format("the default `{}` of field `{}` is not a `{}`", text, field.name, field.ty.name);
+                self.fail_at(format("{}: {}", what, e.message), at)
+            }
+        }
+    }
+
+    /// Give the fields the text left out what their attributes or their type say. `owner`
+    /// is the struct or the enum the fields belong to, `name` its name in messages; `at` is
+    /// where it starts in the text.
+    fn fill_missing(&self, builder: &mut Builder, owner: &TypeInfo, name: str, at: usize) -> Result<(), Error> {
+        let fields = builder.fields();
+        let whole_default = match owner.kind {
+            Kind::Struct => owner.attr("default").is_some(),
+            _ => false,
+        };
+        let mut whole: Option<Value> = None;
+        let mut i = 0;
+        while i < fields.len() {
+            if !builder.is_set(i) {
+                let field = fields[i];
+                let value = match self.field_default(field, at)? {
+                    Some(value) => value,
+                    None => {
+                        if whole_default {
+                            if whole.is_none() {
+                                if !owner.has_default() {
+                                    let why = format("`{}` does not implement `Default`", owner.name);
+                                    return self.fail_at(format("`{}` is `#[default]`, but {}", owner.name, why), at);
+                                }
+                                whole = Some(self.built(Value::default_of(owner), at)?);
+                            }
+                            let copy = match &whole {
+                                Some(made) => made.as_ref().field_at(i).to_value(),
+                                None => None,
+                            };
+                            match copy {
+                                Some(value) => value,
+                                None => {
+                                    let why = format("a `{}` cannot be copied", field.ty.name);
+                                    return self.fail_at(format("missing field `{}` of `{}`: {}", field.name, name, why), at);
+                                }
+                            }
+                        } else if is_skipped(field.attrs) && field.ty.has_default() {
+                            self.built(Value::default_of(field.ty), at)?
+                        } else {
+                            match field.ty.kind {
+                                Kind::Option => self.built(Value::none(field.ty), at)?,
+                                _ => {
+                                    let shown = ron_name(field.name, field.attrs);
+                                    return self.fail_at(format("missing field `{}` of `{}`", shown, name), at);
+                                }
+                            }
+                        }
+                    }
+                };
+                self.built(builder.set(i, value), at)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// The fields of a struct or of a variant, after the `(` and up to and including the `)`,
+    /// each into the field of `builder` that has its name. Fields the type does not have are
+    /// skipped; those the text does not mention are filled by [Parser::fill_missing].
+    fn members(&mut self, builder: &mut Builder, owner: &TypeInfo, name: str, at: usize) -> Result<(), Error> {
+        loop {
+            if self.eat(b')') {
+                break;
+            }
+            self.skip_space();
+            let field_at = self.pos;
+            let field = match self.ident() {
+                Some(field) => field,
+                None => {
+                    let found = self.found();
+                    return self.fail(format("expected the name of a field or `)`, found {}", found));
+                }
+            };
+            self.expect(b':', "`:`")?;
+            let fields = builder.fields();
+            let mut found = fields.len();
+            let mut i = 0;
+            while i < fields.len() {
+                if !is_skipped(fields[i].attrs) && ron_name(fields[i].name, fields[i].attrs) == field {
+                    found = i;
+                }
+                i += 1;
+            }
+            if found < fields.len() {
+                if builder.is_set(found) {
+                    return self.fail_at(format("field `{}` is given twice", field), field_at);
+                }
+                let value = self.value(fields[found].ty)?;
+                self.built(builder.set(found, value), field_at)?;
+            } else {
+                self.skip_value()?;
+            }
+            if self.eat(b')') {
+                break;
+            }
+            self.expect(b',', "`,` or `)`")?;
+        }
+        self.fill_missing(builder, owner, name, at)
+    }
+
+    /// The parts of a tuple, an array or a tuple variant, after the opening bracket and up to
+    /// and including `close`: exactly one for each part of `builder`.
+    fn parts(&mut self, builder: &mut Builder, close: u8) -> Result<(), Error> {
+        let count = builder.len();
+        let closing = if close == b')' { "`)`" } else { "`]`" };
+        let mut i = 0;
+        while i < count {
+            self.skip_space();
+            if self.peek() == close || (i > 0 && self.peek() == b',' && self.peek_after_comma() == close) {
+                return self.fail(format("expected {} elements, found {}", count, i));
+            }
+            if i > 0 {
+                self.expect(b',', "`,`")?;
+            }
+            self.skip_space();
+            let at = self.pos;
+            let value = self.value(builder.info_of(i))?;
+            self.built(builder.set(i, value), at)?;
+            i += 1;
+        }
+        self.eat(b',');
+        if self.eat(close) {
+            return Ok(());
+        }
+        let found = self.found();
+        self.fail(format("expected {} after {} elements, found {}", closing, count, found))
+    }
+
+    /// The first byte after the `,` that is next, past blanks and comments.
+    fn peek_after_comma(&mut self) -> u8 {
+        let start = self.pos;
+        self.pos += 1;
+        self.skip_space();
+        let b = self.peek();
+        self.pos = start;
+        b
+    }
+
+    /// A struct: `(field: value, ..)`, optionally after its name. One without fields is
+    /// `()` or its name.
+    fn structure(&mut self, info: &TypeInfo) -> Result<Value, Error> {
+        self.skip_space();
+        let at = self.pos;
+        let name = short_name(info.name);
+        let mut named = false;
+        match self.ident() {
+            Some(given) => {
+                if given != name {
+                    self.pos = at;
+                    return self.fail(format("expected `{}` or `(`, found `{}`", name, given));
+                }
+                named = true;
+            }
+            None => {}
+        }
+        let mut builder = self.built(Builder::new(info), at)?;
+        if info.fields.len() == 0 && named {
+            if self.eat(b'(') {
+                self.expect(b')', "`)`")?;
+            }
+        } else {
+            self.expect(b'(', "`(`")?;
+            self.members(&mut builder, info, info.name, at)?;
+        }
+        self.built(builder.finish(), at)
+    }
+
+    /// A variant of an enum: its name, then its fields as a tuple or a struct.
+    fn variant(&mut self, info: &TypeInfo) -> Result<Value, Error> {
+        self.skip_space();
+        let at = self.pos;
+        let name = match self.ident() {
+            Some(name) => name,
+            None => {
+                let found = self.found();
+                return self.fail(format("expected a variant of `{}`, found {}", info.name, found));
+            }
+        };
+        let mut index = info.variants.len();
+        let mut i = 0;
+        while i < info.variants.len() {
+            if ron_name(info.variants[i].name, info.variants[i].attrs) == name {
+                index = i;
+            }
+            i += 1;
+        }
+        if index == info.variants.len() {
+            self.pos = at;
+            return self.fail(format("`{}` has no variant `{}`", info.name, name));
+        }
+        let variant = info.variants[index];
+        let mut builder = self.built(Builder::variant(info, variant.name), at)?;
+        match variant.kind {
+            VariantKind::Unit => {}
+            VariantKind::Tuple => {
+                self.expect(b'(', "`(`")?;
+                self.parts(&mut builder, b')')?;
+            }
+            VariantKind::Record => {
+                self.expect(b'(', "`(`")?;
+                let shown = format("{}::{}", info.name, variant.name);
+                self.members(&mut builder, info, shown.as_str(), at)?;
+            }
+        }
+        self.built(builder.finish(), at)
+    }
+
+    fn value(&mut self, info: &TypeInfo) -> Result<Value, Error> {
+        self.enter()?;
+        self.skip_space();
+        let at = self.pos;
+        let value = match info.kind {
+            Kind::Bool => {
+                if self.word("true") {
+                    self.built(Value::from_bool(info, true), at)?
+                } else if self.word("false") {
+                    self.built(Value::from_bool(info, false), at)?
+                } else {
+                    let found = self.found();
+                    return self.fail(format("expected `true` or `false`, found {}", found));
+                }
+            }
+            Kind::Int | Kind::Uint => self.integer(info)?,
+            Kind::Float => self.float(info)?,
+            Kind::Char => {
+                let c = self.character()?;
+                self.built(Value::from_char(info, c), at)?
+            }
+            Kind::String => Value::of(self.string()?),
+            Kind::Unit => {
+                self.expect(b'(', "`()`")?;
+                self.expect(b')', "`)`")?;
+                self.built(Value::unit(info), at)?
+            }
+            Kind::Struct => self.structure(info)?,
+            Kind::Tuple | Kind::Array => {
+                let mut builder = self.built(Builder::new(info), at)?;
+                let close = if self.eat(b'[') {
+                    b']'
+                } else {
+                    self.expect(b'(', "`(`")?;
+                    b')'
+                };
+                self.parts(&mut builder, close)?;
+                self.built(builder.finish(), at)?
+            }
+            Kind::Enum => self.variant(info)?,
+            Kind::Option => {
+                if self.word("None") {
+                    self.built(Value::none(info), at)?
+                } else if self.word("Some") {
+                    self.expect(b'(', "`(`")?;
+                    let inner = self.value(info.args[0])?;
+                    self.eat(b',');
+                    self.expect(b')', "`)`")?;
+                    self.built(Value::some(info, inner), at)?
+                } else {
+                    let found = self.found();
+                    return self.fail(format("expected `Some(..)` or `None`, found {}", found));
+                }
+            }
+            Kind::List => {
+                let mut list = self.built(Value::list(info), at)?;
+                self.expect(b'[', "`[`")?;
+                loop {
+                    if self.eat(b']') {
+                        break;
+                    }
+                    self.skip_space();
+                    let item_at = self.pos;
+                    let item = self.value(info.args[0])?;
+                    self.built(list.as_mut().push(item), item_at)?;
+                    if self.eat(b']') {
+                        break;
+                    }
+                    self.expect(b',', "`,` or `]`")?;
+                }
+                list
+            }
+            Kind::Map => {
+                let mut map = self.built(Value::map(info), at)?;
+                self.expect(b'{', "`{`")?;
+                loop {
+                    if self.eat(b'}') {
+                        break;
+                    }
+                    self.skip_space();
+                    let key_at = self.pos;
+                    let key = self.value(info.args[0])?;
+                    self.expect(b':', "`:`")?;
+                    let value = self.value(info.args[1])?;
+                    self.built(map.as_mut().insert(key, value), key_at)?;
+                    if self.eat(b'}') {
+                        break;
+                    }
+                    self.expect(b',', "`,` or `}`")?;
+                }
+                map
+            }
+            Kind::Str | Kind::Slice | Kind::Ref | Kind::Pointer | Kind::Opaque => {
+                let why = "it borrows from, or points at, something else";
+                return self.fail(format("a `{}` cannot be read from RON: {}", info.name, why));
+            }
+        };
+        self.depth -= 1;
+        Ok(value)
+    }
+
+    /// Before the value: blanks, comments, and no `#![enable(..)]`.
+    fn start(&mut self) -> Result<(), Error> {
+        self.skip_space();
+        if self.peek() == b'#' && self.peek_at(1) == b'!' {
+            return self.fail(String::from("RON extensions such as `#![enable(..)]` are not supported"));
+        }
+        Ok(())
+    }
+
+    /// After the value: only blanks and comments.
+    fn end(&mut self) -> Result<(), Error> {
+        self.skip_space();
+        if self.unclosed.is_some() {
+            return self.fail(String::new());
+        }
+        if self.pos < self.bytes.len() {
+            let found = self.found();
+            return self.fail(format("expected the end of the text, found {}", found));
+        }
+        Ok(())
+    }
+}
+
+/// Read a value of the described type from RON text.
+pub fn read(text: str, info: &TypeInfo) -> Result<Value, Error> {
+    let mut parser = Parser::new(text);
+    parser.start()?;
+    let value = parser.value(info)?;
+    parser.end()?;
+    Ok(value)
+}
+
+/// Read RON text into a value that is already there, changing only what the text mentions.
+///
+/// The fields in the text go into the fields of the same names, into a struct field by
+/// field, so a field the text leaves out keeps what it holds and one the value does not have
+/// is skipped. Anything else is read whole and replaces what was there. A field whose value
+/// does not fit (its type changed, say) is left as it was; what is returned says which, as
+/// `field: why` (`window.width: expected a whole number, found a string at line 3, column
+/// 12`). Text that is not RON, or does not fit the value at all, is an error.
+///
+/// ```
+/// use core::ron;
+/// use core::reflect;
+///
+/// #[reflect]
+/// struct Window { width: i32, height: i32, title: String }
+///
+/// let mut window = Window { width: 800, height: 600, title: String::from("Untitled") };
+/// let skipped = ron::read_into("(width: 1024, title: 3)", reflect::of_mut(&mut window)).unwrap();
+/// assert(window.width == 1024 && window.height == 600 && window.title.as_str() == "Untitled");
+/// assert(skipped.len() == 1);
+/// ```
+pub fn read_into(text: str, target: Mut) -> Result<Vec<String>, Error> {
+    let mut parser = Parser::new(text);
+    let mut skipped = Vec::new();
+    parser.start()?;
+    parser.into(target, "", &mut skipped)?;
+    parser.end()?;
+    Ok(skipped)
+}
+
+impl Parser {
+    /// Read the next value into `target`: a struct field by field, anything else whole.
+    /// `path` names `target` in what is skipped.
+    fn into(&mut self, target: Mut, path: str, skipped: &mut Vec<String>) -> Result<(), Error> {
+        self.skip_space();
+        let info = target.info();
+        let has_fields = match target.kind() {
+            Kind::Struct => info.fields.len() > 0,
+            _ => false,
+        };
+        if !has_fields {
+            let at = self.pos;
+            let value = self.value(info)?;
+            return self.built(target.set(value), at);
+        }
+        self.enter()?;
+        let at = self.pos;
+        match self.ident() {
+            Some(given) => {
+                if given != short_name(info.name) {
+                    self.pos = at;
+                    return self.fail(format("expected `{}` or `(`, found `{}`", short_name(info.name), given));
+                }
+            }
+            None => {}
+        }
+        self.expect(b'(', "`(`")?;
+        loop {
+            if self.eat(b')') {
+                break;
+            }
+            let name = match self.ident() {
+                Some(name) => name,
+                None => {
+                    let found = self.found();
+                    return self.fail(format("expected the name of a field or `)`, found {}", found));
+                }
+            };
+            self.expect(b':', "`:`")?;
+            let fields = info.fields;
+            let mut found = fields.len();
+            let mut i = 0;
+            while i < fields.len() {
+                if !is_skipped(fields[i].attrs) && ron_name(fields[i].name, fields[i].attrs) == name {
+                    found = i;
+                }
+                i += 1;
+            }
+            if found < fields.len() {
+                let inner = if path.is_empty() { String::from(name) } else { format("{}.{}", path, name) };
+                let start = self.pos;
+                let depth = self.depth;
+                match self.into(target.field_at(found), inner.as_str(), skipped) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        // the field keeps what it held; the text goes on after its value
+                        skipped.push(format("{}: {}", inner, e));
+                        self.pos = start;
+                        self.depth = depth;
+                        self.skip_value()?;
+                    }
+                }
+            } else {
+                self.skip_value()?;
+            }
+            if self.eat(b')') {
+                break;
+            }
+            self.expect(b',', "`,` or `)`")?;
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+}
+
+/// Read a `T` from RON text.
+///
+/// ```
+/// use core::ron;
+///
+/// #[reflect]
+/// enum Shape { Circle(f64), Rect { w: f32, h: f32 } }
+///
+/// #[reflect]
+/// struct Drawing {
+///     name: String,
+///     shapes: Vec<Shape>,
+///     #[default(1.0)]
+///     scale: f32,
+/// }
+///
+/// let text = "// a comment\nDrawing(name: \"plan\", shapes: [Circle(1.5), Rect(w: 2.0, h: 3.0),])";
+/// let drawing = ron::from_str::<Drawing>(text).unwrap();
+/// assert(drawing.shapes.len() == 2 && drawing.scale == 1.0);
+/// ```
+pub fn from_str<T>(text: str) -> Result<T, Error> {
+    match read(text, type_info::<T>())?.take::<T>() {
+        Ok(value) => Ok(value),
+        Err(other) => fail_write(format("read a `{}` where a different type was asked for", other.info().name)),
+    }
+}

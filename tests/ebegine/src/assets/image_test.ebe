@@ -1,0 +1,57 @@
+// The pixel work done on images as they load: decoding, opacity, transparent fill.
+
+use core::encoding::base64_decode;
+use gfx_core::{Color, Image};
+
+// two pixels, red then blue: a PNG of RGB, and the same with an alpha channel all 255
+const RGB_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
+const RGBA_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8AAQv8BD/kD/YURmXYAAAAASUVORK5CYII=";
+
+#[test]
+fn a_file_without_alpha_is_known_opaque() {
+    let (image, opaque) = Image::decode_noting_opacity(base64_decode(RGB_PNG).unwrap().as_slice()).unwrap();
+    assert(opaque);
+    assert_eq((image.width, image.height), (2, 1));
+    assert_eq(image.pixels.as_slice(), [255u8, 0, 0, 255, 0, 0, 255, 255].as_slice());
+    let (image, opaque) = Image::decode_noting_opacity(base64_decode(RGBA_PNG).unwrap().as_slice()).unwrap();
+    assert(!opaque);
+    assert(!image.has_alpha());
+    assert_eq(Image::decode(base64_decode(RGBA_PNG).unwrap().as_slice()).unwrap().pixels, image.pixels);
+}
+
+#[test]
+fn has_alpha_finds_one_pixel_not_opaque() {
+    let mut image = Image::filled(5, 3, Color::rgb(10, 20, 30));
+    assert(!image.has_alpha());
+    image.set(4, 2, Color { r: 10, g: 20, b: 30, a: 254 });
+    assert(image.has_alpha());
+}
+
+#[test]
+fn transparent_pixels_take_the_colour_of_their_neighbours_then_the_mean() {
+    let clear = Color { r: 0, g: 0, b: 0, a: 0 };
+    // red, two clear, blue: one pass grows each end by a pixel
+    let mut row = Image::filled(4, 1, clear);
+    row.set(0, 0, Color::rgb(200, 0, 0));
+    row.set(3, 0, Color::rgb(0, 0, 100));
+    row.fill_transparent(1);
+    assert_eq(row.get(1, 0), Color { r: 200, g: 0, b: 0, a: 0 });
+    assert_eq(row.get(2, 0), Color { r: 0, g: 0, b: 100, a: 0 });
+    // a green pixel in the middle of 3 by 3: its four sides grow, the corners take the mean
+    let mut square = Image::filled(3, 3, clear);
+    square.set(1, 1, Color::rgb(0, 90, 0));
+    square.fill_transparent(1);
+    for (x, y) in [(1, 0), (0, 1), (2, 1), (1, 2), (0, 0), (2, 2)] {
+        assert_eq(square.get(x, y), Color { r: 0, g: 90, b: 0, a: 0 });
+    }
+    // a pixel between two known ones takes their average
+    let mut mid = Image::filled(3, 1, clear);
+    mid.set(0, 0, Color::rgb(100, 0, 0));
+    mid.set(2, 0, Color::rgb(0, 0, 200));
+    mid.fill_transparent(4);
+    assert_eq(mid.get(1, 0), Color { r: 50, g: 0, b: 100, a: 0 });
+    // nothing visible, or nothing clear: unchanged
+    let mut none = Image::filled(2, 2, clear);
+    none.fill_transparent(4);
+    assert_eq(none.get(1, 1), clear);
+}

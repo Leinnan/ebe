@@ -1,0 +1,107 @@
+//! What the system says of the program as a whole, which a phone's does: that it leaves
+//! the screen, is back on it, that memory is short, that it is about to be ended.
+//!
+//! SDL never puts these in the queue of events: the system waits for an answer while it
+//! says them, so SDL hands each to a watcher at once and the queue never has them.
+//! [watch_lifecycle] sets a watcher that only notes what was said, and [take_lifecycle]
+//! gives the notes, for a loop that reads them once a frame after its events:
+//!
+//! ```ebe no_run
+//! # fn handle(event: sdl3::Event) {}
+//! # fn save() {}
+//! sdl3::watch_lifecycle();
+//! loop {
+//!     while let Some(event) = sdl3::poll_event() { handle(event); }
+//!     let said = sdl3::take_lifecycle();
+//!     if said.left { save(); }
+//!     // .. update and draw the frame ..
+//! }
+//! ```
+//!
+//! On Android SDL then holds the program inside its next reading of events until the app
+//! is back, unless [HINT_ANDROID_BLOCK_ON_PAUSE] is `"0"`; iOS stops the whole program a
+//! few seconds after it left. A desktop says none of this.
+
+use core::sync::Atomic;
+use sdl3::sys;
+
+/// What the system said since [take_lifecycle] was last asked.
+#[copy]
+pub struct Lifecycle {
+    /// The program left the screen, or is leaving it: another app, the home screen, a call.
+    pub left: bool,
+    /// The program is back on the screen. With [Lifecycle::left] when it left and came
+    /// back between two askings.
+    pub returned: bool,
+    /// Memory is short: the system asks for what can be let go of. Android says so each
+    /// time an app leaves the screen too.
+    pub low_memory: bool,
+    /// The system is ending the program.
+    pub terminating: bool,
+}
+
+const SAID_LEFT: u32 = 1;
+const SAID_RETURNED: u32 = 2;
+const SAID_LOW_MEMORY: u32 = 4;
+const SAID_TERMINATING: u32 = 8;
+
+// The watcher runs inside SDL's reading of events, on the thread the system speaks on.
+static SAID: Atomic<u32> = Atomic::new(0);
+static WATCHED: Atomic<bool> = Atomic::new(false);
+
+fn lifecycle_watcher(_data: *u8, event: *sys::SDL_Event) -> bool {
+    let kind = unchecked { *(event as *u32) } as i32;
+    if kind == EVENT_WILL_ENTER_BACKGROUND || kind == EVENT_DID_ENTER_BACKGROUND {
+        SAID.fetch_or(SAID_LEFT);
+        // a return from before this leaving is not one from it
+        SAID.fetch_and(!SAID_RETURNED);
+    } else if kind == EVENT_WILL_ENTER_FOREGROUND || kind == EVENT_DID_ENTER_FOREGROUND {
+        SAID.fetch_or(SAID_RETURNED);
+    } else if kind == EVENT_LOW_MEMORY {
+        SAID.fetch_or(SAID_LOW_MEMORY);
+    } else if kind == EVENT_TERMINATING {
+        SAID.fetch_or(SAID_TERMINATING);
+    }
+    true
+}
+
+/// Starts noting what the system says of the program as a whole, for [take_lifecycle].
+/// After [init]; calling it again does nothing.
+pub fn watch_lifecycle() {
+    if WATCHED.swap(true) {
+        return;
+    }
+    if !unchecked { sys::SDL_AddEventWatch(lifecycle_watcher, null::<u8>()) } {
+        WATCHED.store(false);
+    }
+}
+
+/// What the system said since this was last asked, and forgets it. Nothing before
+/// [watch_lifecycle], and nothing ever on a desktop.
+pub fn take_lifecycle() -> Lifecycle {
+    let said = SAID.swap(0);
+    Lifecycle { left: said & SAID_LEFT != 0, returned: said & SAID_RETURNED != 0, low_memory: said & SAID_LOW_MEMORY != 0, terminating: said & SAID_TERMINATING != 0 }
+}
+
+#[cfg(os = "android")]
+extern "C" {
+    fn ebe_sdl3_android_pause_audio(paused: bool);
+}
+
+/// Stops (`true`) or lets go on (`false`) every sound device the program has open, as SDL
+/// does by itself for an Android app it holds while the app is off the screen. For an app
+/// that set [HINT_ANDROID_BLOCK_ON_PAUSE] to `"0"` and waits by itself. Nothing to do, and
+/// nothing done, on other systems: iOS stops an app's sound with the app.
+#[cfg(os = "android")]
+pub fn pause_audio_off_screen(paused: bool) {
+    unchecked {
+        ebe_sdl3_android_pause_audio(paused);
+    }
+}
+
+/// Stops (`true`) or lets go on (`false`) every sound device the program has open, as SDL
+/// does by itself for an Android app it holds while the app is off the screen. For an app
+/// that set [HINT_ANDROID_BLOCK_ON_PAUSE] to `"0"` and waits by itself. Nothing to do, and
+/// nothing done, on other systems: iOS stops an app's sound with the app.
+#[cfg(not(os = "android"))]
+pub fn pause_audio_off_screen(_paused: bool) {}

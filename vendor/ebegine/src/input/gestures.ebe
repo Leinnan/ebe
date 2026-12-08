@@ -1,0 +1,259 @@
+//! Touch gesture recognition over [Input::touches] (MonoGame `TouchPanel` gesture parity):
+//! taps, double-taps, long holds, drags, flicks and two-finger pinches. Pure state machine
+//! requiring no GPU or window.
+
+use core::math3d::Vec2;
+
+/// A high-level touch gesture emitted by [GestureRecognizer::update].
+#[copy]
+pub enum Gesture {
+    /// A quick tap at `position`.
+    Tap(Vec2),
+    /// Two quick taps near `position`.
+    DoubleTap(Vec2),
+    /// A stationary finger held past [GestureRecognizer::hold_time] at `position`.
+    Hold(Vec2),
+    /// A single-finger drag moving to `position` by `delta` pixels this frame.
+    Drag { position: Vec2, delta: Vec2 },
+    /// A single-finger drag ended at `position`.
+    DragComplete(Vec2),
+    /// A fast swipe released at `position` with `velocity` in pixels per second.
+    Flick { position: Vec2, velocity: Vec2 },
+    /// A two-finger pinch/rotate centred at `center`: `scale_delta` is the ratio of the
+    /// new distance over the previous distance (1.0 when unchanged), `rotation_delta` is
+    /// the angle change in radians.
+    Pinch { center: Vec2, scale_delta: f32, rotation_delta: f32 },
+    /// A two-finger pinch ended.
+    PinchComplete,
+}
+
+#[copy]
+struct TrackedFinger {
+    id: u64,
+    start: Vec2,
+    pos: Vec2,
+    prev: Vec2,
+    age: f32,
+    moved: bool,
+    held_fired: bool,
+    dragging: bool,
+    velocity: Vec2,
+}
+
+/// Recognises [Gesture]s from frame-by-frame [Touch] slices.
+pub struct GestureRecognizer {
+    /// Maximum duration (seconds) of a tap (default 0.3s).
+    pub tap_max_time: f32,
+    /// Maximum gap (seconds) between two taps to emit [Gesture::DoubleTap] (default 0.35s).
+    pub double_tap_window: f32,
+    /// Maximum distance (pixels) between two taps for a double-tap (default 48px).
+    pub double_tap_distance: f32,
+    /// Stationary hold time (seconds) before emitting [Gesture::Hold] (default 0.55s).
+    pub hold_time: f32,
+    /// Distance (pixels) a finger must travel before becoming a drag (default 12px).
+    pub drag_threshold: f32,
+    /// Minimum release speed (pixels/sec) to emit [Gesture::Flick] (default 350px/s).
+    pub flick_min_speed: f32,
+
+    fingers: Vec<TrackedFinger>,
+    pinching: bool,
+    pinch_ids: (u64, u64),
+    pinch_dist: f32,
+    pinch_angle: f32,
+    last_tap_pos: Vec2,
+    last_tap_age: f32,
+    has_last_tap: bool,
+    events: Vec<Gesture>,
+}
+
+impl GestureRecognizer {
+    /// A recogniser with sensible desktop/mobile defaults.
+    pub fn new() -> GestureRecognizer {
+        GestureRecognizer {
+            tap_max_time: 0.3,
+            double_tap_window: 0.35,
+            double_tap_distance: 48.0,
+            hold_time: 0.55,
+            drag_threshold: 12.0,
+            flick_min_speed: 350.0,
+            fingers: Vec::new(),
+            pinching: false,
+            pinch_ids: (0, 0),
+            pinch_dist: 0.0,
+            pinch_angle: 0.0,
+            last_tap_pos: Vec2::ZERO,
+            last_tap_age: 0.0,
+            has_last_tap: false,
+            events: Vec::new(),
+        }
+    }
+
+    /// Feeds this frame's `touches` (`input.touches()`) and elapsed seconds `dt`, returning
+    /// every [Gesture] recognised during the frame.
+    pub fn update(&mut self, touches: [Touch], dt: f32) -> [Gesture] {
+        self.events.clear();
+        let dt = dt.max(0.0);
+        if self.has_last_tap {
+            self.last_tap_age += dt;
+            if self.last_tap_age > self.double_tap_window {
+                self.has_last_tap = false;
+            }
+        }
+
+        // Update or insert touches
+        let mut ended_ids: Vec<u64> = Vec::new();
+        for t in touches.iter() {
+            let mut idx: Option<usize> = None;
+            for i in 0..self.fingers.len() {
+                if self.fingers[i].id == t.id {
+                    idx = Some(i);
+                    break;
+                }
+            }
+            match t.phase {
+                TouchPhase::Began => {
+                    if idx.is_none() {
+                        self.fingers.push(TrackedFinger {
+                            id: t.id,
+                            start: t.at,
+                            pos: t.at,
+                            prev: t.at,
+                            age: 0.0,
+                            moved: false,
+                            held_fired: false,
+                            dragging: false,
+                            velocity: Vec2::ZERO,
+                        });
+                    }
+                }
+                TouchPhase::Moved => {
+                    if let Some(i) = idx {
+                        let f = &mut self.fingers[i];
+                        f.prev = f.pos;
+                        f.pos = t.at;
+                        f.age += dt;
+                        let step = f.pos - f.prev;
+                        if dt > 0.0001 {
+                            let inst = step * (1.0 / dt);
+                            f.velocity = f.velocity * 0.5 + inst * 0.5;
+                        }
+                        if (f.pos - f.start).length() >= self.drag_threshold {
+                            f.moved = true;
+                        }
+                    }
+                }
+                TouchPhase::Ended => {
+                    if let Some(i) = idx {
+                        let f = &mut self.fingers[i];
+                        f.prev = f.pos;
+                        f.pos = t.at;
+                        f.age += dt;
+                        let step = f.pos - f.prev;
+                        if dt > 0.0001 && step.length() > 0.0 {
+                            let inst = step * (1.0 / dt);
+                            f.velocity = f.velocity * 0.5 + inst * 0.5;
+                        }
+                        if (f.pos - f.start).length() >= self.drag_threshold {
+                            f.moved = true;
+                        }
+                    }
+                    ended_ids.push(t.id);
+                }
+            }
+        }
+
+        // Active (non-ended) finger indices
+        let mut active: Vec<usize> = Vec::new();
+        for i in 0..self.fingers.len() {
+            if !ended_ids.contains(&self.fingers[i].id) {
+                active.push(i);
+            }
+        }
+
+        // Pinch handling (2+ active fingers)
+        if active.len() >= 2 {
+            let a = self.fingers[active[0]];
+            let b = self.fingers[active[1]];
+            let diff = b.pos - a.pos;
+            let dist = diff.length().max(1.0);
+            let angle = diff.y.atan2(diff.x);
+            let center = (a.pos + b.pos) * 0.5;
+            if self.pinching && self.pinch_ids == (a.id, b.id) {
+                let scale_delta = if self.pinch_dist > 0.0 { dist / self.pinch_dist } else { 1.0 };
+                let mut rot_delta = angle - self.pinch_angle;
+                if rot_delta > 3.14159265 {
+                    rot_delta -= 6.2831853;
+                } else if rot_delta < -3.14159265 {
+                    rot_delta += 6.2831853;
+                }
+                if (scale_delta - 1.0).abs() > 0.0001 || rot_delta.abs() > 0.0001 {
+                    self.events.push(Gesture::Pinch { center, scale_delta, rotation_delta: rot_delta });
+                }
+            } else {
+                self.pinching = true;
+                self.pinch_ids = (a.id, b.id);
+            }
+            self.pinch_dist = dist;
+            self.pinch_angle = angle;
+            // Suppress single-finger tap/hold while pinching
+            self.fingers[active[0]].moved = true;
+            self.fingers[active[1]].moved = true;
+        } else {
+            if self.pinching {
+                self.pinching = false;
+                self.events.push(Gesture::PinchComplete);
+            }
+            if active.len() == 1 {
+                let f = &mut self.fingers[active[0]];
+                if !f.moved && !f.held_fired && f.age >= self.hold_time {
+                    f.held_fired = true;
+                    self.events.push(Gesture::Hold(f.pos));
+                } else if f.moved {
+                    let delta = f.pos - f.prev;
+                    if !f.dragging {
+                        f.dragging = true;
+                        self.events.push(Gesture::Drag { position: f.pos, delta: f.pos - f.start });
+                    } else if delta.x != 0.0 || delta.y != 0.0 {
+                        self.events.push(Gesture::Drag { position: f.pos, delta });
+                    }
+                }
+            }
+        }
+
+        // Process ended fingers (tap, double-tap, drag complete, flick)
+        let mut i = 0;
+        while i < self.fingers.len() {
+            if ended_ids.contains(&self.fingers[i].id) {
+                let f = self.fingers.remove(i);
+                if f.dragging {
+                    self.events.push(Gesture::DragComplete(f.pos));
+                    if f.velocity.length() >= self.flick_min_speed {
+                        self.events.push(Gesture::Flick { position: f.pos, velocity: f.velocity });
+                    }
+                } else if !f.moved && !f.held_fired && f.age <= self.tap_max_time {
+                    if self.has_last_tap && (f.pos - self.last_tap_pos).length() <= self.double_tap_distance {
+                        self.has_last_tap = false;
+                        self.events.push(Gesture::DoubleTap(f.pos));
+                    } else {
+                        self.has_last_tap = true;
+                        self.last_tap_pos = f.pos;
+                        self.last_tap_age = 0.0;
+                        self.events.push(Gesture::Tap(f.pos));
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        self.events.as_slice()
+    }
+
+    /// Clears all tracked touches and pending gesture state.
+    pub fn reset(&mut self) {
+        self.fingers.clear();
+        self.pinching = false;
+        self.has_last_tap = false;
+        self.events.clear();
+    }
+}

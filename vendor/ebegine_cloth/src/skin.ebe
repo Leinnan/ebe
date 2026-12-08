@@ -1,0 +1,70 @@
+// Where a skinned mesh's vertices are in a pose: what skinned pins follow.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::render::MeshBuilder;
+
+/// The rest positions of a skinned mesh's vertices with their four joints and weights,
+/// to skin them on the CPU: where pins marked [Anchor::skinned] are held, and where the
+/// whole cloth goes when it is snapped.
+pub struct ClothSkin {
+    /// Each vertex where the mesh was bound.
+    pub rest: Vec<Vec3>,
+    /// The four joints of each vertex: indices into the matrices skinned with.
+    pub joints: Vec<[u16; 4]>,
+    /// Their weights.
+    pub weights: Vec<Vec4>,
+}
+
+impl ClothSkin {
+    /// The skin of `builder`'s vertices: their positions, joints and weights, or `None`
+    /// when it has no joints or weights for each.
+    pub fn of(builder: &MeshBuilder) -> Option<ClothSkin> {
+        let n = builder.positions.len();
+        if builder.joints.len() != n || builder.weights.len() != n {
+            return None;
+        }
+        Some(ClothSkin { rest: builder.positions.clone(), joints: builder.joints.clone(), weights: builder.weights.clone() })
+    }
+
+    /// How many vertices.
+    pub fn len(&self) -> usize {
+        self.rest.len()
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    /// Where vertex `i` is with `matrices` (each a joint's place in the world times its
+    /// inverse bind matrix: `Pose::matrices` put in the world, see [world_matrices]), its
+    /// joints' places blended by their weights over the weights that count. A vertex
+    /// without a joint that counts stays at rest.
+    pub fn skin(&self, i: usize, matrices: [Mat4]) -> Vec3 {
+        let p = self.rest[i];
+        let w = self.weights[i];
+        let weights = [w.x, w.y, w.z, w.w];
+        let mut out = Vec3::ZERO;
+        let mut total = 0.0;
+        for k in 0..4 {
+            let weight = weights[k];
+            let joint = self.joints[i][k] as usize;
+            if weight <= 0.0 || joint >= matrices.len() {
+                continue;
+            }
+            out = out + matrices[joint].transform_point3(p) * weight;
+            total += weight;
+        }
+        if total > 0.0 { out / total } else { p }
+    }
+}
+
+/// `matrices` (a pose's skinning matrices, in the model's space) put in the world by
+/// `model`.
+pub fn world_matrices(model: Mat4, matrices: [Mat4]) -> Vec<Mat4> {
+    let mut out: Vec<Mat4> = Vec::with_capacity(matrices.len());
+    for m in matrices.iter() {
+        out.push(model * *m);
+    }
+    out
+}

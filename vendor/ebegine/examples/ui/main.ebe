@@ -1,0 +1,222 @@
+//! A game's menu on the ebegine engine: a panel with a column of buttons, steered by the
+//! pointer, the keyboard (arrows or WASD, Enter) and gamepads, a meter that takes hits and
+//! fills again, numbers that float up from where something happened, a banner that sweeps
+//! across and an iris that closes on the screen and opens again. All of it is
+//! `ebegine::ui`, drawn into one 2D batch.
+//!
+//!   ebegine-ui                      a window; Escape quits, F toggles fullscreen
+//!   ebegine-ui --frames 60          draw 60 frames and quit
+//!   ebegine-ui --script             press keys by itself: Enter, then Down and Enter
+//!   ebegine-ui --headless           no window: draw to a texture
+//!   ebegine-ui --screenshot a.png   save the twelfth frame
+
+use core::math3d::{Mat4, Vec2, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::assets::Source;
+use ebegine::gpu::{ColorAttachment, PassDesc};
+use ebegine::input;
+use ebegine::input::{Input, Pads};
+use ebegine::kit::Meter;
+use ebegine::text::Font;
+use ebegine::ui::{Anchor, Banner, ButtonStyle, Column, Corner, Focus, Look, MeterStyle, Nav, Popups, Transition, TransitionKind, Ui, anchored, centered, inset};
+use gfx_core::{Color, Rect};
+
+const LABELS: [str; 4] = ["Take a hit", "Heal", "Wipe", "Quit"];
+
+struct Options {
+    frames: Option<u64>,
+    script: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+/// What the menu does to: a meter of health and what is shown when it changes.
+struct Game {
+    health: Meter,
+    popups: Popups,
+    banner: Banner,
+    wipe: Transition,
+    hits: u32,
+}
+
+/// The keys the script presses, by frame: Enter on the first button, then down to the
+/// second and Enter on it.
+fn script(keys: &mut Input, frame: u64) {
+    if frame == 3 {
+        keys.inject_key(input::KEY_ENTER, true);
+    } else if frame == 4 {
+        keys.inject_key(input::KEY_ENTER, false);
+    } else if frame == 5 {
+        keys.inject_key(input::KEY_DOWN, true);
+    } else if frame == 6 {
+        keys.inject_key(input::KEY_DOWN, false);
+    } else if frame == 7 {
+        keys.inject_key(input::KEY_ENTER, true);
+    } else if frame == 8 {
+        keys.inject_key(input::KEY_ENTER, false);
+    }
+}
+
+/// Draws the menu and does what its buttons say. Gives whether Quit was chosen.
+fn menu(ui: &mut Ui, focus: &mut Focus, game: &mut Game) -> bool {
+    let screen = ui.screen_rect();
+    let panel = centered(screen, 360.0, 400.0);
+    ui.panel_shadowed(panel, Look::flat(Color::rgb(28, 30, 44)).with_border(2.0, Color::rgb(90, 96, 130)), 6.0, Color::rgba(0, 0, 0, 120));
+    ui.text_centered("ebegine", Rect::new(panel.x, panel.y + 18.0, panel.width, 48.0), 40.0, Color::rgb(240, 236, 220));
+
+    // the meter, with its number
+    let bar = Rect::new(panel.x + 40.0, panel.y + 84.0, panel.width - 80.0, 22.0);
+    ui.meter(bar, &game.health, MeterStyle::new(Color::rgb(190, 60, 60)).with_low(0.3));
+    ui.text_centered(format("hits taken: {}", game.hits).as_str(), Rect::new(bar.x, bar.y + 26.0, bar.width, 20.0), 16.0, Color::rgb(170, 174, 196));
+
+    let style = ButtonStyle::new(Look::flat(Color::rgb(52, 56, 84)), Color::rgb(230, 230, 240), 22.0).with_hover(Look::flat(Color::rgb(220, 170, 70)), Color::rgb(30, 24, 10));
+    let mut column = Column::centered_in(panel, panel.y + 150.0, 240.0, 12.0);
+    let mut quit = false;
+    for index in 0..LABELS.len() {
+        let rect = column.next(44.0);
+        if !ui.menu_button(LABELS[index], rect, LABELS[index], style, focus, index as i32) {
+            continue;
+        }
+        let at = Anchor::Screen(Vec2::new(rect.x + rect.width + 30.0, rect.y + rect.height * 0.5));
+        if index == 0 {
+            game.hits += 1;
+            game.health.set(game.health.fraction - 0.25);
+            game.popups.push(at, "-25", Color::rgb(255, 110, 90));
+        } else if index == 1 {
+            game.health.set(1.0);
+            game.popups.push_big(at, "+100", Color::rgb(120, 230, 140));
+            game.banner.push("Healed", "as good as new", Color::rgb(120, 230, 140), 1.2);
+        } else if index == 2 {
+            game.wipe.start(TransitionKind::Iris, Vec2::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5), 0.4, 0.4);
+        } else {
+            quit = true;
+        }
+    }
+    ui.text("Arrows and Enter, a gamepad, or the pointer", Vec2::new(inset(screen, 12.0).x, anchored(screen, Corner::BottomLeft, 10.0, 20.0, 12.0).y), 16.0, Color::rgb(150, 154, 176));
+    quit
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(800, 600) } else { AppDesc::new("ebegine UI", 800, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+    let mut pads = Pads::new();
+
+    let files = Source::resources();
+    let font = Font::new(app.gpu(), files.bytes("assets/DroidSans.ttf").map_err(|e| String::from(e.message()))?).map_err(|e| String::from(e.message()))?;
+    let mut ui = Ui::new(app.gpu(), app.format(), font).map_err(|e| String::from(e.message()))?;
+    let mut focus = Focus::new();
+    let mut game = Game { health: Meter::new(1.0), popups: Popups::new(22.0), banner: Banner::new(30.0, 16.0), wipe: Transition::new(Color::rgb(12, 12, 20)), hits: 0 };
+
+    // above the panel
+    game.banner.y = 0.085;
+
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if options.script {
+            script(&mut keys, drawn);
+        }
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        // a script's frames are all a sixtieth of a second, so it shows the same each run
+        let dt = if options.script { 1.0 / 60.0 } else { frame.dt };
+        let snapshots = if options.headless { Vec::new() } else { pads.poll() };
+        let nav = Nav::read(&keys, snapshots.as_slice());
+
+        game.health.update(dt);
+        game.popups.update(dt);
+        game.banner.update(dt);
+        let _ = game.wipe.update(dt);
+
+        // laid out for a target 600 lines tall, and magnified on a bigger one
+        ui.set_scale(frame.height() as f32 / 600.0);
+        ui.begin(app.gpu(), &keys, frame.width(), frame.height(), dt);
+        focus.update(&nav, LABELS.len() as i32, dt);
+        if menu(&mut ui, &mut focus, &mut game) {
+            app.quit();
+        }
+        game.popups.draw(&mut ui, Mat4::IDENTITY);
+        game.banner.draw(&mut ui);
+        game.wipe.draw(&mut ui);
+        ui.end();
+        {
+            let mut pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), Vec4::new(0.02, 0.03, 0.06, 1.0))].as_slice()));
+            ui.flush(app.gpu(), &pass);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+
+        drawn += 1;
+        if drawn == 11 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 12 {
+            println("drawing {}x{}, {} errors", width, height, app.gpu().error_count());
+            println("health {}, {} hits, {} popups, banner {}, focus {}", (game.health.fraction * 100.0).round() as i32, game.hits, game.popups.len(), game.banner.is_showing(), focus.index);
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the sky, the panel, and the buttons the focus is on and is not on
+                let (sky, panel, first, second) = (image.get(20, 20), image.get(240, 300), image.get(300, 272), image.get(350, 328));
+                println("sky {} {} {}, panel {} {} {}, first {} {} {}, second {} {} {}", sky.r, sky.g, sky.b, panel.r, panel.g, panel.b, first.r, first.g, first.b, second.r, second.g, second.b);
+                // the title's letters: light pixels where it was drawn
+                let mut ink = 0;
+                for y in 118..166 {
+                    for x in 300..500 {
+                        let pixel = image.get(x, y);
+                        if pixel.r > 200 && pixel.g > 200 && pixel.b > 180 {
+                            ink += 1;
+                        }
+                    }
+                }
+                println("the title has ink: {}", ink > 300 && ink < 5000);
+            }
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, script: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--script" {
+            options.script = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-ui: {}", why),
+    }
+    println("done");
+}

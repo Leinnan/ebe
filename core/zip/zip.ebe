@@ -1,0 +1,313 @@
+//! Zip archives: [Archive] lists the entries of an archive held in memory and gives the bytes
+//! of any of them, stored or compressed with DEFLATE (through [core::compress]), checked
+//! against their CRC-32, and a [Writer] puts an archive together.
+//!
+//! ```ebe,no_run
+//! use core::zip;
+//!
+//! let archive = zip::Archive::open("assets.pak")?;
+//! let map = archive.read_file("maps/alpine.map.ron")?;
+//! ```
+//!
+//! Archives over 4 GiB (zip64), encrypted entries and methods other than stored and DEFLATE
+//! are reported as errors. [xor] hides an archive's bytes behind a key and gives them back.
+
+use core::compress;
+use core::fs;
+
+/// Why an archive or an entry could not be read.
+pub struct Error {
+    /// What went wrong, in words.
+    pub message: String,
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.message.as_str());
+    }
+}
+
+fn fail<T>(message: String) -> Result<T, Error> {
+    Err(Error { message })
+}
+
+/// How an entry's bytes are kept.
+#[copy]
+pub enum Method {
+    /// As they are.
+    Stored,
+    /// Compressed with DEFLATE.
+    Deflated,
+    /// Another method, by its number in the zip format, which cannot be read.
+    Other(u16),
+}
+
+/// An entry of an archive: a file, or a directory when its name ends with `/`.
+pub struct Entry {
+    /// Its path in the archive, with `/` between the parts.
+    pub name: String,
+    /// How its bytes are kept.
+    pub method: Method,
+    /// The CRC-32 of its bytes.
+    pub crc32: u32,
+    /// How many bytes it takes in the archive.
+    pub compressed_size: u64,
+    /// How many bytes it holds.
+    pub size: u64,
+    /// Whether it is encrypted, which cannot be read.
+    pub encrypted: bool,
+    /// Where its local header starts in the archive.
+    header_offset: u64,
+}
+
+impl Entry {
+    /// Whether the entry is a directory.
+    pub fn is_dir(&self) -> bool {
+        self.name.as_str().ends_with("/")
+    }
+}
+
+enum Backing {
+    Memory(Vec<u8>),
+    Ranged {
+        len: u64,
+        read_at: sync |u64, usize| -> Result<Vec<u8>, Error>,
+    },
+}
+
+/// A zip archive and its entries as its central directory lists them.
+pub struct Archive {
+    backing: Backing,
+    entries: Vec<Entry>,
+}
+
+impl Archive {
+    /// Read the archive in the file at `path`.
+    pub fn open(path: str) -> Result<Archive, Error> {
+        match fs::read(path) {
+            Ok(bytes) => Archive::new(bytes),
+            Err(e) => fail(format("cannot read `{}`: {}", path, e)),
+        }
+    }
+
+    /// The archive in `bytes`, as read from a file or embedded with `include_bytes`.
+    pub fn new(bytes: Vec<u8>) -> Result<Archive, Error> {
+        let (offset, size, count) = directory_range(bytes.as_slice(), bytes.len() as u64)?;
+        let entries = central_directory(bytes[offset as usize..(offset + size as u64) as usize], count)?;
+        Ok(Archive { backing: Backing::Memory(bytes), entries })
+    }
+
+    /// Index an archive without retaining its contents. `read_at` reads exactly the named
+    /// range and gives decoded bytes when the underlying archive is obfuscated.
+    pub fn from_ranges(len: u64, read_at: sync |u64, usize| -> Result<Vec<u8>, Error>) -> Result<Archive, Error> {
+        let tail_len = len.min(22 + 65535) as usize;
+        let tail = read_range(&read_at, len - tail_len as u64, tail_len)?;
+        let (offset, size, count) = directory_range(tail.as_slice(), len)?;
+        let tail_start = len - tail_len as u64;
+        let entries = if offset >= tail_start {
+            let at = (offset - tail_start) as usize;
+            central_directory(tail[at..at + size], count)?
+        } else {
+            let directory = read_range(&read_at, offset, size)?;
+            central_directory(directory.as_slice(), count)?
+        };
+        Ok(Archive { backing: Backing::Ranged { len, read_at }, entries })
+    }
+
+    /// The entries, in the order of the central directory.
+    pub fn entries(&self) -> [Entry] {
+        self.entries.as_slice()
+    }
+
+    /// How many entries there are.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether there are no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The index of the entry named `name`, if there is one.
+    pub fn find(&self, name: str) -> Option<usize> {
+        for i in 0..self.entries.len() {
+            if self.entries[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The bytes of entry `index`, decompressed and checked.
+    pub fn read(&self, index: usize) -> Result<Vec<u8>, Error> {
+        self.read_checking(index, true)
+    }
+
+    /// The bytes of entry `index`, decompressed, without comparing their CRC-32 with the
+    /// one the archive keeps: for an archive the program made itself and trusts, where
+    /// the check would cost more than reading. Sizes and headers are still checked.
+    pub fn read_unverified(&self, index: usize) -> Result<Vec<u8>, Error> {
+        self.read_checking(index, false)
+    }
+
+    fn read_checking(&self, index: usize, verify: bool) -> Result<Vec<u8>, Error> {
+        let e = &self.entries[index];
+        if e.encrypted {
+            return fail(format("`{}` is encrypted", e.name));
+        }
+        let owned;
+        let raw = match &self.backing {
+            Backing::Memory(data) => {
+                let at = e.header_offset;
+                if at + 30 > data.len() as u64 {
+                    return fail(format("the local header of `{}` is missing", e.name));
+                }
+                let start = entry_start(e, data[at as usize..(at + 30) as usize], data.len() as u64)?;
+                let end = start + e.compressed_size;
+                data[start as usize..end as usize]
+            }
+            Backing::Ranged { len, read_at } => {
+                if e.header_offset + 30 > *len {
+                    return fail(format("the local header of `{}` is missing", e.name));
+                }
+                let header = read_range(read_at, e.header_offset, 30)?;
+                let start = entry_start(e, header.as_slice(), *len)?;
+                owned = read_range(read_at, start, e.compressed_size as usize)?;
+                owned.as_slice()
+            }
+        };
+        let bytes = match e.method {
+            Method::Stored => raw.to_vec(),
+            Method::Deflated => match compress::inflate(raw) {
+                Ok(v) => v,
+                Err(err) => return fail(format("cannot decompress `{}`: {}", e.name, err)),
+            },
+            Method::Other(m) => return fail(format("`{}` is compressed with method {}, which cannot be read", e.name, m)),
+        };
+        if bytes.len() as u64 != e.size {
+            return fail(format("`{}` holds {} bytes, not the {} its header says", e.name, bytes.len(), e.size));
+        }
+        if verify && compress::crc32(bytes.as_slice()) != e.crc32 {
+            return fail(format("the CRC-32 of `{}` does not match", e.name));
+        }
+        Ok(bytes)
+    }
+
+    /// The bytes of the entry named `name`.
+    pub fn read_file(&self, name: str) -> Result<Vec<u8>, Error> {
+        match self.find(name) {
+            Some(i) => self.read(i),
+            None => fail(format("there is no `{}` in the archive", name)),
+        }
+    }
+
+    /// The entry named `name` as UTF-8 text.
+    pub fn read_text(&self, name: str) -> Result<String, Error> {
+        let bytes = self.read_file(name)?;
+        match String::from_utf8(bytes.as_slice()) {
+            Ok(s) => Ok(s),
+            Err(_) => fail(format("`{}` is not UTF-8 text", name)),
+        }
+    }
+}
+
+fn le16(data: [u8], at: usize) -> u16 {
+    data[at] as u16 | (data[at + 1] as u16) << 8
+}
+
+fn le32(data: [u8], at: usize) -> u32 {
+    data[at] as u32 | (data[at + 1] as u32) << 8 | (data[at + 2] as u32) << 16 | (data[at + 3] as u32) << 24
+}
+
+fn read_range(read: &sync |u64, usize| -> Result<Vec<u8>, Error>, offset: u64, size: usize) -> Result<Vec<u8>, Error> {
+    let bytes = read(offset, size)?;
+    if bytes.len() != size {
+        return fail(format("short zip read at {}: got {}, expected {}", offset, bytes.len(), size));
+    }
+    Ok(bytes)
+}
+
+fn entry_start(entry: &Entry, header: [u8], len: u64) -> Result<u64, Error> {
+    if le32(header, 0) != 0x04034b50 {
+        return fail(format("the local header of `{}` is missing", entry.name));
+    }
+    let start = entry.header_offset + 30 + le16(header, 26) as u64 + le16(header, 28) as u64;
+    if start + entry.compressed_size > len {
+        return fail(format("`{}` runs past the end of the archive", entry.name));
+    }
+    Ok(start)
+}
+
+/// The central directory's position, size and entry count, from the end-of-directory record.
+fn directory_range(data: [u8], len: u64) -> Result<(u64, usize, usize), Error> {
+    // the record is 22 bytes and a comment of up to 65535 at the very end
+    if data.len() < 22 {
+        return fail(String::from("too short for a zip archive"));
+    }
+    let lowest = if data.len() > 22 + 65535 { data.len() - 22 - 65535 } else { 0 };
+    let mut eocd = data.len() - 22;
+    loop {
+        if le32(data, eocd) == 0x06054b50 && eocd + 22 + le16(data, eocd + 20) as usize == data.len() {
+            break;
+        }
+        if eocd == lowest {
+            return fail(String::from("no end of central directory: not a zip archive"));
+        }
+        eocd -= 1;
+    }
+    let count = le16(data, eocd + 10) as usize;
+    let size = le32(data, eocd + 12) as usize;
+    let offset = le32(data, eocd + 16) as u64;
+    if count == 0xFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF {
+        return fail(String::from("a zip64 archive, which cannot be read"));
+    }
+    if offset + size as u64 > len - (data.len() - eocd) as u64 {
+        return fail(String::from("the central directory runs past the end"));
+    }
+    Ok((offset, size, count))
+}
+
+fn central_directory(data: [u8], count: usize) -> Result<Vec<Entry>, Error> {
+    let mut entries = Vec::with_capacity(count);
+    let mut at = 0;
+    for _ in 0..count {
+        if at + 46 > data.len() || le32(data, at) != 0x02014b50 {
+            return fail(String::from("a broken central directory"));
+        }
+        let flags = le16(data, at + 8);
+        let method = match le16(data, at + 10) {
+            0 => Method::Stored,
+            8 => Method::Deflated,
+            m => Method::Other(m),
+        };
+        let name_len = le16(data, at + 28) as usize;
+        let extra_len = le16(data, at + 30) as usize;
+        let comment_len = le16(data, at + 32) as usize;
+        if at + 46 + name_len > data.len() {
+            return fail(String::from("a name runs past the end"));
+        }
+        let name = match String::from_utf8(data[at + 46..at + 46 + name_len]) {
+            Ok(s) => s,
+            // names from before UTF-8 (code page 437) kept as their ASCII bytes
+            Err(_) => {
+                let mut s = String::new();
+                for b in data[at + 46..at + 46 + name_len].iter() {
+                    s.push_char(if *b < 128 { *b as char } else { '?' });
+                }
+                s
+            }
+        };
+        entries.push(Entry {
+            name,
+            method,
+            crc32: le32(data, at + 16),
+            compressed_size: le32(data, at + 20) as u64,
+            size: le32(data, at + 24) as u64,
+            encrypted: flags & 1 != 0,
+            header_offset: le32(data, at + 42) as u64,
+        });
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}

@@ -1,0 +1,548 @@
+//! The sky as air makes it: [Atmosphere] and [SkyMaker].
+//!
+//! A sky of three colours ([Sky]) is the same at noon and at dusk unless a game changes
+//! the colours by hand, and the sun in it is as white low down as high up. What the sky
+//! looks like follows from what air does to the sun's light: its molecules scatter blue
+//! more than red (which is the blue overhead, and the red left over when the light has
+//! come a long way through it), haze scatters every colour forward (the white glow
+//! around the sun), and ozone takes some of the orange (the blue of the hour after
+//! sunset). An [Atmosphere] is those numbers. A [SkyMaker] draws the sky they give for a
+//! sun in some direction into a cube texture, the way Hillaire's "A Scalable and
+//! Production Ready Sky and Atmosphere Rendering Technique" (2020) does: a small table of
+//! how much light gets through the air along every ray, a smaller one of the light
+//! that has been scattered more than once, and then a march through the air for each
+//! texel of the cube. An [EnvironmentFilter] makes the cube the scene's [Environment],
+//! so the same sky is seen, lights the scene and is mirrored in it, and
+//! [Atmosphere::sunlight] is the colour the sun has left when it reaches the ground.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::shader::Library;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let filter = EnvironmentFilter::new(app.gpu(), &mut library)?;
+//! # let sun = Sun::new(Vec3::new(-0.4, -1.0, -0.3));
+//! let air = Atmosphere::earth();
+//! let maker = SkyMaker::new(app.gpu(), &mut library, 128)?;
+//! // whenever the sun has moved:
+//! let above = Vec3::new(1.0, 0.98, 0.95) * 3.0;
+//! maker.draw(app.gpu(), &air, 0.2, sun.direction, above);
+//! renderer.set_environment(app.gpu(), Some(maker.environment(app.gpu(), &filter, 128)), true);
+//! let reaching = air.sunlight(0.2, sun.direction) * above;
+//! ```
+//!
+//! Distances are in kilometres here, whatever the scene's units are: a scene is a speck
+//! on the ground of the planet, and the eye's height is all of it the sky needs.
+
+use core::math3d::{Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, SamplerDesc, Texture, TextureDesc, TextureKind, VertexLayout};
+use ebegine::shader::Library;
+use gfx_core::Color;
+
+/// What the air of a planet does to light, by the kilometre.
+#[copy]
+pub struct Atmosphere {
+    /// The planet's radius, in kilometres.
+    pub ground_radius: f32,
+    /// How high the air reaches above the ground, in kilometres.
+    pub height: f32,
+    /// What the air's molecules scatter of red, green and blue light in a kilometre at
+    /// the ground.
+    pub rayleigh: Vec3,
+    /// The height over which the molecules thin to a third (1/e), in kilometres.
+    pub rayleigh_height: f32,
+    /// What haze (dust, droplets) scatters of every colour in a kilometre at the ground.
+    pub mie: f32,
+    /// What haze takes of the light without scattering it.
+    pub mie_absorption: f32,
+    /// The height over which haze thins to a third, in kilometres.
+    pub mie_height: f32,
+    /// How much of what haze scatters goes on forward: 0 the same every way, towards 1
+    /// a narrow glow around the sun.
+    pub mie_forward: f32,
+    /// What ozone takes of red, green and blue in a kilometre where it is thickest, 25
+    /// kilometres up.
+    pub ozone: Vec3,
+    /// The colour of the ground far below, in linear light: what it gives back of the
+    /// sun's light into the air.
+    pub ground: Vec3,
+}
+
+impl Atmosphere {
+    /// The Earth's air on a clear day.
+    pub fn earth() -> Atmosphere {
+        Atmosphere {
+            ground_radius: 6360.0,
+            height: 100.0,
+            rayleigh: Vec3::new(0.005802, 0.013558, 0.0331),
+            rayleigh_height: 8.0,
+            mie: 0.003996,
+            mie_absorption: 0.00444,
+            mie_height: 1.2,
+            mie_forward: 0.8,
+            ozone: Vec3::new(0.00065, 0.001881, 0.000085),
+            ground: Vec3::new(0.3, 0.3, 0.3),
+        }
+    }
+
+    /// With `times` as much haze: 1 a clear day, 5 a hazy one, 20 a dull white sky.
+    pub fn with_haze(self, times: f32) -> Atmosphere {
+        let clear = Atmosphere::earth();
+        Atmosphere { mie: clear.mie * times, mie_absorption: clear.mie_absorption * times, ..self }
+    }
+
+    // what a kilometre of air takes of light at `h` kilometres above the ground
+    fn taken_at(&self, h: f32) -> Vec3 {
+        let up = h.max(0.0);
+        let thin = (-up / self.rayleigh_height).exp();
+        let haze = (-up / self.mie_height).exp();
+        let ozone = (1.0 - (up - 25.0).abs() / 15.0).max(0.0);
+        self.rayleigh * thin + Vec3::ONE * ((self.mie + self.mie_absorption) * haze) + self.ozone * ozone
+    }
+
+    /// How much of red, green and blue light gets through the air along a ray that
+    /// starts `height` kilometres above the ground and leaves it at an angle whose cosine
+    /// from straight up is `cos`: 1 all of it. Nothing where the ray meets the ground.
+    pub fn transmittance(&self, height: f32, cos: f32) -> Vec3 {
+        let (ground, top) = (self.ground_radius, self.ground_radius + self.height);
+        let r = (ground + height.max(0.001)).min(top - 0.001);
+        let c = cos.clamp(-1.0, 1.0);
+        // the ray from (0, r) along (sin, c): where it meets the ground, where it leaves
+        // the air
+        let b = r * c;
+        let under = b * b - (r * r - ground * ground);
+        if c < 0.0 && under >= 0.0 {
+            return Vec3::ZERO;
+        }
+        let far = -b + (b * b - (r * r - top * top)).max(0.0).sqrt();
+        let steps = 40;
+        let step = far / steps as f32;
+        let mut taken = Vec3::ZERO;
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) * step;
+            let h = (r * r + t * t + 2.0 * r * t * c).sqrt() - ground;
+            taken = taken + self.taken_at(h) * step;
+        }
+        Vec3::new((-taken.x).exp(), (-taken.y).exp(), (-taken.z).exp())
+    }
+
+    /// What is left of a sun's light when it reaches an eye `height` kilometres above the
+    /// ground, the light going in `direction` (as [Sun::direction]): white from straight
+    /// overhead, less and redder the lower the sun, nothing once the planet is in the
+    /// way. Times the sun's colour above the air, it is the colour to light a scene by.
+    pub fn sunlight(&self, height: f32, direction: Vec3) -> Vec3 {
+        let size = direction.length();
+        if size < 0.000001 {
+            return Vec3::ZERO;
+        }
+        self.transmittance(height, -direction.y / size)
+    }
+
+    /// `sun`, which is as it shines above the air, as it reaches an eye `height`
+    /// kilometres above the ground: its colour and how bright it is after the air
+    /// ([Atmosphere::sunlight]), for [Lighting::sun].
+    pub fn sun_below(&self, height: f32, sun: Sun) -> Sun {
+        let light = self.sunlight(height, sun.direction) * sun.color.linear();
+        let most = light.x.max(light.y).max(light.z);
+        if most <= 0.0 {
+            return Sun { intensity: 0.0, ..sun };
+        }
+        Sun { color: Color::from_linear(light * (1.0 / most), 1.0), intensity: sun.intensity * most, ..sun }
+    }
+}
+
+/// What draws the sky an [Atmosphere] makes into a cube texture: made once, before the
+/// first frame, and used whenever the sun has moved.
+pub struct SkyMaker {
+    through: Pipeline,
+    scattered: Pipeline,
+    sides: Pipeline,
+    values: Buffer,
+    // how much light gets through the air: across it the ray's direction, from straight
+    // down to straight up, and down it the height the ray starts at
+    through_map: Texture,
+    // the light scattered more than once: across it where the sun is, from straight
+    // below to straight above, and down it the height
+    scattered_map: Texture,
+    sky: Texture,
+    // what each of the three steps reads
+    first: BindGroup,
+    second: BindGroup,
+    third: BindGroup,
+}
+
+impl SkyMaker {
+    /// A maker of skies `side` texels on a side (a power of two, 16 to 1024; 128 is
+    /// plenty for a sky without clouds), whose shaders are put together in `library`,
+    /// which gets the module `atmosphere`.
+    pub fn new(gpu: &Gpu, library: &mut Library, side: u32) -> Result<SkyMaker, Error> {
+        let mut wide = 16u32;
+        while wide * 2 <= side && wide < 1024 {
+            wide *= 2;
+        }
+        let layout = gpu.bind_layout("atmosphere", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::texture(1, 2), LayoutEntry::texture(3, 4)].as_slice());
+        if !library.has("atmosphere") {
+            library.add("atmosphere", ATMOSPHERE_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "atmosphere", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let mut made: Vec<Pipeline> = Vec::new();
+        for entry in ["fs_through", "fs_scattered", "fs_sky"] {
+            let one = gpu.pipeline(&PipelineDesc {
+                label: "atmosphere",
+                vertex_entry: "vs_side",
+                fragment_entry: entry,
+                cull: Cull::None,
+                ..PipelineDesc::new(&shader, [&layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba16Float)].as_slice())
+            });
+            match one {
+                Ok(pipeline) => made.push(pipeline),
+                Err(error) => return Err(Error::Gpu(error)),
+            }
+        }
+        let sides = made.pop().unwrap();
+        let scattered = made.pop().unwrap();
+        let through = made.pop().unwrap();
+        let values = gpu.buffer("atmosphere", BufferKind::Uniform, 96);
+        let through_map = gpu.texture(&TextureDesc { label: "light through the air", ..TextureDesc::target(256, 64, Format::Rgba16Float) });
+        let scattered_map = gpu.texture(&TextureDesc { label: "light scattered in the air", ..TextureDesc::target(32, 32, Format::Rgba16Float) });
+        let sky = gpu.texture(&TextureDesc { label: "sky", kind: TextureKind::Cube, layers: 6, ..TextureDesc::target(wide, wide, Format::Rgba16Float) });
+        let smooth = gpu.sampler(&SamplerDesc::linear());
+        // a step cannot read what it draws: the first reads nothing, and is given the
+        // second table twice; the second reads the first
+        let first = gpu.bind_group("atmosphere", &layout, [Bind::uniform(0, &values), Bind::texture(1, scattered_map.view(), 2, &smooth), Bind::texture(3, scattered_map.view(), 4, &smooth)].as_slice());
+        let second = gpu.bind_group("atmosphere", &layout, [Bind::uniform(0, &values), Bind::texture(1, through_map.view(), 2, &smooth), Bind::texture(3, through_map.view(), 4, &smooth)].as_slice());
+        let third = gpu.bind_group("atmosphere", &layout, [Bind::uniform(0, &values), Bind::texture(1, through_map.view(), 2, &smooth), Bind::texture(3, scattered_map.view(), 4, &smooth)].as_slice());
+        Ok(SkyMaker { through, scattered, sides, values, through_map, scattered_map, sky, first, second, third })
+    }
+
+    /// Draws the sky of `air` as an eye `height` kilometres above the ground sees it,
+    /// with the sun's light going in `direction` (as [Sun::direction]) and being `light`
+    /// above the air: its colour in linear light times how bright it is, as a surface
+    /// facing it would be lit ([Sun::intensity]). The ground is the plane of X and Z, and
+    /// up is +Y. Nothing waits for the GPU.
+    pub fn draw(&self, gpu: &Gpu, air: &Atmosphere, height: f32, direction: Vec3, light: Vec3) {
+        let size = direction.length();
+        let to_sun = if size < 0.000001 { Vec3::Y } else { direction * (-1.0 / size) };
+        let top = air.ground_radius + air.height;
+        let eye = height.max(0.001).min(air.height - 0.001);
+        // a surface is lit by a sun of this light as if pi times as much fell on it
+        let fall = light * f32::PI;
+        let numbers = [
+            air.rayleigh.x,
+            air.rayleigh.y,
+            air.rayleigh.z,
+            air.rayleigh_height,
+            air.mie,
+            air.mie_absorption,
+            air.mie_height,
+            air.mie_forward,
+            air.ozone.x,
+            air.ozone.y,
+            air.ozone.z,
+            0.0,
+            air.ground.x,
+            air.ground.y,
+            air.ground.z,
+            air.ground_radius,
+            to_sun.x,
+            to_sun.y,
+            to_sun.z,
+            top,
+            fall.x,
+            fall.y,
+            fall.z,
+            eye,
+        ];
+        gpu.write_buffer(&self.values, 0, gpu::bytes_of(numbers.as_slice()));
+        let encoder = gpu.encoder("atmosphere");
+        {
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(self.through_map.view(), Vec4::ZERO)].as_slice()));
+            pass.pipeline(&self.through);
+            pass.bind(0, &self.first);
+            pass.draw_from(0, 3, 1);
+            pass.end();
+        }
+        {
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(self.scattered_map.view(), Vec4::ZERO)].as_slice()));
+            pass.pipeline(&self.scattered);
+            pass.bind(0, &self.second);
+            pass.draw_from(0, 3, 1);
+            pass.end();
+        }
+        for face in 0..6u32 {
+            let to = self.sky.layer_view(face, 0);
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(&to, Vec4::ZERO)].as_slice()));
+            pass.pipeline(&self.sides);
+            pass.bind(0, &self.third);
+            pass.draw_from(face * 3, 3, 1);
+            pass.end();
+        }
+        gpu.submit(encoder);
+    }
+
+    /// The sky as last drawn: a cube of half floats, without the sun's own disc.
+    pub fn sky(&self) -> &Texture {
+        &self.sky
+    }
+
+    /// The table of how much light gets through the air, as last drawn: 256 by 64 half
+    /// floats, across it the direction of a ray from straight down to straight up, down
+    /// it the height the ray starts at from the ground to the top of the air.
+    pub fn light_through(&self) -> &Texture {
+        &self.through_map
+    }
+
+    /// The sky as last drawn made the scene's light: an [Environment] about `size` texels
+    /// on a side, for [Renderer::set_environment]. Where it is also what is seen
+    /// (`as_sky`), the sun's disc is drawn over it as [Sky::sun_size] says.
+    pub fn environment(&self, gpu: &Gpu, filter: &EnvironmentFilter, size: u32) -> Environment {
+        filter.of_cube(gpu, "sky", &self.sky, size).with_sun_disc()
+    }
+}
+
+/// The module `atmosphere`: the three steps of a [SkyMaker].
+pub const ATMOSPHERE_WGSL: str = "
+struct Air {
+    // what the air's molecules scatter of red, green and blue a kilometre at the ground,
+    // and the height they thin to a third over
+    rayleigh: vec4f,
+    // what haze scatters and what it takes a kilometre at the ground, the height it
+    // thins over, and how much of what it scatters goes on forward
+    mie: vec4f,
+    // what ozone takes a kilometre where it is thickest
+    ozone: vec4f,
+    // the colour of the ground, and the planet's radius
+    ground: vec4f,
+    // the direction to the sun, and the radius the air ends at
+    sun: vec4f,
+    // the light that falls on what faces the sun above the air, and the eye's height
+    light: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> air: Air;
+@group(0) @binding(1) var through: texture_2d<f32>;
+@group(0) @binding(2) var through_sampler: sampler;
+@group(0) @binding(3) var scattered: texture_2d<f32>;
+@group(0) @binding(4) var scattered_sampler: sampler;
+
+const PI: f32 = 3.14159265;
+
+struct Corner {
+    @builtin(position) position: vec4f,
+    // across the target and down it, -1 to 1
+    @location(0) at: vec2f,
+    @location(1) @interpolate(flat) face: u32,
+}
+
+// one triangle over the whole target; for a side of the sky, which side (+X -X +Y -Y +Z
+// -Z) is the number of the triangle
+@vertex fn vs_side(@builtin(vertex_index) index: u32) -> Corner {
+    let corner = index % 3u;
+    let p = vec2f(f32((corner << 1u) & 2u), f32(corner & 2u)) * 2.0 - vec2f(1.0);
+    var out: Corner;
+    out.position = vec4f(p, 0.0, 1.0);
+    out.at = vec2f(p.x, -p.y);
+    out.face = index / 3u;
+    return out;
+}
+
+// the direction from the middle of a cube through a place on one of its faces
+fn direction_of(face: u32, at: vec2f) -> vec3f {
+    var d = vec3f(-at.x, -at.y, -1.0);
+    if (face == 0u) {
+        d = vec3f(1.0, -at.y, -at.x);
+    } else if (face == 1u) {
+        d = vec3f(-1.0, -at.y, at.x);
+    } else if (face == 2u) {
+        d = vec3f(at.x, 1.0, at.y);
+    } else if (face == 3u) {
+        d = vec3f(at.x, -1.0, -at.y);
+    } else if (face == 4u) {
+        d = vec3f(at.x, -at.y, 1.0);
+    }
+    return normalize(d);
+}
+
+// How far along the ray from `p` towards `d` it leaves the ball of radius `r` around the
+// planet's middle, which `p` is inside.
+fn leaves(p: vec3f, d: vec3f, r: f32) -> f32 {
+    let b = dot(p, d);
+    return -b + sqrt(max(b * b - (dot(p, p) - r * r), 0.0));
+}
+
+// How far along the ray from `p` towards `d` it meets the ball of radius `r`, which `p`
+// is outside; less than nothing where it never does.
+fn meets(p: vec3f, d: vec3f, r: f32) -> f32 {
+    let b = dot(p, d);
+    let under = b * b - (dot(p, p) - r * r);
+    if (b >= 0.0 || under < 0.0) {
+        return -1.0;
+    }
+    return -b - sqrt(under);
+}
+
+// What a kilometre of air does at a height.
+struct Thick {
+    // what its molecules scatter, and what its haze does
+    molecules: vec3f,
+    haze: f32,
+    // all that it takes from a ray
+    taken: vec3f,
+}
+
+fn air_at(h: f32) -> Thick {
+    let up = max(h, 0.0);
+    let thin = exp(-up / air.rayleigh.w);
+    let dust = exp(-up / air.mie.z);
+    let ozone = max(1.0 - abs(up - 25.0) / 15.0, 0.0);
+    var t: Thick;
+    t.molecules = air.rayleigh.rgb * thin;
+    t.haze = air.mie.x * dust;
+    t.taken = t.molecules + vec3f((air.mie.x + air.mie.y) * dust) + air.ozone.rgb * ozone;
+    return t;
+}
+
+// The first table: how much light gets through the air along the ray that starts at the
+// height the texel's row names and leaves it at the angle its column names.
+@fragment fn fs_through(in: Corner) -> @location(0) vec4f {
+    let uv = in.at * 0.5 + vec2f(0.5);
+    let r = mix(air.ground.w, air.sun.w, uv.y);
+    let c = uv.x * 2.0 - 1.0;
+    let p = vec3f(0.0, r, 0.0);
+    let d = vec3f(sqrt(max(1.0 - c * c, 0.0)), c, 0.0);
+    let far = leaves(p, d, air.sun.w);
+    let steps = 40;
+    let step_size = far / f32(steps);
+    var taken = vec3f(0.0);
+    for (var i = 0; i < steps; i++) {
+        let q = p + d * ((f32(i) + 0.5) * step_size);
+        taken += air_at(length(q) - air.ground.w).taken * step_size;
+    }
+    return vec4f(exp(-taken), 1.0);
+}
+
+// how much of the sun's light reaches the point `r` from the planet's middle where the
+// sun is at the angle of cosine `c` from straight up
+fn through_at(r: f32, c: f32) -> vec3f {
+    let uv = vec2f(c * 0.5 + 0.5, (r - air.ground.w) / (air.sun.w - air.ground.w));
+    return textureSampleLevel(through, through_sampler, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+}
+
+// whether the planet stands between the point `q` and the sun
+fn in_the_planets_shadow(q: vec3f) -> bool {
+    return meets(q, air.sun.xyz, air.ground.w - 0.01) > 0.0;
+}
+
+// The second table: the light that reaches a point after being scattered more than once,
+// for a sun of one unit of light, where the sun is at the angle the texel's column names
+// from straight above the point and the point at the height its row names. The light
+// scattered once towards the point from every side, and how much of any light the air
+// around it sends on: the two give all the later scatterings as one sum.
+@fragment fn fs_scattered(in: Corner) -> @location(0) vec4f {
+    let uv = in.at * 0.5 + vec2f(0.5);
+    let r = clamp(mix(air.ground.w, air.sun.w, uv.y), air.ground.w + 0.001, air.sun.w - 0.001);
+    let c = uv.x * 2.0 - 1.0;
+    let p = vec3f(0.0, r, 0.0);
+    let sun = vec3f(sqrt(max(1.0 - c * c, 0.0)), c, 0.0);
+    var once = vec3f(0.0);
+    var sent = vec3f(0.0);
+    let ways = 8;
+    let steps = 20;
+    for (var i = 0; i < ways; i++) {
+        for (var j = 0; j < ways; j++) {
+            let around = 2.0 * PI * (f32(i) + 0.5) / f32(ways);
+            let down = 1.0 - 2.0 * (f32(j) + 0.5) / f32(ways);
+            let flat = sqrt(max(1.0 - down * down, 0.0));
+            let d = vec3f(flat * cos(around), down, flat * sin(around));
+            let ground_at = meets(p, d, air.ground.w);
+            let far = select(leaves(p, d, air.sun.w), ground_at, ground_at > 0.0);
+            let step_size = far / f32(steps);
+            var left = vec3f(1.0);
+            for (var k = 0; k < steps; k++) {
+                let q = p + d * ((f32(k) + 0.5) * step_size);
+                let height = length(q);
+                let thick = air_at(height - air.ground.w);
+                let kept = exp(-thick.taken * step_size);
+                let scatter = thick.molecules + vec3f(thick.haze);
+                var lit = through_at(height, dot(q, sun) / height);
+                if (meets(q, sun, air.ground.w - 0.01) > 0.0) {
+                    lit = vec3f(0.0);
+                }
+                let share = (vec3f(1.0) - kept) / max(thick.taken, vec3f(0.0000001));
+                once += left * scatter * lit * share / (4.0 * PI);
+                sent += left * scatter * share;
+                left *= kept;
+            }
+            if (ground_at > 0.0) {
+                // the ground gives back some of what the sun puts on it
+                let n = normalize(p + d * ground_at);
+                once += left * through_at(air.ground.w, dot(n, sun)) * max(dot(n, sun), 0.0) * air.ground.rgb / PI;
+            }
+        }
+    }
+    let count = f32(ways * ways);
+    return vec4f((once / count) / (vec3f(1.0) - sent / count), 1.0);
+}
+
+// the light scattered more than once that reaches the point `r` from the planet's middle
+// where the sun is at the angle of cosine `c` from straight up, for a sun of one unit
+fn scattered_at(r: f32, c: f32) -> vec3f {
+    let uv = vec2f(c * 0.5 + 0.5, (r - air.ground.w) / (air.sun.w - air.ground.w));
+    return textureSampleLevel(scattered, scattered_sampler, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0).rgb;
+}
+
+// A side of the sky: for each texel the light that comes down its direction to the eye,
+// gathered along the way from where the ray leaves the air or meets the ground.
+@fragment fn fs_sky(in: Corner) -> @location(0) vec4f {
+    let d = direction_of(in.face, in.at);
+    let sun = air.sun.xyz;
+    let p = vec3f(0.0, air.ground.w + air.light.w, 0.0);
+    let ground_at = meets(p, d, air.ground.w);
+    let far = select(leaves(p, d, air.sun.w), ground_at, ground_at > 0.0);
+    // how much of what is scattered goes the eye's way: molecules a little more forward
+    // and back than sideways, haze mostly forward
+    let c = dot(d, sun);
+    let g = air.mie.w;
+    let by_molecules = 3.0 / (16.0 * PI) * (1.0 + c * c);
+    let by_haze = 3.0 / (8.0 * PI) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * pow(max(1.0 + g * g - 2.0 * g * c, 0.0001), 1.5));
+    let steps = 32;
+    var left = vec3f(1.0);
+    var light = vec3f(0.0);
+    var before = 0.0;
+    for (var i = 0; i < steps; i++) {
+        // shorter steps near the eye, where the air is thickest along most rays
+        let part = (f32(i) + 1.0) / f32(steps);
+        let now = far * part * part;
+        let step_size = now - before;
+        let q = p + d * (before + step_size * 0.5);
+        before = now;
+        let height = length(q);
+        let thick = air_at(height - air.ground.w);
+        let kept = exp(-thick.taken * step_size);
+        let above = dot(q, sun) / height;
+        var lit = through_at(height, above);
+        if (in_the_planets_shadow(q)) {
+            lit = vec3f(0.0);
+        }
+        let straight = (thick.molecules * by_molecules + vec3f(thick.haze * by_haze)) * lit;
+        let again = scattered_at(height, above) * (thick.molecules + vec3f(thick.haze));
+        light += left * (straight + again) * (vec3f(1.0) - kept) / max(thick.taken, vec3f(0.0000001));
+        left *= kept;
+    }
+    if (ground_at > 0.0) {
+        // the ground far below, lit by the sun and by the sky over it
+        let n = normalize(p + d * ground_at);
+        let above = dot(n, sun);
+        light += left * air.ground.rgb * (through_at(air.ground.w, above) * max(above, 0.0) / PI + scattered_at(air.ground.w, above));
+    }
+    return vec4f(light * air.light.rgb, 1.0);
+}
+";

@@ -1,0 +1,235 @@
+// A client of an MCP server over streamable HTTP: what the bridge forwards through, and
+// what a program's tests drive it with.
+
+use core::http;
+use core::http::Request;
+use core::time::Duration;
+
+/// Why a message did not get its answer.
+pub enum Failure {
+    /// Nothing answered at the URL, or the connection broke: the server is not running.
+    Unreachable(String),
+    /// The server forgot the session: it was restarted.
+    SessionGone,
+    /// The server answered, with an HTTP error or something that is not JSON-RPC.
+    Refused(String),
+}
+
+impl Fmt for Failure {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            Failure::Unreachable(e) => format_into(out, "unreachable: {}", e),
+            Failure::SessionGone => out.push_str("the session is gone"),
+            Failure::Refused(e) => format_into(out, "refused: {}", e),
+        }
+    }
+}
+
+/// A connection to an MCP server: initialized, with its session.
+pub struct Client {
+    url: String,
+    http: http::Client,
+    session: Option<String>,
+    next_id: i64,
+    /// What the server answered to `initialize`.
+    pub server: Json,
+}
+
+impl Client {
+    /// Connects to the server at `url` (`http://127.0.0.1:15704/mcp`) and initializes a
+    /// session, waiting at most `timeout` seconds for each answer.
+    pub fn connect(url: str, timeout: f64) -> Result<Client, Failure> {
+        let mut client = Client { url: String::from(url), http: http::Client::new().timeout(Some(Duration::from_secs_f64(timeout))).connect_timeout(Some(Duration::from_secs(2))), session: None, next_id: 1, server: Json::Null };
+        let info = Json::object().with("name", Json::str("ebe-mcp")).with("version", Json::str("0.1.0"));
+        let params = Json::object().with("protocolVersion", Json::str(PROTOCOL_VERSIONS[0])).with("capabilities", Json::object()).with("clientInfo", info);
+        let result = client.request("initialize", params)?;
+        client.server = result;
+        let note = Json::object().with("jsonrpc", Json::str("2.0")).with("method", Json::str("notifications/initialized"));
+        let _ = client.post(&note)?;
+        Ok(client)
+    }
+
+    /// The server's instructions, if it gave any.
+    pub fn instructions(&self) -> Option<String> {
+        match self.server.get("instructions") {
+            Some(v) => match v.as_str() {
+                Some(s) => Some(String::from(s)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Asks `method` with `params` and gives the result; a JSON-RPC error is
+    /// `Failure::Refused` with its message.
+    pub fn request(&mut self, method: str, params: Json) -> Result<Json, Failure> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = Json::object().with("jsonrpc", Json::str("2.0")).with("id", Json::num(id as f64)).with("method", Json::str(method)).with("params", params);
+        match self.post(&message)? {
+            Some(reply) => {
+                if let Some(error) = reply.get("error") {
+                    let code = match error.get("code") {
+                        Some(c) => c.as_i64().unwrap_or(0),
+                        None => 0,
+                    };
+                    let text = match error.get("message") {
+                        Some(m) => String::from(m.as_str().unwrap_or("")),
+                        None => String::new(),
+                    };
+                    return Err(Failure::Refused(format("{} ({})", text, code)));
+                }
+                match reply.get("result") {
+                    Some(r) => Ok(r.clone()),
+                    None => Err(Failure::Refused(String::from("an answer without a result"))),
+                }
+            }
+            None => Err(Failure::Refused(String::from("no answer to a request"))),
+        }
+    }
+
+    /// The server's tools.
+    pub fn list_tools(&mut self) -> Result<Vec<Tool>, Failure> {
+        let result = self.request("tools/list", Json::object())?;
+        let mut out: Vec<Tool> = Vec::new();
+        if let Some(tools) = result.get("tools") {
+            for t in tools.items().iter() {
+                let name = match t.get("name") {
+                    Some(n) => n.as_str().unwrap_or(""),
+                    None => "",
+                };
+                let description = match t.get("description") {
+                    Some(d) => d.as_str().unwrap_or(""),
+                    None => "",
+                };
+                let schema = match t.get("inputSchema") {
+                    Some(s) => s.clone(),
+                    None => Json::object(),
+                };
+                out.push(Tool::new(name, description, schema));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Calls tool `name` with `args` and gives the result: `content` and `isError`.
+    pub fn call_tool(&mut self, name: str, args: Json) -> Result<Json, Failure> {
+        self.request("tools/call", Json::object().with("name", Json::str(name)).with("arguments", args))
+    }
+
+    /// The text of what tool `name` gave, its pieces of text joined by lines; an error when
+    /// the tool failed.
+    pub fn call_text(&mut self, name: str, args: Json) -> Result<String, String> {
+        let result = match self.call_tool(name, args) {
+            Ok(r) => r,
+            Err(e) => return Err(format("{}", e)),
+        };
+        let mut text = String::new();
+        if let Some(content) = result.get("content") {
+            for c in content.items().iter() {
+                if let Some(t) = c.get("text") {
+                    if !text.is_empty() {
+                        text.push_char('\n');
+                    }
+                    text.push_str(t.as_str().unwrap_or(""));
+                }
+            }
+        }
+        let failed = match result.get("isError") {
+            Some(e) => e.as_bool().unwrap_or(false),
+            None => false,
+        };
+        if failed { Err(text) } else { Ok(text) }
+    }
+
+    /// Sends a message as it is, and gives the server's answer to it: `None` for a
+    /// notification.
+    pub fn post(&mut self, message: &Json) -> Result<Option<Json>, Failure> {
+        let mut request = match Request::post(self.url.as_str()) {
+            Ok(r) => r,
+            Err(e) => return Err(Failure::Unreachable(format("{}", e))),
+        };
+        request = request.header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream").header("MCP-Protocol-Version", PROTOCOL_VERSIONS[0]);
+        if let Some(id) = &self.session {
+            request = request.header("Mcp-Session-Id", id.as_str());
+        }
+        let text = message.to_text();
+        request = request.body_str(text.as_str());
+        let response = match self.http.send(request) {
+            Ok(r) => r,
+            Err(e) => return Err(Failure::Unreachable(format("{}", e))),
+        };
+        if response.status == 404 && self.session.is_some() {
+            return Err(Failure::SessionGone);
+        }
+        if let Some(id) = response.headers.get("Mcp-Session-Id") {
+            self.session = Some(String::from(id));
+        }
+        if response.status == 202 {
+            return Ok(None);
+        }
+        let body = match response.text_body() {
+            Ok(b) => b,
+            Err(e) => return Err(Failure::Refused(format("{}", e))),
+        };
+        if response.status >= 300 && body.is_empty() {
+            return Err(Failure::Refused(format("HTTP {}", response.status)));
+        }
+        let kind = match response.headers.get("Content-Type") {
+            Some(k) => String::from(k),
+            None => String::new(),
+        };
+        if kind.as_str().starts_with("text/event-stream") {
+            return Ok(from_events(body.as_str(), message.get("id")));
+        }
+        if body.trim().is_empty() {
+            return Ok(None);
+        }
+        match Json::parse(body.as_str()) {
+            Ok(j) => Ok(Some(j)),
+            Err(e) => Err(Failure::Refused(format("HTTP {}: {}", response.status, e))),
+        }
+    }
+
+    /// Ends the session.
+    pub fn close(self) {
+        if let Some(id) = &self.session {
+            if let Ok(request) = Request::to(http::Method::Delete, self.url.as_str()) {
+                let _ = self.http.send(request.header("Mcp-Session-Id", id.as_str()));
+            }
+        }
+    }
+}
+
+/// The message of a stream of server-sent events that answers `id`: the last one with that
+/// id, or the last of all.
+fn from_events(body: str, id: Option<&Json>) -> Option<Json> {
+    let mut found: Option<Json> = None;
+    let mut data = String::new();
+    let mut lines: Vec<str> = Vec::new();
+    for l in body.split('\n') {
+        lines.push(l);
+    }
+    lines.push("");
+    for raw in lines.iter() {
+        let l = raw.trim_end_matches('\r');
+        if l.starts_with("data:") {
+            if !data.is_empty() {
+                data.push_char('\n');
+            }
+            data.push_str(l[5..].trim_start());
+        } else if l.is_empty() && !data.is_empty() {
+            if let Ok(message) = Json::parse(data.as_str()) {
+                let matches = match (id, message.get("id")) {
+                    (Some(want), Some(got)) => want.to_text() == got.to_text(),
+                    _ => false,
+                };
+                if matches || found.is_none() {
+                    found = Some(message);
+                }
+            }
+            data = String::new();
+        }
+    }
+    found
+}

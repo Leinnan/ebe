@@ -1,0 +1,447 @@
+//! TrueType fonts and text, laid out as raylib lays them out: a font of size `n` is rendered
+//! by stb_truetype so its ascent-to-descent height is `n` pixels, its glyphs go into an atlas
+//! with 4 pixels of padding, and `draw_text_ex` / `measure_text_ex` place and measure text
+//! as `DrawTextEx` / `MeasureTextEx` do, so layouts made against raylib come out the same.
+
+use core::Cell;
+use core::math3d::Vec2;
+use gfx_core::{Color, Rect};
+use gl;
+use gl::Texture;
+
+extern "C" {
+    fn ebe_canvas_ttf_open(data: *u8, length: i32) -> *u8;
+    fn ebe_canvas_ttf_close(font: *u8);
+    fn ebe_canvas_ttf_scale(font: *u8, pixels: f32) -> f32;
+    fn ebe_canvas_ttf_vmetrics(font: *u8, ascent: *i32, descent: *i32, line_gap: *i32);
+    fn ebe_canvas_ttf_glyph_index(font: *u8, codepoint: i32) -> i32;
+    fn ebe_canvas_ttf_advance(font: *u8, codepoint: i32) -> i32;
+    fn ebe_canvas_ttf_bitmap(font: *u8, scale: f32, codepoint: i32, width: *i32, height: *i32, xoff: *i32, yoff: *i32) -> *u8;
+    fn ebe_canvas_ttf_free(bitmap: *u8);
+}
+
+/// Padding around each glyph in the atlas (raylib's `FONT_TTF_DEFAULT_CHARS_PADDING`).
+pub const GLYPH_PADDING: i32 = 4;
+
+/// The pixels between lines of text with a newline (raylib's default text line spacing).
+pub const LINE_SPACING: f32 = 2.0;
+
+/// One glyph of a font: where it sits in the atlas and how it is placed.
+#[copy]
+pub struct Glyph {
+    /// The Unicode code point it draws.
+    pub codepoint: u32,
+    /// From the pen's left edge, at the font's size.
+    pub offset_x: i32,
+    /// From the top of the line (the ascent is in it), at the font's size.
+    pub offset_y: i32,
+    /// How far the pen moves; 0 for glyphs that move it by their width.
+    pub advance_x: i32,
+    /// Its texels in the atlas, without the padding.
+    pub rect: Rect,
+}
+
+/// A font's glyphs and their coverage, before they are on the GPU.
+pub struct FontData {
+    /// The size the glyphs were rasterized at, in pixels.
+    pub base_size: i32,
+    /// Its glyphs, with their places in the atlas.
+    pub glyphs: Vec<Glyph>,
+    /// The atlas: one byte of coverage a texel.
+    pub atlas: Vec<u8>,
+    /// The atlas's width, in texels.
+    pub atlas_width: i32,
+    /// The atlas's height, in texels.
+    pub atlas_height: i32,
+}
+
+struct LoadedFont {
+    base_size: i32,
+    glyphs: Vec<Glyph>,
+    lookup: Map<u32, usize>,
+    fallback: usize,
+    texture: Texture,
+}
+
+#[thread_local]
+static FONTS: Cell<Option<Vec<Option<LoadedFont>>>> = Cell::new(None);
+
+#[thread_local]
+static DEFAULT_FONT: Cell<Font> = Cell::new(Font { id: 0 });
+
+/// A font loaded on this thread: a handle (copy it freely); [Font::unload] frees it.
+#[copy]
+#[reflect]
+pub struct Font {
+    /// 1 up; 0 is no font.
+    pub id: u32,
+}
+
+impl Font {
+    /// No font: text drawn with it draws nothing and measures nothing.
+    pub fn none() -> Font {
+        Font { id: 0 }
+    }
+
+    /// Whether it is a loaded font.
+    pub fn is_valid(self) -> bool {
+        self.id > 0 && with_font(self, |f: &LoadedFont| -> bool { f.texture.id != 0 }).unwrap_or(false)
+    }
+
+    /// The size it was rendered at: its height from ascent to descent, in pixels.
+    pub fn base_size(self) -> i32 {
+        with_font(self, |f: &LoadedFont| -> i32 { f.base_size }).unwrap_or(0)
+    }
+
+    /// Its atlas.
+    pub fn texture(self) -> Texture {
+        with_font(self, |f: &LoadedFont| -> Texture { f.texture }).unwrap_or(Texture::none())
+    }
+
+    /// Sets how its atlas is filtered.
+    pub fn set_filter(self, filter: gl::Filter) {
+        let t = self.texture();
+        if t.id != 0 {
+            t.set_filter(filter);
+        }
+    }
+
+    /// Frees it.
+    pub fn unload(self) {
+        if self.id == 0 {
+            return;
+        }
+        let mut fonts = take_fonts();
+        let i = (self.id - 1) as usize;
+        if i < fonts.len() {
+            if let Some(f) = fonts[i].take() {
+                f.texture.unload();
+            }
+        }
+        put_fonts(fonts);
+    }
+}
+
+fn take_fonts() -> Vec<Option<LoadedFont>> {
+    match FONTS.replace(None) {
+        Some(v) => v,
+        None => Vec::new(),
+    }
+}
+
+fn put_fonts(v: Vec<Option<LoadedFont>>) {
+    FONTS.set(Some(v));
+}
+
+fn with_font<R>(font: Font, f: |&LoadedFont| -> R) -> Option<R> {
+    if font.id == 0 {
+        return None;
+    }
+    let fonts = take_fonts();
+    let i = (font.id - 1) as usize;
+    let r = if i < fonts.len() {
+        match &fonts[i] {
+            Some(lf) => Some(f(lf)),
+            None => None,
+        }
+    } else {
+        None
+    };
+    put_fonts(fonts);
+    r
+}
+
+/// The font `draw_text` and `measure_text` use; none until [set_default_font].
+pub fn font_default() -> Font {
+    DEFAULT_FONT.get()
+}
+
+/// Makes `font` the one `draw_text` and `measure_text` use.
+pub fn set_default_font(font: Font) {
+    DEFAULT_FONT.set(font);
+}
+
+/// The 95 printable ASCII characters, raylib's default set.
+pub fn ascii_codepoints() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::with_capacity(95);
+    for c in 32..127 {
+        v.push(c);
+    }
+    v
+}
+
+/// Renders the glyphs `codepoints` (the printable ASCII ones when empty) of the TrueType or
+/// OpenType font `bytes` at `size` pixels, as raylib's `LoadFontData` and `GenImageFontAtlas`.
+pub fn rasterize_font(bytes: [u8], size: i32, codepoints: [i32]) -> Result<FontData, String> {
+    let ascii = ascii_codepoints();
+    let wanted = if codepoints.is_empty() { ascii.as_slice() } else { codepoints };
+    let info = unchecked { ebe_canvas_ttf_open(bytes.ptr(), bytes.len() as i32) };
+    if unchecked { info.is_null() } {
+        return Err(String::from("not a font stb_truetype reads"));
+    }
+    let scale = unchecked { ebe_canvas_ttf_scale(info, size as f32) };
+    let mut ascent = 0i32;
+    let mut descent = 0i32;
+    let mut gap = 0i32;
+    unchecked { ebe_canvas_ttf_vmetrics(info, &mut ascent as *i32, &mut descent as *i32, &mut gap as *i32) };
+    let mut glyphs: Vec<Glyph> = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for cp in wanted.iter() {
+        let cp = *cp;
+        if unchecked { ebe_canvas_ttf_glyph_index(info, cp) } <= 0 {
+            continue;
+        }
+        let mut w = 0i32;
+        let mut h = 0i32;
+        let mut xoff = 0i32;
+        let mut yoff = 0i32;
+        let bitmap = unchecked { ebe_canvas_ttf_bitmap(info, scale, cp, &mut w as *i32, &mut h as *i32, &mut xoff as *i32, &mut yoff as *i32) };
+        let advance = ((unchecked { ebe_canvas_ttf_advance(info, cp) }) as f32 * scale) as i32;
+        let mut image: Vec<u8> = Vec::new();
+        if !unchecked { bitmap.is_null() } {
+            image.extend_from_slice(unchecked { slice_from_raw(bitmap, (w * h).max(0) as usize) });
+            unchecked { ebe_canvas_ttf_free(bitmap) };
+            yoff += (ascent as f32 * scale) as i32;
+        } else {
+            w = 0;
+            h = 0;
+        }
+        let mut glyph = Glyph { codepoint: cp as u32, offset_x: xoff, offset_y: yoff, advance_x: advance, rect: Rect::new(0.0, 0.0, w as f32, h as f32) };
+        if is_space(cp) {
+            // an empty image as wide as the advance and as tall as the size, as raylib's
+            glyph.offset_x = 0;
+            glyph.offset_y = 0;
+            glyph.advance_x = advance.max(0);
+            glyph.rect = Rect::new(0.0, 0.0, glyph.advance_x as f32, size as f32);
+            image.clear();
+            image.resize((glyph.advance_x * size).max(0) as usize, 0);
+        }
+        glyphs.push(glyph);
+        images.push(image);
+    }
+    unchecked { ebe_canvas_ttf_close(info) };
+    let (aw, ah) = pack_glyphs(glyphs.as_mut_slice(), size, GLYPH_PADDING);
+    let mut atlas: Vec<u8> = Vec::new();
+    atlas.resize((aw * ah) as usize, 0);
+    for i in 0..glyphs.len() {
+        let g = glyphs[i];
+        let gw = g.rect.width as i32;
+        let gh = g.rect.height as i32;
+        let img = &images[i];
+        if img.len() < (gw * gh) as usize {
+            continue;
+        }
+        for y in 0..gh {
+            for x in 0..gw {
+                let at = ((g.rect.y as i32 + y) * aw + g.rect.x as i32 + x) as usize;
+                atlas[at] = img[(y * gw + x) as usize];
+            }
+        }
+    }
+    Ok(FontData { base_size: size, glyphs, atlas, atlas_width: aw, atlas_height: ah })
+}
+
+fn is_space(cp: i32) -> bool {
+    cp == 0x20 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+/// Places `glyphs` in rows of an atlas (their `rect`s' positions are set), each `padding`
+/// texels from its neighbours; the atlas's width and height, powers of two.
+pub fn pack_glyphs(glyphs: [mut Glyph], size: i32, padding: i32) -> (i32, i32) {
+    let mut area = 0.0f32;
+    for g in glyphs.iter() {
+        area += (g.rect.width + (2 * padding) as f32) * (size + 2 * padding) as f32;
+    }
+    let mut width = 64i32;
+    while ((width * width) as f32) < area * 1.3 {
+        width *= 2;
+    }
+    let mut x = padding;
+    let mut y = padding;
+    for i in 0..glyphs.len() {
+        let w = glyphs[i].rect.width as i32;
+        if x + w + padding > width {
+            x = padding;
+            y += size + 2 * padding;
+        }
+        glyphs[i].rect.x = x as f32;
+        glyphs[i].rect.y = y as f32;
+        x += w + 2 * padding;
+    }
+    let used = y + size + padding;
+    let mut height = 64i32;
+    while height < used {
+        height *= 2;
+    }
+    (width, height)
+}
+
+/// Puts `data` on the GPU as a font: the atlas as white with the coverage as alpha.
+pub fn upload_font(data: FontData) -> Font {
+    let FontData { base_size, glyphs, atlas, atlas_width, atlas_height } = data;
+    let n = (atlas_width * atlas_height) as usize;
+    let mut rgba: Vec<u8> = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        rgba.push(255);
+        rgba.push(255);
+        rgba.push(255);
+        rgba.push(atlas[i]);
+    }
+    let texture = Texture::new_2d(atlas_width, atlas_height, gl::Format::Rgba8, Some(rgba.as_slice()), false);
+    texture.set_filter(gl::Filter::Nearest);
+    texture.set_wrap(gl::Wrap::Clamp);
+    let mut lookup: Map<u32, usize> = Map::new();
+    let mut fallback = 0usize;
+    for i in 0..glyphs.len() {
+        lookup.insert(glyphs[i].codepoint, i);
+        if glyphs[i].codepoint == 63 {
+            fallback = i;
+        }
+    }
+    let loaded = LoadedFont { base_size, glyphs, lookup, fallback, texture };
+    let mut fonts = take_fonts();
+    let mut slot = fonts.len();
+    for i in 0..fonts.len() {
+        if fonts[i].is_none() {
+            slot = i;
+            break;
+        }
+    }
+    if slot == fonts.len() {
+        fonts.push(Some(loaded));
+    } else {
+        fonts[slot] = Some(loaded);
+    }
+    put_fonts(fonts);
+    Font { id: (slot + 1) as u32 }
+}
+
+/// The font `bytes` (TrueType or OpenType) at `size` pixels with the glyphs `codepoints`
+/// (printable ASCII when empty), as raylib's `LoadFontFromMemory`.
+pub fn load_font_from_memory(bytes: [u8], size: i32, codepoints: [i32]) -> Result<Font, String> {
+    let data = rasterize_font(bytes, size, codepoints)?;
+    Ok(upload_font(data))
+}
+
+/// How a codepoint is laid out: its glyph, or the fallback's (`?`) when the font lacks it.
+fn glyph_of(f: &LoadedFont, codepoint: u32) -> Option<Glyph> {
+    if f.glyphs.is_empty() {
+        return None;
+    }
+    match f.lookup.get(&codepoint) {
+        Some(i) => Some(f.glyphs[*i]),
+        None => Some(f.glyphs[f.fallback]),
+    }
+}
+
+/// The width and height of `text` at `size` pixels, `spacing` apart, as raylib's
+/// `MeasureTextEx`: lines are `size + 2` apart.
+pub fn measure_text_ex(font: Font, text: str, size: f32, spacing: f32) -> Vec2 {
+    if text.is_empty() {
+        return Vec2::ZERO;
+    }
+    with_font(font, |f: &LoadedFont| -> Vec2 { measure_glyphs(text, size, spacing, f.base_size, |cp: u32| -> Option<Glyph> { glyph_of(f, cp) }) }).unwrap_or(Vec2::ZERO)
+}
+
+/// [measure_text_ex] over any glyph source (for tests).
+pub fn measure_glyphs(text: str, size: f32, spacing: f32, base_size: i32, glyph: |u32| -> Option<Glyph>) -> Vec2 {
+    let scale = size / base_size.max(1) as f32;
+    let mut width = 0.0f32;
+    let mut widest = 0.0f32;
+    let mut height = size;
+    let mut count = 0i32;
+    let mut most = 0i32;
+    for ch in text.chars() {
+        count += 1;
+        let cp = ch as u32;
+        if cp != 10 {
+            if let Some(g) = glyph(cp) {
+                if g.advance_x > 0 {
+                    width += g.advance_x as f32;
+                } else {
+                    width += g.rect.width + g.offset_x as f32;
+                }
+            }
+        } else {
+            if widest < width {
+                widest = width;
+            }
+            count = 0;
+            width = 0.0;
+            height += size + LINE_SPACING;
+        }
+        if most < count {
+            most = count;
+        }
+    }
+    if widest < width {
+        widest = width;
+    }
+    Vec2::new(widest * scale + (most - 1) as f32 * spacing, height)
+}
+
+/// `text` with its top left at `position`, `size` pixels tall, `spacing` between glyphs, as
+/// raylib's `DrawTextEx`.
+pub fn draw_text_ex(font: Font, text: str, position: Vec2, size: f32, spacing: f32, tint: Color) {
+    if font.id == 0 || text.is_empty() {
+        return;
+    }
+    let fonts = take_fonts();
+    let i = (font.id - 1) as usize;
+    let mut quads: Vec<(Rect, Rect)> = Vec::new();
+    let mut texture = Texture::none();
+    if i < fonts.len() {
+        if let Some(f) = &fonts[i] {
+            texture = f.texture;
+            let scale = size / f.base_size.max(1) as f32;
+            let pad = GLYPH_PADDING as f32;
+            let mut x = 0.0f32;
+            let mut y = 0.0f32;
+            for ch in text.chars() {
+                let cp = ch as u32;
+                if cp == 10 {
+                    y += size + LINE_SPACING;
+                    x = 0.0;
+                    continue;
+                }
+                let g = match glyph_of(f, cp) {
+                    Some(g) => g,
+                    None => continue,
+                };
+                if cp != 32 && cp != 9 {
+                    let px = position.x + x;
+                    let py = position.y + y;
+                    let dst = Rect::new(px + g.offset_x as f32 * scale - pad * scale, py + g.offset_y as f32 * scale - pad * scale, (g.rect.width + 2.0 * pad) * scale, (g.rect.height + 2.0 * pad) * scale);
+                    let src = Rect::new(g.rect.x - pad, g.rect.y - pad, g.rect.width + 2.0 * pad, g.rect.height + 2.0 * pad);
+                    quads.push((src, dst));
+                }
+                if g.advance_x == 0 {
+                    x += g.rect.width * scale + spacing;
+                } else {
+                    x += g.advance_x as f32 * scale + spacing;
+                }
+            }
+        }
+    }
+    put_fonts(fonts);
+    if texture.id == 0 {
+        return;
+    }
+    for q in quads.iter() {
+        let (src, dst) = *q;
+        draw_texture_pro(texture, src, dst, Vec2::ZERO, 0.0, tint);
+    }
+}
+
+/// `text` in the default font ([set_default_font]) at `x`, `y`, `size` pixels tall, as
+/// raylib's `DrawText` spaces it (a pixel for every 10 of size).
+pub fn draw_text(text: str, x: i32, y: i32, size: i32, color: Color) {
+    let s = size.max(10);
+    draw_text_ex(font_default(), text, Vec2::new(x as f32, y as f32), s as f32, (s / 10) as f32, color);
+}
+
+/// The width of `text` drawn by [draw_text] at `size`.
+pub fn measure_text(text: str, size: i32) -> i32 {
+    let s = size.max(10);
+    measure_text_ex(font_default(), text, s as f32, (s / 10) as f32).x as i32
+}

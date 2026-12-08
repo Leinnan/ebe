@@ -1,0 +1,149 @@
+//! Runs a quest written in Lua against a little world of villages, saves its state halfway as
+//! MessagePack, and finishes it in a new state from the save:
+//!
+//!     ebe run --example quest                   the quest in quest.lua
+//!     ebe run --example quest -- --definitions  the LuaLS definitions of what the world registers
+//!
+//! The script reaches the world only through what main registers: `World` functions and
+//! `Village` handles with fields and a method.
+
+use core::msgpack;
+use core::process::ExitCode;
+use lua::{Call, Data, Doc, Kind, Lua, State, Value};
+
+static QUEST: str = include_str("quest.lua");
+
+#[copy]
+struct Village {
+    name: str,
+    x: f64,
+    y: f64,
+    kind: str,
+}
+
+const VILLAGES: [Village; 4] = [
+    Village { name: "Zacisze", x: 0.0, y: 0.0, kind: "village" },
+    Village { name: "Czarny Las", x: 3.0, y: 4.0, kind: "forest" },
+    Village { name: "Brzozy", x: -6.0, y: 1.0, kind: "village" },
+    Village { name: "Ostępy", x: 9.0, y: -2.0, kind: "forest" },
+];
+
+fn village_of(lua: Lua, kind: Kind, index: usize) -> Value {
+    lua.handle(kind, index as u64)
+}
+
+/// A state with the world registered in it; `danger` is how dangerous each village is, the
+/// program's own data, which scripts change.
+fn world_state(danger: *i64) -> Result<State, String> {
+    let state = State::with_seed(2026);
+    let village = state.kind("Village", "A village or a forest on the map.");
+    let get_name = |call: &mut Call| -> Result<i32, String> {
+        let at = call.handle(1, village)? as usize;
+        call.returns(Value::str(VILLAGES[at].name))
+    };
+    state.getter(village, "name", Doc::new("What it is called.").returns("string"), get_name);
+    let get_danger = |call: &mut Call| -> Result<i32, String> {
+        let at = call.handle(1, village)? as usize;
+        call.returns(Value::Int(unchecked { *danger.add(at) }))
+    };
+    state.getter(village, "danger", Doc::new("How dangerous it is.").returns("integer"), get_danger);
+    let set_danger = |call: &mut Call| -> Result<i32, String> {
+        let at = call.handle(1, village)? as usize;
+        let value = call.int(3)?;
+        unchecked { danger.add(at).write(value) };
+        Ok(0)
+    };
+    state.setter(village, "danger", set_danger);
+    let find = Doc::new("The village called `name`.").param("name", "string").returns("Village");
+    let village_call = |call: &mut Call| -> Result<i32, String> {
+        let name = call.str(1)?;
+        for i in 0..VILLAGES.len() {
+            if VILLAGES[i].name == name.as_str() {
+                return call.returns(village_of(call.lua, village, i));
+            }
+        }
+        Err(format("no village is called {}", name))
+    };
+    let registered = state.register("World.village", find, village_call);
+    registered.map_err(|e| e.message.clone())?;
+    let closest = Doc::new("The nearest place of a kind.").param("from", "Village").param("kind", "string").returns("Village");
+    let closest_call = |call: &mut Call| -> Result<i32, String> {
+        let from = VILLAGES[call.handle(1, village)? as usize];
+        let kind = call.str(2)?;
+        let mut best: Option<(usize, f64)> = None;
+        for i in 0..VILLAGES.len() {
+            let v = VILLAGES[i];
+            let d = (v.x - from.x) * (v.x - from.x) + (v.y - from.y) * (v.y - from.y);
+            let closer = match best {
+                Some((_, b)) => d < b,
+                None => true,
+            };
+            if v.kind == kind.as_str() && closer {
+                best = Some((i, d));
+            }
+        }
+        match best {
+            Some((i, _)) => call.returns(village_of(call.lua, village, i)),
+            None => Err(format("there is no {}", kind)),
+        }
+    };
+    let registered = state.register("World.closest", closest, closest_call);
+    registered.map_err(|e| e.message.clone())?;
+    let distance = Doc::new("How far apart two places are, in leagues.").param("a", "Village").param("b", "Village").returns("number");
+    let distance_call = |call: &mut Call| -> Result<i32, String> {
+        let a = VILLAGES[call.handle(1, village)? as usize];
+        let b = VILLAGES[call.handle(2, village)? as usize];
+        call.returns(Value::Float(((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt()))
+    };
+    let registered = state.register("World.distance", distance, distance_call);
+    registered.map_err(|e| e.message.clone())?;
+    Ok(state)
+}
+
+/// Run `name` of the quest with `state`, its saved table.
+fn step(lua: Lua, quest: &Value, name: str, state: &Value) -> Result<(), String> {
+    let f = quest.as_table().unwrap().field(name).map_err(|e| e.message.clone())?;
+    let mut args: Vec<Value> = Vec::new();
+    args.push(state.clone());
+    f.as_function().unwrap().call(args).map_err(|e| e.message.clone())?;
+    let _ = lua;
+    Ok(())
+}
+
+fn run(args: Vec<String>) -> Result<(), String> {
+    let mut danger: [i64; 4] = [0, 5, 1, 7];
+    let at = &mut danger as *i64;
+    let first = world_state(at)?;
+    if args.len() > 1 && args[1].as_str() == "--definitions" {
+        print("{}", first.definitions());
+        return Ok(());
+    }
+    let quest = first.run(QUEST, "quest.lua").map_err(|e| e.message.clone())?.remove(0);
+    let state = Value::Table(first.table());
+    step(first.lua(), &quest, "start", &state)?;
+    step(first.lua(), &quest, "hunt", &state)?;
+    // saved, as a game would, and read back into a new state
+    let saved = msgpack::to_vec(&first.to_data(&state)?).map_err(|e| e.message.clone())?;
+    println("saved the quest's state in {} bytes", saved.len());
+    let second = world_state(at)?;
+    let data: Data = msgpack::from_slice(saved.as_slice()).map_err(|e| e.message.clone())?;
+    let state = second.from_data(&data)?;
+    let quest = second.run(QUEST, "quest.lua").map_err(|e| e.message.clone())?.remove(0);
+    let wolves = state.as_table().unwrap().field("wolves").map_err(|e| e.message.clone())?;
+    for _ in 0..wolves.as_int().unwrap_or(0) {
+        step(second.lua(), &quest, "hunt", &state)?;
+    }
+    let stage = state.as_table().unwrap().field("stage").map_err(|e| e.message.clone())?;
+    println("the quest is at stage {}", stage);
+    Ok(())
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    match run(args) {
+        Ok(_) => ExitCode::success(),
+        Err(message) => {
+            eprintln("lua-quest: {}", message);
+            ExitCode::failure()
+        }
+    }
+}

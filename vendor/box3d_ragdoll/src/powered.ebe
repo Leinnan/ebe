@@ -1,0 +1,291 @@
+//! Powered and partial ragdolls: joints that follow an animation with springs, a root that
+//! follows the animation's root, bones that stay animated while others are simulated, and the
+//! way back from a ragdoll to the animation.
+
+use box3d::{BodyDef, MotorJointDef, Quat, Transform, Vec3, KINEMATIC_BODY};
+
+/// Which bones a ragdoll simulates; the others are kinematic bodies that follow the
+/// animation (through [Ragdoll::animate]) and still push what they touch.
+#[reflect]
+pub enum BoneMask {
+    /// Every bone.
+    All,
+    /// The bone of this name and every bone below it in the skeleton: an arm hit by
+    /// something while the rest walks on.
+    Subtree(String),
+    /// Only the bones of these names.
+    Only(Vec<String>),
+}
+
+impl BoneMask {
+    /// The bone named `bone` and every bone below it.
+    pub fn subtree(bone: str) -> BoneMask {
+        BoneMask::Subtree(bone.to_string())
+    }
+
+    /// Only the bones named in `bones`.
+    pub fn only(bones: [str]) -> BoneMask {
+        let mut names = Vec::new();
+        for b in bones {
+            names.push(b.to_string());
+        }
+        BoneMask::Only(names)
+    }
+
+    /// For each body of `blueprint`, whether the mask simulates it.
+    pub fn bodies(&self, blueprint: &RagdollBlueprint) -> Vec<bool> {
+        let skeleton = &blueprint.skeleton;
+        let mut out = Vec::new();
+        for body in &blueprint.bodies {
+            let taken = match self {
+                BoneMask::All => true,
+                BoneMask::Only(names) => {
+                    let mut found = false;
+                    for n in names.iter() {
+                        if n.as_str() == body.name.as_str() {
+                            found = true;
+                        }
+                    }
+                    found
+                }
+                BoneMask::Subtree(name) => {
+                    let top = match blueprint.body_named(name.as_str()) {
+                        Some(i) => Some(blueprint.bodies[i].bone),
+                        None => skeleton.find(name.as_str()),
+                    };
+                    let mut found = false;
+                    if let Some(top) = top {
+                        let mut at = Some(body.bone);
+                        while let Some(b) = at {
+                            if b == top {
+                                found = true;
+                                break;
+                            }
+                            at = skeleton.parent(b);
+                        }
+                    }
+                    found
+                }
+            };
+            out.push(taken);
+        }
+        out
+    }
+}
+
+/// Each bone `t` of the way from `a` to `b`, two poses of as many bones.
+pub fn blend_poses(a: [Transform], b: [Transform], t: f32) -> Vec<Transform> {
+    let mut out = Vec::new();
+    for i in 0..a.len().min(b.len()) {
+        out.push(Transform { p: a[i].p.lerp(b[i].p, t), q: slerp(a[i].q, b[i].q, t) });
+    }
+    out
+}
+
+impl Ragdoll {
+    /// Whether it falls freely: not powered, not following a root, every bone simulated.
+    /// Only a limp ragdoll settles and freezes by itself, or times out.
+    pub fn is_limp(&self) -> bool {
+        if self.strength > 0.0 || self.follow {
+            return false;
+        }
+        for d in &self.dynamic {
+            if !*d {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether its body `body` (an index into the blueprint's bodies) is simulated, rather
+    /// than following the animation.
+    pub fn is_dynamic(&self, body: usize) -> bool {
+        body < self.dynamic.len() && self.dynamic[body]
+    }
+
+    /// How strongly its joints follow the animation: 0 limp, 1 as
+    /// [RagdollSettings::drive_hertz] says.
+    pub fn strength(&self) -> f32 {
+        self.strength
+    }
+
+    /// Make its joints follow the animation [Ragdoll::animate] hands it with `strength`
+    /// (times each bone's own strength): their springs pull each joint toward the
+    /// animation's rotation. 0 makes it limp.
+    pub fn set_strength(&mut self, strength: f32) {
+        self.strength = strength.max(0.0);
+        if self.strength == 0.0 {
+            for j in &self.joints {
+                if let Some(joint) = j {
+                    if let Some(ball) = joint.as_spherical() {
+                        ball.enable_spring(false);
+                    }
+                    if let Some(hinge) = joint.as_revolute() {
+                        hinge.enable_spring(false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether its root body follows the animation's root (where [Ragdoll::animate] puts the
+    /// root bone), pulled by a motor joint to a kinematic body there: a powered character
+    /// that keeps standing. Its strength is [RagdollSettings::follow_hertz] and the forces
+    /// after it.
+    pub fn set_follow(&mut self, follow: bool) {
+        self.follow = follow;
+        let Some(world) = self.world else { return };
+        if !self.is_active() || self.bodies.is_empty() {
+            return;
+        }
+        if follow && self.anchor.is_none() {
+            let root = self.bodies[0];
+            let t = root.transform();
+            let mut def = BodyDef::dynamic(t.p);
+            def.body_type = KINEMATIC_BODY;
+            def.rotation = t.q;
+            let anchor = world.create_body(&def);
+            let mut motor = MotorJointDef::new(anchor, root);
+            motor.base.collide_connected = false;
+            motor.linear_hertz = self.settings.follow_hertz;
+            motor.linear_damping_ratio = self.settings.follow_damping_ratio;
+            motor.max_spring_force = self.settings.follow_max_force;
+            motor.angular_hertz = self.settings.follow_hertz;
+            motor.angular_damping_ratio = self.settings.follow_damping_ratio;
+            motor.max_spring_torque = self.settings.follow_max_torque;
+            self.anchor_joint = Some(world.create_motor_joint(&motor).joint());
+            self.anchor = Some(anchor);
+        }
+        if !follow {
+            if let Some(j) = self.anchor_joint {
+                j.destroy(true);
+            }
+            if let Some(a) = self.anchor {
+                a.destroy();
+            }
+            self.anchor_joint = None;
+            self.anchor = None;
+        }
+    }
+
+    /// Whether its root body follows the animation's root.
+    pub fn is_following(&self) -> bool {
+        self.follow
+    }
+
+    /// Hand it the animation's pose, before each step of the world (`dt` seconds long):
+    /// `pose` is in the frame of the model at `root`, as for [Ragdoll::activate]. Bones that
+    /// are not simulated move there, the root body's target moves there when it follows, and
+    /// the joints' springs aim there when it is powered. The ragdoll's pose is read back in
+    /// the frame of this `root` from now on.
+    pub fn animate(&mut self, root: Transform, pose: [Transform], dt: f32) {
+        if !self.is_active() {
+            return;
+        }
+        self.root = root;
+        let blueprint = self.blueprint.clone();
+        for (i, body) in blueprint.bodies.iter().enumerate() {
+            if !self.dynamic[i] {
+                self.bodies[i].set_target_transform(place(root, self.scale, pose[body.bone]), dt, true);
+            }
+        }
+        if let Some(anchor) = self.anchor {
+            anchor.set_target_transform(place(root, self.scale, pose[blueprint.bodies[0].bone]), dt, true);
+        }
+        if self.strength > 0.0 {
+            self.drive(pose);
+        }
+    }
+
+    /// Aim the joints' springs at the rotations of `pose` (in the model's frame), with the
+    /// ragdoll's strength.
+    pub fn drive(&self, pose: [Transform]) {
+        let blueprint = &self.blueprint;
+        for (i, body) in blueprint.bodies.iter().enumerate() {
+            let (Some(p), Some(j)) = (body.parent, body.joint) else { continue };
+            let Some(joint) = self.joint(i) else { continue };
+            if !self.dynamic[i] && !self.dynamic[p] {
+                continue;
+            }
+            let s = self.strength * body.strength;
+            let target = j.mapped.relative(j.rotation(pose[blueprint.bodies[p].bone].q, pose[body.bone].q));
+            if let Some(ball) = joint.as_spherical() {
+                ball.enable_spring(s > 0.0);
+                ball.set_spring_hertz(self.settings.drive_hertz * s);
+                ball.set_spring_damping_ratio(self.settings.drive_damping_ratio);
+                ball.set_target_rotation(target);
+            }
+            if let Some(hinge) = joint.as_revolute() {
+                hinge.enable_spring(s > 0.0);
+                hinge.set_spring_hertz(self.settings.drive_hertz * s);
+                hinge.set_spring_damping_ratio(self.settings.drive_damping_ratio);
+                hinge.set_max_spring_torque(self.settings.drive_max_torque * s);
+                hinge.set_target_angle(twist_about_z(target));
+            }
+            if s > 0.0 {
+                joint.wake_bodies();
+            }
+        }
+    }
+
+    /// Go back to the animation over `duration` seconds: the joints' strength rises to 1 and
+    /// [Ragdoll::physics_weight] falls to 0, then the bodies are removed and the ragdoll is
+    /// animated again ([Ragdoll::after_step] says [SettleReason::Recovered]). Keep handing it
+    /// the animation with [Ragdoll::animate] meanwhile, and draw
+    /// [Ragdoll::blended_model_pose]. Place the animation first where the ragdoll lies
+    /// ([Ragdoll::rest_root]) for a getting-up animation to start from.
+    pub fn recover(&mut self, duration: f32) {
+        if !self.is_active() {
+            return;
+        }
+        self.state = RagdollState::Recovering;
+        self.recover_seconds = 0.0;
+        self.recover_duration = duration.max(0.001);
+        self.recover_from = self.strength;
+    }
+
+    /// How much of the pose to draw is the ragdoll's rather than the animation's: 1 while it
+    /// is simulated or frozen, falling to 0 while it recovers, 0 when it is animated.
+    pub fn physics_weight(&self) -> f32 {
+        match self.state {
+            RagdollState::Active => 1.0,
+            RagdollState::Frozen => 1.0,
+            RagdollState::Recovering => 1.0 - (self.recover_seconds / self.recover_duration).min(1.0),
+            RagdollState::Animated => 0.0,
+        }
+    }
+
+    /// The pose to draw, in the model's frame: [Ragdoll::model_pose] blended with
+    /// `animation` (in the model's frame too) by [Ragdoll::physics_weight].
+    pub fn blended_model_pose(&self, alpha: f32, animation: [Transform]) -> Vec<Transform> {
+        let w = self.physics_weight();
+        let physics = self.model_pose(alpha);
+        if w <= 0.0 || physics.len() < animation.len() {
+            return animation.to_vec();
+        }
+        blend_poses(animation, physics.as_slice(), w)
+    }
+
+    /// Where to put the model's root so that it stands where the ragdoll lies: under its
+    /// root body, at its lowest point, turned about y as the root body is turned.
+    pub fn rest_root(&self) -> Transform {
+        let pose = self.world_pose(1.0);
+        let blueprint = &self.blueprint;
+        if pose.is_empty() || blueprint.bodies.is_empty() {
+            return self.root;
+        }
+        let root_bone = blueprint.bodies[0].bone;
+        let mut lowest = f32::MAX;
+        for body in &blueprint.bodies {
+            let t = pose[body.bone];
+            for shape in &body.shapes {
+                lowest = lowest.min(shape.geometry.scaled(self.scale).lowest(t.p, t.q));
+            }
+        }
+        let bind = blueprint.skeleton.bind(root_bone);
+        let turned = pose[root_bone].q * bind.q.conjugate();
+        let yaw = if turned.y.abs() < 1.0e-6 && turned.w.abs() < 1.0e-6 { Quat::identity() } else { Quat { x: 0.0, y: turned.y, z: 0.0, w: turned.w }.normalize() };
+        let offset = yaw.rotate(Vec3::new(bind.p.x, 0.0, bind.p.z) * self.scale);
+        Transform::new(Vec3::new(pose[root_bone].p.x - offset.x, lowest, pose[root_bone].p.z - offset.z), yaw)
+    }
+}

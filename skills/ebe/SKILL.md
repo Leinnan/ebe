@@ -21,6 +21,9 @@ has different names. Look things up instead of guessing.
    comments.
 5. `ebe fmt` before you finish: shipped sources must be exactly what it produces.
 
+When a build fails for want of a tool (a C compiler, pkg-config, Emscripten), `ebe doctor`
+says which tools are there and what each kind of project needs.
+
 To read or search everything at once, `ebe doc --core --deps --format markdown` writes the
 project's, its dependencies' and the core library's documentation to `.ebe/doc-md/`. The
 language guide is online as Markdown: start at https://ebe.mevlyshkin.com/llms.txt.
@@ -44,9 +47,20 @@ hello/
 - Import per file: `use shapes;` then `shapes::unit()`, or `use shapes::Circle;`,
   `use shapes::{Circle, unit};`, `use core::io::{Read, Write};`. A dependency is imported
   by its package name, never with `crate::`.
+- Dependencies in ebe.toml: `geo = { path = "../geo" }`, `json = { git = "https://..", tag
+  = "v1" }`, or `raylib = { vendor = true }` for the packages that come with the compiler
+  (raylib, sdl3, imgui, box3d, ebegine, wgpu and the rest of the Ebe repository's `vendor/`;
+  `ebe add raylib --vendor`).
 - `Option`, `Result`, `Vec`, `String`, `Map`, `Set`, `Box`, `Some`, `None`, `Ok`, `Err` and
   the traits the language knows are in scope everywhere. Everything else in `core` is
   imported: `use core::fs;`, `use core::math::sqrt;`, `use core::Cell;`.
+- Builds use a profile: `dev`, or `--release` / `--profile <name>`. `[profile.dev.package."*"]
+  opt = "speed"` in ebe.toml optimises every dependency and core in a dev build while the
+  project's own code stays unoptimised; `.package.<dependency>` and `.package.core` name one,
+  and `[profile.<name>] inherits = "release"` declares a profile of the project's own.
+  `debug_assertions = false` and `bounds_checks = false` turn checks off the same way;
+  `development_build()` still says the program is a dev build. `#[optimize(speed|size|none)]`
+  on a function overrides its package's `opt`.
 
 ## What differs from Rust
 
@@ -66,9 +80,17 @@ hello/
   block exits by any path.
 - **Errors.** `Result` and `Option` with `?`. When the function's error type is an enum
   with exactly one variant holding the error that `?` meets, `?` wraps it in that variant;
-  otherwise convert with `.map_err(..)`. Ignoring a `Result` is a warning.
+  otherwise convert with `.map_err(..)`. Ignoring a `Result` is a warning, as is ignoring
+  the result of a function or a value of a type marked `#[must_use]`.
 - **Unsafe code** is `unchecked { }` (or an `unchecked fn`): raw pointers `*T`, calls into C
-  declared in `extern "C" { }` blocks.
+  declared in `extern "C" { }` blocks. Development builds allocate through a debug
+  allocator that stops with a report (and the stacks) on a double free, a free of memory it
+  did not hand out, a write past a block's end or a write after free; fresh memory reads
+  `0xA5`, freed `0xDD`. When `main` returns it reports blocks nothing refers to, grouped
+  by allocation stack (`EBE_LEAKS=0` silences that); `core::leak_checkpoint()` and
+  `leaks_since(..)` count them from code. `EBE_ALLOC=guard` (macOS, Linux) puts blocks on
+  their own pages so a use after free or read past the end traps at the access, with the
+  stacks. `EBE_ALLOC=system` turns it off.
 - **Traits** work as in Rust with these limits: no blanket impls (`impl<T: A> B for T`), no
   associated constants, no `impl Trait` in signatures (take a generic with a bound), no
   bounds on a struct's type parameters. Generics are monomorphised. `Eq`, `Ord`, `Hash`,
@@ -161,7 +183,11 @@ fn greets_by_name() {
 `#[test(panics = "text")]` passes only by panicking with a message that contains the text;
 `#[test(ignore = "reason")]` leaves a test out. A test can take a `&mut testing::Test` for
 subtests, temporary directories (`temp_dir()`) and golden files. `ebe test area shape` runs
-the tests whose names contain `area` or `shape`.
+the tests whose names contain `area` or `shape`. A passing test that leaves memory nothing
+refers to fails, with the allocation stack (`--leaks warn|off`, or
+`#[test(allow_leaks = "reason")]` on the test). `ebe test --coverage` prints the share of each
+file's lines the tests ran, and the lines they did not, and writes
+`.ebe/coverage/lcov.info`; only the project's own non-test code is counted.
 
 ## Documentation comments
 

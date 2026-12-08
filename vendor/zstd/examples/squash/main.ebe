@@ -1,0 +1,72 @@
+//! Compresses and decompresses files with vendor/zstd, as the `zstd` command does:
+//!
+//!     ebe run --example squash -- notes.txt         writes notes.txt.zst
+//!     ebe run --example squash -- -19 notes.txt     at level 19 (1 to 22; the default is 3)
+//!     ebe run --example squash -- -d notes.txt.zst  writes notes.txt
+//!
+//! Frames written by the `zstd` command read here too, and the other way round.
+
+use core::fs;
+use core::process::ExitCode;
+use zstd;
+
+/// The most a decompressed file may hold: 1 GiB.
+const LIMIT: usize = 1 << 30;
+
+const USAGE: str = "usage: squash [-LEVEL] FILE | squash -d FILE.zst";
+
+fn run(args: Vec<String>) -> Result<String, String> {
+    let mut level = zstd::DEFAULT_LEVEL;
+    let mut decompress = false;
+    let mut path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-d" {
+            decompress = true;
+        } else if arg.len() > 1 && arg.starts_with("-") {
+            match arg.strip_prefix("-").unwrap_or(arg).parse_int() {
+                Ok(n) => level = n as i32,
+                Err(_) => return Err(format("unknown option {}\n{}", arg, USAGE)),
+            }
+        } else {
+            path = Some(String::from(arg));
+        }
+        i += 1;
+    }
+    let path = match path {
+        Some(p) => p,
+        None => return Err(String::from(USAGE)),
+    };
+    let name = path.as_str();
+    let data = fs::read(name).map_err(|e| format("{}: {}", name, e))?;
+    if decompress {
+        let out = match name.strip_suffix(".zst") {
+            Some(stem) => stem,
+            None => return Err(format("{} does not end in .zst", name)),
+        };
+        let text = zstd::decompress(data.as_slice(), LIMIT).map_err(|e| format("{}: {}", name, e))?;
+        fs::write(out, text.as_slice()).map_err(|e| format("{}: {}", out, e))?;
+        Ok(format("{}: {} bytes -> {}: {} bytes", name, data.len(), out, text.len()))
+    } else {
+        let named = format("{}.zst", name);
+        let out = named.as_str();
+        let packed = zstd::compress(data.as_slice(), level).map_err(|e| format("{}: {}", name, e))?;
+        fs::write(out, packed.as_slice()).map_err(|e| format("{}: {}", out, e))?;
+        let percent = if data.len() == 0 { 100.0 } else { packed.len() as f64 * 100.0 / data.len() as f64 };
+        Ok(format("{}: {} bytes -> {}: {} bytes ({:.1}%) at level {}", name, data.len(), out, packed.len(), percent, level))
+    }
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    match run(args) {
+        Ok(report) => {
+            println("{}", report);
+            ExitCode::success()
+        }
+        Err(message) => {
+            eprintln("squash: {}", message);
+            ExitCode::failure()
+        }
+    }
+}

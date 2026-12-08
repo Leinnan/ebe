@@ -42,8 +42,13 @@ struct Lsp {
 
 impl Lsp {
     fn start(root: &Path) -> Lsp {
+        Self::start_with(root, &[])
+    }
+
+    fn start_with(root: &Path, args: &[&str]) -> Lsp {
         let mut child = Command::new(EBE)
             .arg("lsp")
+            .args(args)
             .current_dir(root)
             .env("EBE_DAEMON_IDLE_SECS", "600")
             .stdin(Stdio::piped())
@@ -88,7 +93,11 @@ impl Lsp {
     }
 
     fn notify(&mut self, method: &str, params: Value) {
-        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        let mut frame = json!({"jsonrpc": "2.0", "method": method});
+        if !params.is_null() {
+            frame["params"] = params;
+        }
+        self.send(frame);
     }
 
     /// The next notification of `method` the server sends.
@@ -105,7 +114,11 @@ impl Lsp {
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let mut frame = json!({"jsonrpc": "2.0", "id": id, "method": method});
+        if !params.is_null() {
+            frame["params"] = params;
+        }
+        self.send(frame);
         loop {
             let message = self.incoming.recv_timeout(Duration::from_secs(30)).expect("lsp reply");
             if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
@@ -355,7 +368,7 @@ fn rename_versions_open_documents_and_uses_negotiated_positions() {
     let main = p.root.join("src/main.ebe");
     let defs = p.root.join("src/defs.ebe");
     let prefix = "fn main() { println(\"😀\"); ";
-    let source = format!("{prefix}old(); }}");
+    let source = format!("// CRLF\r\n{prefix}old(); }}\r\n");
     std::fs::write(&main, &source).unwrap();
     std::fs::write(&defs, "fn old() {}").unwrap();
     let main_uri = file_uri(&main);
@@ -376,7 +389,7 @@ fn rename_versions_open_documents_and_uses_negotiated_positions() {
         }));
         let edit = lsp.request("textDocument/rename", json!({
             "textDocument": {"uri": main_uri},
-            "position": {"line": 0, "character": character + 1},
+            "position": {"line": 1, "character": character + 1},
             "newName": "updated"
         }));
         let changes = edit["result"]["documentChanges"].as_array().unwrap_or_else(|| panic!("{edit}"));
@@ -384,7 +397,7 @@ fn rename_versions_open_documents_and_uses_negotiated_positions() {
         let change = |uri: &str| changes.iter().find(|c| c["textDocument"]["uri"] == uri).unwrap();
         assert_eq!(change(&main_uri)["textDocument"]["version"], 7);
         assert_eq!(change(&main_uri)["edits"][0], json!({
-            "range": {"start": {"line": 0, "character": character}, "end": {"line": 0, "character": character + 3}},
+            "range": {"start": {"line": 1, "character": character}, "end": {"line": 1, "character": character + 3}},
             "newText": "updated"
         }));
         assert_eq!(change(&defs_uri)["textDocument"]["version"], Value::Null);
@@ -393,6 +406,29 @@ fn rename_versions_open_documents_and_uses_negotiated_positions() {
         lsp.notify("exit", Value::Null);
         drop(lsp.stdin);
         let _ = lsp.child.wait();
+    }
+}
+
+#[test]
+fn shutdown_waits_for_exit_and_exit_without_shutdown_fails() {
+    let p = Project::new("shutdown");
+    for shutdown in [true, false] {
+        let mut lsp = Lsp::start(&p.root);
+        lsp.request("initialize", json!({"rootUri": file_uri(&p.root), "capabilities": {}}));
+        lsp.notify("initialized", json!({}));
+        // A nested method string is ordinary request data.
+        lsp.request("workspace/symbol", json!({"query": "", "data": {"method": "exit"}}));
+        if shutdown {
+            let reply = lsp.request("shutdown", Value::Null);
+            assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
+            std::thread::sleep(Duration::from_millis(450));
+            assert!(lsp.child.try_wait().unwrap().is_none());
+            let reply = lsp.request("workspace/symbol", json!({"query": ""}));
+            assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        }
+        lsp.notify("exit", Value::Null);
+        // The child's stdin remains open until the test finishes.
+        assert_eq!(lsp.child.wait().unwrap().code(), Some(i32::from(!shutdown)));
     }
 }
 
@@ -450,13 +486,151 @@ fn the_session_survives_the_daemon() {
     assert!(status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn daemon_loss_completes_an_in_flight_request_and_replays_accepted_versions() {
+    let p = Project::new("in-flight");
+    let mut lsp = Lsp::start(&p.root);
+    lsp.request("initialize", json!({"rootUri": file_uri(&p.root), "capabilities": {}}));
+    lsp.notify("initialized", json!({}));
+    lsp.wait_for("ebe/lspConfiguration");
+    let uri = file_uri(&p.root.join("src/main.ebe"));
+    lsp.notify("textDocument/didOpen", json!({
+        "textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": SOURCE}
+    }));
+    let status = Command::new(EBE).args(["daemon", "status"]).current_dir(&p.root).output().unwrap();
+    let status = String::from_utf8(status.stdout).unwrap();
+    let pid = status.split_once("(pid ").unwrap().1.split_once(')').unwrap().0;
+    let signal = |kind| Command::new("kill").args([kind, pid]).status().unwrap().success();
+    assert!(signal("-STOP"));
+    let at = json!({"textDocument": {"uri": uri}, "position": {"line": 7, "character": 9}});
+    lsp.send(json!({"jsonrpc": "2.0", "id": 99, "method": "textDocument/hover", "params": at}));
+    let edited = SOURCE.replace("let origin", "let latest").replace("&origin", "&latest");
+    for (version, text) in [(3, edited.as_str()), (2, SOURCE)] {
+        lsp.notify("textDocument/didChange", json!({
+            "textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]
+        }));
+    }
+    // The bridge itself rejects this request, fencing all frames sent to the stopped daemon.
+    let fence = lsp.request("shutdown", json!({}));
+    assert!(signal("-KILL"));
+    assert_eq!(fence["error"]["code"], -32602, "{fence}");
+    loop {
+        let reply = lsp.incoming.recv_timeout(Duration::from_secs(30)).unwrap();
+        if reply["id"] == 99 {
+            assert_eq!(reply["error"]["code"], -32801, "{reply}");
+            break;
+        }
+    }
+    lsp.wait_for("ebe/lspConfiguration");
+    let hover = lsp.request("textDocument/hover", at);
+    assert!(hover["result"]["contents"]["value"].as_str().is_some_and(|text| text.contains("latest: Point")), "{hover}");
+}
+
+#[test]
+fn following_switches_target_and_features_but_a_pin_keeps_its_configuration() {
+    let p = Project::new("follow");
+    let manifest = p.root.join("ebe.toml");
+    let mut contents = std::fs::read_to_string(&manifest).unwrap();
+    contents.push_str("\n[features]\neditor = []\n");
+    std::fs::write(&manifest, contents).unwrap();
+
+    let mut following = Lsp::start(&p.root);
+    let mut pinned = Lsp::start_with(&p.root, &["--target", "host"]);
+    let uri = file_uri(&p.root.join("src/main.ebe"));
+    let source = r#"#[cfg(all(arch = "wasm32", feature = "editor"))]
+fn selected() -> i32 { 42 }
+#[cfg(not(all(arch = "wasm32", feature = "editor")))]
+fn selected() -> str { "host" }
+fn main() {
+    let unsaved: i32 = selected();
+    println!("{}", unsaved);
+}
+"#;
+    for (editor, mode) in [(&mut following, "follow"), (&mut pinned, "pinned")] {
+        editor.request("initialize", json!({"rootUri": file_uri(&p.root), "capabilities": {}}));
+        editor.notify("initialized", json!({}));
+        let active = editor.wait_for("ebe/lspConfiguration");
+        assert_eq!(active["params"]["mode"], mode, "{active}");
+        assert_eq!(active["params"]["configuration"]["target"], "host", "{active}");
+        editor.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": source}}),
+        );
+        let diagnostics = editor.wait_for("textDocument/publishDiagnostics");
+        assert!(!diagnostics["params"]["diagnostics"].as_array().unwrap().is_empty(), "{diagnostics}");
+    }
+
+    let select = Command::new(EBE).args(["lsp", "select", "wasm", "--features", "editor"])
+        .current_dir(&p.root).output().unwrap();
+    assert!(select.status.success(), "{}", String::from_utf8_lossy(&select.stderr));
+    // The edit can arrive while the candidate is opening. The selected branch and latest
+    // buffer must both be visible after cutover, with no toolchain installed for wasm.
+    let edited = source.replace("unsaved", "live_edit");
+    following.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": edited}]}),
+    );
+    let cleared = following.wait_for("textDocument/publishDiagnostics");
+    let cleared = if cleared["params"]["diagnostics"] == json!([]) {
+        cleared
+    } else {
+        following.wait_for("textDocument/publishDiagnostics")
+    };
+    assert_eq!(cleared["params"]["uri"], uri);
+    assert_eq!(cleared["params"]["diagnostics"], json!([]));
+    assert_eq!(cleared["params"]["version"], 2);
+    let active = following.wait_for("ebe/lspConfiguration");
+    assert_eq!(active["params"]["configuration"]["target"], "wasm32-emscripten", "{active}");
+    assert_eq!(active["params"]["configuration"]["features"], json!(["editor"]), "{active}");
+    let hover = |editor: &mut Lsp, line, character| editor.request("textDocument/hover", json!({
+        "textDocument": {"uri": uri}, "position": {"line": line, "character": character},
+    }));
+    let changed = hover(&mut following, 5, 25);
+    assert!(changed["result"]["contents"]["value"].as_str().is_some_and(|text| text.contains("selected() -> i32")), "{changed}");
+    let changed = hover(&mut following, 6, 21);
+    assert!(changed["result"]["contents"]["value"].as_str().is_some_and(|text| text.contains("live_edit: i32")), "{changed}");
+    let unchanged = hover(&mut pinned, 5, 24);
+    assert!(unchanged["result"]["contents"]["value"].as_str().is_some_and(|text| text.contains("selected() -> str")), "{unchanged}");
+
+    std::fs::write(p.root.join(".ebe/lsp-selection.json"), b"invalid JSON").unwrap();
+    let failure = following.wait_for("window/logMessage");
+    assert!(failure["params"]["message"].as_str().unwrap().contains("keeping"), "{failure}");
+    let still_active = hover(&mut following, 5, 25);
+    assert!(still_active["result"]["contents"]["value"].as_str().is_some_and(|text| text.contains("selected() -> i32")), "{still_active}");
+
+    // A valid selection whose daemon cannot start also leaves the editor connected.
+    let other = Project::new("blocked-config");
+    let checked = Command::new(EBE).args(["check", "--target", "ios"])
+        .current_dir(&other.root).output().unwrap();
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+    let instance = std::fs::read_dir(other.root.join(".ebe/builds")).unwrap()
+        .next().unwrap().unwrap().file_name();
+    let obstacle = p.root.join(".ebe/builds").join(instance);
+    std::fs::write(&obstacle, b"cannot create daemon state here").unwrap();
+    let selected = Command::new(EBE).args(["lsp", "select", "ios"])
+        .current_dir(&p.root).output().unwrap();
+    assert!(selected.status.success(), "{}", String::from_utf8_lossy(&selected.stderr));
+    let failure = following.wait_for("window/logMessage");
+    assert!(failure["params"]["message"].as_str().unwrap().contains("cannot connect to ios"), "{failure}");
+    let unchanged = hover(&mut following, 5, 25);
+    assert!(unchanged["result"]["contents"]["value"].as_str().is_some_and(|text| text.contains("selected() -> i32")), "{unchanged}");
+    std::fs::remove_file(obstacle).unwrap();
+
+    for editor in [&mut following, &mut pinned] {
+        assert!(editor.request("shutdown", Value::Null).get("error").is_none());
+        editor.send(json!({"jsonrpc": "2.0", "method": "exit"}));
+        assert!(editor.child.wait().unwrap().success());
+    }
+}
+
 #[test]
 fn quick_fixes_come_as_code_actions() {
     let p = Project::new("fixes");
     let uri = file_uri(&p.root.join("src").join("main.ebe"));
     let mut lsp = Lsp::start(&p.root);
     let init = lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
-    assert_eq!(init["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"], json!(["quickfix"]));
+    assert_eq!(init["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"], json!(["quickfix", "source.organizeImports"]));
     assert_eq!(init["result"]["capabilities"]["executeCommandProvider"]["commands"], json!(["ebe.fetch"]));
     lsp.notify("initialized", json!({}));
     let text = "fn main() {\n    let x = 1;\n    x = 2;\n    println(\"{}\", x);\n}\n";
@@ -476,6 +650,76 @@ fn quick_fixes_come_as_code_actions() {
     let edit = &action["edit"]["changes"][uri.as_str()][0];
     assert_eq!(edit["newText"], "mut ");
     assert_eq!(edit["range"]["start"], json!({"line": 1, "character": 8}));
+}
+
+#[test]
+fn prepare_rename_type_definition_auto_import_and_organize_imports() {
+    let p = Project::new("editing-tools");
+    for (package, definition) in [
+        ("alpha", "pub struct Alpha { pub n: i32 }"),
+        ("zoo", "pub struct Zulu {}"),
+        ("tools", "pub struct Fork {}\nstruct ForkPrivate {}"),
+        ("beta", "pub struct Beta {}"),
+        ("delta", "pub struct Delta {}"),
+    ] {
+        let dir = p.root.join("src").join(package);
+        std::fs::create_dir(dir.clone()).unwrap();
+        std::fs::write(dir.join("lib.ebe"), definition).unwrap();
+    }
+    let text = concat!(
+        "use zoo::Zulu;\n",
+        "use alpha::Alpha;\n",
+        "\n",
+        "// keep with Delta\n",
+        "use delta::Delta;\n",
+        "use beta::Beta; // keep with Beta\n",
+        "fn main() {\n",
+        "    let item = Alpha { n: 1 };\n",
+        "    let fork = Fo;\n",
+        "    println(\"{}\", item.n);\n",
+        "}\n",
+        "#[cfg(arch = \"aarch64\")]\n",
+        "use zoo::Zulu as PlatformZulu;\n",
+        "use alpha::Alpha as OtherAlpha;\n",
+    );
+    let uri = file_uri(&p.root.join("src/main.ebe"));
+    let mut lsp = Lsp::start(&p.root);
+    let init = lsp.request("initialize", json!({
+        "rootUri": file_uri(&p.root), "capabilities": {"textDocument": {"rename": {"prepareSupport": true}}}
+    }));
+    assert_eq!(init["result"]["capabilities"]["renameProvider"]["prepareProvider"], true);
+    assert_eq!(init["result"]["capabilities"]["typeDefinitionProvider"], true);
+    lsp.notify("initialized", json!({}));
+    lsp.notify("textDocument/didOpen", json!({
+        "textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": text}
+    }));
+    let at = |line, character| json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+    let rename = lsp.request("textDocument/prepareRename", at(7, 9));
+    assert_eq!(rename["result"], json!({
+        "start": {"line": 7, "character": 8}, "end": {"line": 7, "character": 12}
+    }), "{rename}");
+    assert_eq!(lsp.request("textDocument/prepareRename", at(6, 1))["result"], Value::Null);
+    let target = lsp.request("textDocument/typeDefinition", at(7, 9));
+    assert_eq!(target["result"]["uri"], file_uri(&p.root.join("src/alpha/lib.ebe")), "{target}");
+    let completions = lsp.request("textDocument/completion", at(8, 17));
+    let items = completions["result"].as_array().unwrap_or_else(|| panic!("{completions}"));
+    let fork = items.iter().find(|item| item["label"] == "Fork").unwrap_or_else(|| panic!("{items:?}"));
+    assert_eq!(fork["additionalTextEdits"][0]["newText"], "use tools::Fork;\n");
+    assert!(items.iter().all(|item| item["label"] != "ForkPrivate"));
+
+    let actions = |lsp: &mut Lsp, only| lsp.request("textDocument/codeAction", json!({
+        "textDocument": {"uri": uri},
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+        "context": {"diagnostics": [], "only": [only]}
+    }));
+    assert_eq!(actions(&mut lsp, "refactor")["result"], json!([]));
+    let organize = actions(&mut lsp, "source");
+    assert_eq!(organize["result"][0]["kind"], "source.organizeImports");
+    let edits = organize["result"][0]["edit"]["changes"][&uri].as_array().unwrap_or_else(|| panic!("{organize}"));
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0]["newText"], "use alpha::Alpha;");
+    assert_eq!(edits[1]["newText"], "use zoo::Zulu;");
+    assert_eq!(edits[1]["range"]["start"]["line"], 1);
 }
 
 #[test]
@@ -584,4 +828,43 @@ fn editing_an_included_file_on_disk_refreshes_diagnostics() {
     lsp.notify("exit", Value::Null);
     drop(lsp.stdin);
     assert!(lsp.child.wait().unwrap().success());
+}
+
+#[test]
+fn examples_and_doc_examples_get_lenses_to_run_them() {
+    let p = Project::new("example-lenses");
+    std::fs::create_dir_all(p.root.join("src/geo")).unwrap();
+    std::fs::create_dir_all(p.root.join("examples")).unwrap();
+    let geo = p.root.join("src/geo/geo.ebe");
+    let geo_text = "/// Half way.\n///\n/// ```\n/// demo::geo::middle(2, 4) // => 3\n/// ```\n///\n/// ```ignore\n/// not code\n/// ```\npub fn middle(a: i32, b: i32) -> i32 { (a + b) / 2 }\n";
+    std::fs::write(&geo, geo_text).unwrap();
+    let hello = p.root.join("examples/hello.ebe");
+    let hello_text = "use demo::geo;\n\nfn main() {\n    println(\"{}\", geo::middle(1, 3));\n}\n";
+    std::fs::write(&hello, hello_text).unwrap();
+    let mut lsp = Lsp::start(&p.root);
+    lsp.request("initialize", json!({"processId": null, "rootUri": file_uri(&p.root), "capabilities": {}}));
+    lsp.notify("initialized", json!({}));
+    let mut lenses = |path: &std::path::Path, text: &str| -> Vec<(String, String, String, u64)> {
+        let uri = file_uri(path);
+        lsp.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "ebe", "version": 1, "text": text}}));
+        let lenses = lsp.request("textDocument/codeLens", json!({"textDocument": {"uri": uri}}));
+        lenses["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                (
+                    l["command"]["title"].as_str().unwrap().to_string(),
+                    l["command"]["command"].as_str().unwrap().to_string(),
+                    l["command"]["arguments"][1].as_str().unwrap().to_string(),
+                    l["range"]["start"]["line"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    // the example's `main`, as `ebe run --example` names it
+    assert_eq!(lenses(&hello, hello_text), [("$(play) Run example".into(), "ebe.runExample".into(), "hello".into(), 2)]);
+    // the doc example at its opening fence, as `ebe test --doc --exact` names it; not the
+    // `ignore` one
+    assert_eq!(lenses(&geo, geo_text), [("$(play) Run doc test".into(), "ebe.runDocTest".into(), "geo::doc_geo_line_3".into(), 2)]);
 }

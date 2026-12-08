@@ -1,0 +1,493 @@
+/// A plane: the points `p` where `normal.dot(p) + d` is zero. The normal has length 1 and
+/// points to the side whose points have a positive distance.
+#[copy]
+#[reflect]
+pub struct Plane {
+    /// The direction the plane faces, of length 1.
+    pub normal: Vec3,
+    /// The distance from the plane to the origin, along the normal, negated.
+    pub d: f32,
+}
+
+impl Plane {
+    /// The plane through `point` facing `normal`, which must have length 1.
+    pub fn from_point_normal(point: Vec3, normal: Vec3) -> Plane {
+        Plane { normal, d: -normal.dot(point) }
+    }
+
+    /// The plane through three points, facing the side from which they go counterclockwise.
+    pub fn from_points(a: Vec3, b: Vec3, c: Vec3) -> Plane {
+        Plane::from_point_normal(a, (b - a).cross(c - a).normalize())
+    }
+
+    /// How far `p` is from the plane: positive on the side the normal points to.
+    pub fn signed_distance(self, p: Vec3) -> f32 {
+        self.normal.dot(p) + self.d
+    }
+
+    /// The point of the plane nearest to `p`.
+    pub fn project_point(self, p: Vec3) -> Vec3 {
+        p - self.normal * self.signed_distance(p)
+    }
+
+    /// The plane of `normal.x * x + normal.y * y + normal.z * z + w = 0`, scaled so the normal
+    /// has length 1.
+    fn from_vec4(v: Vec4) -> Plane {
+        let n = v.xyz();
+        let inv = 1.0 / n.length();
+        Plane { normal: n * inv, d: v.w * inv }
+    }
+}
+
+/// A ray: a starting point and a direction of length 1.
+#[copy]
+#[reflect]
+pub struct Ray3 {
+    /// Where the ray starts.
+    pub origin: Vec3,
+    /// Where it goes, of length 1.
+    pub direction: Vec3,
+}
+
+impl Ray3 {
+    /// A ray from `origin` along `direction`, which is made length 1.
+    pub fn new(origin: Vec3, direction: Vec3) -> Ray3 {
+        Ray3 { origin, direction: direction.normalize() }
+    }
+
+    /// The point `t` along the ray.
+    pub fn get_point(self, t: f32) -> Vec3 {
+        self.origin + self.direction * t
+    }
+
+    /// How far along the ray it meets `plane`, if it meets it ahead of its origin.
+    pub fn intersect_plane(self, plane: Plane) -> Option<f32> {
+        let denom = plane.normal.dot(self.direction);
+        if denom.abs() < 1e-6 {
+            return None;
+        }
+        let t = -plane.signed_distance(self.origin) / denom;
+        if t >= 0.0 { Some(t) } else { None }
+    }
+
+    /// How far along the ray it enters `aabb`, 0 when it starts inside it.
+    pub fn intersect_aabb(self, aabb: Aabb3) -> Option<f32> {
+        let (o, d) = (self.origin.to_array(), self.direction.to_array());
+        let (lo, hi) = (aabb.min.to_array(), aabb.max.to_array());
+        let mut near = 0.0f32;
+        let mut far = f32::INFINITY;
+        for i in 0..3 {
+            if d[i] == 0.0 {
+                // along the slab: in it all the way, or never
+                if o[i] < lo[i] || o[i] > hi[i] {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d[i];
+                let t1 = (lo[i] - o[i]) * inv;
+                let t2 = (hi[i] - o[i]) * inv;
+                near = near.max(t1.min(t2));
+                far = far.min(t1.max(t2));
+            }
+        }
+        if near > far { None } else { Some(near) }
+    }
+
+    /// How far along the ray it enters the sphere at `center` of `radius`, 0 when it starts
+    /// inside it.
+    pub fn intersect_sphere(self, center: Vec3, radius: f32) -> Option<f32> {
+        let m = self.origin - center;
+        let b = m.dot(self.direction);
+        let c = m.length_squared() - radius * radius;
+        if c > 0.0 && b > 0.0 {
+            return None;
+        }
+        let disc = b * b - c;
+        if disc < 0.0 {
+            return None;
+        }
+        Some((-b - disc.sqrt()).max(0.0))
+    }
+}
+
+/// A box with sides along the axes, from `min` to `max`.
+#[copy]
+#[reflect]
+pub struct Aabb3 {
+    /// The corner with the smallest coordinates.
+    pub min: Vec3,
+    /// The corner with the largest coordinates.
+    pub max: Vec3,
+}
+
+impl Aabb3 {
+    /// The box between two corners, in any order.
+    pub fn new(a: Vec3, b: Vec3) -> Aabb3 {
+        Aabb3 { min: a.min(b), max: a.max(b) }
+    }
+
+    /// The box around `center` reaching `half_size` to each side.
+    pub fn from_center_half_size(center: Vec3, half_size: Vec3) -> Aabb3 {
+        Aabb3 { min: center - half_size, max: center + half_size }
+    }
+
+    /// The smallest box around the points, or `None` for no points.
+    pub fn from_points(points: [Vec3]) -> Option<Aabb3> {
+        if points.len() == 0 {
+            return None;
+        }
+        let mut b = Aabb3 { min: points[0], max: points[0] };
+        for p in points.iter() {
+            b = b.grow_to_include(*p);
+        }
+        Some(b)
+    }
+
+    /// The point in the middle.
+    pub fn center(self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// How far the box reaches from its center along each axis.
+    pub fn half_size(self) -> Vec3 {
+        (self.max - self.min) * 0.5
+    }
+
+    /// The width, height and depth.
+    pub fn size(self) -> Vec3 {
+        self.max - self.min
+    }
+
+    /// Whether `p` is in the box or on its surface.
+    pub fn contains_point(self, p: Vec3) -> bool {
+        p.x >= self.min.x && p.y >= self.min.y && p.z >= self.min.z && p.x <= self.max.x && p.y <= self.max.y && p.z <= self.max.z
+    }
+
+    /// Whether the boxes overlap or touch.
+    pub fn intersects(self, other: Aabb3) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+
+    /// The smallest box around both.
+    pub fn union(self, other: Aabb3) -> Aabb3 {
+        Aabb3 { min: self.min.min(other.min), max: self.max.max(other.max) }
+    }
+
+    /// The box made bigger to hold `p`.
+    pub fn grow_to_include(self, p: Vec3) -> Aabb3 {
+        Aabb3 { min: self.min.min(p), max: self.max.max(p) }
+    }
+
+    /// The box made `by` bigger on every side.
+    pub fn expand(self, by: f32) -> Aabb3 {
+        Aabb3 { min: self.min - by, max: self.max + by }
+    }
+
+    /// The point of the box nearest to `p`.
+    pub fn closest_point(self, p: Vec3) -> Vec3 {
+        p.clamp(self.min, self.max)
+    }
+
+    /// The eight corners of the box.
+    pub fn corners(self) -> [Vec3; 8] {
+        let (a, b) = (self.min, self.max);
+        [
+            Vec3::new(a.x, a.y, a.z),
+            Vec3::new(b.x, a.y, a.z),
+            Vec3::new(b.x, b.y, a.z),
+            Vec3::new(a.x, b.y, a.z),
+            Vec3::new(a.x, a.y, b.z),
+            Vec3::new(b.x, a.y, b.z),
+            Vec3::new(b.x, b.y, b.z),
+            Vec3::new(a.x, b.y, b.z),
+        ]
+    }
+
+    /// Whether `other` lies completely inside, partially overlaps, or is disjoint from this
+    /// box (MonoGame `ContainmentType` parity).
+    pub fn contains_aabb(self, other: Aabb3) -> Containment {
+        if !self.intersects(other) {
+            return Containment::Disjoint;
+        }
+        if other.min.x >= self.min.x
+            && other.max.x <= self.max.x
+            && other.min.y >= self.min.y
+            && other.max.y <= self.max.y
+            && other.min.z >= self.min.z
+            && other.max.z <= self.max.z
+        {
+            Containment::Contains
+        } else {
+            Containment::Intersects
+        }
+    }
+
+    /// The smallest box around this one transformed by `m`.
+    pub fn transformed(self, m: Mat4) -> Aabb3 {
+        let center = m.transform_point3(self.center());
+        let h = self.half_size();
+        let ax = m.x_axis.xyz().abs() * h.x;
+        let ay = m.y_axis.xyz().abs() * h.y;
+        let az = m.z_axis.xyz().abs() * h.z;
+        Aabb3::from_center_half_size(center, ax + ay + az)
+    }
+}
+
+/// The six planes around what a camera sees, facing inwards: what is outside one of them is
+/// out of view.
+#[copy]
+pub struct Frustum {
+    /// Left, right, bottom, top, near and far.
+    pub planes: [Plane; 6],
+}
+
+impl Frustum {
+    /// The frustum of a projection times a view matrix whose depth goes from -1 to 1, as
+    /// OpenGL's and raylib's do.
+    pub fn from_view_proj_gl(m: Mat4) -> Frustum {
+        let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
+        Frustum {
+            planes: [
+                Plane::from_vec4(r3 + r0),
+                Plane::from_vec4(r3 - r0),
+                Plane::from_vec4(r3 + r1),
+                Plane::from_vec4(r3 - r1),
+                Plane::from_vec4(r3 + r2),
+                Plane::from_vec4(r3 - r2),
+            ],
+        }
+    }
+
+    /// The frustum of a projection times a view matrix whose depth goes from 0 to 1.
+    pub fn from_view_proj(m: Mat4) -> Frustum {
+        let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
+        Frustum {
+            planes: [
+                Plane::from_vec4(r3 + r0),
+                Plane::from_vec4(r3 - r0),
+                Plane::from_vec4(r3 + r1),
+                Plane::from_vec4(r3 - r1),
+                Plane::from_vec4(r2),
+                Plane::from_vec4(r3 - r2),
+            ],
+        }
+    }
+
+    /// Whether some of the sphere at `center` of `radius` may be in view.
+    pub fn intersects_sphere(self, center: Vec3, radius: f32) -> bool {
+        for plane in self.planes.iter() {
+            if plane.signed_distance(center) < -radius {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether some of the box may be in view.
+    pub fn intersects_aabb(self, aabb: Aabb3) -> bool {
+        let center = aabb.center();
+        let h = aabb.half_size();
+        for plane in self.planes.iter() {
+            let reach = h.dot(plane.normal.abs());
+            if plane.signed_distance(center) < -reach {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `p` is in view.
+    pub fn contains_point(self, p: Vec3) -> bool {
+        self.intersects_sphere(p, 0.0)
+    }
+
+    /// Whether `aabb` is completely inside, partially overlapping, or outside the frustum
+    /// (for hierarchical BVH / octree culling where `Contains` skips child tests).
+    pub fn contains_aabb(self, aabb: Aabb3) -> Containment {
+        let center = aabb.center();
+        let h = aabb.half_size();
+        let mut all_inside = true;
+        for plane in self.planes.iter() {
+            let reach = h.dot(plane.normal.abs());
+            let d = plane.signed_distance(center);
+            if d < -reach {
+                return Containment::Disjoint;
+            }
+            if d < reach {
+                all_inside = false;
+            }
+        }
+        if all_inside { Containment::Contains } else { Containment::Intersects }
+    }
+
+    /// Whether `sphere` is completely inside, partially overlapping, or outside the frustum.
+    pub fn contains_sphere(self, sphere: BoundingSphere) -> Containment {
+        let mut all_inside = true;
+        for plane in self.planes.iter() {
+            let d = plane.signed_distance(sphere.center);
+            if d < -sphere.radius {
+                return Containment::Disjoint;
+            }
+            if d < sphere.radius {
+                all_inside = false;
+            }
+        }
+        if all_inside { Containment::Contains } else { Containment::Intersects }
+    }
+
+    /// The eight corners of the frustum (near four, then far four), found by intersecting
+    /// each triple of boundary planes.
+    pub fn corners(self) -> [Vec3; 8] {
+        // planes: 0=left, 1=right, 2=bottom, 3=top, 4=near, 5=far
+        let p = self.planes;
+        [
+            intersect_three_planes(p[4], p[0], p[3]),
+            intersect_three_planes(p[4], p[1], p[3]),
+            intersect_three_planes(p[4], p[1], p[2]),
+            intersect_three_planes(p[4], p[0], p[2]),
+            intersect_three_planes(p[5], p[0], p[3]),
+            intersect_three_planes(p[5], p[1], p[3]),
+            intersect_three_planes(p[5], p[1], p[2]),
+            intersect_three_planes(p[5], p[0], p[2]),
+        ]
+    }
+}
+
+fn intersect_three_planes(a: Plane, b: Plane, c: Plane) -> Vec3 {
+    let bc = b.normal.cross(c.normal);
+    let denom = a.normal.dot(bc);
+    if denom.abs() < 1e-8 {
+        return Vec3::ZERO;
+    }
+    let ca = c.normal.cross(a.normal);
+    let ab = a.normal.cross(b.normal);
+    (bc * (-a.d) + ca * (-b.d) + ab * (-c.d)) * (1.0 / denom)
+}
+
+/// How one bounding volume relates to another (MonoGame `ContainmentType` parity).
+#[copy]
+#[reflect]
+pub enum Containment {
+    /// No overlap.
+    Disjoint,
+    /// Completely contained inside the volume.
+    Contains,
+    /// Partially overlaps the boundary.
+    Intersects,
+}
+
+impl Eq for Containment {
+    fn eq(&self, other: &Containment) -> bool {
+        let a = match self { Containment::Disjoint => 0, Containment::Contains => 1, Containment::Intersects => 2 };
+        let b = match other { Containment::Disjoint => 0, Containment::Contains => 1, Containment::Intersects => 2 };
+        a == b
+    }
+}
+
+/// A sphere defined by its `center` and `radius` (MonoGame `BoundingSphere` parity).
+#[copy]
+#[reflect]
+pub struct BoundingSphere {
+    /// Center point.
+    pub center: Vec3,
+    /// Radius (non-negative).
+    pub radius: f32,
+}
+
+impl BoundingSphere {
+    /// A sphere at `center` with `radius`.
+    pub fn new(center: Vec3, radius: f32) -> BoundingSphere {
+        BoundingSphere { center, radius: radius.max(0.0) }
+    }
+
+    /// A bounding sphere enclosing `points`, or `None` when empty.
+    pub fn from_points(points: [Vec3]) -> Option<BoundingSphere> {
+        let aabb = Aabb3::from_points(points)?;
+        let center = aabb.center();
+        let mut max_sq = 0.0f32;
+        for p in points.iter() {
+            let d = (*p - center).length_squared();
+            if d > max_sq {
+                max_sq = d;
+            }
+        }
+        Some(BoundingSphere { center, radius: max_sq.sqrt() })
+    }
+
+    /// The smallest bounding sphere enclosing `aabb`.
+    pub fn from_aabb(aabb: Aabb3) -> BoundingSphere {
+        BoundingSphere { center: aabb.center(), radius: aabb.half_size().length() }
+    }
+
+    /// The smallest bounding sphere enclosing both `self` and `other`.
+    pub fn merge(self, other: BoundingSphere) -> BoundingSphere {
+        let diff = other.center - self.center;
+        let dist = diff.length();
+        if self.radius >= dist + other.radius {
+            return self;
+        }
+        if other.radius >= dist + self.radius {
+            return other;
+        }
+        let new_radius = (dist + self.radius + other.radius) * 0.5;
+        let shift = if dist > 1e-6 { (new_radius - self.radius) / dist } else { 0.0 };
+        BoundingSphere { center: self.center + diff * shift, radius: new_radius }
+    }
+
+    /// Whether `p` lies inside or on the sphere.
+    pub fn contains_point(self, p: Vec3) -> bool {
+        (p - self.center).length_squared() <= self.radius * self.radius
+    }
+
+    /// Whether `other` overlaps or touches this sphere.
+    pub fn intersects_sphere(self, other: BoundingSphere) -> bool {
+        let r = self.radius + other.radius;
+        (other.center - self.center).length_squared() <= r * r
+    }
+
+    /// Whether `aabb` overlaps or touches this sphere.
+    pub fn intersects_aabb(self, aabb: Aabb3) -> bool {
+        let closest = aabb.closest_point(self.center);
+        (closest - self.center).length_squared() <= self.radius * self.radius
+    }
+
+    /// Whether `other` is completely inside, overlapping, or disjoint from this sphere.
+    pub fn contains_sphere(self, other: BoundingSphere) -> Containment {
+        let dist = (other.center - self.center).length();
+        if dist > self.radius + other.radius {
+            Containment::Disjoint
+        } else if dist + other.radius <= self.radius {
+            Containment::Contains
+        } else {
+            Containment::Intersects
+        }
+    }
+
+    /// Whether `aabb` is completely inside, overlapping, or disjoint from this sphere.
+    pub fn contains_aabb(self, aabb: Aabb3) -> Containment {
+        if !self.intersects_aabb(aabb) {
+            return Containment::Disjoint;
+        }
+        let r2 = self.radius * self.radius;
+        for c in aabb.corners().iter() {
+            if (*c - self.center).length_squared() > r2 {
+                return Containment::Intersects;
+            }
+        }
+        Containment::Contains
+    }
+
+    /// Transforms the sphere by matrix `m`, scaling the radius by the largest axis length.
+    pub fn transformed(self, m: Mat4) -> BoundingSphere {
+        let sx = m.x_axis.xyz().length_squared();
+        let sy = m.y_axis.xyz().length_squared();
+        let sz = m.z_axis.xyz().length_squared();
+        let scale = sx.max(sy).max(sz).sqrt();
+        BoundingSphere { center: m.transform_point3(self.center), radius: self.radius * scale }
+    }
+}

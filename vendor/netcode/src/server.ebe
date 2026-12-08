@@ -1,0 +1,544 @@
+//! The side every client connects to. A listen-server is a [Server] and a [Client] in one
+//! program, the client on a [LoopbackNet] endpoint or the same transport as anyone else.
+
+use core::digest;
+use core::rand::Rng;
+
+/// The number a server gives a client for as long as it is connected; numbers are not used
+/// twice by one server.
+pub type ClientId = u32;
+
+/// Why a connection ended.
+#[copy]
+pub enum DisconnectReason {
+    /// Nothing was heard from the other side for the time the config allows.
+    TimedOut,
+    /// The other side said it was leaving.
+    Closed,
+    /// This side ended it.
+    Local,
+    /// The server had no room.
+    ServerFull,
+    /// The server did not answer the request to connect in time.
+    ConnectTimedOut,
+    /// The other side sent something that breaks the protocol.
+    Protocol,
+    /// The server asks for a key ([Config::with_passphrase]) the client does not have.
+    Unauthorized,
+}
+
+impl Fmt for DisconnectReason {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(match self {
+            DisconnectReason::TimedOut => "timed out",
+            DisconnectReason::Closed => "closed by the other side",
+            DisconnectReason::Local => "closed",
+            DisconnectReason::ServerFull => "the server is full",
+            DisconnectReason::ConnectTimedOut => "the server did not answer",
+            DisconnectReason::Protocol => "the other side broke the protocol",
+            DisconnectReason::Unauthorized => "the server wants another key",
+        });
+    }
+}
+
+/// What the protocol needs to agree on and how patient it is. Client and server must have
+/// the same `protocol_id`.
+#[copy]
+pub struct Config {
+    /// A number for the game and its version: datagrams with another are ignored, so two
+    /// versions of a game never talk.
+    pub protocol_id: u32,
+    /// How many clients a server takes.
+    pub max_clients: usize,
+    /// Seconds without hearing from the other side before the connection is dropped.
+    pub timeout: f64,
+    /// Seconds after which an empty packet is sent when there is nothing else, so the other
+    /// side knows the connection is alive.
+    pub keepalive: f64,
+    /// Seconds a client keeps asking to connect.
+    pub connect_timeout: f64,
+    /// The most bytes a reliable message may have.
+    pub max_message: usize,
+    /// The most bytes of the data a client sends with its request to connect.
+    pub max_connect_data: usize,
+    /// The key a client must prove it has to connect, all zeros for none: see
+    /// [Config::with_passphrase].
+    pub key: [u8; 32],
+}
+
+impl Config {
+    /// The defaults for a game with this protocol id: 16 clients, 10 s timeout, 0.1 s
+    /// keepalive, 5 s to connect, 1 MiB reliable messages.
+    pub fn new(protocol_id: u32) -> Config {
+        Config {
+            protocol_id,
+            max_clients: 16,
+            timeout: 10.0,
+            keepalive: 0.1,
+            connect_timeout: 5.0,
+            max_message: 1 << 20,
+            max_connect_data: 1024,
+            key: [0u8; 32],
+        }
+    }
+
+    /// The config, with a key made from `passphrase`: a server with one takes only clients
+    /// with the same, which prove it by answering a challenge with it (HMAC-SHA256), so the
+    /// passphrase never travels and a request seen on the network cannot be replayed. An
+    /// empty passphrase is no key. Messages are not encrypted.
+    pub fn with_passphrase(self, passphrase: str) -> Config {
+        let mut out = self;
+        out.key = if passphrase.is_empty() { [0u8; 32] } else { digest::hmac_sha256("netcode key v1".bytes(), passphrase.bytes()) };
+        out
+    }
+
+    /// Whether clients must prove they have the key.
+    pub fn is_keyed(&self) -> bool {
+        for b in self.key {
+            if b != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A protocol id made from a name such as `"snow-racing/1"`.
+    pub fn named(name: str) -> Config {
+        let mut h = 2166136261u32;
+        for b in name.bytes().iter() {
+            h = (h ^ (*b as u32)).wrapping_mul(16777619);
+        }
+        Config::new(h)
+    }
+}
+
+/// What happened on a server since [Server::events] was last called.
+pub enum ServerEvent {
+    /// A client connected, with the data it sent along (a name, a version: what the game
+    /// puts in [Client::new]).
+    Connected(ClientId, Vec<u8>),
+    /// A client is gone.
+    Disconnected(ClientId, DisconnectReason),
+    /// A client sent a message.
+    Message(ClientId, Vec<u8>),
+}
+
+/// A client asked to connect to a keyed server and was sent a challenge.
+struct Pending {
+    peer: PeerId,
+    client_salt: u64,
+    nonce: u64,
+    data: Vec<u8>,
+    time: f64,
+}
+
+/// How many challenges a server keeps unanswered at once.
+const MAX_PENDING: usize = 64;
+
+/// What a client sends to prove it has the key: the MAC of the protocol, its salt, the
+/// server's nonce and its data.
+fn proof(key: [u8; 32], protocol_id: u32, client_salt: u64, nonce: u64, data: [u8]) -> [u8; 32] {
+    let mut w = Writer::with_capacity(20 + data.len());
+    w.write_u32(protocol_id);
+    w.write_u64(client_salt);
+    w.write_u64(nonce);
+    w.write_raw(data);
+    digest::hmac_sha256(key.as_slice(), w.bytes())
+}
+
+struct Remote {
+    id: ClientId,
+    peer: PeerId,
+    client_salt: u64,
+    server_salt: u64,
+    link: Link,
+}
+
+/// Accepts clients over a transport, and sends and receives their messages. Nothing
+/// waits: call [Server::update] to take in what arrived, [Server::events] to see it,
+/// and [Server::flush] once a tick to send.
+///
+/// ```no_run
+/// # use core::time::Instant;
+/// # let start = Instant::now();
+/// # let snapshot = Writer::new();
+/// let mut server = Server::new(Box::new(UdpTransport::bind("0.0.0.0", 7777)?), Config::named("my-game/1"));
+/// loop {
+///     let now = start.elapsed().as_secs_f64();
+///     server.update(now);
+///     for event in server.events().into_iter() {
+///         // .. clients connecting, leaving and sending ..
+///     }
+///     server.broadcast(Delivery::Unreliable, snapshot.bytes())?;
+///     server.flush(now);
+/// }
+/// ```
+pub struct Server {
+    transport: Box<dyn Transport>,
+    config: Config,
+    remotes: Vec<Remote>,
+    events: Vec<ServerEvent>,
+    next_id: ClientId,
+    rng: Rng,
+    pending: Vec<Pending>,
+}
+
+const CONNECT_REQUEST_SIZE: usize = 300;
+
+impl Server {
+    /// A server on `transport`.
+    pub fn new(transport: Box<dyn Transport>, config: Config) -> Server {
+        Server { transport, config, remotes: Vec::new(), events: Vec::new(), next_id: 1, rng: Rng::from_time(), pending: Vec::new() }
+    }
+
+    /// The config it runs with.
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    /// The most bytes an unreliable message may have: what fits one datagram.
+    pub fn max_unreliable(&self) -> usize {
+        unreliable_room(self.transport.max_datagram())
+    }
+
+    /// The transport, for what only it knows (its port).
+    pub fn transport(&mut self) -> &mut Box<dyn Transport> {
+        &mut self.transport
+    }
+
+    /// The clients connected now.
+    pub fn clients(&self) -> Vec<ClientId> {
+        let mut out = Vec::new();
+        for r in self.remotes.iter() {
+            out.push(r.id);
+        }
+        out
+    }
+
+    /// Whether the client is connected.
+    pub fn is_connected(&self, client: ClientId) -> bool {
+        self.index_of(client).is_some()
+    }
+
+    /// Seconds since anything was heard from a client: a client silent for long has most
+    /// likely crashed, and one coming back may replace it.
+    pub fn silent_for(&self, client: ClientId, now: f64) -> Option<f64> {
+        match self.index_of(client) {
+            Some(i) => Some(now - self.remotes[i].link.last_received),
+            None => None,
+        }
+    }
+
+    /// How the connection to a client is doing.
+    pub fn stats(&self, client: ClientId) -> Option<Stats> {
+        match self.index_of(client) {
+            Some(i) => Some(self.remotes[i].link.stats()),
+            None => None,
+        }
+    }
+
+    /// Where a client is, for people to read.
+    pub fn describe(&self, client: ClientId) -> String {
+        match self.index_of(client) {
+            Some(i) => self.transport.describe(self.remotes[i].peer),
+            None => format("client {}", client),
+        }
+    }
+
+    fn index_of(&self, client: ClientId) -> Option<usize> {
+        for i in 0..self.remotes.len() {
+            if self.remotes[i].id == client {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn index_of_peer(&self, peer: PeerId) -> Option<usize> {
+        for i in 0..self.remotes.len() {
+            if self.remotes[i].peer == peer {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Take in every datagram that has arrived, and drop clients that timed out. `now` is
+    /// the time in seconds on any clock that only goes forward.
+    pub fn update(&mut self, now: f64) {
+        loop {
+            let d = match self.transport.recv(now) {
+                Some(d) => d,
+                None => break,
+            };
+            self.datagram(d.from, d.bytes.as_slice(), now);
+        }
+        let patience = self.config.connect_timeout;
+        self.pending.retain(|p| now - p.time <= patience);
+        let mut i = 0;
+        while i < self.remotes.len() {
+            if now - self.remotes[i].link.last_received > self.config.timeout {
+                let gone = self.remotes.remove(i);
+                self.events.push(ServerEvent::Disconnected(gone.id, DisconnectReason::TimedOut));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn datagram(&mut self, peer: PeerId, bytes: [u8], now: f64) {
+        let mut r = Reader::new(bytes);
+        let protocol = match r.read_u32() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        if protocol != self.config.protocol_id {
+            return;
+        }
+        match r.read_u8() {
+            Ok(KIND_CONNECT_REQUEST) => self.connect_request(peer, &mut r, bytes.len(), now),
+            Ok(KIND_RESPONSE) => self.response(peer, &mut r, bytes.len(), now),
+            Ok(KIND_PAYLOAD) => {
+                let i = match self.index_of_peer(peer) {
+                    Some(i) => i,
+                    None => return,
+                };
+                match r.read_u64() {
+                    Ok(session) if session == self.remotes[i].link.session => {}
+                    _ => return,
+                }
+                let id = self.remotes[i].id;
+                let ok = self.remotes[i].link.receive(&mut r, bytes.len(), now).is_ok();
+                for m in core::replace(&mut self.remotes[i].link.delivered, Vec::new()).into_iter() {
+                    self.events.push(ServerEvent::Message(id, m));
+                }
+                if !ok {
+                    self.drop_remote(i, DisconnectReason::Protocol, now);
+                }
+            }
+            Ok(KIND_DISCONNECT) => {
+                let i = match self.index_of_peer(peer) {
+                    Some(i) => i,
+                    None => return,
+                };
+                if let Ok(session) = r.read_u64() {
+                    if session == self.remotes[i].link.session {
+                        let gone = self.remotes.remove(i);
+                        self.events.push(ServerEvent::Disconnected(gone.id, DisconnectReason::Closed));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn connect_request(&mut self, peer: PeerId, r: &mut Reader, size: usize, now: f64) {
+        // a request is padded so that answering it never sends more than was received
+        if size < CONNECT_REQUEST_SIZE {
+            return;
+        }
+        let client_salt = match r.read_u64() {
+            Ok(salt) => salt,
+            Err(_) => return,
+        };
+        let data = match r.read_bytes(self.config.max_connect_data) {
+            Ok(data) => data,
+            Err(_) => return,
+        };
+        if let Some(i) = self.index_of_peer(peer) {
+            if self.remotes[i].client_salt == client_salt {
+                // the answer was lost: say it again
+                let server_salt = self.remotes[i].server_salt;
+                self.send_accept(peer, client_salt, server_salt, now);
+                return;
+            }
+            // the same address with a new salt: the client started again (on a keyed
+            // server, once it proves the key)
+            if !self.config.is_keyed() {
+                let gone = self.remotes.remove(i);
+                self.events.push(ServerEvent::Disconnected(gone.id, DisconnectReason::Closed));
+            }
+        }
+        if self.remotes.len() >= self.config.max_clients {
+            self.deny(peer, client_salt, DENIED_FULL, now);
+            return;
+        }
+        if self.config.is_keyed() {
+            // prove the key first: a challenge, kept until answered
+            let mut nonce = 0u64;
+            for p in self.pending.iter() {
+                if p.peer == peer && p.client_salt == client_salt {
+                    nonce = p.nonce;
+                }
+            }
+            if nonce == 0 {
+                self.pending.retain(|p| p.peer != peer);
+                if self.pending.len() >= MAX_PENDING {
+                    self.pending.remove(0);
+                }
+                nonce = self.rng.next_u64() | 1;
+                self.pending.push(Pending { peer, client_salt, nonce, data: data.to_vec(), time: now });
+            }
+            let mut w = Writer::new();
+            w.write_u32(self.config.protocol_id);
+            w.write_u8(KIND_CHALLENGE);
+            w.write_u64(client_salt);
+            w.write_u64(nonce);
+            self.transport.send(peer, w.bytes(), now);
+            return;
+        }
+        self.admit(peer, client_salt, data, now);
+    }
+
+    fn deny(&mut self, peer: PeerId, client_salt: u64, reason: u8, now: f64) {
+        let mut w = Writer::new();
+        w.write_u32(self.config.protocol_id);
+        w.write_u8(KIND_CONNECT_DENIED);
+        w.write_u64(client_salt);
+        w.write_u8(reason);
+        self.transport.send(peer, w.bytes(), now);
+    }
+
+    /// A client answered a challenge.
+    fn response(&mut self, peer: PeerId, r: &mut Reader, size: usize, now: f64) {
+        if size < CONNECT_REQUEST_SIZE {
+            return;
+        }
+        let client_salt = match r.read_u64() {
+            Ok(salt) => salt,
+            Err(_) => return,
+        };
+        let nonce = match r.read_u64() {
+            Ok(n) => n,
+            Err(_) => return,
+        };
+        let mac = match r.read_raw(32) {
+            Ok(m) => m.to_vec(),
+            Err(_) => return,
+        };
+        if let Some(i) = self.index_of_peer(peer) {
+            if self.remotes[i].client_salt == client_salt {
+                // the answer was lost: say it again
+                let server_salt = self.remotes[i].server_salt;
+                self.send_accept(peer, client_salt, server_salt, now);
+                return;
+            }
+        }
+        let mut at: Option<usize> = None;
+        for i in 0..self.pending.len() {
+            if self.pending[i].peer == peer && self.pending[i].client_salt == client_salt && self.pending[i].nonce == nonce {
+                at = Some(i);
+            }
+        }
+        let i = match at {
+            Some(i) => i,
+            None => return,
+        };
+        let expected = proof(self.config.key, self.config.protocol_id, client_salt, nonce, self.pending[i].data.as_slice());
+        if !digest::equal_in_constant_time(expected.as_slice(), mac.as_slice()) {
+            self.pending.remove(i);
+            self.deny(peer, client_salt, DENIED_KEY, now);
+            return;
+        }
+        let p = self.pending.remove(i);
+        if let Some(old) = self.index_of_peer(peer) {
+            // the client started again
+            let gone = self.remotes.remove(old);
+            self.events.push(ServerEvent::Disconnected(gone.id, DisconnectReason::Closed));
+        }
+        if self.remotes.len() >= self.config.max_clients {
+            self.deny(peer, client_salt, DENIED_FULL, now);
+            return;
+        }
+        self.admit(peer, client_salt, p.data.as_slice(), now);
+    }
+
+    fn admit(&mut self, peer: PeerId, client_salt: u64, data: [u8], now: f64) {
+        let server_salt = self.rng.next_u64() | 1;
+        let id = self.next_id;
+        self.next_id += 1;
+        let link = Link::new(client_salt ^ server_salt, self.transport.max_datagram(), self.config.max_message, now);
+        self.remotes.push(Remote { id, peer, client_salt, server_salt, link });
+        self.events.push(ServerEvent::Connected(id, data.to_vec()));
+        self.send_accept(peer, client_salt, server_salt, now);
+    }
+
+    fn send_accept(&mut self, peer: PeerId, client_salt: u64, server_salt: u64, now: f64) {
+        let mut w = Writer::new();
+        w.write_u32(self.config.protocol_id);
+        w.write_u8(KIND_CONNECT_ACCEPT);
+        w.write_u64(client_salt);
+        w.write_u64(server_salt);
+        self.transport.send(peer, w.bytes(), now);
+    }
+
+    /// What happened since the last call, oldest first.
+    pub fn events(&mut self) -> Vec<ServerEvent> {
+        core::replace(&mut self.events, Vec::new())
+    }
+
+    /// Queue a message for a client; it goes with the next [Server::flush].
+    pub fn send(&mut self, client: ClientId, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
+        match self.index_of(client) {
+            Some(i) => self.remotes[i].link.queue(delivery, bytes),
+            None => Err(SendError::NotConnected),
+        }
+    }
+
+    /// Queue a message for every client.
+    pub fn broadcast(&mut self, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
+        for i in 0..self.remotes.len() {
+            self.remotes[i].link.queue(delivery, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Queue a message for every client but one.
+    pub fn broadcast_except(&mut self, except: ClientId, delivery: Delivery, bytes: [u8]) -> Result<(), SendError> {
+        for i in 0..self.remotes.len() {
+            if self.remotes[i].id != except {
+                self.remotes[i].link.queue(delivery, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Send what is queued, messages due again, and acknowledgements.
+    pub fn flush(&mut self, now: f64) {
+        for i in 0..self.remotes.len() {
+            let packets = self.remotes[i].link.build(now, self.config.protocol_id, self.config.keepalive);
+            let peer = self.remotes[i].peer;
+            for p in packets.iter() {
+                self.transport.send(peer, p.as_slice(), now);
+            }
+        }
+    }
+
+    /// End a client's connection: it is told, and [ServerEvent::Disconnected] follows with
+    /// [DisconnectReason::Local].
+    pub fn disconnect(&mut self, client: ClientId, now: f64) {
+        if let Some(i) = self.index_of(client) {
+            self.drop_remote(i, DisconnectReason::Local, now);
+        }
+    }
+
+    fn drop_remote(&mut self, i: usize, reason: DisconnectReason, now: f64) {
+        let gone = self.remotes.remove(i);
+        let mut w = Writer::new();
+        w.write_u32(self.config.protocol_id);
+        w.write_u8(KIND_DISCONNECT);
+        w.write_u64(gone.link.session);
+        // three times, as it is not sent again
+        for _ in 0..3 {
+            self.transport.send(gone.peer, w.bytes(), now);
+        }
+        self.events.push(ServerEvent::Disconnected(gone.id, reason));
+    }
+
+    /// Tell every client the server is going.
+    pub fn shutdown(&mut self, now: f64) {
+        while !self.remotes.is_empty() {
+            self.drop_remote(0, DisconnectReason::Local, now);
+        }
+    }
+}

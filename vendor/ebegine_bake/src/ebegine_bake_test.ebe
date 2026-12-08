@@ -1,0 +1,131 @@
+use core::fs;
+use gltf;
+use ebegine::assets::{BakeManifest, Source, is_ktx2};
+use gfx_core::{Color, Image};
+
+#[test]
+fn bakes_png_to_ktx2_and_skips_unchanged() {
+    let scratch = fs::TempDir::new("ebegine-bake-").unwrap();
+    let root = scratch.path().as_str();
+    fs::create_dir_all(format("{}/raw", root).as_str()).unwrap();
+    let img = Image::filled(8, 8, Color::rgba(120, 180, 240, 255));
+    img.save_png(format("{}/raw/brick.png", root).as_str()).unwrap();
+
+    let toml = "
+out_dir = \"out\"
+[[rules]]
+glob = \"raw/*.png\"
+strip_prefix = \"raw\"
+kind = \"ktx2_color\"
+output_ext = \"ktx2\"
+quality = \"fastest\"
+deflate = false
+";
+    let manifest = BakeManifest::from_toml(toml).unwrap();
+    let first = bake(root, &manifest).unwrap();
+    assert_eq(first.baked, 1);
+    assert_eq(first.skipped, 0);
+
+    let out_bytes = fs::read(format("{}/out/brick.ktx2", root).as_str()).unwrap();
+    assert(is_ktx2(out_bytes.as_slice()));
+
+    let second = bake(root, &manifest).unwrap();
+    assert_eq(second.baked, 0);
+    assert_eq(second.skipped, 1);
+}
+
+#[test]
+fn target_rules_select_the_processor_and_pak_entries() {
+    let dir = fs::TempDir::new("ebegine-target-bake-").unwrap();
+    let root = dir.path().as_str();
+    let obj = "o Panel\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    fs::write_str(format("{}/panel.obj", root).as_str(), obj).unwrap();
+    let manifest = BakeManifest::from_toml("
+out_dir = \"out\"
+pak = \"content.pak\"
+[[rules]]
+glob = \"*.obj\"
+targets = [\"desktop\"]
+kind = \"fbx_to_glb\"
+output_ext = \"glb\"
+[[rules]]
+glob = \"*.obj\"
+").unwrap();
+    let desktop = bake_for_target(root, &manifest, "desktop").unwrap();
+    assert_eq((desktop.baked, desktop.packed), (1, 1));
+    assert_eq(bake_for_target(root, &manifest, "desktop").unwrap().skipped, 1);
+    let pak = format("{}/content.pak", root);
+    let mut source = Source::new();
+    source.add_pak(pak.as_str()).unwrap();
+    let doc = source.gltf("panel.glb").unwrap();
+    assert_eq(doc.meshes[0].primitives[0].indices.len(), 3);
+    assert(source.bytes("panel.obj").is_err());
+
+    let web = bake_for_target(root, &manifest, "web").unwrap();
+    assert_eq((web.baked, web.packed), (1, 1));
+    let mut source = Source::new();
+    source.add_pak(pak.as_str()).unwrap();
+    assert(source.bytes("panel.glb").is_err());
+    assert_eq(source.text("panel.obj").unwrap().as_str(), obj);
+    assert_eq(bake_for_target(root, &manifest, "desktop").unwrap().packed, 1);
+}
+
+#[test]
+fn glb_optimization_preserves_metadata_and_the_oriented_triangles() {
+    let mut binary = Vec::new();
+    let positions = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0,
+                    2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0, 3.0, 1.0, 0.0];
+    for p in positions.iter() {
+        binary.extend_from_slice(p.to_bits().to_le_bytes().as_slice());
+    }
+    let indices = [0u32, 1, 2, 4, 5, 6, 1, 3, 2, 5, 7, 6];
+    for i in indices.iter() {
+        binary.extend_from_slice(i.to_le_bytes().as_slice());
+    }
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"extras\":{\"label\":\"Example\"},
+      \"buffers\":[{\"byteLength\":144}],
+      \"bufferViews\":[{\"buffer\":0,\"byteLength\":96},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48}],
+      \"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},
+                     {\"bufferView\":1,\"componentType\":5125,\"count\":12,\"type\":\"SCALAR\"}],
+      \"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+    let original = gltf::glb_of(json, binary.as_slice());
+    let baked = optimize_glb(original.as_slice()).unwrap();
+    let (baked_json, baked_binary) = gltf::glb_parts(baked.as_slice()).unwrap();
+    assert_eq(baked_json.as_str(), json);
+    assert_eq(baked_binary.as_slice()[0..96], binary.as_slice()[0..96]);
+    assert(baked_binary.as_slice()[96..144] != binary.as_slice()[96..144]);
+    let doc = gltf::Document::from_glb(baked.as_slice()).unwrap();
+    let prim = &doc.meshes[0].primitives[0];
+    assert_eq(prim.indices.len(), indices.len());
+    for i in 0..4 {
+        let start = i * 3;
+        let mut count = 0;
+        for j in 0..4 {
+            let at = j * 3;
+            if prim.indices.as_slice()[at..at + 3] == indices.as_slice()[start..start + 3] {
+                count += 1;
+            }
+        }
+        assert_eq(count, 1);
+    }
+}
+
+#[test]
+fn fbx_rule_keeps_skin_and_animation() {
+    let dir = fs::TempDir::new("ebegine-fbx-bake-").unwrap();
+    let root = dir.path().as_str();
+    fs::write(format("{}/bend.fbx", root).as_str(), include_bytes("../../ufbx/testdata/bend.fbx")).unwrap();
+    let manifest = BakeManifest::from_toml("
+out_dir = \"out\"
+[[rules]]
+glob = \"*.fbx\"
+kind = \"fbx_to_glb\"
+output_ext = \"glb\"
+").unwrap();
+    assert_eq(bake(root, &manifest).unwrap().baked, 1);
+    let bytes = fs::read(format("{}/out/bend.glb", root).as_str()).unwrap();
+    let doc = gltf::Document::from_glb(bytes.as_slice()).unwrap();
+    assert_eq(doc.skins.len(), 1);
+    assert(!doc.animations.is_empty());
+    assert(!doc.animations[0].channels.is_empty());
+}

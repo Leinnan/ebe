@@ -1,0 +1,663 @@
+use wgpu::sys;
+
+/// A compiled WGSL program: the stages of pipelines are its functions. Made by
+/// [Device::create_shader_module].
+pub struct ShaderModule {
+    raw: *sys::WGPUShaderModuleImpl,
+}
+
+impl Drop for ShaderModule {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuShaderModuleRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for ShaderModule {
+    fn clone(&self) -> ShaderModule {
+        unchecked {
+            sys::wgpuShaderModuleAddRef(self.raw);
+        }
+        ShaderModule { raw: self.raw }
+    }
+}
+
+impl ShaderModule {
+    /// The shader module of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUShaderModuleImpl {
+        self.raw
+    }
+}
+
+/// A value for a WGSL `override` constant of a stage.
+#[copy]
+pub struct ConstantEntry {
+    /// The constant's name, or its `@id` as digits.
+    pub key: str,
+    /// Its value; a `bool` is 0 or 1.
+    pub value: f64,
+}
+
+/// One input of a vertex shader and where its values lie in a vertex.
+#[copy]
+pub struct VertexAttribute {
+    /// What the values are in the buffer: `Float32x3`, `Unorm8x4`.
+    pub format: VertexFormat,
+    /// Where the value is in one vertex, in bytes.
+    pub offset: u64,
+    /// The input's number in the shader: `@location(n)`.
+    pub shader_location: u32,
+}
+
+impl VertexAttribute {
+    /// An attribute of its three parts.
+    pub fn new(shader_location: u32, format: VertexFormat, offset: u64) -> VertexAttribute {
+        VertexAttribute { format, offset, shader_location }
+    }
+}
+
+/// How the vertices lie in one vertex buffer.
+#[copy]
+pub struct VertexBufferLayout {
+    /// How many bytes from one vertex to the next.
+    pub array_stride: u64,
+    /// Whether the buffer steps for each vertex or for each instance.
+    pub step_mode: VertexStepMode,
+    /// The inputs read from this buffer.
+    pub attributes: [VertexAttribute],
+}
+
+impl VertexBufferLayout {
+    /// A buffer that steps for each vertex.
+    pub fn new(array_stride: u64, attributes: [VertexAttribute]) -> VertexBufferLayout {
+        VertexBufferLayout { array_stride, step_mode: VertexStepMode::Vertex, attributes }
+    }
+
+    /// A buffer that steps for each instance.
+    pub fn instanced(array_stride: u64, attributes: [VertexAttribute]) -> VertexBufferLayout {
+        VertexBufferLayout { array_stride, step_mode: VertexStepMode::Instance, attributes }
+    }
+}
+
+/// The vertex stage of a render pipeline.
+pub struct VertexState {
+    /// The module the stage's function is in.
+    pub module: &ShaderModule,
+    /// The function's name. Empty takes the module's only `@vertex` function.
+    pub entry_point: str,
+    /// Values for the stage's `override` constants.
+    pub constants: [ConstantEntry],
+    /// The vertex buffers the pipeline reads: slot 0 first.
+    pub buffers: [VertexBufferLayout],
+}
+
+/// How a colour a fragment shader writes mixes with one already in the target:
+/// `operation(source * src_factor, target * dst_factor)`.
+#[copy]
+pub struct BlendComponent {
+    /// How the two products are combined: added, subtracted, the smaller, the larger.
+    pub operation: BlendOperation,
+    /// What the shader's value is multiplied by.
+    pub src_factor: BlendFactor,
+    /// What the target's value is multiplied by.
+    pub dst_factor: BlendFactor,
+}
+
+impl BlendComponent {
+    /// The source takes the target's place.
+    pub fn replace() -> BlendComponent {
+        BlendComponent { operation: BlendOperation::Add, src_factor: BlendFactor::One, dst_factor: BlendFactor::Zero }
+    }
+
+    /// The source covers the target by the source's alpha.
+    pub fn over() -> BlendComponent {
+        BlendComponent { operation: BlendOperation::Add, src_factor: BlendFactor::SrcAlpha, dst_factor: BlendFactor::OneMinusSrcAlpha }
+    }
+
+    fn to_sys(self) -> sys::WGPUBlendComponent {
+        sys::WGPUBlendComponent { operation: self.operation as i32, srcFactor: self.src_factor as i32, dstFactor: self.dst_factor as i32 }
+    }
+}
+
+/// How the colour and the alpha a fragment shader writes mix with the target's.
+#[copy]
+pub struct BlendState {
+    /// The mixing of red, green and blue.
+    pub color: BlendComponent,
+    /// The mixing of alpha.
+    pub alpha: BlendComponent,
+}
+
+impl BlendState {
+    /// No mixing: what is written replaces what was there.
+    pub fn replace() -> BlendState {
+        BlendState { color: BlendComponent::replace(), alpha: BlendComponent::replace() }
+    }
+
+    /// Ordinary transparency for colours not multiplied by their alpha.
+    pub fn alpha_blending() -> BlendState {
+        BlendState {
+            color: BlendComponent::over(),
+            alpha: BlendComponent { operation: BlendOperation::Add, src_factor: BlendFactor::One, dst_factor: BlendFactor::OneMinusSrcAlpha },
+        }
+    }
+
+    /// Transparency for colours already multiplied by their alpha.
+    pub fn premultiplied_alpha_blending() -> BlendState {
+        let over = BlendComponent { operation: BlendOperation::Add, src_factor: BlendFactor::One, dst_factor: BlendFactor::OneMinusSrcAlpha };
+        BlendState { color: over, alpha: over }
+    }
+
+    /// Light added to what is there, by the source's alpha.
+    pub fn additive() -> BlendState {
+        BlendState {
+            color: BlendComponent { operation: BlendOperation::Add, src_factor: BlendFactor::SrcAlpha, dst_factor: BlendFactor::One },
+            alpha: BlendComponent { operation: BlendOperation::Add, src_factor: BlendFactor::Zero, dst_factor: BlendFactor::One },
+        }
+    }
+
+    fn to_sys(self) -> sys::WGPUBlendState {
+        sys::WGPUBlendState { color: self.color.to_sys(), alpha: self.alpha.to_sys() }
+    }
+}
+
+/// One colour target of a render pipeline: `@location(n)` of the fragment shader's output.
+#[copy]
+pub struct ColorTargetState {
+    /// The format of the views the pipeline will draw to. `Undefined` leaves a hole: the
+    /// shader writes nothing there.
+    pub format: TextureFormat,
+    /// How what is written mixes with what is there; `None` replaces it.
+    pub blend: Option<BlendState>,
+    /// Which of red, green, blue and alpha are written: a sum of
+    /// `wgpu::COLOR_WRITE_MASK_..`.
+    pub write_mask: u64,
+}
+
+impl ColorTargetState {
+    /// A target that is replaced, all four channels.
+    pub fn new(format: TextureFormat) -> ColorTargetState {
+        ColorTargetState { format, blend: None, write_mask: COLOR_WRITE_MASK_ALL }
+    }
+
+    /// A target that is blended, all four channels.
+    pub fn blended(format: TextureFormat, blend: BlendState) -> ColorTargetState {
+        ColorTargetState { format, blend: Some(blend), write_mask: COLOR_WRITE_MASK_ALL }
+    }
+}
+
+/// The fragment stage of a render pipeline.
+pub struct FragmentState {
+    /// The module the stage's function is in.
+    pub module: &ShaderModule,
+    /// The function's name. Empty takes the module's only `@fragment` function.
+    pub entry_point: str,
+    /// Values for the stage's `override` constants.
+    pub constants: [ConstantEntry],
+    /// The colour targets the pipeline draws to.
+    pub targets: [ColorTargetState],
+}
+
+/// How vertices become triangles, lines or points, and which triangles are dropped.
+#[copy]
+pub struct PrimitiveState {
+    /// What the vertices make.
+    pub topology: PrimitiveTopology,
+    /// For a strip drawn with indices: their format, where the largest index starts a new
+    /// strip. `Undefined` otherwise.
+    pub strip_index_format: IndexFormat,
+    /// Which winding is a triangle's front.
+    pub front_face: FrontFace,
+    /// Which side is not drawn.
+    pub cull_mode: CullMode,
+    /// Do not clip at the near and far planes. Needs the `DepthClipControl` feature.
+    pub unclipped_depth: bool,
+    /// How triangles are rasterised (solid, wireframe, points). Needs `PolygonModeLine` or
+    /// `PolygonModePoint` on desktop when not `PolygonMode::Fill`.
+    pub polygon_mode: PolygonMode,
+}
+
+impl PrimitiveState {
+    /// A list of triangles, counter-clockwise fronts, both sides drawn.
+    pub fn new() -> PrimitiveState {
+        PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            strip_index_format: IndexFormat::Undefined,
+            front_face: FrontFace::CCW,
+            cull_mode: CullMode::None,
+            unclipped_depth: false,
+            polygon_mode: PolygonMode::Fill,
+        }
+    }
+}
+
+/// What a pipeline does with the stencil value on one side of a triangle.
+#[copy]
+pub struct StencilFaceState {
+    /// How the reference compares to the stored value for the test to pass.
+    pub compare: CompareFunction,
+    /// What becomes of the stored value when the stencil test fails.
+    pub fail_op: StencilOperation,
+    /// What becomes of it when the stencil test passes and the depth test fails.
+    pub depth_fail_op: StencilOperation,
+    /// What becomes of it when both pass.
+    pub pass_op: StencilOperation,
+}
+
+impl StencilFaceState {
+    /// Always passes and keeps the value: no stencil.
+    pub fn new() -> StencilFaceState {
+        StencilFaceState { compare: CompareFunction::Always, fail_op: StencilOperation::Keep, depth_fail_op: StencilOperation::Keep, pass_op: StencilOperation::Keep }
+    }
+
+    fn to_sys(self) -> sys::WGPUStencilFaceState {
+        sys::WGPUStencilFaceState { compare: self.compare as i32, failOp: self.fail_op as i32, depthFailOp: self.depth_fail_op as i32, passOp: self.pass_op as i32 }
+    }
+}
+
+/// How a render pipeline tests and writes depth and stencil.
+#[copy]
+pub struct DepthStencilState {
+    /// The format of the depth-stencil view the pipeline will draw with.
+    pub format: TextureFormat,
+    /// Whether a fragment that passes writes its depth.
+    pub depth_write_enabled: bool,
+    /// How a fragment's depth compares to the stored one for it to pass.
+    pub depth_compare: CompareFunction,
+    /// The stencil of front-facing triangles.
+    pub stencil_front: StencilFaceState,
+    /// The stencil of back-facing triangles.
+    pub stencil_back: StencilFaceState,
+    /// The bits of the stencil value that are compared.
+    pub stencil_read_mask: u32,
+    /// The bits of the stencil value that are written.
+    pub stencil_write_mask: u32,
+    /// A constant added to each fragment's depth, in steps of the format: for shadow maps.
+    pub depth_bias: i32,
+    /// More bias for triangles seen at a slant.
+    pub depth_bias_slope_scale: f32,
+    /// The most bias a fragment gets, 0 for no bound.
+    pub depth_bias_clamp: f32,
+}
+
+impl DepthStencilState {
+    /// Depth tested with `compare` and written, no stencil, no bias.
+    pub fn new(format: TextureFormat, depth_compare: CompareFunction) -> DepthStencilState {
+        DepthStencilState {
+            format,
+            depth_write_enabled: true,
+            depth_compare,
+            stencil_front: StencilFaceState::new(),
+            stencil_back: StencilFaceState::new(),
+            stencil_read_mask: u32::MAX,
+            stencil_write_mask: u32::MAX,
+            depth_bias: 0,
+            depth_bias_slope_scale: 0.0,
+            depth_bias_clamp: 0.0,
+        }
+    }
+}
+
+/// How a render pipeline multisamples.
+#[copy]
+pub struct MultisampleState {
+    /// The samples of each texel of the targets: 1 or 4.
+    pub count: u32,
+    /// Which of the samples are written, a bit each.
+    pub mask: u32,
+    /// Let the fragment's alpha choose how many samples it covers.
+    pub alpha_to_coverage_enabled: bool,
+}
+
+impl MultisampleState {
+    /// One sample: no multisampling.
+    pub fn new() -> MultisampleState {
+        MultisampleState { count: 1, mask: u32::MAX, alpha_to_coverage_enabled: false }
+    }
+
+    /// This many samples, all written.
+    pub fn samples(count: u32) -> MultisampleState {
+        MultisampleState { count, mask: u32::MAX, alpha_to_coverage_enabled: false }
+    }
+}
+
+/// What [Device::create_render_pipeline] is to make.
+pub struct RenderPipelineDescriptor {
+    /// A name for the pipeline in the library's messages.
+    pub label: str,
+    /// The pipeline's bind group layouts; `None` has them worked out from the shaders, to
+    /// be had from [RenderPipeline::get_bind_group_layout].
+    pub layout: Option<&PipelineLayout>,
+    /// The vertex stage and the vertex buffers.
+    pub vertex: VertexState,
+    /// What is assembled from the vertices.
+    pub primitive: PrimitiveState,
+    /// The depth and stencil tests; `None` for a pass without a depth-stencil attachment.
+    pub depth_stencil: Option<DepthStencilState>,
+    /// The multisampling of the targets.
+    pub multisample: MultisampleState,
+    /// The fragment stage and the colour targets; `None` writes depth only.
+    pub fragment: Option<FragmentState>,
+}
+
+/// The values of constants as the C library reads them.
+fn constants_of(constants: [ConstantEntry]) -> Vec<sys::WGPUConstantEntry> {
+    let mut raws = Vec::with_capacity(constants.len());
+    for constant in constants.iter() {
+        raws.push(sys::WGPUConstantEntry { key: view(constant.key), value: constant.value, ..sys::WGPUConstantEntry::init() });
+    }
+    raws
+}
+
+/// A stage's function name: none lets the library take the module's only one.
+fn entry_point(name: str) -> sys::WGPUStringView {
+    if name.is_empty() {
+        sys::WGPUStringView { data: null::<u8>(), length: STRLEN }
+    } else {
+        view(name)
+    }
+}
+
+/// How a draw runs: its shaders, what the vertices are, how the result is tested and mixed
+/// into the targets. Made by [Device::create_render_pipeline].
+pub struct RenderPipeline {
+    raw: *sys::WGPURenderPipelineImpl,
+}
+
+impl Drop for RenderPipeline {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuRenderPipelineRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for RenderPipeline {
+    fn clone(&self) -> RenderPipeline {
+        unchecked {
+            sys::wgpuRenderPipelineAddRef(self.raw);
+        }
+        RenderPipeline { raw: self.raw }
+    }
+}
+
+impl RenderPipeline {
+    /// The layout of one of the pipeline's bind groups, to make a group for it.
+    pub fn get_bind_group_layout(&self, group: u32) -> BindGroupLayout {
+        BindGroupLayout { raw: unchecked { sys::wgpuRenderPipelineGetBindGroupLayout(self.raw, group) } }
+    }
+
+    /// The render pipeline of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPURenderPipelineImpl {
+        self.raw
+    }
+}
+
+/// What [Device::create_compute_pipeline] is to make.
+pub struct ComputePipelineDescriptor {
+    /// A name for the pipeline in the library's messages.
+    pub label: str,
+    /// The pipeline's bind group layouts; `None` has them worked out from the shader.
+    pub layout: Option<&PipelineLayout>,
+    /// The module the stage's function is in.
+    pub module: &ShaderModule,
+    /// The function's name. Empty takes the module's only `@compute` function.
+    pub entry_point: str,
+    /// Values for the stage's `override` constants.
+    pub constants: [ConstantEntry],
+}
+
+/// How a dispatch runs: its compute shader and bind group layouts. Made by
+/// [Device::create_compute_pipeline].
+pub struct ComputePipeline {
+    raw: *sys::WGPUComputePipelineImpl,
+}
+
+impl Drop for ComputePipeline {
+    fn drop(&mut self) {
+        unchecked {
+            sys::wgpuComputePipelineRelease(self.raw);
+        }
+    }
+}
+
+impl Clone for ComputePipeline {
+    fn clone(&self) -> ComputePipeline {
+        unchecked {
+            sys::wgpuComputePipelineAddRef(self.raw);
+        }
+        ComputePipeline { raw: self.raw }
+    }
+}
+
+impl ComputePipeline {
+    /// The layout of one of the pipeline's bind groups, to make a group for it.
+    pub fn get_bind_group_layout(&self, group: u32) -> BindGroupLayout {
+        BindGroupLayout { raw: unchecked { sys::wgpuComputePipelineGetBindGroupLayout(self.raw, group) } }
+    }
+
+    /// The compute pipeline of the C library, for [wgpu::sys]. It stays this holder's.
+    pub fn raw(&self) -> *sys::WGPUComputePipelineImpl {
+        self.raw
+    }
+}
+
+impl Device {
+    /// Compiles WGSL. A mistake in the text is an [Error::Validation] with the compiler's
+    /// message: the line, the column and what is wrong there.
+    pub fn create_shader_module(&self, label: str, wgsl: str) -> Result<ShaderModule, Error> {
+        self.push_error_scope(ErrorFilter::Validation);
+        let module = self.create_shader_module_unchecked(label, wgsl);
+        self.checked()?;
+        Ok(module)
+    }
+
+    /// Compiles WGSL without asking whether it compiled, so without waiting: a mistake in
+    /// the text goes to the device's handler of uncaptured errors, and pipelines made of
+    /// the module draw nothing. Several modules can be made under one error scope of the
+    /// caller's this way, and asked about once.
+    pub fn create_shader_module_unchecked(&self, label: str, wgsl: str) -> ShaderModule {
+        let source = sys::WGPUShaderSourceWGSL {
+            chain: sys::WGPUChainedStruct { next: null::<sys::WGPUChainedStruct>(), sType: SType::ShaderSourceWGSL as i32 },
+            code: view(wgsl),
+        };
+        let raw = sys::WGPUShaderModuleDescriptor {
+            nextInChain: &source as *sys::WGPUShaderSourceWGSL as *sys::WGPUChainedStruct,
+            label: view(label),
+        };
+        ShaderModule { raw: unchecked { sys::wgpuDeviceCreateShaderModule(self.raw, &raw as *sys::WGPUShaderModuleDescriptor) } }
+    }
+
+    /// Makes a render pipeline. What does not fit (a shader's inputs and the vertex
+    /// buffers, its outputs and the targets, its bindings and the layout) is an
+    /// [Error::Validation] that says so. In a browser the answer is waited for by letting
+    /// the page's events run, which ends the frame being drawn: between getting a
+    /// surface's texture and presenting it, use
+    /// [create_render_pipeline_unchecked](Device::create_render_pipeline_unchecked).
+    pub fn create_render_pipeline(&self, descriptor: &RenderPipelineDescriptor) -> Result<RenderPipeline, Error> {
+        self.push_error_scope(ErrorFilter::Validation);
+        let pipeline = self.create_render_pipeline_unchecked(descriptor);
+        self.checked()?;
+        Ok(pipeline)
+    }
+
+    /// Makes a render pipeline without asking whether it fits, so without waiting: what
+    /// does not fit goes to the device's handler of uncaptured errors, and the pipeline
+    /// draws nothing.
+    pub fn create_render_pipeline_unchecked(&self, descriptor: &RenderPipelineDescriptor) -> RenderPipeline {
+        // every list the C structs point to is kept here until the call returns
+        let vertex_constants = constants_of(descriptor.vertex.constants);
+        let mut attributes: Vec<Vec<sys::WGPUVertexAttribute>> = Vec::with_capacity(descriptor.vertex.buffers.len());
+        for buffer in descriptor.vertex.buffers.iter() {
+            let mut list = Vec::with_capacity(buffer.attributes.len());
+            for attribute in buffer.attributes.iter() {
+                list.push(sys::WGPUVertexAttribute {
+                    format: attribute.format as i32,
+                    offset: attribute.offset,
+                    shaderLocation: attribute.shader_location,
+                    ..sys::WGPUVertexAttribute::init()
+                });
+            }
+            attributes.push(list);
+        }
+        let mut buffers = Vec::with_capacity(descriptor.vertex.buffers.len());
+        let mut at = 0usize;
+        for buffer in descriptor.vertex.buffers.iter() {
+            buffers.push(sys::WGPUVertexBufferLayout {
+                stepMode: buffer.step_mode as i32,
+                arrayStride: buffer.array_stride,
+                attributeCount: attributes[at].len(),
+                attributes: attributes[at].as_ptr(),
+                ..sys::WGPUVertexBufferLayout::init()
+            });
+            at += 1;
+        }
+        let depth_stencil = match descriptor.depth_stencil {
+            Some(state) => sys::WGPUDepthStencilState {
+                format: state.format as i32,
+                depthWriteEnabled: if state.depth_write_enabled { OptionalBool::True as i32 } else { OptionalBool::False as i32 },
+                depthCompare: state.depth_compare as i32,
+                stencilFront: state.stencil_front.to_sys(),
+                stencilBack: state.stencil_back.to_sys(),
+                stencilReadMask: state.stencil_read_mask,
+                stencilWriteMask: state.stencil_write_mask,
+                depthBias: state.depth_bias,
+                depthBiasSlopeScale: state.depth_bias_slope_scale,
+                depthBiasClamp: state.depth_bias_clamp,
+                ..sys::WGPUDepthStencilState::init()
+            },
+            None => sys::WGPUDepthStencilState::init(),
+        };
+        let mut fragment_constants: Vec<sys::WGPUConstantEntry> = Vec::new();
+        let mut blends: Vec<sys::WGPUBlendState> = Vec::new();
+        let mut targets: Vec<sys::WGPUColorTargetState> = Vec::new();
+        let mut fragment = sys::WGPUFragmentState::init();
+        match &descriptor.fragment {
+            Some(stage) => {
+                fragment_constants = constants_of(stage.constants);
+                // the blend states are all in place before a target points to one
+                for target in stage.targets.iter() {
+                    blends.push(match target.blend {
+                        Some(blend) => blend.to_sys(),
+                        None => BlendState::replace().to_sys(),
+                    });
+                }
+                let mut i = 0usize;
+                for target in stage.targets.iter() {
+                    targets.push(sys::WGPUColorTargetState {
+                        format: target.format as i32,
+                        blend: if target.blend.is_some() { unchecked { blends.as_ptr().add(i) } } else { null::<sys::WGPUBlendState>() },
+                        writeMask: target.write_mask,
+                        ..sys::WGPUColorTargetState::init()
+                    });
+                    i += 1;
+                }
+                fragment = sys::WGPUFragmentState {
+                    module: stage.module.raw,
+                    entryPoint: entry_point(stage.entry_point),
+                    constantCount: fragment_constants.len(),
+                    constants: fragment_constants.as_ptr(),
+                    targetCount: targets.len(),
+                    targets: targets.as_ptr(),
+                    ..sys::WGPUFragmentState::init()
+                };
+            }
+            None => {}
+        }
+        let primitive_extras = primitive_extras_of(descriptor.primitive.polygon_mode);
+        let primitive_next = primitive_extras_ptr(&primitive_extras, descriptor.primitive.polygon_mode);
+        let raw = sys::WGPURenderPipelineDescriptor {
+            label: view(descriptor.label),
+            layout: match descriptor.layout {
+                Some(layout) => layout.raw,
+                None => null::<sys::WGPUPipelineLayoutImpl>(),
+            },
+            vertex: sys::WGPUVertexState {
+                module: descriptor.vertex.module.raw,
+                entryPoint: entry_point(descriptor.vertex.entry_point),
+                constantCount: vertex_constants.len(),
+                constants: vertex_constants.as_ptr(),
+                bufferCount: buffers.len(),
+                buffers: buffers.as_ptr(),
+                ..sys::WGPUVertexState::init()
+            },
+            primitive: sys::WGPUPrimitiveState {
+                nextInChain: primitive_next,
+                topology: descriptor.primitive.topology as i32,
+                stripIndexFormat: descriptor.primitive.strip_index_format as i32,
+                frontFace: descriptor.primitive.front_face as i32,
+                cullMode: descriptor.primitive.cull_mode as i32,
+                unclippedDepth: flag(descriptor.primitive.unclipped_depth),
+            },
+            depthStencil: if descriptor.depth_stencil.is_some() { &depth_stencil as *sys::WGPUDepthStencilState } else { null::<sys::WGPUDepthStencilState>() },
+            multisample: sys::WGPUMultisampleState {
+                count: descriptor.multisample.count,
+                mask: descriptor.multisample.mask,
+                alphaToCoverageEnabled: flag(descriptor.multisample.alpha_to_coverage_enabled),
+                ..sys::WGPUMultisampleState::init()
+            },
+            fragment: if descriptor.fragment.is_some() { &fragment as *sys::WGPUFragmentState } else { null::<sys::WGPUFragmentState>() },
+            ..sys::WGPURenderPipelineDescriptor::init()
+        };
+        RenderPipeline { raw: unchecked { sys::wgpuDeviceCreateRenderPipeline(self.raw, &raw as *sys::WGPURenderPipelineDescriptor) } }
+    }
+
+    /// Makes a compute pipeline. What does not fit is an [Error::Validation] that says so.
+    pub fn create_compute_pipeline(&self, descriptor: &ComputePipelineDescriptor) -> Result<ComputePipeline, Error> {
+        self.push_error_scope(ErrorFilter::Validation);
+        let pipeline = self.create_compute_pipeline_unchecked(descriptor);
+        self.checked()?;
+        Ok(pipeline)
+    }
+
+    /// Makes a compute pipeline without asking whether it fits, so without waiting: what
+    /// does not fit goes to the device's handler of uncaptured errors, and the pipeline
+    /// computes nothing.
+    pub fn create_compute_pipeline_unchecked(&self, descriptor: &ComputePipelineDescriptor) -> ComputePipeline {
+        let constants = constants_of(descriptor.constants);
+        let raw = sys::WGPUComputePipelineDescriptor {
+            label: view(descriptor.label),
+            layout: match descriptor.layout {
+                Some(layout) => layout.raw,
+                None => null::<sys::WGPUPipelineLayoutImpl>(),
+            },
+            compute: sys::WGPUComputeState {
+                module: descriptor.module.raw,
+                entryPoint: entry_point(descriptor.entry_point),
+                constantCount: constants.len(),
+                constants: constants.as_ptr(),
+                ..sys::WGPUComputeState::init()
+            },
+            ..sys::WGPUComputePipelineDescriptor::init()
+        };
+        ComputePipeline { raw: unchecked { sys::wgpuDeviceCreateComputePipeline(self.raw, &raw as *sys::WGPUComputePipelineDescriptor) } }
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn primitive_extras_of(mode: PolygonMode) -> sys::WGPUPrimitiveStateExtras {
+    sys::WGPUPrimitiveStateExtras {
+        chain: sys::WGPUChainedStruct { next: null::<sys::WGPUChainedStruct>(), sType: NativeSType::PrimitiveStateExtras as i32 },
+        polygonMode: mode as i32,
+        conservative: 0,
+    }
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn primitive_extras_ptr(extras: &sys::WGPUPrimitiveStateExtras, mode: PolygonMode) -> *sys::WGPUChainedStruct {
+    match mode {
+        PolygonMode::Fill => null::<sys::WGPUChainedStruct>(),
+        _ => extras as *sys::WGPUPrimitiveStateExtras as *sys::WGPUChainedStruct,
+    }
+}
+
+#[cfg(arch = "wasm32")]
+fn primitive_extras_of(_mode: PolygonMode) -> u32 {
+    0
+}
+
+#[cfg(arch = "wasm32")]
+fn primitive_extras_ptr(_extras: &u32, _mode: PolygonMode) -> *sys::WGPUChainedStruct {
+    null::<sys::WGPUChainedStruct>()
+}

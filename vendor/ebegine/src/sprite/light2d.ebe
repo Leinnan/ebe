@@ -1,0 +1,490 @@
+//! 2D dynamic lighting, spot cones, and 2D shadow occluders (Godot `PointLight2D` /
+//! `LightOccluder2D` parity) running in a single portable WGSL pass (`Tier::Baseline`
+//! compatible), composited over a [Scene2d] color target.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Sampler, SamplerDesc, Texture, TextureDesc, TextureView};
+use gfx_core::Rect;
+
+/// Maximum lights evaluated per 2D lightmap pass (fits comfortably within Baseline 16 KB UBO).
+pub const MAX_LIGHTS_2D: usize = 32;
+/// Maximum shadow-casting line segments evaluated per 2D lightmap pass.
+pub const MAX_OCCLUDER_SEGMENTS_2D: usize = 128;
+
+const LIGHT2D_WGSL: str = "
+struct Light2dGpu {
+    // xy: world position, z: radius, w: intensity
+    pos_rad_int: vec4f,
+    // rgb: linear color, a: falloff exponent
+    color_falloff: vec4f,
+    // xy: spot direction (normalized), z: inner_cos, w: outer_cos (<= -1 for omnidirectional)
+    spot: vec4f,
+    // x: cast_shadows (0 or 1), y: height (for normal-map shading), z/w: unused
+    flags: vec4f,
+}
+
+struct Light2dUniform {
+    // xy: view center, z: world_per_pixel, w: y_down (1 or 0)
+    view_a: vec4f,
+    // xy: target size (px), z: cos(rot), w: sin(rot)
+    view_b: vec4f,
+    // rgb: ambient linear light, a: shadow softness (world units)
+    ambient_soft: vec4f,
+    // x: light_count, y: segment_count, z/w: unused
+    counts: vec4u,
+    lights: array<Light2dGpu, 32>,
+    // xy: segment start, zw: segment end
+    segments: array<vec4f, 128>,
+}
+
+@group(0) @binding(0) var<uniform> u: Light2dUniform;
+
+struct VsOut {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    var out: VsOut;
+    out.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = vec2f(p.x, 1.0 - p.y);
+    return out;
+}
+
+fn cross2(a: vec2f, b: vec2f) -> f32 {
+    return a.x * b.y - a.y * b.x;
+}
+
+// Returns true if segment (p0 -> p1) intersects occluder segment (a -> b) strictly before p1.
+fn ray_blocked(p0: vec2f, p1: vec2f, a: vec2f, b: vec2f) -> bool {
+    let r = p1 - p0;
+    let s = b - a;
+    let denom = cross2(r, s);
+    if abs(denom) < 1e-6 {
+        return false;
+    }
+    let qp = a - p0;
+    let t = cross2(qp, s) / denom;
+    let v = cross2(qp, r) / denom;
+    return t > 0.002 && t < 0.998 && v >= 0.0 && v <= 1.0;
+}
+
+fn pixel_to_world(uv: vec2f) -> vec2f {
+    let screen = uv * u.view_b.xy;
+    let s = u.view_a.z;
+    let rx = (screen.x - u.view_b.x * 0.5) * s;
+    let below = (screen.y - u.view_b.y * 0.5) * s;
+    let ry = select(-below, below, u.view_a.w > 0.5);
+    let c = u.view_b.z;
+    let sn = u.view_b.w;
+    return vec2f(u.view_a.x + c * rx - sn * ry, u.view_a.y + sn * rx + c * ry);
+}
+
+@fragment fn fs(in: VsOut) -> @location(0) vec4f {
+    let world = pixel_to_world(in.uv);
+    var total = u.ambient_soft.rgb;
+    let n_lights = min(u.counts.x, 32u);
+    let n_segs = min(u.counts.y, 128u);
+
+    for (var i: u32 = 0u; i < n_lights; i = i + 1u) {
+        let l = u.lights[i];
+        let lpos = l.pos_rad_int.xy;
+        let radius = max(l.pos_rad_int.z, 0.001);
+        let intensity = l.pos_rad_int.w;
+        let dvec = world - lpos;
+        let dist = length(dvec);
+        if dist >= radius {
+            continue;
+        }
+        var atten = pow(clamp(1.0 - dist / radius, 0.0, 1.0), max(l.color_falloff.w, 0.1));
+        if l.spot.w > -1.0 && dist > 0.0001 {
+            let dir = dvec / dist;
+            let cos_a = dot(dir, l.spot.xy);
+            atten = atten * smoothstep(l.spot.w, l.spot.z, cos_a);
+        }
+        if atten <= 0.0001 {
+            continue;
+        }
+        var vis = 1.0;
+        if l.flags.x > 0.5 && n_segs > 0u {
+            for (var s: u32 = 0u; s < n_segs; s = s + 1u) {
+                let seg = u.segments[s];
+                if ray_blocked(lpos, world, seg.xy, seg.zw) {
+                    vis = 0.0;
+                    break;
+                }
+            }
+        }
+        total = total + l.color_falloff.rgb * (intensity * atten * vis);
+    }
+    return vec4f(total, 1.0);
+}
+";
+
+const COMPOSITE2D_WGSL: str = "
+@group(0) @binding(0) var scene_tex: texture_2d<f32>;
+@group(0) @binding(1) var scene_smp: sampler;
+@group(0) @binding(2) var light_tex: texture_2d<f32>;
+@group(0) @binding(3) var light_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VsOut {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    var out: VsOut;
+    out.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = vec2f(p.x, 1.0 - p.y);
+    return out;
+}
+
+@fragment fn fs(in: VsOut) -> @location(0) vec4f {
+    let albedo = textureSample(scene_tex, scene_smp, in.uv);
+    let light = textureSample(light_tex, light_smp, in.uv);
+    return vec4f(albedo.rgb * light.rgb, albedo.a);
+}
+";
+
+/// Global settings for [LightRenderer2d].
+#[copy]
+#[reflect]
+pub struct Light2dSettings {
+    /// Ambient light floor in linear RGB (`Vec4::new(0.1, 0.1, 0.15, 1.0)` for night).
+    pub ambient: Vec4,
+    /// Lightmap resolution scale relative to the scene target (`0.25..1.0`, default `1.0`).
+    pub scale: f32,
+    /// Softness hint in world units (default `0.0`).
+    pub softness: f32,
+}
+
+impl Light2dSettings {
+    /// Dim twilight ambient at full lightmap resolution.
+    pub fn new() -> Light2dSettings {
+        Light2dSettings { ambient: Vec4::new(0.15, 0.15, 0.2, 1.0), scale: 1.0, softness: 0.0 }
+    }
+
+    /// Sets linear ambient RGB.
+    pub fn with_ambient(self, ambient: Vec4) -> Light2dSettings {
+        Light2dSettings { ambient, ..self }
+    }
+
+    /// Sets lightmap scale factor (`0.25..1.0`).
+    pub fn with_scale(self, scale: f32) -> Light2dSettings {
+        Light2dSettings { scale: scale.clamp(0.25, 1.0), ..self }
+    }
+}
+
+/// A 2D point or spot light for [LightRenderer2d].
+#[copy]
+#[reflect]
+pub struct PointLight2d {
+    /// Position in 2D world units.
+    pub position: Vec2,
+    /// Maximum reach radius in world units.
+    pub radius: f32,
+    /// Linear RGB light color.
+    pub color: Vec4,
+    /// Brightness multiplier.
+    pub intensity: f32,
+    /// Falloff exponent (`1.0` linear, `2.0` smooth quadratic).
+    pub falloff: f32,
+    /// Normalized cone direction (for spotlights).
+    pub direction: Vec2,
+    /// Cosine of inner spot angle (`-2.0` for omnidirectional point light).
+    pub inner_cos: f32,
+    /// Cosine of outer spot angle (`-2.0` for omnidirectional point light).
+    pub outer_cos: f32,
+    /// Whether this light is occluded by [Occluder2d] geometry.
+    pub cast_shadows: bool,
+    /// Virtual Z height above the 2D plane.
+    pub height: f32,
+}
+
+impl PointLight2d {
+    /// Omnidirectional 2D point light.
+    pub fn point(position: Vec2, radius: f32, color: Vec4, intensity: f32) -> PointLight2d {
+        PointLight2d {
+            position,
+            radius,
+            color,
+            intensity,
+            falloff: 2.0,
+            direction: Vec2::new(1.0, 0.0),
+            inner_cos: -2.0,
+            outer_cos: -2.0,
+            cast_shadows: false,
+            height: 24.0,
+        }
+    }
+
+    /// Directional 2D spotlight cone (`inner_rad` and `outer_rad` are half-angles in radians).
+    pub fn spot(position: Vec2, direction: Vec2, radius: f32, inner_rad: f32, outer_rad: f32, color: Vec4, intensity: f32) -> PointLight2d {
+        let len = direction.length();
+        let dir = if len > 0.0001 { direction * (1.0 / len) } else { Vec2::new(1.0, 0.0) };
+        PointLight2d {
+            position,
+            radius,
+            color,
+            intensity,
+            falloff: 2.0,
+            direction: dir,
+            inner_cos: inner_rad.cos(),
+            outer_cos: outer_rad.cos(),
+            cast_shadows: false,
+            height: 24.0,
+        }
+    }
+
+    /// Enables or disables 2D shadow occlusion for this light.
+    pub fn with_shadows(self, cast_shadows: bool) -> PointLight2d {
+        PointLight2d { cast_shadows, ..self }
+    }
+
+    /// Sets the distance falloff exponent.
+    pub fn with_falloff(self, falloff: f32) -> PointLight2d {
+        PointLight2d { falloff, ..self }
+    }
+}
+
+/// A 2D shadow-casting polyline or closed polygon.
+pub struct Occluder2d {
+    /// World-space vertices.
+    pub points: Vec<Vec2>,
+    /// When true, connects the last vertex back to the first.
+    pub closed: bool,
+}
+
+impl Occluder2d {
+    /// Closed axis-aligned box occluder (e.g. from [TileMap::solid_rects]).
+    pub fn rect(r: Rect) -> Occluder2d {
+        let mut pts: Vec<Vec2> = Vec::with_capacity(4);
+        pts.push(Vec2::new(r.x, r.y));
+        pts.push(Vec2::new(r.x + r.width, r.y));
+        pts.push(Vec2::new(r.x + r.width, r.y + r.height));
+        pts.push(Vec2::new(r.x, r.y + r.height));
+        Occluder2d { points: pts, closed: true }
+    }
+
+    /// Closed polygon occluder from `vertices`.
+    pub fn polygon(vertices: [Vec2]) -> Occluder2d {
+        let mut pts: Vec<Vec2> = Vec::with_capacity(vertices.len());
+        for p in vertices.iter() {
+            pts.push(*p);
+        }
+        Occluder2d { points: pts, closed: true }
+    }
+
+    /// Single shadow-casting wall segment from `a` to `b`.
+    pub fn segment(a: Vec2, b: Vec2) -> Occluder2d {
+        let mut pts: Vec<Vec2> = Vec::with_capacity(2);
+        pts.push(a);
+        pts.push(b);
+        Occluder2d { points: pts, closed: false }
+    }
+}
+
+/// Renders a 2D lightmap with shadow occluders and composites it over a 2D scene target.
+pub struct LightRenderer2d {
+    lightmap_format: Format,
+    output_format: Format,
+    light_layout: BindLayout,
+    light_pipeline: Pipeline,
+    light_uniform: Buffer,
+    light_group: BindGroup,
+    comp_layout: BindLayout,
+    comp_pipeline: Pipeline,
+    sampler: Sampler,
+    lightmap: Option<Texture>,
+    lm_w: u32,
+    lm_h: u32,
+}
+
+// Uniform byte size: 4 vec4 headers (64 B) + 32 lights * 64 B (2048 B) + 128 segments * 16 B (2048 B) = 4160 B
+const UNIFORM_FLOATS: usize = 16 + 32 * 16 + 128 * 4;
+
+impl LightRenderer2d {
+    /// Creates a 2D light renderer targeting `output_format` (e.g. `app.format()`).
+    pub fn new(gpu: &Gpu, output_format: Format) -> Result<LightRenderer2d, gpu::Error> {
+        let lightmap_format = Format::Rgba16Float;
+        let light_shader = gpu.shader("light2d", LIGHT2D_WGSL)?;
+        let light_layout = gpu.bind_layout("light2d", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+        let light_pipeline = gpu.pipeline(&PipelineDesc {
+            label: "light2d",
+            ..PipelineDesc::new(&light_shader, [&light_layout].as_slice(), [].as_slice(), [ColorTarget::new(lightmap_format)].as_slice())
+        })?;
+        let light_uniform = gpu.buffer("light2d uniform", BufferKind::Uniform, (UNIFORM_FLOATS * 4) as u64);
+        let light_group = gpu.bind_group("light2d", &light_layout, [Bind::uniform(0, &light_uniform)].as_slice());
+
+        let comp_shader = gpu.shader("light2d composite", COMPOSITE2D_WGSL)?;
+        let comp_layout = gpu.bind_layout(
+            "light2d composite",
+            [LayoutEntry::texture(0, 1), LayoutEntry::texture(2, 3)].as_slice(),
+        );
+        let comp_pipeline = gpu.pipeline(&PipelineDesc {
+            label: "light2d composite",
+            ..PipelineDesc::new(
+                &comp_shader,
+                [&comp_layout].as_slice(),
+                [].as_slice(),
+                [ColorTarget::new(output_format)].as_slice(),
+            )
+        })?;
+        let sampler = gpu.sampler(&SamplerDesc::linear());
+
+        Ok(LightRenderer2d {
+            lightmap_format,
+            output_format,
+            light_layout,
+            light_pipeline,
+            light_uniform,
+            light_group,
+            comp_layout,
+            comp_pipeline,
+            sampler,
+            lightmap: None,
+            lm_w: 0,
+            lm_h: 0,
+        })
+    }
+
+    /// Renders the 2D lightmap for `view`, `lights`, and `occluders` into an internal texture.
+    pub fn render_lightmap(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &Encoder,
+        width: u32,
+        height: u32,
+        view: View2d,
+        settings: &Light2dSettings,
+        lights: [PointLight2d],
+        occluders: [Occluder2d],
+    ) {
+        let scale = settings.scale.clamp(0.25, 1.0);
+        let lw = ((width as f32 * scale).round() as u32).max(1);
+        let lh = ((height as f32 * scale).round() as u32).max(1);
+        if self.lightmap.is_none() || self.lm_w != lw || self.lm_h != lh {
+            self.lightmap = Some(gpu.texture(&TextureDesc { label: "lightmap2d", ..TextureDesc::target(lw, lh, self.lightmap_format) }));
+            self.lm_w = lw;
+            self.lm_h = lh;
+        }
+
+        // Pack segments from occluders
+        let mut segs: Vec<Vec4> = Vec::new();
+        for occ in occluders.iter() {
+            let n = occ.points.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..(n - 1) {
+                if segs.len() >= MAX_OCCLUDER_SEGMENTS_2D {
+                    break;
+                }
+                let a = occ.points[i];
+                let b = occ.points[i + 1];
+                segs.push(Vec4::new(a.x, a.y, b.x, b.y));
+            }
+            if occ.closed && n >= 3 && segs.len() < MAX_OCCLUDER_SEGMENTS_2D {
+                let a = occ.points[n - 1];
+                let b = occ.points[0];
+                segs.push(Vec4::new(a.x, a.y, b.x, b.y));
+            }
+        }
+
+        let n_lights = lights.len().min(MAX_LIGHTS_2D);
+        let n_segs = segs.len().min(MAX_OCCLUDER_SEGMENTS_2D);
+
+        let mut words: Vec<u32> = Vec::with_capacity(UNIFORM_FLOATS);
+        for _ in 0..UNIFORM_FLOATS {
+            words.push(0);
+        }
+        let s = view.world_per_pixel(lh);
+        let (sn, cs) = (view.rotation.sin(), view.rotation.cos());
+        // view_a
+        words[0] = view.center.x.to_bits();
+        words[1] = view.center.y.to_bits();
+        words[2] = s.to_bits();
+        words[3] = (if view.y_down { 1.0f32 } else { 0.0f32 }).to_bits();
+        // view_b
+        words[4] = (lw as f32).to_bits();
+        words[5] = (lh as f32).to_bits();
+        words[6] = cs.to_bits();
+        words[7] = sn.to_bits();
+        // ambient_soft
+        words[8] = settings.ambient.x.to_bits();
+        words[9] = settings.ambient.y.to_bits();
+        words[10] = settings.ambient.z.to_bits();
+        words[11] = settings.softness.to_bits();
+        // counts (u32)
+        words[12] = n_lights as u32;
+        words[13] = n_segs as u32;
+
+        let mut base = 16usize;
+        for i in 0..n_lights {
+            let l = lights[i];
+            words[base + 0] = l.position.x.to_bits();
+            words[base + 1] = l.position.y.to_bits();
+            words[base + 2] = l.radius.to_bits();
+            words[base + 3] = l.intensity.to_bits();
+            words[base + 4] = l.color.x.to_bits();
+            words[base + 5] = l.color.y.to_bits();
+            words[base + 6] = l.color.z.to_bits();
+            words[base + 7] = l.falloff.to_bits();
+            words[base + 8] = l.direction.x.to_bits();
+            words[base + 9] = l.direction.y.to_bits();
+            words[base + 10] = l.inner_cos.to_bits();
+            words[base + 11] = l.outer_cos.to_bits();
+            words[base + 12] = (if l.cast_shadows { 1.0f32 } else { 0.0f32 }).to_bits();
+            words[base + 13] = l.height.to_bits();
+            base += 16;
+        }
+
+        let seg_base = 16 + MAX_LIGHTS_2D * 16;
+        for i in 0..n_segs {
+            let v = segs[i];
+            words[seg_base + i * 4 + 0] = v.x.to_bits();
+            words[seg_base + i * 4 + 1] = v.y.to_bits();
+            words[seg_base + i * 4 + 2] = v.z.to_bits();
+            words[seg_base + i * 4 + 3] = v.w.to_bits();
+        }
+
+        gpu.write_buffer(&self.light_uniform, 0, gpu::bytes_of(words.as_slice()));
+        if let Some(lm) = &self.lightmap {
+            let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(lm.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+            pass.pipeline(&self.light_pipeline);
+            pass.bind(0, &self.light_group);
+            pass.draw(3, 1);
+            pass.end();
+        }
+    }
+
+    /// Borrows the last rendered lightmap texture view, if [LightRenderer2d::render_lightmap]
+    /// has been called.
+    pub fn lightmap_view(&self) -> Option<&TextureView> {
+        match &self.lightmap {
+            Some(t) => Some(t.view()),
+            None => None,
+        }
+    }
+
+    /// Composites `scene_color * lightmap` into `destination`.
+    pub fn composite(&self, gpu: &Gpu, encoder: &Encoder, scene_color: &TextureView, destination: &TextureView) {
+        let lm_view = match &self.lightmap {
+            Some(t) => t.view(),
+            None => return,
+        };
+        let group = gpu.bind_group(
+            "light2d comp",
+            &self.comp_layout,
+            [Bind::texture(0, scene_color, 1, &self.sampler), Bind::texture(2, lm_view, 3, &self.sampler)].as_slice(),
+        );
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(destination, Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.pipeline(&self.comp_pipeline);
+        pass.bind(0, &group);
+        pass.draw(3, 1);
+        pass.end();
+    }
+}

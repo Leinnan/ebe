@@ -1,0 +1,302 @@
+//! KTX2 textures: the container is read here, and the Basis Universal data in it (ETC1S
+//! or UASTC, glTF's `KHR_texture_basisu`) is transcoded to whichever block format the GPU
+//! reads, from one file for every GPU.
+//!
+//! ```ebe
+//! # let bytes: Vec<u8> = include_bytes("../testdata/quarters_etc1s.ktx2").to_vec();
+//! let file = Ktx2::parse(bytes.as_slice())?;
+//! let (width, height) = file.level_size(0);
+//! if file.is_basis() {
+//!     let blocks = file.transcode(0, 0, 0, Target::Bc7)?;   // or Astc4x4, Etc2Rgba, Rgba32
+//! } else {
+//!     let texels = file.image(0, 0, 0)?;                   // as stored, in `vk_format`
+//! }
+//! ```
+//!
+//! - **Basis data** (`vk_format` 0) is transcoded image by image: one level of one layer of
+//!   one face at a time, to a [Target]. Every target reads every file; colours that are sRGB
+//!   stay sRGB ([Ktx2::srgb]), and [Ktx2::has_alpha] says whether there is alpha to keep.
+//! - **Other data** is given as stored ([Ktx2::image]), Zstandard-supercompressed or not;
+//!   [Ktx2::vk_format] is its Vulkan format number (37 for RGBA8, 145 for BC7, and so on).
+//!
+//! Not read: ZLIB supercompression, and key/value data. [basisu::sys] is the C API under it.
+
+use basisu::sys;
+use zstd;
+
+/// What Basis data is transcoded to: the block formats of the GPUs, and plain texels.
+#[copy]
+pub enum Target {
+    /// BC7 in blocks of 4 by 4 and 16 bytes, colour and alpha (desktops).
+    Bc7,
+    /// BC3, alpha in a BC4 block before a BC1 one, 16 bytes.
+    Bc3,
+    /// BC1, opaque, 8 bytes a block.
+    Bc1,
+    /// BC4, red only, 8 bytes a block.
+    Bc4,
+    /// BC5, two channels, 16 bytes a block.
+    Bc5,
+    /// ASTC in blocks of 4 by 4, 16 bytes (phones, Apple GPUs).
+    Astc4x4,
+    /// ETC2 with alpha, 16 bytes a block (phones, GLES).
+    Etc2Rgba,
+    /// Four bytes a texel, rows from the top.
+    Rgba32,
+}
+
+impl Target {
+    // the transcoder's number for it
+    fn number(self) -> u32 {
+        match self {
+            Target::Bc7 => sys::FORMAT_BC7_RGBA,
+            Target::Bc3 => sys::FORMAT_BC3_RGBA,
+            Target::Bc1 => sys::FORMAT_BC1_RGB,
+            Target::Bc4 => sys::FORMAT_BC4_R,
+            Target::Bc5 => sys::FORMAT_BC5_RG,
+            Target::Astc4x4 => sys::FORMAT_ASTC_4X4_RGBA,
+            Target::Etc2Rgba => sys::FORMAT_ETC2_RGBA,
+            Target::Rgba32 => sys::FORMAT_RGBA32,
+        }
+    }
+
+    /// The bytes of one of its blocks; for [Target::Rgba32], of a texel.
+    pub fn block_bytes(self) -> u32 {
+        match self {
+            Target::Bc1 => 8,
+            Target::Bc4 => 8,
+            Target::Rgba32 => 4,
+            _ => 16,
+        }
+    }
+
+    /// Whether it is stored in blocks of 4 by 4.
+    pub fn is_blocks(self) -> bool {
+        match self {
+            Target::Rgba32 => false,
+            _ => true,
+        }
+    }
+}
+
+/// Where a level's images are in the file: its offset, its length there, and its length
+/// once decompressed.
+#[copy]
+struct Level {
+    offset: u64,
+    length: u64,
+    uncompressed: u64,
+}
+
+/// The data format descriptor's colour models of Basis data.
+pub const MODEL_ETC1S: u32 = 163;
+/// UASTC.
+pub const MODEL_UASTC: u32 = 166;
+
+/// No supercompression.
+pub const SUPERCOMPRESSION_NONE: u32 = 0;
+/// BasisLZ, of ETC1S data.
+pub const SUPERCOMPRESSION_BASISLZ: u32 = 1;
+/// Zstandard.
+pub const SUPERCOMPRESSION_ZSTD: u32 = 2;
+
+/// A KTX2 file, read: its sizes, its format and where its images are.
+pub struct Ktx2 {
+    /// The width of its first level in texels.
+    pub width: u32,
+    /// The height of its first level.
+    pub height: u32,
+    /// Its depth, 1 for a texture that is not 3D.
+    pub depth: u32,
+    /// How many layers: 1 for a texture that is not an array.
+    pub layers: u32,
+    /// 6 for a cube, else 1.
+    pub faces: u32,
+    /// How many levels the file has, the first the biggest; at least 1.
+    pub levels: u32,
+    /// The Vulkan format of its texels; 0 for Basis data.
+    pub vk_format: u32,
+    /// How its levels are compressed: one of the `SUPERCOMPRESSION_*`.
+    pub supercompression: u32,
+    /// The colour model of its data format descriptor: [MODEL_ETC1S], [MODEL_UASTC], or
+    /// another (1 for plain texels, 128 and up for block formats).
+    pub model: u32,
+    /// Whether its colours are sRGB.
+    pub srgb: bool,
+    bytes: Vec<u8>,
+    index: Vec<Level>,
+    transcoder: *sys::Ktx2_t,
+    alpha: bool,
+}
+
+// the twelve bytes a KTX2 file starts with: «KTX 20», CR, LF, ^Z, LF
+const IDENTIFIER: [u8; 12] = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
+
+fn u32_at(bytes: [u8], at: usize) -> u32 {
+    (bytes[at] as u32) | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24
+}
+
+fn u64_at(bytes: [u8], at: usize) -> u64 {
+    (u32_at(bytes, at) as u64) | (u32_at(bytes, at + 4) as u64) << 32
+}
+
+impl Ktx2 {
+    /// Reads a KTX2 file, copying it. An error when it is not one, its levels are not inside
+    /// it, or its Basis data cannot be transcoded.
+    pub fn parse(bytes: [u8]) -> Result<Ktx2, String> {
+        if bytes.len() < 80 || bytes[0..12] != IDENTIFIER.as_slice() {
+            return Err(String::from("not a KTX2 file"));
+        }
+        let level_count = u32_at(bytes, 40);
+        let levels = level_count.max(1);
+        if 80 + (levels as usize) * 24 > bytes.len() {
+            return Err(String::from("KTX2: the level index is cut short"));
+        }
+        let mut index: Vec<Level> = Vec::with_capacity(levels as usize);
+        for l in 0..levels as usize {
+            let at = 80 + l * 24;
+            let level = Level { offset: u64_at(bytes, at), length: u64_at(bytes, at + 8), uncompressed: u64_at(bytes, at + 16) };
+            if level.offset + level.length > bytes.len() as u64 {
+                return Err(format("KTX2: level {} is not inside the file", l));
+            }
+            index.push(level);
+        }
+        // the colour model and transfer function of the basic data format descriptor
+        let (dfd, dfd_length) = (u32_at(bytes, 48) as usize, u32_at(bytes, 52) as usize);
+        let (mut model, mut srgb) = (0u32, false);
+        if dfd_length >= 16 && dfd + 16 <= bytes.len() {
+            model = bytes[dfd + 12] as u32;
+            srgb = bytes[dfd + 14] == 2;
+        }
+        let mut copy: Vec<u8> = Vec::with_capacity(bytes.len());
+        copy.extend_from_slice(bytes);
+        let mut file = Ktx2 {
+            width: u32_at(bytes, 20),
+            height: u32_at(bytes, 24).max(1),
+            depth: u32_at(bytes, 28).max(1),
+            layers: u32_at(bytes, 32).max(1),
+            faces: u32_at(bytes, 36).max(1),
+            levels,
+            vk_format: u32_at(bytes, 12),
+            supercompression: u32_at(bytes, 44),
+            model,
+            srgb,
+            bytes: copy,
+            index,
+            transcoder: null(),
+            alpha: false,
+        };
+        if file.width == 0 {
+            return Err(String::from("KTX2: no width"));
+        }
+        if file.is_basis() {
+            let handle = unchecked { sys::ebe_ktx2_open(file.bytes.as_ptr(), file.bytes.len() as u32) };
+            if handle.is_null() {
+                return Err(String::from("KTX2: Basis data the transcoder cannot read"));
+            }
+            file.transcoder = handle;
+            let mut info: Vec<u32> = Vec::new();
+            info.resize(8, 0);
+            unchecked {
+                sys::ebe_ktx2_info(handle, info.as_ptr());
+            }
+            file.alpha = info[5] != 0;
+            file.srgb = info[7] != 0;
+        } else if file.supercompression != SUPERCOMPRESSION_NONE && file.supercompression != SUPERCOMPRESSION_ZSTD {
+            return Err(format("KTX2: supercompression {} is not read", file.supercompression));
+        }
+        Ok(file)
+    }
+
+    /// Whether its data is Basis Universal's, to be [Ktx2::transcode]d.
+    pub fn is_basis(&self) -> bool {
+        self.vk_format == 0 && (self.model == MODEL_ETC1S || self.model == MODEL_UASTC)
+    }
+
+    /// Whether it is UASTC data (else ETC1S, for Basis data).
+    pub fn is_uastc(&self) -> bool {
+        self.model == MODEL_UASTC
+    }
+
+    /// Whether its Basis data has alpha (or a second channel, for two-channel data). False
+    /// for other data: its format says.
+    pub fn has_alpha(&self) -> bool {
+        self.alpha
+    }
+
+    /// The width and height of level `level` in texels.
+    pub fn level_size(&self, level: u32) -> (u32, u32) {
+        ((self.width >> level).max(1), (self.height >> level).max(1))
+    }
+
+    /// The bytes of level `level` as stored: every layer, face and slice of it, after one
+    /// another, decompressed. For data that is not Basis.
+    pub fn level_bytes(&self, level: u32) -> Result<Vec<u8>, String> {
+        if level >= self.levels {
+            return Err(format("KTX2: no level {}", level));
+        }
+        let at = self.index[level as usize];
+        let stored = self.bytes.as_slice()[at.offset as usize..(at.offset + at.length) as usize];
+        if self.supercompression != SUPERCOMPRESSION_ZSTD {
+            let mut out: Vec<u8> = Vec::with_capacity(stored.len());
+            out.extend_from_slice(stored);
+            return Ok(out);
+        }
+        let Ok(out) = zstd::decompress(stored, at.uncompressed as usize) else { return Err(format("KTX2: level {} does not decompress", level)) };
+        if out.len() as u64 != at.uncompressed {
+            return Err(format("KTX2: level {} decompresses to {} bytes, not {}", level, out.len(), at.uncompressed));
+        }
+        Ok(out)
+    }
+
+    /// The bytes of one image as stored: level `level` of layer `layer` and face `face`
+    /// (all of its slices, for a 3D texture). For data that is not Basis.
+    pub fn image(&self, level: u32, layer: u32, face: u32) -> Result<Vec<u8>, String> {
+        if self.is_basis() {
+            return Err(String::from("KTX2: Basis data is transcoded, not read as stored"));
+        }
+        if layer >= self.layers || face >= self.faces {
+            return Err(format("KTX2: no layer {} face {}", layer, face));
+        }
+        let whole = self.level_bytes(level)?;
+        let images = (self.layers * self.faces) as usize;
+        let size = whole.len() / images;
+        let at = ((layer * self.faces + face) as usize) * size;
+        let mut out: Vec<u8> = Vec::with_capacity(size);
+        out.extend_from_slice(whole.as_slice()[at..at + size]);
+        Ok(out)
+    }
+
+    /// Transcodes one image of Basis data: level `level` of layer `layer` and face `face`,
+    /// as `target`: rows of blocks of 4 by 4 from the top, the last ones whole where the
+    /// level ends inside them, or rows of texels for [Target::Rgba32].
+    pub fn transcode(&self, level: u32, layer: u32, face: u32, target: Target) -> Result<Vec<u8>, String> {
+        if self.transcoder.is_null() {
+            return Err(String::from("KTX2: not Basis data"));
+        }
+        let mut size: Vec<u32> = Vec::new();
+        size.resize(4, 0);
+        let found = unchecked { sys::ebe_ktx2_level(self.transcoder, level, layer, face, size.as_ptr()) };
+        if found == 0 {
+            return Err(format("KTX2: no level {} of layer {} face {}", level, layer, face));
+        }
+        let bytes = if target.is_blocks() { size[2] * size[3] * target.block_bytes() } else { size[0] * size[1] * 4 };
+        let mut out: Vec<u8> = Vec::new();
+        out.resize(bytes as usize, 0);
+        let done = unchecked { sys::ebe_ktx2_transcode(self.transcoder, level, layer, face, target.number(), out.as_ptr(), bytes) };
+        if done == 0 {
+            return Err(format("KTX2: level {} does not transcode", level));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Ktx2 {
+    fn drop(&mut self) {
+        if !self.transcoder.is_null() {
+            unchecked {
+                sys::ebe_ktx2_close(self.transcoder);
+            }
+        }
+    }
+}

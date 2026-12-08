@@ -52,7 +52,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-`examples/iroh-echo` is the same split into two programs: `ebe run -- accept` prints a
+`examples/echo` is the same split into two programs: `ebe run -- accept` prints a
 ticket, `ebe run -- connect <ticket>` dials it.
 
 ## Building

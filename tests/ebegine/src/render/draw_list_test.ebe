@@ -1,0 +1,39 @@
+// A draw list cleared and drawn again: what it keeps between frames.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::Format;
+use ebegine::render::{DrawList, Material, Mesh};
+
+// the same plates in two materials, drawn into `list` after clearing it
+fn redraw(list: &mut DrawList, plate: &Mesh, materials: [&Material]) {
+    list.clear();
+    for i in 0..materials.len() {
+        list.draw(plate, materials[i], Mat4::from_translation(Vec3::new(i as f32 - 0.5, 0.0, 0.0)));
+    }
+}
+
+#[test]
+fn a_list_drawn_again_alike_copies_no_material_and_looks_the_same() {
+    let mut stage = stage(Format::Rgba8);
+    let plate = plate(&stage, 0.4);
+    let red = red(&stage);
+    let green = green(&stage);
+    let mut fresh = DrawList::new();
+    redraw(&mut fresh, &plate, [&red, &green].as_slice());
+    let expected = show(&mut stage, &front(), &fresh);
+
+    let mut list = DrawList::new();
+    redraw(&mut list, &plate, [&red, &green].as_slice());
+    redraw(&mut list, &plate, [&red, &green].as_slice());
+    // A frame like the last one takes nothing new (0 in a release build, which does not count).
+    let before = core::leak_checkpoint();
+    redraw(&mut list, &plate, [&red, &green].as_slice());
+    assert_eq(core::leak_checkpoint(), before, "drawing the same materials again copied one");
+    assert(show(&mut stage, &front(), &list) == expected);
+
+    // A material left out for a frame is copied anew when it comes back, and looks as it did.
+    redraw(&mut list, &plate, [&red].as_slice());
+    redraw(&mut list, &plate, [&green].as_slice());
+    redraw(&mut list, &plate, [&red, &green].as_slice());
+    assert(show(&mut stage, &front(), &list) == expected);
+}

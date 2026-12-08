@@ -1,0 +1,423 @@
+// Lights sorted into clusters, spots, and the atlas of shadow maps: what each tier lights
+// a scene by, and that both light it alike while a scene has few lights.
+
+use core::math3d::{Mat4, Vec3, Vec4};
+use ebegine::gpu::{Format, Gpu, GpuDesc, TextureDesc, Tier};
+use ebegine::render;
+use ebegine::render::{Camera, DrawList, Lighting, PointLight, Reach, Renderer, Shadows, SpotLight, View, Viewport};
+use ebegine::shader::Library;
+use gfx_core::Color;
+
+/// The camera of the tests that need distance: with perspective, three units in front of
+/// the origin.
+fn deep() -> View {
+    Camera::perspective(1.0).with_range(0.1, 50.0).looking_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+fn listed(lights: [u32], light: u32) -> bool {
+    for one in lights.iter() {
+        if *one == light {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn lights_are_sorted_into_the_clusters_they_reach() {
+    let view = deep();
+    let mut reaches: Vec<Reach> = Vec::new();
+    // a small light at the origin, one up and to the left of it, one behind the camera,
+    // and one that reaches everything
+    reaches.push(Reach::of_point(Vec3::ZERO, 0.2));
+    reaches.push(Reach::of_point(Vec3::new(-1.0, 1.0, 0.0), 0.2));
+    reaches.push(Reach::of_point(Vec3::new(0.0, 0.0, 6.0), 1.0));
+    reaches.push(Reach::of_point(Vec3::new(0.0, 0.0, 1.0), 100.0));
+    let clusters = render::build_clusters(&view, reaches.as_slice());
+    assert_eq(clusters.dropped, 0);
+    assert_eq((clusters.near, clusters.far), (0.1, 50.0));
+    let count = render::CLUSTERS_X * render::CLUSTERS_Y * render::CLUSTERS_Z;
+    assert(clusters.words.len() >= (count * 3) as usize);
+
+    let middle = render::cluster_of(&view, Vec3::ZERO);
+    let corner = render::cluster_of(&view, Vec3::new(-1.0, 1.0, 0.0));
+    assert(middle != corner);
+    assert(listed(clusters.lights_of(middle), 0) && !listed(clusters.lights_of(middle), 1));
+    assert(listed(clusters.lights_of(corner), 1) && !listed(clusters.lights_of(corner), 0));
+    // the edge of what a light reaches is in its lists too
+    assert(listed(clusters.lights_of(render::cluster_of(&view, Vec3::new(0.19, 0.0, 0.0))), 0));
+    assert(listed(clusters.lights_of(render::cluster_of(&view, Vec3::new(0.0, 0.0, -0.19))), 0));
+    // what is far from it has it in none: neither beside it nor much nearer or further
+    assert(!listed(clusters.lights_of(render::cluster_of(&view, Vec3::new(1.0, 0.0, 0.0))), 0));
+    assert(!listed(clusters.lights_of(render::cluster_of(&view, Vec3::new(0.0, 0.0, 2.0))), 0));
+    assert(!listed(clusters.lights_of(render::cluster_of(&view, Vec3::new(0.0, 0.0, -9.0))), 0));
+    // the light behind the camera is in no list, the one that reaches everything in all
+    let mut everywhere = 0u32;
+    for cluster in 0..count {
+        let lights = clusters.lights_of(cluster);
+        assert(!listed(lights, 2));
+        if listed(lights, 3) {
+            everywhere += 1;
+        }
+    }
+    assert_eq(everywhere, count);
+
+    // slices grow with distance: the first ends near the camera, the last holds the far
+    assert_eq(render::cluster_slice(0.01, 0.1, 50.0), 0);
+    assert_eq(render::cluster_slice(49.0, 0.1, 50.0), render::CLUSTERS_Z - 1);
+    assert_eq(render::cluster_slice(500.0, 0.1, 50.0), render::CLUSTERS_Z - 1);
+    assert(render::cluster_slice(1.0, 0.1, 50.0) > render::cluster_slice(0.5, 0.1, 50.0));
+    assert(render::cluster_slice(0.5, 0.1, 50.0) < render::CLUSTERS_Z / 2);
+
+    // lists have so much room together: where more is wanted every list is as long as
+    // lets all of them fit, and what is left out is counted
+    reaches.clear();
+    for i in 0..200 {
+        reaches.push(Reach::of_point(Vec3::new(0.0, 0.0, i as f32 * 0.01), 100.0));
+    }
+    // and one small light, which the full lists do not crowd out of a list with room
+    reaches.push(Reach::of_point(Vec3::new(0.0, 0.0, -40.0), 0.5));
+    let clusters = render::build_clusters(&view, reaches.as_slice());
+    let each = render::MAX_CLUSTER_ITEMS as u32 / count;
+    assert_eq(each, 37);
+    assert(clusters.words.len() <= (count * 2) as usize + render::MAX_CLUSTER_ITEMS);
+    assert_eq(clusters.lights_of(0).len(), 37);
+    assert_eq(clusters.lights_of(count - 1).len(), 37);
+    assert(clusters.dropped >= count * (200 - 37) && clusters.dropped < count * (201 - 37));
+    assert(listed(clusters.lights_of(0), 0) && listed(clusters.lights_of(0), 36) && !listed(clusters.lights_of(0), 37));
+
+    // a camera without perspective has clusters too
+    let flat = front();
+    reaches.clear();
+    reaches.push(Reach::of_point(Vec3::new(0.5, 0.5, 0.0), 0.2));
+    let clusters = render::build_clusters(&flat, reaches.as_slice());
+    assert(listed(clusters.lights_of(render::cluster_of(&flat, Vec3::new(0.5, 0.5, 0.0))), 0));
+    assert(!listed(clusters.lights_of(render::cluster_of(&flat, Vec3::new(-0.5, -0.5, 0.0))), 0));
+}
+
+#[test]
+fn a_spot_reaches_no_further_than_the_ball_around_its_cone() {
+    // a narrow one: the tip and the rim of its end are on the ball
+    let reach = Reach::of_spot(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, -2.0, 0.0), 4.0, 0.3);
+    let rim = Vec3::new(1.0 + 4.0 * 0.3f32.sin(), 2.0 - 4.0 * 0.3f32.cos(), 3.0);
+    assert(((Vec3::new(1.0, 2.0, 3.0) - reach.center).length() - reach.radius).abs() < 0.001);
+    assert(((rim - reach.center).length() - reach.radius).abs() < 0.001);
+    assert(reach.radius < 2.2);
+    // a wide one: its end is, and its tip within
+    let reach = Reach::of_spot(Vec3::ZERO, Vec3::NEG_Z, 4.0, 1.2);
+    let rim = Vec3::new(4.0 * 1.2f32.sin(), 0.0, -4.0 * 1.2f32.cos());
+    assert(((rim - reach.center).length() - reach.radius).abs() < 0.001);
+    assert(reach.center.length() < reach.radius);
+    assert(reach.radius < 4.0);
+}
+
+#[test]
+fn shadow_maps_are_laid_out_in_an_atlas() {
+    let tiles = render::pack_tiles(1024, [512, 512, 256, 256, 256, 256, 256, 512, 2048, 0].as_slice());
+    assert_eq(tiles.len(), 10);
+    let mut placed: Vec<render::Tile> = Vec::new();
+    for tile in tiles.iter() {
+        match tile {
+            Some(tile) => placed.push(*tile),
+            None => {}
+        }
+    }
+    // the first two fill a row, the five small ones the next and the start of a third,
+    // and nothing as big as the first is left room
+    assert_eq(placed.len(), 7);
+    assert(tiles[7].is_none() && tiles[8].is_none() && tiles[9].is_none());
+    assert_eq((placed[0].x, placed[0].y, placed[1].x, placed[1].y), (0, 0, 512, 0));
+    assert_eq((placed[2].x, placed[2].y, placed[5].x, placed[6].x, placed[6].y), (0, 512, 768, 0, 768));
+    for a in 0..placed.len() {
+        let one = placed[a];
+        assert(one.x + one.size <= 1024 && one.y + one.size <= 1024);
+        for b in 0..a {
+            let other = placed[b];
+            assert(one.x >= other.x + other.size || other.x >= one.x + one.size || one.y >= other.y + other.size || other.y >= one.y + one.size);
+        }
+    }
+
+    // a scene's lamps: six maps a light at a point, one a spot, in the order they come
+    let mut lighting = Lighting::dark();
+    lighting.shadows = Shadows { atlas_size: 2048, point_size: 512, spot_size: 1024, ..Shadows::new() };
+    lighting.points.push(PointLight::new(Vec3::ZERO, Color::white(), 1.0, 5.0));
+    lighting.points.push(PointLight::new(Vec3::X, Color::white(), 1.0, 5.0).with_shadows());
+    lighting.spots.push(SpotLight::new(Vec3::Y, Vec3::NEG_Y, Color::white(), 1.0, 5.0, 0.5).with_shadows());
+    lighting.spots.push(SpotLight::new(Vec3::Y, Vec3::NEG_Y, Color::white(), 1.0, 5.0, 0.5));
+    let lamps = render::lamps_of(&lighting);
+    assert_eq((lamps.reaches.len(), lamps.lights.len(), lamps.views.len(), lamps.faces.len(), lamps.unshadowed), (4, 64, 7, 140, 0));
+    // which map is whose: none, the first, the seventh, none
+    assert_eq((lamps.lights[7], lamps.lights[16 + 7], lamps.lights[32 + 7], lamps.lights[48 + 7]), (-1.0, 0.0, 6.0, -1.0));
+    // a spot is marked as one, and shines the way it was pointed
+    assert_eq((lamps.lights[16 + 11], lamps.lights[32 + 11], lamps.lights[32 + 9]), (0.0, 1.0, -1.0));
+    // each map's view has its square of the atlas, and sees along the light
+    assert_eq((lamps.views[0].viewport.width, lamps.views[6].viewport.width), (512, 1024));
+    assert_eq((lamps.views[6].viewport.x, lamps.views[6].viewport.y), (0, 1024));
+    let below = lamps.views[6].clip_from_world * Vec4::new(0.0, -1.0, 0.0, 1.0);
+    assert(below.w > 0.0 && (below.x / below.w).abs() < 0.001 && (below.y / below.w).abs() < 0.001);
+    // the square a shader looks in, in parts of the atlas
+    assert_eq((lamps.faces[6 * 20 + 16], lamps.faces[6 * 20 + 17], lamps.faces[6 * 20 + 18]), (0.0, 0.5, 0.5));
+
+    // a light the atlas has no room for casts none, and takes none from those after it
+    lighting.shadows = Shadows { atlas_size: 1024, point_size: 512, spot_size: 512, ..Shadows::new() };
+    lighting.spots[1].shadows = true;
+    let lamps = render::lamps_of(&lighting);
+    assert_eq((lamps.views.len(), lamps.unshadowed), (2, 1));
+    assert_eq((lamps.lights[16 + 7], lamps.lights[32 + 7], lamps.lights[48 + 7]), (-1.0, 0.0, 1.0));
+    // and there are only so many maps
+    lighting.shadows = Shadows { atlas_size: 4096, point_size: 64, spot_size: 64, ..Shadows::new() };
+    lighting.points.clear();
+    lighting.spots.clear();
+    for i in 0..12 {
+        lighting.points.push(PointLight::new(Vec3::new(i as f32, 0.0, 0.0), Color::white(), 1.0, 5.0).with_shadows());
+    }
+    let lamps = render::lamps_of(&lighting);
+    assert_eq((lamps.views.len(), lamps.unshadowed), (60, 2));
+    // nor so many lights
+    lighting.points.clear();
+    for i in 0..300 {
+        lighting.points.push(PointLight::new(Vec3::new(i as f32, 0.0, 0.0), Color::white(), 1.0, 5.0));
+    }
+    lighting.spots.push(SpotLight::new(Vec3::Y, Vec3::NEG_Y, Color::white(), 1.0, 5.0, 0.5));
+    assert_eq(render::lamps_of(&lighting).reaches.len(), render::MAX_CLUSTERED_LIGHTS);
+
+    // what the tier without clusters is given of the spots, and the tier with them of
+    // the clusters
+    assert_eq(render::spots_numbers(&lighting).len(), 4 + render::MAX_SPOT_LIGHTS * 16);
+    assert_eq(render::spots_numbers(&lighting)[0], 1.0);
+    let clusters = render::build_clusters(&deep(), render::lamps_of(&lighting).reaches.as_slice());
+    let numbers = render::cluster_numbers(&deep(), &clusters, &lighting.shadows);
+    assert_eq(numbers.len(), 36);
+    // how far in front of the camera a point is, as the shader works it out
+    let p = Vec3::new(0.3, -0.2, 1.0);
+    let ahead = numbers[20] * (p.x - numbers[16]) + numbers[21] * (p.y - numbers[17]) + numbers[22] * (p.z - numbers[18]);
+    assert((ahead - 2.0).abs() < 0.001);
+    assert_eq((numbers[19], numbers[24], numbers[25], numbers[26]), (0.1, 16.0, 9.0, 24.0));
+}
+
+#[test]
+fn a_spot_lights_what_is_in_its_cone() {
+    let mut stage = stage(Format::Rgba8);
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    // a light at a point a unit over the plate, for what a spot is measured by
+    let mut lighting = Lighting::dark();
+    lighting.points.push(PointLight::new(Vec3::new(0.0, 0.0, 1.0), Color::white(), 1.0, 4.0));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let by_point = at(texels.as_slice(), 32, 32);
+
+    // a spot from the same place, straight down: as bright in its middle
+    lighting.points.clear();
+    lighting.spots.push(SpotLight::new(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, -3.0), Color::white(), 1.0, 4.0, 0.4).with_inner(0.2));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let middle = at(texels.as_slice(), 32, 32);
+    assert(within(middle.0, by_point.0 as i32, 3) && middle.0 == middle.1 && middle.1 == middle.2);
+    // within the inner angle it is all there (0.2 radians: 0.2 units aside), at the outer
+    // one (0.42 aside) gone, and between them some of it
+    let (inside, between, outside) = (at(texels.as_slice(), 37, 32), at(texels.as_slice(), 42, 32), at(texels.as_slice(), 48, 32));
+    assert(inside.0 > middle.0 - 20);
+    assert(between.0 > 10 && between.0 < inside.0 - 30);
+    assert_eq(outside, (0, 0, 0));
+    // the cone is round
+    assert(close(at(texels.as_slice(), 32, 42), between) && close(at(texels.as_slice(), 21, 32), between));
+    assert_eq(at(texels.as_slice(), 32, 15), (0, 0, 0));
+
+    // turned aside, it lights where it points
+    lighting.spots[0].direction = Vec3::new(0.5, 0.0, -1.0);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(at(texels.as_slice(), 48, 32).0 > 60);
+    assert_eq(at(texels.as_slice(), 16, 32), (0, 0, 0));
+    // past its range it lights nothing
+    lighting.spots[0] = SpotLight::new(Vec3::new(0.0, 0.0, 4.5), Vec3::NEG_Z, Color::white(), 1.0, 4.0, 0.4);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(at(texels.as_slice(), 32, 32), (0, 0, 0));
+    // spots and lights at points add up, each with its colour
+    lighting.spots[0] = SpotLight::new(Vec3::new(0.0, 0.0, 1.0), Vec3::NEG_Z, Color::rgb(255, 0, 0), 1.0, 4.0, 0.4);
+    lighting.points.push(PointLight::new(Vec3::new(0.0, 0.0, 1.0), Color::rgb(0, 0, 255), 1.0, 4.0));
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let both = at(texels.as_slice(), 32, 32);
+    assert(within(both.0, by_point.0 as i32, 3) && within(both.2, by_point.0 as i32, 3) && both.1 == 0);
+    assert_eq(stage.renderer.lamp_stats().lights, 2);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_spot_casts_shadows_where_lights_share_an_atlas() {
+    let mut stage = stage(Format::Rgba8);
+    let high = stage.gpu.tier().at_least(Tier::High);
+    let (ground, small, chalk) = (plate(&stage, 2.0), plate(&stage, 0.5), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    // half a unit up and to the right, between the ground's middle and a spot that shines
+    // on it from the right at 45 degrees
+    list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.5)));
+    let mut lighting = Lighting::dark();
+    lighting.spots.push(SpotLight::new(Vec3::new(2.0, 0.0, 2.0), Vec3::new(-1.0, 0.0, -1.0), Color::white(), 20.0, 8.0, 0.5).with_shadows());
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let (shadowed, left, above, below) = (at(texels.as_slice(), 30, 32), at(texels.as_slice(), 12, 32), at(texels.as_slice(), 30, 14), at(texels.as_slice(), 30, 50));
+    assert(left.0 > 100 && above.0 > 100 && below.0 > 100);
+    if !high {
+        // a spot casts none where each light has maps of its own: it is said so
+        assert(shadowed.0 > 100);
+        assert_eq(stage.renderer.shadow_views(), 0);
+        assert_eq(stage.renderer.lamp_stats().unshadowed, 1);
+        assert(clean(&mut stage));
+        return;
+    }
+    assert_eq(stage.renderer.shadow_views(), 1);
+    assert_eq(stage.renderer.lamp_stats().unshadowed, 0);
+    assert(shadowed.0 < 8);
+    // the shadow is a third wider than what casts it, which is three quarters of the way
+    // to the ground: its edges are a third of a unit from the middle
+    assert(at(texels.as_slice(), 19, 32).0 > 100 && at(texels.as_slice(), 23, 32).0 < 8);
+    assert(at(texels.as_slice(), 30, 19).0 > 100 && at(texels.as_slice(), 30, 23).0 < 8);
+    assert(at(texels.as_slice(), 30, 44).0 > 100 && at(texels.as_slice(), 30, 40).0 < 8);
+
+    // without shadows it reaches the middle
+    lighting.spots[0].shadows = false;
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(stage.renderer.shadow_views(), 0);
+    assert(at(texels.as_slice(), 30, 32).0 > 100);
+
+    // beside the sun's slices and a light at a point, each with its own shadow: the sun
+    // from the left at 45 degrees puts the plate's shadow a unit to its right, off the
+    // ground, and one of its own on the ground there is none; the spot's stays
+    lighting.spots[0].shadows = true;
+    lighting.sun = Some(sun_along(Vec3::new(1.0, 0.0, -1.0), 0.2, true));
+    lighting.shadows = Shadows { cascades: 2, distance: 12.0, ..Shadows::new() };
+    lighting.points.push(PointLight::new(Vec3::new(-0.5, 0.0, 1.0), Color::white(), 0.2, 6.0).with_shadows());
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert_eq(stage.renderer.shadow_views(), 2 + 6 + 1);
+    let dim = at(texels.as_slice(), 30, 32);
+    assert(dim.0 > 8 && dim.0 < left.0 - 40);
+    assert(at(texels.as_slice(), 12, 32).0 > left.0);
+
+    // an atlas of another size is made when one is asked for
+    lighting.sun = None;
+    lighting.points.clear();
+    lighting.shadows = Shadows { atlas_size: 512, spot_size: 256, ..Shadows::new() };
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(at(texels.as_slice(), 30, 32).0 < 8 && at(texels.as_slice(), 12, 32).0 > 100);
+    assert(at(texels.as_slice(), 18, 32).0 > 100 && at(texels.as_slice(), 24, 32).0 < 8);
+    assert(clean(&mut stage));
+}
+
+// the texel `view` has the middle of the light in `row` and `column` of the hundred at
+fn under(texels: [u8], view: &View, row: usize, column: usize) -> (u8, u8, u8) {
+    let clip = view.clip_from_world * Vec4::new(-0.9 + column as f32 * 0.2, 0.9 - row as f32 * 0.2, 0.0, 1.0);
+    at(texels, ((clip.x / clip.w * 0.5 + 0.5) * 64.0) as usize, ((0.5 - clip.y / clip.w * 0.5) * 64.0) as usize)
+}
+
+#[test]
+fn many_lights_light_a_scene_where_they_are_sorted_into_clusters() {
+    let mut stage = stage(Format::Rgba8);
+    let high = stage.gpu.tier().at_least(Tier::High);
+    let (plate, chalk) = (plate(&stage, 2.0), chalk(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &chalk, Mat4::IDENTITY);
+    // a hundred small lights in ten rows of ten just over the plate, each lighting the
+    // patch under it: red in even rows, blue in odd ones
+    let mut lighting = Lighting::dark();
+    for row in 0..10 {
+        for column in 0..10 {
+            let color = if row % 2 == 0 { Color::rgb(255, 0, 0) } else { Color::rgb(0, 0, 255) };
+            lighting.points.push(PointLight::new(Vec3::new(-0.9 + column as f32 * 0.2, 0.9 - row as f32 * 0.2, 0.1), color, 1.0, 0.18));
+        }
+    }
+    for view in [front(), deep()] {
+        let texels = show_lit(&mut stage, &view, &list, &lighting, false);
+        let texels = texels.as_slice();
+        // the first sixteen light on both tiers: the first row and six of the second
+        assert(under(texels, &view, 0, 0).0 > 100 && under(texels, &view, 0, 0).2 == 0 && under(texels, &view, 0, 9).0 > 100);
+        assert(under(texels, &view, 1, 5).2 > 100 && under(texels, &view, 1, 5).0 == 0);
+        if high {
+            assert(under(texels, &view, 1, 6).2 > 100 && under(texels, &view, 4, 4).0 > 100 && under(texels, &view, 5, 5).2 > 100);
+            assert(under(texels, &view, 9, 0).2 > 100 && under(texels, &view, 9, 9).2 > 100 && under(texels, &view, 8, 9).0 > 100);
+            assert_eq(stage.renderer.lamp_stats().lights, 100);
+        } else {
+            assert_eq((under(texels, &view, 1, 6), under(texels, &view, 4, 4), under(texels, &view, 9, 9)), ((0, 0, 0), (0, 0, 0), (0, 0, 0)));
+            assert_eq(stage.renderer.lamp_stats().lights, 16);
+        }
+        assert_eq(stage.renderer.lamp_stats().dropped, 0);
+    }
+
+    // spots: eight where they are looped over, all of them where they are sorted
+    lighting.points.clear();
+    for column in 0..12 {
+        let color = if column < 8 { Color::white() } else { Color::rgb(0, 255, 0) };
+        lighting.spots.push(SpotLight::new(Vec3::new(-0.9 + (column % 10) as f32 * 0.2, if column < 10 { 0.5 } else { -0.5 }, 0.2), Vec3::NEG_Z, color, 1.0, 1.0, 0.3));
+    }
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    let (first, eighth, ninth, twelfth) = (at(texels.as_slice(), 3, 16), at(texels.as_slice(), 48, 16), at(texels.as_slice(), 54, 16), at(texels.as_slice(), 9, 48));
+    assert(first.0 > 100 && first.2 > 100 && eighth.0 > 100);
+    if high {
+        assert(ninth.1 > 100 && ninth.0 == 0 && twelfth.1 > 100);
+        assert_eq(stage.renderer.lamp_stats().lights, 12);
+    } else {
+        assert_eq((ninth, twelfth), ((0, 0, 0), (0, 0, 0)));
+        assert_eq(stage.renderer.lamp_stats().lights, 8);
+    }
+    assert(clean(&mut stage));
+}
+
+// a renderer on a GPU held to `tier`, and a target of 64 by 64 with its depth
+fn stage_at(tier: Tier) -> Stage {
+    let gpu = Gpu::headless_with(&GpuDesc::at_most(tier)).unwrap();
+    let mut library = Library::new();
+    let renderer = match Renderer::new(&gpu, &mut library) {
+        Ok(renderer) => renderer,
+        Err(error) => panic("no renderer: {}", error.message()),
+    };
+    let color = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let depth = gpu.texture(&TextureDesc::depth(64, 64));
+    Stage { gpu, library, renderer, color, depth }
+}
+
+#[test]
+fn a_few_lights_light_a_scene_alike_on_both_tiers() {
+    let mut pictures: Vec<Vec<u8>> = Vec::new();
+    for tier in [Tier::Baseline, Tier::High] {
+        let mut stage = stage_at(tier);
+        let (ground, small, chalk) = (plate(&stage, 4.0), plate(&stage, 0.6), chalk(&stage));
+        let mut list = DrawList::new();
+        list.draw(&ground, &chalk, Mat4::IDENTITY);
+        list.draw(&small, &chalk, Mat4::from_translation(Vec3::new(0.2, -0.1, 0.4)) * Mat4::from_rotation_y(0.5));
+        let mut lighting = Lighting::dark();
+        lighting.ambient = Vec3::new(0.02, 0.02, 0.02);
+        lighting.sun = Some(sun_along(Vec3::new(-0.3, -0.2, -1.0), 0.2, false));
+        // twelve lights at points of three colours around the middle, and four spots
+        for i in 0..12 {
+            let turn = i as f32 * 0.5236;
+            let color = if i % 3 == 0 { Color::rgb(255, 80, 40) } else if i % 3 == 1 { Color::rgb(40, 255, 80) } else { Color::rgb(60, 80, 255) };
+            lighting.points.push(PointLight::new(Vec3::new(turn.cos() * (0.3 + i as f32 * 0.08), turn.sin() * (0.3 + i as f32 * 0.08), 0.3 + (i % 4) as f32 * 0.2), color, 0.3, 1.5));
+        }
+        lighting.spots.push(SpotLight::new(Vec3::new(-1.0, 1.0, 1.0), Vec3::new(0.5, -0.5, -1.0), Color::white(), 1.0, 4.0, 0.5));
+        lighting.spots.push(SpotLight::new(Vec3::new(1.0, 1.0, 0.6), Vec3::new(-0.2, -0.4, -1.0), Color::rgb(255, 220, 120), 0.8, 3.0, 0.7).with_inner(0.1));
+        lighting.spots.push(SpotLight::new(Vec3::new(0.0, -1.2, 0.5), Vec3::new(0.0, 1.0, -0.3), Color::rgb(120, 200, 255), 0.8, 3.0, 0.4));
+        lighting.spots.push(SpotLight::new(Vec3::new(0.3, 0.2, 2.0), Vec3::NEG_Z, Color::white(), 1.0, 2.5, 1.0));
+        // seen slanted and from near, so that the clusters differ across and in depth
+        let view = Camera::perspective(1.1).with_range(0.1, 30.0).looking_at(Vec3::new(1.2, -1.6, 1.4), Vec3::new(0.0, 0.0, 0.1), Vec3::Z).seen_in(Viewport::new(64, 64));
+        pictures.push(show_lit(&mut stage, &view, &list, &lighting, false));
+        assert_eq(stage.renderer.lamp_stats().lights, 16);
+        assert_eq(stage.renderer.lamp_stats().dropped, 0);
+        assert(clean(&mut stage));
+    }
+    let (low, high) = (pictures[0].as_slice(), pictures[1].as_slice());
+    let (mut sum, mut worst, mut lit) = (0i64, 0i32, 0u32);
+    for i in 0..low.len() {
+        let d = (low[i] as i32 - high[i] as i32).abs();
+        sum += d as i64;
+        if d > worst {
+            worst = d;
+        }
+        if i % 4 == 0 && low[i] > 40 {
+            lit += 1;
+        }
+    }
+    // the picture is of something: much of it is lit
+    assert(lit > 1500);
+    // and the same but for rounding
+    assert(worst <= 2);
+    assert(sum < low.len() as i64 / 4);
+}

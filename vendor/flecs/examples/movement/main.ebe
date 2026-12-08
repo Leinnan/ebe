@@ -1,0 +1,64 @@
+use core::sync::Atomic;
+use flecs::{Batch, Cache, Entity, Error, Event, World};
+
+#[copy]
+struct Position { x: i32 }
+#[copy]
+struct Velocity { x: i32 }
+struct Moving {}
+struct Follows {}
+
+static WRITES: Atomic<u32> = Atomic::new(0);
+
+fn on_position_set(_entity: Entity) {
+    WRITES.fetch_add(1);
+}
+
+fn move_entities(batch: &Batch) {
+    unchecked {
+        let positions = batch.write::<Position>(0);
+        let velocities = batch.read::<Velocity>(1);
+        for i in 0..batch.len() {
+            positions[i].x += velocities[i].x;
+        }
+    }
+}
+
+fn main() {
+    let mut world = World::new().unwrap();
+    let position = unchecked { world.component::<Position>().unwrap() };
+    let velocity = unchecked { world.component::<Velocity>().unwrap() };
+    let moving = world.tag::<Moving>().unwrap();
+    let follows = world.tag::<Follows>().unwrap();
+    world.observe(position, Event::Set, on_position_set).unwrap();
+
+    let leader = world.spawn().unwrap();
+    let child = world.spawn().unwrap();
+    world.set_parent(child, Some(leader)).unwrap();
+    world.relate(child, follows, leader).unwrap();
+    for entity in [leader, child] {
+        world.set(entity, position, Position { x: 10 }).unwrap();
+        world.set(entity, velocity, Velocity { x: 2 }).unwrap();
+        world.add_tag(entity, moving).unwrap();
+    }
+
+    check_threads(&mut world);
+    world.set_threads(1).unwrap();
+    world.add_system([position.write(), velocity.read(), moving.with()].as_slice(), true, move_entities).unwrap();
+    world.progress(1.0 / 60.0).unwrap();
+    let visible = world.query([position.read(), moving.with()].as_slice(), Cache::Cached).unwrap();
+    assert_eq(world.count(visible).unwrap(), 2);
+    assert_eq(world.targets(child, follows).unwrap().as_slice(), [leader].as_slice());
+    assert_eq(world.parent(child), Some(leader));
+    assert_eq(world.get(child, position).unwrap().x, 12);
+    assert_eq(WRITES.load(), 2);
+    println("flecs movement: 2 entities at x=12, 2 set events");
+}
+
+#[cfg(arch = "wasm32")]
+fn check_threads(world: &mut World) {
+    assert_eq(world.set_threads(2), Err(Error::ThreadingUnavailable));
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn check_threads(_world: &mut World) {}

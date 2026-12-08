@@ -1,0 +1,269 @@
+// The functions every Yarn program can call: its operators, conversions, dice and rounding,
+// and the plural rules the `plural` and `ordinal` markers use.
+
+use core::rand::Rng;
+
+/// A function a program calls, as [Dialogue::add_function] takes it: the arguments, in
+/// order, to the value it returns.
+pub type Function = |[Value]| -> Result<Value, Error>;
+
+// Calls standard function `name`, or gives `None` if there is none of that name.
+// `visited` and `visited_count` read the dialogue's variables, so the dialogue answers them.
+fn standard(name: str, args: [Value], rng: &mut Rng) -> Option<Result<Value, Error>> {
+    let result = match name {
+        "Number.Add" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Number(a + b) }),
+        "Number.Subtract" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Number(a - b) }),
+        "Number.Multiply" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Number(a * b) }),
+        "Number.Divide" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Number(a / b) }),
+        "Number.Modulo" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Number(a % b) }),
+        "Number.UnarySubtract" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(-a) }),
+        "Number.EqualTo" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Bool(a == b) }),
+        "Number.NotEqualTo" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Bool(a != b) }),
+        "Number.GreaterThan" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Bool(a > b) }),
+        "Number.GreaterThanOrEqualTo" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Bool(a >= b) }),
+        "Number.LessThan" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Bool(a < b) }),
+        "Number.LessThanOrEqualTo" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Bool(a <= b) }),
+        "String.EqualTo" => texts(name, args, |a: str, b: str| -> Value { Value::Bool(a == b) }),
+        "String.NotEqualTo" => texts(name, args, |a: str, b: str| -> Value { Value::Bool(a != b) }),
+        "String.Add" => texts(name, args, |a: str, b: str| -> Value { Value::Str(format("{}{}", a, b)) }),
+        "Bool.EqualTo" => bools(name, args, 2, |a: bool, b: bool| -> bool { a == b }),
+        "Bool.NotEqualTo" => bools(name, args, 2, |a: bool, b: bool| -> bool { a != b }),
+        "Bool.And" => bools(name, args, 2, |a: bool, b: bool| -> bool { a && b }),
+        "Bool.Or" => bools(name, args, 2, |a: bool, b: bool| -> bool { a || b }),
+        "Bool.Xor" => bools(name, args, 2, |a: bool, b: bool| -> bool { a != b }),
+        "Bool.Not" => bools(name, args, 1, |a: bool, _b: bool| -> bool { !a }),
+        "string" => one(name, args, |v: &Value| -> Result<Value, Error> { Ok(Value::Str(v.to_text())) }),
+        "number" => one(name, args, |v: &Value| -> Result<Value, Error> { Ok(Value::Number(v.to_number()?)) }),
+        "bool" => one(name, args, |v: &Value| -> Result<Value, Error> { Ok(Value::Bool(v.to_bool()?)) }),
+        "format_invariant" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Str(number_text(a)) }),
+        "round" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(a.round()) }),
+        "round_places" => numbers(name, args, 2, |a: f32, b: f32| -> Value { Value::Number(round_places(a, b)) }),
+        "floor" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(a.floor()) }),
+        "ceil" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(a.ceil()) }),
+        "inc" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(a.floor() + 1.0) }),
+        "dec" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(a.ceil() - 1.0) }),
+        "decimal" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(a - a.trunc()) }),
+        "int" => numbers(name, args, 1, |a: f32, _b: f32| -> Value { Value::Number(a.trunc()) }),
+        "random" => {
+            if args.len() != 0 {
+                arity(name, 0, args.len())
+            } else {
+                Ok(Value::Number(rng.float() as f32))
+            }
+        }
+        "random_range" => random_range(name, args, rng, false),
+        "random_range_float" => random_range(name, args, rng, true),
+        "dice" => {
+            if args.len() != 1 {
+                arity(name, 1, args.len())
+            } else {
+                match args[0].to_number() {
+                    Ok(sides) => {
+                        let sides = sides as i64;
+                        if sides <= 0 {
+                            Ok(Value::Number(1.0))
+                        } else {
+                            Ok(Value::Number(rng.range_inclusive(1, sides) as f32))
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// The names of the standard functions, operators left out.
+pub fn standard_names() -> Vec<str> {
+    let names = ["string", "number", "bool", "format_invariant", "random", "random_range", "random_range_float", "dice", "round", "round_places", "floor", "ceil", "inc", "dec", "decimal", "int", "visited", "visited_count"];
+    let mut out: Vec<str> = Vec::with_capacity(names.len());
+    for name in names.iter() {
+        out.push(*name);
+    }
+    out
+}
+
+fn arity(name: str, want: usize, got: usize) -> Result<Value, Error> {
+    Err(Error::new(format("{} takes {} arguments, not {}", name, want, got)))
+}
+
+fn numbers(name: str, args: [Value], count: usize, f: |f32, f32| -> Value) -> Result<Value, Error> {
+    if args.len() != count {
+        return arity(name, count, args.len());
+    }
+    let a = args[0].to_number()?;
+    let b = if count > 1 { args[1].to_number()? } else { 0.0 };
+    Ok(f(a, b))
+}
+
+fn texts(name: str, args: [Value], f: |str, str| -> Value) -> Result<Value, Error> {
+    if args.len() != 2 {
+        return arity(name, 2, args.len());
+    }
+    let a = args[0].to_text();
+    let b = args[1].to_text();
+    Ok(f(a.as_str(), b.as_str()))
+}
+
+fn bools(name: str, args: [Value], count: usize, f: |bool, bool| -> bool) -> Result<Value, Error> {
+    if args.len() != count {
+        return arity(name, count, args.len());
+    }
+    let a = args[0].to_bool()?;
+    let b = if count > 1 { args[1].to_bool()? } else { false };
+    Ok(Value::Bool(f(a, b)))
+}
+
+fn one(name: str, args: [Value], f: |&Value| -> Result<Value, Error>) -> Result<Value, Error> {
+    if args.len() != 1 {
+        return arity(name, 1, args.len());
+    }
+    f(&args[0])
+}
+
+fn round_places(value: f32, places: f32) -> f32 {
+    let factor = (10.0 as f32).powi(places as i32);
+    (value * factor).round() / factor
+}
+
+fn whole(n: f32) -> bool {
+    (n - n.trunc()).abs() <= 0.00000011920929
+}
+
+// Whole numbers at both ends: a whole number between them, both included. Otherwise (or
+// for `random_range_float`) a number from `low` up to `high`.
+fn random_range(name: str, args: [Value], rng: &mut Rng, float: bool) -> Result<Value, Error> {
+    if args.len() != 2 {
+        return arity(name, 2, args.len());
+    }
+    let low = args[0].to_number()?;
+    let high = args[1].to_number()?;
+    if !float && whole(low) && whole(high) {
+        if high < low {
+            return Err(Error::new(format("{}: {} is below {}", name, high, low)));
+        }
+        return Ok(Value::Number(rng.range_inclusive(low as i64, high as i64) as f32));
+    }
+    if high < low {
+        return Err(Error::new(format("{}: {} is below {}", name, high, low)));
+    }
+    Ok(Value::Number(rng.range_f64(low as f64, high as f64) as f32))
+}
+
+/// The plural case (`one`, `few`, `many`, `other` and so on) of number `text` in
+/// `language`, by the CLDR's cardinal rules: `[plural value=3 one="% wolf" few="% wilki"
+/// many="% wilków" /]` picks by it. The rules of English, Polish, Russian, Ukrainian,
+/// Belarusian, Czech, Slovak, French and Portuguese are written out; Chinese, Japanese,
+/// Korean, Vietnamese, Thai and Indonesian have only `other`; any other language is taken
+/// to count as English does.
+pub fn plural_case(language: str, text: str) -> str {
+    let n = match text.trim().parse_float() {
+        Ok(f) => f,
+        Err(_) => return "other",
+    };
+    let i = if n < 0.0 { -n } else { n };
+    let i = i as i64;
+    let fraction = fraction_digits(text.trim()) > 0;
+    let base = base_language(language);
+    match base {
+        "pl" => {
+            if fraction {
+                "other"
+            } else if i == 1 {
+                "one"
+            } else if i % 10 >= 2 && i % 10 <= 4 && !(i % 100 >= 12 && i % 100 <= 14) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        "ru" | "uk" | "be" => {
+            if fraction {
+                "other"
+            } else if i % 10 == 1 && i % 100 != 11 {
+                "one"
+            } else if i % 10 >= 2 && i % 10 <= 4 && !(i % 100 >= 12 && i % 100 <= 14) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        "cs" | "sk" => {
+            if fraction {
+                "many"
+            } else if i == 1 {
+                "one"
+            } else if i >= 2 && i <= 4 {
+                "few"
+            } else {
+                "other"
+            }
+        }
+        "fr" | "pt" => {
+            if i == 0 || i == 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        "zh" | "ja" | "ko" | "vi" | "th" | "id" | "ms" => "other",
+        _ => {
+            if i == 1 && !fraction {
+                "one"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+/// The ordinal case of number `text` in `language`, by the CLDR's rules: English has `one`
+/// (1st), `two` (2nd), `few` (3rd) and `other` (4th); French has `one` for 1; the rest of
+/// the languages have only `other`.
+pub fn ordinal_case(language: str, text: str) -> str {
+    let n = match text.trim().parse_float() {
+        Ok(f) => f,
+        Err(_) => return "other",
+    };
+    let i = if n < 0.0 { -n } else { n };
+    let i = i as i64;
+    match base_language(language) {
+        "en" => {
+            if i % 10 == 1 && i % 100 != 11 {
+                "one"
+            } else if i % 10 == 2 && i % 100 != 12 {
+                "two"
+            } else if i % 10 == 3 && i % 100 != 13 {
+                "few"
+            } else {
+                "other"
+            }
+        }
+        "fr" => if i == 1 { "one" } else { "other" },
+        _ => "other",
+    }
+}
+
+// `pl-PL` and `pl_PL` are `pl`.
+fn base_language(language: str) -> str {
+    let mut end = language.len();
+    match language.find("-") {
+        Some(at) => end = at,
+        None => {}
+    }
+    match language.slice(0, end).find("_") {
+        Some(at) => end = at,
+        None => {}
+    }
+    language.slice(0, end)
+}
+
+// How many digits a number's text has after its point, trailing zeros counted (`2.50` has 2).
+fn fraction_digits(text: str) -> usize {
+    match text.find(".") {
+        Some(at) => text.len() - at - 1,
+        None => 0,
+    }
+}

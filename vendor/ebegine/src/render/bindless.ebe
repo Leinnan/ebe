@@ -1,0 +1,217 @@
+//! Materials drawn bindless, on the Ultra tier ([Renderer::set_bindless]): the values and
+//! textures of every material of the built-in kinds `pbr` and `unlit` are kept in one
+//! table that is bound once, and a draw finds its material there by a number its instances
+//! carry. Materials of one pipeline are then drawn without a bind between them, which is
+//! what lets one call draw many of them.
+//!
+//! A material has a room of 256 bytes in the table: the places of its textures and of
+//! their samplers (8 of each), then its values, at most 192 bytes. Textures and samplers
+//! are kept once however many materials read them, at most [BINDLESS_TEXTURES] and
+//! [BINDLESS_SAMPLERS]. What does not fit, or has baked light or streamed textures, is
+//! drawn with its own group as before.
+
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferDesc, Gpu, LayoutEntry, Sampler, TextureView};
+
+/// How many textures the table holds: the size of `material_textures` in the shader.
+pub const BINDLESS_TEXTURES: u32 = 1024;
+/// How many samplers the table holds: the size of `material_samplers`.
+pub const BINDLESS_SAMPLERS: u32 = 16;
+/// How many materials the table holds.
+pub const BINDLESS_MATERIALS: u32 = 4096;
+// the bytes of a material's room, and where its values start in it
+const ROOM: u64 = 256;
+const VALUES_AT: u64 = 64;
+// how many textures a material may have
+const SLOTS: usize = 8;
+// what a pass says is bound as group 2 where it is the table, not a material's own
+const FROM_TABLE: u64 = 0xffffffffffffffff;
+
+// The table and what is in it.
+struct Bindless {
+    // whether materials are drawn from it
+    on: bool,
+    // where the device has binding arrays large enough: the layout of group 2
+    layout: Option<BindLayout>,
+    numbers: Option<Buffer>,
+    // the room of each material, by its id
+    rooms: Map<u64, u32>,
+    // materials that did not fit
+    refused: Map<u64, bool>,
+    // the values of each room, copied into it at the start of each frame
+    values: Vec<Buffer>,
+    views: Vec<TextureView>,
+    view_places: Map<u64, u32>,
+    samplers: Vec<Sampler>,
+    sampler_places: Map<u64, u32>,
+    group: Option<BindGroup>,
+    // whether the group is older than what is in the table
+    stale: bool,
+    // the rooms whose values are to be copied before the next draw
+    copies: Vec<u32>,
+}
+
+/// Whether `gpu` can draw materials bindless: binding arrays as large as the table's.
+pub fn can_draw_bindless(gpu: &Gpu) -> bool {
+    let caps = gpu.caps();
+    caps.binding_arrays && caps.max_binding_array >= BINDLESS_TEXTURES && caps.max_sampler_array >= BINDLESS_SAMPLERS
+}
+
+impl Bindless {
+    fn new(gpu: &Gpu) -> Bindless {
+        let layout = if can_draw_bindless(gpu) {
+            Some(gpu.bind_layout("bindless materials", [LayoutEntry::storage(0, gpu::FRAGMENT, true), LayoutEntry::TextureArray { binding: 1, stages: gpu::FRAGMENT, count: BINDLESS_TEXTURES }, LayoutEntry::SamplerArray { binding: 2, stages: gpu::FRAGMENT, count: BINDLESS_SAMPLERS }].as_slice()))
+        } else {
+            None
+        };
+        Bindless { on: false, layout, numbers: None, rooms: Map::new(), refused: Map::new(), values: Vec::new(), views: Vec::new(), view_places: Map::new(), samplers: Vec::new(), sampler_places: Map::new(), group: None, stale: false, copies: Vec::new() }
+    }
+
+    // turns drawing from the table on or off, and says whether it is on: never where the
+    // device cannot
+    fn set_on(&mut self, gpu: &Gpu, on: bool) -> bool {
+        self.on = on && self.layout.is_some();
+        if self.on && self.numbers.is_none() {
+            self.numbers = Some(gpu.buffer_of(&BufferDesc::storage("bindless materials", BINDLESS_MATERIALS as u64 * ROOM)));
+        }
+        self.on
+    }
+
+    // the room of a material already in the table
+    fn room_of(&self, id: u64) -> Option<u32> {
+        if !self.on {
+            return None;
+        }
+        match self.rooms.get(&id) {
+            Some(room) => Some(*room),
+            None => None,
+        }
+    }
+
+    // the room of a material, given one where it fits: its values and textures with their
+    // samplers
+    fn room_for(&mut self, gpu: &Gpu, id: u64, values: &Option<Buffer>, textures: [(TextureView, Sampler)]) -> Option<u32> {
+        if !self.on {
+            return None;
+        }
+        match self.rooms.get(&id) {
+            Some(room) => return Some(*room),
+            None => {}
+        }
+        if self.refused.get(&id).is_some() {
+            return None;
+        }
+        let size = match values {
+            Some(buffer) => buffer.size(),
+            None => 0,
+        };
+        // what is new of its textures and samplers must fit beside what is there
+        let (mut new_views, mut new_samplers) = (0u32, 0u32);
+        for i in 0..textures.len() {
+            let (view, sampler) = (&textures[i].0, &textures[i].1);
+            let mut seen_view = self.view_places.get(&view.id()).is_some();
+            let mut seen_sampler = self.sampler_places.get(&sampler.id()).is_some();
+            for j in 0..i {
+                seen_view = seen_view || textures[j].0.id() == view.id();
+                seen_sampler = seen_sampler || textures[j].1.id() == sampler.id();
+            }
+            new_views += if seen_view { 0 } else { 1 };
+            new_samplers += if seen_sampler { 0 } else { 1 };
+        }
+        let fits = textures.len() <= SLOTS && size <= ROOM - VALUES_AT && self.values.len() < BINDLESS_MATERIALS as usize && self.views.len() as u32 + new_views <= BINDLESS_TEXTURES && self.samplers.len() as u32 + new_samplers <= BINDLESS_SAMPLERS;
+        let numbers = match &self.numbers {
+            Some(numbers) => numbers.clone(),
+            None => return None,
+        };
+        let values = match values {
+            Some(buffer) => buffer.clone(),
+            None => {
+                self.refused.insert(id, true);
+                return None;
+            }
+        };
+        if !fits {
+            self.refused.insert(id, true);
+            return None;
+        }
+        let mut places: Vec<u32> = Vec::new();
+        places.resize(SLOTS * 2, 0);
+        for i in 0..textures.len() {
+            let (view, sampler) = (&textures[i].0, &textures[i].1);
+            places[i] = match self.view_places.get(&view.id()) {
+                Some(place) => *place,
+                None => {
+                    let place = self.views.len() as u32;
+                    self.views.push(view.clone());
+                    self.view_places.insert(view.id(), place);
+                    place
+                }
+            };
+            places[SLOTS + i] = match self.sampler_places.get(&sampler.id()) {
+                Some(place) => *place,
+                None => {
+                    let place = self.samplers.len() as u32;
+                    self.samplers.push(sampler.clone());
+                    self.sampler_places.insert(sampler.id(), place);
+                    place
+                }
+            };
+        }
+        let room = self.values.len() as u32;
+        gpu.write_buffer(&numbers, room as u64 * ROOM, gpu::bytes_of(places.as_slice()));
+        self.values.push(values);
+        self.rooms.insert(id, room);
+        self.copies.push(room);
+        self.stale = true;
+        Some(room)
+    }
+
+    // at the start of a frame: every material's values are copied again, for what
+    // `Material::set_params` changed
+    fn begin(&mut self) {
+        if !self.on {
+            return;
+        }
+        self.copies.clear();
+        for room in 0..self.values.len() {
+            self.copies.push(room as u32);
+        }
+    }
+
+    // makes the table ready to draw from: the values copied in and the group made again
+    // where it has more in it
+    fn flush(&mut self, gpu: &Gpu) {
+        if !self.on {
+            return;
+        }
+        let numbers = match &self.numbers {
+            Some(numbers) => numbers.clone(),
+            None => return,
+        };
+        if self.copies.len() > 0 {
+            let encoder = gpu.encoder("bindless materials");
+            for room in self.copies.iter() {
+                let values = &self.values[*room as usize];
+                encoder.copy_buffer(values, 0, &numbers, *room as u64 * ROOM + VALUES_AT, values.size());
+            }
+            gpu.submit(encoder);
+            self.copies.clear();
+        }
+        if self.stale && self.views.len() > 0 {
+            let layout = match &self.layout {
+                Some(layout) => layout,
+                None => return,
+            };
+            let mut views: Vec<&TextureView> = Vec::with_capacity(self.views.len());
+            for view in self.views.iter() {
+                views.push(view);
+            }
+            let mut samplers: Vec<&Sampler> = Vec::with_capacity(self.samplers.len());
+            for sampler in self.samplers.iter() {
+                samplers.push(sampler);
+            }
+            self.group = Some(gpu.bind_group("bindless materials", layout, [Bind::storage(0, &numbers), Bind::views(1, views.as_slice()), Bind::samplers(2, samplers.as_slice())].as_slice()));
+            self.stale = false;
+        }
+    }
+}

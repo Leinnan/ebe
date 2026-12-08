@@ -1,0 +1,527 @@
+//! Parameter-driven skeletal animation state machine with 1D/2D blend spaces, one-shot
+//! masked overrides, and timed event tracks (Godot `AnimationTree` parity).
+
+use core::math3d::Vec2;
+
+/// Parameter stored in an [AnimGraph].
+#[copy]
+pub enum AnimParam {
+    /// Continuous float value (e.g. `"speed"`, `"strafe"`).
+    Float(f32),
+    /// Boolean flag (e.g. `"grounded"`, `"crouching"`).
+    Bool(bool),
+    /// One-shot trigger that resets to `false` once consumed by a transition.
+    Trigger(bool),
+}
+
+/// Condition evaluated on a [Transition].
+pub enum Condition {
+    /// Float parameter `> threshold`.
+    FloatGt(String, f32),
+    /// Float parameter `< threshold`.
+    FloatLt(String, f32),
+    /// Bool parameter equals `expected`.
+    BoolEq(String, bool),
+    /// Trigger parameter is currently set (auto-cleared when transition fires).
+    Triggered(String),
+    /// Current non-looping state has reached or passed `normalized_time` (`0..=1`, e.g. `0.95`).
+    ExitTime(f32),
+}
+
+/// What a state of an [AnimGraph] samples.
+pub enum StateSource {
+    /// A single skeletal [Clip] by index.
+    Clip(usize),
+    /// A [BlendSpace1D] driven by float parameter `param`.
+    Blend1D(BlendSpace1D, String),
+    /// A [BlendSpace2D] driven by float parameters `param_x` and `param_y`.
+    Blend2D(BlendSpace2D, String, String),
+}
+
+/// One state in an [AnimGraph].
+pub struct AnimState {
+    /// Unique state name (e.g. `"idle"`, `"locomotion"`, `"jump"`).
+    pub name: String,
+    /// Clip or blend space sampled by this state.
+    pub source: StateSource,
+    /// Whether playback loops.
+    pub looping: bool,
+    /// Speed multiplier for this state.
+    pub speed: f32,
+    /// Events fired as this state plays.
+    pub events: EventTrack,
+}
+
+/// Directed transition between states (or from any state when `from` is `None`).
+pub struct Transition {
+    /// Source state index, or `None` for an Any-State transition.
+    pub from: Option<usize>,
+    /// Target state index.
+    pub to: usize,
+    /// Crossfade duration in seconds.
+    pub fade: f32,
+    /// All conditions must hold for the transition to fire.
+    pub conditions: Vec<Condition>,
+}
+
+#[copy]
+struct ActiveState {
+    state: usize,
+    time: f32,
+    phase: f32,
+}
+
+#[copy]
+struct LayerClip {
+    clip: usize,
+    time: f32,
+    looping: bool,
+}
+
+struct AnimLayer {
+    name: String,
+    mask: BoneMask,
+    additive: bool,
+    weight: f32,
+    current: Option<LayerClip>,
+    previous: Option<LayerClip>,
+    elapsed: f32,
+    fade: f32,
+}
+
+struct OneShot {
+    clip: usize,
+    mask: Option<BoneMask>,
+    additive: bool,
+    time: f32,
+    fade_in: f32,
+    fade_out: f32,
+    weight: f32,
+    active: bool,
+}
+
+/// Parameter-driven animation state machine with crossfading, 1D/2D blend spaces, one-shot
+/// masked overlays, and event firing.
+pub struct AnimGraph {
+    clips: Vec<Clip>,
+    states: Vec<AnimState>,
+    transitions: Vec<Transition>,
+    params: Map<String, AnimParam>,
+    current: Option<ActiveState>,
+    previous: Option<ActiveState>,
+    fade: f32,
+    fade_time: f32,
+    layers: Vec<AnimLayer>,
+    oneshots: Vec<OneShot>,
+    /// Global playback speed multiplier.
+    pub speed: f32,
+}
+
+impl AnimGraph {
+    /// Creates an empty graph over `clips`.
+    pub fn new(clips: Vec<Clip>) -> AnimGraph {
+        AnimGraph {
+            clips,
+            states: Vec::new(),
+            transitions: Vec::new(),
+            params: Map::new(),
+            current: None,
+            previous: None,
+            fade: 0.0,
+            fade_time: 0.0,
+            layers: Vec::new(),
+            oneshots: Vec::new(),
+            speed: 1.0,
+        }
+    }
+
+    /// Adds a single-clip state and returns its state index. The first added state becomes
+    /// the initial active state.
+    pub fn add_clip_state(&mut self, name: str, clip: usize, looping: bool) -> usize {
+        self.add_state(AnimState {
+            name: String::from(name),
+            source: StateSource::Clip(clip),
+            looping,
+            speed: 1.0,
+            events: EventTrack::new(),
+        })
+    }
+
+    /// Adds a [BlendSpace1D] state driven by float parameter `param`.
+    pub fn add_blend1d_state(&mut self, name: str, space: BlendSpace1D, param: str, looping: bool) -> usize {
+        self.add_state(AnimState {
+            name: String::from(name),
+            source: StateSource::Blend1D(space, String::from(param)),
+            looping,
+            speed: 1.0,
+            events: EventTrack::new(),
+        })
+    }
+
+    /// Adds a [BlendSpace2D] state driven by float parameters `param_x` and `param_y`.
+    pub fn add_blend2d_state(&mut self, name: str, space: BlendSpace2D, param_x: str, param_y: str, looping: bool) -> usize {
+        self.add_state(AnimState {
+            name: String::from(name),
+            source: StateSource::Blend2D(space, String::from(param_x), String::from(param_y)),
+            looping,
+            speed: 1.0,
+            events: EventTrack::new(),
+        })
+    }
+
+    /// Adds a custom [AnimState] and returns its index.
+    pub fn add_state(&mut self, state: AnimState) -> usize {
+        let idx = self.states.len();
+        self.states.push(state);
+        if self.current.is_none() {
+            self.current = Some(ActiveState { state: idx, time: 0.0, phase: 0.0 });
+        }
+        idx
+    }
+
+    /// Finds a state index by name.
+    pub fn find_state(&self, name: str) -> Option<usize> {
+        for i in 0..self.states.len() {
+            if self.states[i].name.as_str() == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Attaches a timed event to state `state`.
+    pub fn add_event(&mut self, state: usize, time: f32, name: str, tag: u32) {
+        if state < self.states.len() {
+            self.states[state].events.add(time, name, tag);
+        }
+    }
+
+    /// Adds a conditional transition from `from` (`None` = AnyState) to `to` with crossfade
+    /// duration `fade` seconds.
+    pub fn add_transition(&mut self, from: Option<usize>, to: usize, fade: f32, conditions: Vec<Condition>) {
+        self.transitions.push(Transition { from, to, fade: fade.max(0.0), conditions });
+    }
+
+    /// Sets a float parameter.
+    pub fn set_float(&mut self, name: str, value: f32) {
+        self.params.insert(String::from(name), AnimParam::Float(value));
+    }
+
+    /// Sets a bool parameter.
+    pub fn set_bool(&mut self, name: str, value: bool) {
+        self.params.insert(String::from(name), AnimParam::Bool(value));
+    }
+
+    /// Arms a trigger parameter (consumed automatically by the first matching transition).
+    pub fn trigger(&mut self, name: str) {
+        self.params.insert(String::from(name), AnimParam::Trigger(true));
+    }
+
+    /// Reads a float parameter (`0.0` if unset).
+    pub fn get_float(&self, name: str) -> f32 {
+        match self.params.get(&String::from(name)) {
+            Some(AnimParam::Float(v)) => *v,
+            _ => 0.0,
+        }
+    }
+
+    /// Reads a bool parameter (`false` if unset).
+    pub fn get_bool(&self, name: str) -> bool {
+        match self.params.get(&String::from(name)) {
+            Some(AnimParam::Bool(v)) => *v,
+            _ => false,
+        }
+    }
+
+    /// Fires a non-looping one-shot clip (e.g. sword swing, flinch, reload) over the active
+    /// state through an optional [BoneMask], fading in and out smoothly.
+    pub fn fire_oneshot(&mut self, clip: usize, mask: Option<BoneMask>, additive: bool, fade_in: f32, fade_out: f32) {
+        self.oneshots.push(OneShot {
+            clip,
+            mask,
+            additive,
+            time: 0.0,
+            fade_in: fade_in.max(0.0),
+            fade_out: fade_out.max(0.0),
+            weight: if fade_in <= 0.0 { 1.0 } else { 0.0 },
+            active: true,
+        });
+    }
+
+    /// Name of the currently active state (or `""` if the graph has no states).
+    pub fn current_state_name(&self) -> str {
+        match self.current {
+            Some(a) => self.states[a.state].name.as_str(),
+            None => "",
+        }
+    }
+
+    /// Index of the currently active state.
+    pub fn current_state(&self) -> Option<usize> {
+        match self.current {
+            Some(a) => Some(a.state),
+            None => None,
+        }
+    }
+
+    /// Adds an initially empty layer. Layers are applied in this order before one-shots.
+    pub fn add_layer(&mut self, name: str, mask: BoneMask, additive: bool) -> usize {
+        self.layers.push(AnimLayer {
+            name: String::from(name), mask, additive, weight: 1.0,
+            current: None, previous: None, elapsed: 0.0, fade: 0.0,
+        });
+        self.layers.len() - 1
+    }
+
+    /// Finds the first layer with this name.
+    pub fn find_layer(&self, name: str) -> Option<usize> {
+        self.layers.iter().position(|layer| layer.name.as_str() == name)
+    }
+
+    /// Starts or crossfades to a clip. Repeatedly setting the same clip and loop mode
+    /// preserves playback time. A non-looping clip holds its final pose.
+    pub fn set_layer_clip(&mut self, layer: usize, clip: usize, looping: bool, fade: f32) {
+        if layer >= self.layers.len() || clip >= self.clips.len() {
+            return;
+        }
+        let layer = &mut self.layers[layer];
+        if let Some(active) = layer.current {
+            if active.clip == clip && active.looping == looping {
+                return;
+            }
+        }
+        layer.previous = layer.current;
+        layer.current = Some(LayerClip { clip, time: 0.0, looping });
+        layer.elapsed = 0.0;
+        layer.fade = fade.max(0.0);
+    }
+
+    /// Sets the layer's contribution from 0 to 1 without stopping its playback.
+    pub fn set_layer_weight(&mut self, layer: usize, weight: f32) {
+        if layer < self.layers.len() {
+            self.layers[layer].weight = weight.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Evaluates transitions, advances state & one-shot timers by `dt`, and returns every
+    /// [AnimEvent] fired during this step.
+    pub fn update(&mut self, dt: f32) -> Vec<AnimEvent> {
+        let mut fired: Vec<AnimEvent> = Vec::new();
+        for layer in self.layers.iter_mut() {
+            layer.elapsed = (layer.elapsed + dt.max(0.0)).min(layer.fade);
+            if layer.elapsed >= layer.fade {
+                layer.previous = None;
+            }
+            if let Some(active) = &mut layer.current {
+                advance_layer(active, &self.clips[active.clip], dt * self.speed);
+            }
+            if let Some(active) = &mut layer.previous {
+                advance_layer(active, &self.clips[active.clip], dt * self.speed);
+            }
+        }
+        let cur = match self.current {
+            Some(c) => c,
+            None => return fired,
+        };
+
+        // Advance active state and collect events
+        let (next_cur, dur) = self.advance_state(cur, dt * self.speed);
+        self.states[cur.state].events.collect_between(cur.time, next_cur.time, dur, self.states[cur.state].looping, &mut fired);
+        self.current = Some(next_cur);
+
+        // Advance previous state during crossfade
+        if let Some(prev) = self.previous {
+            self.fade += dt;
+            if self.fade >= self.fade_time {
+                self.previous = None;
+            } else {
+                let (next_prev, _) = self.advance_state(prev, dt * self.speed);
+                self.previous = Some(next_prev);
+            }
+        }
+
+        // Evaluate transitions from current state (or AnyState)
+        let cur_idx = next_cur.state;
+        let cur_norm = if dur > 0.0 { (next_cur.time / dur).clamp(0.0, 1.0) } else { 1.0 };
+        let mut chosen: Option<usize> = None;
+        for ti in 0..self.transitions.len() {
+            let tr = &self.transitions[ti];
+            let matches_from = match tr.from {
+                Some(f) => f == cur_idx,
+                None => tr.to != cur_idx,
+            };
+            if !matches_from || tr.to >= self.states.len() {
+                continue;
+            }
+            if self.all_conditions_met(tr.conditions.as_slice(), cur_norm) {
+                chosen = Some(ti);
+                break;
+            }
+        }
+        if let Some(ti) = chosen {
+            let to = self.transitions[ti].to;
+            let fade_time = self.transitions[ti].fade;
+            // Consume any Trigger conditions used by this transition
+            let mut consume: Vec<String> = Vec::new();
+            for c in self.transitions[ti].conditions.iter() {
+                match c {
+                    Condition::Triggered(name) => consume.push(name.clone()),
+                    _ => {}
+                }
+            }
+            for name in consume.iter() {
+                self.params.insert(name.clone(), AnimParam::Trigger(false));
+            }
+            if fade_time > 0.0 {
+                self.previous = self.current;
+                self.fade = 0.0;
+                self.fade_time = fade_time;
+            } else {
+                self.previous = None;
+            }
+            self.current = Some(ActiveState { state: to, time: 0.0, phase: 0.0 });
+        }
+
+        // Advance one-shots
+        let mut i = 0;
+        while i < self.oneshots.len() {
+            let o = &mut self.oneshots[i];
+            if o.clip >= self.clips.len() {
+                self.oneshots.remove(i);
+                continue;
+            }
+            let len = self.clips[o.clip].duration().max(0.0001);
+            o.time += dt * self.speed;
+            if o.time >= len {
+                self.oneshots.remove(i);
+                continue;
+            }
+            let w_in = if o.fade_in > 0.0 { (o.time / o.fade_in).clamp(0.0, 1.0) } else { 1.0 };
+            let left = (len - o.time).max(0.0);
+            let w_out = if o.fade_out > 0.0 { (left / o.fade_out).clamp(0.0, 1.0) } else { 1.0 };
+            o.weight = w_in.min(w_out);
+            i += 1;
+        }
+
+        fired
+    }
+
+    /// Samples the active state (with crossfade and one-shot overrides) into `pose`.
+    /// Create `scratch` from the same skeleton as `pose` for blends between states.
+    pub fn sample(&self, pose: &mut Pose, scratch: &mut Pose) {
+        if let Some(cur) = self.current {
+            match self.previous {
+                Some(prev) => {
+                    let t = if self.fade_time > 0.0 { (self.fade / self.fade_time).clamp(0.0, 1.0) } else { 1.0 };
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    self.sample_state(prev, pose);
+                    self.sample_state(cur, scratch);
+                    pose.blend(scratch, smooth);
+                }
+                None => self.sample_state(cur, pose),
+            }
+        } else if !self.layers.is_empty() {
+            pose.reset();
+        } else {
+            return;
+        }
+        for layer in self.layers.iter() {
+            if layer.current.is_some() && layer.weight > 0.0 {
+                pose.sample_layer(self.clips.as_slice(), layer);
+            }
+        }
+        for o in self.oneshots.iter() {
+            if !o.active || o.weight <= 0.0001 || o.clip >= self.clips.len() {
+                continue;
+            }
+            let clip = &self.clips[o.clip];
+            if o.additive {
+                let mask = match &o.mask {
+                    Some(m) => Some(m),
+                    None => None,
+                };
+                pose.add_clip(clip, o.time, false, o.weight, mask);
+            } else {
+                match &o.mask {
+                    Some(m) => pose.blend_clip_masked(clip, o.time, false, o.weight, m),
+                    None => pose.blend_clip(clip, o.time, false, o.weight),
+                }
+            }
+        }
+    }
+
+    fn state_duration(&self, state_idx: usize) -> f32 {
+        match &self.states[state_idx].source {
+            StateSource::Clip(c) => if *c < self.clips.len() { self.clips[*c].duration() } else { 0.0 },
+            StateSource::Blend1D(space, param) => space.blended_duration(self.clips.as_slice(), self.get_float(param.as_str())),
+            StateSource::Blend2D(space, px, py) => space.blended_duration(self.clips.as_slice(), Vec2::new(self.get_float(px.as_str()), self.get_float(py.as_str()))),
+        }
+    }
+
+    fn advance_state(&self, active: ActiveState, step: f32) -> (ActiveState, f32) {
+        let st = &self.states[active.state];
+        let dur = self.state_duration(active.state);
+        let scaled = step * st.speed;
+        let mut time = active.time + scaled;
+        let mut phase = active.phase;
+        if dur > 0.0001 {
+            phase += scaled / dur;
+            if st.looping {
+                time = time - (time / dur).floor() * dur;
+                phase = phase - phase.floor();
+            } else {
+                time = time.clamp(0.0, dur);
+                phase = phase.clamp(0.0, 1.0);
+            }
+        }
+        (ActiveState { state: active.state, time, phase }, dur)
+    }
+
+    fn sample_state(&self, active: ActiveState, pose: &mut Pose) {
+        let st = &self.states[active.state];
+        match &st.source {
+            StateSource::Clip(c) => {
+                if *c < self.clips.len() {
+                    pose.sample(&self.clips[*c], active.time, st.looping);
+                }
+            }
+            StateSource::Blend1D(space, param) => {
+                let v = self.get_float(param.as_str());
+                space.sample(self.clips.as_slice(), v, active.time, active.phase, st.looping, pose);
+            }
+            StateSource::Blend2D(space, px, py) => {
+                let v = Vec2::new(self.get_float(px.as_str()), self.get_float(py.as_str()));
+                space.sample(self.clips.as_slice(), v, active.time, active.phase, st.looping, pose);
+            }
+        }
+    }
+
+    fn all_conditions_met(&self, conds: [Condition], cur_norm: f32) -> bool {
+        for c in conds.iter() {
+            let ok = match c {
+                Condition::FloatGt(name, threshold) => self.get_float(name.as_str()) > *threshold,
+                Condition::FloatLt(name, threshold) => self.get_float(name.as_str()) < *threshold,
+                Condition::BoolEq(name, expected) => self.get_bool(name.as_str()) == *expected,
+                Condition::Triggered(name) => match self.params.get(name) {
+                    Some(AnimParam::Trigger(v)) => *v,
+                    _ => false,
+                },
+                Condition::ExitTime(norm) => cur_norm >= *norm,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn advance_layer(active: &mut LayerClip, clip: &Clip, dt: f32) {
+    let duration = clip.duration();
+    let next = active.time + dt;
+    active.time = if active.looping && duration > 0.0 {
+        ((next % duration) + duration) % duration
+    } else {
+        next.clamp(0.0, duration)
+    };
+}

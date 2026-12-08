@@ -1,0 +1,160 @@
+//! Pictures kept beside a program's tests. A frame drawn now is compared with the picture
+//! of it that was kept when it was last looked at and found right, so that a change to a
+//! shader or to the order of a frame that moves what is on the screen is seen, where a
+//! test of a few texels would not see it.
+//!
+//! ```ebe no_run
+//! # use ebegine::app::{App, AppDesc};
+//! # let mut app = App::new(&AppDesc::headless(320, 240))?;
+//! let golden = Golden::new("golden");
+//! golden.check("yard", &app.captured()?)?;
+//! ```
+//!
+//! GPUs round and filter each their own way, so two pictures are the same when they are
+//! near enough: the mean difference of their channels is small, and few pixels are far
+//! off ([Golden::mean], [Golden::share]). `ebe test --update`, or the environment variable
+//! `UPDATE_GOLDEN=1` for a program that is not a test, keeps what is drawn now instead of
+//! comparing it; look at the pictures before they are committed.
+
+use core::env;
+use core::fs;
+use gfx_core::Image;
+
+/// How far two images of one size are from each other.
+#[copy]
+pub struct Difference {
+    /// The mean difference of a channel, where black to white is 255.
+    pub mean: f32,
+    /// The largest difference of a channel.
+    pub worst: u8,
+    /// The share of the pixels of which some channel differs by more than was allowed,
+    /// from 0 to 1.
+    pub share: f32,
+}
+
+/// How far `a` is from `b`, counting a pixel as off when one of its channels differs by
+/// more than `allowed`. `None` when they are not of one size.
+pub fn difference(a: &Image, b: &Image, allowed: u8) -> Option<Difference> {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return None;
+    }
+    let mut sum = 0u64;
+    let mut worst = 0u8;
+    let mut off = 0usize;
+    let mut i = 0;
+    while i + 3 < a.pixels.len() {
+        let mut most = 0u8;
+        for c in 0..4 {
+            let (x, y) = (a.pixels[i + c], b.pixels[i + c]);
+            let d = if x > y { x - y } else { y - x };
+            sum += d as u64;
+            if d > most {
+                most = d;
+            }
+        }
+        if most > worst {
+            worst = most;
+        }
+        if most > allowed {
+            off += 1;
+        }
+        i += 4;
+    }
+    let pixels = a.pixels.len() / 4;
+    if pixels == 0 {
+        return Some(Difference { mean: 0.0, worst: 0, share: 0.0 });
+    }
+    Some(Difference { mean: sum as f32 / (pixels * 4) as f32, worst, share: off as f32 / pixels as f32 })
+}
+
+/// A directory of kept pictures, and how near a new one has to be.
+pub struct Golden {
+    /// Where the pictures are, each `name.png`.
+    pub dir: String,
+    /// The most the mean difference of a channel may be: 1.5 unless said.
+    pub mean: f32,
+    /// The difference of a channel past which a pixel counts as off: 32 unless said.
+    pub allowed: u8,
+    /// The most of the pixels that may be off, from 0 to 1: 0.01 unless said. Edges move
+    /// by a pixel between GPUs.
+    pub share: f32,
+    /// Whether pictures are kept instead of compared: set by `UPDATE_GOLDEN`.
+    pub update: bool,
+}
+
+impl Golden {
+    /// The pictures kept in `dir`.
+    pub fn new(dir: str) -> Golden {
+        let asked = match env::var("UPDATE_GOLDEN") {
+            Some(value) => !value.is_empty() && value.as_str() != "0",
+            None => false,
+        };
+        // `ebe test --update` says it this way
+        let update = asked || env::var("EBE_UPDATE").is_some();
+        Golden { dir: String::from(dir), mean: 1.5, allowed: 32, share: 0.01, update }
+    }
+
+    /// The pictures kept beside a test: in the directory `testdata` of the test's package,
+    /// where `Test::golden` keeps text. `ebe test --update` keeps what is drawn.
+    pub fn beside_tests() -> Golden {
+        match env::var("EBE_TEST_DIR") {
+            Some(dir) => Golden::new(format("{}/testdata", dir).as_str()),
+            None => Golden::new("testdata"),
+        }
+    }
+
+    /// The same with other limits to the mean difference and to the share of pixels off.
+    pub fn within(self, mean: f32, share: f32) -> Golden {
+        Golden { mean, share, ..self }
+    }
+
+    /// The file of the picture called `name`.
+    pub fn path(&self, name: str) -> String {
+        format("{}/{}.png", self.dir, name)
+    }
+
+    /// How far `image` is from the picture kept as `name`: an error when there is none, it
+    /// cannot be read, or it is of another size.
+    pub fn compare(&self, name: str, image: &Image) -> Result<Difference, String> {
+        let path = self.path(name);
+        let bytes = match fs::read(path.as_str()) {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(format("no picture is kept as {}: `ebe test --update`, or UPDATE_GOLDEN=1 for a program, keeps this one", path)),
+        };
+        let kept = match Image::decode(bytes.as_slice()) {
+            Ok(kept) => kept,
+            Err(e) => return Err(format("{}: {}", path, e)),
+        };
+        match difference(image, &kept, self.allowed) {
+            Some(found) => Ok(found),
+            None => Err(format("{} is {}x{}, and what was drawn {}x{}", path, kept.width, kept.height, image.width, image.height)),
+        }
+    }
+
+    /// Whether `image` is the picture kept as `name`, near enough. When it is not, what
+    /// was drawn is saved in the system's temporary directory and the error says where, to
+    /// be looked at beside the one kept. With `UPDATE_GOLDEN` set the image is kept as the
+    /// picture instead, and that is all.
+    pub fn check(&self, name: str, image: &Image) -> Result<(), String> {
+        let path = self.path(name);
+        if self.update {
+            fs::create_dir_all(self.dir.as_str()).map_err(|e| format("{}: {}", self.dir, e))?;
+            return image.save_png(path.as_str());
+        }
+        let said = match self.compare(name, image) {
+            Ok(found) => {
+                if found.mean <= self.mean && found.share <= self.share {
+                    return Ok(());
+                }
+                format("{} is not what was drawn: a mean difference of {} (at most {}), {}% of the pixels off (at most {}%), the worst by {}", path, found.mean, self.mean, found.share * 100.0, self.share * 100.0, found.worst)
+            }
+            Err(said) => said,
+        };
+        let dir = format("{}", env::temp_dir().join("ebegine-golden"));
+        let drawn = format("{}/{}.png", dir, name);
+        if fs::create_dir_all(dir.as_str()).is_ok() && image.save_png(drawn.as_str()).is_ok() {
+            return Err(format("{}; what was drawn is in {}", said, drawn));
+        }
+        Err(said)
+    }
+}

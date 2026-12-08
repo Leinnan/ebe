@@ -173,7 +173,7 @@ fn llvm_objects_describe_lines_and_locals() {
     }
     let ws = Workspace::single(MAIN);
     for profile in [ebe_engine::BuildProfile::Dev, ebe_engine::BuildProfile::Release] {
-        let options = ebe_engine::BuildOptions { backend: ebe_engine::Backend::Llvm, profile, hot: false, standalone: false };
+        let options = ebe_engine::BuildOptions { backend: ebe_engine::Backend::Llvm, profile, ..ebe_engine::BuildOptions::default() };
         let built = ws.engine().build_with(options);
         assert!(built.output.is_some(), "{}", common::render(&ws.root, &built));
         let dir = ws.own().join("obj").join("build-variants").join(options.profile_name()).join("llvm");
@@ -182,7 +182,10 @@ fn llvm_objects_describe_lines_and_locals() {
             for (name, lines, _) in units(&object) {
                 if name == "src/main.ebe" {
                     found = true;
-                    assert!(lines.contains(&9), "{profile:?}: {lines:?}");
+                    // a release build folds the loop, line 9, into a constant once core's
+                    // range is inlined; the call to `println` on line 11 stays
+                    let line = if profile == ebe_engine::BuildProfile::Dev { 9 } else { 11 };
+                    assert!(lines.contains(&line), "{profile:?}: {lines:?}");
                 }
             }
             if profile == ebe_engine::BuildProfile::Dev {
@@ -236,17 +239,18 @@ fn gdb_stops_at_a_line_and_shows_where() {
     assert!(text.contains("square") && text.contains("main.ebe:9"), "{text}");
 }
 
-/// `EBE_BACKTRACE=1` makes a panic list the functions it happened in, innermost first.
+/// A panic in a development build lists the functions it happened in, innermost first;
+/// `EBE_BACKTRACE=0` turns that off.
 #[test]
-fn a_panic_shows_where_it_happened_when_asked() {
+fn a_panic_shows_where_it_happened() {
     let ws = Workspace::single(
         "fn inner(v: Vec<i32>) -> i32 {\n    v[5]\n}\n\nfn middle(n: i32) -> i32 {\n    let mut v = Vec::new();\n    v.push(n);\n    inner(v)\n}\n\nfn main() {\n    println(\"{}\", middle(3));\n}\n",
     );
     let exe = ws.engine().build().output.unwrap();
-    let plain = Command::new(&exe).env_remove("EBE_BACKTRACE").output().unwrap();
+    let plain = Command::new(&exe).env("EBE_BACKTRACE", "0").output().unwrap();
     let plain = String::from_utf8_lossy(&plain.stderr);
     assert!(plain.contains("index out of bounds") && !plain.contains("backtrace"), "{plain}");
-    let traced = Command::new(&exe).env("EBE_BACKTRACE", "1").output().unwrap();
+    let traced = Command::new(&exe).env_remove("EBE_BACKTRACE").output().unwrap();
     let traced = String::from_utf8_lossy(&traced.stderr);
     if cfg!(windows) {
         assert!(traced.contains("no backtrace on Windows"), "{traced}");

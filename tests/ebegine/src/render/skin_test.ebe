@@ -1,0 +1,229 @@
+// Skins: a mesh whose vertices follow bones, bent by the matrices a draw list is given.
+
+use core::math3d::{Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::Format;
+use ebegine::render;
+use ebegine::render::{DrawList, KindDesc, Lighting, MaterialDesc, Mesh, MeshBuilder, Shadows};
+
+/// A bar from -0.75 to 0.75 up and half a unit wide, of two quads one over the other. The
+/// vertices of its top edge follow bone 1, the others bone 0.
+fn bar_builder() -> MeshBuilder {
+    let mut builder = MeshBuilder::new();
+    let rows = [(-0.75f32, 0.0f32, 0u16, 0u16), (0.0, 0.75, 0, 1)];
+    for row in rows {
+        let (low, high, bone_low, bone_high) = row;
+        let a = builder.vertex(Vec3::new(-0.25, high, 0.0), Vec3::Z, Vec2::new(0.0, 0.0));
+        let b = builder.vertex(Vec3::new(-0.25, low, 0.0), Vec3::Z, Vec2::new(0.0, 1.0));
+        let c = builder.vertex(Vec3::new(0.25, low, 0.0), Vec3::Z, Vec2::new(1.0, 1.0));
+        let d = builder.vertex(Vec3::new(0.25, high, 0.0), Vec3::Z, Vec2::new(1.0, 0.0));
+        builder.quad(a, b, c, d);
+        for bone in [bone_high, bone_low, bone_low, bone_high] {
+            builder.joints.push([bone, 0, 0, 0]);
+            builder.weights.push(Vec4::new(1.0, 0.0, 0.0, 0.0));
+        }
+    }
+    builder
+}
+
+fn bar(stage: &Stage) -> Mesh {
+    bar_builder().build(&stage.gpu, "bar")
+}
+
+/// The bones of the bar with its top pushed `by` to the right.
+fn pushed(by: f32) -> [Mat4; 2] {
+    [Mat4::IDENTITY, Mat4::from_translation(Vec3::new(by, 0.0, 0.0))]
+}
+
+#[test]
+fn a_mesh_keeps_bones_and_weights_when_every_vertex_has_them() {
+    let stage = stage(Format::Rgba8);
+    let mut builder = bar_builder();
+    assert_eq(builder.packed_skin().len(), 8 * 6);
+    // the second vertex of the second quad: bone 0 alone, the first: bone 1
+    assert_eq(builder.packed_skin()[4 * 6], 1);
+    assert_eq(builder.packed_skin()[5 * 6], 0);
+    assert_eq(builder.packed_skin()[5 * 6 + 2], 1.0f32.to_bits());
+    assert(builder.build(&stage.gpu, "bar").is_skinned());
+    assert_eq(render::SKIN_SIZE, 24);
+    // a vertex without them, and the mesh is a plain one
+    let _ = builder.weights.pop();
+    assert_eq(builder.packed_skin().len(), 0);
+    assert(!builder.build(&stage.gpu, "bar").is_skinned());
+    assert(!plate(&stage, 1.0).is_skinned());
+}
+
+#[test]
+fn a_skin_bends_a_mesh() {
+    let mut stage = stage(Format::Rgba8);
+    let (bar, red) = (bar(&stage), red(&stage));
+    let mut list = DrawList::new();
+
+    // as it was modelled: a column in the middle
+    let straight = list.skin(pushed(0.0).as_slice());
+    list.draw_skinned(&bar, &red, Mat4::IDENTITY, straight);
+    assert_eq(list.skin_count(), 1);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 26, 20), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 44, 20), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 26, 44), (255, 0, 0));
+
+    // its top pushed half a unit to the right: the upper half leans, the lower stays
+    list.clear();
+    let leaning = list.skin(pushed(0.5).as_slice());
+    list.draw_skinned(&bar, &red, Mat4::IDENTITY, leaning);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 26, 20), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 44, 20), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 52, 10), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 26, 44), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 44, 44), (0, 0, 0));
+
+    // the bent mesh is then placed as any mesh is
+    list.clear();
+    let leaning = list.skin(pushed(0.5).as_slice());
+    list.draw_skinned(&bar, &red, Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)), leaning);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 28, 20), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 44, 20), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 10, 44), (255, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn each_draw_has_its_own_skin() {
+    let mut stage = stage(Format::Rgba8);
+    let (bar, red) = (bar(&stage), red(&stage));
+    let mut list = DrawList::new();
+    // the same mesh and material twice, side by side, leaning apart
+    let left = list.skin(pushed(-0.25).as_slice());
+    let right = list.skin(pushed(0.25).as_slice());
+    list.draw_skinned(&bar, &red, Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)), left);
+    list.draw_skinned(&bar, &red, Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0)), right);
+    assert_eq(list.batch_count(), 2);
+    let texels = show(&mut stage, &front(), &list);
+    // a call each, unless an instance says which bones are its own
+    assert_eq(stage.renderer.stats().draws, if stage.gpu.tier().at_least(gpu::Tier::High) { 1 } else { 2 });
+    // at the top the two are a unit and a half apart, at the bottom a unit
+    assert_eq(at(texels.as_slice(), 8, 9), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 56, 9), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 20, 9), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 16, 50), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 48, 50), (255, 0, 0));
+
+    // plain draws of the mesh go with them, unbent, and one skin serves several draws
+    list.clear();
+    let leaning = list.skin(pushed(0.5).as_slice());
+    list.draw(&bar, &red, Mat4::from_translation(Vec3::new(-0.6, 0.0, 0.0)));
+    list.draw_skinned(&bar, &red, Mat4::IDENTITY, leaning);
+    list.draw_skinned(&bar, &green(&stage), Mat4::from_translation(Vec3::new(0.0, 0.0, -0.5)), leaning);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 10, 12), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 52, 10), (255, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_cannot_be_skinned_is_drawn_plain() {
+    let mut stage = stage(Format::Rgba8);
+    let (bar, red) = (bar(&stage), red(&stage));
+    let mut list = DrawList::new();
+    // a mesh without bones
+    let leaning = list.skin(pushed(0.5).as_slice());
+    list.draw_skinned(&plate(&stage, 0.5), &red, Mat4::IDENTITY, leaning);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 32, 32), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 44, 30), (0, 0, 0));
+
+    // a skin of another filling of the list
+    list.clear();
+    list.draw_skinned(&bar, &red, Mat4::IDENTITY, leaning);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 26, 20), (255, 0, 0));
+
+    // a kind that was not made for skins
+    stage.library.add("flat", "
+fn surface(in: SurfaceIn) -> Surface {
+    var s = surface_of(in);
+    s.color = vec3f(0.0, 0.0, 1.0);
+    return s;
+}
+");
+    let flat = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("flat")).unwrap();
+    let blue = stage.renderer.material(&stage.gpu, &MaterialDesc::new(flat));
+    list.clear();
+    let leaning = list.skin(pushed(0.5).as_slice());
+    list.draw_skinned(&bar, &blue, Mat4::IDENTITY, leaning);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 26, 20), (0, 0, 255));
+    assert_eq(at(texels.as_slice(), 44, 20), (0, 0, 0));
+
+    // the same kind made for them, with no values or textures of its own
+    let bendy = stage.renderer.kind(&stage.gpu, &mut stage.library, &KindDesc::new("flat").skinned()).unwrap();
+    let blue = stage.renderer.material(&stage.gpu, &MaterialDesc::new(bendy));
+    list.clear();
+    let leaning = list.skin(pushed(0.5).as_slice());
+    list.draw_skinned(&bar, &blue, Mat4::IDENTITY, leaning);
+    let texels = show(&mut stage, &front(), &list);
+    assert_eq(at(texels.as_slice(), 26, 20), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 44, 20), (0, 0, 255));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_skinned_mesh_is_lit_and_casts_the_shadow_of_its_pose() {
+    let mut stage = stage(Format::Rgba8);
+    let (ground, bar, chalk) = (plate(&stage, 2.0), bar(&stage), chalk(&stage));
+    let mut lighting = Lighting::dark();
+    lighting.sun = Some(sun_along(Vec3::new(-1.0, 0.0, -1.0), 1.0, true));
+    lighting.shadows = Shadows { cascades: 1, distance: 12.0, ..Shadows::new() };
+    // the bar half a unit over the ground, the sun from the right at 45 degrees: the
+    // shadow is half a unit to the left of the bar
+    let lifted = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5));
+    let mut list = DrawList::new();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    let straight = list.skin(pushed(0.0).as_slice());
+    list.draw_skinned(&bar, &chalk, lifted, straight);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(at(texels.as_slice(), 11, 20).0 < 8);
+    assert(at(texels.as_slice(), 28, 20).0 > 150);
+    assert(at(texels.as_slice(), 50, 20).0 > 150);
+
+    // leaning, its shadow leans with it
+    list.clear();
+    list.draw(&ground, &chalk, Mat4::IDENTITY);
+    let leaning = list.skin(pushed(0.5).as_slice());
+    list.draw_skinned(&bar, &chalk, lifted, leaning);
+    let texels = show_lit(&mut stage, &front(), &list, &lighting, false);
+    assert(at(texels.as_slice(), 11, 20).0 > 150);
+    assert(at(texels.as_slice(), 28, 20).0 < 8);
+    // the bar itself, in the sun
+    assert(at(texels.as_slice(), 40, 20).0 > 150);
+    // the lower half and its shadow stay
+    assert(at(texels.as_slice(), 11, 44).0 < 8);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_frame_holds_more_skins_than_the_renderer_had_room_for() {
+    let mut stage = stage(Format::Rgba8);
+    let (bar, red) = (bar(&stage), red(&stage));
+    let mut list = DrawList::new();
+    // forty skins of the most bones a skin has, the last one leaning
+    let mut bones: Vec<Mat4> = Vec::new();
+    bones.resize(render::MAX_BONES + 10, Mat4::IDENTITY);
+    for _ in 0..39 {
+        let skin = list.skin(bones.as_slice());
+        list.draw_skinned(&bar, &red, Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)), skin);
+    }
+    bones[1] = Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0));
+    let leaning = list.skin(bones.as_slice());
+    list.draw_skinned(&bar, &red, Mat4::IDENTITY, leaning);
+    for _ in 0..2 {
+        let texels = show(&mut stage, &front(), &list);
+        assert_eq(at(texels.as_slice(), 44, 20), (255, 0, 0));
+        assert_eq(at(texels.as_slice(), 26, 20), (255, 0, 0));
+        assert_eq(at(texels.as_slice(), 52, 10), (255, 0, 0));
+    }
+    assert(clean(&mut stage));
+}

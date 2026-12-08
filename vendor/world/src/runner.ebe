@@ -1,0 +1,366 @@
+// The runner: a world with the schedules of a game's frame, its states and its fixed-rate
+// clock.
+
+use core::sync::Arc;
+use core::thread::Pool;
+use core::time::Instant;
+
+/// Where in a frame a system runs, after Bevy's schedules. A [Runner] runs the startup
+/// stages once, before the first frame, and then each frame: `First`, `PreUpdate`, the
+/// state transitions, the fixed stages as many times as the fixed clock says
+/// (`FixedFirst` to `FixedLast`), `Update`, `PostUpdate` and `Last`.
+#[copy]
+#[reflect]
+pub enum Stage {
+    /// Once, before [Stage::Startup].
+    PreStartup,
+    /// Once, before the first frame.
+    Startup,
+    /// Once, after [Stage::Startup]; the first states are entered after it.
+    PostStartup,
+    /// First in each frame.
+    First,
+    /// Each frame, before the state transitions.
+    PreUpdate,
+    /// First in each fixed tick.
+    FixedFirst,
+    /// Each fixed tick, before [Stage::FixedUpdate].
+    FixedPreUpdate,
+    /// Each fixed tick: where a game's simulation goes.
+    FixedUpdate,
+    /// Each fixed tick, after [Stage::FixedUpdate].
+    FixedPostUpdate,
+    /// Last in each fixed tick.
+    FixedLast,
+    /// Each frame, after the state transitions and the fixed ticks.
+    Update,
+    /// Each frame, after [Stage::Update].
+    PostUpdate,
+    /// Last in each frame.
+    Last,
+}
+
+impl Stage {
+    fn index(self) -> usize {
+        match self {
+            Stage::PreStartup => 0,
+            Stage::Startup => 1,
+            Stage::PostStartup => 2,
+            Stage::First => 3,
+            Stage::PreUpdate => 4,
+            Stage::FixedFirst => 5,
+            Stage::FixedPreUpdate => 6,
+            Stage::FixedUpdate => 7,
+            Stage::FixedPostUpdate => 8,
+            Stage::FixedLast => 9,
+            Stage::Update => 10,
+            Stage::PostUpdate => 11,
+            Stage::Last => 12,
+        }
+    }
+}
+
+const STAGES: usize = 13;
+
+/// The clocks of a [Runner], as a resource of its world: the frame's, and the fixed-rate
+/// one of the simulation. While the fixed stages run, [Time::delta] and [Time::elapsed]
+/// are the fixed clock's, so a system reads the right one wherever it runs.
+#[copy]
+#[reflect]
+pub struct Time {
+    frame_delta: f32,
+    frame_elapsed: f64,
+    frames: u64,
+    step: f32,
+    max_steps: u32,
+    accumulator: f32,
+    ticks: u64,
+    in_fixed: bool,
+}
+
+impl Time {
+    fn new(hz: f32) -> Time {
+        Time {
+            frame_delta: 0.0,
+            frame_elapsed: 0.0,
+            frames: 0,
+            step: 1.0 / hz,
+            max_steps: 8,
+            accumulator: 0.0,
+            ticks: 0,
+            in_fixed: false,
+        }
+    }
+
+    /// Seconds since the last frame, or the fixed step in a fixed stage.
+    pub fn delta(&self) -> f32 {
+        if self.in_fixed { self.step } else { self.frame_delta }
+    }
+
+    /// Seconds of game time since the start: of the frames, or of the fixed ticks run in a
+    /// fixed stage.
+    pub fn elapsed(&self) -> f64 {
+        if self.in_fixed { self.ticks as f64 * self.step as f64 } else { self.frame_elapsed }
+    }
+
+    /// Frames run, counting the one running.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Fixed ticks run, counting the one running.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// Seconds a fixed tick stands for.
+    pub fn fixed_step(&self) -> f32 {
+        self.step
+    }
+
+    /// How far the time left over is towards the next fixed tick, from 0 to 1: what to
+    /// draw between the last two ticks with.
+    pub fn overstep_fraction(&self) -> f32 {
+        (self.accumulator / self.step).clamp(0.0, 1.0)
+    }
+
+    /// Whether a fixed stage is running.
+    pub fn in_fixed(&self) -> bool {
+        self.in_fixed
+    }
+}
+
+/// A [World] and the schedules of a frame, after Bevy's `App`: systems go in at a [Stage]
+/// with [Runner::add], states in with [Runner::add_state], and each [Runner::update] runs a
+/// frame. A game calls it once a frame; a server or a test as often as it likes, with
+/// [Runner::update_by] to say how much time passed.
+///
+/// ```
+/// use world::{Runner, Stage, State, in_state};
+///
+/// #[copy]
+/// enum Mode { Menu, Playing }
+///
+/// let mut game = Runner::new();
+/// game.set_fixed_hz(60.0);
+/// game.add_state(Mode::Menu);
+/// game.world.insert_resource(0u64);
+/// game.add(Stage::FixedUpdate, "simulate", |w| *w.resource_mut::<u64>() += 1)
+///     .run_if(in_state(Mode::Playing));
+/// game.on_enter(Mode::Playing, "announce", |_w| println("playing"));
+/// game.update_by(1.0 / 60.0);                            // the menu: nothing simulated
+/// game.world.resource_mut::<State<Mode>>().set(Mode::Playing);
+/// for _ in 0..30 {
+///     game.update_by(1.0 / 60.0);                        // a tick a frame
+/// }
+/// assert(*game.world.resource::<u64>() == 30);
+/// ```
+pub struct Runner {
+    /// The world the systems run on.
+    pub world: World,
+    schedules: Vec<Schedule>,
+    machines: Vec<Box<dyn Transitions>>,
+    machine_types: Vec<u64>,
+    started: bool,
+    clock: Option<Instant>,
+    // whether a fixed tick has run since the messages were last updated
+    ticked: bool,
+}
+
+impl Runner {
+    /// An empty world, no systems, and a fixed clock of 64 ticks a second.
+    pub fn new() -> Runner {
+        let mut schedules: Vec<Schedule> = Vec::new();
+        let mut i = 0;
+        while i < STAGES {
+            schedules.push(Schedule::new());
+            i += 1;
+        }
+        let mut world = World::new();
+        world.insert_resource(Time::new(64.0));
+        Runner { world, schedules, machines: Vec::new(), machine_types: Vec::new(), started: false, clock: None, ticked: true }
+    }
+
+    /// Run the fixed stages `hz` times a second of game time.
+    pub fn set_fixed_hz(&mut self, hz: f32) {
+        self.world.resource_mut::<Time>().step = 1.0 / hz;
+    }
+
+    /// Run at most `steps` fixed ticks a frame; time beyond them is dropped, so a slow
+    /// machine runs the game slower instead of falling ever further behind. 8 at first.
+    pub fn set_max_fixed_steps(&mut self, steps: u32) {
+        self.world.resource_mut::<Time>().max_steps = steps.max(1);
+    }
+
+    /// Run the parallel systems of the stages ([Schedule::add_par]) on a pool of `threads`
+    /// threads and the calling one; 0 runs them on the calling thread only.
+    pub fn set_threads(&mut self, threads: usize) {
+        let pool = if threads == 0 { None } else { Some(Arc::new(Pool::new(threads))) };
+        for schedule in self.schedules.iter_mut() {
+            schedule.set_pool(pool.clone());
+        }
+    }
+
+    /// The schedule of a stage, to add to or order.
+    pub fn schedule(&mut self, stage: Stage) -> &mut Schedule {
+        &mut self.schedules[stage.index()]
+    }
+
+    /// Add a system to a stage.
+    pub fn add(&mut self, stage: Stage, name: str, system: System) -> &mut SystemConfig {
+        self.schedules[stage.index()].add(name, system)
+    }
+
+    /// Keep a state of type `S`, starting in `initial`, which is entered after the startup
+    /// stages. Its [State] is a resource of the world.
+    pub fn add_state<S>(&mut self, initial: S) {
+        if self.machine_types.contains(&type_id::<S>()) {
+            panic("the runner has a state of type `{}` already", type_name::<S>());
+        }
+        self.world.insert_resource(State::new(initial));
+        let machine: Box<dyn Transitions> = Box::new(Machine::<S>::new());
+        self.machines.push(machine);
+        self.machine_types.push(type_id::<S>());
+    }
+
+    /// Add a sub-state of type `S`: it exists only while the state of type `P` is
+    /// `parent`, starting at `initial` each time the parent enters `parent` (Bevy's
+    /// `SubStates`, such as a gameplay state under the gameplay screen). `on_enter` and
+    /// `on_exit` systems work for it as for any state; while it does not exist,
+    /// `in_state` of any of its values is no. The parent's transition runs first, both on
+    /// the way in and on the way out.
+    pub fn add_sub_state<S, P>(&mut self, parent: P, initial: S) {
+        if self.machine_types.contains(&type_id::<S>()) {
+            panic("the runner has a state of type `{}` already", type_name::<S>());
+        }
+        let machine: Box<dyn Transitions> = Box::new(SubMachine::<S, P> { inner: Machine::<S>::new(), parent, initial });
+        self.machines.push(machine);
+        self.machine_types.push(type_id::<S>());
+    }
+
+    fn machine<S>(&mut self) -> &mut Machine<S> {
+        let mut i = 0;
+        while i < self.machine_types.len() {
+            if self.machine_types[i] == type_id::<S>() {
+                let machine = self.machines[i].machine();
+                return unchecked { &mut *(machine as *Machine<S>) };
+            }
+            i += 1;
+        }
+        panic("the runner has no state of type `{}`: add it with `add_state`", type_name::<S>())
+    }
+
+    /// Run a system each time `state` is entered.
+    pub fn on_enter<S>(&mut self, state: S, name: str, system: System) -> &mut SystemConfig {
+        let machine = self.machine::<S>();
+        Machine::schedule(&mut machine.enter, state).add(name, system)
+    }
+
+    /// Run a system each time `state` is left.
+    pub fn on_exit<S>(&mut self, state: S, name: str, system: System) -> &mut SystemConfig {
+        let machine = self.machine::<S>();
+        Machine::schedule(&mut machine.exit, state).add(name, system)
+    }
+
+    fn run_stage(&mut self, stage: Stage) {
+        self.schedules[stage.index()].run(&mut self.world);
+    }
+
+    /// Enter the states asked for, as long as entering one asks for another, up to a
+    /// limit.
+    fn transitions(&mut self, settle: bool) {
+        let mut i = 0;
+        while settle && i < self.machines.len() {
+            self.machines[i].settle(&mut self.world);
+            i += 1;
+        }
+        let mut rounds = 0;
+        loop {
+            let mut any = false;
+            let mut i = 0;
+            while i < self.machines.len() {
+                if self.machines[i].transition(&mut self.world) {
+                    any = true;
+                }
+                i += 1;
+            }
+            rounds += 1;
+            if !any || rounds >= 16 {
+                return;
+            }
+        }
+    }
+
+    /// Run the startup stages and enter the first states, if that has not happened yet.
+    pub fn startup(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.run_stage(Stage::PreStartup);
+        self.run_stage(Stage::Startup);
+        self.run_stage(Stage::PostStartup);
+        self.transitions(false);
+    }
+
+    /// Run a frame, with the time since the last one measured.
+    pub fn update(&mut self) {
+        let now = Instant::now();
+        let dt = match self.clock {
+            Some(then) => now.since(then).as_secs_f64() as f32,
+            None => 0.0,
+        };
+        self.clock = Some(now);
+        self.update_by(dt);
+    }
+
+    /// Run a frame that stands for `dt` seconds.
+    pub fn update_by(&mut self, dt: f32) {
+        // the first states entered at startup count as just entered in the first frame
+        let first = !self.started;
+        self.startup();
+        // A message lives for two updates, and an update waits for a fixed tick, as
+        // Bevy's does: frames that come faster than the ticks would otherwise drop what
+        // a frame's system sent before a fixed system ever ran to read it.
+        if self.ticked {
+            self.world.update_messages();
+            self.ticked = false;
+        }
+        {
+            let time = self.world.resource_mut::<Time>();
+            time.frame_delta = dt.max(0.0);
+            time.frame_elapsed += time.frame_delta as f64;
+            time.frames += 1;
+            time.accumulator += time.frame_delta;
+        }
+        self.run_stage(Stage::First);
+        self.run_stage(Stage::PreUpdate);
+        self.transitions(!first);
+        let mut steps = 0u32;
+        loop {
+            let time = self.world.resource_mut::<Time>();
+            if time.accumulator < time.step {
+                break;
+            }
+            if steps >= time.max_steps {
+                // behind by more than a frame can make up: drop the rest
+                time.accumulator = 0.0;
+                break;
+            }
+            time.accumulator -= time.step;
+            time.ticks += 1;
+            time.in_fixed = true;
+            steps += 1;
+            self.ticked = true;
+            self.run_stage(Stage::FixedFirst);
+            self.run_stage(Stage::FixedPreUpdate);
+            self.run_stage(Stage::FixedUpdate);
+            self.run_stage(Stage::FixedPostUpdate);
+            self.run_stage(Stage::FixedLast);
+            self.world.resource_mut::<Time>().in_fixed = false;
+        }
+        self.run_stage(Stage::Update);
+        self.run_stage(Stage::PostUpdate);
+        self.run_stage(Stage::Last);
+    }
+}

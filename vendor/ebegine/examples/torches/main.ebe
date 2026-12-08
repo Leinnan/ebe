@@ -1,0 +1,318 @@
+//! A corridor lit by flickering torches that cast shadows, with fog, a figure standing in it,
+//! a camera that orbits it and a button: gamekit's `torches` example on the ebegine engine. Everything
+//! it draws but the letters is made in the program: a 64 by 16 texture of four 16-pixel tiles.
+//!
+//! The level is one mesh of quads (`QuadBatch`), the figure and the flames quads that face the
+//! camera, the torches `PointLight`s with shadows to every side, and the button `ebegine::ui`.
+//!
+//!   ebegine-torches                      a window; Escape quits, Space locks the mouse to
+//!                                        turn the camera, the wheel zooms
+//!   ebegine-torches --frames 60          draw 60 frames and quit
+//!   ebegine-torches --still              time stands still: every frame is the same
+//!   ebegine-torches --headless           no window: draw to a texture
+//!   ebegine-torches --screenshot a.png   save the thirtieth frame
+
+use core::math3d::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ebegine::app::{App, AppDesc};
+use ebegine::assets::Source;
+use ebegine::gpu;
+use ebegine::gpu::{ColorAttachment, Cull, DepthAttachment, PassDesc, SamplerDesc};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::kit::{Atlas, Timer};
+use ebegine::render::{DrawList, Fog, FrameGraph, Lighting, MaterialDesc, OrbitCamera, Pbr, PointLight, QuadBatch, Queue, Renderer, Target, Viewport, unlit_params};
+use ebegine::shader::Library;
+use ebegine::text::Font;
+use ebegine::ui::{ButtonStyle, Column, Look, Ui};
+use gfx_core::Color;
+
+const FLOOR: i32 = 0;
+const WALL: i32 = 1;
+const FIGURE: i32 = 2;
+const FLAME: i32 = 3;
+
+/// The corridor: `#` wall, `.` floor, `t` floor with a torch on the wall beside it.
+const MAP: [str; 8] = ["##########", "#...t....#", "#........####", "#...........#", "#####...t...#", "    #.......#", "    #...t...#", "    #########"];
+
+/// The pixel at `x`, `y` of tile `tile`.
+fn texel(tile: i32, x: i32, y: i32) -> Color {
+    match tile {
+        0 => {
+            let edge = x == 0 || y == 0;
+            let n = ((x * 7 + y * 13) % 5) as u8;
+            if edge { Color::rgb(70, 66, 60) } else { Color::rgb(120 + n * 6, 112 + n * 5, 100 + n * 4) }
+        }
+        1 => {
+            let row = y / 4;
+            let shift = if row % 2 == 0 { 0 } else { 4 };
+            if y % 4 == 3 || (x + shift) % 8 == 7 { Color::rgb(60, 40, 35) } else { Color::rgb(150, 80, 60) }
+        }
+        2 => {
+            let cx = (x - 8).abs();
+            if y >= 2 && y <= 5 && cx <= 2 {
+                Color::rgb(230, 190, 150)
+            } else if y >= 6 && y <= 11 && cx <= 3 {
+                Color::rgb(60, 100, 200)
+            } else if y >= 12 && y <= 15 && (x == 6 || x == 9) {
+                Color::rgb(50, 40, 40)
+            } else {
+                Color::blank()
+            }
+        }
+        _ => {
+            let cx = (x - 8).abs();
+            if y >= 12 && cx <= 1 {
+                Color::rgb(90, 60, 30)
+            } else if y >= 4 && y < 12 && cx <= (y - 3) / 2 {
+                if cx <= (y - 6) / 3 { Color::rgb(255, 240, 160) } else { Color::rgb(255, 140, 20) }
+            } else {
+                Color::blank()
+            }
+        }
+    }
+}
+
+/// The four tiles side by side, as sRGB bytes.
+fn tiles() -> Vec<u8> {
+    let mut texels: Vec<u8> = Vec::with_capacity(64 * 16 * 4);
+    for y in 0..16 {
+        for x in 0..64 {
+            let c = texel(x / 16, x % 16, y);
+            texels.push(c.r);
+            texels.push(c.g);
+            texels.push(c.b);
+            texels.push(c.a);
+        }
+    }
+    texels
+}
+
+fn is_wall(x: i32, y: i32) -> bool {
+    if y < 0 || y >= MAP.len() as i32 {
+        return true;
+    }
+    let row = MAP[y as usize];
+    if x < 0 || x >= row.len() as i32 {
+        return true;
+    }
+    let b = row.bytes()[x as usize];
+    b == 35 || b == 32
+}
+
+struct Torch {
+    light: PointLight,
+    base: f32,
+    phase: f32,
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    headless: bool,
+    screenshot: Option<String>,
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let desc = if options.headless { AppDesc::headless(960, 600) } else { AppDesc::new("ebegine torches", 960, 600) };
+    let mut app = App::new(&desc).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+    let mut library = Library::new();
+    let mut renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+
+    let files = Source::resources();
+    let font = Font::new(app.gpu(), files.bytes("assets/DroidSans.ttf").map_err(|e| String::from(e.message()))?).map_err(|e| String::from(e.message()))?;
+    let mut ui = Ui::new(app.gpu(), app.format(), font).map_err(|e| String::from(e.message()))?;
+
+    let texture = app.gpu().texture_from_rgba("tiles", 64, 16, tiles().as_slice(), true, false);
+    let blocky = app.gpu().sampler(&SamplerDesc::nearest());
+    let atlas = Atlas::grid(16, 16, 4, 1);
+
+    // stone that shines nowhere, the figure cut out of its tile, and flames that light themselves
+    let matte = Pbr::new(Color::white()).with_metal(0.0, 1.0);
+    let pbr = renderer.pbr();
+    let stone = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(matte.params().as_slice())).with_texture(0, texture.view(), &blocky));
+    let cutout = renderer.material(app.gpu(), &MaterialDesc::new(pbr).with_params(gpu::bytes_of(matte.params().as_slice())).with_texture(0, texture.view(), &blocky).with_queue(Queue::Masked).with_cull(Cull::None));
+    let fire = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::ONE).as_slice())).with_texture(0, texture.view(), &blocky).with_queue(Queue::Masked).with_cull(Cull::None).without_shadows());
+
+    // the level: a floor quad on each floor cell, a wall quad on each side next to a wall
+    let mut level = QuadBatch::new("level");
+    let mut torches: Vec<Torch> = Vec::new();
+    let flat = Quat::from_rotation_x(-f32::FRAC_PI_2);
+    for y in 0..MAP.len() as i32 {
+        for x in 0..MAP[y as usize].len() as i32 {
+            if is_wall(x, y) {
+                continue;
+            }
+            let c = Vec3::new(x as f32, 0.0, y as f32);
+            level.push(c, flat, Vec2::ONE, atlas.uv(FLOOR), Color::white());
+            // the four sides: offset to the side, and the turn that faces the quad inwards
+            let sides = [(0, -1, 0.0), (0, 1, f32::PI), (-1, 0, f32::FRAC_PI_2), (1, 0, -f32::FRAC_PI_2)];
+            for (dx, dy, turn) in sides {
+                if is_wall(x + dx, y + dy) {
+                    let rot = Quat::from_rotation_y(turn);
+                    for storey in 0..2 {
+                        let at = c + Vec3::new(dx as f32 * 0.5, 0.5 + storey as f32, dy as f32 * 0.5);
+                        level.push(at, rot, Vec2::ONE, atlas.uv(WALL), Color::white());
+                    }
+                    if MAP[y as usize].bytes()[x as usize] == 116 && torches.len() < 4 {
+                        let at = c + Vec3::new(dx as f32 * 0.4, 1.3, dy as f32 * 0.4);
+                        let light = PointLight::new(at, Color::rgb(255, 170, 60), 6.0, 7.0).with_shadows();
+                        torches.push(Torch { light, base: 6.0, phase: (x * 3 + y) as f32 });
+                    }
+                }
+            }
+        }
+    }
+    let corridor = level.build(app.gpu());
+    let mut standing = QuadBatch::new("figure");
+    let mut flames = QuadBatch::new("flames");
+
+    let figure = Vec3::new(5.0, 0.5, 3.0);
+    let mut camera = OrbitCamera::looking_from(Vec3::new(5.0, 6.0, 9.0), figure);
+    camera.min_distance = 3.0;
+    camera.max_distance = 10.0;
+    let fog = Color::rgb(20, 20, 29);
+    let button = ButtonStyle::new(Look::flat(Color::hex(0x4F6F52)).with_border(2.0, Color::hex(0xE66602)), Color::hex(0xECE3CE), 20.0);
+    let mut shadows_on = true;
+    let mut flicker = Timer::every(0.1);
+
+    let mut graph = FrameGraph::new();
+    let mut list = DrawList::new();
+    let mut drawn = 0u64;
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        let dt = if options.still { 0.0 } else { frame.dt };
+        let time = if options.still { 1.0 } else { frame.time as f32 };
+        camera.update(&mut app, &keys, dt);
+        if options.still || flicker.update(dt) > 0 {
+            for t in torches.iter_mut() {
+                t.light.intensity = t.base * (0.85 + 0.15 * ((time * 9.0 + t.phase).sin() * 0.5 + 0.5));
+            }
+        }
+        let view = camera.camera().seen_in(Viewport::new(frame.width(), frame.height()));
+
+        // the button, laid out for a target 600 pixels tall
+        ui.set_scale(frame.height() as f32 / 600.0);
+        // the button grows into place over its first frames, whatever else stands still
+        ui.begin(app.gpu(), &keys, frame.width(), frame.height(), if options.still { 1.0 / 60.0 } else { frame.dt });
+        let mut column = Column::new(20.0, 20.0, 220.0, 10.0);
+        if ui.button("shadows", column.next(44.0), if shadows_on { "Shadows: on" } else { "Shadows: off" }, button) {
+            shadows_on = !shadows_on;
+        }
+        ui.text(format("{} fps, {} lights", app.fps() as i32, torches.len()).as_str(), Vec2::new(20.0, 74.0), 20.0, Color::rgb(245, 245, 245));
+        ui.end();
+
+        let mut light = Lighting { ambient: Vec3::splat(0.03), fog: Fog::distance(fog, 5.0, 14.0), ..Lighting::dark() };
+        for t in torches.iter() {
+            light.points.push(PointLight { shadows: shadows_on, ..t.light });
+        }
+
+        list.clear();
+        list.draw(&corridor, &stone, Mat4::IDENTITY);
+        standing.clear();
+        standing.billboard_upright(&view, figure, Vec2::ONE, atlas.uv(FIGURE), Color::white());
+        standing.upload(app.gpu());
+        match standing.mesh() {
+            Some(mesh) => list.draw(mesh, &cutout, Mat4::IDENTITY),
+            None => {}
+        }
+        flames.clear();
+        for t in torches.iter() {
+            flames.billboard_upright(&view, t.light.position, Vec2::new(0.6, 0.6), atlas.uv(FLAME), Color::white());
+        }
+        flames.upload(app.gpu());
+        match flames.mesh() {
+            Some(mesh) => list.draw(mesh, &fire, Mat4::IDENTITY),
+            None => {}
+        }
+
+        // the frame: the light, the torches' shadow maps, the corridor with four samples a
+        // pixel, then the button over it
+        graph.begin();
+        renderer.begin(app.gpu(), time);
+        renderer.set_lighting(app.gpu(), &light, &view);
+        renderer.draw_shadows(app.gpu(), frame.encoder(), &list);
+        let scene = graph.multisampled(app.gpu(), "scene", frame.width(), frame.height(), app.format(), 4);
+        let depth = graph.depth(app.gpu(), "scene depth", frame.width(), frame.height(), 4);
+        {
+            let color = ColorAttachment::resolved(scene.view(), frame.view(), gpu::linear(fog));
+            let mut pass = graph.pass(frame.encoder(), "scene", &PassDesc::with_depth([color].as_slice(), DepthAttachment::clear(depth.view())));
+            let target = Target::of(scene.view(), Some(depth.view()));
+            renderer.draw_solid(app.gpu(), &pass, target, &view, &list);
+            renderer.draw_blended(app.gpu(), &pass, target, &view, &list);
+            pass.end();
+        }
+        {
+            let mut pass = graph.pass(frame.encoder(), "ui", &PassDesc::new([ColorAttachment::keep(frame.view())].as_slice()));
+            ui.flush(app.gpu(), &pass);
+            pass.end();
+        }
+        let (width, height) = (frame.width(), frame.height());
+        app.finish(frame);
+
+        drawn += 1;
+        if drawn == 29 {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if drawn == 30 {
+            let stats = renderer.stats();
+            let mut wrong = app.gpu().error_count() as usize;
+            for error in renderer.take_errors().iter() {
+                eprintln("ebegine-torches: {}", error);
+                wrong += 1;
+            }
+            println("drawing {}x{}, {} errors", width, height, wrong);
+            println("{} quads lit by {} torches, {} shadow maps, {} draws", level.len(), torches.len(), renderer.shadow_views(), stats.draws);
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the fog where there is nothing, the floor by the figure, and the button
+                let (far, floor, knob) = (image.get(950, 10), image.get(480, 400), image.get(30, 30));
+                println("fog {} {} {}, floor {} {} {}, button {} {} {}", far.r, far.g, far.b, floor.r, floor.g, floor.b, knob.r, knob.g, knob.b);
+            }
+        }
+        match options.frames {
+            Some(most) => {
+                if drawn >= most {
+                    app.quit();
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, headless: false, screenshot: None };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-torches: {}", why),
+    }
+    println("done");
+}

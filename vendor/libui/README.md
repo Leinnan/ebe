@@ -41,7 +41,7 @@ fn main() {
 }
 ```
 
-[`examples/ledger`](../../examples/ledger) is a complete program: a form, a table over the
+[`examples/ledger`](examples/ledger) is a complete program: a form, a table over the
 program's own data, a chart it draws itself, and a File menu with the system's file dialogs.
 
 ## On Windows

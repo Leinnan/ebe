@@ -1,0 +1,195 @@
+//! Buffers of vertices, indices and uniforms, and vertex arrays that read them.
+
+/// A buffer on the GPU. A plain handle: [Buffer::unload] frees it.
+#[copy]
+pub struct Buffer {
+    /// GL's name of it; 0 for none.
+    pub id: u32,
+    /// [ARRAY_BUFFER], [ELEMENT_ARRAY_BUFFER] or [UNIFORM_BUFFER].
+    pub target: u32,
+    /// Its size in bytes.
+    pub size: usize,
+}
+
+impl Buffer {
+    /// A buffer for `target` holding `data`, which is changed often when `dynamic`.
+    pub fn new(target: u32, data: [u8], dynamic: bool) -> Buffer {
+        let mut id = 0u32;
+        unchecked {
+            glGenBuffers(1, &mut id as *u32);
+            glBindBuffer(target, id);
+            glBufferData(target, data.len() as isize, if data.len() > 0 { data.ptr() } else { null::<u8>() }, if dynamic { DYNAMIC_DRAW } else { STATIC_DRAW });
+        }
+        Buffer { id, target, size: data.len() }
+    }
+
+    /// A buffer of `size` bytes, its contents undefined until [Buffer::update].
+    pub fn with_size(target: u32, size: usize, dynamic: bool) -> Buffer {
+        let mut id = 0u32;
+        unchecked {
+            glGenBuffers(1, &mut id as *u32);
+            glBindBuffer(target, id);
+            glBufferData(target, size as isize, null::<u8>(), if dynamic { DYNAMIC_DRAW } else { STATIC_DRAW });
+        }
+        Buffer { id, target, size }
+    }
+
+    /// A buffer of floats.
+    pub fn of_f32(target: u32, data: [f32], dynamic: bool) -> Buffer {
+        Buffer::new(target, bytes_of(data), dynamic)
+    }
+
+    /// A buffer of 32-bit indices.
+    pub fn of_u32(data: [u32]) -> Buffer {
+        Buffer::new(ELEMENT_ARRAY_BUFFER, bytes_of(data), false)
+    }
+
+    /// Binds it to its target.
+    pub fn bind(self) {
+        unchecked { glBindBuffer(self.target, self.id) };
+    }
+
+    /// Writes `data` at `offset` bytes; it must fit.
+    pub fn update(self, offset: usize, data: [u8]) {
+        if data.len() == 0 {
+            return;
+        }
+        unchecked {
+            glBindBuffer(self.target, self.id);
+            glBufferSubData(self.target, offset as isize, data.len() as isize, data.ptr());
+        }
+    }
+
+    /// Replaces the contents with `data`, growing the buffer when it does not fit.
+    pub fn replace(&mut self, data: [u8]) {
+        unchecked {
+            glBindBuffer(self.target, self.id);
+            if data.len() > self.size {
+                glBufferData(self.target, data.len() as isize, data.ptr(), DYNAMIC_DRAW);
+                self.size = data.len();
+            } else if data.len() > 0 {
+                glBufferSubData(self.target, 0, data.len() as isize, data.ptr());
+            }
+        }
+    }
+
+    /// Binds a uniform buffer to binding point `index`.
+    pub fn bind_base(self, index: u32) {
+        unchecked { glBindBufferBase(UNIFORM_BUFFER, index, self.id) };
+    }
+
+    /// Frees it.
+    pub fn unload(self) {
+        if self.id != 0 {
+            let id = self.id;
+            unchecked { glDeleteBuffers(1, &id as *u32) };
+        }
+    }
+}
+
+/// The bytes of a slice of plain values (numbers, `#[copy]` structs of them).
+pub fn bytes_of<T>(data: [T]) -> [u8] {
+    unchecked { slice_from_raw(data.ptr() as *u8, data.len() * size_of::<T>()) }
+}
+
+/// A vertex array: which buffers each attribute reads, and how. A plain handle:
+/// [VertexArray::unload] frees it (not its buffers).
+#[copy]
+pub struct VertexArray {
+    /// GL's name of it.
+    pub id: u32,
+}
+
+impl VertexArray {
+    /// An empty vertex array, bound.
+    pub fn new() -> VertexArray {
+        let mut id = 0u32;
+        unchecked {
+            glGenVertexArrays(1, &mut id as *u32);
+            glBindVertexArray(id);
+        }
+        VertexArray { id }
+    }
+
+    /// Binds it.
+    pub fn bind(self) {
+        unchecked { glBindVertexArray(self.id) };
+    }
+
+    /// Unbinds whatever vertex array is bound.
+    pub fn unbind() {
+        unchecked { glBindVertexArray(0) };
+    }
+
+    /// Has attribute `location` read `components` floats a vertex from `buffer` (bound as an
+    /// array buffer), `stride` bytes apart from `offset`; once per instance when `divisor`
+    /// is 1. The vertex array must be bound.
+    pub fn attribute(self, location: u32, buffer: Buffer, components: i32, stride: i32, offset: usize, divisor: u32) {
+        unchecked {
+            glBindBuffer(ARRAY_BUFFER, buffer.id);
+            glEnableVertexAttribArray(location);
+            glVertexAttribPointer(location, components, FLOAT, FALSE, stride, offset as *u8);
+            glVertexAttribDivisor(location, divisor);
+        }
+    }
+
+    /// Has attribute `location` read `components` bytes a vertex from `buffer`, as 0 to 1.
+    pub fn attribute_bytes(self, location: u32, buffer: Buffer, components: i32, stride: i32, offset: usize) {
+        unchecked {
+            glBindBuffer(ARRAY_BUFFER, buffer.id);
+            glEnableVertexAttribArray(location);
+            glVertexAttribPointer(location, components, UNSIGNED_BYTE, TRUE, stride, offset as *u8);
+            glVertexAttribDivisor(location, 0);
+        }
+    }
+
+    /// Has attribute `location` read `components` bytes a vertex from `buffer` as whole
+    /// numbers turned to floats (bone indices).
+    pub fn attribute_bytes_unnormalized(self, location: u32, buffer: Buffer, components: i32, stride: i32, offset: usize) {
+        unchecked {
+            glBindBuffer(ARRAY_BUFFER, buffer.id);
+            glEnableVertexAttribArray(location);
+            glVertexAttribPointer(location, components, UNSIGNED_BYTE, FALSE, stride, offset as *u8);
+            glVertexAttribDivisor(location, 0);
+        }
+    }
+
+    /// Gives attribute `location` one value for every vertex, with no buffer behind it.
+    pub fn constant(self, location: u32, x: f32, y: f32, z: f32, w: f32) {
+        unchecked {
+            glDisableVertexAttribArray(location);
+            glVertexAttrib4f(location, x, y, z, w);
+        }
+    }
+
+    /// Has a 4x4 matrix attribute at `location` and the three after it read from `buffer`,
+    /// one matrix (16 floats, column-major) per instance.
+    pub fn instance_matrix(self, location: u32, buffer: Buffer) {
+        unchecked { glBindBuffer(ARRAY_BUFFER, buffer.id) };
+        for i in 0..4u32 {
+            unchecked {
+                glEnableVertexAttribArray(location + i);
+                glVertexAttribPointer(location + i, 4, FLOAT, FALSE, 64, (i as usize * 16) as *u8);
+                glVertexAttribDivisor(location + i, 1);
+            }
+        }
+    }
+
+    /// Stops reading the matrix attribute at `location` from a buffer.
+    pub fn clear_instance_matrix(self, location: u32) {
+        for i in 0..4u32 {
+            unchecked {
+                glVertexAttribDivisor(location + i, 0);
+                glDisableVertexAttribArray(location + i);
+            }
+        }
+    }
+
+    /// Frees it.
+    pub fn unload(self) {
+        if self.id != 0 {
+            let id = self.id;
+            unchecked { glDeleteVertexArrays(1, &id as *u32) };
+        }
+    }
+}

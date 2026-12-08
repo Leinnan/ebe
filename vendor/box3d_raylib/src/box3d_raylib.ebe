@@ -3,6 +3,10 @@
 //! `raylib::begin_mode_3d` and `raylib::end_mode_3d`, then [RaylibDraw::draw_labels] after
 //! it for the text. [vector3], [vec3], [quaternion] and [quat] convert between the two
 //! packages' vectors and rotations, which have the same layout but other names.
+//!
+//! For ragdolls of raylib models, [skeleton_of] reads a model's skeleton for
+//! `box3d_ragdoll`, [model_pose] the pose it is in, and [set_model_pose] puts it in a
+//! ragdoll's pose.
 
 use box3d;
 use box3d::{AABB, DebugDraw, Quat, Shape, Transform, Vec3};
@@ -59,19 +63,88 @@ pub fn pop_transform() {
 }
 
 /// Draws a Box3D world with raylib. Solids are drawn see-through by Box3D's alpha with their
-/// outlines; text is collected while drawing and drawn by [RaylibDraw::draw_labels].
+/// outlines; the triangles of meshes and height fields are filled, shaded by how they face
+/// the light, with their edges on top. Text is collected while drawing and drawn by
+/// [RaylibDraw::draw_labels].
 pub struct RaylibDraw {
     /// The camera the world is drawn with, which places the text.
     pub camera: Camera3D,
     /// How long the axes of a transform are drawn.
     pub axis_length: f32,
+    /// How opaque the triangles of meshes and height fields are filled, 0 to 1; 0 draws only
+    /// their edges.
+    pub fill_alpha: f32,
+    /// Whether the edges of triangles are drawn.
+    pub triangle_edges: bool,
+    /// Where the light that shades triangles comes from: a unit vector toward it.
+    pub light: Vec3,
     labels: Vec<(Vector2, String, Color)>,
+    /// The filled triangles and edges of the shape being drawn, drawn together after it.
+    fills: Vec<(Vec3, Vec3, Vec3, Color)>,
+    edges: Vec<(Vec3, Vec3, Color)>,
+    in_shape: bool,
 }
 
 impl RaylibDraw {
     /// A drawer for the world as `camera` sees it.
     pub fn new(camera: Camera3D) -> RaylibDraw {
-        RaylibDraw { camera, axis_length: 0.3, labels: Vec::new() }
+        RaylibDraw {
+            camera,
+            axis_length: 0.3,
+            fill_alpha: 0.85,
+            triangle_edges: true,
+            light: Vec3::new(0.4, 0.8, 0.45).normalize(),
+            labels: Vec::new(),
+            fills: Vec::new(),
+            edges: Vec::new(),
+            in_shape: false,
+        }
+    }
+
+    /// Draw the triangles collected for a shape: a terrain's thousands in a few batches of
+    /// raylib's, not one each.
+    fn flush_triangles(&mut self) {
+        unchecked {
+            raylib::rlDisableBackfaceCulling();
+        }
+        let mut i = 0;
+        while i < self.fills.len() {
+            let end = (i + 1024).min(self.fills.len());
+            unchecked {
+                raylib::rlCheckRenderBatchLimit(((end - i) * 3) as i32);
+                raylib::rlBegin(raylib::RL_TRIANGLES);
+                while i < end {
+                    let (a, b, c, fill) = self.fills[i];
+                    raylib::rlColor4ub(fill.r, fill.g, fill.b, fill.a);
+                    raylib::rlVertex3f(a.x, a.y, a.z);
+                    raylib::rlVertex3f(b.x, b.y, b.z);
+                    raylib::rlVertex3f(c.x, c.y, c.z);
+                    i += 1;
+                }
+                raylib::rlEnd();
+            }
+        }
+        unchecked {
+            raylib::rlEnableBackfaceCulling();
+        }
+        i = 0;
+        while i < self.edges.len() {
+            let end = (i + 2048).min(self.edges.len());
+            unchecked {
+                raylib::rlCheckRenderBatchLimit(((end - i) * 2) as i32);
+                raylib::rlBegin(raylib::RL_LINES);
+                while i < end {
+                    let (a, b, edge) = self.edges[i];
+                    raylib::rlColor4ub(edge.r, edge.g, edge.b, edge.a);
+                    raylib::rlVertex3f(a.x, a.y, a.z);
+                    raylib::rlVertex3f(b.x, b.y, b.z);
+                    i += 1;
+                }
+                raylib::rlEnd();
+            }
+        }
+        self.fills.clear();
+        self.edges.clear();
     }
 
     /// Draw the text collected since the last call, in 2D: after `raylib::end_mode_3d`.
@@ -126,12 +199,38 @@ impl DebugDraw for RaylibDraw {
         pop_transform();
     }
 
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, rgb: u32) {
+        if self.fill_alpha > 0.0 {
+            // lit from `light` on either side, never quite dark
+            let n = (b - a).cross(c - a).normalize();
+            let lit = 0.35 + 0.65 * n.dot(self.light).abs();
+            let base = color(rgb, self.fill_alpha);
+            let fill = Color::rgba((base.r as f32 * lit) as u8, (base.g as f32 * lit) as u8, (base.b as f32 * lit) as u8, base.a);
+            self.fills.push((a, b, c, fill));
+        }
+        if self.triangle_edges {
+            // a little toward the camera, so the fill does not hide the edges in places
+            let eye = vec3(self.camera.position);
+            let (ea, eb, ec) = (a + (eye - a) * 0.002, b + (eye - b) * 0.002, c + (eye - c) * 0.002);
+            let edge = color(rgb, 1.0);
+            self.edges.push((ea, eb, edge));
+            self.edges.push((eb, ec, edge));
+            self.edges.push((ec, ea, edge));
+        }
+        if !self.in_shape {
+            self.flush_triangles();
+        }
+    }
+
     fn text(&mut self, p: Vec3, text: str, c: u32) {
         let at = unchecked { raylib::GetWorldToScreen(vector3(p), self.camera) };
         self.labels.push((at, text.to_string(), color(c, 1.0)));
     }
 
-    fn shape(&mut self, shape: Shape, t: Transform, c: u32) {
-        box3d::draw_shape(self, shape, t, c);
+    fn shape(&mut self, shape: Shape, t: Transform, c: u32, bounds: AABB) {
+        self.in_shape = true;
+        box3d::draw_shape(self, shape, t, c, bounds);
+        self.in_shape = false;
+        self.flush_triangles();
     }
 }

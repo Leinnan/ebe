@@ -1,0 +1,113 @@
+// Phase 2A tests: chunked TileMap rendering, frustum culling, dirty rebuilds, animated tiles,
+// greedy solid_rects merging, and Tiled .tmj + LDtk JSON importers.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::sprite::{Scene2d, TextureId, View2d};
+use ebegine::tilemap::{TILE_FLIP_H, TILE_FLIP_V, TileAnimFrame, TileMap, TileSet, parse_ldtk_level, parse_tiled_json};
+
+#[test]
+fn tilemap_greedy_solid_rects_merges_adjacent_tiles() {
+    let mut set = TileSet::from_grid(TextureId::white(), 16.0, 16.0, 4, 4);
+    set.set_solid(1, true);
+    let mut map = TileMap::new(16.0, 16.0);
+    let ground = map.add_layer("ground", 0.0);
+
+    // 3x2 solid block at (1..=3, 2..=3) plus isolated tile at (10, 0)
+    for y in 2..4 {
+        for x in 1..4 {
+            map.set_tile(ground, x, y, 1, 0);
+        }
+    }
+    map.set_tile(ground, 10, 0, 1, 0);
+
+    let rects = map.solid_rects(ground, &set);
+    assert_eq(rects.len(), 2);
+    // Find the 3x2 merged rect (48x32) and 1x1 rect (16x16)
+    let mut found_big = false;
+    let mut found_small = false;
+    for r in rects.iter() {
+        if r.width == 48.0 && r.height == 32.0 && r.x == 16.0 && r.y == 32.0 {
+            found_big = true;
+        }
+        if r.width == 16.0 && r.height == 16.0 && r.x == 160.0 && r.y == 0.0 {
+            found_small = true;
+        }
+    }
+    assert(found_big && found_small);
+}
+
+#[test]
+fn tilemap_renders_chunks_and_frustum_culls_offscreen() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8Srgb));
+    let mut scene = Scene2d::new(&gpu, Format::Rgba8Srgb, 1).unwrap();
+    let mut set = TileSet::from_grid(TextureId::white(), 16.0, 16.0, 2, 2);
+    set.set_animation(2, [TileAnimFrame { tile_id: 1, duration: 0.2 }, TileAnimFrame { tile_id: 2, duration: 0.2 }].as_slice());
+
+    let mut map = TileMap::new(16.0, 16.0);
+    let layer = map.add_layer("floor", 0.0);
+    // Visible chunk (0, 0): tile at (1, 1) -> pixel box [16..32, 16..32]
+    map.set_tile(layer, 1, 1, 1, TILE_FLIP_H);
+    // Animated tile at (2, 1)
+    map.set_tile(layer, 2, 1, 2, 0);
+    // Far offscreen chunk (50, 50)
+    map.set_tile(layer, 800, 800, 1, 0);
+
+    let view = View2d::pixels(64, 64);
+    scene.begin(&gpu, 64, 64, view, 0.0);
+    map.draw(&gpu, &mut scene, &set, view, 64, 64, 0.05);
+    assert_eq(map.drawn_chunks(), 1); // offscreen chunk culled!
+
+    let encoder = gpu.encoder("tilemap");
+    {
+        let pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+    }
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&target, 0, 0).unwrap();
+    // Pixel (24, 24) inside tile (1,1) should be white; pixel (4, 4) empty should be black
+    let hit = (24 * 64 + 24) * 4;
+    let miss = (4 * 64 + 4) * 4;
+    assert(pixels[hit] > 200 && pixels[hit + 1] > 200 && pixels[hit + 2] > 200);
+    assert(pixels[miss] < 10 && pixels[miss + 1] < 10);
+}
+
+#[test]
+fn parses_tiled_json_and_ldtk_levels() {
+    let tmj = "{
+        \"width\": 2, \"height\": 2, \"tilewidth\": 16, \"tileheight\": 16,
+        \"layers\": [
+            {\"name\": \"ground\", \"type\": \"tilelayer\", \"width\": 2, \"height\": 2, \"visible\": true, \"data\": [1, 2147483650, 0, 1073741827]},
+            {\"name\": \"spawns\", \"type\": \"objectgroup\", \"objects\": [{\"name\": \"hero\", \"type\": \"player\", \"x\": 32, \"y\": 48, \"width\": 16, \"height\": 16}]}
+        ]
+    }";
+    let parsed = parse_tiled_json(tmj).unwrap();
+    assert_eq(parsed.width, 2);
+    assert_eq(parsed.map.layer_count(), 1);
+    let c0 = parsed.map.tile_at(0, 0, 0);
+    let c1 = parsed.map.tile_at(0, 1, 0);
+    let c3 = parsed.map.tile_at(0, 1, 1);
+    assert_eq(c0.id, 1);
+    assert_eq(c1.id, 2);
+    assert_eq(c1.flags, TILE_FLIP_H);
+    assert_eq(c3.id, 3);
+    assert_eq(c3.flags, TILE_FLIP_V);
+    assert_eq(parsed.objects.len(), 1);
+    assert(parsed.objects[0].name.as_str() == "hero");
+
+    let ldtk = "{
+        \"levels\": [{
+            \"layerInstances\": [{
+                \"__identifier\": \"Tiles\", \"__gridSize\": 16, \"__cWid\": 4, \"visible\": true,
+                \"gridTiles\": [{\"px\": [32, 16], \"f\": 1, \"t\": 5}]
+            }]
+        }]
+    }";
+    let lmap = parse_ldtk_level(ldtk, 0).unwrap();
+    let cell = lmap.tile_at(0, 2, 1);
+    assert_eq(cell.id, 6); // shifted +1
+    assert_eq(cell.flags, TILE_FLIP_H);
+    let _ = Vec2::ZERO;
+}

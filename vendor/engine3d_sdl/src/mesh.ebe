@@ -1,0 +1,729 @@
+//! Meshes made in code: terrain, roads, track marks. [MeshBuilder] collects vertices and
+//! triangles, [GpuMesh] is a built mesh on the GPU, and [DynamicMesh] is one whose shape
+//! changes from frame to frame.
+
+use core::math3d::{Aabb3, Frustum, Mat4, Vec2, Vec3, Vec4};
+use gfx_core::Color;
+use gl;
+use gl::{Buffer, VertexArray};
+
+/// The most vertices a [DynamicMesh] was once limited to by raylib's 16-bit indices; meshes
+/// index with 32 bits now, and this is kept for code that still splits by it.
+pub const MAX_MESH_VERTICES: usize = 65535;
+
+/// Vertices (position, normal, texture coordinates and colour, and optionally a second set
+/// of texture coordinates, tangents and bone weights) and triangles of three vertex indices
+/// each, counterclockwise seen from the front.
+pub struct MeshBuilder {
+    /// The vertex positions.
+    pub positions: Vec<Vec3>,
+    /// A normal for each vertex; zero until set or computed by
+    /// [MeshBuilder::compute_normals].
+    pub normals: Vec<Vec3>,
+    /// Texture coordinates for each vertex.
+    pub uvs: Vec<Vec2>,
+    /// A colour for each vertex, white unless given.
+    pub colors: Vec<Color>,
+    /// Three indices a triangle.
+    pub indices: Vec<u32>,
+    /// A second set of texture coordinates (`vertexTexCoord1`), sent when
+    /// [MeshBuilder::use_uv1] is set; one for each vertex.
+    pub uvs1: Vec<Vec2>,
+    /// Tangents, `w` the handedness; worked out by [MeshBuilder::build] when
+    /// [MeshBuilder::use_tangents] is set and they are not given.
+    pub tangents: Vec<Vec4>,
+    /// Four bone indices a vertex for skinning, or none.
+    pub joints: Vec<[u8; 4]>,
+    /// Four bone weights a vertex, beside [MeshBuilder::joints].
+    pub weights: Vec<Vec4>,
+    /// Whether the built mesh carries the colours, which shaders read as `vertexColor`; set
+    /// by the first vertex given a colour.
+    pub use_colors: bool,
+    /// Whether the built mesh gets tangents, for normal maps.
+    pub use_tangents: bool,
+    /// Whether the built mesh carries [MeshBuilder::uvs1].
+    pub use_uv1: bool,
+}
+
+impl MeshBuilder {
+    /// No vertices and no triangles.
+    pub fn new() -> MeshBuilder {
+        MeshBuilder { positions: Vec::new(), normals: Vec::new(), uvs: Vec::new(), colors: Vec::new(), indices: Vec::new(), uvs1: Vec::new(), tangents: Vec::new(), joints: Vec::new(), weights: Vec::new(), use_colors: false, use_tangents: false, use_uv1: false }
+    }
+
+    /// How many vertices it has.
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// How many triangles it has.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Whether it has no triangles.
+    pub fn is_empty(&self) -> bool {
+        self.indices.len() == 0
+    }
+
+    /// Forgets every vertex and triangle, keeping the room they took.
+    pub fn clear(&mut self) {
+        self.positions.clear();
+        self.normals.clear();
+        self.uvs.clear();
+        self.colors.clear();
+        self.indices.clear();
+        self.uvs1.clear();
+        self.tangents.clear();
+        self.joints.clear();
+        self.weights.clear();
+    }
+
+    /// Adds a vertex and gives its index.
+    pub fn vertex(&mut self, position: Vec3, normal: Vec3, uv: Vec2) -> u32 {
+        self.positions.push(position);
+        self.normals.push(normal);
+        self.uvs.push(uv);
+        self.colors.push(Color::white());
+        if self.use_uv1 {
+            self.uvs1.push(uv);
+        }
+        (self.positions.len() - 1) as u32
+    }
+
+    /// Adds a vertex with a colour and gives its index.
+    pub fn vertex_colored(&mut self, position: Vec3, normal: Vec3, uv: Vec2, color: Color) -> u32 {
+        self.use_colors = true;
+        let i = self.vertex(position, normal, uv);
+        self.colors[i as usize] = color;
+        i
+    }
+
+    /// Adds the triangle of vertices `a`, `b` and `c`, counterclockwise seen from the front.
+    pub fn triangle(&mut self, a: u32, b: u32, c: u32) {
+        self.indices.push(a);
+        self.indices.push(b);
+        self.indices.push(c);
+    }
+
+    /// Adds the quad of vertices `a`, `b`, `c` and `d`, counterclockwise seen from the front,
+    /// as two triangles.
+    pub fn quad(&mut self, a: u32, b: u32, c: u32, d: u32) {
+        self.triangle(a, b, c);
+        self.triangle(a, c, d);
+    }
+
+    /// Adds a grid of `columns` by `rows` quads over `size` in X and Z, centred on the
+    /// origin, with heights from `height(x, z)` and texture coordinates from 0 to 1 across it.
+    /// Normals are computed from the heights.
+    pub fn grid(&mut self, size: Vec2, columns: u32, rows: u32, height: |f32, f32| -> f32) {
+        let first = self.positions.len() as u32;
+        for row in 0..rows + 1 {
+            for col in 0..columns + 1 {
+                let u = col as f32 / columns as f32;
+                let v = row as f32 / rows as f32;
+                let x = (u - 0.5) * size.x;
+                let z = (v - 0.5) * size.y;
+                self.vertex(Vec3::new(x, height(x, z), z), Vec3::ZERO, Vec2::new(u, v));
+            }
+        }
+        let stride = columns + 1;
+        for row in 0..rows {
+            for col in 0..columns {
+                let a = first + row * stride + col;
+                // counterclockwise seen from above (+Y), as Z grows towards the viewer
+                self.quad(a, a + stride, a + stride + 1, a + 1);
+            }
+        }
+        self.compute_normals_from(first as usize);
+    }
+
+    /// Adds a box of `size` centred on `center`, each face with its own vertices, normals and
+    /// texture coordinates from 0 to 1.
+    pub fn cuboid(&mut self, center: Vec3, size: Vec3) {
+        let h = size * 0.5;
+        let axes = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z];
+        for n in axes.iter() {
+            let n = *n;
+            // two axes along the face, so that u x v is the normal
+            let u = if n.y.abs() > 0.5 { Vec3::X } else { Vec3::Y.cross(n) };
+            let v = n.cross(u);
+            let c = center + n * h;
+            let (du, dv) = (u * h, v * h);
+            let a = self.vertex(c - du - dv, n, Vec2::new(0.0, 1.0));
+            let b = self.vertex(c + du - dv, n, Vec2::new(1.0, 1.0));
+            let cc = self.vertex(c + du + dv, n, Vec2::new(1.0, 0.0));
+            let d = self.vertex(c - du + dv, n, Vec2::new(0.0, 0.0));
+            self.quad(a, b, cc, d);
+        }
+    }
+
+    /// Adds a sphere of `radius` centred on `center`, of `rings` bands from pole to pole and
+    /// `segments` around.
+    pub fn sphere(&mut self, center: Vec3, radius: f32, rings: u32, segments: u32) {
+        let first = self.positions.len() as u32;
+        for ring in 0..rings + 1 {
+            let v = ring as f32 / rings as f32;
+            let theta = v * f32::PI;
+            for seg in 0..segments + 1 {
+                let u = seg as f32 / segments as f32;
+                let phi = u * f32::PI * 2.0;
+                let n = Vec3::new(theta.sin() * phi.cos(), theta.cos(), -theta.sin() * phi.sin());
+                self.vertex(center + n * radius, n, Vec2::new(u, v));
+            }
+        }
+        let stride = segments + 1;
+        for ring in 0..rings {
+            for seg in 0..segments {
+                let a = first + ring * stride + seg;
+                self.quad(a, a + stride, a + stride + 1, a + 1);
+            }
+        }
+    }
+
+    /// Adds every vertex and triangle of `other`, placed by `transform`.
+    pub fn append(&mut self, other: &MeshBuilder, transform: Mat4) {
+        let first = self.positions.len() as u32;
+        let normal_matrix = transform.inverse().transpose();
+        for i in 0..other.positions.len() {
+            self.positions.push(transform.transform_point3(other.positions[i]));
+            self.normals.push(normal_matrix.transform_vector3(other.normals[i]).normalize_or_zero());
+            self.uvs.push(other.uvs[i]);
+            self.colors.push(other.colors[i]);
+            if self.use_uv1 || other.use_uv1 {
+                self.uvs1.push(if i < other.uvs1.len() { other.uvs1[i] } else { other.uvs[i] });
+            }
+            if i < other.tangents.len() {
+                let t = other.tangents[i];
+                let d = transform.transform_vector3(Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
+                self.tangents.push(Vec4::new(d.x, d.y, d.z, t.w));
+            }
+            if i < other.joints.len() {
+                self.joints.push(other.joints[i]);
+                self.weights.push(other.weights[i]);
+            }
+        }
+        for i in other.indices.iter() {
+            self.indices.push(first + *i);
+        }
+        self.use_colors = self.use_colors || other.use_colors;
+        self.use_tangents = self.use_tangents || other.use_tangents;
+        self.use_uv1 = self.use_uv1 || other.use_uv1;
+    }
+
+    /// Sets every normal to the average of the faces around its vertex, weighted by their
+    /// area: smooth shading where triangles share vertices.
+    pub fn compute_normals(&mut self) {
+        self.compute_normals_from(0);
+    }
+
+    fn compute_normals_from(&mut self, first: usize) {
+        for i in first..self.normals.len() {
+            self.normals[i] = Vec3::ZERO;
+        }
+        let mut t = 0;
+        while t + 2 < self.indices.len() {
+            let (a, b, c) = (self.indices[t] as usize, self.indices[t + 1] as usize, self.indices[t + 2] as usize);
+            t += 3;
+            if a < first && b < first && c < first {
+                continue;
+            }
+            // the cross product's length is twice the area: bigger faces count for more
+            let n = (self.positions[b] - self.positions[a]).cross(self.positions[c] - self.positions[a]);
+            self.normals[a] = self.normals[a] + n;
+            self.normals[b] = self.normals[b] + n;
+            self.normals[c] = self.normals[c] + n;
+        }
+        for i in first..self.normals.len() {
+            self.normals[i] = self.normals[i].normalize_or_zero();
+        }
+    }
+
+    /// The smallest box around the vertices, or `None` for none.
+    pub fn bounds(&self) -> Option<Aabb3> {
+        Aabb3::from_points(self.positions.as_slice())
+    }
+
+    /// Works out a tangent for each vertex from the texture coordinates, its `w` the
+    /// handedness, as normal maps need; [MeshBuilder::build] does it when
+    /// [MeshBuilder::use_tangents] is set and none were given.
+    pub fn compute_tangents(&mut self) {
+        let n = self.positions.len();
+        let mut tan: Vec<Vec3> = Vec::with_capacity(n);
+        let mut bit: Vec<Vec3> = Vec::with_capacity(n);
+        for _ in 0..n {
+            tan.push(Vec3::ZERO);
+            bit.push(Vec3::ZERO);
+        }
+        let mut t = 0;
+        while t + 2 < self.indices.len() {
+            let (a, b, c) = (self.indices[t] as usize, self.indices[t + 1] as usize, self.indices[t + 2] as usize);
+            t += 3;
+            let (e1, e2) = (self.positions[b] - self.positions[a], self.positions[c] - self.positions[a]);
+            let (d1, d2) = (self.uvs[b] - self.uvs[a], self.uvs[c] - self.uvs[a]);
+            let det = d1.x * d2.y - d2.x * d1.y;
+            let r = if det.abs() < 1e-12 { 1.0 } else { 1.0 / det };
+            let sdir = (e1 * d2.y - e2 * d1.y) * r;
+            let tdir = (e2 * d1.x - e1 * d2.x) * r;
+            for v in [a, b, c].iter() {
+                tan[*v] = tan[*v] + sdir;
+                bit[*v] = bit[*v] + tdir;
+            }
+        }
+        self.tangents.clear();
+        for i in 0..n {
+            let nm = self.normals[i];
+            let tg = (tan[i] - nm * nm.dot(tan[i])).normalize_or_zero();
+            let w = if nm.cross(tg).dot(bit[i]) < 0.0 { -1.0 } else { 1.0 };
+            self.tangents.push(Vec4::new(tg.x, tg.y, tg.z, w));
+        }
+    }
+
+    /// Builds the mesh on the GPU.
+    pub fn build(&self) -> GpuMesh {
+        let bounds = match self.bounds() {
+            Some(b) => b,
+            None => Aabb3::new(Vec3::ZERO, Vec3::ZERO),
+        };
+        let mut parts = Vec::new();
+        if self.use_tangents && self.tangents.len() != self.positions.len() {
+            let mut with = MeshBuilder::new();
+            with.append(self, Mat4::IDENTITY);
+            with.compute_tangents();
+            parts.push(MeshPart::upload(&with, false, with.positions.len(), with.indices.len()));
+        } else {
+            parts.push(MeshPart::upload(self, false, self.positions.len(), self.indices.len()));
+        }
+        GpuMesh { parts, bounds }
+    }
+
+    fn floats3(v: [Vec3]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(v.len() * 3);
+        for p in v.iter() {
+            out.push(p.x);
+            out.push(p.y);
+            out.push(p.z);
+        }
+        out
+    }
+
+    fn floats2(v: [Vec2]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(v.len() * 2);
+        for p in v.iter() {
+            out.push(p.x);
+            out.push(p.y);
+        }
+        out
+    }
+
+    fn floats4(v: [Vec4]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(v.len() * 4);
+        for p in v.iter() {
+            out.push(p.x);
+            out.push(p.y);
+            out.push(p.z);
+            out.push(p.w);
+        }
+        out
+    }
+
+    fn color_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.colors.len() * 4);
+        for c in self.colors.iter() {
+            out.push(c.r);
+            out.push(c.g);
+            out.push(c.b);
+            out.push(c.a);
+        }
+        out
+    }
+
+    fn joint_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.joints.len() * 4);
+        for j in self.joints.iter() {
+            out.push(j[0]);
+            out.push(j[1]);
+            out.push(j[2]);
+            out.push(j[3]);
+        }
+        out
+    }
+}
+
+impl Default for MeshBuilder {
+    fn default() -> MeshBuilder {
+        MeshBuilder::new()
+    }
+}
+
+/// One vertex array on the GPU with its buffers: what a mesh is drawn from.
+pub struct MeshPart {
+    /// The vertex array.
+    pub vao: VertexArray,
+    buffers: Vec<Buffer>,
+    positions: Buffer,
+    normals: Buffer,
+    uvs: Buffer,
+    colors: Buffer,
+    indices: Buffer,
+    /// How many indices it draws.
+    pub index_count: i32,
+    /// How many vertices it has.
+    pub vertex_count: i32,
+    // the attributes it has no buffer for, as MISSING_ bits: their constant value is the
+    // context's, not the vertex array's, so it is set again at each draw
+    missing: u32,
+}
+
+const MISSING_COLOR: u32 = 1;
+const MISSING_TANGENT: u32 = 2;
+const MISSING_UV1: u32 = 4;
+const MISSING_BONES: u32 = 8;
+
+impl MeshPart {
+    /// `builder`'s vertices and triangles on the GPU, with room for `max_vertices` and
+    /// `max_indices` (at least the builder's), changed often when `dynamic`.
+    fn upload(builder: &MeshBuilder, dynamic: bool, max_vertices: usize, max_indices: usize) -> MeshPart {
+        let vao = VertexArray::new();
+        let mut buffers = Vec::new();
+        let mut missing = 0u32;
+        let n = builder.positions.len();
+        let float_buffer = |data: Vec<f32>, per: usize| -> Buffer {
+            if dynamic {
+                let b = Buffer::with_size(gl::ARRAY_BUFFER, max_vertices * per * 4, true);
+                b.update(0, gl::bytes_of(data.as_slice()));
+                b
+            } else {
+                Buffer::of_f32(gl::ARRAY_BUFFER, data.as_slice(), false)
+            }
+        };
+        let positions = float_buffer(MeshBuilder::floats3(builder.positions.as_slice()), 3);
+        vao.attribute(gl::ATTRIB_POSITION, positions, 3, 0, 0, 0);
+        let normals = float_buffer(MeshBuilder::floats3(builder.normals.as_slice()), 3);
+        vao.attribute(gl::ATTRIB_NORMAL, normals, 3, 0, 0, 0);
+        let uvs = float_buffer(MeshBuilder::floats2(builder.uvs.as_slice()), 2);
+        vao.attribute(gl::ATTRIB_TEXCOORD, uvs, 2, 0, 0, 0);
+        let mut colors = Buffer { id: 0, target: gl::ARRAY_BUFFER, size: 0 };
+        if builder.use_colors {
+            let bytes = builder.color_bytes();
+            colors = if dynamic {
+                let b = Buffer::with_size(gl::ARRAY_BUFFER, max_vertices * 4, true);
+                b.update(0, bytes.as_slice());
+                b
+            } else {
+                Buffer::new(gl::ARRAY_BUFFER, bytes.as_slice(), false)
+            };
+            vao.attribute_bytes(gl::ATTRIB_COLOR, colors, 4, 0, 0);
+        } else {
+            // raylib's default: a mesh without colours is white
+            vao.constant(gl::ATTRIB_COLOR, 1.0, 1.0, 1.0, 1.0);
+            missing = missing | MISSING_COLOR;
+        }
+        if builder.tangents.len() == n && n > 0 {
+            let b = Buffer::of_f32(gl::ARRAY_BUFFER, MeshBuilder::floats4(builder.tangents.as_slice()).as_slice(), false);
+            vao.attribute(gl::ATTRIB_TANGENT, b, 4, 0, 0, 0);
+            buffers.push(b);
+        } else {
+            vao.constant(gl::ATTRIB_TANGENT, 0.0, 0.0, 0.0, 0.0);
+            missing = missing | MISSING_TANGENT;
+        }
+        if builder.use_uv1 && builder.uvs1.len() == n && n > 0 {
+            let b = Buffer::of_f32(gl::ARRAY_BUFFER, MeshBuilder::floats2(builder.uvs1.as_slice()).as_slice(), false);
+            // also where raylib's loader put glTF's TEXCOORD_1, for shaders that read it as
+            // `vertexTexCoord2`
+            vao.attribute(gl::ATTRIB_UV1, b, 2, 0, 0, 0);
+            vao.attribute(gl::ATTRIB_TEXCOORD2, b, 2, 0, 0, 0);
+            buffers.push(b);
+        } else {
+            vao.constant(gl::ATTRIB_UV1, 0.0, 0.0, 0.0, 0.0);
+            vao.constant(gl::ATTRIB_TEXCOORD2, 0.0, 0.0, 0.0, 0.0);
+            missing = missing | MISSING_UV1;
+        }
+        if builder.joints.len() == n && builder.weights.len() == n && n > 0 {
+            let j = Buffer::new(gl::ARRAY_BUFFER, builder.joint_bytes().as_slice(), false);
+            vao.attribute_bytes_unnormalized(gl::ATTRIB_BONE_INDICES, j, 4, 0, 0);
+            let w = Buffer::of_f32(gl::ARRAY_BUFFER, MeshBuilder::floats4(builder.weights.as_slice()).as_slice(), false);
+            vao.attribute(gl::ATTRIB_BONE_WEIGHTS, w, 4, 0, 0, 0);
+            buffers.push(j);
+            buffers.push(w);
+        } else {
+            vao.constant(gl::ATTRIB_BONE_INDICES, 0.0, 0.0, 0.0, 0.0);
+            vao.constant(gl::ATTRIB_BONE_WEIGHTS, 0.0, 0.0, 0.0, 0.0);
+            missing = missing | MISSING_BONES;
+        }
+        let indices = if dynamic {
+            let b = Buffer::with_size(gl::ELEMENT_ARRAY_BUFFER, max_indices * 4, true);
+            b.update(0, gl::bytes_of(builder.indices.as_slice()));
+            b
+        } else {
+            Buffer::of_u32(builder.indices.as_slice())
+        };
+        // the index buffer belongs to the vertex array while it is bound
+        indices.bind();
+        VertexArray::unbind();
+        MeshPart { vao, buffers, positions, normals, uvs, colors, indices, index_count: builder.indices.len() as i32, vertex_count: n as i32, missing }
+    }
+
+    // the values of the attributes it has no buffer for: white, as raylib gives a mesh
+    // without colours, and zero
+    fn bind(&self) {
+        self.vao.bind();
+        let m = self.missing;
+        if m & MISSING_COLOR != 0 {
+            self.vao.constant(gl::ATTRIB_COLOR, 1.0, 1.0, 1.0, 1.0);
+        }
+        if m & MISSING_TANGENT != 0 {
+            self.vao.constant(gl::ATTRIB_TANGENT, 0.0, 0.0, 0.0, 0.0);
+        }
+        if m & MISSING_UV1 != 0 {
+            self.vao.constant(gl::ATTRIB_UV1, 0.0, 0.0, 0.0, 0.0);
+            self.vao.constant(gl::ATTRIB_TEXCOORD2, 0.0, 0.0, 0.0, 0.0);
+        }
+        if m & MISSING_BONES != 0 {
+            self.vao.constant(gl::ATTRIB_BONE_INDICES, 0.0, 0.0, 0.0, 0.0);
+            self.vao.constant(gl::ATTRIB_BONE_WEIGHTS, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    /// Whether it has vertex colours (without, shaders read white).
+    pub fn has_colors(&self) -> bool {
+        self.missing & MISSING_COLOR == 0
+    }
+
+    /// Whether it has tangents.
+    pub fn has_tangents(&self) -> bool {
+        self.missing & MISSING_TANGENT == 0
+    }
+
+    /// Draws its triangles with whatever program is bound.
+    pub fn draw_raw(&self) {
+        if self.index_count == 0 {
+            return;
+        }
+        self.bind();
+        gl::draw_indexed(self.index_count);
+        VertexArray::unbind();
+    }
+
+    /// Draws its first `triangles` triangles (all of them at most) with whatever program is
+    /// bound: for a mesh made with room to spare and filled in part by the `update_` calls.
+    pub fn draw_triangles_raw(&self, triangles: usize) {
+        let count = (triangles * 3).min(self.index_count as usize) as i32;
+        if count == 0 {
+            return;
+        }
+        self.bind();
+        gl::draw_indexed(count);
+        VertexArray::unbind();
+    }
+
+    /// Writes `data` (three floats a vertex) over the positions from vertex `first` on.
+    pub fn update_positions(&self, first: usize, data: [f32]) {
+        self.positions.update(first * 12, gl::bytes_of(data));
+    }
+
+    /// Writes `data` (three floats a vertex) over the normals from vertex `first` on.
+    pub fn update_normals(&self, first: usize, data: [f32]) {
+        self.normals.update(first * 12, gl::bytes_of(data));
+    }
+
+    /// Writes `data` (two floats a vertex) over the texture coordinates from vertex `first` on.
+    pub fn update_uvs(&self, first: usize, data: [f32]) {
+        self.uvs.update(first * 8, gl::bytes_of(data));
+    }
+
+    /// Writes `data` (four bytes a vertex) over the colours from vertex `first` on; nothing
+    /// when it was made without colours.
+    pub fn update_colors(&self, first: usize, data: [u8]) {
+        if self.has_colors() {
+            self.colors.update(first * 4, data);
+        }
+    }
+
+    /// Writes `data` over the indices from index `first` on.
+    pub fn update_indices(&self, first: usize, data: [u32]) {
+        self.indices.update(first * 4, gl::bytes_of(data));
+    }
+
+    /// Draws its triangles once for each matrix in `instances`, an instance buffer of
+    /// column-major 4x4 matrices read by `instanceTransform`.
+    pub fn draw_instanced_raw(&self, instances: Buffer, count: i32) {
+        if self.index_count == 0 || count == 0 {
+            return;
+        }
+        self.bind();
+        self.vao.instance_matrix(gl::ATTRIB_INSTANCE_TRANSFORM, instances);
+        gl::draw_indexed_instanced(self.index_count, count);
+        self.vao.clear_instance_matrix(gl::ATTRIB_INSTANCE_TRANSFORM);
+        VertexArray::unbind();
+    }
+
+    fn unload(&self) {
+        self.vao.unload();
+        for b in self.buffers.iter() {
+            b.unload();
+        }
+        self.positions.unload();
+        self.normals.unload();
+        self.uvs.unload();
+        self.colors.unload();
+        self.indices.unload();
+    }
+}
+
+/// A mesh on the GPU with the box around it.
+pub struct GpuMesh {
+    /// What it is drawn from: one part, or more for a mesh put together from several.
+    pub parts: Vec<MeshPart>,
+    /// The box around its vertices, in its own space.
+    pub bounds: Aabb3,
+}
+
+impl GpuMesh {
+    /// Draws every part with `material`, placed by `transform`.
+    pub fn draw(&self, material: Material, transform: Mat4) {
+        material.apply(transform);
+        for part in self.parts.iter() {
+            part.draw_raw();
+        }
+    }
+
+    /// Draws every part with whatever program is bound and set up.
+    pub fn draw_raw(&self) {
+        for part in self.parts.iter() {
+            part.draw_raw();
+        }
+    }
+
+    /// Whether some of the mesh, placed by `transform`, may be in `frustum`.
+    pub fn is_visible(&self, frustum: Frustum, transform: Mat4) -> bool {
+        frustum.intersects_aabb(self.bounds.transformed(transform))
+    }
+
+    /// Another handle to the same GPU mesh, drawn the same, for code that keeps meshes a
+    /// [Model] owns beside its own. Never unload it: the owner frees the mesh.
+    pub fn alias(&self) -> GpuMesh {
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for p in self.parts.iter() {
+            parts.push(MeshPart {
+                vao: p.vao,
+                buffers: p.buffers.clone(),
+                positions: p.positions,
+                normals: p.normals,
+                uvs: p.uvs,
+                colors: p.colors,
+                indices: p.indices,
+                index_count: p.index_count,
+                vertex_count: p.vertex_count,
+                missing: p.missing,
+            });
+        }
+        GpuMesh { parts, bounds: self.bounds }
+    }
+
+    /// How many vertices its parts have in all.
+    pub fn vertex_count(&self) -> usize {
+        let mut n = 0;
+        for m in self.parts.iter() {
+            n += m.vertex_count as usize;
+        }
+        n
+    }
+
+    /// How many triangles its parts have in all.
+    pub fn triangle_count(&self) -> usize {
+        let mut n = 0;
+        for m in self.parts.iter() {
+            n += m.index_count as usize / 3;
+        }
+        n
+    }
+
+    /// Frees the GPU's memory of it.
+    pub fn unload(self) {
+        self.unload_parts();
+    }
+
+    /// Frees the GPU's memory of it, through a reference, as a model frees its meshes.
+    pub fn unload_parts(&self) {
+        for part in self.parts.iter() {
+            part.unload();
+        }
+    }
+}
+
+/// A mesh whose shape changes from frame to frame, such as a ribbon of track marks: made
+/// once with room for its largest shape, then sent each new shape with
+/// [DynamicMesh::update].
+pub struct DynamicMesh {
+    part: MeshPart,
+    max_vertices: usize,
+    max_triangles: usize,
+    colors: bool,
+    triangles: usize,
+}
+
+impl DynamicMesh {
+    /// Room for `max_vertices` vertices and `max_triangles` triangles, with vertex colours
+    /// when `colors` is set.
+    pub fn new(max_vertices: usize, max_triangles: usize, colors: bool) -> DynamicMesh {
+        if max_vertices == 0 || max_triangles == 0 {
+            panic("a dynamic mesh holds at least a vertex and a triangle, not {} and {}", max_vertices, max_triangles);
+        }
+        let mut room = MeshBuilder::new();
+        room.use_colors = colors;
+        let mut part = MeshPart::upload(&room, true, max_vertices, max_triangles * 3);
+        part.index_count = 0;
+        DynamicMesh { part, max_vertices, max_triangles, colors, triangles: 0 }
+    }
+
+    /// Sends the shape of `builder`, which must fit in the room the mesh was made with.
+    pub fn update(&mut self, builder: &MeshBuilder) {
+        if builder.vertex_count() > self.max_vertices || builder.triangle_count() > self.max_triangles {
+            panic(
+                "{} vertices and {} triangles do not fit in a dynamic mesh of {} and {}",
+                builder.vertex_count(),
+                builder.triangle_count(),
+                self.max_vertices,
+                self.max_triangles,
+            );
+        }
+        if builder.vertex_count() > 0 {
+            self.part.positions.update(0, gl::bytes_of(MeshBuilder::floats3(builder.positions.as_slice()).as_slice()));
+            self.part.normals.update(0, gl::bytes_of(MeshBuilder::floats3(builder.normals.as_slice()).as_slice()));
+            self.part.uvs.update(0, gl::bytes_of(MeshBuilder::floats2(builder.uvs.as_slice()).as_slice()));
+            if self.colors && builder.use_colors {
+                self.part.colors.update(0, builder.color_bytes().as_slice());
+            }
+        }
+        if builder.indices.len() > 0 {
+            self.part.indices.update(0, gl::bytes_of(builder.indices.as_slice()));
+        }
+        self.triangles = builder.triangle_count();
+        self.part.index_count = (self.triangles * 3) as i32;
+        self.part.vertex_count = builder.vertex_count() as i32;
+    }
+
+    /// How many triangles the last shape has.
+    pub fn triangle_count(&self) -> usize {
+        self.triangles
+    }
+
+    /// Draws the last shape with `material`, placed by `transform`.
+    pub fn draw(&self, material: Material, transform: Mat4) {
+        if self.triangles > 0 {
+            material.apply(transform);
+            self.part.draw_raw();
+        }
+    }
+
+    /// Draws the last shape with whatever program is bound and set up.
+    pub fn draw_raw(&self) {
+        self.part.draw_raw();
+    }
+
+    /// Frees the GPU's memory of it.
+    pub fn unload(self) {
+        self.part.unload();
+    }
+}

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use ebe_engine::{FileDiagnostic, Session};
 use ebe_sema::ty::{Code, Span};
-use ebe_syntax::{SyntaxKind, SyntaxNode};
+use ebe_syntax::{NodeOrToken, SyntaxKind, SyntaxNode};
+
+use crate::ide::{CompletionKind, is_ident_byte};
 
 pub(crate) struct FixCx<'a, 'e>(pub &'a mut Session<'e>);
 
@@ -34,6 +36,14 @@ pub struct Fix {
     pub diagnostic: Option<(Span, String)>,
     /// A command for the editor to run instead of edits: `ebe.fetch`.
     pub command: Option<String>,
+}
+
+pub struct ImportCompletion {
+    pub name: String,
+    pub path: String,
+    pub kind: CompletionKind,
+    pub replacement: Span,
+    pub import: (Span, String),
 }
 
 impl Fix {
@@ -71,9 +81,22 @@ fn node_at(root: &SyntaxNode, span: Span) -> Option<SyntaxNode> {
 fn import_place(text: &str, root: &SyntaxNode) -> (u32, bool) {
     let last_use = root.children().filter(|n| n.kind() == SyntaxKind::USE).last();
     if let Some(node) = last_use {
-        let end = u32::from(node.text_range().end());
-        let line_end = text[end as usize..].find('\n').map_or(text.len(), |i| end as usize + i + 1);
-        return (line_end as u32, false);
+        let mut at = u32::from(node.text_range().end());
+        let mut next = node.next_sibling_or_token();
+        while let Some(NodeOrToken::Token(token)) = next {
+            match token.kind() {
+                SyntaxKind::WHITESPACE => {
+                    if let Some(newline) = token.text().find('\n') {
+                        return (u32::from(token.text_range().start()) + newline as u32 + 1, false);
+                    }
+                }
+                SyntaxKind::COMMENT => {}
+                _ => break,
+            }
+            at = token.text_range().end().into();
+            next = token.next_sibling_or_token();
+        }
+        return (at, false);
     }
     let mut at = 0;
     for line in text.split_inclusive('\n') {
@@ -85,6 +108,13 @@ fn import_place(text: &str, root: &SyntaxNode) -> (u32, bool) {
     }
     // a blank line after the inner doc comments, and before what follows
     (at as u32, at > 0)
+}
+
+fn import_edit(text: &str, root: &SyntaxNode, path: &str) -> (Span, String) {
+    let (at, blank) = import_place(text, root);
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let leading = if blank || (at > 0 && !text[..at as usize].ends_with('\n')) { ending } else { "" };
+    ((at, at), format!("{leading}use {path};{ending}"))
 }
 
 impl FixCx<'_, '_> {
@@ -134,12 +164,10 @@ impl FixCx<'_, '_> {
                     } else {
                         self.traits_with(path, &name)
                     };
-                    let (at, blank) = import_place(&text, &root);
                     let only = candidates.len() == 1;
                     for candidate in candidates {
-                        let line = if blank { format!("\nuse {candidate};\n") } else { format!("use {candidate};\n") };
                         let what = if code == Code::NoMethod { "the trait " } else { "" };
-                        let mut fix = Fix::edit(format!("Import {what}`{candidate}`"), path, vec![((at, at), line)], d);
+                        let mut fix = Fix::edit(format!("Import {what}`{candidate}`"), path, vec![import_edit(&text, &root, &candidate)], d);
                         fix.preferred = only;
                         out.push(fix);
                     }
@@ -207,29 +235,113 @@ impl FixCx<'_, '_> {
     /// The paths a `use` in `path` could bring `name` in by: public items of that name in
     /// other packages.
     fn importable(&mut self, path: &Path, name: &str) -> Vec<String> {
-        let here = self.package_of(path);
         self.require_all_core();
+        self.import_candidates(path, name, true).into_iter().map(|(_, path, _)| path).collect()
+    }
+
+    fn import_candidates(&mut self, path: &Path, prefix: &str, exact: bool) -> Vec<(String, String, CompletionKind)> {
+        let here = self.package_of(path);
+        let logical = self.logical(path).unwrap_or_default();
         let env = self.packages().env.clone();
         let mut out = Vec::new();
         for scope in env.scopes() {
             // the project's root package is the program, which nothing imports
-            if scope.path == here || scope.path.is_empty() {
+            if scope.path == here || scope.path.is_empty()
+                || !exact && !self.project_can_import(&logical, scope)
+            {
                 continue;
             }
-            for id in scope.types.get(name).into_iter().chain(scope.values.get(name)) {
-                let public = env.adt(*id).is_some_and(|a| a.is_pub)
-                    || env.fn_sig(*id).is_some_and(|f| f.is_pub && f.self_ty.is_none())
-                    || env.const_sig(*id).is_some_and(|c| c.is_pub)
-                    || env.static_sig(*id).is_some_and(|s| s.is_pub)
-                    || env.trait_def(*id).is_some_and(|t| t.is_pub);
-                if public {
-                    out.push(format!("{}::{name}", import_path(&scope.path)));
+            for names in [&scope.types, &scope.values] {
+                for (name, id) in names.range(prefix.to_string()..).take_while(|(name, _)| name.starts_with(prefix)) {
+                    if exact && name != prefix {
+                        break;
+                    }
+                    let kind = if let Some(adt) = env.adt(*id).filter(|a| a.is_pub) {
+                        Some(match adt.kind {
+                            ebe_sema::scope::AdtKind::Struct(_) => CompletionKind::Struct,
+                            ebe_sema::scope::AdtKind::Enum(_) => CompletionKind::Enum,
+                        })
+                    } else if env.fn_sig(*id).is_some_and(|f| f.is_pub && f.self_ty.is_none()) {
+                        Some(CompletionKind::Function)
+                    } else if env.const_sig(*id).is_some_and(|c| c.is_pub) {
+                        Some(CompletionKind::Constant)
+                    } else if env.static_sig(*id).is_some_and(|s| s.is_pub) {
+                        Some(CompletionKind::Variable)
+                    } else if env.trait_def(*id).is_some_and(|t| t.is_pub) {
+                        Some(CompletionKind::Trait)
+                    } else if env.alias(*id).is_some_and(|a| a.is_pub) {
+                        Some(CompletionKind::Struct)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        out.push((name.clone(), format!("{}::{name}", import_path(&scope.path)), kind));
+                    }
                 }
             }
         }
-        out.sort();
-        out.dedup();
+        out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        out.dedup_by(|a, b| a.1 == b.1);
         out
+    }
+
+    pub fn import_completions(&mut self, path: &Path, offset: u32) -> Option<Vec<ImportCompletion>> {
+        let logical = self.logical(path)?;
+        if !logical.starts_with("src/") {
+            return None;
+        }
+        let (text, _) = self.text(&logical)?;
+        let before = text.get(..offset as usize)?;
+        let start = before.bytes().rposition(|byte| !is_ident_byte(byte)).map_or(0, |i| i + 1);
+        let prefix = &before[start..];
+        if prefix.len() < 2 || before[..start].trim_end().ends_with(['.', ':']) {
+            return None;
+        }
+        let root = self.parse(&logical)?.parse.syntax();
+        let token = root.token_at_offset(offset.into()).left_biased()?;
+        if token.kind() != SyntaxKind::IDENT || !token.parent()?.ancestors().any(|node| {
+            matches!(node.kind(), SyntaxKind::PATH_EXPR | SyntaxKind::PATH_TYPE)
+        }) {
+            return None;
+        }
+        let range = token.text_range();
+        Some(self.import_candidates(path, prefix, false).into_iter().map(|(name, path, kind)| {
+            let import = import_edit(&text, &root, &path);
+            ImportCompletion { name, path, kind, replacement: (range.start().into(), range.end().into()), import }
+        }).collect())
+    }
+
+    pub fn organize_imports(&mut self, path: &Path) -> Option<Vec<(Span, String)>> {
+        let logical = self.logical(path)?;
+        let (text, _) = self.text(&logical)?;
+        let parsed = self.parse(&logical)?;
+        if !parsed.parse.errors.is_empty() {
+            return None;
+        }
+        let root = parsed.parse.syntax();
+        let mut edits = Vec::new();
+        let mut group = Vec::new();
+        let errors = self.file_diagnostics(&logical);
+        for node in root.children() {
+            let range = node.text_range();
+            let span = (range.start().into(), range.end().into());
+            let eligible = node.kind() == SyntaxKind::USE
+                && !node.descendants().any(|n| n.kind() == SyntaxKind::ATTR)
+                && !node.descendants_with_tokens().any(|part| part.kind() == SyntaxKind::COMMENT)
+                && !attached_import_comment(&node)
+                && !errors.iter().any(|d| d.severity == ebe_engine::Severity::Error && touches(d.span, span));
+            if !eligible || group.last().is_some_and(|&((_, previous), _)| {
+                let gap: &str = &text[previous as usize..span.0 as usize];
+                !gap.trim().is_empty() || gap.bytes().filter(|&b| b == b'\n').count() > 1
+            }) {
+                sort_import_group(&mut edits, &mut group);
+            }
+            if eligible {
+                group.push((span, &text[span.0 as usize..span.1 as usize]));
+            }
+        }
+        sort_import_group(&mut edits, &mut group);
+        Some(edits)
     }
 
     /// The public traits of other packages with a method `name`, as paths to import.
@@ -260,6 +372,36 @@ impl FixCx<'_, '_> {
         let dir = self.logical(path).and_then(|l| l.rsplit_once('/').map(|(dir, _)| dir.to_string())).unwrap_or_default();
         if dir == "src" { String::new() } else { dir.strip_prefix("src/").map(str::to_string).unwrap_or(dir) }
     }
+}
+
+fn attached_import_comment(node: &SyntaxNode) -> bool {
+    use ebe_syntax::NodeOrToken::Token;
+    for (neighbor, before) in [(node.prev_sibling_or_token(), true), (node.next_sibling_or_token(), false)] {
+        let mut lines = 0;
+        let mut neighbor = neighbor;
+        while let Some(Token(token)) = neighbor {
+            if token.kind() == SyntaxKind::COMMENT {
+                return true;
+            }
+            if token.kind() != SyntaxKind::WHITESPACE {
+                break;
+            }
+            lines += token.text().bytes().filter(|&b| b == b'\n').count();
+            if lines > usize::from(before) {
+                break;
+            }
+            neighbor = if before { token.prev_sibling_or_token() } else { token.next_sibling_or_token() };
+        }
+    }
+    false
+}
+
+fn sort_import_group(edits: &mut Vec<(Span, String)>, group: &mut Vec<(Span, &str)>) {
+    let mut sorted: Vec<_> = group.iter().map(|&(_, original)| original).collect();
+    sorted.sort_unstable();
+    edits.extend(group.drain(..).zip(sorted)
+        .filter(|((_, original), sorted)| original != sorted)
+        .map(|((span, _), sorted)| (span, sorted.to_string())));
 }
 
 /// How a `use` names a package: `core/sync` is `core::sync`.

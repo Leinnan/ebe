@@ -1,0 +1,165 @@
+//! meshoptimizer 1.3, built with the package: meshes made simpler for levels of detail, and
+//! their triangles and vertices put in the order the GPU reads fastest.
+//!
+//! A mesh is given as 32-bit indices, three to a triangle, and vertices whose position is
+//! three floats at the start of each, `stride` floats apart. Simplifying keeps the vertices
+//! and gives fewer indices; the error it says is a distance relative to the mesh's size
+//! ([simplify_scale] turns it into one in the mesh's own units), unless
+//! [SIMPLIFY_ERROR_ABSOLUTE] asks for it in those units.
+//!
+//! ```
+//! use meshopt;
+//!
+//! // a strip of two quads, four triangles, that one quad covers as well
+//! let positions = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 2.0, 1.0, 0.0];
+//! let indices = [0u32, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4];
+//! let simpler = meshopt::simplify(indices.as_slice(), positions.as_slice(), 3, 6, 0.01, 0);
+//! simpler.indices.len()       // => 6
+//! ```
+
+/// Vertices on the mesh's border stay where they are: for parts of a mesh simplified
+/// apart, whose seams must still meet.
+pub const SIMPLIFY_LOCK_BORDER: u32 = 1;
+/// The mesh is a small part of a large one: work proportional to the part, not to all the
+/// vertices.
+pub const SIMPLIFY_SPARSE: u32 = 2;
+/// The target error and the error said are distances in the mesh's units, not relative to
+/// its size.
+pub const SIMPLIFY_ERROR_ABSOLUTE: u32 = 4;
+/// Parts of the mesh that are not joined to the rest and fall under the error are dropped.
+pub const SIMPLIFY_PRUNE: u32 = 8;
+/// Triangles of more even shapes, at a little more error: for meshes that are bent
+/// afterwards (skinned or moved by morph targets).
+pub const SIMPLIFY_REGULARIZE: u32 = 16;
+/// Seams of attributes (texture coordinates, normals) may move, for a simpler mesh: a mesh
+/// whose seams do not matter at the distance it is seen from.
+pub const SIMPLIFY_PERMISSIVE: u32 = 32;
+
+/// What [simplify] made: the indices, and the error, as [simplify] says it.
+pub struct Simplified {
+    /// The triangles of the simpler mesh, of the same vertices.
+    pub indices: Vec<u32>,
+    /// How far the simpler mesh is from the given one at most.
+    pub error: f32,
+}
+
+/// The version of meshoptimizer built: 1030 for 1.3.
+pub fn version() -> u32 {
+    VERSION
+}
+
+/// A simpler mesh of the same vertices, with at most `target` indices (fewer where the mesh
+/// cannot be that simple within `target_error`), keeping its shape: where edges are collapsed
+/// the error is as small as it can be, and the mesh's borders and the seams of its
+/// attributes stay. `positions` are the floats of the vertices, `stride` floats apart, the
+/// position the first three; `stride` is at least 3.
+pub fn simplify(indices: [u32], positions: [f32], stride: usize, target: usize, target_error: f32, options: u32) -> Simplified {
+    let count = vertex_count(positions, stride);
+    let mut out: Vec<u32> = Vec::with_capacity(indices.len());
+    let mut error: Vec<f32> = Vec::new();
+    error.push(0.0);
+    let written = unchecked { meshopt_simplify(out.as_ptr(), indices.ptr(), indices.len(), positions.ptr(), count, stride * 4, target, target_error, options, error.as_ptr()) };
+    unchecked { out.set_len(written) };
+    Simplified { indices: out, error: error[0] }
+}
+
+/// As [simplify], with attributes of each vertex that the simpler mesh keeps close too:
+/// `attributes` are `weights.len()` floats a vertex (normals, texture coordinates, colours),
+/// `attribute_stride` floats apart, each weighed by its weight against the position's error.
+/// `locked` vertices, where it is not empty (a byte a vertex, 1 for locked), stay.
+pub fn simplify_with_attributes(indices: [u32], positions: [f32], stride: usize, attributes: [f32], attribute_stride: usize, weights: [f32], locked: [u8], target: usize, target_error: f32, options: u32) -> Simplified {
+    let count = vertex_count(positions, stride);
+    let mut out: Vec<u32> = Vec::with_capacity(indices.len());
+    let mut error: Vec<f32> = Vec::new();
+    error.push(0.0);
+    let lock = if locked.len() >= count { locked.ptr() } else { null::<u8>() };
+    let written = unchecked { meshopt_simplifyWithAttributes(out.as_ptr(), indices.ptr(), indices.len(), positions.ptr(), count, stride * 4, attributes.ptr(), attribute_stride * 4, weights.ptr(), weights.len(), lock, target, target_error, options, error.as_ptr()) };
+    unchecked { out.set_len(written) };
+    Simplified { indices: out, error: error[0] }
+}
+
+/// A simpler mesh that may join what was apart and lose the mesh's topology, but reaches
+/// `target` indices where [simplify] would stop: for the farthest level of detail.
+pub fn simplify_sloppy(indices: [u32], positions: [f32], stride: usize, target: usize, target_error: f32) -> Simplified {
+    let count = vertex_count(positions, stride);
+    let mut out: Vec<u32> = Vec::with_capacity(indices.len());
+    let mut error: Vec<f32> = Vec::new();
+    error.push(0.0);
+    let written = unchecked { meshopt_simplifySloppy(out.as_ptr(), indices.ptr(), indices.len(), positions.ptr(), count, stride * 4, null::<u8>(), target, target_error, error.as_ptr()) };
+    unchecked { out.set_len(written) };
+    Simplified { indices: out, error: error[0] }
+}
+
+/// What an error of [simplify] is multiplied by to be a distance in the mesh's units: the
+/// mesh's size.
+pub fn simplify_scale(positions: [f32], stride: usize) -> f32 {
+    let count = vertex_count(positions, stride);
+    unchecked { meshopt_simplifyScale(positions.ptr(), count, stride * 4) }
+}
+
+/// The triangles in an order that reuses the vertices the GPU has just transformed: the
+/// same triangles, faster to draw.
+pub fn optimize_vertex_cache(indices: [u32], vertex_count: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(indices.len());
+    unchecked { meshopt_optimizeVertexCache(out.as_ptr(), indices.ptr(), indices.len(), vertex_count) };
+    unchecked { out.set_len(indices.len()) };
+    out
+}
+
+/// The triangles of `indices` (in the order [optimize_vertex_cache] gives) reordered so that
+/// those in front come first, drawing over less, while the cache's order worsens by at most
+/// `threshold` (1.05: 5%).
+pub fn optimize_overdraw(indices: [u32], positions: [f32], stride: usize, threshold: f32) -> Vec<u32> {
+    let count = vertex_count(positions, stride);
+    let mut out: Vec<u32> = Vec::with_capacity(indices.len());
+    unchecked { meshopt_optimizeOverdraw(out.as_ptr(), indices.ptr(), indices.len(), positions.ptr(), count, stride * 4, threshold) };
+    unchecked { out.set_len(indices.len()) };
+    out
+}
+
+/// The vertices in the order the triangles first use them, those no triangle uses left out,
+/// and `indices` changed to match: the vertices, `vertex_size` bytes each.
+pub fn optimize_vertex_fetch(indices: &mut Vec<u32>, vertices: [u8], vertex_size: usize) -> Vec<u8> {
+    let count = vertices.len() / vertex_size;
+    let mut out: Vec<u8> = Vec::with_capacity(vertices.len());
+    let used = unchecked { meshopt_optimizeVertexFetch(out.as_ptr(), indices.as_ptr(), indices.len(), vertices.ptr(), count, vertex_size) };
+    unchecked { out.set_len(used * vertex_size) };
+    out
+}
+
+/// One number a vertex, the same for vertices of the same bytes: where each goes among the
+/// vertices that are left once the copies are joined, and how many those are. Vertices no
+/// index uses get `0xffffffff`; `indices` empty means every vertex is used.
+pub fn generate_vertex_remap(indices: [u32], vertices: [u8], vertex_size: usize) -> (Vec<u32>, usize) {
+    let count = vertices.len() / vertex_size;
+    let mut remap: Vec<u32> = Vec::with_capacity(count);
+    let index_count = if indices.len() == 0 { count } else { indices.len() };
+    let given = if indices.len() == 0 { null::<u32>() } else { indices.ptr() };
+    let unique = unchecked { meshopt_generateVertexRemap(remap.as_ptr(), given, index_count, vertices.ptr(), count, vertex_size) };
+    unchecked { remap.set_len(count) };
+    (remap, unique)
+}
+
+/// The indices of a mesh whose vertices were moved as `remap` says.
+pub fn remap_indices(indices: [u32], remap: [u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(indices.len());
+    unchecked { meshopt_remapIndexBuffer(out.as_ptr(), indices.ptr(), indices.len(), remap.ptr()) };
+    unchecked { out.set_len(indices.len()) };
+    out
+}
+
+/// The vertices, `vertex_size` bytes each, moved as `remap` says, `unique` of them.
+pub fn remap_vertices(vertices: [u8], vertex_size: usize, remap: [u32], unique: usize) -> Vec<u8> {
+    let count = vertices.len() / vertex_size;
+    let mut out: Vec<u8> = Vec::with_capacity(unique * vertex_size);
+    unchecked { meshopt_remapVertexBuffer(out.as_ptr(), vertices.ptr(), count, vertex_size, remap.ptr()) };
+    unchecked { out.set_len(unique * vertex_size) };
+    out
+}
+
+fn vertex_count(positions: [f32], stride: usize) -> usize {
+    if stride < 3 {
+        panic("a vertex has at least the three floats of its position, not {}", stride);
+    }
+    positions.len() / stride
+}

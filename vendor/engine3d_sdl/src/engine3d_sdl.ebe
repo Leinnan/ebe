@@ -1,0 +1,129 @@
+//! A 3D runtime on OpenGL 3.3 and WebGL 2 (the `gl` package), for games ported from engines
+//! such as Bevy, with its math in `core::math3d`, its colours gfx_core's and its models
+//! glTF files read by the `gltf` package. It draws in whatever GL context is current: SDL's,
+//! or raylib's while a game moves off it ([set_flush] keeps the two in order, and
+//! [set_screen] gives the window's size in pixels each frame).
+//!
+//! Time: [Time] is the frame's clock, with a scale and a pause; [FixedStep] runs the
+//! simulation at a fixed rate (64 ticks a second unless told otherwise) however fast frames
+//! come, and gives how far the next tick is as [FixedStep::alpha]; [Interpolated] keeps the
+//! value of the last two ticks of anything [gfx_core::Lerp] can blend (numbers, vectors,
+//! quaternions, transforms) so a frame draws it in between.
+//!
+//! Rendering: a [Camera] is a `core::math3d::Transform` and a [Projection], drawn between
+//! [Camera::begin] and [Camera::end] into a [Viewport], with its [Camera::frustum] to leave
+//! out what it cannot see, [Camera::ray_through] for picking and [Camera::world_to_screen].
+//! [MeshBuilder] makes meshes in code (vertices, triangles, grids, smooth normals) and
+//! [MeshBuilder::build] puts them on the GPU as a [GpuMesh] with 32-bit indices; a
+//! [DynamicMesh] changes shape each frame. A [Material] draws a mesh with a program of the
+//! game's own, unlit, with the uniforms raylib's shaders read. [ShaderLibrary] puts shaders together from named GLSL snippets with
+//! `#include "name"`, and [ShaderWatch] loads a shader again when its files change.
+//!
+//! Light: a [Renderer] holds the [Sun] (with cascaded shadow maps, [Shadows]), up to 16
+//! [PointLight]s, the [Sky] (drawn behind everything and lighting the scene from above and
+//! below, or a skybox cube map), [Fog] by distance and low by height, and the [Tonemap];
+//! meshes are drawn with [PbrMaterial]s, glTF's metallic-roughness materials with normal,
+//! occlusion and emissive maps. A game's own shading of a material is a GLSL `surface`
+//! function added with [Renderer::add_surface], which may move vertices too
+//! ([Renderer::add_surface_with_vertex]), as snow's material shaders need.
+//!
+//! Post-processing: a [PostProcess] draws the scene into a texture of half floats, where
+//! light keeps its brightness past white, then puts it on the screen with [Bloom], the
+//! renderer's exposure and tone map, a [Grading] (white balance, contrast, saturation, lift,
+//! gamma and gain), a vignette, chromatic aberration and FXAA, as [PostSettings] say. A
+//! [Quality] picks presets for the post-processing ([PostSettings::preset]) and the shadows
+//! ([Shadows::preset]).
+//!
+//! Instancing: an [InstancedBatch] holds the transforms of many copies of one mesh (trees,
+//! rocks, posts), and [Renderer::draw_instanced] draws those in view in one call, lit, with
+//! the surface's own shading and vertex movement; a distance range picks a level of detail,
+//! and [Renderer::draw_shadow_instanced] puts them in the shadows.
+//!
+//! Particles: an [Emitter] starts particles steadily or in bursts from an [EmitShape] as its
+//! [ParticleSettings] say (speed, spread, gravity, drag, size and colour over their life), a
+//! [Snowfall] keeps tens of thousands of flakes falling in a box around the camera, and
+//! [Renderer::draw_particles] and [Renderer::draw_snowfall] draw either in one instanced call
+//! of camera-facing quads, with a [ParticleMaterial] (a texture or soft dots, over the scene
+//! or added to it, lit or glowing).
+//!
+//! Animation: a [Pose] holds where each bone of a model's skeleton is; an [Animator] plays the
+//! model's clips into it with crossfades, a procedural layer turns bones on top
+//! ([Pose::rotate_local], [Pose::rotate_about]) and solves inverse kinematics on them
+//! ([Pose::two_bone_ik], [Pose::fabrik], over the plain [two_bone_ik] and [fabrik]), and
+//! [Pose::apply] works out the model's bone matrices. A [Model] is a glTF file on the GPU,
+//! laid out as raylib's loader laid one out; [Renderer::draw_model] draws it lit with
+//! [PbrMaterial::from_model]'s materials, skinned on the GPU, and
+//! [Renderer::draw_model_parts] draws some of its meshes with bone matrices of the caller's.
+//!
+//! A lit frame:
+//!
+//! ```no_run
+//! # use core::math3d::Mat4;
+//! # fn lit_frame(renderer: &mut Renderer, camera: Camera, viewport: Viewport, mesh: GpuMesh, material: PbrMaterial, transform: Mat4) {
+//! renderer.prepare(camera, viewport.aspect());
+//! for c in 0..renderer.shadow_cascades() {
+//!     renderer.begin_shadow(c);
+//!     renderer.draw_shadow(&mesh, &material, transform);
+//!     renderer.end_shadow();
+//! }
+//! gl::clear(0.0, 0.0, 0.0, 1.0);
+//! camera.begin(viewport);
+//! renderer.draw_sky(camera);
+//! renderer.draw(&mesh, &material, transform);
+//! Camera::end();
+//! # }
+//! ```
+//!
+//! With post-processing, the scene is drawn into the [PostProcess] instead; see
+//! [PostProcess] for the frame.
+//!
+//! Split screen: [Viewport::split] gives each of up to four players a part of the window, and
+//! the frame above runs once for each, from [Renderer::prepare] on, as the shadows follow
+//! each camera. Each player has a [PostProcess] of their own (it keeps textures of its
+//! viewport's size) and a [Snowfall] around their camera.
+//!
+//! ```no_run
+//! # fn draw_shadows(renderer: &mut Renderer) {}
+//! # fn draw_scene(renderer: &Renderer, camera: Camera) {}
+//! # fn draw_hud(player: usize, view: Viewport) {}
+//! # fn split_frame(mut renderer: Renderer, cameras: [Camera]) {
+//! for i in 0..cameras.len() {
+//!     let view = Viewport::full().split(i, cameras.len()).inset(1);
+//!     renderer.prepare(cameras[i], view.aspect());
+//!     draw_shadows(&mut renderer);
+//!     cameras[i].begin(view);
+//!     draw_scene(&renderer, cameras[i]);
+//!     Camera::end();
+//!     draw_hud(i, view);
+//! }
+//! # }
+//! ```
+//!
+//! Game states: [States] holds the current state of a game, an enum of the game's own, and
+//! hands out each change once as a [Transition] to leave the old state and enter the new one,
+//! where Bevy has `States`, `OnExit` and `OnEnter`.
+//!
+//! A frame of a game:
+//!
+//! ```ebe
+//! # #[copy]
+//! # enum Screen { Title, Race }
+//! # struct Game { time: Time, step: FixedStep, states: States<Screen> }
+//! # fn exit(game: &mut Game, from: Screen) {}
+//! # fn enter(game: &mut Game, to: Screen) {}
+//! # fn tick(game: &mut Game) {}
+//! # fn draw(game: &Game, alpha: f32) {}
+//! # let mut game = Game { time: Time::new(), step: FixedStep::new(64.0), states: States::new(Screen::Title) };
+//! # let dt = 1.0 / 60.0;
+//! game.time.update(dt);
+//! while let Some(t) = game.states.transition() {
+//!     if let Some(from) = t.from {
+//!         exit(&mut game, from);
+//!     }
+//!     enter(&mut game, t.to);
+//! }
+//! for _ in 0..game.step.advance(game.time.delta) {
+//!     tick(&mut game);
+//! }
+//! draw(&game, game.step.alpha());
+//! ```

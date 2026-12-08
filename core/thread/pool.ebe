@@ -1,13 +1,23 @@
 //! Many jobs on a few threads: a [Pool] of threads with [Task]s to wait for, and loops that
-//! run on all processors, [par_map], [par_for_each] and [par_chunks_mut].
+//! run on all processors, [par_map], [par_for_each] and [par_chunks_mut], or on a pool's
+//! threads ([Pool::for_each], [Pool::chunks_mut]).
 
 use core::sync::{Arc, Atomic, Condvar, Mutex, Receiver, Sender, channel};
-use core::SendPtr;
+use core::{Cell, SendPtr};
+
+/// Whether this thread is one of a [Pool]'s: a loop it starts on a pool runs on it alone,
+/// since the pool's threads may all be waiting for it.
+#[thread_local]
+static IN_A_POOL: Cell<bool> = Cell::new(false);
 
 /// A fixed number of threads that take jobs from a queue, so that a thousand small jobs
 /// do not start a thousand threads.
 ///
 /// ```
+/// use core::thread::Pool;
+///
+/// # fn convert(path: str) {}
+/// # let files = [String::from("a.png"), String::from("b.png")];
 /// let pool = Pool::new(4);
 /// for file in files.iter() {
 ///     let path = file.clone();
@@ -33,14 +43,15 @@ impl Pool {
         while i < count {
             let mine = queue.clone();
             workers.push(spawn(|| {
-                        // until the pool is dropped and nothing is left to do
-                        loop {
-                            match mine.recv() {
-                                Some(job) => job(),
-                                None => break,
-                            }
-                        }
-                    }));
+                IN_A_POOL.set(true);
+                // until the pool is dropped and nothing is left to do
+                loop {
+                    match mine.recv() {
+                        Some(job) => job(),
+                        None => break,
+                    }
+                }
+            }));
             i += 1;
         }
         Pool { jobs: Some(jobs), workers }
@@ -69,10 +80,10 @@ impl Pool {
     pub fn run_with<T: Send>(&self, value: T, job: send |T|) {
         let mut handed = Some(value);
         self.run(|| {
-                if let Some(value) = handed.take() {
-                    job(value);
-                }
-            });
+            if let Some(value) = handed.take() {
+                job(value);
+            }
+        });
     }
 
     /// Queue a job that gives a result, which the `Task` this returns waits for.
@@ -80,11 +91,102 @@ impl Pool {
         let state = Arc::new(TaskState { result: Mutex::new(None), finished: Condvar::new() });
         let theirs = state.clone();
         self.run(|| {
-                let value = job();
-                *theirs.result.lock() = Some(value);
-                theirs.finished.notify_all();
-            });
+            let value = job();
+            *theirs.result.lock() = Some(value);
+            theirs.finished.notify_all();
+        });
         Task { state }
+    }
+
+    /// Call `f` for every element of `items`, on the pool's threads and the calling one, and
+    /// return when all calls have: [par_for_each] without starting threads, for a loop that
+    /// runs often (every tick of a game). Called from one of a pool's jobs, it runs the loop
+    /// on the calling thread alone.
+    pub fn for_each<T: Sync>(&self, items: [T], f: sync |&T|) {
+        let work = &f;
+        self.spread(items.len(), |at| work(&items[at]));
+    }
+
+    /// Split `items` into pieces of `size` elements (the last one may be shorter) and call
+    /// `f` with each piece and its number, on the pool's threads and the calling one: what
+    /// [par_chunks_mut] does, without starting threads. Each piece goes to one call only,
+    /// which may change it. Called from one of a pool's jobs, it runs on the calling thread
+    /// alone.
+    ///
+    /// ```
+    /// use core::thread::Pool;
+    ///
+    /// # fn steer(force: f32) -> f32 { force * 0.5 }
+    /// let pool = Pool::new(4);
+    /// let mut forces: Vec<f32> = Vec::new();
+    /// forces.resize(1000, 1.0);
+    /// pool.chunks_mut(forces.as_mut_slice(), 64, |piece, _number| {
+    ///     for force in piece.iter_mut() {
+    ///         *force = steer(*force);
+    ///     }
+    /// });
+    /// forces[999]     // => 0.5
+    /// ```
+    pub fn chunks_mut<T: Send>(&self, items: [mut T], size: usize, f: sync |[mut T], usize|) {
+        if size == 0 {
+            panic("a piece has at least one element");
+        }
+        let total = items.len();
+        let count = (total + size - 1) / size;
+        let first = SendPtr { ptr: items.ptr() };
+        let base = &first;
+        let work = &f;
+        self.spread(count, |at| {
+            let start = at * size;
+            let length = if start + size > total { total - start } else { size };
+            // the pieces do not overlap, and each is handed out once
+            let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
+            work(piece, at);
+        });
+    }
+
+    /// Call `body` with every number below `count`, each once, on as many of the pool's
+    /// threads as there is work for and on this one, and return when every call has. The
+    /// jobs given to the pool borrow from this frame, so it waits for each of them, also
+    /// one that starts after the work is gone.
+    fn spread(&self, count: usize, body: sync |usize|) {
+        let mut helpers = if IN_A_POOL.get() || count < 2 { 0 } else { count - 1 };
+        if helpers > self.threads() {
+            helpers = self.threads();
+        }
+        let next: Atomic<usize> = Atomic::new(0);
+        let left: Mutex<usize> = Mutex::new(helpers);
+        let all_done = Condvar::new();
+        let (work, cursor, remaining, finished) = (&body, &next, &left, &all_done);
+        let mut queued = 0;
+        while queued < helpers {
+            self.run(|| {
+                loop {
+                    let at = cursor.fetch_add(1);
+                    if at >= count {
+                        break;
+                    }
+                    work(at);
+                }
+                let mut left = remaining.lock();
+                *left -= 1;
+                if *left == 0 {
+                    finished.notify_all();
+                }
+            });
+            queued += 1;
+        }
+        loop {
+            let at = next.fetch_add(1);
+            if at >= count {
+                break;
+            }
+            body(at);
+        }
+        let mut waiting = left.lock();
+        while *waiting > 0 {
+            all_done.wait(&mut waiting);
+        }
     }
 }
 
@@ -139,7 +241,12 @@ fn workers_for(count: usize) -> usize {
 /// captured. Worth it when one call does real work; for a cheap `f`, a plain loop is faster.
 ///
 /// ```
+/// use core::thread;
+///
+/// # fn measure(path: str) -> usize { path.len() }
+/// let paths = [String::from("src/main.ebe"), String::from("README.md")];
 /// let sizes = thread::par_map(paths.as_slice(), |path| measure(path.as_str()));
+/// sizes     // => [12, 9]
 /// ```
 pub fn par_map<T: Sync, R: Send>(items: [T], f: sync |&T| -> R) -> Vec<R> {
     let count = items.len();
@@ -157,18 +264,18 @@ pub fn par_map<T: Sync, R: Send>(items: [T], f: sync |&T| -> R) -> Vec<R> {
     let mut started = 1;
     while started < workers_for(count) {
         threads.push(spawn(|| {
-                    loop {
-                        let at = cursor.fetch_add(1);
-                        if at >= count {
-                            break;
-                        }
-                        let value = work(&items[at]);
-                        // every index is taken by one thread only
-                        unchecked {
-                            out.ptr.add(at).write(Some(value));
-                        }
-                    }
-                }));
+            loop {
+                let at = cursor.fetch_add(1);
+                if at >= count {
+                    break;
+                }
+                let value = work(&items[at]);
+                // every index is taken by one thread only
+                unchecked {
+                    out.ptr.add(at).write(Some(value));
+                }
+            }
+        }));
         started += 1;
     }
     // this thread does its share
@@ -205,14 +312,14 @@ pub fn par_for_each<T: Sync>(items: [T], f: sync |&T|) {
     let mut started = 1;
     while started < workers_for(count) {
         threads.push(spawn(|| {
-                    loop {
-                        let at = cursor.fetch_add(1);
-                        if at >= count {
-                            break;
-                        }
-                        work(&items[at]);
-                    }
-                }));
+            loop {
+                let at = cursor.fetch_add(1);
+                if at >= count {
+                    break;
+                }
+                work(&items[at]);
+            }
+        }));
         started += 1;
     }
     loop {
@@ -233,7 +340,17 @@ pub fn par_for_each<T: Sync>(items: [T], f: sync |&T|) {
 /// transformed in place by several threads.
 ///
 /// ```
+/// use core::thread;
+///
+/// # fn shade(piece: [mut u8], number: usize) {
+/// #     for pixel in piece.iter_mut() {
+/// #         *pixel = number as u8;
+/// #     }
+/// # }
+/// let mut pixels: Vec<u8> = Vec::new();
+/// pixels.resize(4096 * 4, 0);
 /// thread::par_chunks_mut(pixels.as_mut_slice(), 4096, |piece, number| shade(piece, number));
+/// pixels[5000]    // => 1
 /// ```
 pub fn par_chunks_mut<T: Send>(items: [mut T], size: usize, f: sync |[mut T], usize|) {
     if size == 0 {
@@ -249,18 +366,18 @@ pub fn par_chunks_mut<T: Send>(items: [mut T], size: usize, f: sync |[mut T], us
     let mut started = 1;
     while started < workers_for(count) {
         threads.push(spawn(|| {
-                    loop {
-                        let at = cursor.fetch_add(1);
-                        if at >= count {
-                            break;
-                        }
-                        let start = at * size;
-                        let length = if start + size > total { total - start } else { size };
-                        // the pieces do not overlap, and each is handed out once
-                        let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
-                        work(piece, at);
-                    }
-                }));
+            loop {
+                let at = cursor.fetch_add(1);
+                if at >= count {
+                    break;
+                }
+                let start = at * size;
+                let length = if start + size > total { total - start } else { size };
+                // the pieces do not overlap, and each is handed out once
+                let piece = unchecked { slice_from_raw_mut(base.ptr.add(start), length) };
+                work(piece, at);
+            }
+        }));
         started += 1;
     }
     loop {

@@ -1,0 +1,509 @@
+// Clips: keys over time for the bones of a skeleton, relative to their parents.
+
+use core::math3d::{Quat, Transform, Vec3, Vec4};
+use gltf;
+use gltf::Document;
+
+/// Keys of one value over time: a translation or a scale as `xyz`, a rotation as a
+/// quaternion `xyzw`. Between two keys the value is blended (a rotation along the shorter
+/// arc), or held when the keys step. Before the first key it is the first, after the last
+/// the last.
+pub struct Keys {
+    times: Vec<f32>,
+    values: Vec<Vec4>,
+    step: bool,
+}
+
+impl Keys {
+    /// No keys: the bone keeps its rest value.
+    pub fn none() -> Keys {
+        Keys { times: Vec::new(), values: Vec::new(), step: false }
+    }
+
+    /// Keys at `times`, in seconds and in order, of `values`, one a time. Panics when the
+    /// lengths differ.
+    pub fn new(times: Vec<f32>, values: Vec<Vec4>, step: bool) -> Keys {
+        if times.len() != values.len() {
+            panic("{} key times for {} values", times.len(), values.len());
+        }
+        Keys { times, values, step }
+    }
+
+    /// How many keys there are.
+    pub fn len(&self) -> usize {
+        self.times.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.times.is_empty()
+    }
+
+    /// The key times, in seconds.
+    pub fn times(&self) -> [f32] {
+        self.times.as_slice()
+    }
+
+    /// The values, one a key.
+    pub fn values(&self) -> [Vec4] {
+        self.values.as_slice()
+    }
+
+    fn copy(&self) -> Keys {
+        Keys { times: self.times.clone(), values: self.values.clone(), step: self.step }
+    }
+
+    /// The keys around `t` and how far between them it is.
+    fn around(&self, t: f32) -> (usize, usize, f32) {
+        let n = self.times.len();
+        if n == 1 || t <= self.times[0] {
+            return (0, 0, 0.0);
+        }
+        if t >= self.times[n - 1] {
+            return (n - 1, n - 1, 0.0);
+        }
+        // the last key at or before t
+        let (mut lo, mut hi) = (0usize, n - 1);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if self.times[mid] <= t {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if self.step {
+            return (lo, lo, 0.0);
+        }
+        let span = (self.times[hi] - self.times[lo]).max(1e-6);
+        (lo, hi, ((t - self.times[lo]) / span).clamp(0.0, 1.0))
+    }
+
+    /// The value at `t` as a vector.
+    pub fn vector(&self, t: f32) -> Vec3 {
+        let (a, b, f) = self.around(t);
+        let v = self.values[a].lerp(self.values[b], f);
+        Vec3::new(v.x, v.y, v.z)
+    }
+
+    /// The value at `t` as a rotation.
+    pub fn rotation(&self, t: f32) -> Quat {
+        let (a, b, f) = self.around(t);
+        let (va, vb) = (self.values[a], self.values[b]);
+        let qa = Quat::from_xyzw(va.x, va.y, va.z, va.w);
+        if a == b {
+            return qa.normalize();
+        }
+        qa.slerp(Quat::from_xyzw(vb.x, vb.y, vb.z, vb.w), f).normalize()
+    }
+}
+
+/// The keys of one bone of a clip. Keys that are empty leave that part of the bone at rest.
+pub struct Track {
+    /// The bone, as the skeleton the clip was made for numbers it.
+    pub bone: usize,
+    /// The bone's name, which [Clip::retarget] matches.
+    pub name: String,
+    /// Where the bone is relative to its parent.
+    pub translation: Keys,
+    /// How the bone is turned relative to its parent.
+    pub rotation: Keys,
+    /// How the bone is scaled.
+    pub scale: Keys,
+}
+
+impl Track {
+    /// No keys for bone `bone` named `name`, to fill.
+    pub fn new(bone: usize, name: str) -> Track {
+        Track { bone, name: String::from(name), translation: Keys::none(), rotation: Keys::none(), scale: Keys::none() }
+    }
+
+    /// The bone at `t` seconds, relative to its parent, `rest` for what has no keys.
+    pub fn at(&self, t: f32, rest: Transform) -> Transform {
+        Transform {
+            translation: if self.translation.is_empty() { rest.translation } else { self.translation.vector(t) },
+            rotation: if self.rotation.is_empty() { rest.rotation } else { self.rotation.rotation(t) },
+            scale: if self.scale.is_empty() { rest.scale } else { self.scale.vector(t) },
+        }
+    }
+}
+
+/// Maps bone names onto common names for retargeting. Exact names are matched first.
+pub struct BoneAliasMap {
+    aliases: Map<String, String>,
+}
+
+impl BoneAliasMap {
+    /// An empty alias map, with case, separator and common rig-prefix normalization.
+    pub fn new() -> BoneAliasMap {
+        BoneAliasMap { aliases: Map::new() }
+    }
+
+    /// Common aliases for humanoid rigs, including Mixamo, Rigify and Biped naming.
+    pub fn humanoid() -> BoneAliasMap {
+        let mut map = BoneAliasMap::new();
+        map.add("pelvis", "hips");
+        map.add("spine1", "chest");
+        map.add("spine2", "upperchest");
+        for side in ["left", "right"].iter() {
+            for (name, canonical) in [
+                ("clavicle", "shoulder"), ("collar", "shoulder"),
+                ("arm", "upperarm"), ("forearm", "lowerarm"),
+                ("thigh", "upperleg"), ("upleg", "upperleg"),
+                ("calf", "lowerleg"), ("shin", "lowerleg"), ("leg", "lowerleg"),
+                ("toebase", "toe"),
+            ].iter() {
+                map.add(format("{}{}", side, name).as_str(), format("{}{}", side, canonical).as_str());
+            }
+        }
+        map
+    }
+
+    /// Registers or replaces a name's canonical alias.
+    pub fn add(&mut self, name: str, canonical: str) {
+        self.aliases.insert(normalized_bone(name), normalized_bone(canonical));
+    }
+
+    /// The normalized name, with any registered alias applied.
+    pub fn canonical(&self, name: str) -> String {
+        let name = normalized_bone(name);
+        match self.aliases.get(&name) {
+            Some(alias) => alias.clone(),
+            None => name,
+        }
+    }
+
+    /// The uniquely matching target bone. Duplicate normalized names require an exact name.
+    pub fn find(&self, skeleton: &Skeleton, name: str) -> Option<usize> {
+        if let Some(bone) = skeleton.find(name) {
+            return Some(bone);
+        }
+        let wanted = self.canonical(name);
+        if wanted.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        for i in 0..skeleton.len() {
+            if self.canonical(skeleton.name(i)) == wanted {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i);
+            }
+        }
+        found
+    }
+}
+
+fn normalized_bone(name: str) -> String {
+    let lower = name.to_lower();
+    let mut name = lower.as_str();
+    for prefix in ["mixamorig:", "mixamorig", "def-", "bip01_", "bip01 "].iter() {
+        if let Some(tail) = name.strip_prefix(*prefix) {
+            name = tail;
+            break;
+        }
+    }
+    let mut side = "";
+    for (marker, label) in [("left", "left"), ("right", "right"), ("l_", "left"), ("r_", "right"), ("l ", "left"), ("r ", "right")].iter() {
+        if let Some(body) = name.strip_prefix(*marker) {
+            name = body;
+            side = *label;
+            break;
+        }
+    }
+    if side.is_empty() {
+        for (marker, label) in [("_l", "left"), (".l", "left"), ("_r", "right"), (".r", "right"), ("left", "left"), ("right", "right")].iter() {
+            if let Some(body) = name.strip_suffix(*marker) {
+                name = body;
+                side = *label;
+                break;
+            }
+        }
+    }
+    let mut out = String::from(side);
+    for byte in name.bytes().iter() {
+        if *byte != 32 && *byte != 45 && *byte != 46 && *byte != 95 {
+            out.push_byte(*byte);
+        }
+    }
+    out
+}
+
+fn hips_height(skeleton: &Skeleton, bone: usize) -> f32 {
+    let rest = skeleton.rest_model();
+    let height = rest[bone].translation.y;
+    let mut floor = 0.0f32;
+    for i in 0..rest.len() {
+        if skeleton.is_within(i, bone) {
+            floor = floor.min(rest[i].translation.y);
+        }
+    }
+    (height - floor).abs()
+}
+
+/// An animation of a skeleton: a track of keys for each bone it moves, relative to the bone's
+/// parent, over [Clip::duration] seconds. Bones without a track stay at rest while it plays.
+/// A clip belongs to the skeleton its bone numbers are of; [Clip::retarget] makes a copy for
+/// another skeleton with the same bone names.
+pub struct Clip {
+    /// The animation's name.
+    pub name: String,
+    duration: f32,
+    tracks: Vec<Track>,
+    /// For each bone number, its track's index plus one, or 0.
+    by_bone: Vec<u32>,
+}
+
+impl Clip {
+    /// A clip of `tracks` lasting `duration` seconds.
+    pub fn new(name: str, duration: f32, tracks: Vec<Track>) -> Clip {
+        let mut clip = Clip { name: String::from(name), duration: duration.max(0.0), tracks, by_bone: Vec::new() };
+        clip.index();
+        clip
+    }
+
+    fn index(&mut self) {
+        self.by_bone.clear();
+        for i in 0..self.tracks.len() {
+            let bone = self.tracks[i].bone;
+            while self.by_bone.len() <= bone {
+                self.by_bone.push(0);
+            }
+            self.by_bone[bone] = i as u32 + 1;
+        }
+    }
+
+    /// The clip of animation `animation` of a glTF file, for `skeleton` read from the same
+    /// file ([Skeleton::from_gltf]): a track for each bone the animation moves. Channels of
+    /// nodes that are not bones, and morph weights, are left out.
+    pub fn from_gltf(document: &Document, animation: usize, skeleton: &Skeleton) -> Clip {
+        let anim = &document.animations[animation];
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut track_of: Vec<i32> = Vec::with_capacity(skeleton.len());
+        for _ in 0..skeleton.len() {
+            track_of.push(-1);
+        }
+        for c in &anim.channels {
+            if c.times.is_empty() || c.values.is_empty() || c.times.len() != c.values.len() {
+                continue;
+            }
+            let bone = match bone_of_node(skeleton, document, c.node) {
+                Some(b) => b,
+                None => continue,
+            };
+            if track_of[bone] < 0 {
+                track_of[bone] = tracks.len() as i32;
+                tracks.push(Track::new(bone, skeleton.name(bone)));
+            }
+            let track = &mut tracks[track_of[bone] as usize];
+            let keys = Keys::new(c.times.clone(), c.values.clone(), c.step);
+            match c.path {
+                gltf::Path::Translation => track.translation = keys,
+                gltf::Path::Rotation => track.rotation = keys,
+                gltf::Path::Scale => track.scale = keys,
+                gltf::Path::Weights => {}
+            }
+        }
+        Clip::new(anim.name.as_str(), anim.duration, tracks)
+    }
+
+    /// The clips of every animation of a glTF file, for `skeleton` read from it.
+    pub fn all_from_gltf(document: &Document, skeleton: &Skeleton) -> Vec<Clip> {
+        let mut clips: Vec<Clip> = Vec::with_capacity(document.animations.len());
+        for a in 0..document.animations.len() {
+            clips.push(Clip::from_gltf(document, a, skeleton));
+        }
+        clips
+    }
+
+    /// A clip from frames of the bones in the model's space, `fps` frames a second: `frames`
+    /// holds every bone of the first frame, then every bone of the second, and so on. For
+    /// clips sampled elsewhere, such as from physics; `None` when `frames` is not a whole
+    /// number of frames of `skeleton`'s bones.
+    pub fn from_frames(name: str, skeleton: &Skeleton, fps: f32, frames: [Transform]) -> Option<Clip> {
+        let n = skeleton.len();
+        if n == 0 || frames.len() == 0 || frames.len() % n != 0 || fps <= 0.0 {
+            return None;
+        }
+        let count = frames.len() / n;
+        let mut times: Vec<f32> = Vec::with_capacity(count);
+        for f in 0..count {
+            times.push(f as f32 / fps);
+        }
+        let mut tracks: Vec<Track> = Vec::with_capacity(n);
+        for b in 0..n {
+            let mut translations: Vec<Vec4> = Vec::with_capacity(count);
+            let mut rotations: Vec<Vec4> = Vec::with_capacity(count);
+            let mut scales: Vec<Vec4> = Vec::with_capacity(count);
+            for f in 0..count {
+                let model = frames[f * n + b];
+                let above = match skeleton.parent(b) {
+                    Some(p) => frames[f * n + p].mul_transform(skeleton.offset(b)),
+                    None => skeleton.offset(b),
+                };
+                let local = relative(above, model);
+                translations.push(Vec4::new(local.translation.x, local.translation.y, local.translation.z, 0.0));
+                rotations.push(Vec4::new(local.rotation.x, local.rotation.y, local.rotation.z, local.rotation.w));
+                scales.push(Vec4::new(local.scale.x, local.scale.y, local.scale.z, 0.0));
+            }
+            let mut track = Track::new(b, skeleton.name(b));
+            track.translation = Keys::new(times.clone(), translations, false);
+            track.rotation = Keys::new(times.clone(), rotations, false);
+            track.scale = Keys::new(times.clone(), scales, false);
+            tracks.push(track);
+        }
+        Some(Clip::new(name, (count - 1) as f32 / fps, tracks))
+    }
+
+    /// How long it lasts, in seconds.
+    pub fn duration(&self) -> f32 {
+        self.duration
+    }
+
+    /// Its tracks.
+    pub fn tracks(&self) -> [Track] {
+        self.tracks.as_slice()
+    }
+
+    /// The track of bone `bone`, if it moves it.
+    pub fn track(&self, bone: usize) -> Option<&Track> {
+        if bone < self.by_bone.len() && self.by_bone[bone] > 0 {
+            Some(&self.tracks[(self.by_bone[bone] - 1) as usize])
+        } else {
+            None
+        }
+    }
+
+    /// The same clip for `skeleton`, its tracks given to the bones of the same names; tracks
+    /// of bones it has not are left out. Animation libraries made for one rig play on others
+    /// named alike this way.
+    pub fn retarget(&self, skeleton: &Skeleton) -> Clip {
+        let mut tracks: Vec<Track> = Vec::with_capacity(self.tracks.len());
+        for t in &self.tracks {
+            if let Some(bone) = skeleton.find(t.name.as_str()) {
+                let copy = Track { bone, name: t.name.clone(), translation: t.translation.copy(), rotation: t.rotation.copy(), scale: t.scale.copy() };
+                tracks.push(copy);
+            }
+        }
+        Clip::new(self.name.as_str(), self.duration, tracks)
+    }
+
+    /// Transfers local animation deltas onto a humanoid rig's rest pose. Matches exact
+    /// bone names before aliases and scales hips travel by the rigs' rest heights.
+    /// Source and target should use comparable bone axes and limb hierarchies.
+    pub fn retarget_humanoid(&self, source: &Skeleton, target: &Skeleton, aliases: &BoneAliasMap) -> Clip {
+        let mut tracks: Vec<Track> = Vec::with_capacity(self.tracks.len());
+        // Exact matches own their target bone before alias matches can claim it.
+        for exact in [true, false].iter() {
+            for t in self.tracks.iter() {
+                let name = t.name.as_str();
+                let direct = target.find(name);
+                if direct.is_some() != *exact || t.bone >= source.len() {
+                    continue;
+                }
+                let Some(bone) = aliases.find(target, name) else { continue };
+                if tracks.iter().any(|other| other.bone == bone) {
+                    continue;
+                }
+                let from = source.rest(t.bone);
+                let to = target.rest(bone);
+                let mut copy = Track::new(bone, target.name(bone));
+                copy.rotation = t.rotation.copy();
+                copy.translation = t.translation.copy();
+                copy.scale = t.scale.copy();
+                for v in copy.rotation.values.iter_mut() {
+                    let key = Quat::from_xyzw(v.x, v.y, v.z, v.w);
+                    let q = (to.rotation * (from.rotation.inverse() * key)).normalize();
+                    *v = Vec4::new(q.x, q.y, q.z, q.w);
+                }
+                let mut scale = 1.0;
+                if aliases.canonical(name).as_str() == "hips" && !copy.translation.is_empty() {
+                    let a = hips_height(source, t.bone);
+                    let b = hips_height(target, bone);
+                    if a > 0.00001 && b > 0.00001 {
+                        scale = b / a;
+                    }
+                }
+                for v in copy.translation.values.iter_mut() {
+                    let p = to.translation + (Vec3::new(v.x, v.y, v.z) - from.translation) * scale;
+                    *v = Vec4::new(p.x, p.y, p.z, v.w);
+                }
+                for v in copy.scale.values.iter_mut() {
+                    let p = Vec3::new(v.x, v.y, v.z);
+                    let x = if from.scale.x.abs() > 0.00001 { to.scale.x * p.x / from.scale.x } else { to.scale.x };
+                    let y = if from.scale.y.abs() > 0.00001 { to.scale.y * p.y / from.scale.y } else { to.scale.y };
+                    let z = if from.scale.z.abs() > 0.00001 { to.scale.z * p.z / from.scale.z } else { to.scale.z };
+                    *v = Vec4::new(x, y, z, v.w);
+                }
+                tracks.push(copy);
+            }
+        }
+        Clip::new(self.name.as_str(), self.duration, tracks)
+    }
+
+    /// Take the travel of bone `bone` (a root or the hips) out of the clip: its translation
+    /// keeps the first key's across the ground (`x` and `z`), and up and down too unless
+    /// `vertical` is false, so the clip plays in place, and the travel comes back to move the
+    /// character by. The travel is in the space of the bone's parent.
+    pub fn extract_root_motion(&mut self, bone: usize, vertical: bool) -> RootMotion {
+        let at = match self.track(bone) {
+            Some(_) => (self.by_bone[bone] - 1) as usize,
+            None => return RootMotion { keys: Keys::none() },
+        };
+        let keys = &mut self.tracks[at].translation;
+        if keys.is_empty() {
+            return RootMotion { keys: Keys::none() };
+        }
+        let first = keys.values[0];
+        let mut travel: Vec<Vec4> = Vec::with_capacity(keys.len());
+        for i in 0..keys.values.len() {
+            let v = keys.values[i];
+            let moved = Vec4::new(v.x - first.x, if vertical { v.y - first.y } else { 0.0 }, v.z - first.z, 0.0);
+            travel.push(moved);
+            keys.values[i] = Vec4::new(first.x, if vertical { first.y } else { v.y }, first.z, v.w);
+        }
+        RootMotion { keys: Keys { times: keys.times.clone(), values: travel, step: keys.step } }
+    }
+}
+
+/// The travel taken out of a clip by [Clip::extract_root_motion].
+pub struct RootMotion {
+    keys: Keys,
+}
+
+impl RootMotion {
+    /// How far the bone has travelled `t` seconds in, from where it started.
+    pub fn at(&self, t: f32) -> Vec3 {
+        if self.keys.is_empty() { Vec3::ZERO } else { self.keys.vector(t) }
+    }
+
+    /// How far it travels from `from` to `to` seconds in. For a looping clip of `duration`
+    /// seconds, a `to` before `from` means it went round once: to the end, then from the
+    /// start.
+    pub fn delta(&self, from: f32, to: f32, duration: f32) -> Vec3 {
+        if to >= from {
+            return self.at(to) - self.at(from);
+        }
+        (self.at(duration) - self.at(from)) + self.at(to)
+    }
+}
+
+/// The bone of `skeleton` that is node `node` of `document`: by the skeleton's nodes when it
+/// was read from the file, else by name.
+fn bone_of_node(skeleton: &Skeleton, document: &Document, node: usize) -> Option<usize> {
+    if skeleton.node(0).is_some() {
+        for b in 0..skeleton.len() {
+            if skeleton.node(b) == Some(node) {
+                return Some(b);
+            }
+        }
+        return None;
+    }
+    skeleton.find(document.nodes[node].name.as_str())
+}
+
+/// `child` relative to `parent`, both in one space.
+fn relative(parent: Transform, child: Transform) -> Transform {
+    Transform::from_matrix(parent.to_matrix().inverse() * child.to_matrix())
+}

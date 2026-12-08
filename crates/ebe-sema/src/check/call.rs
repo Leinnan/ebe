@@ -266,7 +266,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         let env = self.env;
-        let adt = self.resolver.resolve_type_path(head).ok()?;
+        let adt = self.resolver.resolve_adt_path(head)?;
         let def = env.adt(adt)?;
         let AdtKind::Enum(variants) = &def.kind else { return None };
         if variants.is_empty() || !def.generics.is_empty() || variants.iter().any(|v| !v.fields.is_empty()) {
@@ -698,6 +698,9 @@ impl<'a> Checker<'a> {
                 }
             }
         };
+        if let Some(op) = SimdOp::ALL.into_iter().find(|op| op.name() == name) {
+            return self.simd_call(op, &targs, arg_ids, span);
+        }
         let (builtin, targ, ret) = match name {
             "size_of" | "align_of" => {
                 if !arity(self, 0) {
@@ -709,6 +712,43 @@ impl<'a> Checker<'a> {
                 }
                 let b = if name == "size_of" { Builtin::SizeOf } else { Builtin::AlignOf };
                 (b, targs[0].clone(), Ty::USIZE)
+            }
+            "debug_assertions" => {
+                if !arity(self, 0) {
+                    return self.err(span);
+                }
+                (Builtin::DebugAssertions, Ty::Error, Ty::Bool)
+            }
+            "development_build" => {
+                if !arity(self, 0) {
+                    return self.err(span);
+                }
+                (Builtin::DevelopmentBuild, Ty::Error, Ty::Bool)
+            }
+            "needs_drop" | "is_copy" => {
+                if !arity(self, 0) {
+                    return self.err(span);
+                }
+                if targs.len() != 1 {
+                    self.error(span, format!("`{name}` needs a type argument, as in `{name}::<T>()`"));
+                    return self.err(span);
+                }
+                let b = if name == "needs_drop" { Builtin::NeedsDrop } else { Builtin::IsCopy };
+                (b, targs[0].clone(), Ty::Bool)
+            }
+            "type_id" | "type_name" => {
+                if !arity(self, 0) {
+                    return self.err(span);
+                }
+                if targs.len() != 1 {
+                    self.error(span, format!("`{name}` needs a type argument, as in `{name}::<T>()`"));
+                    return self.err(span);
+                }
+                if name == "type_id" {
+                    (Builtin::TypeId, targs[0].clone(), Ty::U64)
+                } else {
+                    (Builtin::TypeName, targs[0].clone(), Ty::Str)
+                }
             }
             "type_info" => {
                 if !arity(self, 0) {
@@ -782,6 +822,12 @@ impl<'a> Checker<'a> {
                 }
                 (Builtin::CallerLocation, Ty::Unit, Ty::Str)
             }
+            "frame_address" => {
+                if !arity(self, 0) {
+                    return self.err(span);
+                }
+                (Builtin::FrameAddress, Ty::Unit, Ty::ptr(Ty::Int(IntTy::U8)))
+            }
             _ if AppField::ALL.iter().any(|(_, n)| *n == name) => {
                 let (field, _) = AppField::ALL.into_iter().find(|(_, n)| *n == name).expect("listed");
                 if !arity(self, 0) {
@@ -849,6 +895,64 @@ impl<'a> Checker<'a> {
             ret,
             span,
         )
+    }
+
+    /// `simd_add::<V>(a, b)` and the other SIMD operations: they take the type they work on,
+    /// and the type they give where it is another one (`simd_lt::<V, M>`).
+    fn simd_call(&mut self, op: SimdOp, targs: &[Ty], arg_ids: Vec<ExprId>, span: Span) -> ExprId {
+        let name = op.name();
+        if !crate::scope::is_core_package(&self.scope.path) {
+            self.error(span, format!("`{name}` is for the core library; `core::simd` has its types"));
+            return self.err(span);
+        }
+        if arg_ids.len() != op.operands() {
+            self.error(span, format!("`{name}` takes {} argument(s) but {} were supplied", op.operands(), arg_ids.len()));
+            return self.err(span);
+        }
+        let wanted = if op.two_types() { 2 } else { 1 };
+        let (v, r) = match targs {
+            [v] if wanted == 1 => (v.clone(), v.clone()),
+            [v, r] if wanted == 2 => (v.clone(), r.clone()),
+            [] if wanted == 1 => {
+                let v = self.fresh();
+                (v.clone(), v)
+            }
+            [] => (self.fresh(), self.fresh()),
+            _ => {
+                let what = if wanted == 1 { "one generic argument" } else { "two generic arguments" };
+                self.error(span, format!("`{name}` takes {what}"));
+                return self.err(span);
+            }
+        };
+        match op {
+            SimdOp::Splat => {
+                let lane = match self.infer.resolve(&v) {
+                    Ty::Adt(id, _) => self.env.adt(id).and_then(|a| a.simd_lane()).cloned(),
+                    _ => None,
+                };
+                match lane {
+                    Some(lane) => self.coerce(&lane, arg_ids[0]),
+                    None => {
+                        self.error(span, "`simd_splat` needs the `#[simd]` type written out: `simd_splat::<V>(x)`");
+                        return self.err(span);
+                    }
+                }
+            }
+            SimdOp::Select => {
+                self.coerce(&r, arg_ids[0]);
+                self.coerce(&v, arg_ids[1]);
+                self.coerce(&v, arg_ids[2]);
+            }
+            _ => {
+                for a in &arg_ids {
+                    self.coerce(&v, *a);
+                }
+            }
+        }
+        self.obligations.push(Obligation::Simd(op, v.clone(), r.clone(), span));
+        // `simd_select` takes a mask of the second type but gives the first
+        let ret = if op == SimdOp::Select { v.clone() } else { r.clone() };
+        self.alloc(ExprKind::Call { callee: Callee::Builtin(Builtin::Simd(op), vec![v, r]), args: arg_ids }, ret, span)
     }
 
     /// `include_str("path")` or `include_bytes("path")`: the contents of a file, relative to
@@ -956,7 +1060,14 @@ impl<'a> Checker<'a> {
             }
             Ty::Adt(adt, _) => {
                 if let Some(mid) = env.method(*adt, &name) {
-                    let sig = env.fn_sig(mid).expect("method has a signature");
+                    let Some(sig) = env.fn_sig(mid) else {
+                        let adt_name = env.adt(*adt).map_or(String::new(), |a| a.name.clone());
+                        self.error(name_span, format!("`{name}` is a constant, not a method; use it as `{adt_name}::{name}`"));
+                        for a in &args {
+                            self.expr(a);
+                        }
+                        return self.err(span);
+                    };
                     self.check_method_visible(mid, name_span);
                     self.add_ref(name_span, Symbol::Def(mid));
                     let Some(kind) = sig.self_kind else {

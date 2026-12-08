@@ -1,0 +1,181 @@
+use core::fs;
+
+#[test]
+fn rejects_what_is_not_a_glb() {
+    let bytes: [u8; 4] = [1, 2, 3, 4];
+    assert(Document::from_glb(bytes.as_slice()).is_err());
+}
+
+#[test]
+fn reads_an_indexed_skinned_glb() {
+    let doc = Document::from_glb(include_bytes("testdata/skinned_triangle.glb")).unwrap();
+    let node = doc.find("Triangle").unwrap();
+    assert_eq(doc.nodes[node].skin, Some(0));
+    assert_eq(doc.materials.len(), 1);
+    let mesh = doc.nodes[node].mesh.unwrap();
+    let primitive = &doc.meshes[mesh].primitives[0];
+    assert_eq(primitive.positions.len(), 3);
+    assert_eq(primitive.indices.as_slice(), [0u32, 1, 2].as_slice());
+    assert_eq(primitive.material, Some(0));
+    assert_eq(primitive.joints.len(), 3);
+    assert_eq(primitive.joints[0], [0u16, 0, 0, 0]);
+    assert_eq(primitive.weights.len(), 3);
+    assert_eq(primitive.weights[0].x, 1.0);
+    assert_eq(doc.skins.len(), 1);
+    let skin = &doc.skins[0];
+    assert_eq(skin.joints.as_slice(), [doc.find("Joint").unwrap()].as_slice());
+    assert_eq(skin.inverse_bind.len(), 1);
+}
+
+// A triangle in a .gltf whose buffer and image are files beside it.
+const TRIANGLE: str = "{
+  \"asset\": {\"version\": \"2.0\"},
+  \"buffers\": [{\"uri\": \"tri%20angle.bin\", \"byteLength\": 36}],
+  \"bufferViews\": [{\"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 36}],
+  \"accessors\": [{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\"}],
+  \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 0}}]}],
+  \"nodes\": [{\"mesh\": 0}],
+  \"images\": [{\"uri\": \"dot.png\"}, {\"uri\": \"gone.jpg\"}],
+  \"textures\": [{\"source\": 0}]
+}";
+
+// the bytes of the files beside TRIANGLE, by the names it gives them decoded
+fn beside(uri: str) -> Result<Vec<u8>, String> {
+    if uri == "tri angle.bin" {
+        let mut bytes: Vec<u8> = Vec::new();
+        for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bytes.extend_from_slice(v.to_bits().to_le_bytes().as_slice());
+        }
+        Ok(bytes)
+    } else if uri == "dot.png" {
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice([137u8, 80, 78, 71].as_slice());
+        Ok(bytes)
+    } else {
+        Err(format("no file {}", uri))
+    }
+}
+
+#[test]
+fn reads_a_gltf_whose_buffer_and_images_are_files_beside_it() {
+    let doc = Document::from_gltf(TRIANGLE, |uri: str| -> Result<Vec<u8>, String> { beside(uri) }).unwrap();
+    let p = &doc.meshes[0].primitives[0];
+    assert_eq(p.positions.len(), 3);
+    assert(p.positions[1].x == 1.0 && p.positions[2].y == 1.0);
+    // the image named is read, and its kind taken from its name; one not there is empty
+    assert_eq(doc.images.len(), 2);
+    assert_eq(doc.images[0].bytes.len(), 4);
+    assert_eq(doc.images[0].mime_type.as_str(), "image/png");
+    assert_eq(doc.images[1].bytes.len(), 0);
+    assert_eq(doc.images[1].mime_type.as_str(), "image/jpeg");
+    // a buffer that is not there is an error
+    let nothing = Document::from_gltf(TRIANGLE, |uri: str| -> Result<Vec<u8>, String> { Err(format("no file {}", uri)) });
+    assert(nothing.is_err());
+}
+
+// The Sponza palace, when vendor/ebegine/examples/showcase/fetch-assets.sh has fetched it.
+const SPONZA: str = "../../vendor/ebegine/examples/showcase/assets/fetched/Sponza/";
+
+#[test]
+fn reads_sponza_when_it_was_fetched() {
+    let Ok(text) = fs::read_to_string(format("{}Sponza.gltf", SPONZA).as_str()) else { return };
+    let doc = Document::from_gltf(text.as_str(), |uri: str| -> Result<Vec<u8>, String> { fs::read(format("{}{}", SPONZA, uri).as_str()).map_err(|e| format("{}", e)) }).unwrap();
+    assert(doc.meshes[0].primitives.len() > 100 && doc.materials.len() > 20);
+    let mut read = 0;
+    for image in doc.images.iter() {
+        if image.bytes.len() > 0 {
+            read += 1;
+        }
+    }
+    println("{} meshes, {} materials, {} of {} images read", doc.meshes.len(), doc.materials.len(), read, doc.images.len());
+    assert_eq(read, doc.images.len());
+}
+
+// The model fetched as `name`, if it was.
+fn fetched(name: str) -> Option<Document> {
+    let path = format("../../vendor/ebegine/examples/showcase/assets/fetched/{}/{}.glb", name, name);
+    let Ok(bytes) = fs::read(path.as_str()) else { return None };
+    Some(Document::from_glb(bytes.as_slice()).unwrap())
+}
+
+#[test]
+fn reads_the_layers_of_the_fetched_material_models() {
+    if let Some(doc) = fetched("SheenChair") {
+        let mut sheen = 0;
+        for m in doc.materials.iter() {
+            if m.layered && (m.sheen_color.x > 0.0 || m.sheen_color_texture.is_some()) {
+                sheen += 1;
+            }
+        }
+        println("SheenChair: {} of {} materials with sheen", sheen, doc.materials.len());
+        assert(sheen > 0);
+    }
+    if let Some(doc) = fetched("AnisotropyBarnLamp") {
+        let mut stretched = 0;
+        for m in doc.materials.iter() {
+            if m.layered && m.anisotropy != 0.0 {
+                stretched += 1;
+            }
+        }
+        println("AnisotropyBarnLamp: {} of {} materials stretch highlights", stretched, doc.materials.len());
+        assert(stretched > 0);
+    }
+    if let Some(doc) = fetched("ClearCoatCarPaint") {
+        let mut coated = 0;
+        for m in doc.materials.iter() {
+            if m.layered && m.clearcoat > 0.0 {
+                coated += 1;
+            }
+        }
+        println("ClearCoatCarPaint: {} of {} materials coated", coated, doc.materials.len());
+        assert(coated > 0);
+    }
+    if let Some(doc) = fetched("TransmissionTest") {
+        let (mut passing, mut thick) = (0, 0);
+        for m in doc.materials.iter() {
+            if m.layered && m.transmission > 0.0 {
+                passing += 1;
+            }
+            if m.thickness > 0.0 {
+                thick += 1;
+            }
+        }
+        println("TransmissionTest: {} of {} materials let light through, {} thick", passing, doc.materials.len(), thick);
+        assert(passing > 0);
+    }
+}
+
+fn floats_le(numbers: [f32]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(numbers.len() * 4);
+    for n in numbers.iter() {
+        let bits = n.to_bits();
+        bytes.extend_from_slice([(bits & 255) as u8, (bits >> 8 & 255) as u8, (bits >> 16 & 255) as u8, (bits >> 24) as u8].as_slice());
+    }
+    bytes
+}
+
+// a triangle with a morph target that lifts its first corner, half of it taken by default,
+// and an animation that takes it from none to all in a second
+const MORPHED: str = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"weights\":[0.5],\"primitives\":[{\"attributes\":{\"POSITION\":0},\"targets\":[{\"POSITION\":1}]}]}],\"buffers\":[{\"byteLength\":88}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":88}],\"accessors\":[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":36,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":72,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":0,\"byteOffset\":80,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"weights\"}}],\"samplers\":[{\"input\":2,\"output\":3}]}]}";
+
+#[test]
+fn reads_morph_targets_and_their_weights() {
+    let bin = floats_le([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0].as_slice());
+    let doc = Document::from_json(MORPHED, bin.as_slice()).unwrap();
+    let mesh = &doc.meshes[0];
+    assert_eq(mesh.weights.len(), 1);
+    assert_eq(mesh.weights[0], 0.5);
+    let targets = &mesh.primitives[0].targets;
+    assert_eq(targets.len(), 1);
+    assert_eq(targets[0].positions.len(), 3);
+    assert_eq(targets[0].positions[0].z, 2.0);
+    assert_eq(targets[0].normals.len(), 0);
+    let channel = &doc.animations[0].channels[0];
+    assert(match channel.path {
+        Path::Weights => true,
+        _ => false,
+    });
+    assert_eq((channel.times.len(), channel.weights.len(), channel.values.len()), (2, 2, 0));
+    assert_eq((channel.weights[0], channel.weights[1]), (0.0, 1.0));
+    assert_eq(doc.animations[0].duration, 1.0);
+}

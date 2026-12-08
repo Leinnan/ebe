@@ -1,0 +1,3346 @@
+//! The renderer: it knows the kinds of material, makes materials, and draws a [DrawList]
+//! as a [View] sees it into a pass.
+
+use core::{Ordering, replace, swap};
+use core::env;
+use core::thread;
+use core::math3d::{Aabb3, Mat4, Vec2, Vec3, Vec4};
+use ebegine::gpu;
+use gfx_core::Color;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Blend, Buffer, BufferDesc, BufferKind, ColorAttachment, ColorTarget, Compare, ComputePipeline, ComputePipelineDesc, Cull, DepthAttachment, DepthState, Encoder, Format, Gpu, IndexFormat, LayoutEntry, PassDesc, Pipeline, PipelineDesc, RenderPass, Sample, Sampler, SamplerDesc, Shader, Texture, TextureDesc, TextureKind, TextureView, Tier, VertexAttr, VertexFormat, VertexLayout};
+use ebegine::shader;
+use ebegine::shader::Library;
+use ebegine::kit::LoadTimer;
+
+/// The size in bytes of an instance in the vertex buffer the Baseline tier sends them in:
+/// three rows of its matrix, a tint and four numbers.
+pub const INSTANCE_SIZE: u32 = 80;
+
+// how many views a frame can be drawn from: every camera, and every face of every shadow
+const VIEW_SLOTS: u32 = 256;
+// the room a view has in the buffer of them: uniform offsets are multiples of 256
+const VIEW_STRIDE: u32 = 512;
+// the size of the shader's View
+const VIEW_SIZE: u64 = 512;
+// the size of the shader's Skin: a matrix for each of MAX_BONES
+const SKIN_BYTES: u64 = 8192;
+
+// What a pass of a view is, for the pipelines it is drawn with: one that draws colours and
+// tests depth as materials say; a prepass, which leaves depth, normals and motion; and the
+// colours after a prepass, of what is exactly as deep as the prepass left it.
+const STAGE_PLAIN: u32 = 0;
+const STAGE_PREPASS: u32 = 1;
+const STAGE_AFTER: u32 = 2;
+// the see-through things added into weighted sums ([Transparency::Weighted])
+const STAGE_WEIGHTED: u32 = 3;
+
+// Which see-through things a pass draws.
+const WEIGHING_ALL: u32 = 0;
+const WEIGHING_SUMMED: u32 = 1;
+const WEIGHING_ADDED: u32 = 2;
+
+// which of the solid things a pass draws: all of them; all but those that refract, which
+// are drawn after the picture of the others is kept; or those alone
+const PARTING_NONE: u32 = 0;
+const PARTING_SOLID: u32 = 1;
+const PARTING_REFRACTING: u32 = 2;
+
+// where a material's baked light is in its group, after any kind's own textures, and what
+// says beside a material's features that it has some
+const LIGHTMAP_BINDING: u32 = 30;
+// where a kind that reads a storage buffer of its materials' has it in their group
+const STORAGE_BINDING: u32 = 28;
+const LIGHTMAPPED: u32 = 1u32 << Variant::MAX_FEATURES;
+
+// how many textures a shader stage may read in all, as WebGPU allows everywhere, and how
+// many of them the scene's group reads on the High tier and below it
+const STAGE_TEXTURES: u32 = 16;
+const CLUSTERED_SCENE_TEXTURES: u32 = 10;
+const SCENE_TEXTURES: u32 = 7;
+
+fn instance_attrs() -> [VertexAttr; 5] {
+    [
+        VertexAttr::new(6, VertexFormat::F32x4, 0),
+        VertexAttr::new(7, VertexFormat::F32x4, 16),
+        VertexAttr::new(8, VertexFormat::F32x4, 32),
+        VertexAttr::new(9, VertexFormat::F32x4, 48),
+        VertexAttr::new(10, VertexFormat::F32x4, 64),
+    ]
+}
+
+/// What a pass draws into, as far as pipelines care: the format of its colour target, of
+/// its depth target if it has one, and the samples a texel.
+#[copy]
+pub struct Target {
+    /// The format of the colour target.
+    pub format: Format,
+    /// The format of the depth target, or `None` for a pass without one.
+    pub depth: Option<Format>,
+    /// Samples a texel: 1 without multisampling.
+    pub samples: u32,
+}
+
+impl Target {
+    /// One sample a texel.
+    pub fn new(format: Format, depth: Option<Format>) -> Target {
+        Target { format, depth, samples: 1 }
+    }
+
+    /// What a pass into `color` and `depth` draws into.
+    pub fn of(color: &TextureView, depth: Option<&TextureView>) -> Target {
+        let depth_format = match depth {
+            Some(view) => Some(view.format()),
+            None => None,
+        };
+        Target { format: color.format(), depth: depth_format, samples: color.samples() }
+    }
+
+    /// With `samples` samples a texel.
+    pub fn multisampled(self, samples: u32) -> Target {
+        Target { samples, ..self }
+    }
+
+    fn number(self) -> u64 {
+        let depth = match self.depth {
+            Some(format) => format.number() + 1,
+            None => 0,
+        };
+        self.format.number() | (depth << 8) | ((self.samples as u64) << 16)
+    }
+}
+
+/// What a scene's lights at points and spots came to: [Renderer::lamp_stats].
+#[copy]
+pub struct LampStats {
+    /// How many light the scene: those past what the tier takes are left out.
+    pub lights: u32,
+    /// How many asked for shadows and cast none: past [MAX_POINT_SHADOWS], or with no
+    /// room left in the atlas, or spots on a tier where spots cast none.
+    pub unshadowed: u32,
+    /// How many times a light was left out of the list of a cluster it reaches because
+    /// the lists were full ([MAX_CLUSTER_ITEMS]).
+    pub dropped: u32,
+}
+
+/// What the renderer did since [Renderer::begin].
+#[copy]
+pub struct Stats {
+    /// Draw calls.
+    pub draws: u32,
+    /// Meshes drawn, each instance counted.
+    pub instances: u32,
+    /// Triangles drawn.
+    pub triangles: u64,
+    /// Meshes left out for being outside the view.
+    pub culled: u32,
+    /// Views drawn from.
+    pub views: u32,
+    /// Instances tested against their views on the GPU ([SceneSettings::gpu_culling]):
+    /// not counted in `instances` or `culled`, which only the GPU knows
+    /// ([Renderer::gpu_culled_counts]).
+    pub gpu_tested: u32,
+}
+
+// which blank texture a slot read as `read` takes: 0 for the white 2D image
+fn blank_code(read: Slot) -> u32 {
+    let shape = match read.kind {
+        TextureKind::D2 => 0u32,
+        TextureKind::Array => 1,
+        TextureKind::Cube => 2,
+        TextureKind::D3 => 3,
+        TextureKind::CubeArray => 4,
+    };
+    let uint = match read.sample {
+        Sample::Uint => 1u32,
+        _ => 0,
+    };
+    shape * 2 + uint
+}
+
+struct Kind {
+    module: String,
+    // the module its shaders are composed from: `render` with the kind's own
+    root: String,
+    params_size: u64,
+    textures: u32,
+    // how each of its first textures is read
+    slots: [Slot; 8],
+    layout: Option<BindLayout>,
+    // for a lit kind, the layout of a material with baked light: the kind's and that
+    baked_layout: Option<BindLayout>,
+    displace: bool,
+    lit: bool,
+    fog: bool,
+    // whether it has `fn light`
+    light: bool,
+    layered: bool,
+    skinned: bool,
+    // whether crowds of it are drawn: their shaders are made with the kind
+    crowds: bool,
+    // whether its materials give it a storage buffer
+    storage: bool,
+    // whether its see-through materials read the depth of the solid things behind them
+    depth_behind: bool,
+    // whether its materials can be drawn from the table of them (`pbr` and `unlit`)
+    bindless: bool,
+    // the names of its own switches: bit 0 of a material's features is the first
+    features: Vec<String>,
+    // where the shader of each variant compiled so far is among the renderer's, by the
+    // variant's bits; -1 for one that does not compile
+    shaders: Map<u32, i64>,
+}
+
+impl Kind {
+    // how its texture number `slot` is read
+    fn slot(&self, slot: u32) -> Slot {
+        if slot < MAX_SHAPED_SLOTS { self.slots[slot as usize] } else { Slot::IMAGE }
+    }
+
+    // the defines one of its variants is composed with, always in the same order: what
+    // the kind is, the variant's switches, the kind's features that are on
+    fn defines(&self, variant: Variant) -> Vec<str> {
+        let mut defines: Vec<str> = Vec::new();
+        if self.displace {
+            defines.push("DISPLACE");
+        }
+        if self.lit {
+            defines.push("LIT");
+        }
+        if self.fog {
+            defines.push("FOG");
+        }
+        if self.light && self.lit {
+            defines.push("LIGHT");
+        }
+        if self.layered {
+            defines.push("LAYERED");
+        }
+        for name in variant.defines().iter() {
+            defines.push(*name);
+        }
+        let on = variant.features();
+        for index in 0..self.features.len() {
+            if on & (1u32 << index as u32) != 0 {
+                defines.push(self.features[index].as_str());
+            }
+        }
+        defines
+    }
+
+    // what any material of the kind may be drawn as, compiled when the kind is made so
+    // that what is wrong with its module is known at once: solid, with holes, blended and
+    // added, then a shadow map's depth for solid things and for ones with holes; for a
+    // kind that skins bend, the six again with bones. Where views are drawn after a
+    // prepass, what that draws solid things and ones with holes with as well.
+    fn always(&self, prepass: bool) -> Vec<u32> {
+        let mut all: Vec<u32> = Vec::new();
+        for bones in [0u32, Variant::SKINNED] {
+            if bones != 0 && !self.skinned {
+                break;
+            }
+            for bits in [0u32, Variant::MASKED, Variant::BLENDED, Variant::BLENDED | Variant::ADDITIVE, Variant::DEPTH, Variant::DEPTH | Variant::MASKED] {
+                all.push(bits | bones);
+            }
+            if prepass {
+                all.push(Variant::PREPASS | bones);
+                all.push(Variant::PREPASS | Variant::MASKED | bones);
+            }
+        }
+        // a kind of crowds the same without bones, of copies
+        if self.crowds {
+            for bits in [0u32, Variant::MASKED, Variant::BLENDED, Variant::BLENDED | Variant::ADDITIVE, Variant::DEPTH, Variant::DEPTH | Variant::MASKED] {
+                all.push(bits | Variant::CROWD);
+            }
+            if prepass {
+                all.push(Variant::PREPASS | Variant::CROWD);
+                all.push(Variant::PREPASS | Variant::MASKED | Variant::CROWD);
+            }
+        }
+        all
+    }
+}
+
+// a shader something asked for that is not compiled yet: a variant of a kind
+#[copy]
+struct Wanted {
+    kind: usize,
+    bits: u32,
+}
+
+// the switches a material's queue sets where colours are drawn
+fn queue_bits(queue: Queue) -> u32 {
+    match queue {
+        Queue::Opaque => 0,
+        Queue::Masked => Variant::MASKED,
+        Queue::Transparent => Variant::BLENDED,
+        Queue::Additive => Variant::BLENDED | Variant::ADDITIVE,
+    }
+}
+
+// whether what is drawn in `queue` is added into weighted sums where a view's see-through
+// things are ([Transparency::Weighted]): what covers, not what adds light
+fn queue_summed(queue: Queue) -> bool {
+    match queue {
+        Queue::Transparent => true,
+        _ => false,
+    }
+}
+
+// the switches a material's queue sets where a view's prepass is drawn
+fn prepass_bits(queue: Queue) -> u32 {
+    match queue {
+        Queue::Masked => Variant::PREPASS | Variant::MASKED,
+        _ => Variant::PREPASS,
+    }
+}
+
+// the switches a material's queue sets where a shadow map is drawn
+fn shadow_bits(queue: Queue) -> u32 {
+    match queue {
+        Queue::Masked => Variant::DEPTH | Variant::MASKED,
+        _ => Variant::DEPTH,
+    }
+}
+
+// a buffer of this frame's skins and the group that reads it
+struct SkinRoom {
+    buffer: Buffer,
+    group: BindGroup,
+}
+
+// where a skin is on the GPU
+#[copy]
+struct SkinPlace {
+    room: usize,
+    offset: u32,
+}
+
+fn skin_room(gpu: &Gpu, layout: &BindLayout, size: u64) -> SkinRoom {
+    let buffer = gpu.buffer("skins", BufferKind::Uniform, size);
+    let group = gpu.bind_group("skin", layout, [Bind::uniform_range(0, &buffer, 0, SKIN_BYTES)].as_slice());
+    SkinRoom { buffer, group }
+}
+
+// which map a shadow view is drawn into: a slice of the sun's, or a face of a point light's
+#[copy]
+enum ShadowTarget {
+    Sun(usize),
+    Point(usize),
+    // a square of the atlas: the view's own viewport says which
+    Atlas,
+}
+
+fn shadow_map(gpu: &Gpu, label: str, kind: TextureKind, size: u32, layers: u32) -> Texture {
+    gpu.texture(&TextureDesc { label, kind, layers, target: true, ..TextureDesc::new(size, size, Format::Depth24) })
+}
+
+fn layers_of(texture: &Texture) -> Vec<TextureView> {
+    let mut views: Vec<TextureView> = Vec::new();
+    for layer in 0..texture.layers() {
+        views.push(texture.layer_view(layer, 0));
+    }
+    views
+}
+
+// the groups a depth target is copied into floats through: the one of the copy, then one
+// for each smaller level the floats have
+struct SeenGroup {
+    depth: u64,
+    seen: u64,
+    groups: Vec<BindGroup>,
+}
+
+// what copies a view's depth into floats, and makes the smaller levels of those
+struct Copier {
+    copy: ComputePipeline,
+    copy_layout: BindLayout,
+    levels: ComputePipeline,
+    levels_layout: BindLayout,
+}
+
+// a scene's group as it was while it read other textures of its view
+struct SpareGroup {
+    ids: [u64; 4],
+    group: BindGroup,
+}
+
+// the number of the view of a texture a scene reads, 0 for none
+fn read_id_of(texture: &Option<Texture>) -> u64 {
+    match texture {
+        Some(texture) => texture.view().id(),
+        None => 0,
+    }
+}
+
+// What a scene's shaders read of the view they draw, found in what its prepass left
+// before anything is lit.
+struct ViewReads {
+    // how deep what the view saw is
+    seen: Option<Texture>,
+    // how much of the light from all around reaches what it saw
+    around: Option<Texture>,
+    // what was found in the picture itself, a layer each: what it mirrors of it, and the
+    // light that what else is in it throws onto what the view saw
+    pictures: Option<Texture>,
+    // which of the two layers hold something, and how much of the second is added
+    mirrored: bool,
+    bounced: bool,
+    strength: f32,
+    // what the mist before each place adds to it and lets through of it
+    mist: Option<Texture>,
+}
+
+impl ViewReads {
+    // nothing: a view drawn without a prepass
+    fn none() -> ViewReads {
+        ViewReads { seen: None, around: None, pictures: None, mirrored: false, bounced: false, strength: 0.0, mist: None }
+    }
+
+    // the numbers of the textures' views, 0 for none
+    fn ids(&self) -> [u64; 4] {
+        [read_id_of(&self.seen), read_id_of(&self.around), read_id_of(&self.pictures), read_id_of(&self.mist)]
+    }
+}
+
+fn same_reads(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+// the numbers of one light of a frame, and the groups that hand them to the shaders
+struct SceneRoom {
+    buffer: Buffer,
+    // what the lamps are read from beside it: the spots where lights are looped over, and
+    // the lamps, their shadow maps and the clusters where they are sorted
+    more: Vec<Buffer>,
+    // what the scene's shaders read of the view they draw
+    reads: ViewReads,
+    group: BindGroup,
+    // without the textures: what shadow maps are drawn with, which cannot be read while
+    // they are drawn to
+    depth_group: BindGroup,
+    // the groups it had while it read other textures of its view: what is remembered of a
+    // view takes turns between two textures, and each turn has its group
+    spare: Vec<SpareGroup>,
+}
+
+fn scene_group_of(gpu: &Gpu, layout: &BindLayout, scene: &Buffer, more: [Buffer], sun_map: &Texture, point_maps: [Texture], environment: &TextureView, table: &TextureView, shadow_sampler: &Sampler, sampler: &Sampler) -> BindGroup {
+    gpu.bind_group(
+        "scene",
+        layout,
+        [
+            Bind::uniform(0, scene),
+            Bind::texture(1, sun_map.view(), 2, shadow_sampler),
+            Bind::texture(3, point_maps[0].view(), 4, shadow_sampler),
+            Bind::texture(5, point_maps[1].view(), 6, shadow_sampler),
+            Bind::texture(7, point_maps[2].view(), 8, shadow_sampler),
+            Bind::texture(9, point_maps[3].view(), 10, shadow_sampler),
+            Bind::texture(11, environment, 12, sampler),
+            Bind::texture(13, table, 14, sampler),
+            Bind::uniform(15, &more[0]),
+        ].as_slice(),
+    )
+}
+
+// the scene's group where lights are sorted into clusters: one atlas in place of the
+// lights' own maps, and the lamps, their shadow maps and the clusters in storage
+fn clustered_group_of(gpu: &Gpu, layout: &BindLayout, scene: &Buffer, more: [Buffer], sun_map: &Texture, atlas: &Texture, environment: &TextureView, table: &TextureView, seen: &TextureView, around: &TextureView, pictures: &TextureView, mist: &TextureView, probe_maps: &TextureView, probes: &Buffer, volume_light: &TextureView, volumes: &Buffer, shadow_sampler: &Sampler, sampler: &Sampler) -> BindGroup {
+    gpu.bind_group(
+        "scene",
+        layout,
+        [
+            Bind::uniform(0, scene),
+            Bind::texture(1, sun_map.view(), 2, shadow_sampler),
+            Bind::texture(3, atlas.view(), 4, shadow_sampler),
+            Bind::texture(11, environment, 12, sampler),
+            Bind::texture(13, table, 14, sampler),
+            Bind::storage(15, &more[0]),
+            Bind::storage(16, &more[1]),
+            Bind::storage(17, &more[2]),
+            Bind::view(18, seen),
+            Bind::view(19, around),
+            Bind::view(20, pictures),
+            Bind::view(21, mist),
+            Bind::texture(22, probe_maps, 24, sampler),
+            Bind::storage(23, probes),
+            Bind::view(25, volume_light),
+            Bind::storage(26, volumes),
+        ].as_slice(),
+    )
+}
+
+// the buffers a scene's lamps are read from, beside its numbers
+fn lamp_buffers(gpu: &Gpu, clustered: bool) -> Vec<Buffer> {
+    let mut more: Vec<Buffer> = Vec::new();
+    if clustered {
+        more.push(gpu.buffer("lights", BufferKind::Storage, MAX_CLUSTERED_LIGHTS as u64 * 64));
+        more.push(gpu.buffer("shadow faces", BufferKind::Storage, MAX_ATLAS_FACES as u64 * 80));
+        more.push(gpu.buffer("clusters", BufferKind::Storage, ((CLUSTERS_X * CLUSTERS_Y * CLUSTERS_Z) as u64 * 2 + MAX_CLUSTER_ITEMS as u64) * 4));
+    } else {
+        more.push(gpu.buffer("spots", BufferKind::Uniform, (4 + MAX_SPOT_LIGHTS as u64 * 16) * 4));
+    }
+    more
+}
+
+// the scene's numbers before any light is set: on the tier that sorts lights into
+// clusters, with the numbers of clusters nothing is in
+fn first_scene_numbers(clustered: bool) -> Vec<f32> {
+    let none: Vec<Cascade> = Vec::new();
+    let mut numbers = scene_numbers(&Lighting::new(), none.as_slice(), 0, [Vec3::ZERO; 9], false);
+    if clustered {
+        let mut identity = Mat4::IDENTITY.to_cols_array().as_slice().to_vec();
+        numbers.append(&mut identity);
+        numbers.extend_from_slice([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0].as_slice());
+        numbers.extend_from_slice([CLUSTERS_X as f32, CLUSTERS_Y as f32, CLUSTERS_Z as f32, 0.0, 1.0, 0.0, 0.0, 0.0].as_slice());
+        numbers.extend_from_slice([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].as_slice());
+    }
+    numbers
+}
+
+// one instance of a list that a view sees, with what it is sorted by
+#[copy]
+struct Seen {
+    item: u32,
+    instance: u32,
+    // 0 solid, 1 masked, 2 blended
+    class: u32,
+    order: i32,
+    material: u64,
+    mesh: u64,
+    distance: f32,
+    // the place of the mesh it is drawn with among the list's: its level of detail
+    place: u32,
+    // how it fades ([fade_code]): 0 for not at all
+    fade: u32,
+}
+
+// what a pass collects of a list, and what the renderer is doing that leaves some out
+#[copy]
+struct Collecting {
+    solid: bool,
+    blended: bool,
+    shadow: bool,
+    gpu_culled: bool,
+    decaled: bool,
+    weighing: u32,
+    parting: u32,
+}
+
+// how many instances a list has before it is collected on several threads
+const COLLECT_ON_THREADS: usize = 8192;
+
+// how many threads collect a list of `instances`: one where it is small, or where there are
+// no threads to have
+#[cfg(not(arch = "wasm32"))]
+fn collect_threads(instances: usize) -> usize {
+    if instances < COLLECT_ON_THREADS {
+        return 1;
+    }
+    thread::available_parallelism().min(instances / (COLLECT_ON_THREADS / 2)).max(1)
+}
+
+#[cfg(arch = "wasm32")]
+fn collect_threads(instances: usize) -> usize {
+    1
+}
+
+// what is known of an item that a pass draws, before its instances are tested: all of it
+// plain numbers, which threads can share
+#[copy]
+struct ItemFacts {
+    item: u32,
+    first: u32,
+    count: u32,
+    class: u32,
+    order: i32,
+    material: u64,
+    mesh: u64,
+    bounds: Aabb3,
+    // the mesh's place among the list's, its chain of levels of detail and its range of
+    // distances (-1 for none)
+    place: u32,
+    lods: i64,
+    range: i64,
+    // whether it is a crowd, which has no place among the visible to say how it fades
+    crowd: bool,
+}
+
+// the items of `list` that a pass of `how` draws, in order, into `facts`
+fn facts_of(list: &DrawList, how: &Collecting, facts: &mut Vec<ItemFacts>) {
+    facts.clear();
+    facts.reserve(list.items.len());
+    for index in 0..list.items.len() {
+        let item = list.items[index];
+        let material = &list.materials[item.material];
+        // what the GPU found in view is drawn indirectly
+        if how.gpu_culled && drawable_on_gpu(list, index) {
+            continue;
+        }
+        let queue = material.queue;
+        if queue.is_blended() && !how.blended || !queue.is_blended() && !how.solid || how.shadow && !material.shadows {
+            continue;
+        }
+        if how.decaled && item.decal {
+            continue;
+        }
+        if queue.is_blended() && (how.weighing == WEIGHING_SUMMED && !queue_summed(queue) || how.weighing == WEIGHING_ADDED && queue_summed(queue)) {
+            continue;
+        }
+        if !how.shadow && !queue.is_blended() && (how.parting == PARTING_SOLID && material.refracts || how.parting == PARTING_REFRACTING && !material.refracts) {
+            continue;
+        }
+        let class = match queue {
+            Queue::Opaque => 0u32,
+            Queue::Masked => 1,
+            Queue::Transparent => 2,
+            Queue::Additive => 2,
+        };
+        let mesh = &list.meshes[item.mesh];
+        // a posed mesh reaches past the box of the pose it was modelled in; a crowd is
+        // where it says it is
+        let bounds = if item.crowd >= 0 {
+            list.crowds[item.crowd as usize].bounds
+        } else if item.skin >= 0 {
+            let modelled = mesh.bounds();
+            let half = modelled.half_size();
+            let reach = half.max_element();
+            Aabb3::from_center_half_size(modelled.center(), half + Vec3::new(reach, reach, reach))
+        } else {
+            mesh.bounds()
+        };
+        facts.push(ItemFacts { item: index as u32, first: item.first as u32, count: item.count as u32, class, order: material.order, material: material.id, mesh: mesh.id(), bounds, place: item.mesh as u32, lods: item.lods, range: item.range, crowd: item.crowd >= 0 });
+    }
+}
+
+// what `view` sees of the instances of `facts`, added to `seen` unsorted: how many it found
+// out of view
+// Levels of detail are chosen as `eye` says, and draws with a range of distances are
+// left out (or faded) where they are not seen.
+fn collect_some(view: &View, eye: &LodEye, instances: [Instance], facts: [ItemFacts], lods: [LodChain], ranges: [VisibilityRange], seen: &mut Vec<Seen>) -> u32 {
+    let mut culled = 0u32;
+    for fact in facts.iter() {
+        for instance in fact.first..fact.first + fact.count {
+            let world = instances[instance as usize].world;
+            let around = fact.bounds.transformed(world);
+            if !view.frustum.intersects_aabb(around) {
+                culled += 1;
+                continue;
+            }
+            let distance = if fact.class == 2 { (around.center() - view.position).length_squared() } else { 0.0 };
+            let mut fade = 0u32;
+            if fact.range >= 0 {
+                // a crowd changes at once, halfway through the fade
+                match range_code(ranges[fact.range as usize], (around.center() - eye.position).length(), eye.dither && !fact.crowd) {
+                    Some(code) => fade = code,
+                    None => {
+                        culled += 1;
+                        continue;
+                    }
+                }
+            }
+            let one = Seen { item: fact.item, instance, class: fact.class, order: fact.order, material: fact.material, mesh: fact.mesh, distance, place: fact.place, fade };
+            if fact.lods < 0 {
+                seen.push(one);
+                continue;
+            }
+            let chain = &lods[fact.lods as usize];
+            let (level, t) = lod_choice(chain.errors.as_slice(), scale_of(world), distance_to(around, eye.position), eye);
+            if t <= 0.0 {
+                seen.push(Seen { mesh: chain.ids[level], place: chain.places[level] as u32, ..one });
+                continue;
+            }
+            // fading into the next level: each drawn where the other is not (a fade of its
+            // range gives way to this one)
+            match fade_code(t, false) {
+                Some(code) => seen.push(Seen { mesh: chain.ids[level], place: chain.places[level] as u32, fade: code, ..one }),
+                None => {}
+            }
+            match fade_code(t, true) {
+                Some(code) => seen.push(Seen { mesh: chain.ids[level + 1], place: chain.places[level + 1] as u32, fade: code, ..one }),
+                None => {}
+            }
+        }
+    }
+    culled
+}
+
+// whether the item `index` of `list` can be culled and drawn by the GPU
+// ([SceneSettings::gpu_culling])
+fn drawable_on_gpu(list: &DrawList, index: usize) -> bool {
+    let item = list.items[index];
+    let material = &list.materials[item.material];
+    let mesh = &list.meshes[item.mesh];
+    !material.queue.is_blended() && material.fills_prepass() && !material.refracts && material.order == 0 && !item.decal && item.skin < 0 && item.morph < 0 && item.lods < 0 && item.range < 0 && item.crowd < 0 && mesh.is_fixed() && mesh.index_count() > 0
+}
+
+fn order_of_seen(a: &Seen, b: &Seen) -> Ordering {
+    if a.class != b.class {
+        return if a.class < b.class { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.order != b.order {
+        return if a.order < b.order { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.class == 2 {
+        // the farthest first
+        return if a.distance > b.distance {
+            Ordering::Less
+        } else if a.distance < b.distance {
+            Ordering::Greater
+        } else {
+            in_list_order(a, b)
+        };
+    }
+    // solid things in any order: those drawn alike together
+    if a.material != b.material {
+        return if a.material < b.material { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.mesh != b.mesh {
+        return if a.mesh < b.mesh { Ordering::Less } else { Ordering::Greater };
+    }
+    // and those that fade alike: a level that fades has a shader of its own
+    let (side, other) = (fade_side(a.fade), fade_side(b.fade));
+    if side != other {
+        return if side < other { Ordering::Less } else { Ordering::Greater };
+    }
+    in_list_order(a, b)
+}
+
+// the order the list has them in, which `collect` gathers them in: last of all, so that the
+// sort, which needs no room of its own, keeps what is otherwise alike as it was
+fn in_list_order(a: &Seen, b: &Seen) -> Ordering {
+    if a.item != b.item {
+        return if a.item < b.item { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.instance != b.instance {
+        return if a.instance < b.instance { Ordering::Less } else { Ordering::Greater };
+    }
+    Ordering::Equal
+}
+
+// a draw call: a run of instances of one item's material and a mesh (its own, or one of its
+// levels of detail), fading alike
+#[copy]
+struct Call {
+    item: u32,
+    first: u32,
+    count: u32,
+    // the mesh's place among the list's, and which way the instances fade ([fade_side])
+    mesh: u32,
+    side: u32,
+}
+
+// what one pass draws of a list, sent to the GPU: the calls, and where their instances are
+struct Batch {
+    calls: Vec<Call>,
+    // which of the frame's buffers of instances, and the byte the first is at; where
+    // instances are stored, which of the groups that read them, and the place of the
+    // first among the pass's
+    buffer: usize,
+    offset: u64,
+}
+
+// the draw calls of what is seen, in the order it is drawn, into `calls`: one for each run
+// of a mesh with a material. Skinned draws are calls of their own unless `skins_join`: where
+// an instance says which bones are its own, those of one mesh are one call too.
+fn calls_of(list: &DrawList, seen: [Seen], skins_join: bool, calls: Vec<Call>) -> Vec<Call> {
+    let mut calls = calls;
+    calls.clear();
+    for place in 0..seen.len() {
+        let one = seen[place];
+        let item = list.items[one.item as usize];
+        let last = calls.len();
+        let mut joined = false;
+        if last > 0 {
+            let before = list.items[calls[last - 1].item as usize];
+            let alike = if skins_join { (before.skin < 0) == (item.skin < 0) } else { before.skin < 0 && item.skin < 0 };
+            let call = calls[last - 1];
+            if call.mesh == one.place && call.side == fade_side(one.fade) && before.material == item.material && alike && before.crowd < 0 && item.crowd < 0 {
+                calls[last - 1].count += 1;
+                joined = true;
+            }
+        }
+        if !joined {
+            calls.push(Call { item: one.item, first: place as u32, count: 1, mesh: one.place, side: fade_side(one.fade) });
+        }
+    }
+    calls
+}
+
+// what a shader's View has beside the camera's own matrices: where the view was a frame
+// ago, how far the picture is moved this frame, and which way depth runs
+#[copy]
+struct ViewMore {
+    // from the world to clip space a frame ago, without that frame's jitter; `None` for a
+    // view that has no frame before: it is then where it is now
+    before: Option<Mat4>,
+    // from the world to clip space without this frame's jitter; `None` for a view that
+    // is not moved
+    steady: Option<Mat4>,
+    // this frame's jitter in clip space (xy) and the one before's (zw)
+    jitter: Vec4,
+    // whether nearer is greater in the depth target
+    reversed: bool,
+    // the cells of the view's mist: how far from the camera they go (x) and how many
+    // deep they are (z): nothing for a view without
+    mist: Vec4,
+    // how many levels the picture of the solid things behind has, which what refracts
+    // reads: 0 for a view without
+    behind: u32,
+    // whether the view's decals were laid in their own pass, for its shaders to read
+    decals: bool,
+    // how far in front of the solid things see-through ones fade into them: 0 for not at all
+    soft: f32,
+    // whether see-through kinds can read the depth of the solid things
+    depth: bool,
+}
+
+impl ViewMore {
+    // a view on its own: no frame before, no jitter, depth from 0 at the near plane
+    fn plain() -> ViewMore {
+        ViewMore { before: None, steady: None, jitter: Vec4::ZERO, reversed: false, mist: Vec4::ZERO, behind: 0, decals: false, soft: 0.0, depth: false }
+    }
+}
+
+fn same_more(a: &ViewMore, b: &ViewMore) -> bool {
+    if a.reversed != b.reversed || a.behind != b.behind || a.decals != b.decals || a.depth != b.depth || a.soft != b.soft || a.jitter.x != b.jitter.x || a.jitter.y != b.jitter.y || a.jitter.z != b.jitter.z || a.jitter.w != b.jitter.w {
+        return false;
+    }
+    if a.mist.x != b.mist.x || a.mist.y != b.mist.y || a.mist.z != b.mist.z {
+        return false;
+    }
+    match (a.before, b.before) {
+        (None, None) => true,
+        (Some(m), Some(n)) => {
+            let (m, n) = (m.to_cols_array(), n.to_cols_array());
+            for i in 0..16 {
+                if m[i] != n[i] {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Draws [DrawList]s. One for a game: it keeps the kinds of material and the pipelines
+/// made for them.
+///
+/// ```ebe no_run
+/// # use core::math3d::{Mat4, Vec3, Vec4};
+/// # use ebegine::app::{App, AppDesc};
+/// # use ebegine::gpu;
+/// # use ebegine::gpu::{ColorAttachment, DepthAttachment, PassDesc, TextureDesc};
+/// # use ebegine::shader::Library;
+/// # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let frame = app.frame().unwrap();
+/// # let mut library = Library::new();
+/// # let mut list = DrawList::new();
+/// # let mut builder = MeshBuilder::new();
+/// # builder.cuboid(Vec3::ZERO, Vec3::ONE);
+/// # let mesh = builder.build(app.gpu(), "cube");
+/// # let depth = app.gpu().texture(&TextureDesc::depth(frame.width(), frame.height()));
+/// # let sky = ColorAttachment::clear(frame.view(), Vec4::new(0.45, 0.65, 0.9, 1.0));
+/// # let camera = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
+/// let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+/// let white = renderer.material(app.gpu(), &MaterialDesc::new(renderer.unlit()).with_params(gpu::bytes_of(unlit_params(Vec4::ONE).as_slice())));
+/// // each frame
+/// renderer.begin(app.gpu(), frame.time as f32);
+/// list.clear();
+/// list.draw(&mesh, &white, Mat4::IDENTITY);
+/// let pass = frame.encoder().render_pass(&PassDesc::with_depth([sky].as_slice(), DepthAttachment::clear(depth.view())));
+/// renderer.draw(app.gpu(), &pass, Target::of(frame.view(), Some(depth.view())), &camera.seen_in(Viewport::new(frame.width(), frame.height())), &list);
+/// ```
+///
+/// With lights, a frame goes: [Renderer::begin], [Renderer::set_lighting] for the view
+/// the frame is seen from, [Renderer::draw_shadows] before the pass that shows the scene,
+/// then in that pass [Renderer::draw_solid], [Renderer::draw_sky] and
+/// [Renderer::draw_blended].
+pub struct Renderer {
+    kinds: Vec<Kind>,
+    unlit: usize,
+    pbr: usize,
+    // the kind `layered`, or -1 before [Renderer::add_layered]
+    layered: i64,
+    // the kind `particles`, once something has asked for it
+    particles: Option<usize>,
+    gpu_particles: Option<usize>,
+    view_layout: BindLayout,
+    scene_layout: BindLayout,
+    // the scene without its textures: what shadow maps are drawn with, which cannot be
+    // read while they are drawn to
+    scene_depth_layout: BindLayout,
+    shadow_sampler: Sampler,
+    sun_map: Texture,
+    sun_layers: Vec<TextureView>,
+    point_maps: Vec<Texture>,
+    point_faces: Vec<TextureView>,
+    // whether lights are sorted into clusters and their shadows drawn into one atlas (the
+    // High tier), and that atlas
+    clustered: bool,
+    atlas: Texture,
+    // a depth of one texel, for scenes whose shaders are given none to read
+    no_depth: Texture,
+    // what copies a view's depth into floats: the pipeline, the layout of what it reads,
+    // and the group of each depth target it has copied
+    copier: Option<Copier>,
+    seen_groups: Vec<SeenGroup>,
+    occluder: Option<Occluder>,
+    mirrorer: Option<Mirrorer>,
+    bouncer: Option<Mirrorer>,
+    // what finds the mist a view sees, and the cells of the view that is being drawn
+    mister: Option<MistMaker>,
+    mist_now: Vec4,
+    // what lays decals in a view drawn after a prepass, and whether the view being drawn
+    // had them laid so: their flat drawings are then left out
+    decaler: Option<Decaler>,
+    decaled: bool,
+    // which of the see-through things are drawn: all (WEIGHING_ALL), those that are added
+    // into weighted sums (WEIGHING_SUMMED), or those that add light (WEIGHING_ADDED), set by
+    // `render_view`; and what puts the sums over the picture
+    weighing: u32,
+    weigher: Option<Weigher>,
+    // while a material with holes is drawn without its alpha as coverage, until that shader
+    // is compiled
+    uncovered: bool,
+    // what stands in for what a view found in its own picture, and for its mist
+    no_pictures: Option<Texture>,
+    no_mist: Option<Texture>,
+    // the places the scene is mirrored from, and what stands in for them while there are
+    // none
+    probes: Option<ProbeSet>,
+    no_probes: Option<Texture>,
+    no_probe_values: Option<Buffer>,
+    // the volumes the scene keeps its light in, and what stands in for them while there
+    // are none: a texel of no light and a box of no size
+    irradiance: Option<IrradianceSet>,
+    no_volumes: Option<Texture>,
+    no_volume_values: Option<Buffer>,
+    // whether the lamps' maps are left as the view before drew them: the sides of a probe
+    // are lit by the same lamps
+    atlas_kept: bool,
+    // what the lamps of the light set last came to: how many light, how many of them
+    // have no shadow though they asked, and how often one was left out of a full cluster
+    lamps: LampStats,
+    environment: Option<Environment>,
+    environment_as_sky: bool,
+    no_environment: Texture,
+    brdf: Option<Texture>,
+    // where lights are sorted into clusters, the layers that table, the tables of area
+    // lights and the cookies are, in place of `brdf`
+    tables: Option<Texture>,
+    brdf_made: bool,
+    area_tables_made: bool,
+    cookies: u32,
+    // the views this frame's shadows are drawn from, and the map of each
+    shadow_views: Vec<View>,
+    shadow_targets: Vec<ShadowTarget>,
+    // the names of the passes of each sun cascade and point light face, made once
+    sun_pass_names: Vec<String>,
+    point_pass_names: Vec<String>,
+    sky_shader: Shader,
+    sky_places: Map<u64, i64>,
+    // whether the sky's shaders read the scene as the clustered tier's do
+    sky_clustered: bool,
+    // what a game lays over the sky, if anything
+    sky_layer: Option<SkyLayer>,
+    views: Buffer,
+    view_group: BindGroup,
+    view_slot: u32,
+    last_view: Option<View>,
+    last_more: ViewMore,
+    // what the views drawn from here on have beside their matrices: `render_view` sets it
+    // for the view it draws
+    more: ViewMore,
+    // what the pass drawn into is: one of the STAGE_ numbers, set by `render_view`
+    stage: u32,
+    // which of the solid things are drawn: all (PARTING_NONE), all but those that refract
+    // (PARTING_SOLID), or those alone (PARTING_REFRACTING), set by `render_view`
+    parting: u32,
+    // where each view of `render_view` was this frame and the frame before, by its number
+    seen_now: Map<u32, Mat4>,
+    seen_before: Map<u32, Mat4>,
+    // how far each view's picture was moved this frame and the one before, in clip space
+    shift_now: Map<u32, Vec2>,
+    shift_before: Map<u32, Vec2>,
+    // what each view drawn works in: kept from one view to the next, so that a frame asks
+    // the heap for nothing once they have grown
+    scratch_facts: Vec<ItemFacts>,
+    scratch_seen: Vec<Seen>,
+    scratch_data: Vec<f32>,
+    scratch_places: Vec<u32>,
+    scratch_calls: Vec<Call>,
+    // how many frames have begun
+    frame: u64,
+    // the scene's numbers once for every light set in a frame: one, unless a frame is lit
+    // more than once, and how many were set this frame
+    scenes: Vec<SceneRoom>,
+    lit: usize,
+    // where the GPU has storage buffers (the High tier), every instance and bone of a
+    // frame is kept in them, and what follows for instances and skins is not used
+    stored: Option<Stored>,
+    // where the GPU culls, its compute pipeline and rooms ([SceneSettings::gpu_culling]),
+    // the meshes it draws indirectly, the arguments of the last cull's draws, and whether
+    // what is being collected leaves out what the GPU draws
+    culler: Option<Culler>,
+    pool: MeshPool,
+    last_culled: Option<(Buffer, Vec<CulledDraw>)>,
+    // whether the last cull on the GPU had a second turn
+    last_late: bool,
+    // the textures whose levels come and go, and the materials that read them
+    streamer: Streamer,
+    gpu_culled: bool,
+    // the switches every shader of this renderer's tier is composed with
+    tier_bits: u32,
+    // this frame's instances: more than one buffer only in a frame that outgrew the first
+    instances: Vec<Buffer>,
+    instances_used: u64,
+    // this frame's skins, likewise, and where each skin of each list is among them
+    skin_layout: BindLayout,
+    skins: Vec<SkinRoom>,
+    skins_used: u64,
+    skin_places: Map<u64, SkinPlace>,
+    // the group of a kind that has none, where a pipeline needs one before the skin's
+    empty_layout: BindLayout,
+    empty_group: BindGroup,
+    // every kind's compiled shaders: a kind knows which are its own
+    shaders: Vec<Shader>,
+    // the shaders asked for that are not compiled: what `prepare` compiles
+    wanted: Vec<Wanted>,
+    pipelines: Vec<Pipeline>,
+    // by target, kind, features, material state and what the pass is; -1 for one the GPU
+    // refused
+    pipeline_places: Map<(u64, u64, u64), i64>,
+    // the pipelines that read textures from the table of materials
+    bindless_places: Map<i64, bool>,
+    // the table of materials drawn bindless
+    bindless: Bindless,
+    // whether the pipeline asked for next reads the table: set around `pipeline_place`
+    bindless_now: bool,
+    // whether the pipeline asked for next draws a crowd: set around `pipeline_place`
+    crowd_now: bool,
+    // which way the level of detail the pipeline asked for next is drawn fades
+    // ([fade_side]): set around `pipeline_place`
+    dither_now: u32,
+    // how many pixels the error of a level of detail may cover, how far before a change of
+    // level it fades (0 for not at all), and what the last view of colours chose levels by
+    lod_error: f32,
+    lod_fade: f32,
+    lod_eye: Option<LodEye>,
+    // every kind of target pipelines were made for: a pipeline's key has the place of its
+    // target here
+    targets: Vec<u64>,
+    white: Texture,
+    // what a slot of another shape than a 2D image reads where a material gives nothing,
+    // by `blank_code`
+    blanks: Vec<(u32, Texture)>,
+    sampler: Sampler,
+    errors: Vec<String>,
+    stats: Stats,
+    time: f32,
+}
+
+impl Renderer {
+    /// A renderer whose shaders are put together in `library`, which gets the modules
+    /// `scene`, `render`, `sky`, `unlit` and `pbr`. Everything is lit as
+    /// [Lighting::new] has it until [Renderer::set_lighting] says otherwise.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Renderer, Error> {
+        let timer = LoadTimer::start();
+        let view_layout = gpu.bind_layout("view", [LayoutEntry::dynamic_uniform(0, gpu::BOTH)].as_slice());
+        let stored = if gpu.tier().at_least(Tier::High) && gpu.caps().storage_buffers { Some(Stored::new(gpu)) } else { None };
+        // the GPU finds what is in view itself where its indirect draws can start anywhere
+        let caps = gpu.caps();
+        let culler = if stored.is_some() && caps.compute && caps.indirect && caps.indirect_first_instance { Some(Culler::new(gpu, library)?) } else { None };
+        let clustered = stored.is_some();
+        let scene_layout = if clustered {
+            gpu.bind_layout(
+                "scene",
+                [
+                    LayoutEntry::uniform(0, gpu::BOTH),
+                    LayoutEntry::shadow_map(1, 2, TextureKind::Array),
+                    LayoutEntry::shadow_map(3, 4, TextureKind::D2),
+                    LayoutEntry::texture_of(11, 12, TextureKind::Cube),
+                    LayoutEntry::texture_of(13, 14, TextureKind::Array),
+                    LayoutEntry::storage(15, gpu::FRAGMENT, true),
+                    LayoutEntry::storage(16, gpu::FRAGMENT, true),
+                    LayoutEntry::storage(17, gpu::FRAGMENT, true),
+                    LayoutEntry::loaded(18, gpu::FRAGMENT, Sample::Float),
+                    LayoutEntry::loaded(19, gpu::FRAGMENT, Sample::Float),
+                    LayoutEntry::TextureOnly { binding: 20, stages: gpu::FRAGMENT, kind: TextureKind::Array, sample: Sample::Filtered, multisampled: false },
+                    LayoutEntry::TextureOnly { binding: 21, stages: gpu::FRAGMENT, kind: TextureKind::D3, sample: Sample::Filtered, multisampled: false },
+                    LayoutEntry::texture_of(22, 24, TextureKind::CubeArray),
+                    LayoutEntry::storage(23, gpu::FRAGMENT, true),
+                    LayoutEntry::TextureOnly { binding: 25, stages: gpu::FRAGMENT, kind: TextureKind::D3, sample: Sample::Filtered, multisampled: false },
+                    LayoutEntry::storage(26, gpu::FRAGMENT, true),
+                ].as_slice(),
+            )
+        } else {
+            gpu.bind_layout(
+                "scene",
+                [
+                    LayoutEntry::uniform(0, gpu::BOTH),
+                    LayoutEntry::shadow_map(1, 2, TextureKind::Array),
+                    LayoutEntry::shadow_map(3, 4, TextureKind::Cube),
+                    LayoutEntry::shadow_map(5, 6, TextureKind::Cube),
+                    LayoutEntry::shadow_map(7, 8, TextureKind::Cube),
+                    LayoutEntry::shadow_map(9, 10, TextureKind::Cube),
+                    LayoutEntry::texture_of(11, 12, TextureKind::Cube),
+                    LayoutEntry::texture(13, 14),
+                    LayoutEntry::uniform(15, gpu::FRAGMENT),
+                ].as_slice(),
+            )
+        };
+        let scene_depth_layout = gpu.bind_layout("scene for shadows", [LayoutEntry::uniform(0, gpu::BOTH)].as_slice());
+        let views = gpu.buffer("views", BufferKind::Uniform, VIEW_SLOTS as u64 * VIEW_STRIDE as u64);
+        let view_group = gpu.bind_group("view", &view_layout, [Bind::uniform_range(0, &views, 0, VIEW_SIZE)].as_slice());
+        let numbers = first_scene_numbers(clustered);
+        let scene = gpu.buffer_with("scene", BufferKind::Uniform, gpu::bytes_of(numbers.as_slice()));
+        let first = gpu.buffer("instances", BufferKind::Vertex, 1024 * INSTANCE_SIZE as u64);
+        let white = gpu.texture_from_rgba("white", 1, 1, [255u8, 255, 255, 255].as_slice(), false, false);
+        let sampler = gpu.sampler(&SamplerDesc::linear());
+        let shadow_sampler = gpu.sampler(&SamplerDesc::shadow());
+        // maps of one texel until something casts shadows
+        let sun_map = shadow_map(gpu, "sun shadows", TextureKind::Array, 1, 1);
+        let mut point_maps: Vec<Texture> = Vec::new();
+        for _ in 0..MAX_POINT_SHADOWS {
+            point_maps.push(shadow_map(gpu, "point shadows", TextureKind::Cube, 1, 6));
+        }
+        let no_environment = gpu.texture(&TextureDesc { label: "no environment", kind: TextureKind::Cube, layers: 6, ..TextureDesc::new(1, 1, Format::Rgba8) });
+        // an atlas of one texel until a lamp casts shadows
+        let atlas = shadow_map(gpu, "shadow atlas", TextureKind::D2, 1, 1);
+        let more = lamp_buffers(gpu, clustered);
+        let no_depth = gpu.texture(&TextureDesc { label: "no depth", ..TextureDesc::new(1, 1, if clustered { Format::R32Float } else { Format::Rgba8 }) });
+        // an image of one texel and a list of none, until a scene has probes
+        let (no_probes, no_probe_values) = if clustered {
+            let numbers = [0.0f32; 12];
+            (
+                Some(gpu.texture(&TextureDesc { label: "no probes", kind: TextureKind::CubeArray, layers: 6, ..TextureDesc::new(1, 1, Format::Rgba16Float) })),
+                Some(gpu.buffer_with("no probes", BufferKind::Storage, gpu::bytes_of(numbers.as_slice()))),
+            )
+        } else {
+            (None, None)
+        };
+        // and a texel of no light with a box that lights nothing, until it has volumes
+        let (no_volumes, no_volume_values) = if clustered {
+            let numbers = [0.0f32, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            (
+                Some(gpu.texture(&TextureDesc { label: "no irradiance", kind: TextureKind::D3, layers: 1, ..TextureDesc::new(1, 3, Format::Rgba16Float) })),
+                Some(gpu.buffer_with("no irradiance", BufferKind::Storage, gpu::bytes_of(numbers.as_slice()))),
+            )
+        } else {
+            (None, None)
+        };
+        let (no_pictures, no_mist) = if clustered {
+            // the levels of the picture behind what refracts are drawn mid-frame
+            gpu.prepare_mips(Format::Rgba16Float);
+            (
+                Some(gpu.texture(&TextureDesc { label: "no pictures", kind: TextureKind::Array, layers: 2, ..TextureDesc::new(1, 1, Format::Rgba16Float) })),
+                Some(gpu.texture(&TextureDesc { label: "no mist", ..TextureDesc::volume(1, 1, 1, Format::Rgba16Float) })),
+            )
+        } else {
+            (None, None)
+        };
+        let tables = if clustered { Some(tables_texture(gpu)) } else { None };
+        let group = match (&no_probes, &no_probe_values, &no_volumes, &no_volume_values, &no_pictures, &no_mist, &tables) {
+            (Some(maps), Some(values), Some(light), Some(boxes), Some(pictures), Some(mist), Some(tables)) => clustered_group_of(gpu, &scene_layout, &scene, more.as_slice(), &sun_map, &atlas, no_environment.view(), tables.view(), no_depth.view(), white.view(), pictures.view(), mist.view(), maps.view(), values, light.view(), boxes, &shadow_sampler, &sampler),
+            _ => scene_group_of(gpu, &scene_layout, &scene, more.as_slice(), &sun_map, point_maps.as_slice(), no_environment.view(), white.view(), &shadow_sampler, &sampler),
+        };
+        let depth_group = gpu.bind_group("scene for shadows", &scene_depth_layout, [Bind::uniform(0, &scene)].as_slice());
+        let mut scenes: Vec<SceneRoom> = Vec::new();
+        scenes.push(SceneRoom { buffer: scene, more, reads: ViewReads::none(), group, depth_group, spare: Vec::new() });
+        // what copies a view's depth for the scene's shaders to read, and what finds in it
+        // how much of the light from all around comes, what is mirrored, and what light
+        // the picture throws back
+        let mut copier: Option<Copier> = None;
+        let mut occluder: Option<Occluder> = None;
+        let mut mirrorer: Option<Mirrorer> = None;
+        let mut bouncer: Option<Mirrorer> = None;
+        let mut mister: Option<MistMaker> = None;
+        let mut decaler: Option<Decaler> = None;
+        if clustered {
+            if !library.has("seen_depth") {
+                library.add("seen_depth", SEEN_WGSL);
+            }
+            if !library.has("seen_levels") {
+                library.add("seen_levels", SEEN_LEVELS_WGSL);
+            }
+            let no_defines: Vec<str> = Vec::new();
+            let copy_shader = match library.build(gpu, "seen_depth", no_defines.as_slice()) {
+                Ok(shader) => shader,
+                Err(error) => return Err(Error::Shader(error)),
+            };
+            let levels_shader = match library.build(gpu, "seen_levels", no_defines.as_slice()) {
+                Ok(shader) => shader,
+                Err(error) => return Err(Error::Shader(error)),
+            };
+            let copy_layout = gpu.bind_layout("seen depth", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Depth), LayoutEntry::written(1, Format::R32Float)].as_slice());
+            let levels_layout = gpu.bind_layout("seen levels", [LayoutEntry::loaded(0, gpu::COMPUTE, Sample::Float), LayoutEntry::written(1, Format::R32Float)].as_slice());
+            let copy = match gpu.compute_pipeline(&ComputePipelineDesc { label: "seen depth", entry: "cs_seen", ..ComputePipelineDesc::new(&copy_shader, [&copy_layout].as_slice()) }) {
+                Ok(pipeline) => pipeline,
+                Err(error) => return Err(Error::Gpu(error)),
+            };
+            let levels = match gpu.compute_pipeline(&ComputePipelineDesc { label: "seen levels", entry: "cs_levels", ..ComputePipelineDesc::new(&levels_shader, [&levels_layout].as_slice()) }) {
+                Ok(pipeline) => pipeline,
+                Err(error) => return Err(Error::Gpu(error)),
+            };
+            copier = Some(Copier { copy, copy_layout, levels, levels_layout });
+            occluder = match Occluder::new(gpu, library) {
+                Ok(occluder) => Some(occluder),
+                Err(error) => return Err(error),
+            };
+            mirrorer = match Mirrorer::new(gpu, library, false) {
+                Ok(mirrorer) => Some(mirrorer),
+                Err(error) => return Err(error),
+            };
+            bouncer = match Mirrorer::new(gpu, library, true) {
+                Ok(bouncer) => Some(bouncer),
+                Err(error) => return Err(error),
+            };
+            mister = match MistMaker::new(gpu, library) {
+                Ok(mister) => Some(mister),
+                Err(error) => return Err(error),
+            };
+            decaler = match Decaler::new(gpu, library) {
+                Ok(decaler) => Some(decaler),
+                Err(error) => return Err(error),
+            };
+        }
+        // on every tier: what puts the weighted sums of see-through things over a picture
+        let weigher = match Weigher::new(gpu, library) {
+            Ok(weigher) => Some(weigher),
+            Err(error) => return Err(error),
+        };
+        if !library.has("scene") {
+            library.add("scene", SCENE_WGSL);
+        }
+        if !library.has("sky") {
+            library.add("sky", SKY_WGSL);
+        }
+        // the sky reads the scene as the tier's other shaders have it
+        let mut sky_defines: Vec<str> = Vec::new();
+        if clustered {
+            sky_defines.push("CLUSTERED");
+        }
+        let sky_shader = match library.build(gpu, "sky", sky_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let mut instances: Vec<Buffer> = Vec::new();
+        instances.push(first);
+        let skin_layout = gpu.bind_layout("skin", [LayoutEntry::dynamic_uniform(0, gpu::VERTEX)].as_slice());
+        let mut skins: Vec<SkinRoom> = Vec::new();
+        skins.push(skin_room(gpu, &skin_layout, SKIN_BYTES * 4));
+        let no_entries: Vec<LayoutEntry> = Vec::new();
+        let no_binds: Vec<Bind> = Vec::new();
+        let empty_layout = gpu.bind_layout("none", no_entries.as_slice());
+        let empty_group = gpu.bind_group("none", &empty_layout, no_binds.as_slice());
+        let sun_layers = layers_of(&sun_map);
+        let tier_bits = if clustered { Variant::STORAGE_INSTANCES | Variant::CLUSTERED } else { 0 };
+        let mut renderer = Renderer {
+            kinds: Vec::new(),
+            unlit: 0,
+            pbr: 0,
+            layered: -1,
+            particles: None,
+            gpu_particles: None,
+            view_layout,
+            scene_layout,
+            scene_depth_layout,
+            shadow_sampler,
+            sun_map,
+            sun_layers,
+            point_maps,
+            point_faces: Vec::new(),
+            clustered,
+            atlas,
+            no_depth,
+            copier,
+            seen_groups: Vec::new(),
+            occluder,
+            mirrorer,
+            bouncer,
+            mister,
+            mist_now: Vec4::ZERO,
+            decaler,
+            decaled: false,
+            weighing: WEIGHING_ALL,
+            weigher,
+            uncovered: false,
+            no_pictures,
+            no_mist,
+            probes: None,
+            no_probes,
+            no_probe_values,
+            irradiance: None,
+            no_volumes,
+            no_volume_values,
+            atlas_kept: false,
+            lamps: LampStats { lights: 0, unshadowed: 0, dropped: 0 },
+            environment: None,
+            environment_as_sky: false,
+            no_environment,
+            brdf: None,
+            tables,
+            brdf_made: false,
+            area_tables_made: false,
+            cookies: 0,
+            shadow_views: Vec::new(),
+            shadow_targets: Vec::new(),
+            sun_pass_names: Vec::new(),
+            point_pass_names: Vec::new(),
+            sky_shader,
+            sky_places: Map::new(),
+            sky_clustered: clustered,
+            sky_layer: None,
+            views,
+            view_group,
+            view_slot: 0,
+            last_view: None,
+            last_more: ViewMore::plain(),
+            more: ViewMore::plain(),
+            stage: STAGE_PLAIN,
+            parting: PARTING_NONE,
+            seen_now: Map::new(),
+            seen_before: Map::new(),
+            shift_now: Map::new(),
+            shift_before: Map::new(),
+            scratch_facts: Vec::new(),
+            scratch_seen: Vec::new(),
+            scratch_data: Vec::new(),
+            scratch_places: Vec::new(),
+            scratch_calls: Vec::new(),
+            frame: 0,
+            scenes,
+            lit: 0,
+            stored,
+            culler,
+            pool: MeshPool::new(gpu),
+            last_culled: None,
+            last_late: false,
+            streamer: Streamer::new(),
+            gpu_culled: false,
+            tier_bits,
+            instances,
+            instances_used: 0,
+            skin_layout,
+            skins,
+            skins_used: 0,
+            skin_places: Map::new(),
+            empty_layout,
+            empty_group,
+            shaders: Vec::new(),
+            wanted: Vec::new(),
+            pipelines: Vec::new(),
+            pipeline_places: Map::new(),
+            bindless_places: Map::new(),
+            bindless: Bindless::new(gpu),
+            bindless_now: false,
+            crowd_now: false,
+            dither_now: 0,
+            lod_error: 1.0,
+            lod_fade: 0.0,
+            lod_eye: None,
+            targets: Vec::new(),
+            white,
+            blanks: Vec::new(),
+            sampler,
+            errors: Vec::new(),
+            stats: Stats { draws: 0, instances: 0, triangles: 0, culled: 0, views: 0, gpu_tested: 0 },
+            time: 0.0,
+        };
+        if !library.has("unlit") {
+            library.add("unlit", UNLIT_WGSL);
+        }
+        let unlit = renderer.kind(gpu, library, &KindDesc::new("unlit").with(32, 1).skinned())?;
+        renderer.unlit = unlit.index;
+        renderer.kinds[unlit.index].bindless = true;
+        if !library.has("pbr") {
+            library.add("pbr", PBR_WGSL);
+        }
+        let pbr = renderer.kind(gpu, library, &KindDesc::new("pbr").with(64, 5).lit().skinned())?;
+        renderer.pbr = pbr.index;
+        renderer.kinds[pbr.index].bindless = true;
+        // drawn bindless from the start where `EBEGINE_BINDLESS=1` asks for it
+        let asked = match env::var("EBEGINE_BINDLESS") {
+            Some(value) => value.as_str() == "1",
+            None => false,
+        };
+        if asked {
+            renderer.set_bindless(gpu, true);
+        }
+        for map in 0..MAX_POINT_SHADOWS {
+            for face in 0..6 {
+                renderer.point_faces.push(renderer.point_maps[map].layer_view(face, 0));
+            }
+        }
+        timer.done("renderer", "new");
+        Ok(renderer)
+    }
+
+    /// Makes a kind of material of a module of `library`: see the notes of the package's
+    /// materials. The shaders every material of the kind may be drawn with are compiled
+    /// here, with one wait for the GPU's word on them all, so what is wrong with the module
+    /// is known at once. Those that only materials with features need are compiled by
+    /// [Renderer::prepare].
+    pub fn kind(&mut self, gpu: &Gpu, library: &mut Library, desc: &KindDesc) -> Result<KindId, Error> {
+        if !library.has("scene") {
+            library.add("scene", SCENE_WGSL);
+        }
+        if !library.has("render") {
+            library.add("render", RENDER_WGSL);
+        }
+        let root = format("render with {}", desc.module);
+        library.add(root.as_str(), format("#import render\n#import {}\n", desc.module).as_str());
+        let mut features: Vec<String> = Vec::new();
+        for name in desc.features.split(" ") {
+            if name.len() > 0 {
+                features.push(String::from(name));
+            }
+        }
+        if features.len() > Variant::MAX_FEATURES as usize {
+            return Err(Error::Shader(shader::Error::Directive(format("the kind `{}` has {} features: a kind has {} at most", desc.module, features.len(), Variant::MAX_FEATURES))));
+        }
+        let mut entries: Vec<LayoutEntry> = Vec::new();
+        if desc.params_size > 0 {
+            entries.push(LayoutEntry::uniform(0, gpu::BOTH));
+        }
+        let mut slot = 0;
+        while slot < desc.textures {
+            let read = desc.slot(slot);
+            match read.sample {
+                Sample::Filtered => {}
+                Sample::Float => {}
+                Sample::Uint => {}
+                Sample::Depth => return Err(Error::Shader(shader::Error::Directive(format("the texture {} of the kind `{}` is depth: a kind reads floats or whole numbers", slot, desc.module)))),
+            }
+            if !read.is_sampled() && !gpu.tier().at_least(Tier::High) {
+                return Err(Error::Shader(shader::Error::Directive(format("the texture {} of the kind `{}` is read with `textureLoad`, which this tier does not do", slot, desc.module))));
+            }
+            match read.kind {
+                TextureKind::CubeArray => {
+                    if !gpu.caps().cube_arrays {
+                        return Err(Error::Shader(shader::Error::Directive(format("the texture {} of the kind `{}` is an array of cubes, which this device does not have", slot, desc.module))));
+                    }
+                }
+                _ => {}
+            }
+            let loaded = LayoutEntry::TextureOnly { binding: 1 + slot * 2, stages: gpu::FRAGMENT, kind: read.kind, sample: read.sample, multisampled: false };
+            entries.push(if read.is_sampled() { LayoutEntry::texture_of(1 + slot * 2, 2 + slot * 2, read.kind) } else { loaded });
+            self.make_blank(gpu, read);
+            slot += 1;
+        }
+        if desc.storage {
+            // read in the vertex stage, which only the High tier allows
+            if self.stored.is_none() {
+                return Err(Error::Shader(shader::Error::Directive(format("the kind `{}` reads a storage buffer, which this tier does not let vertices do", desc.module))));
+            }
+            entries.push(LayoutEntry::storage(STORAGE_BINDING, gpu::BOTH, true));
+        }
+        // a kind without values or textures has no group of its own
+        let layout = if entries.len() > 0 { Some(gpu.bind_layout(desc.module, entries.as_slice())) } else { None };
+        // baked light only where one more texture fits beside the scene's and the kind's
+        let scene_textures = if self.clustered { CLUSTERED_SCENE_TEXTURES } else { SCENE_TEXTURES };
+        let baked_layout = if desc.lit && scene_textures + desc.textures + 1 <= STAGE_TEXTURES {
+            entries.push(LayoutEntry::texture(LIGHTMAP_BINDING, LIGHTMAP_BINDING + 1));
+            Some(gpu.bind_layout(desc.module, entries.as_slice()))
+        } else {
+            None
+        };
+        let kind = Kind {
+            module: String::from(desc.module),
+            root,
+            params_size: desc.params_size,
+            textures: desc.textures,
+            slots: desc.slots,
+            layout,
+            baked_layout,
+            displace: desc.displace,
+            lit: desc.lit,
+            fog: desc.fog,
+            light: desc.light,
+            layered: desc.layered,
+            skinned: desc.skinned,
+            crowds: desc.crowds,
+            storage: desc.storage,
+            depth_behind: desc.depth_behind,
+            bindless: false,
+            features,
+            shaders: Map::new(),
+        };
+        let index = self.kinds.len();
+        let mut wanted: Vec<Wanted> = Vec::new();
+        for bits in kind.always(self.stored.is_some()).iter() {
+            wanted.push(Wanted { kind: index, bits: *bits | self.tier_bits });
+        }
+        self.kinds.push(kind);
+        let before = self.shaders.len();
+        let (_, mut failed) = self.compile(gpu, library, wanted.as_slice());
+        if failed.len() > 0 {
+            // a kind that does not compile is no kind
+            self.kinds.pop();
+            self.shaders.truncate(before);
+            return Err(Error::Shader(failed.remove(0)));
+        }
+        Ok(KindId { index })
+    }
+
+    /// Recompiles every custom material kind whose WGSL module lives in `library` (for
+    /// hot-reloading after [Library::changed] returns true). Returns how many shader
+    /// variants were rebuilt. On any compile error every existing shader and pipeline stays
+    /// active so the game keeps rendering cleanly.
+    pub fn reload(&mut self, gpu: &Gpu, library: &mut Library) -> Result<usize, Error> {
+        if !library.has("scene") {
+            library.add("scene", SCENE_WGSL);
+        }
+        if !library.has("render") {
+            library.add("render", RENDER_WGSL);
+        }
+        let mut plan: Vec<(usize, u32, usize)> = Vec::new();
+        let mut composed: Vec<shader::Composed> = Vec::new();
+        for k in 0..self.kinds.len() {
+            let module = self.kinds[k].module.as_str();
+            if module == "unlit" || module == "pbr" || module == "layered" || !library.has(module) {
+                continue;
+            }
+            let root = self.kinds[k].root.clone();
+            library.add(root.as_str(), format("#import render\n#import {}\n", module).as_str());
+            for (bits, slot) in self.kinds[k].shaders.iter() {
+                if *slot < 0 {
+                    continue;
+                }
+                let defines = self.kinds[k].defines(Variant { bits: *bits });
+                match library.compose(root.as_str(), defines.as_slice()) {
+                    Ok(c) => {
+                        plan.push((k, *bits, *slot as usize));
+                        composed.push(c);
+                    }
+                    Err(error) => return Err(Error::Shader(error)),
+                }
+            }
+        }
+        if plan.is_empty() {
+            return Ok(0);
+        }
+        let mut sources: Vec<(str, str)> = Vec::with_capacity(composed.len());
+        for i in 0..composed.len() {
+            sources.push((self.kinds[plan[i].0].module.as_str(), composed[i].source()));
+        }
+        let built = gpu.shaders(sources.as_slice());
+        for i in 0..built.len() {
+            match &built[i] {
+                Ok(_) => {}
+                Err(error) => return Err(Error::Shader(shader::Error::Compile(composed[i].explain(error.message())))),
+            }
+        }
+        let count = built.len();
+        let mut i = 0;
+        for result in built.into_iter() {
+            if let Ok(shader) = result {
+                self.shaders[plan[i].2] = shader;
+            }
+            i += 1;
+        }
+        self.pipelines.clear();
+        self.pipeline_places.clear();
+        self.bindless_places.clear();
+        Ok(count)
+    }
+
+    /// The bit of the feature `name` of a kind, for [MaterialDesc::with_features]; 0 when
+    /// the kind has no feature of that name.
+    pub fn feature(&self, kind: KindId, name: str) -> u32 {
+        let features = &self.kinds[kind.index].features;
+        for index in 0..features.len() {
+            if features[index].as_str() == name {
+                return 1u32 << index as u32;
+            }
+        }
+        0
+    }
+
+    /// The defines one of a kind's variants is composed with, always in the same order:
+    /// what the kind is (`DISPLACE`, `LIT`, `FOG`), the variant's switches
+    /// ([Variant::defines]), and the kind's features that are on. With
+    /// [Library::compose] and the module `render with NAME` they give the WGSL of any of a
+    /// kind's shaders ahead of time.
+    pub fn defines(&self, kind: KindId, variant: Variant) -> Vec<String> {
+        let mut defines: Vec<String> = Vec::new();
+        for name in self.kinds[kind.index].defines(variant).iter() {
+            defines.push(String::from(*name));
+        }
+        defines
+    }
+
+    /// A variant as this renderer draws it: with the switches its tier adds to every
+    /// shader. On [Tier::High] that is [Variant::STORAGE_INSTANCES], instances and bones
+    /// read from storage buffers; on the Baseline tier nothing.
+    pub fn drawn_as(&self, variant: Variant) -> Variant {
+        variant.with(self.tier_bits)
+    }
+
+    /// Whether the shader of one of a kind's variants is compiled, as this renderer draws
+    /// it ([Renderer::drawn_as]).
+    pub fn has_variant(&self, kind: KindId, variant: Variant) -> bool {
+        match self.kinds[kind.index].shaders.get(&(variant.bits | self.tier_bits)) {
+            Some(place) => *place >= 0,
+            None => false,
+        }
+    }
+
+    /// Says that `material` is going to be drawn, so that [Renderer::prepare] compiles the
+    /// shaders its features and its baked light take before a frame needs them. A
+    /// material without either takes none: those are compiled with its kind.
+    pub fn want(&mut self, material: &Material) {
+        if material.features == 0 && !material.lightmapped {
+            return;
+        }
+        let features = (material.features << Variant::FEATURE_SHIFT) | self.tier_bits;
+        let mut each: Vec<u32> = Vec::new();
+        // baked light is read where colours are drawn, and nowhere else
+        each.push(queue_bits(material.queue) | features | (if material.lightmapped { Variant::LIGHTMAP } else { 0 }));
+        if material.features != 0 {
+            if material.casts_shadows() {
+                each.push(shadow_bits(material.queue) | features);
+            }
+            if self.stored.is_some() && !material.queue.is_blended() && material.fills_prepass() {
+                each.push(prepass_bits(material.queue) | features);
+            }
+        }
+        if self.kinds[material.kind].skinned {
+            for index in 0..each.len() {
+                each.push(each[index] | Variant::SKINNED);
+            }
+        }
+        for bits in each.iter() {
+            self.want_variant(material.kind, *bits);
+        }
+    }
+
+    fn want_variant(&mut self, kind: usize, bits: u32) {
+        if self.kinds[kind].shaders.contains_key(&bits) {
+            return;
+        }
+        for wanted in self.wanted.iter() {
+            if wanted.kind == kind && wanted.bits == bits {
+                return;
+            }
+        }
+        self.wanted.push(Wanted { kind, bits });
+    }
+
+    /// How many shaders [Renderer::prepare] would compile now: those [Renderer::want] was
+    /// told of, and those a frame needed and did not find.
+    pub fn pending(&self) -> usize {
+        self.wanted.len()
+    }
+
+    /// Compiles the shaders that materials with features need and that are not compiled
+    /// yet: those [Renderer::want] was told of, and those a frame needed, did not find and
+    /// drew without the features instead. It waits for the GPU's word on them, once for
+    /// each kind, so it belongs between frames: after the materials are made, and again
+    /// whenever [Renderer::pending] is not zero (calling it with nothing to do costs
+    /// nothing). In a browser a wait in the middle of a frame loses the frame.
+    ///
+    /// Gives how many it compiled. The error is the first shader that does not compile;
+    /// the others are among [Renderer::take_errors], and their materials keep being drawn
+    /// without the features.
+    pub fn prepare(&mut self, gpu: &Gpu, library: &Library) -> Result<usize, Error> {
+        if self.wanted.len() == 0 {
+            return Ok(0);
+        }
+        let wanted = replace(&mut self.wanted, Vec::new());
+        let (compiled, mut failed) = self.compile(gpu, library, wanted.as_slice());
+        if failed.len() == 0 {
+            return Ok(compiled);
+        }
+        let first = failed.remove(0);
+        for error in failed.iter() {
+            self.errors.push(String::from(error.message()));
+        }
+        Err(Error::Shader(first))
+    }
+
+    // compiles variants of kinds, with one wait a kind for the GPU's word on all of its:
+    // how many compiled, and what was wrong with the others
+    fn compile(&mut self, gpu: &Gpu, library: &Library, wanted: [Wanted]) -> (usize, Vec<shader::Error>) {
+        let mut compiled = 0;
+        let mut failed: Vec<shader::Error> = Vec::new();
+        for index in 0..self.kinds.len() {
+            let mut all: Vec<u32> = Vec::new();
+            for one in wanted.iter() {
+                if one.kind == index && !self.kinds[index].shaders.contains_key(&one.bits) && !all.contains(&one.bits) {
+                    all.push(one.bits);
+                }
+            }
+            if all.len() == 0 {
+                continue;
+            }
+            let timer = LoadTimer::start();
+            let built = {
+                let kind = &self.kinds[index];
+                let mut sets: Vec<Vec<str>> = Vec::with_capacity(all.len());
+                for bits in all.iter() {
+                    sets.push(kind.defines(Variant::of(*bits)));
+                }
+                library.build_all(gpu, kind.root.as_str(), sets.as_slice())
+            };
+            let mut at = 0;
+            for one in built.into_iter() {
+                let place = match one {
+                    Ok(shader) => {
+                        self.shaders.push(shader);
+                        compiled += 1;
+                        self.shaders.len() as i64 - 1
+                    }
+                    Err(error) => {
+                        failed.push(error);
+                        -1
+                    }
+                };
+                self.kinds[index].shaders.insert(all[at], place);
+                at += 1;
+            }
+            timer.done("kind", format("{} x{}", self.kinds[index].root, all.len()).as_str());
+        }
+        (compiled, failed)
+    }
+
+    /// The built-in kind `unlit`: see [UNLIT_WGSL].
+    pub fn unlit(&self) -> KindId {
+        KindId { index: self.unlit }
+    }
+
+    /// The built-in kind `pbr`, lit: see [PBR_WGSL] and [Pbr].
+    pub fn pbr(&self) -> KindId {
+        KindId { index: self.pbr }
+    }
+
+    /// Whether materials of `kind` read the light baked for them
+    /// ([MaterialDesc::with_lightmap]): kinds that are lit, unless their textures and the
+    /// scene's leave no room for one more, as `layered`'s six do on the High tier.
+    pub fn takes_lightmap(&self, kind: KindId) -> bool {
+        kind.index < self.kinds.len() && self.kinds[kind.index].baked_layout.is_some()
+    }
+
+    /// The built-in kind `layered`, lit with layers: see [LAYERED_WGSL] and [Layered]. A
+    /// renderer has it once [Renderer::add_layered] has made it; until then `None`, and
+    /// models are drawn with `pbr` without their layers.
+    pub fn layered(&self) -> Option<KindId> {
+        if self.layered < 0 { None } else { Some(KindId { index: self.layered as usize }) }
+    }
+
+    /// Makes the built-in kind `layered`, whose module `library` gets, and gives it; made
+    /// once, so that a renderer that draws no clear coats, sheen or brushed metal compiles
+    /// none of its shaders.
+    pub fn add_layered(&mut self, gpu: &Gpu, library: &mut shader::Library) -> Result<KindId, Error> {
+        if let Some(kind) = self.layered() {
+            return Ok(kind);
+        }
+        if !library.has("layered") {
+            library.add("layered", LAYERED_WGSL);
+        }
+        let kind = self.kind(gpu, library, &KindDesc::new("layered").with(LAYERED_SIZE, 6).lit().layered().skinned())?;
+        self.layered = kind.index as i64;
+        Ok(kind)
+    }
+
+    // the group of a material of `desc` whose parameters are in `params`, and whether it
+    // reads baked light
+    fn material_group(&self, gpu: &Gpu, desc: &MaterialDesc, params: &Option<Buffer>) -> (Option<BindGroup>, bool) {
+        let kind = &self.kinds[desc.kind.index];
+        let mut binds: Vec<Bind> = Vec::new();
+        match params {
+            Some(buffer) => binds.push(Bind::uniform(0, buffer)),
+            None => {}
+        }
+        for slot in 0..kind.textures {
+            let read = kind.slot(slot);
+            let mut pair = (self.blank(read), &self.sampler);
+            if (slot as usize) < desc.textures.len() {
+                match &desc.textures[slot as usize] {
+                    Some(given) => pair = (&given.0, &given.1),
+                    None => {}
+                }
+            }
+            binds.push(if read.is_sampled() { Bind::texture(1 + slot * 2, pair.0, 2 + slot * 2, pair.1) } else { Bind::view(1 + slot * 2, pair.0) });
+        }
+        // a kind that reads storage reads zeros where the material gives none
+        let no_storage = if kind.storage && desc.storage.is_none() { Some(gpu.buffer_of(&BufferDesc::storage("no storage", 256))) } else { None };
+        if kind.storage {
+            match (&desc.storage, &no_storage) {
+                (Some(buffer), _) => binds.push(Bind::storage(STORAGE_BINDING, buffer)),
+                (None, Some(buffer)) => binds.push(Bind::storage(STORAGE_BINDING, buffer)),
+                (None, None) => {}
+            }
+        }
+        // baked light is one more texture of the group, for a kind that is lit and has room
+        // for it
+        let mut lightmapped = false;
+        match &desc.lightmap {
+            Some(pair) => {
+                if kind.baked_layout.is_some() {
+                    binds.push(Bind::texture(LIGHTMAP_BINDING, &pair.0, LIGHTMAP_BINDING + 1, &pair.1));
+                    lightmapped = true;
+                }
+            }
+            None => {}
+        }
+        let layout = if lightmapped { &kind.baked_layout } else { &kind.layout };
+        let group = match layout {
+            Some(layout) => Some(gpu.bind_group(kind.module.as_str(), layout, binds.as_slice())),
+            None => None,
+        };
+        (group, lightmapped)
+    }
+
+    // the texture a slot read as `read` has where a material gives none: white, or zeros
+    // for whole numbers, of its shape
+    fn blank(&self, read: Slot) -> &TextureView {
+        let code = blank_code(read);
+        if code == 0 {
+            return self.white.view();
+        }
+        for pair in self.blanks.iter() {
+            if pair.0 == code {
+                return pair.1.view();
+            }
+        }
+        // made by `make_blank` when the kind was made
+        self.white.view()
+    }
+
+    // makes the texture `blank` gives for `read`, unless there is one
+    fn make_blank(&mut self, gpu: &Gpu, read: Slot) {
+        let code = blank_code(read);
+        if code == 0 {
+            return;
+        }
+        for pair in self.blanks.iter() {
+            if pair.0 == code {
+                return;
+            }
+        }
+        let uint = match read.sample {
+            Sample::Uint => true,
+            _ => false,
+        };
+        let layers = match read.kind {
+            TextureKind::Cube => 6,
+            TextureKind::CubeArray => 6,
+            _ => 1,
+        };
+        let format = if uint { Format::R32Uint } else { Format::Rgba8 };
+        let texture = gpu.texture(&TextureDesc { label: "blank", kind: read.kind, layers, ..TextureDesc::new(1, 1, format) });
+        let texel = if uint { [0u8, 0, 0, 0] } else { [255u8, 255, 255, 255] };
+        for layer in 0..layers {
+            gpu.write_texture(&texture, layer, 0, texel.as_slice());
+        }
+        self.blanks.push((code, texture));
+    }
+
+    /// Makes a material.
+    pub fn material(&self, gpu: &Gpu, desc: &MaterialDesc) -> Material {
+        let kind = &self.kinds[desc.kind.index];
+        let params = if kind.params_size > 0 {
+            let size = ((kind.params_size + 15) / 16 * 16) as usize;
+            let mut bytes: Vec<u8> = Vec::with_capacity(size);
+            for i in 0..size {
+                bytes.push(if i < desc.params.len() { desc.params[i] } else { 0 });
+            }
+            Some(gpu.buffer_with(kind.module.as_str(), BufferKind::Uniform, bytes.as_slice()))
+        } else {
+            None
+        };
+        let (group, lightmapped) = self.material_group(gpu, desc, &params);
+        let mut textures: Vec<(TextureView, Sampler)> = Vec::new();
+        for slot in 0..kind.textures as usize {
+            let given = if slot < desc.textures.len() { desc.textures[slot].clone() } else { None };
+            textures.push(match given {
+                Some(pair) => pair,
+                None => (self.blank(kind.slot(slot as u32)).clone(), self.sampler.clone()),
+            });
+        }
+        let depth_write = match desc.depth_write {
+            Some(write) => write,
+            None => !desc.queue.is_blended(),
+        };
+        // a feature the kind does not have is none
+        let features = desc.features & ((1u32 << kind.features.len() as u32) - 1);
+        Material { id: next_material_id(), kind: desc.kind.index, queue: desc.queue, cull: desc.cull, depth_write, depth_test: desc.depth_test, depth_compare: desc.depth_compare, stencil: desc.stencil, stencil_reference: desc.stencil_reference, order: desc.order, shadows: desc.shadows, features, lightmapped, refracts: desc.refraction, reads_depth: kind.depth_behind, params, group, textures }
+    }
+
+    /// Creates a PBR material from uniform parameters.
+    pub fn pbr_material(&self, gpu: &Gpu, pbr: &Pbr) -> Material {
+        self.material(gpu, &MaterialDesc::new(self.pbr()).with_params(gpu::bytes_of(pbr.params().as_slice())))
+    }
+
+    /// Creates a PBR material with an albedo texture in slot 0.
+    pub fn pbr_textured(&self, gpu: &Gpu, pbr: &Pbr, albedo: &TextureView, sampler: &Sampler) -> Material {
+        let desc = MaterialDesc::new(self.pbr()).with_params(gpu::bytes_of(pbr.params().as_slice())).with_texture(0, albedo, sampler);
+        self.material(gpu, &desc)
+    }
+
+    /// Creates an unlit material from an sRGB color.
+    pub fn unlit_material(&self, gpu: &Gpu, color: Color) -> Material {
+        let rgb = color.linear();
+        let rgba = Vec4::new(rgb.x, rgb.y, rgb.z, color.alpha());
+        self.material(gpu, &MaterialDesc::new(self.unlit()).with_params(gpu::bytes_of(unlit_params(rgba).as_slice())))
+    }
+
+    /// Draws the materials of the built-in kinds `pbr` and `unlit` bindless, or as before:
+    /// their values and textures in one table bound once a pass, each instance finding its
+    /// material there by a number of its own, so that the GPU changes no group between
+    /// them. The picture is the same. Says whether they are: only on the Ultra tier, where
+    /// the device has binding arrays of [BINDLESS_TEXTURES] textures. A material with baked
+    /// light or streamed textures, or that does not fit the table, is drawn as before.
+    /// Off at first, unless the environment variable `EBEGINE_BINDLESS=1`.
+    /// Their shaders that read the table are compiled by the next [Renderer::prepare]; until
+    /// then materials are drawn as before.
+    pub fn set_bindless(&mut self, gpu: &Gpu, on: bool) -> bool {
+        let now = self.bindless.set_on(gpu, on && self.stored.is_some());
+        if now {
+            for kind in 0..self.kinds.len() {
+                if self.kinds[kind].bindless {
+                    for bits in self.kinds[kind].always(true).iter() {
+                        self.want_variant(kind, *bits | Variant::BINDLESS | self.tier_bits);
+                    }
+                }
+            }
+        }
+        now
+    }
+
+    /// Whether materials are drawn bindless ([Renderer::set_bindless]).
+    pub fn bindless(&self) -> bool {
+        self.bindless.on
+    }
+
+    /// How many materials are in the table of those drawn bindless.
+    pub fn bindless_materials(&self) -> usize {
+        self.bindless.values.len()
+    }
+
+    /// Draws each instance of [MeshLods] at the simplest level whose error covers at most
+    /// `pixels` pixels of its view: 1 at first. More is faster and shows more.
+    pub fn set_lod_error(&mut self, pixels: f32) {
+        self.lod_error = pixels.max(0.0);
+    }
+
+    /// How many pixels the error of a level of detail may cover ([Renderer::set_lod_error]).
+    pub fn lod_error(&self) -> f32 {
+        self.lod_error
+    }
+
+    /// Fades a level of detail into the next instead of changing at once, through a
+    /// pattern of the screen's pixels: over the last `fade` of the way (0.5: while the next
+    /// level's error is down from one and a half times [Renderer::set_lod_error] to it). 0,
+    /// as at first, for not at all. Says whether levels fade: only where instances are
+    /// stored ([Tier::High]). The shaders that fade are compiled by the next
+    /// [Renderer::prepare]; until then levels change at once.
+    pub fn set_lod_fade(&mut self, fade: f32) -> bool {
+        self.lod_fade = fade.max(0.0);
+        if self.lod_fade <= 0.0 || self.stored.is_none() {
+            return false;
+        }
+        for kind in 0..self.kinds.len() {
+            for bits in self.kinds[kind].always(true).iter() {
+                if *bits & (Variant::DEPTH | Variant::BLENDED) == 0 {
+                    self.want_variant(kind, *bits | Variant::DITHERED | self.tier_bits);
+                }
+            }
+        }
+        true
+    }
+
+    /// How far before a change of level a level of detail fades ([Renderer::set_lod_fade]).
+    pub fn lod_fade(&self) -> f32 {
+        self.lod_fade
+    }
+
+    // the pipeline as `pipeline_place` makes it without fading: where the shader that fades
+    // is not compiled
+    fn place_undithered(&mut self, gpu: &Gpu, target_key: u64, target: Target, material: &Material, skinned: bool, features: u32) -> i64 {
+        let dither = self.dither_now;
+        self.dither_now = 0;
+        let place = self.pipeline_place(gpu, target_key, target, material, false, skinned, features);
+        self.dither_now = dither;
+        place
+    }
+
+    // the layout of the table of materials: what group 2 of a pipeline that reads it is
+    fn bindless_layout(&self) -> &Option<BindLayout> {
+        &self.bindless.layout
+    }
+
+    // the pipeline as `pipeline_place` makes it with the material's own group: where the
+    // shader that reads the table is not compiled
+    fn place_with_own_group(&mut self, gpu: &Gpu, target_key: u64, target: Target, material: &Material, shadow: bool, skinned: bool, features: u32) -> i64 {
+        self.bindless_now = false;
+        let place = self.pipeline_place(gpu, target_key, target, material, shadow, skinned, features);
+        self.bindless_now = true;
+        place
+    }
+
+    // the room of each item's material of `list` in the table of materials, given one
+    // where it can be drawn from there; empty where nothing is drawn bindless
+    fn table_rooms(&mut self, gpu: &Gpu, list: &DrawList) -> Vec<u32> {
+        let mut rooms: Vec<u32> = Vec::new();
+        if !self.bindless.on {
+            return rooms;
+        }
+        for item in list.items.iter() {
+            let material = &list.materials[item.material];
+            let can = self.kinds[material.kind].bindless && !material.lightmapped && self.streamed_group(material.id).is_none();
+            let room = if can { self.bindless.room_for(gpu, material.id, &material.params, material.textures.as_slice()) } else { None };
+            rooms.push(match room {
+                Some(room) => room,
+                None => 0,
+            });
+        }
+        self.bindless.flush(gpu);
+        rooms
+    }
+
+    /// Starts a frame, `time` seconds into the game: what materials read as
+    /// `view.position.w`. Before the frame's first [Renderer::draw].
+    pub fn begin(&mut self, gpu: &Gpu, time: f32) {
+        self.time = time;
+        self.frame += 1;
+        self.lit = 0;
+        self.view_slot = 0;
+        self.last_view = None;
+        self.more = ViewMore::plain();
+        // where the views were this frame is where they were a frame ago from here on
+        swap(&mut self.seen_before, &mut self.seen_now);
+        self.seen_now.clear();
+        swap(&mut self.shift_before, &mut self.shift_now);
+        self.shift_now.clear();
+        self.stats = Stats { draws: 0, instances: 0, triangles: 0, culled: 0, views: 0, gpu_tested: 0 };
+        // the streamed textures as the frame before drew them
+        self.update_streams(gpu);
+        // the values of every material drawn bindless, copied again before the first draw
+        self.bindless.begin();
+        // a frame that outgrew its buffer of instances gets one of the size of them all
+        if self.instances.len() > 1 {
+            let mut size = 0u64;
+            for buffer in self.instances.iter() {
+                size += buffer.size();
+            }
+            self.instances.clear();
+            self.instances.push(gpu.buffer("instances", BufferKind::Vertex, size));
+        }
+        self.instances_used = 0;
+        if self.skins.len() > 1 {
+            let mut size = 0u64;
+            for room in self.skins.iter() {
+                size += room.buffer.size();
+            }
+            self.skins.clear();
+            self.skins.push(skin_room(gpu, &self.skin_layout, size));
+        }
+        self.skins_used = 0;
+        self.skin_places.clear();
+        match &mut self.stored {
+            Some(stored) => stored.begin(gpu),
+            None => {}
+        }
+        match &mut self.culler {
+            Some(culler) => culler.begin(),
+            None => {}
+        }
+    }
+
+    /// Sets the light of the scene as seen from `view`: the view the sun's shadows are
+    /// fitted to. It lights what is drawn from here to the next call or the end of the
+    /// frame, so a frame of several views (a screen split between players) sets the
+    /// light, draws the shadows and draws the scene once for each. After
+    /// [Renderer::begin] and before [Renderer::draw_shadows].
+    pub fn set_lighting(&mut self, gpu: &Gpu, lighting: &Lighting, view: &View) {
+        self.light_scene(gpu, lighting, view, ViewReads::none());
+    }
+
+    // as `set_lighting`, for a view whose shaders read `reads` of it by the time it is
+    // drawn: without its depth, nothing looks through what the view saw
+    fn light_scene(&mut self, gpu: &Gpu, lighting: &Lighting, view: &View, reads: ViewReads) {
+        let shadows = if reads.seen.is_some() { lighting.shadows } else { Shadows { contact: 0.0, ..lighting.shadows } };
+        let found = [if reads.around.is_some() { 1.0f32 } else { 0.0 }, if reads.mirrored { 1.0 } else { 0.0 }, if reads.bounced { reads.strength.max(0.0) } else { 0.0 }, self.probe_count()];
+        let cascades = match lighting.sun {
+            Some(sun) => if sun.shadows { fit_cascades(view, sun.direction, &shadows) } else { Vec::new() },
+            None => Vec::new(),
+        };
+        // where lights are sorted into clusters, the lamps' shadows are squares of one
+        // atlas, and any number of them cast
+        let lamps = if self.clustered { Some(lamps_of(lighting)) } else { None };
+        if self.clustered && lighting.areas.len() > 0 {
+            self.need_area_tables(gpu);
+        }
+        let none: Vec<usize> = Vec::new();
+        let shadowed = if self.clustered { none } else { lighting.shadowed_points() };
+        // the maps are made when something first casts shadows, and again when their size
+        // changes
+        let mut regroup = false;
+        match &lamps {
+            Some(lamps) => {
+                let side = shadows.atlas_size.max(64);
+                if lamps.views.len() > 0 && self.atlas.width() != side {
+                    self.atlas = shadow_map(gpu, "shadow atlas", TextureKind::D2, side, 1);
+                    regroup = true;
+                }
+            }
+            None => {}
+        }
+        if cascades.len() > 0 {
+            let size = shadows.size.max(16);
+            if self.sun_map.width() != size || self.sun_map.layers() != cascades.len() as u32 {
+                self.sun_map = shadow_map(gpu, "sun shadows", TextureKind::Array, size, cascades.len() as u32);
+                self.sun_layers = layers_of(&self.sun_map);
+                regroup = true;
+            }
+        }
+        let point_size = shadows.point_size.max(16);
+        for slot in 0..shadowed.len() {
+            if self.point_maps[slot].width() != point_size {
+                self.point_maps[slot] = shadow_map(gpu, "point shadows", TextureKind::Cube, point_size, 6);
+                for face in 0..6 {
+                    self.point_faces[slot * 6 + face] = self.point_maps[slot].layer_view(face as u32, 0);
+                }
+                regroup = true;
+            }
+        }
+        if regroup {
+            self.regroup(gpu);
+        }
+        self.shadow_views.clear();
+        self.shadow_targets.clear();
+        for slice in 0..cascades.len() {
+            self.shadow_views.push(cascades[slice].view);
+            self.shadow_targets.push(ShadowTarget::Sun(slice));
+        }
+        for slot in 0..shadowed.len() {
+            let light = lighting.points[shadowed[slot]];
+            for face in 0..6 {
+                self.shadow_views.push(cube_face_view(light.position, face as u32, POINT_SHADOW_NEAR, light.range.max(POINT_SHADOW_NEAR * 2.0), point_size));
+                self.shadow_targets.push(ShadowTarget::Point(slot * 6 + face));
+            }
+        }
+        let (levels, sh, soft, disc) = match &self.environment {
+            Some(environment) => (environment.levels(), environment.sh(), environment.soft_level(), environment.has_sun_disc()),
+            None => (0, [Vec3::ZERO; 9], None, false),
+        };
+        let mut numbers = scene_numbers(lighting, cascades.as_slice(), levels, sh, self.environment_as_sky);
+        if disc && self.environment_as_sky {
+            // `sky_ground.w`: the environment is the sky, and the sun's disc is drawn over it
+            numbers[15] = 2.0;
+        }
+        match soft {
+            Some(level) => gather_from_level(&mut numbers, level),
+            None => {}
+        }
+        // each light of a frame has numbers of its own: all of them are written before
+        // the first pass of the frame is drawn
+        if self.lit == self.scenes.len() {
+            let buffer = gpu.buffer("scene", BufferKind::Uniform, self.scenes[0].buffer.size());
+            let room = self.scene_room(gpu, buffer, lamp_buffers(gpu, self.clustered), ViewReads::none());
+            self.scenes.push(room);
+        }
+        if self.clustered {
+            // the scene's group again where it has other textures of its view to read
+            // than those of the light set in its place a frame ago; the group it had is
+            // kept for the turn after
+            let ids = reads.ids();
+            if !same_reads(self.scenes[self.lit].reads.ids(), ids) {
+                let mut room = self.scenes.remove(self.lit);
+                let mut kept = room.spare.len();
+                for place in 0..room.spare.len() {
+                    if same_reads(room.spare[place].ids, ids) {
+                        kept = place;
+                    }
+                }
+                let group = if kept < room.spare.len() {
+                    let SpareGroup { group, .. } = room.spare.remove(kept);
+                    group
+                } else {
+                    self.room_group(gpu, &room.buffer, room.more.as_slice(), &reads)
+                };
+                let had = replace(&mut room.group, group);
+                if room.spare.len() >= 3 {
+                    let _ = room.spare.remove(0);
+                }
+                room.spare.push(SpareGroup { ids: room.reads.ids(), group: had });
+                room.reads = reads;
+                self.scenes.insert(self.lit, room);
+            }
+        }
+        match &lamps {
+            Some(lamps) => {
+                for view in lamps.views.iter() {
+                    self.shadow_views.push(*view);
+                    self.shadow_targets.push(ShadowTarget::Atlas);
+                }
+                // which lamps reach which part of what the view sees
+                let clusters = build_clusters(view, lamps.reaches.as_slice());
+                numbers.append(&mut cluster_numbers(view, &clusters, &shadows));
+                numbers.extend_from_slice(found.as_slice());
+                let room = &self.scenes[self.lit];
+                if lamps.lights.len() > 0 {
+                    gpu.write_buffer(&room.more[0], 0, gpu::bytes_of(lamps.lights.as_slice()));
+                }
+                if lamps.faces.len() > 0 {
+                    gpu.write_buffer(&room.more[1], 0, gpu::bytes_of(lamps.faces.as_slice()));
+                }
+                gpu.write_buffer(&room.more[2], 0, gpu::bytes_of(clusters.words.as_slice()));
+                self.lamps = LampStats { lights: lamps.reaches.len() as u32, unshadowed: lamps.unshadowed, dropped: clusters.dropped };
+            }
+            None => {
+                gpu.write_buffer(&self.scenes[self.lit].more[0], 0, gpu::bytes_of(spots_numbers(lighting).as_slice()));
+                let points = if lighting.points.len() < MAX_POINT_LIGHTS { lighting.points.len() } else { MAX_POINT_LIGHTS };
+                let areas = if lighting.areas.len() < MAX_POINT_LIGHTS - points { lighting.areas.len() } else { MAX_POINT_LIGHTS - points };
+                let spots = if lighting.spots.len() < MAX_SPOT_LIGHTS { lighting.spots.len() } else { MAX_SPOT_LIGHTS };
+                let mut unshadowed = 0u32;
+                for place in 0..points {
+                    if lighting.points[place].shadows {
+                        unshadowed += 1;
+                    }
+                }
+                for place in 0..spots {
+                    if lighting.spots[place].shadows {
+                        unshadowed += 1;
+                    }
+                }
+                self.lamps = LampStats { lights: (points + areas + spots) as u32, unshadowed: unshadowed - shadowed.len() as u32, dropped: 0 };
+            }
+        }
+        gpu.write_buffer(&self.scenes[self.lit].buffer, 0, gpu::bytes_of(numbers.as_slice()));
+        self.lit += 1;
+    }
+
+    /// What the lamps of the light set last came to: how many light the scene, and how
+    /// many were left short.
+    pub fn lamp_stats(&self) -> LampStats {
+        self.lamps
+    }
+
+    /// Sets the image of everything around that lights the scene and is mirrored in it,
+    /// or takes it away; with `as_sky` it is also what [Renderer::draw_sky] draws. It
+    /// counts from the next [Renderer::set_lighting], whose `environment` says how bright
+    /// it is.
+    pub fn set_environment(&mut self, gpu: &Gpu, environment: Option<Environment>, as_sky: bool) {
+        if environment.is_some() {
+            self.need_brdf(gpu);
+        }
+        self.environment_as_sky = as_sky && environment.is_some();
+        self.environment = environment;
+        self.regroup(gpu);
+    }
+
+    // the scenes' bind groups again, after one of their textures was replaced
+    fn regroup(&mut self, gpu: &Gpu) {
+        let mut rooms: Vec<SceneRoom> = Vec::new();
+        while let Some(SceneRoom { buffer, more, reads, .. }) = self.scenes.pop() {
+            rooms.push(self.scene_room(gpu, buffer, more, reads));
+        }
+        while let Some(room) = rooms.pop() {
+            self.scenes.push(room);
+        }
+    }
+
+    // the two bind groups of a scene whose numbers are in `buffer`, with the textures of now
+    fn scene_room(&self, gpu: &Gpu, buffer: Buffer, more: Vec<Buffer>, reads: ViewReads) -> SceneRoom {
+        let group = self.room_group(gpu, &buffer, more.as_slice(), &reads);
+        let depth_group = gpu.bind_group("scene for shadows", &self.scene_depth_layout, [Bind::uniform(0, &buffer)].as_slice());
+        SceneRoom { buffer, more, reads, group, depth_group, spare: Vec::new() }
+    }
+
+    // the group of a scene whose numbers are in `buffer`, which reads `reads` of its view,
+    // with the textures of now
+    fn room_group(&self, gpu: &Gpu, buffer: &Buffer, more: [Buffer], reads: &ViewReads) -> BindGroup {
+        let environment = match &self.environment {
+            Some(environment) => environment.texture().view(),
+            None => self.no_environment.view(),
+        };
+        let table = match (&self.tables, &self.brdf) {
+            (Some(tables), _) => tables.view(),
+            (None, Some(table)) => table.view(),
+            (None, None) => self.white.view(),
+        };
+        let depth = match &reads.seen {
+            Some(texture) => texture.view(),
+            None => self.no_depth.view(),
+        };
+        let open = match &reads.around {
+            Some(texture) => texture.view(),
+            None => self.white.view(),
+        };
+        let found = match (&self.no_pictures, &self.no_mist) {
+            (Some(no_pictures), Some(no_mist)) => Some((
+                match &reads.pictures {
+                    Some(texture) => texture.view(),
+                    None => no_pictures.view(),
+                },
+                match &reads.mist {
+                    Some(texture) => texture.view(),
+                    None => no_mist.view(),
+                },
+            )),
+            _ => None,
+        };
+        let probes = match (&self.probes, &self.no_probes, &self.no_probe_values) {
+            (Some(set), _, _) => Some((set.maps.view(), &set.values)),
+            (None, Some(maps), Some(values)) => Some((maps.view(), values)),
+            _ => None,
+        };
+        let volumes = match (&self.irradiance, &self.no_volumes, &self.no_volume_values) {
+            (Some(set), _, _) => Some((set.light.view(), &set.values)),
+            (None, Some(light), Some(values)) => Some((light.view(), values)),
+            _ => None,
+        };
+        match (probes, volumes, found) {
+            (Some((maps, values)), Some((light, boxes)), Some((pictures, mist))) => clustered_group_of(gpu, &self.scene_layout, buffer, more, &self.sun_map, &self.atlas, environment, table, depth, open, pictures, mist, maps, values, light, boxes, &self.shadow_sampler, &self.sampler),
+            _ => scene_group_of(gpu, &self.scene_layout, buffer, more, &self.sun_map, self.point_maps.as_slice(), environment, table, &self.shadow_sampler, &self.sampler),
+        }
+    }
+
+    // how many probes the scene's shaders look through
+    fn probe_count(&self) -> f32 {
+        match &self.probes {
+            Some(set) => set.list.len() as f32,
+            None => 0.0,
+        }
+    }
+
+    // copies the depth target `depth` into the first level of `seen`, a texture of floats
+    // of its size, and makes each smaller level `seen` has of the one above it: in one
+    // pass of compute work called `name`
+    fn copy_depth(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, depth: &Texture, seen: &Texture) {
+        let copier = match &self.copier {
+            Some(copier) => copier,
+            None => return,
+        };
+        let (depth_id, seen_id) = (depth.view().id(), seen.view().id());
+        let mut place = self.seen_groups.len();
+        for at in 0..self.seen_groups.len() {
+            if self.seen_groups[at].depth == depth_id && self.seen_groups[at].seen == seen_id {
+                place = at;
+            }
+        }
+        if place == self.seen_groups.len() {
+            // the targets of views that are gone are not kept for ever
+            if self.seen_groups.len() >= 16 {
+                self.seen_groups.clear();
+                place = 0;
+            }
+            let mut groups: Vec<BindGroup> = Vec::new();
+            let first = seen.layer_view(0, 0);
+            groups.push(gpu.bind_group("seen depth", &copier.copy_layout, [Bind::view(0, depth.view()), Bind::view(1, &first)].as_slice()));
+            for level in 1..seen.mips() {
+                let (above, below) = (seen.layer_view(0, level - 1), seen.layer_view(0, level));
+                groups.push(gpu.bind_group("seen levels", &copier.levels_layout, [Bind::view(0, &above), Bind::view(1, &below)].as_slice()));
+            }
+            self.seen_groups.push(SeenGroup { depth: depth_id, seen: seen_id, groups });
+        }
+        let groups = &self.seen_groups[place].groups;
+        let mut pass = graph.compute_pass(encoder, name);
+        pass.pipeline(&copier.copy);
+        pass.bind(0, &groups[0]);
+        let (mut width, mut height) = (seen.width(), seen.height());
+        pass.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        if groups.len() > 1 {
+            pass.pipeline(&copier.levels);
+            for level in 1..groups.len() {
+                width = (width / 2).max(1);
+                height = (height / 2).max(1);
+                pass.bind(0, &groups[level]);
+                pass.dispatch((width + 7) / 8, (height + 7) / 8, 1);
+            }
+        }
+        pass.end();
+    }
+
+    // which of the frame's scenes is the one set last
+    fn scene_now(&self) -> usize {
+        if self.lit == 0 { 0 } else { self.lit - 1 }
+    }
+
+    /// How many shadow maps [Renderer::draw_shadows] draws this frame: the sun's slices,
+    /// six a point light that casts shadows, and one a spot that does.
+    pub fn shadow_views(&self) -> usize {
+        self.shadow_views.len()
+    }
+
+    /// Draws the frame's shadow maps: a pass each, of the solid things of `list` whose
+    /// materials cast shadows, as the lights set by [Renderer::set_lighting] see them.
+    /// Between passes, before the pass that shows the scene.
+    pub fn draw_shadows(&mut self, gpu: &Gpu, encoder: &Encoder, list: &DrawList) {
+        let no_colors: Vec<ColorAttachment> = Vec::new();
+        for place in 0..self.shadow_views.len() {
+            let view = self.shadow_views[place];
+            let mut pass = match self.shadow_targets[place] {
+                ShadowTarget::Sun(slice) => encoder.render_pass(&PassDesc::with_depth(no_colors.as_slice(), DepthAttachment::clear_and_store(&self.sun_layers[slice]))),
+                ShadowTarget::Point(face) => encoder.render_pass(&PassDesc::with_depth(no_colors.as_slice(), DepthAttachment::clear_and_store(&self.point_faces[face]))),
+                ShadowTarget::Atlas => continue,
+            };
+            self.draw_shadow(gpu, &pass, &view, list);
+            pass.end();
+        }
+        if self.atlas_views() > 0 {
+            let mut pass = encoder.render_pass(&PassDesc::with_depth(no_colors.as_slice(), DepthAttachment::clear_and_store(self.atlas.view())));
+            self.draw_atlas(gpu, &pass, list);
+            pass.end();
+        }
+    }
+
+    // how many of the frame's shadow maps are squares of the atlas
+    fn atlas_views(&self) -> usize {
+        let mut count = 0;
+        for target in self.shadow_targets.iter() {
+            match target {
+                ShadowTarget::Atlas => count += 1,
+                _ => {}
+            }
+        }
+        count
+    }
+
+    // every lamp's shadow maps, each into its square of the atlas, in the one pass
+    fn draw_atlas(&mut self, gpu: &Gpu, pass: &RenderPass, list: &DrawList) {
+        for place in 0..self.shadow_views.len() {
+            match self.shadow_targets[place] {
+                ShadowTarget::Atlas => {
+                    let view = self.shadow_views[place];
+                    let port = view.viewport;
+                    pass.scissor(port.x as u32, port.y as u32, port.width as u32, port.height as u32);
+                    self.draw_shadow(gpu, pass, &view, list);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// As [Renderer::draw_shadows], with each pass begun through `graph`: named
+    /// (`sun shadows 0`, `point shadows 0` and so on, a number a map; `shadow atlas` for
+    /// all the lamps' maps where they share one) and timed with the graph's other passes.
+    pub fn draw_shadows_in(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, list: &DrawList) {
+        let no_colors: Vec<ColorAttachment> = Vec::new();
+        for place in 0..self.shadow_views.len() {
+            let view = self.shadow_views[place];
+            let mut pass = match self.shadow_targets[place] {
+                ShadowTarget::Sun(slice) => {
+                    let name = numbered_name(&mut self.sun_pass_names, "sun shadows", slice);
+                    graph.pass(encoder, name, &PassDesc::with_depth(no_colors.as_slice(), DepthAttachment::clear_and_store(&self.sun_layers[slice])))
+                }
+                ShadowTarget::Point(face) => {
+                    let name = numbered_name(&mut self.point_pass_names, "point shadows", face);
+                    graph.pass(encoder, name, &PassDesc::with_depth(no_colors.as_slice(), DepthAttachment::clear_and_store(&self.point_faces[face])))
+                }
+                ShadowTarget::Atlas => continue,
+            };
+            self.draw_shadow(gpu, &pass, &view, list);
+            pass.end();
+        }
+        if self.atlas_views() > 0 && !self.atlas_kept {
+            let mut pass = graph.pass(encoder, "shadow atlas", &PassDesc::with_depth(no_colors.as_slice(), DepthAttachment::clear_and_store(self.atlas.view())));
+            self.draw_atlas(gpu, &pass, list);
+            pass.end();
+        }
+    }
+
+    // one shadow map: a light's view has nothing of the camera's beside its matrices
+    fn draw_shadow(&mut self, gpu: &Gpu, pass: &RenderPass, view: &View, list: &DrawList) {
+        let more = replace(&mut self.more, ViewMore::plain());
+        self.draw_some(gpu, pass, Target::new(Format::R8, Some(Format::Depth24)), view, list, true, false, true);
+        self.more = more;
+    }
+
+    /// Draws the sky behind what a pass has drawn so far: the colours of the lighting's
+    /// [Sky] with the sun's disc, or the environment when it was set as the sky. After the
+    /// solid things ([Renderer::draw_solid]), so that only the texels they left are
+    /// filled, and before the see-through ones.
+    pub fn draw_sky(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View) {
+        let slot = match self.view_slot_of(gpu, view) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let reversed = self.more.reversed;
+        let key = target.number() | (if reversed { 1u64 << 40 } else { 0 });
+        let known = match self.sky_places.get(&key) {
+            Some(place) => Some(*place),
+            None => None,
+        };
+        let place = match known {
+            Some(place) => place,
+            None => {
+                let depth = match target.depth {
+                    Some(format) => Some(DepthState { write: false, compare: if reversed { Compare::GreaterEqual } else { Compare::LessEqual }, ..DepthState::new(format) }),
+                    None => None,
+                };
+                let no_buffers: Vec<VertexLayout> = Vec::new();
+                let made = gpu.pipeline_now(&PipelineDesc {
+                    label: "sky",
+                    vertex_entry: "vs_sky",
+                    fragment_entry: "fs_sky",
+                    depth,
+                    cull: Cull::None,
+                    samples: target.samples,
+                    ..PipelineDesc::new(&self.sky_shader, [&self.view_layout, &self.scene_layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(target.format)].as_slice())
+                });
+                let place = match made {
+                    Ok(pipeline) => {
+                        self.pipelines.push(pipeline);
+                        self.pipelines.len() as i64 - 1
+                    }
+                    Err(error) => {
+                        self.errors.push(format("the pipeline of the sky: {}", error.message()));
+                        -1
+                    }
+                };
+                self.sky_places.insert(key, place);
+                place
+            }
+        };
+        if place < 0 {
+            return;
+        }
+        let port = view.viewport;
+        pass.viewport(port.x as f32, port.y as f32, port.width as f32, port.height as f32);
+        pass.pipeline(&self.pipelines[place as usize]);
+        pass.bind_at(0, &self.view_group, [slot * VIEW_STRIDE].as_slice());
+        pass.bind(1, &self.scenes[self.scene_now()].group);
+        pass.draw(3, 1);
+        self.stats.draws += 1;
+        if self.sky_layer.is_some() {
+            self.draw_sky_layer(gpu, pass, target, slot, key);
+        }
+    }
+
+    /// What it did since [Renderer::begin].
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// What went wrong while drawing since this was last asked: pipelines the GPU refused.
+    /// What is drawn with them is left out.
+    pub fn take_errors(&mut self) -> Vec<String> {
+        let mut errors: Vec<String> = Vec::new();
+        for error in self.errors.iter() {
+            errors.push(error.clone());
+        }
+        self.errors.clear();
+        errors
+    }
+
+    /// Draws everything of `list` that `view` sees into `pass`, whose targets are as
+    /// `target` says: the solid things first, then the see-through ones from the farthest.
+    /// The viewport of the pass is set to the view's.
+    pub fn draw(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList) {
+        self.draw_some(gpu, pass, target, view, list, true, true, false);
+    }
+
+    /// Draws the solid things of `list` only ([Queue::Opaque] and [Queue::Masked]): for a
+    /// game that draws something of its own, such as a sky, between them and the rest.
+    pub fn draw_solid(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList) {
+        self.draw_some(gpu, pass, target, view, list, true, false, false);
+    }
+
+    /// Draws the see-through things of `list` only ([Queue::Transparent] and
+    /// [Queue::Additive]).
+    pub fn draw_blended(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList) {
+        self.draw_some(gpu, pass, target, view, list, false, true, false);
+    }
+
+    // `shadow` draws depth alone, of what casts shadows
+    fn draw_some(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList, solid: bool, blended: bool, shadow: bool) {
+        let seen = self.collect(view, list, solid, blended, shadow);
+        if seen.len() == 0 {
+            self.scratch_seen = seen;
+            return;
+        }
+        let batch = self.upload(gpu, list, seen.as_slice());
+        self.submit(gpu, pass, target, view, list, &batch, shadow);
+        self.scratch_seen = seen;
+        let Batch { calls, .. } = batch;
+        self.scratch_calls = calls;
+    }
+
+    // what `view` sees of `list`, in the order it is drawn: in the renderer's own buffer,
+    // which `draw_some` gives back
+    fn collect(&mut self, view: &View, list: &DrawList, solid: bool, blended: bool, shadow: bool) -> Vec<Seen> {
+        let how = Collecting { solid, blended, shadow, gpu_culled: self.gpu_culled, decaled: self.decaled, weighing: self.weighing, parting: self.parting };
+        let mut facts = replace(&mut self.scratch_facts, Vec::new());
+        facts_of(list, &how, &mut facts);
+        let instances = list.instances.as_slice();
+        // levels of detail as this view sees them; a shadow map's as the last view of colours
+        // did, without fading
+        let eye = if shadow {
+            match self.lod_eye {
+                Some(eye) => LodEye { dither: false, ..eye },
+                None => lod_eye(view, self.lod_error, 0.0, false),
+            }
+        } else {
+            let eye = lod_eye(view, self.lod_error, self.lod_fade, self.stored.is_some());
+            self.lod_eye = Some(eye);
+            eye
+        };
+        let (lods, ranges) = (list.lods.as_slice(), list.ranges.as_slice());
+        let threads = collect_threads(instances.len());
+        let mut seen = replace(&mut self.scratch_seen, Vec::new());
+        seen.clear();
+        if threads <= 1 {
+            self.stats.culled += collect_some(view, &eye, instances, facts.as_slice(), lods, ranges, &mut seen);
+        } else {
+            // runs of items of about as many instances each, tested on threads of their own
+            let share = instances.len() / threads + 1;
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let (mut start, mut counted) = (0usize, 0usize);
+            for index in 0..facts.len() {
+                counted += facts[index].count as usize;
+                if counted >= share {
+                    runs.push((start, index + 1));
+                    start = index + 1;
+                    counted = 0;
+                }
+            }
+            if start < facts.len() {
+                runs.push((start, facts.len()));
+            }
+            let all = facts.as_slice();
+            let found = thread::par_map(runs.as_slice(), |run| {
+                let mut some: Vec<Seen> = Vec::new();
+                let culled = collect_some(view, &eye, instances, all[run.0..run.1], lods, ranges, &mut some);
+                (some, culled)
+            });
+            for (some, culled) in found.into_iter() {
+                seen.extend_from_slice(some.as_slice());
+                self.stats.culled += culled;
+            }
+        }
+        seen.sort_unstable_by(order_of_seen);
+        self.scratch_facts = facts;
+        if !shadow {
+            self.want_levels(view, list);
+        }
+        seen
+    }
+
+    // sends what is seen to the GPU in the order it is drawn, and gives the draw calls
+    fn upload(&mut self, gpu: &Gpu, list: &DrawList, seen: [Seen]) -> Batch {
+        let rooms = self.table_rooms(gpu, list);
+        match &mut self.stored {
+            Some(stored) => {
+                // the list's instances once a frame, and for this pass only which of them
+                let at = stored.place(gpu, list, rooms.as_slice());
+                let mut places = replace(&mut self.scratch_places, Vec::new());
+                places.clear();
+                for one in seen.iter() {
+                    // how a level of detail fades, in the top eight bits
+                    places.push(at.first + one.instance | (one.fade << 24));
+                }
+                let (visible, first) = stored.order(gpu, places.as_slice());
+                let group = stored.group(gpu, at.records, visible, at.bones);
+                self.scratch_places = places;
+                let calls = calls_of(list, seen, true, replace(&mut self.scratch_calls, Vec::new()));
+                return Batch { calls, buffer: group, offset: first as u64 };
+            }
+            None => {}
+        }
+        let mut data = replace(&mut self.scratch_data, Vec::new());
+        data.clear();
+        for one in seen.iter() {
+            let instance = list.instances[one.instance as usize];
+            let m = instance.world;
+            data.extend_from_slice([m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y, m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z].as_slice());
+            data.extend_from_slice([instance.tint.x, instance.tint.y, instance.tint.z, instance.tint.w, instance.custom.x, instance.custom.y, instance.custom.z, instance.custom.w].as_slice());
+        }
+        let bytes = gpu::bytes_of(data.as_slice());
+        let last = self.instances.len() - 1;
+        if self.instances_used + bytes.len() as u64 > self.instances[last].size() {
+            let size = (bytes.len() as u64).max(self.instances[last].size() * 2);
+            self.instances.push(gpu.buffer("instances", BufferKind::Vertex, size));
+            self.instances_used = 0;
+        }
+        let buffer = self.instances.len() - 1;
+        let offset = self.instances_used;
+        gpu.write_buffer(&self.instances[buffer], offset, bytes);
+        self.instances_used += bytes.len() as u64;
+        self.scratch_data = data;
+        let calls = calls_of(list, seen, false, replace(&mut self.scratch_calls, Vec::new()));
+        Batch { calls, buffer, offset }
+    }
+
+    // draws the calls of a batch into `pass` as `view` sees them
+    fn submit(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList, batch: &Batch, shadow: bool) {
+        let slot = match self.view_slot_of(gpu, view) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let port = view.viewport;
+        pass.viewport(port.x as f32, port.y as f32, port.width as f32, port.height as f32);
+        pass.bind_at(0, &self.view_group, [slot * VIEW_STRIDE].as_slice());
+        let room = &self.scenes[self.scene_now()];
+        pass.bind(1, if shadow { &room.depth_group } else { &room.group });
+        let key = self.target_key(target);
+        let (buffer, offset) = (batch.buffer, batch.offset);
+        // where instances are stored, one group reads them for every call of the batch
+        let stored = match &self.stored {
+            Some(stored) => {
+                pass.bind(3, &stored.groups[buffer]);
+                true
+            }
+            None => false,
+        };
+        let prepass = !shadow && self.stage == STAGE_PREPASS;
+        let mut pipeline_set = -1i64;
+        let mut material_set = 0u64;
+        let mut mesh_set = list.meshes.len();
+        for call in batch.calls.iter() {
+            let call = *call;
+            let item = list.items[call.item as usize];
+            let (mesh, material) = (&list.meshes[call.mesh as usize], &list.materials[item.material]);
+            // a prepass is of what fills depth: the rest is drawn with the colours alone
+            if prepass && !material.fills_prepass() {
+                continue;
+            }
+            let skinned = item.skin >= 0 && mesh.skin.is_some() && self.kinds[material.kind].skinned;
+            let room = self.bindless.room_of(material.id);
+            self.bindless_now = room.is_some();
+            self.crowd_now = item.crowd >= 0;
+            self.dither_now = if shadow || item.crowd >= 0 { 0 } else { call.side };
+            let place = self.pipeline_place(gpu, key, target, material, shadow, skinned, material.features | (if material.lightmapped { LIGHTMAPPED } else { 0 }));
+            self.bindless_now = false;
+            self.crowd_now = false;
+            self.dither_now = 0;
+            if place < 0 {
+                continue;
+            }
+            if place != pipeline_set {
+                pass.pipeline(&self.pipelines[place as usize]);
+                pipeline_set = place;
+            }
+            if !shadow && material.stencil.is_some() {
+                pass.set_stencil_reference(material.stencil_reference);
+            }
+            if room.is_some() && self.bindless_places.get(&place).is_some() {
+                // the table of materials, once for all that are drawn from it
+                if material_set != FROM_TABLE {
+                    match &self.bindless.group {
+                        Some(group) => pass.bind(2, group),
+                        None => continue,
+                    }
+                    material_set = FROM_TABLE;
+                }
+            } else if material.id != material_set {
+                match (self.streamed_group(material.id), &material.group) {
+                    (Some(group), _) => pass.bind(2, group),
+                    (None, Some(group)) => pass.bind(2, group),
+                    (None, None) => pass.bind(2, &self.empty_group),
+                }
+                material_set = material.id;
+            }
+            if call.mesh as usize != mesh_set {
+                pass.vertices(0, mesh.vertex_buffer());
+                pass.indices(mesh.index_buffer(), IndexFormat::U32);
+                mesh_set = call.mesh as usize;
+            }
+            if item.crowd >= 0 {
+                // copies without instances: as many as the crowd or its buffer says
+                let crowd = &list.crowds[item.crowd as usize];
+                let copies = match &crowd.indirect {
+                    Some(pair) => {
+                        if !gpu.caps().indirect {
+                            continue;
+                        }
+                        pass.draw_indexed_indirect(&pair.0, pair.1);
+                        0
+                    }
+                    None => {
+                        pass.draw_indexed(mesh.index_count(), crowd.count);
+                        crowd.count
+                    }
+                };
+                self.stats.draws += 1;
+                self.stats.instances += copies;
+                self.stats.triangles += mesh.triangle_count() as u64 * copies as u64;
+                continue;
+            }
+            if stored {
+                // the bones and weights of a vertex take the place of the instances
+                if skinned {
+                    match &mesh.skin {
+                        Some(buffer) => pass.vertices(1, buffer),
+                        None => {}
+                    }
+                }
+                pass.draw_indexed_instances_from(mesh.index_count(), offset as u32 + call.first, call.count);
+            } else {
+                if skinned {
+                    let at = self.skin_place(gpu, list, item.skin as usize);
+                    pass.bind_at(3, &self.skins[at.room].group, [at.offset].as_slice());
+                    match &mesh.skin {
+                        Some(buffer) => pass.vertices(2, buffer),
+                        None => {}
+                    }
+                }
+                pass.vertices_from(1, &self.instances[buffer], offset + call.first as u64 * INSTANCE_SIZE as u64);
+                pass.draw_indexed(mesh.index_count(), call.count);
+            }
+            self.stats.draws += 1;
+            self.stats.instances += call.count;
+            self.stats.triangles += mesh.triangle_count() as u64 * call.count as u64;
+        }
+    }
+
+    // whether the GPU can find in view and draw the item `index` of `list`: solid, filling
+    // depth, of a fixed mesh drawn as built, in no order of its own
+    fn gpu_drawable(&self, list: &DrawList, index: usize) -> bool {
+        drawable_on_gpu(list, index)
+    }
+
+    // tests every instance of `list` that the GPU can draw against `view` in a compute
+    // pass ([Culler]): the indirect draws that follow, one for each material and mesh;
+    // `None` where there are none, or the GPU cannot
+    fn cull(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, view: &View, list: &DrawList, hidden: Option<(&Texture, Mat4, Mat4)>) -> Option<Culled> {
+        if self.culler.is_none() || self.stored.is_none() {
+            return None;
+        }
+        // the items it draws, in the order drawn: the cut-out ones after, by material, then mesh
+        let mut keys: Vec<CullKey> = Vec::new();
+        let mut total = 0usize;
+        for index in 0..list.items.len() {
+            let item = list.items[index];
+            if item.count > 0 && self.gpu_drawable(list, index) {
+                let material = &list.materials[item.material];
+                keys.push(CullKey { class: if material.queue == Queue::Masked { 1 } else { 0 }, kind: material.kind, material: material.id, mesh: list.meshes[item.mesh].id(), item: index as u32 });
+                total += item.count;
+            }
+        }
+        if keys.len() == 0 {
+            return None;
+        }
+        keys.sort_by(order_of_cull);
+        let rooms = self.table_rooms(gpu, list);
+        let (at, visible, first) = match &mut self.stored {
+            Some(stored) => {
+                let at = stored.place(gpu, list, rooms.as_slice());
+                let (visible, first) = stored.reserve(gpu, total as u64);
+                (at, visible, first)
+            }
+            None => return None,
+        };
+        // a batch for each run of items of one material and mesh, its places after those of
+        // the ones before
+        let mut batches: Vec<CullBatch> = Vec::new();
+        let mut draws: Vec<CulledDraw> = Vec::new();
+        let mut candidates: Vec<u32> = Vec::with_capacity(total * 2);
+        let mut placed = first;
+        for k in 0..keys.len() {
+            let key = keys[k];
+            let item = list.items[key.item as usize];
+            if k == 0 || keys[k - 1].material != key.material || keys[k - 1].mesh != key.mesh {
+                let mesh = &list.meshes[item.mesh];
+                let pooled = self.pool.place_of(gpu, encoder, mesh);
+                let bounds = mesh.bounds();
+                batches.push(CullBatch { center: bounds.center(), half: bounds.half_size(), first: placed, index_count: mesh.index_count() as u32, first_index: pooled.first_index, base_vertex: pooled.base_vertex });
+                draws.push(CulledDraw { item: key.item, args: 0, late: 0 });
+            }
+            let batch = (batches.len() - 1) as u32;
+            for instance in item.first..item.first + item.count {
+                candidates.push(at.first + instance as u32);
+                candidates.push(batch);
+            }
+            placed += item.count as u32;
+        }
+        let (records, visible_buffer) = match &self.stored {
+            Some(stored) => (stored.records_of(at.records), stored.visible_of(visible)),
+            None => return None,
+        };
+        let (args, offset, late) = match &mut self.culler {
+            Some(culler) => culler.cull(gpu, encoder, graph, name, view.frustum, candidates.as_slice(), batches.as_slice(), &records, &visible_buffer, hidden),
+            None => return None,
+        };
+        for d in 0..draws.len() {
+            draws[d].args = offset + d as u64 * ARGS_WORDS * 4;
+            draws[d].late = offset + (draws.len() + d) as u64 * ARGS_WORDS * 4;
+        }
+        let group = match &mut self.stored {
+            Some(stored) => stored.group(gpu, at.records, visible, at.bones),
+            None => return None,
+        };
+        let tested = total as u32;
+        self.stats.gpu_tested += tested;
+        let mut kept: Vec<CulledDraw> = Vec::with_capacity(draws.len());
+        kept.extend_from_slice(draws.as_slice());
+        self.last_culled = Some((args.clone(), kept));
+        self.last_late = late.is_some();
+        Some(Culled { draws, args, group, tested, late, multi: false })
+    }
+
+    // after the first turn of `culled` is drawn into `depth`: the view's `hzb` made of it,
+    // and the second turn of the cull, if it has one, tested against that
+    fn cull_late(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, name: str, culled: &Culled, depth: &Texture, hzb: &Texture) {
+        let Some(culler) = &mut self.culler else { return };
+        culler.build_hzb(gpu, encoder, graph, format("{} hzb", name).as_str(), depth, hzb);
+        match &culled.late {
+            Some(late) => culler.late(gpu, encoder, graph, format("{} cull late", name).as_str(), late, hzb),
+            None => {}
+        }
+    }
+
+    // draws what a cull found into `pass`, as `view` sees it: one indirect draw for each
+    // material and mesh, from the pool
+    fn submit_culled(&mut self, gpu: &Gpu, pass: &RenderPass, target: Target, view: &View, list: &DrawList, culled: &Culled, late: bool) {
+        let slot = match self.view_slot_of(gpu, view) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let port = view.viewport;
+        pass.viewport(port.x as f32, port.y as f32, port.width as f32, port.height as f32);
+        pass.bind_at(0, &self.view_group, [slot * VIEW_STRIDE].as_slice());
+        let room = &self.scenes[self.scene_now()];
+        pass.bind(1, &room.group);
+        match &self.stored {
+            Some(stored) => pass.bind(3, &stored.groups[culled.group]),
+            None => return,
+        }
+        let (vertices, indices) = (self.pool.vertices.clone(), self.pool.indices.clone());
+        pass.vertices(0, &vertices);
+        pass.indices(&indices, IndexFormat::U32);
+        let key = self.target_key(target);
+        let mut pipeline_set = -1i64;
+        let mut material_set = 0u64;
+        let mut d = 0usize;
+        while d < culled.draws.len() {
+            let draw = culled.draws[d];
+            let (place, from_table) = self.culled_place(gpu, key, target, list, draw);
+            let material = &list.materials[list.items[draw.item as usize].material];
+            if place < 0 {
+                d += 1;
+                continue;
+            }
+            if place != pipeline_set {
+                pass.pipeline(&self.pipelines[place as usize]);
+                pipeline_set = place;
+            }
+            if from_table {
+                // the table of materials, once for all that are drawn from it
+                if material_set != FROM_TABLE {
+                    match &self.bindless.group {
+                        Some(group) => pass.bind(2, group),
+                        None => {
+                            d += 1;
+                            continue;
+                        }
+                    }
+                    material_set = FROM_TABLE;
+                }
+            } else if material.id != material_set {
+                match (self.streamed_group(material.id), &material.group) {
+                    (Some(group), _) => pass.bind(2, group),
+                    (None, Some(group)) => pass.bind(2, group),
+                    (None, None) => pass.bind(2, &self.empty_group),
+                }
+                material_set = material.id;
+            }
+            // the draws after it of the same pipeline and group, whose arguments follow its
+            // own, in the same call
+            let mut run = 1usize;
+            if culled.multi {
+                while d + run < culled.draws.len() {
+                    let next = culled.draws[d + run];
+                    let same = if from_table {
+                        self.culled_place(gpu, key, target, list, next) == (place, true)
+                    } else {
+                        list.materials[list.items[next.item as usize].material].id == material.id
+                    };
+                    if !same {
+                        break;
+                    }
+                    run += 1;
+                }
+            }
+            let offset = if late { draw.late } else { draw.args };
+            if run > 1 {
+                pass.multi_draw_indexed_indirect(&culled.args, offset, run as u32);
+            } else {
+                pass.draw_indexed_indirect(&culled.args, offset);
+            }
+            self.stats.draws += 1;
+            d += run;
+        }
+    }
+
+    // the pipeline a draw the GPU fills is made with, and whether it reads the table of
+    // materials
+    fn culled_place(&mut self, gpu: &Gpu, key: u64, target: Target, list: &DrawList, draw: CulledDraw) -> (i64, bool) {
+        let material = &list.materials[list.items[draw.item as usize].material];
+        let room = self.bindless.room_of(material.id);
+        self.bindless_now = room.is_some();
+        let place = self.pipeline_place(gpu, key, target, material, false, false, material.features | (if material.lightmapped { LIGHTMAPPED } else { 0 }));
+        self.bindless_now = false;
+        (place, room.is_some() && place >= 0 && self.bindless_places.get(&place).is_some())
+    }
+
+    /// How many instances of each indirect draw of the last cull on the GPU
+    /// ([SceneSettings::gpu_culling]) were found in view, in the order they are drawn: one
+    /// for each material and mesh. It waits for the GPU, so it is for tests and tools.
+    pub fn gpu_culled_counts(&self, gpu: &Gpu) -> Vec<u32> {
+        self.counts_of(gpu, false)
+    }
+
+    /// How many instances of each indirect draw of the last cull on the GPU were found in
+    /// view only by its second turn ([SceneSettings::occlusion_culling]): hidden in the
+    /// frame before, and not by what the first turn drew. Zeros where it had no second
+    /// turn. It waits for the GPU, so it is for tests and tools.
+    pub fn gpu_late_counts(&self, gpu: &Gpu) -> Vec<u32> {
+        self.counts_of(gpu, true)
+    }
+
+    fn counts_of(&self, gpu: &Gpu, late: bool) -> Vec<u32> {
+        let mut counts: Vec<u32> = Vec::new();
+        let Some((args, draws)) = &self.last_culled else { return counts };
+        for draw in draws.iter() {
+            if late && !self.last_late {
+                counts.push(0);
+                continue;
+            }
+            match gpu.read_buffer(args, if late { draw.late } else { draw.args } + 4, 4) {
+                Ok(bytes) => counts.push(bytes[0] as u32 | (bytes[1] as u32) << 8 | (bytes[2] as u32) << 16 | (bytes[3] as u32) << 24),
+                Err(_) => counts.push(0),
+            }
+        }
+        counts
+    }
+
+    /// Whether views drawn with [SceneSettings::gpu_culling] are culled on the GPU here:
+    /// the High tier, with indirect draws that start at any instance.
+    pub fn culls_on_gpu(&self) -> bool {
+        self.culler.is_some()
+    }
+
+    // the place of `view` among the frame's: the one before when it is the same, as when
+    // the solid and the see-through things of a view are drawn apart
+    fn view_slot_of(&mut self, gpu: &Gpu, view: &View) -> Option<u32> {
+        let more = self.more;
+        match &self.last_view {
+            Some(last) => {
+                if same_view(last, view) && same_more(&self.last_more, &more) {
+                    return Some(self.view_slot - 1);
+                }
+            }
+            None => {}
+        }
+        if self.view_slot >= VIEW_SLOTS {
+            if self.view_slot == VIEW_SLOTS {
+                self.errors.push(format("a frame is drawn from {} views at most", VIEW_SLOTS));
+                self.view_slot += 1;
+            }
+            // and the view that has no place is not the one before, whose place the
+            // next would take
+            self.last_view = None;
+            return None;
+        }
+        let port = view.viewport;
+        let mut data: Vec<f32> = Vec::with_capacity(128);
+        data.extend_from_slice(view.clip_from_world.to_cols_array().as_slice());
+        data.extend_from_slice(view.view_from_world.to_cols_array().as_slice());
+        data.extend_from_slice(view.clip_from_world.inverse().to_cols_array().as_slice());
+        data.extend_from_slice([view.position.x, view.position.y, view.position.z, self.time].as_slice());
+        data.extend_from_slice([view.right.x, view.right.y, view.right.z, view.near].as_slice());
+        data.extend_from_slice([view.up.x, view.up.y, view.up.z, view.far].as_slice());
+        data.extend_from_slice([port.width as f32, port.height as f32, 1.0 / port.width as f32, 1.0 / port.height as f32].as_slice());
+        let steady = match more.steady {
+            Some(steady) => steady,
+            None => view.clip_from_world,
+        };
+        let before = match more.before {
+            Some(before) => before,
+            None => steady,
+        };
+        data.extend_from_slice(before.to_cols_array().as_slice());
+        data.extend_from_slice(steady.to_cols_array().as_slice());
+        data.extend_from_slice(view.clip_from_view.to_cols_array().as_slice());
+        data.extend_from_slice([more.jitter.x, more.jitter.y, more.jitter.z, more.jitter.w].as_slice());
+        let (near_depth, far_depth) = if more.reversed { (1.0f32, 0.0f32) } else { (0.0f32, 1.0f32) };
+        data.extend_from_slice([near_depth, far_depth, 0.0, 0.0].as_slice());
+        data.extend_from_slice([more.mist.x, more.mist.y, more.mist.z, 0.0].as_slice());
+        data.extend_from_slice([(self.frame % 65536) as f32, more.behind as f32, (if more.decals { 1.0 } else { 0.0 }) + (if more.depth { 2.0 } else { 0.0 }), more.soft].as_slice());
+        gpu.write_buffer(&self.views, self.view_slot as u64 * VIEW_STRIDE as u64, gpu::bytes_of(data.as_slice()));
+        self.last_view = Some(*view);
+        self.last_more = more;
+        self.view_slot += 1;
+        self.stats.views += 1;
+        Some(self.view_slot - 1)
+    }
+
+    // the part of a pipeline's key that says what it draws into: the place of the kind
+    // of target among those seen so far, above everything else the key holds
+    fn target_key(&mut self, target: Target) -> u64 {
+        let number = target.number();
+        for place in 0..self.targets.len() {
+            if self.targets[place] == number {
+                return (place as u64) << 40;
+            }
+        }
+        self.targets.push(number);
+        (self.targets.len() as u64 - 1) << 40
+    }
+
+    // where the bones of a list's skin are on the GPU, sent when first asked for in a
+    // frame: every view and pass that draws the skin reads the same ones
+    fn skin_place(&mut self, gpu: &Gpu, list: &DrawList, skin: usize) -> SkinPlace {
+        let key = list.stamp * 65536 + skin as u64;
+        match self.skin_places.get(&key) {
+            Some(place) => return *place,
+            None => {}
+        }
+        let run = list.skins[skin];
+        // the shader's Skin has room for so many
+        let bytes = gpu::bytes_of(list.bones.as_slice()[run.first..run.first + run.count.min(MAX_BONES)]);
+        // the shader reads a whole Skin from where this one starts
+        let last = self.skins.len() - 1;
+        if self.skins_used + SKIN_BYTES > self.skins[last].buffer.size() {
+            let size = self.skins[last].buffer.size() * 2;
+            self.skins.push(skin_room(gpu, &self.skin_layout, size));
+            self.skins_used = 0;
+        }
+        let room = self.skins.len() - 1;
+        let place = SkinPlace { room, offset: self.skins_used as u32 };
+        gpu.write_buffer(&self.skins[room].buffer, self.skins_used, bytes);
+        // uniform offsets are multiples of 256 bytes
+        self.skins_used += (bytes.len() as u64 + 255) / 256 * 256;
+        self.skin_places.insert(key, place);
+        place
+    }
+
+    // the pipeline of a material with holes drawn into several samples a texel without its
+    // alpha as coverage, while that shader is not compiled or does not compile
+    fn place_uncovered(&mut self, gpu: &Gpu, target_key: u64, target: Target, material: &Material, skinned: bool, features: u32) -> i64 {
+        self.uncovered = true;
+        let place = self.pipeline_place(gpu, target_key, target, material, false, skinned, features);
+        self.uncovered = false;
+        place
+    }
+
+    // whether every see-through thing of `list` that is added into weighted sums has the
+    // shader that does so compiled; those that do not are asked of `prepare`, and the view
+    // is drawn sorted until they are
+    fn weighted_ready(&mut self, list: &DrawList) -> bool {
+        let mut ready = true;
+        for index in 0..list.items.len() {
+            let item = list.items[index];
+            let material = &list.materials[item.material];
+            if !queue_summed(material.queue) {
+                continue;
+            }
+            let mesh = &list.meshes[item.mesh];
+            let skinned = item.skin >= 0 && mesh.skin.is_some() && self.kinds[material.kind].skinned;
+            let bits = Variant::BLENDED | Variant::WEIGHTED | (if skinned { Variant::SKINNED } else { 0 }) | self.tier_bits;
+            let compiled = match self.kinds[material.kind].shaders.get(&bits) {
+                Some(place) => *place >= 0,
+                None => {
+                    self.want_variant(material.kind, bits);
+                    false
+                }
+            };
+            if !compiled {
+                ready = false;
+            }
+        }
+        ready
+    }
+
+    // where the pipeline that draws `material` into `target` with `features` of its kind
+    // (and, with `LIGHTMAPPED` among them, its baked light) is, made when first needed: in
+    // the middle of a frame, so without waiting for the GPU's word on it
+    fn pipeline_place(&mut self, gpu: &Gpu, target_key: u64, target: Target, material: &Material, shadow: bool, skinned: bool, features: u32) -> i64 {
+        let stage = if shadow { STAGE_PLAIN } else { self.stage };
+        let reversed = !shadow && self.more.reversed;
+        // the target from bit 40, the kind in 14 bits, its features in 13, the
+        // material's state in 7, and what the pass and the mesh are in the last 6
+        // with holes under several samples a texel: alpha as coverage, which bit 62 says
+        let masked = match material.queue {
+            Queue::Masked => true,
+            _ => false,
+        };
+        let covered = !shadow && stage == STAGE_PLAIN && masked && target.samples > 1 && !self.uncovered;
+        // textures from the table of every material, where it has a place there
+        let bindless = self.bindless_now;
+        // a level of detail that fades: which way, in bits 60 and 61; a crowd in bit 59
+        let dither = if shadow { 0u32 } else { self.dither_now };
+        let weighted = !shadow && stage == STAGE_WEIGHTED && queue_summed(material.queue);
+        let pipeline = target_key | ((material.kind as u64) << 26) | ((features as u64) << 13) | (material.state() << 6) | (if skinned { 1 } else { 0 }) | (if shadow { 2 } else { 0 }) | (if reversed { 4 } else { 0 }) | ((stage as u64) << 3) | (if covered { 1u64 << 62 } else { 0 }) | (if bindless { 1u64 << 63 } else { 0 }) | ((dither as u64) << 60) | (if self.crowd_now { 1u64 << 59 } else { 0 });
+        let (ops, masks) = if shadow { (0u64, 0u64) } else { material.depth_stencil_key() };
+        let key = (pipeline, ops, masks);
+        match self.pipeline_places.get(&key) {
+            Some(place) => return *place,
+            None => {}
+        }
+        if !shadow && material.stencil.is_some() && !target.depth.is_some_and(|format| format.has_stencil()) {
+            self.errors.push(String::from("a stencil material requires a depth-stencil target"));
+            self.pipeline_places.insert(key, -1);
+            return -1;
+        }
+        // which of the kind's shaders
+        let bits = (if shadow { shadow_bits(material.queue) } else if stage == STAGE_PREPASS { prepass_bits(material.queue) } else { queue_bits(material.queue) }) | (if skinned { Variant::SKINNED } else { 0 }) | ((features & (LIGHTMAPPED - 1)) << Variant::FEATURE_SHIFT) | (if features & LIGHTMAPPED != 0 && !shadow && stage != STAGE_PREPASS { Variant::LIGHTMAP } else { 0 }) | (if covered { Variant::COVERAGE } else { 0 }) | (if weighted { Variant::WEIGHTED } else { 0 }) | (if bindless { Variant::BINDLESS } else { 0 }) | (if dither != 0 { Variant::DITHERED } else { 0 }) | (if self.crowd_now { Variant::CROWD } else { 0 }) | self.tier_bits;
+        let compiled = match self.kinds[material.kind].shaders.get(&bits) {
+            Some(place) => Some(*place),
+            None => None,
+        };
+        let shader = match compiled {
+            Some(place) => {
+                if place < 0 {
+                    if bindless {
+                        // with its own group of textures, for good
+                        let own = self.place_with_own_group(gpu, target_key, target, material, shadow, skinned, features);
+                        self.pipeline_places.insert(key, own);
+                        return own;
+                    }
+                    if dither != 0 {
+                        // without the pattern, for good: the level going drawn whole, the
+                        // one coming not at all
+                        let whole = if dither == 2 { -1 } else { self.place_undithered(gpu, target_key, target, material, skinned, features) };
+                        self.pipeline_places.insert(key, whole);
+                        return whole;
+                    }
+                    // it does not compile, as `prepare` said: without coverage or the
+                    // features, for good
+                    let plain = if covered { self.place_uncovered(gpu, target_key, target, material, skinned, features) } else if features != 0 { self.pipeline_place(gpu, target_key, target, material, shadow, skinned, 0) } else { -1 };
+                    self.pipeline_places.insert(key, plain);
+                    return plain;
+                }
+                place as usize
+            }
+            None => {
+                // not compiled yet, and a frame cannot wait for it: `prepare` compiles it
+                // after this frame, and until then the material is drawn without coverage
+                // or the features
+                self.want_variant(material.kind, bits);
+                if bindless {
+                    return self.place_with_own_group(gpu, target_key, target, material, shadow, skinned, features);
+                }
+                if dither != 0 {
+                    return if dither == 2 { -1 } else { self.place_undithered(gpu, target_key, target, material, skinned, features) };
+                }
+                return if covered { self.place_uncovered(gpu, target_key, target, material, skinned, features) } else if features != 0 { self.pipeline_place(gpu, target_key, target, material, shadow, skinned, 0) } else { -1 };
+            }
+        };
+        let kind = &self.kinds[material.kind];
+        let shader = &self.shaders[shader];
+        let color = match material.queue {
+            Queue::Transparent => ColorTarget::blended(target.format, Blend::Alpha),
+            Queue::Additive => ColorTarget::blended(target.format, Blend::Additive),
+            _ => ColorTarget::new(target.format),
+        };
+        let (attrs, per_instance, per_skinned) = (vertex_attrs(), instance_attrs(), skin_attrs());
+        let mut buffers: Vec<VertexLayout> = Vec::new();
+        buffers.push(VertexLayout::new(VERTEX_SIZE, attrs.as_slice()));
+        // instances come in a vertex buffer of their own, unless they are stored or the
+        // copies of a crowd have none
+        if self.stored.is_none() && !self.crowd_now {
+            buffers.push(VertexLayout::instanced(INSTANCE_SIZE, per_instance.as_slice()));
+        }
+        if skinned {
+            buffers.push(VertexLayout::new(SKIN_SIZE, per_skinned.as_slice()));
+        }
+        // the view, the scene, the kind's own group where it has one, and after it the
+        // stored instances and bones, or the skin
+        let mut layouts: Vec<&BindLayout> = Vec::new();
+        layouts.push(&self.view_layout);
+        layouts.push(if shadow { &self.scene_depth_layout } else { &self.scene_layout });
+        let own = if bindless { self.bindless_layout() } else if material.lightmapped { &kind.baked_layout } else { &kind.layout };
+        match own {
+            Some(layout) => layouts.push(layout),
+            None => {
+                if skinned || self.stored.is_some() {
+                    layouts.push(&self.empty_layout);
+                }
+            }
+        }
+        match &self.stored {
+            Some(stored) => layouts.push(&stored.layout),
+            None => {
+                if skinned {
+                    layouts.push(&self.skin_layout);
+                }
+            }
+        }
+        let made = if shadow {
+            // depth alone, from both sides: a fragment stage only where there are holes to cut
+            let masked = match material.queue {
+                Queue::Masked => true,
+                _ => false,
+            };
+            let no_targets: Vec<ColorTarget> = Vec::new();
+            let depth = Some(DepthState { write: true, compare: Compare::LessEqual, ..DepthState::new(Format::Depth24) });
+            let fragment_entry = if masked { "fs_depth" } else { "" };
+            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), fragment_entry, depth, cull: Cull::None, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), no_targets.as_slice()) })
+        } else if stage == STAGE_PREPASS {
+            // depth, and beside it the normals and how far things moved
+            let depth = match target.depth {
+                Some(format) => Some(DepthState { write: true, compare: if reversed { Compare::GreaterEqual } else { Compare::LessEqual }, ..DepthState::new(format) }),
+                None => None,
+            };
+            let targets = [ColorTarget::new(Format::Rgba16Float), ColorTarget::new(Format::Rg16Float)];
+            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), fragment_entry: "fs_prepass", depth, cull: material.cull, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
+        } else if weighted {
+            // the sums of colour and cover, and how much of what is behind is left, tested
+            // against depth but leaving it as it is
+            let depth = match target.depth {
+                Some(format) => Some(DepthState { write: false, compare: material.compare_depth(reversed), stencil: material.stencil.unwrap_or(gpu::StencilState::disabled()), ..DepthState::new(format) }),
+                None => None,
+            };
+            let targets = [ColorTarget::blended(Format::Rgba16Float, Blend::Sum), ColorTarget::blended(Format::Rgba8, Blend::Multiply)];
+            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), depth, cull: material.cull, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
+        } else {
+            // after a prepass, what filled depth there is drawn where it is exactly as
+            // deep as depth says, and nowhere else
+            let (write, compare) = if stage == STAGE_AFTER && material.fills_prepass() && !material.queue.is_blended() {
+                (false, Compare::Equal)
+            } else {
+                (material.depth_write, material.compare_depth(reversed))
+            };
+            let depth = match target.depth {
+                Some(format) => Some(DepthState { write, compare, stencil: material.stencil.unwrap_or(gpu::StencilState::disabled()), ..DepthState::new(format) }),
+                None => None,
+            };
+            let targets = [color];
+            gpu.pipeline_now(&PipelineDesc { label: kind.module.as_str(), depth, cull: material.cull, samples: target.samples, alpha_to_coverage: covered, ..PipelineDesc::new(shader, layouts.as_slice(), buffers.as_slice(), targets.as_slice()) })
+        };
+        let place = match made {
+            Ok(pipeline) => {
+                self.pipelines.push(pipeline);
+                self.pipelines.len() as i64 - 1
+            }
+            Err(error) => {
+                self.errors.push(format("the pipeline of {}: {}", kind.module, error.message()));
+                -1
+            }
+        };
+        if bindless && place >= 0 {
+            self.bindless_places.insert(place, true);
+        }
+        self.pipeline_places.insert(key, place);
+        place
+    }
+}
+
+fn same_view(a: &View, b: &View) -> bool {
+    let (p, q) = (a.viewport, b.viewport);
+    if p.x != q.x || p.y != q.y || p.width != q.width || p.height != q.height {
+        return false;
+    }
+    let (m, n) = (a.clip_from_world.to_cols_array(), b.clip_from_world.to_cols_array());
+    let (v, w) = (a.view_from_world.to_cols_array(), b.view_from_world.to_cols_array());
+    for i in 0..16 {
+        if m[i] != n[i] || v[i] != w[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `stem` and `index` as one name ("sun shadows 2"), made the first time it is asked for and
+/// kept in `names` from then on.
+fn numbered_name(names: &mut Vec<String>, stem: str, index: usize) -> str {
+    while names.len() <= index {
+        names.push(format("{} {}", stem, names.len()));
+    }
+    names[index].as_str()
+}

@@ -1,0 +1,216 @@
+//! Fountain: a particle fountain drawn with raylib, tuned while it runs from a Dear ImGui panel.
+//!
+//! Drag with the mouse anywhere outside the panel to move the fountain. The panel changes how
+//! many particles there are, how they fly and what colour they fade through, and plots how long
+//! each frame takes.
+
+use core::math;
+use core::rand::Rng;
+use imgui;
+use imgui::vec2;
+use imgui_raylib;
+use raylib;
+use raylib::{Color, Vector2};
+
+const SCREEN_W: i32 = 1280;
+const SCREEN_H: i32 = 720;
+const MAX_PARTICLES: usize = 20000;
+const HISTORY: usize = 120;
+
+#[copy]
+struct Particle {
+    pos: Vector2,
+    vel: Vector2,
+    age: f32,
+    life: f32,
+}
+
+/// What the panel changes.
+struct Settings {
+    rate: f32,
+    speed: f32,
+    spread: f32,
+    angle: f32,
+    gravity: f32,
+    life: f32,
+    size: f32,
+    start: [f32; 4],
+    end: [f32; 4],
+    fade: bool,
+    paused: bool,
+    show_demo: bool,
+}
+
+struct Fountain {
+    particles: Vec<Particle>,
+    origin: Vector2,
+    /// Particles owed by the emission rate but not yet made, a fraction of one at most.
+    owed: f32,
+    rng: Rng,
+}
+
+impl Fountain {
+    fn emit(&mut self, s: &Settings, count: i32) {
+        let mut n = 0;
+        while n < count && self.particles.len() < MAX_PARTICLES {
+            let spread = (self.rng.float() as f32 - 0.5) * s.spread;
+            let angle = (s.angle + spread - 90.0) as f64 * math::PI / 180.0;
+            let speed = s.speed * (0.75 + 0.5 * self.rng.float() as f32);
+            let vel = Vector2::new(math::cos(angle) as f32 * speed, math::sin(angle) as f32 * speed);
+            let life = s.life * (0.7 + 0.6 * self.rng.float() as f32);
+            self.particles.push(Particle { pos: self.origin, vel: vel, age: 0.0, life: life });
+            n += 1;
+        }
+    }
+
+    fn update(&mut self, s: &Settings, dt: f32) {
+        self.owed += s.rate * dt;
+        let whole = self.owed as i32;
+        self.owed -= whole as f32;
+        self.emit(s, whole);
+        let mut i = 0;
+        while i < self.particles.len() {
+            let p = &mut self.particles.as_mut_slice()[i];
+            p.age += dt;
+            p.vel.y += s.gravity * dt;
+            p.pos.x += p.vel.x * dt;
+            p.pos.y += p.vel.y * dt;
+            if p.age >= p.life || p.pos.y > SCREEN_H as f32 + 50.0 {
+                self.particles.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn draw(&self, s: &Settings) {
+        for p in &self.particles {
+            let t = p.age / p.life;
+            let mut c = mix(s.start, s.end, t);
+            if s.fade {
+                c[3] = c[3] * (1.0 - t);
+            }
+            raylib::draw_circle_v(p.pos, s.size, to_color(c));
+        }
+    }
+}
+
+fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+}
+
+fn channel(v: f32) -> u8 {
+    (math::clamp(v as f64, 0.0, 1.0) * 255.0) as u8
+}
+
+fn to_color(c: [f32; 4]) -> Color {
+    Color::rgba(channel(c[0]), channel(c[1]), channel(c[2]), channel(c[3]))
+}
+
+/// The panel. `frame_ms` holds the last frame times, oldest first.
+fn panel(s: &mut Settings, fountain: &mut Fountain, frame_ms: [f32]) {
+    imgui::set_next_window_pos(vec2(16.0, 16.0), imgui::COND_FIRST_USE_EVER);
+    imgui::set_next_window_size(vec2(340.0, 0.0), imgui::COND_FIRST_USE_EVER);
+    if imgui::begin("Fountain") {
+        imgui::text(format("{} particles, {} fps", fountain.particles.len(), raylib::fps()).as_str());
+        let mut total: f32 = 0.0;
+        for ms in frame_ms {
+            total += ms;
+        }
+        let average = total / frame_ms.len() as f32;
+        imgui::plot_lines_ex("##frames", frame_ms, format("{:.2} ms a frame", average).as_str(), 0.0, 33.0, vec2(-1.0, 50.0));
+
+        imgui::separator_text("Emitter");
+        imgui::slider_f32_ex("Rate", &mut s.rate, 0.0, 10000.0, "%.0f a second", imgui::SLIDER_FLAGS_LOGARITHMIC);
+        imgui::slider_f32("Speed", &mut s.speed, 0.0, 1200.0);
+        imgui::slider_f32_ex("Direction", &mut s.angle, -90.0, 90.0, "%.0f°", 0);
+        imgui::slider_f32_ex("Spread", &mut s.spread, 0.0, 360.0, "%.0f°", 0);
+        imgui::drag_f32_ex("Gravity", &mut s.gravity, 5.0, -2000.0, 2000.0, "%.0f", 0);
+        imgui::slider_f32_ex("Life", &mut s.life, 0.1, 8.0, "%.1f s", 0);
+        imgui::slider_f32("Size", &mut s.size, 0.5, 12.0);
+
+        imgui::separator_text("Colour");
+        imgui::color_edit4("Start", &mut s.start);
+        imgui::color_edit4("End", &mut s.end);
+        imgui::checkbox("Fade out", &mut s.fade);
+
+        imgui::separator();
+        imgui::checkbox("Paused", &mut s.paused);
+        imgui::same_line();
+        if imgui::button("Burst") {
+            fountain.emit(s, 2000);
+        }
+        imgui::same_line();
+        if imgui::button("Clear") {
+            fountain.particles.clear();
+        }
+        imgui::same_line();
+        imgui::checkbox("ImGui demo", &mut s.show_demo);
+        imgui::text_disabled("Drag outside the panel to move the fountain.");
+    }
+    imgui::end();
+    if s.show_demo {
+        imgui::show_demo_window_closable(&mut s.show_demo);
+    }
+}
+
+fn main() {
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::set_config_flags(raylib::FLAG_MSAA_4X_HINT | raylib::FLAG_VSYNC_HINT);
+    raylib::init_window(SCREEN_W, SCREEN_H, "Fountain");
+    raylib::set_target_fps(60);
+    imgui_raylib::setup(true);
+
+    let mut settings = Settings {
+        rate: 800.0,
+        speed: 520.0,
+        spread: 28.0,
+        angle: 0.0,
+        gravity: 700.0,
+        life: 2.5,
+        size: 3.0,
+        start: [1.0, 0.85, 0.3, 1.0],
+        end: [0.9, 0.2, 0.5, 1.0],
+        fade: true,
+        paused: false,
+        show_demo: false,
+    };
+    let mut fountain = Fountain {
+        particles: Vec::with_capacity(MAX_PARTICLES),
+        origin: Vector2::new(SCREEN_W as f32 * 0.6, SCREEN_H as f32 - 60.0),
+        owed: 0.0,
+        rng: Rng::from_time(),
+    };
+    let mut frame_ms: [f32; 120] = [0.0; 120];
+
+    while !raylib::window_should_close() {
+        let dt = raylib::frame_time();
+        let mut i = 0;
+        while i + 1 < HISTORY {
+            frame_ms[i] = frame_ms[i + 1];
+            i += 1;
+        }
+        frame_ms[HISTORY - 1] = dt * 1000.0;
+
+        // the mouse is ImGui's while it is over a window of ImGui's
+        if !imgui::io().want_capture_mouse() && raylib::is_mouse_button_down(raylib::MOUSE_BUTTON_LEFT) {
+            fountain.origin = raylib::mouse_position();
+        }
+        if !settings.paused {
+            fountain.update(&settings, dt);
+        }
+
+        raylib::begin_drawing();
+        raylib::clear_background(Color::rgb(18, 18, 24));
+        fountain.draw(&settings);
+        raylib::draw_circle_v(fountain.origin, 6.0, Color::ray_white());
+
+        imgui_raylib::begin();
+        panel(&mut settings, &mut fountain, frame_ms.as_slice());
+        imgui_raylib::end();
+        raylib::end_drawing();
+    }
+
+    imgui_raylib::shutdown();
+    raylib::close_window();
+}

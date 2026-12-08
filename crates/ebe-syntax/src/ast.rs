@@ -93,6 +93,7 @@ ast_node! {
     PathSegment = PATH_SEGMENT;
     Trait = TRAIT;
     AssocType = ASSOC_TYPE;
+    TypeAlias = TYPE_ALIAS;
     TraitRef = TRAIT_REF;
     TypeBoundList = TYPE_BOUND_LIST;
     TypeBound = TYPE_BOUND;
@@ -122,6 +123,7 @@ ast_node! {
     StructExpr = STRUCT_EXPR;
     StructExprFieldList = STRUCT_EXPR_FIELD_LIST;
     StructExprField = STRUCT_EXPR_FIELD;
+    StructExprBase = STRUCT_EXPR_BASE;
     BlockExpr = BLOCK_EXPR;
     UncheckedExpr = UNCHECKED_EXPR;
     IfExpr = IF_EXPR;
@@ -177,6 +179,7 @@ ast_enum!(Item {
     Static(Static),
     Use(Use),
     ExternBlock(ExternBlock),
+    TypeAlias(TypeAlias),
 });
 
 ast_enum!(Type {
@@ -275,7 +278,8 @@ pub fn doc_comment(node: &SyntaxNode) -> Option<String> {
     let mut tok = node.first_token()?.prev_token();
     while let Some(t) = tok {
         match t.kind() {
-            COMMENT if t.text().starts_with("///") => {
+            // `////` is an ordinary comment, as in `ebe test --doc`
+            COMMENT if t.text().starts_with("///") && !t.text().starts_with("////") => {
                 lines.push(doc_line(t.text()));
             }
             WHITESPACE if t.text().matches('\n').count() <= 1 => {}
@@ -587,8 +591,25 @@ impl Trait {
     pub fn assoc_types(&self) -> impl Iterator<Item = AssocType> {
         children(&self.0)
     }
+    /// `const NAME: Type = value;` inside the block.
+    pub fn consts(&self) -> impl Iterator<Item = Const> {
+        children(&self.0)
+    }
     pub fn members(&self) -> impl Iterator<Item = Member> {
         members(&self.0)
+    }
+}
+
+impl TypeAlias {
+    pub fn name(&self) -> Option<Name> {
+        child(&self.0)
+    }
+    pub fn generic_params(&self) -> Option<GenericParams> {
+        child(&self.0)
+    }
+    /// The type the alias stands for, after `=`.
+    pub fn ty(&self) -> Option<Type> {
+        child(&self.0)
     }
 }
 
@@ -712,6 +733,10 @@ impl Impl {
         child(&self.0)
     }
     pub fn assoc_types(&self) -> impl Iterator<Item = AssocType> {
+        children(&self.0)
+    }
+    /// `const NAME: Type = value;` inside the block.
+    pub fn consts(&self) -> impl Iterator<Item = Const> {
         children(&self.0)
     }
     pub fn members(&self) -> impl Iterator<Item = Member> {
@@ -1007,6 +1032,16 @@ impl StructExpr {
         child::<StructExprFieldList>(&self.0)
             .into_iter()
             .flat_map(|l| children::<StructExprField>(&l.0))
+    }
+    /// `..base` at the end of the field list: the value the fields not named are taken from.
+    pub fn base(&self) -> Option<StructExprBase> {
+        child::<StructExprFieldList>(&self.0).and_then(|l| child(&l.0))
+    }
+}
+
+impl StructExprBase {
+    pub fn expr(&self) -> Option<Expr> {
+        child(&self.0)
     }
 }
 
@@ -1601,6 +1636,7 @@ pub fn item_name(item: &Item) -> Option<String> {
         Item::Const(it) => name_text(it.syntax()),
         Item::Static(it) => name_text(it.syntax()),
         Item::Trait(it) => name_text(it.syntax()),
+        Item::TypeAlias(it) => name_text(it.syntax()),
         Item::Impl(_) | Item::Use(_) | Item::ExternBlock(_) => None,
     }
 }

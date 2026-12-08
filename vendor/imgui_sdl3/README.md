@@ -39,7 +39,7 @@ fn main() {
 * `close()`, `set_title`, `window()` and `renderer()` are there for the rest.
 
 It works in the browser too (`--target wasm32-emscripten`), where SDL's renderer draws with
-WebGL. [`examples/sketch`](../../examples/sketch) is a complete program.
+WebGL. [`examples/sketch`](examples/sketch) is a complete program.
 
 ## The vendored files
 

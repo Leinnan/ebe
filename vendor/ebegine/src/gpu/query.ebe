@@ -1,0 +1,305 @@
+//! What is asked of the GPU and answered some frames later, without the frame waiting:
+//! the texels of a texture ([Readback]) and how long passes took ([GpuTimer]).
+
+use wgpu;
+
+/// The texels of a texture on their way back from the GPU: from
+/// [Gpu::read_texture_later]. Ask [Readback::take] once a frame until it has them.
+///
+/// ```ebe no_run
+/// # let gpu = Gpu::headless()?;
+/// # let scene = gpu.texture(&TextureDesc::target(640, 360, Format::Rgba8Srgb));
+/// # let mut shot: Option<Readback> = None;
+/// // the frame the picture is wanted
+/// shot = Some(gpu.read_texture_later(&scene, 0, 0));
+/// // every frame after
+/// if let Some(reading) = &mut shot {
+///     if let Some(answer) = reading.take(&gpu) {
+///         // `answer` is the texels, or why there are none
+///         shot = None;
+///     }
+/// }
+/// ```
+pub struct Readback {
+    buffer: wgpu::Buffer,
+    // none before the copy was submitted, and after the answer was taken
+    request: Option<wgpu::MapRequest>,
+    width: u32,
+    height: u32,
+    row: u32,
+    padded: u32,
+    finished: bool,
+}
+
+impl Readback {
+    /// How many texels wide the image is.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// How many texels high the image is.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Whether [Readback::take] has given its answer.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// The texels, rows from the top, once the GPU has them: `None` while it has not, and
+    /// after they were given once.
+    pub fn take(&mut self, gpu: &Gpu) -> Option<Result<Vec<u8>, Error>> {
+        if self.finished {
+            return None;
+        }
+        let _ = gpu.device.poll(false);
+        let answer = match &self.request {
+            Some(request) => request.result(),
+            None => None,
+        };
+        let Some(answer) = answer else { return None };
+        self.finished = true;
+        self.request = None;
+        match answer {
+            Ok(_) => {}
+            Err(error) => return Some(Err(Error::Read(String::from(error.message())))),
+        }
+        let size = (self.padded * self.height) as u64;
+        let mapped = self.buffer.mapped_range(0, size);
+        let mut texels: Vec<u8> = Vec::with_capacity((self.row * self.height) as usize);
+        let mut y = 0;
+        while y < self.height {
+            let start = (y * self.padded) as usize;
+            texels.extend_from_slice(mapped[start..start + self.row as usize]);
+            y += 1;
+        }
+        self.buffer.unmap();
+        Some(Ok(texels))
+    }
+}
+
+/// How long one pass took on the GPU.
+pub struct PassTime {
+    /// The name the pass was timed under.
+    pub name: String,
+    /// The time between its start and its end, in milliseconds.
+    pub ms: f32,
+}
+
+/// Where a pass writes the times of its start and end: from [GpuTimer::time], for
+/// [PassDesc::timing].
+#[copy]
+pub struct PassTiming {
+    set: &wgpu::QuerySet,
+    first: u32,
+}
+
+// a buffer the times of one frame are read from
+struct TimerSlot {
+    buffer: wgpu::Buffer,
+    // 0 free, 1 written by a frame, 2 asked to be mapped
+    state: u32,
+    request: Option<wgpu::MapRequest>,
+    names: Vec<String>,
+}
+
+/// Measures how long passes take on the GPU itself, which a clock around the calls that
+/// record them cannot tell. The answer for a frame comes a few frames later:
+/// [GpuTimer::times] is the last one that has come.
+///
+/// It needs timestamp queries ([Caps::timestamps]); without them it times nothing and
+/// [GpuTimer::times] stays empty.
+///
+/// ```ebe no_run
+/// # use core::math3d::Vec4;
+/// # let gpu = Gpu::headless()?;
+/// # let scene = gpu.texture(&TextureDesc::target(640, 360, Format::Rgba8Srgb));
+/// # let encoder = gpu.encoder("frame");
+/// # let scene_pass = PassDesc::new([ColorAttachment::clear(scene.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice());
+/// let mut timer = gpu.timer(8);
+/// // each frame
+/// timer.begin(&gpu);
+/// {
+///     let pass = encoder.render_pass(&PassDesc { timing: timer.time("scene"), ..scene_pass });
+///     // draw
+/// }
+/// timer.resolve(&encoder);
+/// for time in timer.times().iter() {
+///     println("{}: {} ms", time.name, time.ms);
+/// }
+/// ```
+pub struct GpuTimer {
+    set: Option<wgpu::QuerySet>,
+    resolved: Option<wgpu::Buffer>,
+    slots: Vec<TimerSlot>,
+    // the passes timed this frame
+    names: Vec<String>,
+    capacity: u32,
+    // nanoseconds a tick
+    period: f32,
+    times: Vec<PassTime>,
+}
+
+// how many frames' answers can be on their way at once
+const TIMER_SLOTS: usize = 4;
+
+impl GpuTimer {
+    /// Whether it can time passes: whether the GPU has timestamp queries.
+    pub fn is_supported(&self) -> bool {
+        self.set.is_some()
+    }
+
+    /// Starts a frame: takes the answers that have come and forgets the passes of the
+    /// frame before.
+    pub fn begin(&mut self, gpu: &Gpu) {
+        self.names.clear();
+        if self.set.is_none() {
+            return;
+        }
+        let _ = gpu.device.poll(false);
+        for index in 0..self.slots.len() {
+            if self.slots[index].state == 2 {
+                let answer = match &self.slots[index].request {
+                    Some(request) => request.result(),
+                    None => None,
+                };
+                let Some(answer) = answer else { continue };
+                self.slots[index].request = None;
+                self.slots[index].state = 0;
+                if answer.is_err() {
+                    continue;
+                }
+                let count = self.slots[index].names.len();
+                let mapped = self.slots[index].buffer.mapped_range(0, count as u64 * 16);
+                let mut times: Vec<PassTime> = Vec::with_capacity(count);
+                for pass in 0..count {
+                    if mapped.len() < (pass + 1) * 16 {
+                        break;
+                    }
+                    let (start, end) = (ticks(mapped, pass * 16), ticks(mapped, pass * 16 + 8));
+                    let ms = if end > start { ((end - start) as f64 * self.period as f64 / 1000000.0) as f32 } else { 0.0 };
+                    times.push(PassTime { name: self.slots[index].names[pass].clone(), ms });
+                }
+                self.slots[index].buffer.unmap();
+                self.times = times;
+            } else if self.slots[index].state == 1 {
+                // what wrote it was submitted with the frame before
+                let size = self.slots[index].names.len() as u64 * 16;
+                self.slots[index].request = Some(self.slots[index].buffer.map_async(wgpu::MAP_MODE_READ, 0, size));
+                self.slots[index].state = 2;
+            }
+        }
+    }
+
+    /// Where the pass called `name` writes its times: what goes in [PassDesc::timing].
+    /// `None`, which times nothing, without timestamp queries and past the number of
+    /// passes the timer was made for.
+    pub fn time(&mut self, name: str) -> Option<PassTiming> {
+        if self.names.len() as u32 >= self.capacity {
+            return None;
+        }
+        match &self.set {
+            Some(set) => {
+                self.names.push(String::from(name));
+                Some(PassTiming { set, first: (self.names.len() as u32 - 1) * 2 })
+            }
+            None => None,
+        }
+    }
+
+    /// Ends a frame's timing: records on `encoder`, after the frame's last timed pass,
+    /// the copy of the times to where they are read from.
+    pub fn resolve(&mut self, encoder: &Encoder) {
+        let count = self.names.len();
+        if count == 0 {
+            return;
+        }
+        let (Some(set), Some(resolved)) = (&self.set, &self.resolved) else { return };
+        for index in 0..self.slots.len() {
+            if self.slots[index].state != 0 {
+                continue;
+            }
+            encoder.raw.resolve_query_set(set, 0, count as u32 * 2, resolved, 0);
+            encoder.raw.copy_buffer_to_buffer(resolved, 0, &self.slots[index].buffer, 0, count as u64 * 16);
+            self.slots[index].names = self.names.clone();
+            self.slots[index].state = 1;
+            return;
+        }
+        // every slot is still on its way: this frame is not read
+    }
+
+    /// The passes of the last frame whose answer has come, in the order they were timed.
+    pub fn times(&self) -> [PassTime] {
+        self.times.as_slice()
+    }
+
+    /// How long the pass called `name` took, in milliseconds, in the last frame whose
+    /// answer has come.
+    pub fn ms(&self, name: str) -> Option<f32> {
+        for time in self.times.iter() {
+            if time.name.as_str() == name {
+                return Some(time.ms);
+            }
+        }
+        None
+    }
+
+    /// The time of all its passes together, in milliseconds.
+    pub fn total_ms(&self) -> f32 {
+        let mut sum = 0.0;
+        for time in self.times.iter() {
+            sum += time.ms;
+        }
+        sum
+    }
+}
+
+// the 64 bits at `at`, lowest byte first
+fn ticks(bytes: [u8], at: usize) -> u64 {
+    let mut value = 0u64;
+    for i in 0..8 {
+        value = value | ((bytes[at + i] as u64) << (i as u64 * 8));
+    }
+    value
+}
+
+impl Gpu {
+    /// Starts reading one image of one level of a [TextureDesc::readable] texture as it is
+    /// after what has been submitted so far, without waiting for the GPU: the [Readback]
+    /// has the texels some frames later. For screenshots and for what a game reads from
+    /// its own targets while it runs.
+    pub fn read_texture_later(&self, texture: &Texture, layer: u32, mip: u32) -> Readback {
+        let (width, height) = (level_size(texture.width, mip), level_size(texture.height, mip));
+        let row = width * texture.format.bytes_per_texel();
+        // a row in a copy starts at a multiple of 256 bytes
+        let padded = (row + 255) / 256 * 256;
+        let size = (padded * height) as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor::new(size, wgpu::BUFFER_USAGE_MAP_READ | wgpu::BUFFER_USAGE_COPY_DST));
+        let encoder = self.device.create_command_encoder("read back");
+        let from = wgpu::TexelCopyTextureInfo { mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, ..wgpu::TexelCopyTextureInfo::new(&texture.raw) };
+        encoder.copy_texture_to_buffer(&from, &wgpu::TexelCopyBufferInfo::new(&buffer, padded), wgpu::Extent3d::new(width, height));
+        self.queue.submit(encoder.finish());
+        let request = buffer.map_async(wgpu::MAP_MODE_READ, 0, size);
+        Readback { buffer, request: Some(request), width, height, row, padded, finished: false }
+    }
+
+    /// A timer of up to `passes` passes a frame. Without timestamp queries
+    /// ([Caps::timestamps]) it is one that times nothing.
+    pub fn timer(&self, passes: u32) -> GpuTimer {
+        let capacity = passes.max(1);
+        let mut timer = GpuTimer { set: None, resolved: None, slots: Vec::new(), names: Vec::new(), capacity, period: 1.0, times: Vec::new() };
+        if !self.caps.timestamps {
+            return timer;
+        }
+        let size = capacity as u64 * 16;
+        timer.set = Some(self.device.create_query_set("pass times", wgpu::QueryType::Timestamp, capacity * 2));
+        timer.resolved = Some(self.device.create_buffer(&wgpu::BufferDescriptor::new(size, wgpu::BUFFER_USAGE_QUERY_RESOLVE | wgpu::BUFFER_USAGE_COPY_SRC)));
+        for _ in 0..TIMER_SLOTS {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor::new(size, wgpu::BUFFER_USAGE_MAP_READ | wgpu::BUFFER_USAGE_COPY_DST));
+            timer.slots.push(TimerSlot { buffer, state: 0, request: None, names: Vec::new() });
+        }
+        timer.period = self.queue.timestamp_period();
+        timer
+    }
+}

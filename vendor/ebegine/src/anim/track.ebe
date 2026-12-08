@@ -1,0 +1,499 @@
+//! Timed animation events ([EventTrack]) and multi-channel keyframed property timelines
+//! ([Timeline], Godot `AnimationPlayer` parity) for animating scalars, vectors, rotations,
+//! colors, and discrete gameplay triggers over time without a GPU.
+
+use core::math3d::{Quat, Vec2, Vec3};
+use ebegine::kit::Ease;
+use gfx_core::Color;
+
+/// A named event marker fired when playback crosses [AnimEvent::time].
+pub struct AnimEvent {
+    /// Time in seconds from the start of the clip or timeline.
+    pub time: f32,
+    /// Event identifier (e.g. `"footstep_left"`, `"hit_start"`, `"sfx_swing"`).
+    pub name: String,
+    /// Optional numeric tag or payload ID.
+    pub tag: u32,
+}
+
+impl AnimEvent {
+    /// Creates an event marker.
+    pub fn new(time: f32, name: str, tag: u32) -> AnimEvent {
+        AnimEvent { time, name: String::from(name), tag }
+    }
+
+    /// Copies this event.
+    pub fn copy_event(&self) -> AnimEvent {
+        AnimEvent { time: self.time, name: self.name.clone(), tag: self.tag }
+    }
+}
+
+/// Ordered list of [AnimEvent]s attached to a clip, state, or [Timeline].
+pub struct EventTrack {
+    events: Vec<AnimEvent>,
+}
+
+impl EventTrack {
+    /// Empty event track.
+    pub fn new() -> EventTrack {
+        EventTrack { events: Vec::new() }
+    }
+
+    /// Adds an event at `time` seconds, keeping events sorted by time.
+    pub fn add(&mut self, time: f32, name: str, tag: u32) {
+        self.events.push(AnimEvent::new(time.max(0.0), name, tag));
+        let mut i = self.events.len() - 1;
+        while i > 0 && self.events[i - 1].time > self.events[i].time {
+            let tmp = self.events[i].copy_event();
+            self.events[i] = self.events[i - 1].copy_event();
+            self.events[i - 1] = tmp;
+            i -= 1;
+        }
+    }
+
+    /// Number of registered events.
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Collects all events crossed while advancing from `prev_t` to `next_t` (handling wrap
+    /// when `looping` is true and `next_t < prev_t`).
+    pub fn collect_between(&self, prev_t: f32, next_t: f32, duration: f32, looping: bool, out: &mut Vec<AnimEvent>) {
+        if self.events.is_empty() || duration <= 0.0 {
+            return;
+        }
+        if !looping || next_t >= prev_t {
+            for e in self.events.iter() {
+                if e.time >= prev_t && e.time < next_t {
+                    out.push(e.copy_event());
+                }
+            }
+        } else {
+            // Wrapped around end of clip: [prev_t, duration) then [0, next_t)
+            for e in self.events.iter() {
+                if e.time >= prev_t && e.time <= duration {
+                    out.push(e.copy_event());
+                }
+            }
+            for e in self.events.iter() {
+                if e.time >= 0.0 && e.time < next_t {
+                    out.push(e.copy_event());
+                }
+            }
+        }
+    }
+}
+
+#[copy]
+struct FloatKey {
+    time: f32,
+    value: f32,
+    ease: Ease,
+}
+
+#[copy]
+struct Vec2Key {
+    time: f32,
+    value: Vec2,
+    ease: Ease,
+}
+
+#[copy]
+struct Vec3Key {
+    time: f32,
+    value: Vec3,
+    ease: Ease,
+}
+
+#[copy]
+struct QuatKey {
+    time: f32,
+    value: Quat,
+    ease: Ease,
+}
+
+#[copy]
+struct ColorKey {
+    time: f32,
+    value: Color,
+    ease: Ease,
+}
+
+struct NamedTrack<K> {
+    name: String,
+    keys: Vec<K>,
+}
+
+/// Multi-channel keyframed property and event animation player (Godot `AnimationPlayer`
+/// parity): animates named `f32`, `Vec2`, `Vec3`, `Quat`, and `Color` tracks alongside
+/// discrete [AnimEvent] markers.
+pub struct Timeline {
+    duration: f32,
+    time: f32,
+    /// Playback speed multiplier (`1.0` normal, `0.0` paused).
+    pub speed: f32,
+    /// Whether playback wraps back to `0.0` upon reaching [Timeline::duration].
+    pub looping: bool,
+    floats: Vec<NamedTrack<FloatKey>>,
+    vec2s: Vec<NamedTrack<Vec2Key>>,
+    vec3s: Vec<NamedTrack<Vec3Key>>,
+    quats: Vec<NamedTrack<QuatKey>>,
+    colors: Vec<NamedTrack<ColorKey>>,
+    events: EventTrack,
+}
+
+impl Timeline {
+    /// Creates an empty timeline of `duration` seconds.
+    pub fn new(duration: f32, looping: bool) -> Timeline {
+        Timeline {
+            duration: duration.max(0.0001),
+            time: 0.0,
+            speed: 1.0,
+            looping,
+            floats: Vec::new(),
+            vec2s: Vec::new(),
+            vec3s: Vec::new(),
+            quats: Vec::new(),
+            colors: Vec::new(),
+            events: EventTrack::new(),
+        }
+    }
+
+    /// Total duration in seconds.
+    pub fn duration(&self) -> f32 {
+        self.duration
+    }
+
+    /// Current playback time in seconds.
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    /// Seeks to `seconds` without firing skipped events.
+    pub fn set_time(&mut self, seconds: f32) {
+        if self.looping {
+            self.time = seconds - (seconds / self.duration).floor() * self.duration;
+        } else {
+            self.time = seconds.clamp(0.0, self.duration);
+        }
+    }
+
+    /// True when a non-looping timeline has reached its end.
+    pub fn is_finished(&self) -> bool {
+        !self.looping && self.time >= self.duration
+    }
+
+    /// Adds a scalar keyframe to named track `track`.
+    pub fn add_f32(&mut self, track: str, time: f32, value: f32, ease: Ease) {
+        let idx = find_or_create_f32(&mut self.floats, track);
+        let keys = &mut self.floats[idx].keys;
+        keys.push(FloatKey { time, value, ease });
+        let mut i = keys.len() - 1;
+        while i > 0 && keys[i - 1].time > keys[i].time {
+            let tmp = keys[i];
+            keys[i] = keys[i - 1];
+            keys[i - 1] = tmp;
+            i -= 1;
+        }
+    }
+
+    /// Adds a `Vec2` keyframe to named track `track`.
+    pub fn add_vec2(&mut self, track: str, time: f32, value: Vec2, ease: Ease) {
+        let idx = find_or_create_vec2(&mut self.vec2s, track);
+        let keys = &mut self.vec2s[idx].keys;
+        keys.push(Vec2Key { time, value, ease });
+        let mut i = keys.len() - 1;
+        while i > 0 && keys[i - 1].time > keys[i].time {
+            let tmp = keys[i];
+            keys[i] = keys[i - 1];
+            keys[i - 1] = tmp;
+            i -= 1;
+        }
+    }
+
+    /// Adds a `Vec3` keyframe to named track `track`.
+    pub fn add_vec3(&mut self, track: str, time: f32, value: Vec3, ease: Ease) {
+        let idx = find_or_create_vec3(&mut self.vec3s, track);
+        let keys = &mut self.vec3s[idx].keys;
+        keys.push(Vec3Key { time, value, ease });
+        let mut i = keys.len() - 1;
+        while i > 0 && keys[i - 1].time > keys[i].time {
+            let tmp = keys[i];
+            keys[i] = keys[i - 1];
+            keys[i - 1] = tmp;
+            i -= 1;
+        }
+    }
+
+    /// Adds a `Quat` rotation keyframe to named track `track` (slerp interpolated).
+    pub fn add_quat(&mut self, track: str, time: f32, value: Quat, ease: Ease) {
+        let idx = find_or_create_quat(&mut self.quats, track);
+        let keys = &mut self.quats[idx].keys;
+        keys.push(QuatKey { time, value, ease });
+        let mut i = keys.len() - 1;
+        while i > 0 && keys[i - 1].time > keys[i].time {
+            let tmp = keys[i];
+            keys[i] = keys[i - 1];
+            keys[i - 1] = tmp;
+            i -= 1;
+        }
+    }
+
+    /// Adds a `Color` keyframe to named track `track`.
+    pub fn add_color(&mut self, track: str, time: f32, value: Color, ease: Ease) {
+        let idx = find_or_create_color(&mut self.colors, track);
+        let keys = &mut self.colors[idx].keys;
+        keys.push(ColorKey { time, value, ease });
+        let mut i = keys.len() - 1;
+        while i > 0 && keys[i - 1].time > keys[i].time {
+            let tmp = keys[i];
+            keys[i] = keys[i - 1];
+            keys[i - 1] = tmp;
+            i -= 1;
+        }
+    }
+
+    /// Adds a named event trigger at `time` seconds.
+    pub fn add_event(&mut self, time: f32, name: str, tag: u32) {
+        self.events.add(time, name, tag);
+    }
+
+    /// Advances playback by `dt * speed` seconds and returns all [AnimEvent]s crossed.
+    pub fn update(&mut self, dt: f32) -> Vec<AnimEvent> {
+        let mut fired: Vec<AnimEvent> = Vec::new();
+        let step = dt * self.speed;
+        if step <= 0.0 {
+            return fired;
+        }
+        let prev = self.time;
+        let mut next = prev + step;
+        if self.looping {
+            next = next - (next / self.duration).floor() * self.duration;
+            self.events.collect_between(prev, next, self.duration, true, &mut fired);
+        } else {
+            let clamped = next.min(self.duration);
+            // Include events exactly at duration when reaching the end
+            let query_end = if clamped >= self.duration && prev < self.duration { self.duration + 0.0001 } else { clamped };
+            self.events.collect_between(prev, query_end, self.duration, false, &mut fired);
+            next = clamped;
+        }
+        self.time = next;
+        fired
+    }
+
+    /// Evaluates a scalar track at the current [Timeline::time].
+    pub fn f32(&self, track: str) -> Option<f32> {
+        for tr in self.floats.iter() {
+            if tr.name.as_str() == track {
+                return sample_f32_keys(tr.keys.as_slice(), self.time);
+            }
+        }
+        None
+    }
+
+    /// Evaluates a `Vec2` track at the current [Timeline::time].
+    pub fn vec2(&self, track: str) -> Option<Vec2> {
+        for tr in self.vec2s.iter() {
+            if tr.name.as_str() == track {
+                return sample_vec2_keys(tr.keys.as_slice(), self.time);
+            }
+        }
+        None
+    }
+
+    /// Evaluates a `Vec3` track at the current [Timeline::time].
+    pub fn vec3(&self, track: str) -> Option<Vec3> {
+        for tr in self.vec3s.iter() {
+            if tr.name.as_str() == track {
+                return sample_vec3_keys(tr.keys.as_slice(), self.time);
+            }
+        }
+        None
+    }
+
+    /// Evaluates a `Quat` track (using slerp) at the current [Timeline::time].
+    pub fn quat(&self, track: str) -> Option<Quat> {
+        for tr in self.quats.iter() {
+            if tr.name.as_str() == track {
+                return sample_quat_keys(tr.keys.as_slice(), self.time);
+            }
+        }
+        None
+    }
+
+    /// Evaluates a `Color` track at the current [Timeline::time].
+    pub fn color(&self, track: str) -> Option<Color> {
+        for tr in self.colors.iter() {
+            if tr.name.as_str() == track {
+                return sample_color_keys(tr.keys.as_slice(), self.time);
+            }
+        }
+        None
+    }
+}
+
+fn find_or_create_f32(list: &mut Vec<NamedTrack<FloatKey>>, name: str) -> usize {
+    for i in 0..list.len() {
+        if list[i].name.as_str() == name {
+            return i;
+        }
+    }
+    list.push(NamedTrack { name: String::from(name), keys: Vec::new() });
+    list.len() - 1
+}
+
+fn find_or_create_vec2(list: &mut Vec<NamedTrack<Vec2Key>>, name: str) -> usize {
+    for i in 0..list.len() {
+        if list[i].name.as_str() == name {
+            return i;
+        }
+    }
+    list.push(NamedTrack { name: String::from(name), keys: Vec::new() });
+    list.len() - 1
+}
+
+fn find_or_create_vec3(list: &mut Vec<NamedTrack<Vec3Key>>, name: str) -> usize {
+    for i in 0..list.len() {
+        if list[i].name.as_str() == name {
+            return i;
+        }
+    }
+    list.push(NamedTrack { name: String::from(name), keys: Vec::new() });
+    list.len() - 1
+}
+
+fn find_or_create_quat(list: &mut Vec<NamedTrack<QuatKey>>, name: str) -> usize {
+    for i in 0..list.len() {
+        if list[i].name.as_str() == name {
+            return i;
+        }
+    }
+    list.push(NamedTrack { name: String::from(name), keys: Vec::new() });
+    list.len() - 1
+}
+
+fn find_or_create_color(list: &mut Vec<NamedTrack<ColorKey>>, name: str) -> usize {
+    for i in 0..list.len() {
+        if list[i].name.as_str() == name {
+            return i;
+        }
+    }
+    list.push(NamedTrack { name: String::from(name), keys: Vec::new() });
+    list.len() - 1
+}
+
+fn sample_f32_keys(keys: [FloatKey], t: f32) -> Option<f32> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 || t <= keys[0].time {
+        return Some(keys[0].value);
+    }
+    let last = keys.len() - 1;
+    if t >= keys[last].time {
+        return Some(keys[last].value);
+    }
+    for i in 0..last {
+        let a = keys[i];
+        let b = keys[i + 1];
+        if t >= a.time && t <= b.time {
+            let u = ((t - a.time) / (b.time - a.time).max(0.0001)).clamp(0.0, 1.0);
+            let e = a.ease.apply(u);
+            return Some(a.value + (b.value - a.value) * e);
+        }
+    }
+    Some(keys[last].value)
+}
+
+fn sample_vec2_keys(keys: [Vec2Key], t: f32) -> Option<Vec2> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 || t <= keys[0].time {
+        return Some(keys[0].value);
+    }
+    let last = keys.len() - 1;
+    if t >= keys[last].time {
+        return Some(keys[last].value);
+    }
+    for i in 0..last {
+        let a = keys[i];
+        let b = keys[i + 1];
+        if t >= a.time && t <= b.time {
+            let u = ((t - a.time) / (b.time - a.time).max(0.0001)).clamp(0.0, 1.0);
+            let e = a.ease.apply(u);
+            return Some(a.value + (b.value - a.value) * e);
+        }
+    }
+    Some(keys[last].value)
+}
+
+fn sample_vec3_keys(keys: [Vec3Key], t: f32) -> Option<Vec3> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 || t <= keys[0].time {
+        return Some(keys[0].value);
+    }
+    let last = keys.len() - 1;
+    if t >= keys[last].time {
+        return Some(keys[last].value);
+    }
+    for i in 0..last {
+        let a = keys[i];
+        let b = keys[i + 1];
+        if t >= a.time && t <= b.time {
+            let u = ((t - a.time) / (b.time - a.time).max(0.0001)).clamp(0.0, 1.0);
+            let e = a.ease.apply(u);
+            return Some(a.value + (b.value - a.value) * e);
+        }
+    }
+    Some(keys[last].value)
+}
+
+fn sample_quat_keys(keys: [QuatKey], t: f32) -> Option<Quat> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 || t <= keys[0].time {
+        return Some(keys[0].value);
+    }
+    let last = keys.len() - 1;
+    if t >= keys[last].time {
+        return Some(keys[last].value);
+    }
+    for i in 0..last {
+        let a = keys[i];
+        let b = keys[i + 1];
+        if t >= a.time && t <= b.time {
+            let u = ((t - a.time) / (b.time - a.time).max(0.0001)).clamp(0.0, 1.0);
+            let e = a.ease.apply(u);
+            return Some(a.value.slerp(b.value, e));
+        }
+    }
+    Some(keys[last].value)
+}
+
+fn sample_color_keys(keys: [ColorKey], t: f32) -> Option<Color> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 || t <= keys[0].time {
+        return Some(keys[0].value);
+    }
+    let last = keys.len() - 1;
+    if t >= keys[last].time {
+        return Some(keys[last].value);
+    }
+    for i in 0..last {
+        let a = keys[i];
+        let b = keys[i + 1];
+        if t >= a.time && t <= b.time {
+            let u = ((t - a.time) / (b.time - a.time).max(0.0001)).clamp(0.0, 1.0);
+            let e = a.ease.apply(u);
+            let lerp_u8 = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * e).round().clamp(0.0, 255.0) as u8 };
+            return Some(Color::rgba(lerp_u8(a.value.r, b.value.r), lerp_u8(a.value.g, b.value.g), lerp_u8(a.value.b, b.value.b), lerp_u8(a.value.a, b.value.a)));
+        }
+    }
+    Some(keys[last].value)
+}

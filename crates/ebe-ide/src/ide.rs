@@ -11,7 +11,7 @@ use ebe_sema::item_tree::{DefKind, VariantKind};
 use ebe_sema::scope::{AdtKind, Env, PackageScope};
 use ebe_sema::ty::{DefId, FileId, Ty};
 use ebe_sema::{IdeRef, Symbol};
-use ebe_syntax::{AstNode, SyntaxKind, WalkEvent, ast};
+use ebe_syntax::{AstNode, SyntaxKind, SyntaxNode, WalkEvent, ast};
 
 pub(crate) struct Ide<'a, 'e>(pub &'a mut Session<'e>);
 
@@ -112,6 +112,7 @@ pub enum SymbolKind {
     Field,
     Constant,
     Trait,
+    TypeAlias,
 }
 
 /// An item of a file, for an editor's outline.
@@ -185,7 +186,7 @@ const PRIMITIVES: &[&str] = &[
     "char", "str",
 ];
 
-fn is_ident_byte(b: u8) -> bool {
+pub(crate) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
@@ -202,8 +203,43 @@ fn ref_at(refs: &[IdeRef], offset: u32) -> Option<&IdeRef> {
     refs.iter().filter(|r| r.span.0 <= offset && offset <= r.span.1).min_by_key(|r| r.span.1 - r.span.0)
 }
 
+fn def_location(session: &Session<'_>, env: &Env, id: DefId) -> Option<Location> {
+    let span = env.scope_of(id.file)?.def_info.get(&id)?.name_span;
+    let target = session.logical_of(id.file)?;
+    Some(Location { path: session.absolute(&target), span })
+}
+
+fn lexical_scope(root: &SyntaxNode, decl: Span) -> Option<Span> {
+    let node = root.token_at_offset(decl.0.into()).right_biased()?.parent()?;
+    let owner = node.ancestors().find(|node| matches!(node.kind(),
+        SyntaxKind::LET_STMT | SyntaxKind::LET_COND | SyntaxKind::MATCH_ARM | SyntaxKind::FOR_EXPR
+        | SyntaxKind::PARAM_LIST | SyntaxKind::CLOSURE_PARAM
+    ))?;
+    let span = |node: &SyntaxNode| (node.text_range().start().into(), node.text_range().end().into());
+    let body = match owner.kind() {
+        SyntaxKind::LET_STMT => return Some((span(&owner).1, span(&owner.parent()?).1)),
+        SyntaxKind::LET_COND => {
+            let parent = owner.parent()?;
+            if let Some(expr) = ast::IfExpr::cast(parent.clone()) { expr.then_branch()? }
+            else { ast::WhileExpr::cast(parent)?.body()? }.syntax().clone()
+        }
+        SyntaxKind::MATCH_ARM => return Some((decl.1, span(&owner).1)),
+        SyntaxKind::FOR_EXPR => ast::ForExpr::cast(owner)?.body()?.syntax().clone(),
+        SyntaxKind::PARAM_LIST => ast::Fn::cast(owner.parent()?)?.body()?.syntax().clone(),
+        SyntaxKind::CLOSURE_PARAM => ast::ClosureExpr::cast(owner.parent()?)?.body()?.syntax().clone(),
+        _ => return None,
+    };
+    Some(span(&body))
+}
+
 fn fence(code: &str) -> String {
     format!("```ebe\n{code}\n```")
+}
+
+/// A doc comment as a hover shows it: its examples as Ebe, without their hidden lines, as on
+/// the documentation's pages.
+fn shown_doc(doc: &str) -> String {
+    ebe_doc_model::examples::for_display(doc)
 }
 
 fn describe_def(env: &Env, id: DefId) -> Option<String> {
@@ -245,6 +281,13 @@ fn describe_def(env: &Env, id: DefId) -> Option<String> {
                 format!("enum {}{generics} {{\n{}\n}}", adt.name, body.join("\n"))
             }
         }
+    } else if let Some(alias) = scope.aliases.get(&id) {
+        let generics = if alias.generics.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", alias.generics.join(", "))
+        };
+        format!("type {}{generics} = {}", alias.name, env.display(&alias.ty, &alias.generics))
     } else if let Some(tr) = scope.traits.get(&id) {
         let generics = if tr.generics.len() > 1 {
             format!("<{}>", tr.generics[1..].join(", "))
@@ -271,7 +314,7 @@ fn describe_def(env: &Env, id: DefId) -> Option<String> {
     };
     let pkg = if scope.path.is_empty() { String::new() } else { format!("{}\n\n", scope.path.replace('/', "::")) };
     Some(match doc {
-        Some(doc) => format!("{pkg}{}\n\n{doc}", fence(&code)),
+        Some(doc) => format!("{pkg}{}\n\n{}", fence(&code), shown_doc(&doc)),
         None => format!("{pkg}{}", fence(&code)),
     })
 }
@@ -293,6 +336,10 @@ fn builtin_doc(name: &str) -> &'static str {
         "include_bytes" => "`include_bytes(\"path\") -> [u8]`: the contents of a file, put in the program when it is built. The path is relative to the file the call is in.",
         "size_of" => "`size_of::<T>() -> usize`: size of `T` in bytes.",
         "align_of" => "`align_of::<T>() -> usize`: alignment of `T` in bytes.",
+        "needs_drop" => "`needs_drop::<T>() -> bool`: whether dropping a `T` does anything; false for numbers and plain structs, so a container can skip dropping them one by one.",
+        "is_copy" => "`is_copy::<T>() -> bool`: whether a `T` is copied rather than moved, so that copying its bytes clones it.",
+        "type_id" => "`type_id::<T>() -> u64`: a number naming the type, the same in every build (the hash of its full path, equal to `TypeInfo.id` for a `#[reflect]` type). For tables keyed by type.",
+        "type_name" => "`type_name::<T>() -> str`: the type's full path, as `core::string::String`.",
         "type_info" => "`type_info::<T>() -> &reflect::TypeInfo`: the description of a `#[reflect]` type: its name, size, fields and variants. See `core::reflect`.",
         "null" => "`null::<T>() -> *T`: the null pointer.",
         "slice_from_raw" => "`slice_from_raw(ptr: *T, len: usize) -> [T]` (unchecked).",
@@ -639,13 +686,30 @@ impl Ide<'_, '_> {
 }
 
 impl Ide<'_, '_> {
+    /// A hover's text with the code that its doc comment shows from files of the package
+    /// (`file="examples/blink.ebe"`) put in, as on the pages.
+    fn with_snippets(&self, text: String, file: FileId) -> String {
+        if !text.contains("file=") {
+            return text;
+        }
+        let Some(root) = self.logical_of(file).and_then(|l| ebe_engine::find_root(&self.absolute(&l))) else {
+            return text;
+        };
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).map_err(|e| e.to_string());
+        let (expanded, _) = ebe_doc_model::examples::expand_snippets(&text, &read);
+        shown_doc(&expanded)
+    }
+
     pub fn hover(&mut self, path: &Path, offset: u32) -> Option<Hover> {
         let logical = self.logical(path)?;
         let refs = self.refs(&logical);
         let env = self.packages().env.clone();
         let r = ref_at(&refs, offset)?;
         let contents = match &r.symbol {
-            Symbol::Def(id) => describe_def(&env, *id)?,
+            Symbol::Def(id) => {
+                let text = describe_def(&env, *id)?;
+                self.with_snippets(text, id.file)
+            }
             Symbol::Variant(adt, idx) => {
                 let def = env.adt(*adt)?;
                 let v = def.variants().get(*idx as usize)?;
@@ -654,7 +718,7 @@ impl Ide<'_, '_> {
                 let args = if tys.is_empty() { String::new() } else { format!("({})", tys.join(", ")) };
                 let code = fence(&format!("{}::{}{args}", def.name, v.name));
                 match &v.doc {
-                    Some(doc) => format!("{code}\n\n{doc}"),
+                    Some(doc) => format!("{code}\n\n{}", shown_doc(doc)),
                     None => code,
                 }
             }
@@ -665,7 +729,7 @@ impl Ide<'_, '_> {
                     .and_then(|def| def.fields(*variant).get(*idx as usize))
                     .and_then(|f| f.doc.as_ref());
                 match doc {
-                    Some(doc) => format!("{code}\n\n{doc}"),
+                    Some(doc) => format!("{code}\n\n{}", shown_doc(doc)),
                     None => code,
                 }
             }
@@ -687,13 +751,8 @@ impl Ide<'_, '_> {
         let refs = self.refs(&logical);
         let env = self.packages().env.clone();
         let r = ref_at(&refs, offset)?;
-        let def_location = |s: &Session, id: DefId| -> Option<Location> {
-            let span = env.scope_of(id.file)?.def_info.get(&id)?.name_span;
-            let target = s.logical_of(id.file)?;
-            Some(Location { path: s.absolute(&target), span })
-        };
         match &r.symbol {
-            Symbol::Def(id) => def_location(self, *id),
+            Symbol::Def(id) => def_location(self, &env, *id),
             Symbol::Variant(adt, _) | Symbol::Field(adt, _, _) => {
                 // jump to the declaration inside the type when it is in an analysed file
                 let target = self.logical_of(adt.file)?;
@@ -702,11 +761,47 @@ impl Ide<'_, '_> {
                     .iter()
                     .find(|t| t.decl && t.symbol == r.symbol)
                     .map(|t| Location { path: self.absolute(&target), span: t.span })
-                    .or_else(|| def_location(self, *adt))
+                    .or_else(|| def_location(self, &env, *adt))
             }
             Symbol::Local { decl, .. } => Some(Location { path: path.to_path_buf(), span: *decl }),
             Symbol::File(file) => Some(Location { path: PathBuf::from(file), span: (0, 0) }),
             _ => None,
+        }
+    }
+
+    pub fn type_definition(&mut self, path: &Path, offset: u32) -> Option<Location> {
+        let logical = self.logical(path)?;
+        let info = self.ide_info(&logical)?;
+        let env = self.packages().env.clone();
+        let reference = ref_at(&info.refs, offset);
+        let named_type = reference.and_then(|r| match &r.symbol {
+            Symbol::Def(id) if env.adt(*id).is_some() || env.trait_def(*id).is_some() => Some(*id),
+            Symbol::Variant(id, _) => Some(*id),
+            _ => None,
+        });
+        if let Some(id) = named_type {
+            return def_location(self, &env, id);
+        }
+        let precise = reference.and_then(|r| match &r.symbol {
+            Symbol::Local { decl, .. } => info.local_types.iter().find(|(span, _)| span == decl).map(|(_, ty)| ty),
+            Symbol::Def(id) => env.const_sig(*id).map(|sig| &sig.ty)
+                .or_else(|| env.static_sig(*id).map(|sig| &sig.ty)),
+            _ => None,
+        });
+        let mut ty = precise.or_else(|| {
+            let span = reference.map_or((offset, offset), |r| r.span);
+            info.types.iter()
+                .filter(|(expr, _)| expr.0 <= span.0 && span.1 <= expr.1 && span.0 < expr.1)
+                .min_by_key(|(expr, _)| expr.1 - expr.0)
+                .map(|(_, ty)| ty)
+        })?;
+        loop {
+            match ty {
+                Ty::Adt(id, _) => return def_location(self, &env, *id),
+                Ty::Dyn(dyn_ty) => return def_location(self, &env, dyn_ty.trait_ref.trait_id),
+                Ty::Ref(inner, _) | Ty::Ptr(inner) | Ty::Array(inner, _) | Ty::Slice(inner, _) => ty = inner,
+                _ => return None,
+            }
         }
     }
 
@@ -1093,6 +1188,7 @@ impl Ide<'_, '_> {
                     SymbolKind::Method
                 }
                 DefKind::Trait(_) => SymbolKind::Trait,
+                DefKind::TypeAlias(_) => SymbolKind::TypeAlias,
                 DefKind::Fn(_) => SymbolKind::Function,
                 DefKind::Const(_) | DefKind::Static(_) => SymbolKind::Constant,
                 DefKind::Struct(decl) => {
@@ -1162,6 +1258,25 @@ impl Ide<'_, '_> {
             .collect()
     }
 
+    fn rename_target(&mut self, logical: &str, offset: u32) -> Result<(Symbol, Vec<(String, IdeRef)>), String> {
+        let (symbol, found) = Self::occurrences(self, logical, offset)
+            .ok_or("there is nothing here that can be renamed")?;
+        if found.iter().any(|(file, _)| !file.starts_with("src/")) {
+            return Err("this name is defined or used outside the project and cannot be renamed here".into());
+        }
+        if !found.iter().any(|(_, reference)| reference.decl) {
+            return Err("the declaration of this name could not be resolved".into());
+        }
+        Ok((symbol, found))
+    }
+
+    pub fn prepare_rename(&mut self, path: &Path, offset: u32) -> Option<Span> {
+        let logical = self.logical(path)?;
+        let span = ref_at(&self.refs(&logical), offset)?.span;
+        self.rename_target(&logical, offset).ok()?;
+        Some(span)
+    }
+
     /// The edits that rename the symbol at `offset` to `new_name`: for each file, spans and
     /// the text to put there.
     pub fn rename(
@@ -1174,11 +1289,7 @@ impl Ide<'_, '_> {
             return Err(format!("`{new_name}` is not a valid name"));
         }
         let logical = self.logical(path).ok_or("this file is not part of the workspace")?;
-        let (symbol, mut found) = Self::occurrences(self, &logical, offset)
-            .ok_or("there is nothing here that can be renamed")?;
-        if found.iter().any(|(file, _)| !file.starts_with("src/")) {
-            return Err("this name is defined or used outside the project and cannot be renamed here".into());
-        }
+        let (symbol, mut found) = self.rename_target(&logical, offset)?;
         let (decl_file, decl) = found.iter().find(|(_, r)| r.decl)
             .map(|(file, r)| (file.clone(), r.clone()))
             .ok_or("the declaration of this name could not be resolved")?;
@@ -1368,23 +1479,20 @@ impl Ide<'_, '_> {
                 _ => {}
             }
         } else {
-            // variables of the function around the cursor that are declared above it
-            let function = self.items(&logical).and_then(|items| {
-                items
-                    .tree
-                    .defs
-                    .iter()
-                    .filter(|d| matches!(d.kind, DefKind::Fn(_)))
-                    .map(|d| d.span)
-                    .find(|span| span.0 as usize <= offset && offset <= span.1 as usize)
-            });
-            if let Some(function) = function {
-                for r in self.refs(&logical) {
-                    let Symbol::Local { .. } = r.symbol else { continue };
+            if let Some(parsed) = self.parse(&logical) {
+                let root = parsed.parse.syntax();
+                // Later declarations shadow earlier declarations in enclosing scopes.
+                for r in self.refs(&logical).iter().rev() {
+                    let Symbol::Local { decl, .. } = r.symbol else { continue };
+                    if !r.decl || decl.1 as usize > start {
+                        continue;
+                    }
                     let name = text.get(r.span.0 as usize..r.span.1 as usize).unwrap_or_default();
-                    let visible =
-                        r.decl && r.span.0 >= function.0 && (r.span.1 as usize) < start && name != "_";
-                    if visible && !out.iter().any(|c: &Completion| c.label == name) {
+                    let visible = lexical_scope(&root, decl).is_some_and(|(lo, hi)| {
+                        lo as usize <= start
+                            && (start < hi as usize || start == text.len() && start == hi as usize)
+                    });
+                    if visible && name != "_" && !out.iter().any(|c: &Completion| c.label == name) {
                         let detail = r.detail.as_deref().and_then(|d| d.split_once(": ")).map(|d| d.1.to_string());
                         out.push(Completion { label: name.to_string(), kind: CompletionKind::Variable, detail });
                     }
@@ -1426,35 +1534,33 @@ impl Ide<'_, '_> {
     /// The function whose arguments the cursor is among, and which argument it is at.
     pub fn signature_help(&mut self, path: &Path, offset: u32) -> Option<SignatureHelp> {
         let logical = self.logical(path)?;
-        let (text, _) = self.text(&logical)?;
-        let bytes = text.as_bytes();
-        // walk back to the parenthesis the cursor is inside, counting the commas on the way
-        let mut depth = 0;
-        let mut active = 0;
-        let mut at = (offset as usize).min(bytes.len());
-        let open = loop {
-            if at == 0 {
-                return None;
+        let parsed = self.parse(&logical)?;
+        let root = parsed.parse.syntax();
+        let cursor = ebe_syntax::TextSize::from(offset).min(root.text_range().end());
+        let args = root.token_at_offset(cursor).left_biased()?.parent()?.ancestors().find(|node| {
+            node.kind() == SyntaxKind::ARG_LIST && node.text_range().start() < cursor
+                && !node.children_with_tokens().filter_map(|e| e.into_token())
+                    .any(|token| token.kind() == SyntaxKind::R_PAREN && token.text_range().end() <= cursor)
+        })?;
+        let active = args.children_with_tokens().filter_map(|e| e.into_token())
+            .filter(|token| token.kind() == SyntaxKind::COMMA && token.text_range().end() <= cursor)
+            .count();
+        let call = args.parent()?;
+        let is_method_call = call.kind() == SyntaxKind::METHOD_CALL_EXPR;
+        let callee = if let Some(method) = ast::MethodCallExpr::cast(call.clone()) {
+            method.name_ref()?.syntax().clone()
+        } else {
+            let mut callee = ast::CallExpr::cast(call)?.callee()?;
+            while let ast::Expr::Paren(paren) = callee {
+                callee = paren.expr()?;
             }
-            at -= 1;
-            match bytes[at] {
-                b')' | b']' | b'}' => depth += 1,
-                b'(' if depth == 0 => break at,
-                b'(' | b'[' | b'{' => depth -= 1,
-                b',' if depth == 0 => active += 1,
-                b';' if depth == 0 => return None,
-                _ => {}
-            }
-            if depth < 0 {
-                return None;
-            }
+            let ast::Expr::Path(path) = callee else { return None };
+            path.path()?.segments().last()?.name_ref()?.syntax().clone()
         };
-        let callee_end = text[..open].trim_end().len() as u32;
+        let callee_end: u32 = callee.text_range().end().into();
         let refs = self.refs(&logical);
         let env = self.packages().env.clone();
         let callee = refs.iter().find(|r| r.span.1 == callee_end)?;
-        // `value.method(` passes `value` as the first parameter
-        let is_method_call = text[..callee.span.0 as usize].trim_end().ends_with('.');
         let (label, params) = match &callee.symbol {
             Symbol::Def(id) => {
                 let sig = env.fn_sig(*id)?;

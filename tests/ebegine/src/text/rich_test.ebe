@@ -1,0 +1,131 @@
+// Rich text: spans laid out on shared baselines, and the markup that makes them.
+
+use ebegine::text;
+use ebegine::text::{Font, Span};
+use gfx_core::Color;
+
+/// Every character a tenth of its size wide.
+fn tenths(_font: usize, text: str, size: f32) -> f32 {
+    text.chars().count() as f32 * size * 0.1
+}
+
+/// Letters stand eight tenths of their size below the top of their line.
+fn eight_tenths(_font: usize, size: f32) -> f32 {
+    size * 0.8
+}
+
+fn white(text: str, size: f32) -> Span {
+    Span::new(text, size, Color::white())
+}
+
+#[test]
+fn spans_on_a_line_stand_on_one_baseline() {
+    let spans = [white("Hello ", 10.0), white("big", 30.0), white(" world", 10.0)];
+    let laid = text::lay_out(spans.as_slice(), None, 0.0, 2.0, tenths, eight_tenths);
+    assert_eq(laid.pieces.len(), 3);
+    assert_eq(laid.lines.len(), 1);
+    // the big word sets the line's ascent (24) and descent (6)
+    assert_eq(laid.height, 30.0);
+    // a space is of the span it is in
+    assert_eq(laid.pieces[0].text.as_str(), "Hello ");
+    assert_eq(laid.pieces[0].y, 16.0);
+    assert_eq(laid.pieces[1].text.as_str(), "big");
+    assert_eq(laid.pieces[1].x, 6.0);
+    assert_eq(laid.pieces[1].y, 0.0);
+    assert_eq(laid.pieces[2].text.as_str(), " world");
+    assert_eq(laid.pieces[2].x, 6.0 + 9.0);
+    assert_eq(laid.pieces[2].y, 16.0);
+    assert_eq(laid.width, 6.0 + 9.0 + 6.0);
+}
+
+#[test]
+fn spans_wrap_at_spaces_and_inside_long_words() {
+    let spans = [white("the quick ", 10.0), white("brown", 20.0), white(" fox jumps", 10.0)];
+    let laid = text::lay_out(spans.as_slice(), Some(14.0), 0.0, 2.0, tenths, eight_tenths);
+    // "the quick" is 9 wide; "brown" at 20 is 10 more, so it starts a line with " fox"
+    assert_eq(laid.lines.len(), 3);
+    assert_eq(laid.pieces[0].text.as_str(), "the quick");
+    assert_eq(laid.pieces[0].line, 0);
+    assert_eq(laid.pieces[1].text.as_str(), "brown");
+    assert_eq(laid.pieces[1].x, 0.0);
+    assert_eq(laid.pieces[1].line, 1);
+    assert_eq(laid.pieces[2].text.as_str(), " fox");
+    assert_eq(laid.pieces[3].text.as_str(), "jumps");
+    assert_eq(laid.pieces[3].line, 2);
+    // lines of 10, 20 and 10, two gaps between them
+    assert_eq(laid.pieces[1].y, 12.0);
+    assert_eq(laid.pieces[2].y, 12.0 + 8.0);
+    assert_eq(laid.pieces[3].y, 34.0);
+    assert_eq(laid.height, 44.0);
+    assert_eq(laid.lines[1], 14.0);
+
+    let long = [white("abcdefghijklmn op", 10.0)];
+    let laid = text::lay_out(long.as_slice(), Some(5.0), 0.0, 0.0, tenths, eight_tenths);
+    assert_eq(laid.lines.len(), 4);
+    assert_eq(laid.pieces[0].text.as_str(), "abcde");
+    assert_eq(laid.pieces[2].text.as_str(), "klmn");
+    assert_eq(laid.pieces[3].text.as_str(), "op");
+
+    // line breaks start lines, an empty one too, as tall as its text
+    let breaks = [white("one\n\ntwo", 10.0)];
+    let laid = text::lay_out(breaks.as_slice(), None, 0.0, 2.0, tenths, eight_tenths);
+    assert_eq(laid.lines.len(), 3);
+    assert_eq(laid.height, 34.0);
+    assert_eq(laid.pieces[1].y, 24.0);
+}
+
+#[test]
+fn lines_of_rich_text_align_in_a_box() {
+    let spans = [white("ab\nabcd", 10.0)];
+    let mut laid = text::lay_out(spans.as_slice(), None, 0.0, 0.0, tenths, eight_tenths);
+    laid.align(10.0, 0.5);
+    assert_eq(laid.pieces[0].x, 4.0);
+    assert_eq(laid.pieces[1].x, 3.0);
+    laid.align(10.0, 0.5);
+    assert_eq(laid.pieces[1].x, 6.0);
+}
+
+#[test]
+fn markup_styles_what_its_tags_enclose() {
+    let base = Span::new("", 16.0, Color::white());
+    let spans = text::markup("Talk to [color=#ffcc00]Mira [size=24]of the ford[/size][/color], [font=1]now[/]. [[sic]", &base).unwrap();
+    assert_eq(spans.len(), 6);
+    assert_eq(spans[0].text.as_str(), "Talk to ");
+    assert(spans[0].color == Color::white());
+    assert_eq(spans[1].text.as_str(), "Mira ");
+    assert(spans[1].color == Color::hex(0xffcc00));
+    assert_eq(spans[1].size, 16.0);
+    assert_eq(spans[2].text.as_str(), "of the ford");
+    assert_eq(spans[2].size, 24.0);
+    assert(spans[2].color == Color::hex(0xffcc00));
+    assert_eq(spans[3].text.as_str(), ", ");
+    assert(spans[3].color == Color::white());
+    assert_eq(spans[4].text.as_str(), "now");
+    assert_eq(spans[4].font, 1);
+    assert_eq(spans[5].text.as_str(), ". [sic]");
+    assert_eq(spans[5].font, 0);
+    let translucent = text::markup("[color=#ff000080]x[/color]", &base).unwrap();
+    assert(translucent[0].color == Color::rgba(255, 0, 0, 128));
+
+    assert_eq(text::markup("[bold]x", &base).err().unwrap().as_str(), "`[bold]` is no tag: tags are `[color=..]`, `[size=..]` and `[font=..]`");
+    assert_eq(text::markup("[color=red]x", &base).err().unwrap().as_str(), "`red` is no colour: colours are `#rrggbb` or `#rrggbbaa`");
+    assert_eq(text::markup("[size=10]x[/color]", &base).err().unwrap().as_str(), "`[/color]` closes `[size]`");
+    assert_eq(text::markup("x[/]", &base).err().unwrap().as_str(), "`[/]` closes no tag");
+    assert_eq(text::markup("x[size=10", &base).err().unwrap().as_str(), "`[size=10` has no `]`");
+}
+
+#[test]
+fn a_font_lays_out_spans_as_it_measures_them() {
+    let font = Font::measuring(DROID.to_vec()).unwrap();
+    let spans = [white("Hello ", 20.0), white("there", 20.0)];
+    let laid = font.lay_out(spans.as_slice(), None, 0.0);
+    assert_eq(laid.height, 20.0);
+    assert((laid.width - font.measure("Hello there", 20.0, 0.0).x).abs() < 1.0);
+    // spacing between glyphs comes between the words too
+    let spaced = font.lay_out(spans.as_slice(), None, 3.0);
+    assert((spaced.width - font.measure("Hello there", 20.0, 3.0).x).abs() < 1.0);
+    assert((spaced.pieces[1].x - font.measure("Hello ", 20.0, 3.0).x - 3.0).abs() < 1.0);
+    let wrapped = font.lay_out(spans.as_slice(), Some(font.measure("Hello", 20.0, 0.0).x + 1.0), 0.0);
+    assert_eq(wrapped.lines.len(), 2);
+    assert_eq(wrapped.height, 42.0);
+}

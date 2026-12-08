@@ -1,0 +1,565 @@
+// The retained UI without a window or a GPU: fonts that only measure, and an input fed by
+// hand, one frame at a time.
+
+use core::math3d::Vec2;
+use ebegine::gpu::Gpu;
+use ebegine::input::{Input, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESCAPE, KEY_RIGHT, KEY_TAB};
+use ebegine::layout::{NodeId, Style};
+use ebegine::text;
+use ebegine::text::{Font, Span};
+use ebegine::ui::{Event, Look, Paint, Prop, TextStyle, Tree, UiEvent};
+use gfx_core::{Color, Rect};
+use sdl3::Event as Sdl;
+
+static TREE_FONT: [u8] = include_bytes("../../../../vendor/ebegine/examples/2d/assets/DroidSans.ttf");
+
+struct Stage {
+    tree: Tree,
+    input: Input,
+}
+
+impl Stage {
+    fn new() -> Stage {
+        let mut fonts: Vec<Font> = Vec::new();
+        fonts.push(Font::measuring(TREE_FONT.to_vec()).unwrap());
+        Stage { tree: Tree::new(fonts), input: Input::new() }
+    }
+
+    fn step(&mut self) -> Vec<UiEvent> {
+        self.tree.update(&self.input, Rect::new(0.0, 0.0, 800.0, 600.0), 1.0, 1.0 / 60.0);
+        self.tree.take_events()
+    }
+
+    fn idle(&mut self) -> Vec<UiEvent> {
+        self.input.begin_frame(800, 600, 1.0);
+        self.step()
+    }
+
+    fn move_to(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
+        self.input.begin_frame(800, 600, 1.0);
+        self.input.feed(&Sdl::MouseMotion { x, y, xrel: 1.0, yrel: 1.0, buttons: 0, window_id: 1 });
+        self.step()
+    }
+
+    fn down(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
+        self.input.begin_frame(800, 600, 1.0);
+        self.input.feed(&Sdl::MouseButtonDown { button: 1, x, y, clicks: 1, window_id: 1 });
+        self.step()
+    }
+
+    fn up(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
+        self.input.begin_frame(800, 600, 1.0);
+        self.input.feed(&Sdl::MouseButtonUp { button: 1, x, y, window_id: 1 });
+        self.step()
+    }
+
+    fn click(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
+        let mut all = self.move_to(x, y);
+        for e in self.down(x, y).iter() {
+            all.push(*e);
+        }
+        for e in self.up(x, y).iter() {
+            all.push(*e);
+        }
+        all
+    }
+
+    fn key(&mut self, key: i32) -> Vec<UiEvent> {
+        self.input.begin_frame(800, 600, 1.0);
+        self.input.inject_key(key, true);
+        let events = self.step();
+        self.input.begin_frame(800, 600, 1.0);
+        self.input.inject_key(key, false);
+        let mut all = events;
+        for e in self.step().iter() {
+            all.push(*e);
+        }
+        all
+    }
+
+    fn type_text(&mut self, text: str) -> Vec<UiEvent> {
+        self.input.begin_frame(800, 600, 1.0);
+        self.input.feed(&Sdl::TextInput { text: String::from(text), window_id: 1 });
+        self.step()
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Vec<UiEvent> {
+        self.input.begin_frame(800, 600, 1.0);
+        self.input.feed(&Sdl::MouseMotion { x, y, xrel: 0.0, yrel: 0.0, buttons: 0, window_id: 1 });
+        self.input.feed(&Sdl::MouseWheel { x: 0.0, y: dy, mouse_x: x, mouse_y: y, window_id: 1 });
+        self.step()
+    }
+}
+
+fn css(text: str) -> Style {
+    Style::css(text).unwrap()
+}
+
+fn center(tree: &Tree, node: NodeId) -> Vec2 {
+    let r = tree.rect(node);
+    Vec2::new(r.x + r.width / 2.0, r.y + r.height / 2.0)
+}
+
+fn has(events: &Vec<UiEvent>, node: NodeId, event: Event) -> bool {
+    Tree::happened(events.as_slice(), node, event)
+}
+
+/// A column of widgets in the top left corner.
+fn column(stage: &mut Stage) -> NodeId {
+    let screen = stage.tree.add_screen(css("flex-direction: column; padding: 10px; row-gap: 10px; align-items: flex-start"));
+    screen
+}
+
+#[test]
+fn a_button_is_hovered_pressed_and_clicked() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let play = s.tree.button(col, css("width: 200px; height: 40px"), "Play");
+    s.idle();
+    let r = s.tree.rect(play);
+    assert(r.x == 10.0 && r.y == 10.0 && r.width == 200.0 && r.height == 40.0, "the button is laid out");
+    let p = center(&s.tree, play);
+    let hover = s.move_to(p.x, p.y);
+    assert(has(&hover, play, Event::Hovered), "hovered");
+    assert(s.tree.wants_pointer(), "the UI wants the pointer over a button");
+    let down = s.down(p.x, p.y);
+    assert(has(&down, play, Event::Pressed) && has(&down, play, Event::Focused), "pressed and focused");
+    let up = s.up(p.x, p.y);
+    assert(has(&up, play, Event::Clicked), "clicked");
+    let away = s.move_to(500.0, 500.0);
+    assert(has(&away, play, Event::Unhovered) && !s.tree.wants_pointer(), "left");
+    assert(s.tree.text(play) == "Play", "its label");
+}
+
+#[test]
+fn a_press_dragged_off_a_button_does_not_click_it() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let b = s.tree.button(col, css("width: 100px; height: 30px"), "Go");
+    s.idle();
+    let p = center(&s.tree, b);
+    s.move_to(p.x, p.y);
+    s.down(p.x, p.y);
+    s.move_to(500.0, 500.0);
+    let up = s.up(500.0, 500.0);
+    assert(!has(&up, b, Event::Clicked), "no click");
+}
+
+#[test]
+fn a_disabled_button_takes_no_clicks() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let b = s.tree.button(col, css("width: 100px; height: 30px"), "Go");
+    s.tree.set_disabled(b, true);
+    s.idle();
+    let p = center(&s.tree, b);
+    let events = s.click(p.x, p.y);
+    assert(!has(&events, b, Event::Clicked), "no click");
+}
+
+#[test]
+fn a_checkbox_turns_on_and_off() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let check = s.tree.checkbox(col, "Subtitles", false);
+    s.idle();
+    let p = center(&s.tree, check);
+    let first = s.click(p.x, p.y);
+    assert(has(&first, check, Event::Changed) && s.tree.is_on(check), "on");
+    let second = s.key(KEY_ENTER);
+    assert(has(&second, check, Event::Changed) && !s.tree.is_on(check), "off from the keyboard");
+    assert(s.tree.text(check) == "Subtitles", "its label");
+}
+
+#[test]
+fn a_slider_follows_the_pointer_and_the_keys() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let slider = s.tree.slider(col, css("width: 200px; height: 20px"), 0.0, 100.0, 50.0);
+    s.idle();
+    let r = s.tree.rect(slider);
+    s.move_to(r.x + 50.0, r.y + 10.0);
+    let down = s.down(r.x + 50.0, r.y + 10.0);
+    assert(has(&down, slider, Event::Changed), "a click on the track moves it");
+    assert((s.tree.value(slider) - 25.0).abs() < 0.01, "to a quarter");
+    s.move_to(r.x + 300.0, r.y + 10.0);
+    assert(s.tree.value(slider) == 100.0, "dragged past the end, it stops there");
+    s.up(r.x + 300.0, r.y + 10.0);
+    s.tree.set_step(slider, 10.0);
+    s.tree.set_value(slider, 40.0);
+    let keys = s.key(KEY_RIGHT);
+    assert(has(&keys, slider, Event::Changed) && s.tree.value(slider) == 50.0, "a step right");
+    s.idle();
+    let knob = s.tree.rect(slider);
+    assert(knob.width == 200.0, "the slider keeps its size");
+}
+
+#[test]
+fn a_text_field_takes_typing() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let name = s.tree.text_input(col, css("width: 200px"), "Your name");
+    s.idle();
+    let p = center(&s.tree, name);
+    let clicked = s.click(p.x, p.y);
+    assert(has(&clicked, name, Event::EditStarted), "editing starts");
+    assert(s.tree.wants_keyboard(), "the UI wants the keys");
+    let typed = s.type_text("Mira");
+    assert(has(&typed, name, Event::Changed) && s.tree.text(name) == "Mira", "typed");
+    s.key(KEY_BACKSPACE);
+    assert(s.tree.text(name) == "Mir", "a character rubbed out");
+    let submitted = s.key(KEY_ENTER);
+    assert(has(&submitted, name, Event::Submitted), "submitted");
+    let left = s.key(KEY_ESCAPE);
+    assert(has(&left, name, Event::EditEnded) && !s.tree.wants_keyboard(), "escape stops editing");
+    s.tree.set_max_chars(name, 4);
+    s.click(p.x, p.y);
+    s.type_text("abcdef");
+    assert(s.tree.text(name) == "Mira", "no more than four characters");
+}
+
+#[test]
+fn tab_moves_the_focus_in_order() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let a = s.tree.button(col, css("width: 100px; height: 30px"), "A");
+    let b = s.tree.button(col, css("width: 100px; height: 30px"), "B");
+    s.idle();
+    s.key(KEY_TAB);
+    assert(s.tree.focused() == Some(a), "first");
+    let events = s.key(KEY_TAB);
+    assert(s.tree.focused() == Some(b) && has(&events, a, Event::Unfocused), "second");
+    let clicked = s.key(KEY_ENTER);
+    assert(has(&clicked, b, Event::Clicked), "Return clicks the focused button");
+    s.key(KEY_TAB);
+    assert(s.tree.focused() == Some(a), "wraps around");
+}
+
+#[test]
+fn a_list_chooses_and_scrolls() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let mut names: Vec<str> = Vec::new();
+    for _ in 0..20 {
+        names.push("Line");
+    }
+    let list = s.tree.list(col, css("width: 200px; height: 100px"), names.as_slice());
+    s.idle();
+    let first = s.tree.rect(s.tree.layout.children(list)[0]);
+    let clicked = s.click(first.x + 10.0, first.y + 5.0);
+    assert(has(&clicked, list, Event::Changed) && s.tree.choice(list) == Some(0), "the first line chosen");
+    s.tree.focus(Some(list));
+    for _ in 0..10 {
+        s.key(KEY_DOWN);
+    }
+    assert(s.tree.choice(list) == Some(10), "ten lines down");
+    let chosen = s.tree.rect(s.tree.layout.children(list)[10]);
+    let box_ = s.tree.rect(list);
+    assert(chosen.y >= box_.y && chosen.y + chosen.height <= box_.y + box_.height + 0.5, "scrolled into view");
+    let before = s.tree.layout.scroll(list).1;
+    s.wheel(box_.x + 10.0, box_.y + 10.0, 1.0);
+    assert(s.tree.layout.scroll(list).1 < before, "the wheel scrolls up");
+}
+
+#[test]
+fn tabs_show_one_page() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let tabs = s.tree.tabs(col, css("width: 300px; height: 200px"), ["Items", "Quests"].as_slice());
+    let items = s.tree.tab_page(tabs, 0);
+    let quests = s.tree.tab_page(tabs, 1);
+    s.tree.label(quests, Style::new(), "No quests", TextStyle::new(16.0, Color::white()));
+    s.idle();
+    assert(!s.tree.layout.is_hidden(items) && s.tree.layout.is_hidden(quests), "the first page shows");
+    let header = s.tree.layout.children(s.tree.layout.children(tabs)[0])[1];
+    let p = center(&s.tree, header);
+    let events = s.click(p.x, p.y);
+    assert(has(&events, tabs, Event::Changed) && s.tree.choice(tabs) == Some(1), "the second tab");
+    assert(s.tree.layout.is_hidden(items) && !s.tree.layout.is_hidden(quests), "its page shows");
+}
+
+#[test]
+fn a_long_tab_page_scrolls_within_the_tabs() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let tabs = s.tree.tabs(col, css("width: 300px; height: 200px"), ["Long"].as_slice());
+    let page = s.tree.tab_page(tabs, 0);
+    let view = s.tree.scroll_view(page, css("flex-grow: 1; min-height: 0px; flex-direction: column"));
+    for _ in 0..30 {
+        s.tree.label(view, css("height: 20px; flex-shrink: 0"), "a line", TextStyle::new(16.0, Color::white()));
+    }
+    s.idle();
+    assert(s.tree.rect(page).height <= 200.0, "the page stays inside the tabs");
+    assert(s.tree.layout.max_scroll(view).1 > 0.0, "what does not fit scrolls");
+}
+
+#[test]
+fn a_modal_scope_keeps_the_pointer_and_escape() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let behind = s.tree.button(col, css("width: 100px; height: 30px"), "Behind");
+    let dialog = s.tree.add_screen(css("width: 100%; height: 100%; justify-content: center; align-items: center"));
+    s.tree.set_paint(dialog, Paint::flat(Color::rgba(0, 0, 0, 128)));
+    let ok = s.tree.button(dialog, css("width: 120px; height: 40px"), "OK");
+    s.tree.push_modal(dialog);
+    s.idle();
+    assert(s.tree.focused() == Some(ok), "the focus moves into the dialog");
+    let p = center(&s.tree, behind);
+    let events = s.click(p.x, p.y);
+    assert(!has(&events, behind, Event::Clicked), "what is behind takes no clicks");
+    let cancelled = s.key(KEY_ESCAPE);
+    assert(has(&cancelled, dialog, Event::Cancelled), "escape cancels the dialog");
+    s.tree.pop_modal();
+    s.tree.remove(dialog);
+    let again = s.click(p.x, p.y);
+    assert(has(&again, behind, Event::Clicked), "clicks reach it again");
+}
+
+#[test]
+fn a_dragged_item_is_dropped_on_a_slot() {
+    let mut s = Stage::new();
+    let grid = s.tree.add_screen(css("display: grid; grid-template-columns: repeat(2, 64px); gap: 8px; padding: 10px"));
+    let a = s.tree.panel(grid, css("width: 64px; height: 64px"), Paint::flat(Color::rgb(60, 60, 60)));
+    let b = s.tree.panel(grid, css("width: 64px; height: 64px"), Paint::flat(Color::rgb(60, 60, 60)));
+    s.tree.set_drop_target(a, true);
+    s.tree.set_drop_target(b, true);
+    let item = s.tree.panel(a, css("width: 100%; height: 100%"), Paint::flat(Color::rgb(200, 100, 0)));
+    s.tree.set_draggable(item, true);
+    s.idle();
+    let from = center(&s.tree, a);
+    let to = center(&s.tree, b);
+    s.move_to(from.x, from.y);
+    s.down(from.x, from.y);
+    let started = s.move_to(from.x + 20.0, from.y);
+    assert(has(&started, item, Event::DragStarted) && s.tree.dragged() == Some(item), "dragging");
+    s.move_to(to.x, to.y);
+    let dropped = s.up(to.x, to.y);
+    assert(has(&dropped, item, Event::Dropped(Some(b))), "dropped on the second slot");
+    assert(s.tree.dragged().is_none(), "no longer dragged");
+}
+
+#[test]
+fn a_tooltip_shows_after_a_rest() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let icon = s.tree.panel(col, css("width: 32px; height: 32px"), Paint::flat(Color::white()));
+    s.tree.set_tooltip(icon, Some("A sword"));
+    s.idle();
+    let p = center(&s.tree, icon);
+    let hover = s.move_to(p.x, p.y);
+    assert(has(&hover, icon, Event::Hovered), "a node with a tooltip is hovered");
+    for _ in 0..40 {
+        s.idle();
+    }
+    assert(s.tree.hovered() == Some(icon), "still hovered");
+    match s.tree.tooltip() {
+        Some((text, at)) => assert(text == "A sword" && at.x > p.x && at.y > p.y, "below and right of the pointer"),
+        None => assert(false, "the tooltip shows"),
+    }
+    s.move_to(p.x + 1.0, p.y);
+    assert(s.tree.tooltip().is_none(), "moving hides it");
+}
+
+#[test]
+fn the_tree_draws_its_panels_and_fades_a_hovered_button() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut tree = Tree::for_ui(&ui);
+    let screen = tree.add_screen(css("width: 100%; height: 100%; padding: 8px; column-gap: 8px"));
+    tree.panel(screen, css("width: 16px; height: 48px"), Paint::flat(Color::rgb(255, 0, 0)));
+    let paint = Paint::flat(Color::rgb(0, 0, 255)).with_hover(Look::flat(Color::rgb(0, 255, 0)));
+    let b = tree.button_with(screen, css("width: 24px; height: 48px"), paint);
+    let mut input = Input::new();
+    input.begin_frame(64, 64, 1.0);
+    tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(texels.as_slice(), 12, 30), (255, 0, 0)), "the red panel");
+    assert(ui_close(ui_at(texels.as_slice(), 40, 30), (0, 0, 255)), "the blue button");
+    assert(ui_close(ui_at(texels.as_slice(), 2, 2), (0, 0, 0)), "nothing in the padding");
+    let r = tree.rect(b);
+    for _ in 0..20 {
+        input.begin_frame(64, 64, 1.0);
+        input.feed(&Sdl::MouseMotion { x: r.x + 4.0, y: r.y + 4.0, xrel: 0.0, yrel: 0.0, buttons: 0, window_id: 1 });
+        tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+    }
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    tree.draw(&mut ui);
+    let hovered = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(hovered.as_slice(), 40, 30), (0, 255, 0)), "green once the hover has faded in");
+}
+
+#[test]
+fn labels_wrap_to_their_width() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let style = TextStyle::new(20.0, Color::white());
+    let one = s.tree.label(col, Style::new(), "Short", style);
+    let wrapped = s.tree.label(col, css("width: 120px"), "A much longer line of text that wraps", style);
+    s.idle();
+    let a = s.tree.rect(one);
+    let b = s.tree.rect(wrapped);
+    assert(a.width > 20.0 && a.width < 80.0 && a.height == 20.0, "one line as wide as its text");
+    assert(b.width == 120.0 && b.height > 60.0, "wrapped into several lines");
+    s.tree.set_text(one, "Shorter still and longer");
+    s.idle();
+    assert(s.tree.rect(one).width > a.width, "new text measured again");
+}
+
+#[test]
+fn rich_labels_measure_their_spans() {
+    let mut s = Stage::new();
+    let col = column(&mut s);
+    let base = Span::new("", 16.0, Color::white());
+    let spans = text::markup("Talk to [color=#ffcc00][size=32]Mira[/size][/color] now", &base).unwrap();
+    let rich = s.tree.rich_label(col, Style::new(), spans, TextStyle::new(16.0, Color::white()));
+    let plain = s.tree.label(col, Style::new(), "Talk to Mira now", TextStyle::new(16.0, Color::white()));
+    s.idle();
+    let (r, p) = (s.tree.rect(rich), s.tree.rect(plain));
+    assert(r.width > p.width, "the bigger name makes the line wider");
+    assert(r.height == 32.0, "as tall as its biggest span");
+    assert_eq(s.tree.text(rich), "Talk to Mira now");
+    let narrow = s.tree.rich_label(col, css("width: 70px"), text::markup("Talk to [size=32]Mira[/size] now", &base).unwrap(), TextStyle::new(16.0, Color::white()));
+    s.idle();
+    assert(s.tree.rect(narrow).height > 50.0, "wrapped into lines");
+    // plain text again is a plain label
+    s.tree.set_text(rich, "Bye");
+    s.idle();
+    assert(s.tree.rect(rich).height == 16.0, "measured as plain text");
+}
+
+#[test]
+fn a_node_tells_where_its_text_is() {
+    let mut stage = Stage::new();
+    let screen = stage.tree.screen();
+    let panel = stage.tree.panel(screen, css("width: 200px; height: 60px"), Paint::flat(Color::black()));
+    assert(stage.tree.laid_text(panel).is_none(), "no text, nothing laid");
+    let red = Color::rgba(255, 0, 0, 255);
+    let label = stage.tree.label(screen, css("position: absolute; left: 100px; top: 200px; width: 200px; height: 60px"), "Ab", TextStyle::new(20.0, red).centered());
+    let wrapped = stage.tree.label(screen, css("position: absolute; left: 400px; top: 200px; width: 120px"), "one two three four five six", TextStyle::new(20.0, Color::white()));
+    stage.idle();
+    let laid = stage.tree.laid_text(label).unwrap();
+    assert_eq(laid.glyphs.len(), 2);
+    assert_eq(laid.height, 20.0);
+    assert_eq(laid.size, 20.0);
+    assert(laid.width > 10.0 && laid.width < 40.0);
+    // centred both ways in its box
+    let (first, last) = (laid.glyphs[0]._0, laid.glyphs[1]._0);
+    let middle = (first.x + last.x + last.width) / 2.0;
+    assert((middle - 200.0).abs() < 2.0, "centred across");
+    assert(first.y >= 220.0 && first.y + first.height <= 241.0, "centred down");
+    assert_eq(laid.glyphs[0]._1, red);
+    // a wrapped label: every glyph inside its box, more lines than one
+    let laid = stage.tree.laid_text(wrapped).unwrap();
+    let rect = stage.tree.layout.rect(wrapped);
+    assert(laid.height > 40.0 && (laid.height - rect.height).abs() < 0.5);
+    assert(laid.width <= 120.5);
+    for g in laid.glyphs.iter() {
+        assert(g._0.x >= rect.x - 1.0 && g._0.x + g._0.width <= rect.x + rect.width + 1.0);
+        assert(g._0.y >= rect.y && g._0.y + g._0.height <= rect.y + rect.height + 1.0);
+    }
+    // the colour an animation has brought it to
+    stage.tree.set_prop(label, Prop::TextColor(Color::white()));
+    assert_eq(stage.tree.laid_text(label).unwrap().glyphs[0]._1, Color::white());
+    // rich text tells each span's colour
+    let mut spans: Vec<Span> = Vec::new();
+    spans.push(Span::new("ab", 16.0, red));
+    spans.push(Span::new("cd", 12.0, Color::white()));
+    spans.push(Span::new("  ", 8.0, Color::white()));
+    let rich = stage.tree.rich_label(screen, css("position: absolute; left: 10px; top: 400px; width: 200px"), spans, TextStyle::new(16.0, Color::white()));
+    stage.idle();
+    let laid = stage.tree.laid_text(rich).unwrap();
+    assert_eq(laid.glyphs.len(), 4);
+    assert_eq(laid.size, 12.0, "its smallest span that says something");
+    assert_eq(laid.glyphs[0]._1, red);
+    assert_eq(laid.glyphs[3]._1, Color::white());
+    assert(laid.glyphs[3]._0.x > laid.glyphs[0]._0.x);
+    assert(laid.glyphs[0]._0.y >= 400.0);
+}
+
+#[test]
+fn a_node_tells_what_the_pointer_makes_of_it() {
+    let mut stage = Stage::new();
+    let screen = stage.tree.screen();
+    let plain = stage.tree.add(screen, css("width: 10px; height: 10px"));
+    let panel = stage.tree.panel(screen, css("width: 10px; height: 10px"), Paint::flat(Color::black()));
+    let button = stage.tree.button(screen, css("width: 80px; height: 30px"), "Go");
+    assert(!stage.tree.blocks(plain) && !stage.tree.is_interactive(plain));
+    assert(stage.tree.blocks(panel) && !stage.tree.is_interactive(panel));
+    assert(stage.tree.blocks(button) && stage.tree.is_interactive(button));
+    stage.tree.set_blocks(panel, false);
+    assert(!stage.tree.blocks(panel));
+    stage.tree.set_tooltip(panel, Some("what it is"));
+    assert(stage.tree.is_interactive(panel));
+    assert_eq(stage.tree.state_scale(button), (1.0, 1.0));
+    stage.tree.set_state_scale(button, 1.05, 0.95);
+    assert_eq(stage.tree.state_scale(button), (1.05, 0.95));
+    assert(stage.tree.image_source(panel).is_none());
+    // text is drawn unless a tool asks for the screen without it
+    assert(stage.tree.text_shown());
+    stage.tree.set_text_shown(false);
+    assert(!stage.tree.text_shown());
+    stage.idle();
+    assert(stage.tree.laid_text(stage.tree.layout.children(button)[0]).is_some() || stage.tree.laid_text(button).is_some(), "the text stays where it is");
+}
+
+#[test]
+fn drawing_a_still_tree_of_wrapped_and_rich_text_allocates_nothing() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut ui) = ui_stage(&gpu);
+    let mut tree = Tree::for_ui(&ui);
+    let screen = tree.add_screen(css("width: 100%; height: 100%; flex-direction: column"));
+    let style = TextStyle::new(14.0, Color::white());
+    tree.label(screen, css("width: 40px"), "A much longer line of text that wraps", style);
+    let spans = [Span { text: String::from("Red and "), size: 14.0, color: Color::rgb(255, 0, 0), font: 0 }, Span { text: String::from("white, wrapping"), size: 14.0, color: Color::white(), font: 0 }];
+    tree.rich_label(screen, css("width: 40px"), spans.as_slice().to_vec(), style);
+    let input = Input::new();
+    let mut made = 0;
+    for frame in 0..6 {
+        tree.update(&input, Rect::new(0.0, 0.0, 64.0, 64.0), 1.0, 0.016);
+        ui.begin(&gpu, &input, 64, 64, 0.016);
+        let before = core::leak_checkpoint();
+        tree.draw(&mut ui);
+        // the first frames grow what the ui keeps and bring the glyphs in
+        if frame == 5 {
+            made = core::leak_checkpoint() - before;
+        }
+        ui.end();
+    }
+    assert_eq(made, 0, "a frame of still text allocated");
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn wrapped_text_set_anew_is_wrapped_anew() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let style = TextStyle::new(14.0, Color::white());
+    let screen_rect = Rect::new(0.0, 0.0, 64.0, 64.0);
+    // a label drawn with one text, then given another
+    let mut changed = Tree::for_ui(&ui);
+    let screen = changed.add_screen(css("width: 100%; height: 100%"));
+    let label = changed.label(screen, css("width: 40px"), "A much longer line of text that wraps", style);
+    changed.update(&input, screen_rect, 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    changed.draw(&mut ui);
+    let first = ui_show(&gpu, &mut ui, &target);
+    changed.set_text(label, "Few words");
+    changed.update(&input, screen_rect, 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    changed.draw(&mut ui);
+    let after = ui_show(&gpu, &mut ui, &target);
+    // and a label that had the other text from the start
+    let mut fresh = Tree::for_ui(&ui);
+    let screen = fresh.add_screen(css("width: 100%; height: 100%"));
+    fresh.label(screen, css("width: 40px"), "Few words", style);
+    fresh.update(&input, screen_rect, 1.0, 0.016);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    fresh.draw(&mut ui);
+    let expected = ui_show(&gpu, &mut ui, &target);
+    assert(first != expected, "the two texts differ on screen");
+    assert(after == expected, "the label shows its new text as a new label would");
+    assert_eq(gpu.error_count(), 0);
+}

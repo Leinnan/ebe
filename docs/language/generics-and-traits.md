@@ -13,7 +13,14 @@ Type arguments are inferred or given with a turbofish: `Vec::<i32>::new()`,
 
 Inside generic code a value of type `T` supports the operations every type has: moving it,
 borrowing it, `==` and `!=`, `<` `<=` `>` `>=`, `.clone()`, `hash_of(&value, state)`,
-formatting with `{}`, and `size_of`/`align_of`. Anything more has to be asked for with a
+formatting with `{}`, and `size_of`/`align_of`. `needs_drop::<T>()` (whether dropping a `T`
+runs any code) and `is_copy::<T>()` (whether `T` is `#[copy]`) answer once the type is known,
+so a generic body can skip work: `core::Vec` does not walk its elements to clear a
+`Vec<f32>`, and copies a slice of a copy type in one go. `type_id::<T>()` is a `u64` naming
+the type, the same in every build and different for every type (it is the `id` of the type's
+description when it is `#[reflect]`), so a table can hold values of many types keyed by their
+type; `type_name::<T>()` is the type's text with its packages, as `Vec<shapes::Circle>`.
+Anything more has to be asked for with a
 **bound**: `T: Shape` says that `T` implements the trait `Shape`, and gives a `T` the methods
 of that trait (see *Traits*).
 
@@ -282,6 +289,9 @@ fn sum<T: Add<T, Output = T>>(a: T, b: T) -> T { a + b }
 
 * `Rhs` is the type of the right operand and `Output` the type of the result, so
   `Vec2 * f64` and `Vec2 * Vec2` can both exist and give different types.
+* A number type can be the left operand too: with `impl Mul<Vec2> for f64`, `2.0 * v`
+  works. A literal on the left takes the type whose impl takes the right operand, `f32`
+  before `f64` for a float literal.
 * An operator takes its operands: `a + b` moves an `a` that is not copy.
 * `a += b` on such a type is `a = a + b`, so `Add` has to give back the type of `a`. The same
   goes for `-=`, `*=`, `/=` and `%=`.

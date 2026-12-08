@@ -123,11 +123,12 @@ fn dump_api() {
     let lib = dump::Library {
         includes: INCLUDES,
         search: vec![include.clone()],
-        headers: include.join("box3d"),
+        headers: vec![include.join("box3d")],
         prefixes: &["b3", "B3_"],
         platform: PLATFORM_MACROS,
         prologue: "",
         marker: "B3_",
+        init_marker: "",
     };
     let json = dump::dump(&lib, &scratch);
     let dir = repo("vendor/box3d/native").join("api");
@@ -312,9 +313,9 @@ impl DebugDraw for Counter {
         self.spheres += 1;
     }
 
-    fn shape(&mut self, shape: box3d::Shape, transform: box3d::Transform, color: u32) {
+    fn shape(&mut self, shape: box3d::Shape, transform: box3d::Transform, color: u32, bounds: box3d::AABB) {
         self.shapes += 1;
-        box3d::draw_shape(self, shape, transform, color);
+        box3d::draw_shape(self, shape, transform, color, bounds);
     }
 }
 
@@ -471,6 +472,509 @@ fn main() {
         frames += 1;
     }
     println("played {} of {} frames, diverged {}", frames, player.frame_count(), player.has_diverged());
+    world.destroy();
+}
+"#;
+
+/// Debug drawing hands out the triangles of meshes, height fields (flat ones too) and
+/// compounds' parts, in the world's frame (a mesh scaled on a turned body), and only those
+/// near the drawing bounds; without a `triangle` of its own a drawer gets their edges.
+/// Builds Box3D, so it runs on request: `cargo test -p ebe-engine --test box3d -- --ignored`.
+#[test]
+#[ignore = "builds Box3D from source"]
+fn debug_drawing_gives_the_triangles_of_meshes_and_height_fields() {
+    let ws = common::Workspace::with_manifest(&manifest("triangles", &["box3d"]), &[("src/main.ebe", TRIANGLES)]);
+    let out = common::run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, TRIANGLES_EXPECTED, "{}", out.stderr);
+}
+
+const TRIANGLES_EXPECTED: &str = "\
+mesh: 1 shapes, 32 triangles from (-2.00, 1.00, -2.00) to (2.00, 1.00, 2.00)
+mesh near: 1 shapes, 2 triangles from (0.00, 1.00, 0.00) to (1.00, 1.00, 1.00)
+nothing near: 0 shapes, 0 triangles from (1000000000.00, 1000000000.00, 1000000000.00) to (-1000000000.00, -1000000000.00, -1000000000.00)
+edges by default 96
+turned: 1 shapes, 16 triangles from (28.00, 0.00, -4.00) to (32.00, 0.00, 4.00)
+turned near: 1 shapes, 1 triangles from (30.00, 0.00, 2.00) to (32.00, 0.00, 4.00)
+height field: 1 shapes, 98 triangles from (10.00, -1.91, 0.00) to (17.00, 1.90, 7.00)
+height field near: 1 shapes, 2 triangles from (13.00, -1.13, 3.00) to (14.00, 0.59, 4.00)
+flat: 1 shapes, 30 triangles from (0.00, -0.00, 0.00) to (10.00, -0.00, 3.00)
+flat near: 1 shapes, 2 triangles from (2.00, -0.00, 1.00) to (4.00, -0.00, 2.00)
+compound: 1 spheres, 1 capsules, 24 hull edges
+";
+
+const TRIANGLES: &str = r#"use box3d;
+use box3d::{AABB, BodyDef, DebugDraw, DrawOptions, Quat, ShapeDef, Transform, Vec3, World, WorldDef};
+
+/// What debug drawing hands out, and the box around the triangles' corners.
+struct Tally {
+    triangles: i32,
+    segments: i32,
+    spheres: i32,
+    capsules: i32,
+    shapes: i32,
+    lower: Vec3,
+    upper: Vec3,
+}
+
+impl DebugDraw for Tally {
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, _color: u32) {
+        self.triangles += 1;
+        self.lower = self.lower.min(a).min(b).min(c);
+        self.upper = self.upper.max(a).max(b).max(c);
+    }
+
+    fn segment(&mut self, _p1: Vec3, _p2: Vec3, _color: u32) {
+        self.segments += 1;
+    }
+
+    fn sphere(&mut self, _center: Vec3, _radius: f32, _color: u32, _alpha: f32) {
+        self.spheres += 1;
+    }
+
+    fn capsule(&mut self, _p1: Vec3, _p2: Vec3, _radius: f32, _color: u32, _alpha: f32) {
+        self.capsules += 1;
+    }
+
+    fn shape(&mut self, shape: box3d::Shape, transform: Transform, color: u32, bounds: AABB) {
+        self.shapes += 1;
+        box3d::draw_shape(self, shape, transform, color, bounds);
+    }
+}
+
+fn tally(world: World, options: &DrawOptions) -> Tally {
+    let mut t = Tally { triangles: 0, segments: 0, spheres: 0, capsules: 0, shapes: 0, lower: Vec3::splat(1.0e9), upper: Vec3::splat(-1.0e9) };
+    world.draw(&mut t, options);
+    t
+}
+
+fn report(name: str, t: &Tally) {
+    println("{}: {} shapes, {} triangles from ({:.2}, {:.2}, {:.2}) to ({:.2}, {:.2}, {:.2})", name, t.shapes, t.triangles, t.lower.x, t.lower.y, t.lower.z, t.upper.x, t.upper.y, t.upper.z);
+}
+
+/// Wraps another drawer and draws nothing but triangles' edges: the default `triangle`.
+struct Edges {
+    segments: i32,
+}
+
+impl DebugDraw for Edges {
+    fn segment(&mut self, _p1: Vec3, _p2: Vec3, _color: u32) {
+        self.segments += 1;
+    }
+}
+
+fn main() {
+    // a grid mesh of 4 by 4 cells, centered on its body at (0, 1, 0)
+    let world = World::new(&WorldDef::new()).unwrap();
+    let level = world.create_body(&BodyDef::fixed(Vec3::new(0.0, 1.0, 0.0)));
+    level.add_mesh(&ShapeDef::new(), &box3d::Mesh::grid(4, 4, 1.0).unwrap(), Vec3::one());
+    report("mesh", &tally(world, &DrawOptions::new()));
+    // only the cell around (0.5, 1, 0.5): its two triangles
+    report("mesh near", &tally(world, &DrawOptions::around(Vec3::new(0.5, 1.0, 0.5), 0.2)));
+    report("nothing near", &tally(world, &DrawOptions::around(Vec3::new(50.0, 1.0, 0.5), 0.2)));
+    let mut edges = Edges { segments: 0 };
+    world.draw(&mut edges, &DrawOptions::new());
+    println("edges by default {}", edges.segments);
+    world.destroy();
+
+    // the same mesh scaled by 2 on a body turned 90 degrees about y at (30, 0, 0)
+    let world = World::new(&WorldDef::new()).unwrap();
+    let mut def = BodyDef::fixed(Vec3::new(30.0, 0.0, 0.0));
+    def.rotation = Quat::from_axis_angle(Vec3::y_axis(), 1.5707964);
+    let turned = world.create_body(&def);
+    turned.add_mesh(&ShapeDef::new(), &box3d::Mesh::grid(4, 2, 1.0).unwrap(), Vec3::new(2.0, 1.0, 2.0));
+    report("turned", &tally(world, &DrawOptions::new()));
+    report("turned near", &tally(world, &DrawOptions::around(Vec3::new(30.5, 0.0, 3.0), 0.2)));
+    world.destroy();
+
+    // a height field of 8 by 8 points at (10, 0, 0): 7 by 7 cells of two triangles
+    let world = World::new(&WorldDef::new()).unwrap();
+    let ground = world.create_body(&BodyDef::fixed(Vec3::new(10.0, 0.0, 0.0)));
+    ground.add_height_field(&ShapeDef::new(), &box3d::HeightField::wave(8, 8, Vec3::new(1.0, 2.0, 1.0), 0.1, 0.15).unwrap());
+    report("height field", &tally(world, &DrawOptions::new()));
+    report("height field near", &tally(world, &DrawOptions::around(Vec3::new(13.5, 0.0, 3.5), 0.2)));
+    world.destroy();
+
+    // a flat one, 5 by 3 cells of 2 by 1, with no height to its box
+    let world = World::new(&WorldDef::new()).unwrap();
+    let flat = world.create_body(&BodyDef::fixed(Vec3::zero()));
+    flat.add_height_field(&ShapeDef::new(), &box3d::HeightField::grid(4, 6, Vec3::new(2.0, 1.0, 1.0), false).unwrap());
+    report("flat", &tally(world, &DrawOptions::new()));
+    report("flat near", &tally(world, &DrawOptions::around(Vec3::new(3.0, 0.0, 1.5), 0.2)));
+    world.destroy();
+
+    // a compound of a sphere, a capsule and a hull moved to (0, 5, 0)
+    let world = World::new(&WorldDef::new()).unwrap();
+    let mut parts = box3d::CompoundDef::new();
+    parts.add_sphere(box3d::Sphere::new(Vec3::zero(), 0.5), box3d::SurfaceMaterial::new());
+    parts.add_capsule(box3d::Capsule::new(Vec3::zero(), Vec3::y_axis(), 0.2), box3d::SurfaceMaterial::new());
+    let hull = box3d::Hull::cylinder(1.0, 0.5, 0.0, 8).unwrap();
+    parts.add_hull(&hull, Transform::from_position(Vec3::new(0.0, 5.0, 0.0)), box3d::SurfaceMaterial::new());
+    let pile = world.create_body(&BodyDef::fixed(Vec3::zero()));
+    pile.add_compound(&ShapeDef::new(), &box3d::Compound::new(&parts).unwrap());
+    let c = tally(world, &DrawOptions::new());
+    println("compound: {} spheres, {} capsules, {} hull edges", c.spheres, c.capsules, c.segments);
+    world.destroy();
+}
+"#;
+
+/// Level geometry: a height field of a row-major grid stands where its layout says (a ray
+/// cast at known places on a field rising 1 per column and 10 per row finds the plane
+/// through them, so rows and columns cannot be swapped), a mesh of plain `f32` and `u32`
+/// buffers, indices outside the vertices refused, and a compound with a mesh in it twice,
+/// moved and mirrored. Builds Box3D, so it runs on request:
+/// `cargo test -p ebe-engine --test box3d -- --ignored`.
+#[test]
+#[ignore = "builds Box3D from source"]
+fn level_geometry_is_made_of_grids_and_buffers() {
+    let ws = common::Workspace::with_manifest(&manifest("geometry", &["box3d"]), &[("src/main.ebe", GEOMETRY)]);
+    let out = common::run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, GEOMETRY_EXPECTED, "{}", out.stderr);
+}
+
+const GEOMETRY_EXPECTED: &str = "\
+field 4 by 3, scale 2.0 1.0 2.0, bounds 0.0 0.0 0.0 to 6.0 23.0 4.0
+kept heights 0.00 3.00 20.00 12.00
+cast at cells [\"2.75\", \"5.25\", \"17.75\", \"11.00\", \"17.85\"]
+outside -999
+too few heights: true
+field triangles 12, from 100.0 0.0 50.0 to 106.0 23.0 54.0
+near the corner 2
+ramp 2 triangles, 4 vertices
+bad index mesh index 9 is outside the 4 vertices
+bad positions true
+bad index of Mesh::new mesh index 3 is outside the 3 vertices
+ramp at x 1, 3: 0.50 1.50
+ramp normal -0.45 0.89 0.00, triangle true
+ramp triangles 2
+compound ramp 0.50, mirrored 10.50
+compound triangles 4, spheres 1, from -4.0 0.0 -10.0 to 4.0 12.0 -6.0
+";
+
+const GEOMETRY: &str = r#"use box3d;
+use box3d::{BodyDef, DebugDraw, DrawOptions, HeightField, Mesh, QueryFilter, ShapeDef, Transform, Vec3, World, WorldDef};
+
+/// Counts what debug drawing hands out, and the box around the triangles' corners.
+struct Triangles {
+    count: i32,
+    spheres: i32,
+    segments: i32,
+    lower: Vec3,
+    upper: Vec3,
+}
+
+impl Triangles {
+    fn new() -> Triangles {
+        Triangles { count: 0, spheres: 0, segments: 0, lower: Vec3::splat(1.0e9), upper: Vec3::splat(-1.0e9) }
+    }
+}
+
+impl DebugDraw for Triangles {
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, _color: u32) {
+        self.count += 1;
+        self.lower = self.lower.min(a).min(b).min(c);
+        self.upper = self.upper.max(a).max(b).max(c);
+    }
+
+    fn segment(&mut self, _p1: Vec3, _p2: Vec3, _color: u32) {
+        self.segments += 1;
+    }
+
+    fn sphere(&mut self, _center: Vec3, _radius: f32, _color: u32, _alpha: f32) {
+        self.spheres += 1;
+    }
+}
+
+/// The height under (x, z), by a ray cast down from high above.
+fn height_at(world: World, x: f32, z: f32) -> f32 {
+    match world.cast_ray_closest(Vec3::new(x, 100.0, z), Vec3::new(0.0, -200.0, 0.0), QueryFilter::new()) {
+        Some(hit) => hit.point.y,
+        None => -999.0,
+    }
+}
+
+fn draw_all(world: World, options: &DrawOptions) -> Triangles {
+    let mut t = Triangles::new();
+    world.draw(&mut t, options);
+    t
+}
+
+fn main() {
+    // a height field of 4 columns (x) by 3 rows (z), 2 apart, at (100, 0, 50): heights rise
+    // by 1 per column and by 10 per row, so the surface is the plane y = (x - 100) / 2 + 5 (z - 50)
+    let mut heights: Vec<f32> = Vec::new();
+    for iz in 0..3 {
+        for ix in 0..4 {
+            heights.push(ix as f32 + 10.0 * iz as f32);
+        }
+    }
+    let field = HeightField::from_grid(heights.as_slice(), 4, 3, 2.0).unwrap();
+    println("field {} by {}, scale {:.1} {:.1} {:.1}, bounds {:.1} {:.1} {:.1} to {:.1} {:.1} {:.1}", field.count_x(), field.count_z(), field.scale().x, field.scale().y, field.scale().z, field.bounds().lower.x, field.bounds().lower.y, field.bounds().lower.z, field.bounds().upper.x, field.bounds().upper.y, field.bounds().upper.z);
+    println("kept heights {:.2} {:.2} {:.2} {:.2}", field.height(0, 0), field.height(3, 0), field.height(0, 2), field.height(2, 1));
+    let world = World::new(&WorldDef::new()).unwrap();
+    let terrain = world.create_body(&BodyDef::fixed(Vec3::new(100.0, 0.0, 50.0)));
+    terrain.add_height_field(&ShapeDef::new(), &field);
+    let mut cells = Vec::new();
+    for (x, z) in [(0.5, 0.5), (5.5, 0.5), (0.5, 3.5), (2.0, 2.0), (4.7, 3.1)] {
+        cells.push(format("{:.2}", height_at(world, 100.0 + x, 50.0 + z)));
+    }
+    println("cast at cells {:?}", cells);
+    println("outside {:.0}", height_at(world, 99.0, 51.0));
+    println("too few heights: {}", HeightField::from_grid(heights.as_slice(), 4, 4, 2.0).is_err());
+
+    // its triangles: 3 by 2 cells, two each
+    let all = draw_all(world, &DrawOptions::new());
+    println("field triangles {}, from {:.1} {:.1} {:.1} to {:.1} {:.1} {:.1}", all.count, all.lower.x, all.lower.y, all.lower.z, all.upper.x, all.upper.y, all.upper.z);
+    let near = draw_all(world, &DrawOptions::around(Vec3::new(100.5, 0.0, 50.5), 0.25));
+    println("near the corner {}", near.count);
+    world.destroy();
+
+    // a ramp of plain buffers: a quad from (0, 0, 0) to (4, 2, 4), rising along x
+    let positions = [0.0, 0.0, 0.0, 4.0, 2.0, 0.0, 4.0, 2.0, 4.0, 0.0, 0.0, 4.0];
+    let indices: [u32; 6] = [0, 2, 1, 0, 3, 2];
+    let ramp = Mesh::from_buffers(positions.as_slice(), indices.as_slice()).unwrap();
+    println("ramp {} triangles, {} vertices", ramp.triangle_count(), ramp.vertex_count());
+    let bad: [u32; 3] = [0, 1, 9];
+    println("bad index {}", Mesh::from_buffers(positions.as_slice(), bad.as_slice()).err().unwrap());
+    println("bad positions {}", Mesh::from_buffers(positions.as_slice()[0..10], indices.as_slice()).is_err());
+    let corners = [Vec3::zero(), Vec3::x_axis(), Vec3::z_axis()];
+    let wrong: [i32; 3] = [0, 2, 3];
+    println("bad index of Mesh::new {}", Mesh::new(corners.as_slice(), wrong.as_slice()).err().unwrap());
+    let world = World::new(&WorldDef::new()).unwrap();
+    let level = world.create_body(&BodyDef::fixed(Vec3::zero()));
+    level.add_mesh(&ShapeDef::new(), &ramp, Vec3::one());
+    println("ramp at x 1, 3: {:.2} {:.2}", height_at(world, 1.0, 2.0), height_at(world, 3.0, 2.0));
+    let hit = world.cast_ray_closest(Vec3::new(2.0, 10.0, 2.0), Vec3::new(0.0, -20.0, 0.0), QueryFilter::new()).unwrap();
+    println("ramp normal {:.2} {:.2} {:.2}, triangle {}", hit.normal.x, hit.normal.y, hit.normal.z, hit.triangle_index >= 0);
+    let drawn = draw_all(world, &DrawOptions::new());
+    println("ramp triangles {}", drawn.count);
+    world.destroy();
+
+    // a compound with the ramp in it twice, the second moved up 10 and mirrored in x, and a sphere
+    let mut parts = box3d::CompoundDef::new();
+    parts.add_mesh(&ramp, Transform::identity(), Vec3::one(), box3d::SurfaceMaterial::new());
+    parts.add_mesh(&ramp, Transform::from_position(Vec3::new(0.0, 10.0, 0.0)), Vec3::new(-1.0, 1.0, 1.0), box3d::SurfaceMaterial::new());
+    parts.add_sphere(box3d::Sphere::new(Vec3::new(20.0, 0.0, 0.0), 1.0), box3d::SurfaceMaterial::new());
+    let compound = box3d::Compound::new(&parts).unwrap();
+    let world = World::new(&WorldDef::new()).unwrap();
+    let level = world.create_body(&BodyDef::fixed(Vec3::new(0.0, 0.0, -10.0)));
+    level.add_compound(&ShapeDef::new(), &compound);
+    println("compound ramp {:.2}, mirrored {:.2}", height_at(world, 1.0, -8.0), height_at(world, -1.0, -8.0));
+    let drawn = draw_all(world, &DrawOptions::new());
+    println("compound triangles {}, spheres {}, from {:.1} {:.1} {:.1} to {:.1} {:.1} {:.1}", drawn.count, drawn.spheres, drawn.lower.x, drawn.lower.y, drawn.lower.z, drawn.upper.x, drawn.upper.y, drawn.upper.z);
+    world.destroy();
+}
+"#;
+
+/// Contacts of a crate resting on a mesh floor against a wall, seen from the crate: normals
+/// point away from it, the world points lie on the floor and the wall, the other shape is
+/// named, and seen from the floor the same contact is flipped. Builds Box3D, so it runs on
+/// request: `cargo test -p ebe-engine --test box3d -- --ignored`.
+#[test]
+#[ignore = "builds Box3D from source"]
+fn contacts_are_seen_from_a_body() {
+    let ws = common::Workspace::with_manifest(&manifest("contacts", &["box3d"]), &[("src/main.ebe", CONTACTS)]);
+    let out = common::run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, "contacts 2, on the floor true, on the wall true\nfrom the floor: shape_a is the floor true, normal up true\npoints true\n", "{}", out.stderr);
+}
+
+const CONTACTS: &str = r#"use box3d;
+use box3d::{Body, BodyDef, Mesh, ShapeDef, Vec3, World, WorldDef};
+
+fn step(world: World, steps: i32) {
+    for _ in 0..steps {
+        world.step(1.0 / 60.0, 4);
+    }
+}
+
+/// A static floor mesh (y = 0) and a wall box along z at x = 2, with a crate between.
+fn scene() -> (World, Body, box3d::Shape, box3d::Shape) {
+    let world = World::new(&WorldDef::new()).unwrap();
+    let level = world.create_body(&BodyDef::fixed(Vec3::zero()));
+    let floor = level.add_mesh(&ShapeDef::new(), &Mesh::grid(20, 20, 1.0).unwrap(), Vec3::one());
+    let wall = level.add_box_at(&ShapeDef::new(), Vec3::new(0.5, 2.0, 10.0), box3d::Transform::from_position(Vec3::new(2.5, 2.0, 0.0)));
+    let mut def = BodyDef::dynamic(Vec3::new(1.0, 0.6, 0.0));
+    def.linear_velocity = Vec3::new(4.0, 0.0, 0.0);
+    let body = world.create_body(&def);
+    let mut crate_def = ShapeDef::new();
+    crate_def.enable_hit_events = true;
+    body.add_box(&crate_def, Vec3::splat(0.5));
+    (world, body, floor, wall)
+}
+
+fn main() {
+    // contacts: the crate slides into the wall and rests on the floor
+    let (world, body, floor, wall) = scene();
+    step(world, 30);
+    let contacts = body.contacts_seen_from_here();
+    let mut on_floor = false;
+    let mut on_wall = false;
+    for c in contacts.iter() {
+        let (deepest, normal) = c.deepest().unwrap();
+        let mine = c.shape_a.body() == body;
+        if c.other(body) == floor {
+            // seen from the crate, the floor is below: the normal points down
+            on_floor = mine && c.shape_b == floor && normal.y < -0.99 && deepest.point.y.abs() < 0.05 && deepest.triangle_index >= 0 && c.total_normal_impulse() > 0.0;
+        }
+        if c.other(body) == wall {
+            on_wall = mine && normal.x > 0.99 && (deepest.point.x - 2.0).abs() < 0.05 && deepest.separation < 0.05;
+        }
+    }
+    println("contacts {}, on the floor {}, on the wall {}", contacts.len(), on_floor, on_wall);
+    // the same contacts from the floor's side: flipped
+    let from_floor = floor.contacts();
+    let flipped = from_floor[0].seen_from_shape(floor);
+    let (_, n) = flipped.deepest().unwrap();
+    println("from the floor: shape_a is the floor {}, normal up {}", flipped.shape_a == floor, n.y > 0.99);
+    let raw = body.contacts();
+    let mut points = 0;
+    for c in raw.iter() {
+        for m in c.manifolds.iter() {
+            points += m.points.len();
+        }
+    }
+    println("points {}", points > 0);
+    world.destroy();
+}
+"#;
+
+/// A body's state captured, stepped, put back and stepped again gives the same state to the
+/// bit for a body in the air (determinism), and close to it on the ground; putting it back
+/// asleep or awake does that. Builds Box3D, so it runs on request:
+/// `cargo test -p ebe-engine --test box3d -- --ignored`.
+#[test]
+#[ignore = "builds Box3D from source"]
+fn a_body_state_is_captured_and_applied() {
+    let ws = common::Workspace::with_manifest(&manifest("state", &["box3d"]), &[("src/main.ebe", STATE)]);
+    let out = common::run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, STATE_EXPECTED, "{}", out.stderr);
+}
+
+const STATE_EXPECTED: &str = "\
+applied true
+in the air: the same again true, moved true
+on the ground: close true (false)
+asleep true, turned 0.48
+awake true, moving 1.0
+";
+
+const STATE: &str = r#"use box3d;
+use box3d::{Body, BodyDef, BodyState, Mesh, Quat, ShapeDef, Vec3, World, WorldDef};
+
+fn step(world: World, steps: i32) {
+    for _ in 0..steps {
+        world.step(1.0 / 60.0, 4);
+    }
+}
+
+/// Where a body is and how it moves, to compare to the bit.
+fn same(a: BodyState, b: BodyState) -> bool {
+    a.position == b.position && a.rotation == b.rotation && a.linear_velocity == b.linear_velocity && a.angular_velocity == b.angular_velocity && a.awake == b.awake
+}
+
+/// A static floor mesh (y = 0) and a wall box along z at x = 2, with a crate between.
+fn scene() -> (World, Body, box3d::Shape, box3d::Shape) {
+    let world = World::new(&WorldDef::new()).unwrap();
+    let level = world.create_body(&BodyDef::fixed(Vec3::zero()));
+    let floor = level.add_mesh(&ShapeDef::new(), &Mesh::grid(20, 20, 1.0).unwrap(), Vec3::one());
+    let wall = level.add_box_at(&ShapeDef::new(), Vec3::new(0.5, 2.0, 10.0), box3d::Transform::from_position(Vec3::new(2.5, 2.0, 0.0)));
+    let mut def = BodyDef::dynamic(Vec3::new(1.0, 0.6, 0.0));
+    def.linear_velocity = Vec3::new(4.0, 0.0, 0.0);
+    let body = world.create_body(&def);
+    let mut crate_def = ShapeDef::new();
+    crate_def.enable_hit_events = true;
+    body.add_box(&crate_def, Vec3::splat(0.5));
+    (world, body, floor, wall)
+}
+
+fn main() {
+    // body state: a crate thrown spinning through the air
+    let world = World::new(&WorldDef::new()).unwrap();
+    let mut def = BodyDef::dynamic(Vec3::new(0.0, 20.0, 0.0));
+    def.linear_velocity = Vec3::new(3.0, 8.0, -1.0);
+    def.angular_velocity = Vec3::new(1.0, 4.0, 0.5);
+    let flying = world.create_body(&def);
+    flying.add_box(&ShapeDef::new(), Vec3::new(0.5, 0.25, 1.0));
+    step(world, 10);
+    let start = flying.capture_state();
+    step(world, 40);
+    let first = flying.capture_state();
+    flying.apply_state(&start);
+    println("applied {}", same(flying.capture_state(), start));
+    step(world, 40);
+    let second = flying.capture_state();
+    println("in the air: the same again {}, moved {}", same(first, second), (first.position - start.position).length() > 1.0);
+
+    // on the ground: close, though contacts remember their impulses
+    let (world2, crate_body, _, _) = scene();
+    step(world2, 20);
+    let start = crate_body.capture_state();
+    step(world2, 20);
+    let first = crate_body.capture_state();
+    crate_body.apply_state(&start);
+    step(world2, 20);
+    let second = crate_body.capture_state();
+    println("on the ground: close {} ({})", (first.position - second.position).length() < 1.0e-3, same(first, second));
+
+    // asleep and awake
+    let resting = world.create_body(&BodyDef::dynamic(Vec3::new(50.0, 0.0, 0.0)));
+    resting.add_sphere(&ShapeDef::new(), box3d::Sphere::new(Vec3::zero(), 0.5));
+    let mut asleep = resting.capture_state();
+    asleep.awake = false;
+    asleep.linear_velocity = Vec3::zero();
+    asleep.rotation = Quat::from_axis_angle(Vec3::y_axis(), 1.0);
+    resting.apply_state(&asleep);
+    println("asleep {}, turned {:.2}", !resting.is_awake(), resting.rotation().y);
+    let mut awake = asleep;
+    awake.awake = true;
+    awake.linear_velocity = Vec3::new(0.0, 0.0, 1.0);
+    resting.apply_state(&awake);
+    println("awake {}, moving {:.1}", resting.is_awake(), resting.linear_velocity().z);
+    world.destroy();
+    world2.destroy();
+}
+"#;
+
+/// The package's math types convert to and from `core::math3d`'s, and a body placed with a
+/// `core::math3d::Transform` reports it back. Builds Box3D, so it runs on request.
+#[test]
+#[ignore = "builds Box3D from source"]
+fn the_math_converts_to_and_from_core_math3d() {
+    let ws = common::Workspace::with_manifest(&manifest("math", &["box3d"]), &[("src/main.ebe", MATH_PROGRAM)]);
+    let out = common::run_workspace(&ws);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout, "vec3 true\nquat true\nmat3 true\naabb true\nplaced 1.0 2.0 3.0, turned true, scale 1.0\n", "{}", out.stderr);
+}
+
+const MATH_PROGRAM: &str = r#"use core::math3d;
+use box3d;
+use box3d::{BodyDef, ShapeDef, World, WorldDef};
+
+fn main() {
+    let v = math3d::Vec3::new(1.0, -2.0, 0.5);
+    println("vec3 {}", box3d::Vec3::from_math3d(v).to_math3d() == v);
+    let q = math3d::Quat::from_euler(math3d::EulerRot::YXZ, 0.4, -0.2, 0.9);
+    println("quat {}", box3d::Quat::from_math3d(q).to_math3d() == q);
+    let m = math3d::Mat3::from_quat(q);
+    println("mat3 {}", box3d::Matrix3::from_math3d(m).to_math3d() == m);
+    let b = math3d::Aabb3::new(math3d::Vec3::ZERO, v);
+    let back = box3d::AABB::from_math3d(b).to_math3d();
+    println("aabb {}", back.min == b.min && back.max == b.max);
+
+    let world = World::new(&WorldDef::new()).unwrap();
+    let t = math3d::Transform::from_xyz(1.0, 2.0, 3.0).with_rotation(q).with_scale(math3d::Vec3::splat(2.0));
+    let mut def = BodyDef::fixed(box3d::Vec3::new(0.0, 0.0, 0.0));
+    let placed = box3d::Transform::from_math3d(t);
+    def.position = placed.p;
+    def.rotation = placed.q;
+    let body = world.create_body(&def);
+    body.add_box(&ShapeDef::new(), box3d::Vec3::splat(0.5));
+    let got = body.transform().to_math3d();
+    let p = got.translation;
+    println("placed {:.1} {:.1} {:.1}, turned {}, scale {:.1}", p.x, p.y, p.z, got.rotation.abs_diff_eq(q, 1e-6), got.scale.x);
     world.destroy();
 }
 "#;

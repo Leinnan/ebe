@@ -1,0 +1,205 @@
+// Phase 1C tests: Game lifecycle hooks (on_unload), DisplaySettings, ComponentList ordering,
+// and ScreenStack push/pop/replace/overlay update & draw blocking.
+
+use core::Cell;
+use core::{fs, zip};
+use ebegine::audio::wav_bytes;
+use ebegine::kit::Store;
+use core::math3d::Vec4;
+use ebegine::app::{AppDesc, Frame};
+use ebegine::game::{ComponentList, DisplaySettings, Game, GameComponent, GameConfig, GameCtx, GameTime, Screen, ScreenAction, ScreenStack, run_game, run_screens};
+use ebegine::gpu::{ColorAttachment, PassDesc};
+
+struct LogComponent {
+    id: i32,
+    u_order: i32,
+    d_order: i32,
+    is_enabled: bool,
+    is_visible: bool,
+    log: *Vec<i32>,
+}
+
+impl GameComponent for LogComponent {
+    fn update_order(&self) -> i32 {
+        self.u_order
+    }
+    fn draw_order(&self) -> i32 {
+        self.d_order
+    }
+    fn enabled(&self) -> bool {
+        self.is_enabled
+    }
+    fn visible(&self) -> bool {
+        self.is_visible
+    }
+    fn update(&mut self, _ctx: &mut GameCtx, _time: GameTime) {
+        unchecked {
+            (*self.log).push(self.id);
+        }
+    }
+    fn draw(&mut self, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {
+        unchecked {
+            (*self.log).push(self.id * 100);
+        }
+    }
+}
+
+struct TestScreen {
+    id: i32,
+    block_u: bool,
+    block_d: bool,
+    pop_after: u32,
+    ticks: u32,
+    log: *Vec<i32>,
+}
+
+impl Screen for TestScreen {
+    fn on_enter(&mut self, _ctx: &mut GameCtx) {
+        unchecked {
+            (*self.log).push(self.id * 10 + 1);
+        }
+    }
+    fn on_exit(&mut self, _ctx: &mut GameCtx) {
+        unchecked {
+            (*self.log).push(self.id * 10 + 9);
+        }
+    }
+    fn blocks_update(&self) -> bool {
+        self.block_u
+    }
+    fn blocks_draw(&self) -> bool {
+        self.block_d
+    }
+    fn update(&mut self, _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction {
+        self.ticks += 1;
+        unchecked {
+            (*self.log).push(self.id * 10 + 2);
+        }
+        if self.pop_after > 0 && self.ticks >= self.pop_after {
+            ScreenAction::Pop
+        } else {
+            ScreenAction::None
+        }
+    }
+    fn draw(&mut self, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {
+        unchecked {
+            (*self.log).push(self.id * 10 + 3);
+        }
+    }
+}
+
+struct LifecycleGame {
+    components: ComponentList,
+    screens: ScreenStack,
+    unloaded: bool,
+    comp_log: Vec<i32>,
+    screen_log: Vec<i32>,
+}
+
+impl Game for LifecycleGame {
+    fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String> {
+        let _ = Cell::new(0);
+        ctx.apply_display(&DisplaySettings::new().with_vsync(false).with_fps_cap(0));
+        let clog = &mut self.comp_log as *Vec<i32>;
+        self.components.add_init(Box::new(LogComponent { id: 1, u_order: 20, d_order: 5, is_enabled: true, is_visible: true, log: clog }), ctx);
+        self.components.add_init(Box::new(LogComponent { id: 2, u_order: 10, d_order: 15, is_enabled: true, is_visible: true, log: clog }), ctx);
+        self.components.add_init(Box::new(LogComponent { id: 3, u_order: 1, d_order: 1, is_enabled: false, is_visible: false, log: clog }), ctx);
+
+        let slog = &mut self.screen_log as *Vec<i32>;
+        // Base gameplay screen (id 1) + translucent pause overlay (id 2, blocks update but NOT draw, pops after 1 tick)
+        self.screens.push(Box::new(TestScreen { id: 1, block_u: true, block_d: true, pop_after: 0, ticks: 0, log: slog }), ctx);
+        self.screens.push(Box::new(TestScreen { id: 2, block_u: true, block_d: false, pop_after: 1, ticks: 0, log: slog }), ctx);
+        Ok(())
+    }
+
+    fn update(&mut self, ctx: &mut GameCtx, time: GameTime) {
+        self.components.update_all(ctx, time);
+        self.screens.update(ctx, time);
+    }
+
+    fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime) {
+        let pass = frame.encoder().render_pass(&PassDesc::new([ColorAttachment::clear(frame.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        let _ = pass;
+        self.components.draw_all(ctx, frame, time);
+        self.screens.draw(ctx, frame, time);
+    }
+
+    fn on_unload(&mut self, _ctx: &mut GameCtx) {
+        self.unloaded = true;
+    }
+}
+
+#[test]
+fn game_lifecycle_components_and_screen_stack_order() {
+    let mut game = LifecycleGame {
+        components: ComponentList::new(),
+        screens: ScreenStack::new(),
+        unloaded: false,
+        comp_log: Vec::new(),
+        screen_log: Vec::new(),
+    };
+    let desc = AppDesc::headless(32, 32);
+    let cfg = GameConfig { audio: false, max_frames: Some(2), ..GameConfig::variable() };
+    run_game(&desc, &cfg, &mut game).unwrap();
+
+    assert(game.unloaded);
+    assert_eq(game.components.len(), 3);
+    // Frame 1: update order [2, 1] (3 disabled), draw order [100, 200] (3 invisible), repeated for frame 2
+    assert_eq(game.comp_log.len(), 8);
+    assert_eq(game.comp_log[0], 2);
+    assert_eq(game.comp_log[1], 1);
+    assert_eq(game.comp_log[2], 100);
+    assert_eq(game.comp_log[3], 200);
+
+    // Screen log: enter 1 (11), enter 2 (21), frame 1 update 2 (22) -> pops 2 -> exit 2 (29), draw 1 (13),
+    // frame 2 update 1 (12), draw 1 (13).
+    assert_eq(game.screens.len(), 1);
+    assert_eq(game.screen_log[0], 11);
+    assert_eq(game.screen_log[1], 21);
+    assert_eq(game.screen_log[2], 22);
+    assert_eq(game.screen_log[3], 29);
+    assert_eq(game.screen_log[4], 13);
+    assert_eq(game.screen_log[5], 12);
+    assert_eq(game.screen_log[6], 13);
+}
+
+struct PackScreen {
+    pack: Vec<u8>,
+    saves: String,
+}
+
+impl Screen for PackScreen {
+    fn on_enter(&mut self, ctx: &mut GameCtx) {
+        ctx.store = Store::at(self.saves.as_str());
+        ctx.assets.source_mut().add_pak_bytes(self.pack.clone()).unwrap();
+        let sound = ctx.load_sound("tone.wav").unwrap();
+        let music = ctx.load_music("tone.wav").unwrap();
+        let mixer = ctx.mixer.as_ref().unwrap();
+        assert(mixer.sound_seconds(sound).unwrap() > 0.0);
+        assert(mixer.music_duration(music).unwrap() > 0.0);
+        assert(ctx.load_sound("missing.wav").is_err());
+    }
+
+    fn on_exit(&mut self, ctx: &mut GameCtx) {
+        assert(ctx.store.save("visits", &1).unwrap());
+    }
+
+    fn update(&mut self, _ctx: &mut GameCtx, _time: GameTime) -> ScreenAction {
+        ScreenAction::Pop
+    }
+
+    fn draw(&mut self, _ctx: &mut GameCtx, _frame: &Frame, _time: GameTime) {}
+}
+
+#[test]
+fn screen_runner_loads_packaged_audio_and_saves_on_exit() {
+    let dir = fs::TempDir::new("ebegine-screen-").unwrap();
+    let mut zip = zip::Writer::new();
+    let wav = wav_bytes([0.25f32; 4800].as_slice(), 48000);
+    zip.add("tone.wav", wav.as_slice(), zip::Method::Stored).unwrap();
+    let screen = PackScreen { pack: zip.finish().unwrap(), saves: String::from(dir.path().as_str()) };
+    let config = GameConfig { max_frames: Some(2), ..GameConfig::variable() };
+    run_screens(&AppDesc::headless(16, 16), &config, Box::new(screen)).unwrap();
+    let mut saved = Store::at(dir.path().as_str());
+    assert_eq(saved.load_or_default::<i32>("visits"), 1);
+}

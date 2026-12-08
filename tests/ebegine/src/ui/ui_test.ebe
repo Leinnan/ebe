@@ -1,0 +1,759 @@
+// The UI without a window: it draws into a texture of 64 by 64 whose texels are read back,
+// and its pointer is an input fed by hand.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{ColorAttachment, Filter, Format, Gpu, PassDesc, Texture, TextureDesc};
+use ebegine::input::{Input, KEY_DOWN, PadSnapshot};
+use ebegine::text::{Font, TextDecor};
+use ebegine::ui::{ButtonStyle, Family, Focus, Look, Nav, Ui};
+use gfx_core::{Color, Rect};
+use sdl3::Event;
+
+/// Droid Sans, the font of `vendor/ebegine/examples/2d`.
+static UI_FONT: [u8] = include_bytes("../../../../vendor/ebegine/examples/2d/assets/DroidSans.ttf");
+
+/// A target of 64 by 64 and a UI that draws to it in Droid Sans.
+fn ui_stage(gpu: &Gpu) -> (Texture, Ui) {
+    let target = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let font = Font::new(gpu, UI_FONT.to_vec()).unwrap();
+    let ui = Ui::new(gpu, Format::Rgba8, font).unwrap();
+    (target, ui)
+}
+
+/// Clears the target to black, draws what the UI's batch holds and gives the texels.
+fn ui_show(gpu: &Gpu, ui: &mut Ui, target: &Texture) -> Vec<u8> {
+    let encoder = gpu.encoder("ui");
+    {
+        let mut pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        ui.flush(gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    gpu.read_texture(target, 0, 0).unwrap()
+}
+
+/// The red, green and blue of the texel at `x`, `y`.
+fn ui_at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 64 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+/// Whether two colours are within two steps of each other in every channel.
+fn ui_close(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    let near = |a: u8, b: u8| -> bool {
+        let (a, b) = (a as i32, b as i32);
+        a - b <= 2 && b - a <= 2
+    };
+    near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2)
+}
+
+/// The box around the texels whose red is over 128: its left, top, right and bottom
+/// (the last two past the end), or all zeros when there are none.
+fn ui_ink_box(texels: [u8]) -> (usize, usize, usize, usize) {
+    let (mut x0, mut y0, mut x1, mut y1) = (64usize, 64usize, 0usize, 0usize);
+    for y in 0..64 {
+        for x in 0..64 {
+            if texels[(y * 64 + x) * 4] > 128 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 == 0 { (0, 0, 0, 0) } else { (x0, y0, x1, y1) }
+}
+
+/// A new frame of the input with the pointer moved to `x`, `y`.
+fn ui_point(input: &mut Input, x: f32, y: f32) {
+    input.begin_frame(64, 64, 1.0);
+    input.feed(&Event::MouseMotion { x: x, y: y, xrel: 1.0, yrel: 1.0, buttons: 0, window_id: 1 });
+}
+
+/// A new frame of the input in which the left button goes down at `x`, `y`.
+fn ui_press(input: &mut Input, x: f32, y: f32) {
+    input.begin_frame(64, 64, 1.0);
+    input.feed(&Event::MouseButtonDown { button: 1, x: x, y: y, clicks: 1, window_id: 1 });
+}
+
+/// A new frame of the input in which the left button comes up at `x`, `y`.
+fn ui_release(input: &mut Input, x: f32, y: f32) {
+    input.begin_frame(64, 64, 1.0);
+    input.feed(&Event::MouseButtonUp { button: 1, x: x, y: y, window_id: 1 });
+}
+
+/// A red button that does not move: green while the pointer is over it or it has the focus.
+fn ui_plain_style() -> ButtonStyle {
+    let mut style = ButtonStyle::new(Look::flat(Color::rgb(255, 0, 0)), Color::white(), 12.0).with_hover(Look::flat(Color::rgb(0, 255, 0)), Color::white());
+    style.appear = false;
+    style.hover_scale = 1.0;
+    style.press_scale = 1.0;
+    style
+}
+
+/// One frame of a UI with one button at 8, 8 of 32 by 24: whether it was clicked.
+fn ui_button_frame(gpu: &Gpu, ui: &mut Ui, input: &Input) -> bool {
+    ui.begin(gpu, input, 64, 64, 0.016);
+    let clicked = ui.button("only", Rect::new(8.0, 8.0, 32.0, 24.0), "", ui_plain_style());
+    ui.end();
+    clicked
+}
+
+/// One frame of a menu of three buttons, 16 high, one under another, steered by `nav`:
+/// the button that was true, or -1.
+fn ui_menu_frame(gpu: &Gpu, ui: &mut Ui, input: &Input, focus: &mut Focus, nav: Nav) -> i32 {
+    focus.update(&nav, 3, 0.016);
+    ui.begin(gpu, input, 64, 64, 0.016);
+    let mut hit = -1;
+    for i in 0..3 {
+        let id = format("row {}", i);
+        if ui.menu_button(id.as_str(), Rect::new(8.0, 4.0 + i as f32 * 20.0, 48.0, 16.0), "", ui_plain_style(), focus, i) {
+            hit = i;
+        }
+    }
+    ui.end();
+    hit
+}
+
+#[test]
+fn a_panel_fills_its_rectangle_and_a_border_frames_it() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    assert_eq(ui.screen_rect(), Rect::new(0.0, 0.0, 64.0, 64.0));
+    ui.panel(Rect::new(4.0, 4.0, 24.0, 16.0), Look::flat(Color::rgb(255, 0, 0)));
+    ui.panel(Rect::new(4.0, 32.0, 24.0, 16.0), Look::flat(Color::rgb(0, 0, 255)).with_border(2.0, Color::rgb(0, 255, 0)));
+    ui.panel_shadowed(Rect::new(36.0, 4.0, 16.0, 16.0), Look::flat(Color::rgb(255, 255, 0)), 4.0, Color::rgb(0, 0, 100));
+    // the game's own drawing goes into the same batch, over what came before it
+    ui.draw.rect(Rect::new(36.0, 40.0, 8.0, 8.0), Color::rgb(255, 0, 255));
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(texels.as_slice(), 4, 4), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 27, 19), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 28, 19), (0, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 3, 4), (0, 0, 0));
+    // the frame is inside the rectangle, two pixels thick
+    assert_eq(ui_at(texels.as_slice(), 4, 32), (0, 255, 0));
+    assert_eq(ui_at(texels.as_slice(), 5, 40), (0, 255, 0));
+    assert_eq(ui_at(texels.as_slice(), 6, 40), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 27, 47), (0, 255, 0));
+    assert_eq(ui_at(texels.as_slice(), 16, 40), (0, 0, 255));
+    // the shadow shows down and to the right of its panel
+    assert_eq(ui_at(texels.as_slice(), 40, 8), (255, 255, 0));
+    assert_eq(ui_at(texels.as_slice(), 54, 22), (0, 0, 100));
+    assert_eq(ui_at(texels.as_slice(), 54, 5), (0, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 40, 44), (255, 0, 255));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_click_is_a_press_and_a_release_over_the_button() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut ui) = ui_stage(&gpu);
+    let mut input = Input::new();
+    ui_point(&mut input, 20.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    ui_press(&mut input, 20.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    // held for a while: still no click
+    input.begin_frame(64, 64, 1.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    ui_release(&mut input, 21.0, 20.0);
+    assert(ui_button_frame(&gpu, &mut ui, &input));
+    // once
+    input.begin_frame(64, 64, 1.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+
+    // a press and a release within one frame: the input holds the button for that frame
+    // and lets go in the next, which is when the click is
+    input.begin_frame(64, 64, 1.0);
+    input.feed(&Event::MouseButtonDown { button: 1, x: 20.0, y: 20.0, clicks: 1, window_id: 1 });
+    input.feed(&Event::MouseButtonUp { button: 1, x: 20.0, y: 20.0, window_id: 1 });
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    input.begin_frame(64, 64, 1.0);
+    assert(ui_button_frame(&gpu, &mut ui, &input));
+    input.begin_frame(64, 64, 1.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+}
+
+#[test]
+fn a_press_that_ends_off_the_button_is_no_click() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut ui) = ui_stage(&gpu);
+    let mut input = Input::new();
+    ui_press(&mut input, 20.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    ui_release(&mut input, 50.0, 50.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    // nor is a release over it of a press that was not: the right button's
+    ui_point(&mut input, 20.0, 20.0);
+    input.feed(&Event::MouseButtonDown { button: 3, x: 20.0, y: 20.0, clicks: 1, window_id: 1 });
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    input.begin_frame(64, 64, 1.0);
+    input.feed(&Event::MouseButtonUp { button: 3, x: 20.0, y: 20.0, window_id: 1 });
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_button_under_the_pointer_shows_its_hover_look() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut input = Input::new();
+    ui_point(&mut input, 50.0, 50.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    assert_eq(ui.mouse(), Vec2::new(50.0, 50.0));
+    assert(!ui.hovered(Rect::new(8.0, 8.0, 32.0, 24.0)) && !ui.wants_mouse());
+    let away = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(away.as_slice(), 20, 20), (255, 0, 0));
+    assert_eq(ui_at(away.as_slice(), 50, 50), (0, 0, 0));
+
+    ui_point(&mut input, 20.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    assert(ui.hovered(Rect::new(8.0, 8.0, 32.0, 24.0)) && ui.wants_mouse());
+    let over = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(over.as_slice(), 20, 20), (0, 255, 0));
+    // the right and bottom edges of a rectangle are outside it
+    ui_point(&mut input, 40.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    assert(!ui.wants_mouse());
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_button_writes_its_label_in_its_middle() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let mut style = ButtonStyle::new(Look::flat(Color::rgb(0, 0, 90)), Color::rgb(255, 255, 255), 16.0);
+    style.appear = false;
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    assert(!ui.button("go", Rect::new(4.0, 12.0, 56.0, 40.0), "Go", style));
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(texels.as_slice(), 6, 14), (0, 0, 90));
+    // the white of the letters is about the middle of the button
+    let (x0, y0, x1, y1) = ui_ink_box(texels.as_slice());
+    assert(x1 > x0 && y1 > y0);
+    let (cx, cy) = ((x0 + x1) as f32 * 0.5, (y0 + y1) as f32 * 0.5);
+    assert((cx - 32.0).abs() <= 3.0);
+    assert((cy - 32.0).abs() <= 5.0);
+    assert(x0 >= 16 && x1 <= 48);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_button_grows_in_when_it_is_first_shown_and_again_after_it_was_away() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let style = ButtonStyle::new(Look::flat(Color::rgb(255, 0, 0)), Color::white(), 12.0);
+    let rect = Rect::new(8.0, 8.0, 40.0, 40.0);
+    // the first frame: a tenth of its size, about its middle
+    ui.begin(&gpu, &input, 64, 64, 0.0);
+    let _ = ui.button("grows", rect, "", style);
+    ui.end();
+    let small = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(small.as_slice(), 28, 28), (255, 0, 0));
+    assert_eq(ui_at(small.as_slice(), 20, 20), (0, 0, 0));
+    // after 0.3 seconds: all of it
+    for _ in 0..4 {
+        ui.begin(&gpu, &input, 64, 64, 0.1);
+        let _ = ui.button("grows", rect, "", style);
+        ui.end();
+    }
+    let grown = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(grown.as_slice(), 9, 9), (255, 0, 0));
+    assert_eq(ui_at(grown.as_slice(), 46, 46), (255, 0, 0));
+    // a frame without it, and it has forgotten: small again
+    ui.begin(&gpu, &input, 64, 64, 0.1);
+    ui.end();
+    ui.begin(&gpu, &input, 64, 64, 0.0);
+    let _ = ui.button("grows", rect, "", style);
+    ui.end();
+    let again = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(again.as_slice(), 20, 20), (0, 0, 0));
+    assert_eq(ui_at(again.as_slice(), 28, 28), (255, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_blocking_panel_takes_the_mouse_and_a_plain_one_does_not() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut ui) = ui_stage(&gpu);
+    let mut input = Input::new();
+    let look = Look::flat(Color::rgb(40, 40, 40));
+    ui_point(&mut input, 10.0, 10.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.panel(Rect::new(0.0, 0.0, 32.0, 32.0), look);
+    assert(!ui.wants_mouse());
+    ui.block(Rect::new(40.0, 40.0, 16.0, 16.0), look);
+    assert(!ui.wants_mouse());
+    ui.block(Rect::new(0.0, 0.0, 32.0, 32.0), look);
+    assert(ui.wants_mouse());
+    ui.end();
+    // the next frame starts without it
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    assert(!ui.wants_mouse());
+    ui.end();
+}
+
+#[test]
+fn a_mouse_that_was_taken_or_blocked_clicks_nothing() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut ui) = ui_stage(&gpu);
+    let mut input = Input::new();
+    // something over the UI took the mouse in the frame of the release
+    ui_press(&mut input, 20.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    ui_release(&mut input, 20.0, 20.0);
+    input.take_mouse();
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    assert(!ui.wants_mouse() && !ui.hovered(Rect::new(8.0, 8.0, 32.0, 24.0)));
+    // the same asked of the UI itself, after its begin
+    ui_press(&mut input, 20.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    ui_release(&mut input, 20.0, 20.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.block_mouse();
+    let clicked = ui.button("only", Rect::new(8.0, 8.0, 32.0, 24.0), "", ui_plain_style());
+    ui.end();
+    assert(!clicked && !ui.wants_mouse());
+    // and a whole click with the mouse free again is one
+    ui_press(&mut input, 20.0, 20.0);
+    assert(!ui_button_frame(&gpu, &mut ui, &input));
+    ui_release(&mut input, 20.0, 20.0);
+    assert(ui_button_frame(&gpu, &mut ui, &input));
+}
+
+#[test]
+fn with_a_scale_the_pointer_and_the_drawing_agree() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut input = Input::new();
+    assert_eq(ui.scale(), 1.0);
+    ui.set_scale(0.0);
+    assert_eq(ui.scale(), 1.0);
+    ui.set_scale(2.0);
+    assert_eq(ui.scale(), 2.0);
+    // the pointer at pixel 20, 20 is at 10, 10 of the UI
+    ui_point(&mut input, 20.0, 20.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    assert_eq(ui.screen_rect(), Rect::new(0.0, 0.0, 32.0, 32.0));
+    assert_eq(ui.mouse(), Vec2::new(10.0, 10.0));
+    let rect = Rect::new(8.0, 8.0, 8.0, 8.0);
+    assert(ui.hovered(rect));
+    ui.block(rect, Look::flat(Color::rgb(255, 0, 0)));
+    assert(ui.wants_mouse());
+    assert_eq(ui.snap(3.3), 3.5);
+    ui.end();
+    // and the rectangle it is over covers pixels 16 to 32
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(texels.as_slice(), 16, 16), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 20, 20), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 31, 31), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 15, 16), (0, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 32, 31), (0, 0, 0));
+
+    // a click at pixel 20, 20 is on a button at 8, 8 of the UI; one at pixel 10, 10 is not
+    let style = ui_plain_style();
+    let mut clicks: Vec<bool> = Vec::new();
+    for at in [20.0f32, 10.0] {
+        ui_press(&mut input, at, at);
+        ui.begin(&gpu, &input, 64, 64, 0.016);
+        let _ = ui.button("scaled", rect, "", style);
+        ui.end();
+        ui_release(&mut input, at, at);
+        ui.begin(&gpu, &input, 64, 64, 0.016);
+        clicks.push(ui.button("scaled", rect, "", style));
+        ui.end();
+    }
+    assert(clicks[0] && !clicks[1]);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn text_under_a_scale_is_the_glyphs_of_the_size_it_is_seen_at() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text("H", Vec2::new(4.0, 4.0), 24.0, Color::white());
+    ui.end();
+    let plain = ui_show(&gpu, &mut ui, &target);
+    ui.set_scale(2.0);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text("H", Vec2::new(2.0, 2.0), 12.0, Color::white());
+    ui.end();
+    let scaled = ui_show(&gpu, &mut ui, &target);
+    assert(ui_ink_box(plain.as_slice()).2 > 0);
+    assert(scaled == plain);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn the_alpha_fades_everything_the_ui_draws_until_the_next_frame() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    assert_eq(ui.fade(Color::rgba(10, 20, 30, 200)), Color::rgba(10, 20, 30, 200));
+    ui.alpha = 0.5;
+    assert_eq(ui.fade(Color::rgba(10, 20, 30, 200)), Color::rgba(10, 20, 30, 100));
+    ui.panel(Rect::new(0.0, 0.0, 16.0, 16.0), Look::flat(Color::rgb(255, 0, 0)).with_border(4.0, Color::rgb(0, 255, 0)));
+    let style = ui_plain_style();
+    let _ = ui.button("faded", Rect::new(32.0, 0.0, 16.0, 16.0), "", style);
+    ui.text("H", Vec2::new(4.0, 30.0), 24.0, Color::white());
+    ui.alpha = 1.0;
+    ui.panel(Rect::new(48.0, 48.0, 16.0, 16.0), Look::flat(Color::rgb(255, 0, 0)));
+    ui.alpha = 0.0;
+    ui.panel(Rect::new(0.0, 48.0, 16.0, 16.0), Look::flat(Color::rgb(255, 0, 0)));
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert(ui_close(ui_at(texels.as_slice(), 8, 8), (127, 0, 0)));
+    // the frame is drawn over the fill, so half of the fill shows through a faded frame
+    assert(ui_close(ui_at(texels.as_slice(), 1, 8), (64, 127, 0)));
+    assert(ui_close(ui_at(texels.as_slice(), 40, 8), (127, 0, 0)));
+    assert_eq(ui_at(texels.as_slice(), 56, 56), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 8, 56), (0, 0, 0));
+    // the letter: nothing brighter than half, and something about half
+    let mut brightest = 0u8;
+    for y in 28..60 {
+        for x in 0..30 {
+            brightest = brightest.max(ui_at(texels.as_slice(), x, y).0);
+        }
+    }
+    assert(brightest >= 120 && brightest <= 129);
+    // a new frame is opaque again
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    assert_eq(ui.alpha, 1.0);
+    ui.end();
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn text_is_measured_and_placed_by_the_font_of_the_family() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let font = Font::measuring(UI_FONT.to_vec()).unwrap();
+    // the UI puts a unit between characters, as raylib's default font spacing did
+    assert_eq(ui.spacing, 1.0);
+    assert_eq(ui.measure("Hxg", 20.0), font.measure("Hxg", 20.0, 1.0));
+    assert_eq(ui.font().measure("Hxg", 20.0, 0.0), font.measure("Hxg", 20.0, 0.0));
+    let lines = ui.wrap("one two three four five six", 12.0, 40.0);
+    assert(lines.len() >= 3);
+    for line in lines.iter() {
+        assert(ui.measure(line.as_str(), 12.0).x <= 40.0);
+    }
+
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    let size = ui.measure("Hi", 20.0);
+    let rect = Rect::new(0.0, 16.0, 64.0, 32.0);
+    ui.text_centered("Hi", rect, 20.0, Color::white());
+    // wrapped text says how tall it came out: a line is 1.2 of its size, in whole units
+    let tall = ui.text_wrapped("one two three four five six", Rect::new(70.0, 0.0, 40.0, 10.0), 12.0, Color::white());
+    assert_eq(tall, lines.len() as f32 * 14.0);
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    let (x0, y0, x1, y1) = ui_ink_box(texels.as_slice());
+    assert(x1 > x0);
+    // within the box the text measures, which is centred in the rectangle
+    let left = ((64.0 - size.x) * 0.5).round();
+    let top = (16.0 + (32.0 - size.y) * 0.5).round();
+    assert(x0 as f32 >= left - 1.0 && x1 as f32 <= left + size.x + 1.0);
+    assert(y0 as f32 >= top - 1.0 && y1 as f32 <= top + size.y + 1.0);
+    assert(((x0 + x1) as f32 * 0.5 - 32.0).abs() <= 2.0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_family_is_one_font_and_a_frame_starts_in_the_first() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    // the same typeface with wider lines, to tell the two apart
+    let mut other = Font::new(&gpu, UI_FONT.to_vec()).unwrap();
+    other.line_gap = 10.0;
+    let wide = ui.add_family(other);
+    assert_eq(wide.index, 1);
+    assert_eq(ui.family().index, 0);
+    assert_eq(ui.measure("a\nb", 10.0).y, 22.0);
+    ui.use_family(wide);
+    assert_eq(ui.family().index, 1);
+    assert_eq(ui.measure("a\nb", 10.0).y, 30.0);
+    assert_eq(ui.font().line_gap, 10.0);
+    // a family the UI does not have is passed over
+    ui.use_family(Family::new(7));
+    assert_eq(ui.family().index, 1);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    assert_eq(ui.family().index, 0);
+    ui.use_family(wide);
+    ui.text("H", Vec2::new(4.0, 4.0), 24.0, Color::white());
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert(ui_ink_box(texels.as_slice()).2 > 0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn outlines_and_shadows_go_under_the_text() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text("H", Vec2::new(4.0, 4.0), 24.0, Color::rgb(255, 0, 0));
+    ui.end();
+    let bare = ui_show(&gpu, &mut ui, &target);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text_outlined("H", Vec2::new(4.0, 4.0), 24.0, Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+    ui.end();
+    let outlined = ui_show(&gpu, &mut ui, &target);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text_shadowed("H", Vec2::new(4.0, 4.0), 24.0, Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+    ui.end();
+    let shadowed = ui_show(&gpu, &mut ui, &target);
+    // the letter itself is where it was, and there is blue beside it: all round for an
+    // outline, down and to the right for a shadow (two pixels at this size)
+    let (x0, y0, x1, y1) = ui_ink_box(bare.as_slice());
+    assert_eq(ui_ink_box(outlined.as_slice()), (x0, y0, x1, y1));
+    assert_eq(ui_ink_box(shadowed.as_slice()), (x0, y0, x1, y1));
+    let blue = |texels: [u8], x: usize, y: usize| -> bool { texels[(y * 64 + x) * 4 + 2] > 40 };
+    let middle = (y0 + y1) / 2;
+    assert(blue(outlined.as_slice(), x0 - 1, middle) && blue(outlined.as_slice(), x1, middle));
+    assert(blue(outlined.as_slice(), x0 + 1, y0 - 1) && blue(outlined.as_slice(), x0 + 1, y1));
+    assert(!blue(shadowed.as_slice(), x0 - 1, middle) && blue(shadowed.as_slice(), x1 + 1, middle));
+    assert(!blue(shadowed.as_slice(), x0 + 1, y0 - 1) && blue(shadowed.as_slice(), x0 + 3, y1 + 1));
+    assert(!blue(bare.as_slice(), x1, middle));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn revealed_text_comes_a_letter_at_a_time_and_ends_as_the_text_itself() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let clear = Color::rgba(0, 0, 0, 0);
+    assert((Ui::reveal_time("Hit", 0.1) - 0.65).abs() < 0.0001);
+    let at = Vec2::new(4.0, 20.0);
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for elapsed in [0.0f32, 0.1, 5.0] {
+        ui.begin(&gpu, &input, 64, 64, 0.016);
+        ui.text_reveal("Hit", at, 24.0, Color::white(), clear, elapsed, 0.5);
+        ui.end();
+        frames.push(ui_show(&gpu, &mut ui, &target));
+    }
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text("Hit", at, 24.0, Color::white());
+    ui.end();
+    let whole = ui_show(&gpu, &mut ui, &target);
+    // nothing at the start
+    assert_eq(ui_ink_box(frames[0].as_slice()), (0, 0, 0, 0));
+    // then the first letter alone, still above its place and not yet opaque
+    let h = ui.measure("H", 24.0).x as usize;
+    let first = ui_ink_box(frames[1].as_slice());
+    let all = ui_ink_box(whole.as_slice());
+    assert(first.2 > 0 && first.2 <= 4 + h + 1);
+    assert(first.1 < all.1);
+    // and in the end exactly the text
+    assert(all.2 > 4 + h + 4);
+    assert(frames[2] == whole);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn revealing_text_every_frame_allocates_nothing() {
+    let gpu = Gpu::headless().unwrap();
+    let (_target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    let mut made = 0;
+    for frame in 0..6 {
+        ui.begin(&gpu, &input, 64, 64, 0.016);
+        let before = core::leak_checkpoint();
+        ui.text_reveal("Nawia: żar", Vec2::new(4.0, 20.0), 24.0, Color::white(), Color::black(), 0.3 * frame as f32, 0.07);
+        // the first frames grow what the ui keeps from frame to frame, and bring each
+        // letter's glyph in as it first shows
+        if frame == 5 {
+            made = core::leak_checkpoint() - before;
+        }
+        ui.end();
+    }
+    assert_eq(made, 0, "a frame of revealed text allocated");
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_look_of_a_picture_is_a_nine_patch_and_icons_are_parts_of_pictures() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let input = Input::new();
+    // corners red, edges green, the middle blue
+    let mut frame: Vec<u8> = Vec::new();
+    for i in 0..9 {
+        let (x, y) = (i % 3, i / 3);
+        let color = if x == 1 && y == 1 { [0u8, 0, 255, 255] } else if x == 1 || y == 1 { [0u8, 255, 0, 255] } else { [255u8, 0, 0, 255] };
+        frame.extend_from_slice(color.as_slice());
+    }
+    let frame_texture = gpu.texture_from_rgba("frame", 3, 3, frame.as_slice(), false, false);
+    // red beside green
+    let pair_texture = gpu.texture_from_rgba("pair", 2, 1, [255u8, 0, 0, 255, 0, 255, 0, 255].as_slice(), false, false);
+    let patch = ui.add_image(frame_texture.view());
+    let pair = ui.add_image(pair_texture.view());
+    assert_eq((patch.index, patch.width, patch.height), (0, 3, 3));
+    assert_eq((pair.index, pair.width, pair.height), (1, 2, 1));
+    assert_eq(pair.rect(), Rect::new(0.0, 0.0, 2.0, 1.0));
+
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.draw.set_filter(Filter::Nearest, false);
+    ui.panel(Rect::new(2.0, 2.0, 60.0, 28.0), Look::sliced(patch, 1, Color::white()));
+    ui.image(pair, Rect::new(0.0, 32.0, 32.0, 8.0), Color::white());
+    ui.icon(pair, Rect::new(1.0, 0.0, 1.0, 1.0), Rect::new(40.0, 32.0, 8.0, 8.0), Color::rgb(128, 128, 128));
+    ui.alpha = 0.5;
+    ui.icon(pair, Rect::new(0.0, 0.0, 1.0, 1.0), Rect::new(52.0, 32.0, 8.0, 8.0), Color::white());
+    ui.panel(Rect::new(2.0, 44.0, 20.0, 16.0), Look::sliced(patch, 1, Color::white()));
+    ui.alpha = 1.0;
+    // a button with an icon: the picture left of the label, both about the middle
+    let mut style = ButtonStyle::new(Look::flat(Color::rgb(0, 0, 60)), Color::white(), 10.0).with_icon(pair, Rect::new(1.0, 0.0, 1.0, 1.0));
+    style.appear = false;
+    let _ = ui.button("icon", Rect::new(24.0, 44.0, 40.0, 16.0), "", style);
+    ui.end();
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(texels.as_slice(), 2, 2), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 61, 29), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 30, 2), (0, 255, 0));
+    assert_eq(ui_at(texels.as_slice(), 2, 16), (0, 255, 0));
+    assert_eq(ui_at(texels.as_slice(), 4, 4), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 59, 27), (0, 0, 255));
+    assert_eq(ui_at(texels.as_slice(), 8, 36), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 24, 36), (0, 255, 0));
+    assert(ui_close(ui_at(texels.as_slice(), 44, 36), (0, 128, 0)));
+    assert(ui_close(ui_at(texels.as_slice(), 56, 36), (127, 0, 0)));
+    assert(ui_close(ui_at(texels.as_slice(), 10, 52), (0, 0, 127)));
+    // the icon is 12 wide (1.2 of the label's size) and tinted with the label's colour
+    assert_eq(ui_at(texels.as_slice(), 26, 46), (0, 0, 60));
+    assert_eq(ui_at(texels.as_slice(), 40, 52), (0, 255, 0));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_menu_is_steered_by_the_focus_and_by_the_pointer() {
+    let gpu = Gpu::headless().unwrap();
+    let (target, mut ui) = ui_stage(&gpu);
+    let mut input = Input::new();
+    let none: Vec<PadSnapshot> = Vec::new();
+    let mut focus = Focus::new();
+    let mut chosen: Vec<i32> = Vec::new();
+    // the pointer rests off the menu; a key read from the input moves the focus down
+    ui_point(&mut input, 60.0, 60.0);
+    chosen.push(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav::none()));
+    input.begin_frame(64, 64, 1.0);
+    input.inject_key(KEY_DOWN, true);
+    chosen.push(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav::read(&input, none.as_slice())));
+    assert_eq(focus.index, 1);
+    // the focused button is lit, the others are not
+    let texels = ui_show(&gpu, &mut ui, &target);
+    assert_eq(ui_at(texels.as_slice(), 30, 10), (255, 0, 0));
+    assert_eq(ui_at(texels.as_slice(), 30, 30), (0, 255, 0));
+    assert_eq(ui_at(texels.as_slice(), 30, 50), (255, 0, 0));
+    // choosing is true for the focused button, in that frame only
+    input.begin_frame(64, 64, 1.0);
+    chosen.push(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav { choose: true, ..Nav::none() }));
+    chosen.push(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav::none()));
+    assert_eq((chosen[0], chosen[1], chosen[2], chosen[3]), (-1, -1, 1, -1));
+    // the pointer moving over a button focuses it
+    ui_point(&mut input, 30.0, 50.0);
+    assert_eq(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav::none()), -1);
+    assert_eq(focus.index, 2);
+    // while it rests there the keys move the focus away
+    input.begin_frame(64, 64, 1.0);
+    assert_eq(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav { dy: -1, ..Nav::none() }), -1);
+    assert_eq(focus.index, 1);
+    // and a click is a click whatever has the focus
+    ui_press(&mut input, 30.0, 50.0);
+    assert_eq(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav::none()), -1);
+    ui_release(&mut input, 30.0, 50.0);
+    assert_eq(ui_menu_frame(&gpu, &mut ui, &input, &mut focus, Nav::none()), 2);
+    assert_eq(focus.index, 1);
+    assert_eq(gpu.error_count(), 0);
+}
+
+/// How many texels are pure enough red, green and white.
+fn ui_counts(texels: [u8]) -> (usize, usize, usize) {
+    let (mut red, mut green, mut white) = (0usize, 0usize, 0usize);
+    for i in 0..(64 * 64) {
+        let (r, g, b) = (texels[i * 4], texels[i * 4 + 1], texels[i * 4 + 2]);
+        if r > 200 && g < 60 && b < 60 {
+            red += 1;
+        }
+        if g > 200 && r < 60 && b < 60 {
+            green += 1;
+        }
+        if r > 200 && g > 200 && b > 200 {
+            white += 1;
+        }
+    }
+    (red, green, white)
+}
+
+#[test]
+fn decorated_text_has_an_outline_round_its_fill_and_a_soft_shadow_under_it() {
+    let gpu = Gpu::headless().unwrap();
+    let input = Input::new();
+    let (target, mut ui) = ui_stage(&gpu);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text("H", Vec2::new(16.0, 4.0), 40.0, Color::white());
+    let plain = ui_counts(ui_show(&gpu, &mut ui, &target).as_slice());
+    assert(plain.2 > 50 && plain.0 == 0);
+
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text_decorated("H", Vec2::new(16.0, 4.0), 40.0, Color::white(), TextDecor::none().outlined(3.0, Color::rgb(255, 0, 0)));
+    let texels = ui_show(&gpu, &mut ui, &target);
+    let outlined = ui_counts(texels.as_slice());
+    // the fill keeps most of its texels and the outline rings it
+    assert(outlined.2 > plain.2 * 3 / 4);
+    assert(outlined.0 > 60);
+    // left of the H's left stem, inside the ring, is red; its middle is white
+    let mut row_has_red_then_white = false;
+    let row = 24usize;
+    let mut seen_red = false;
+    for x in 0..64 {
+        let (r, g, b) = ui_at(texels.as_slice(), x, row);
+        if r > 200 && g < 60 && b < 60 {
+            seen_red = true;
+        }
+        if seen_red && r > 200 && g > 200 && b > 200 {
+            row_has_red_then_white = true;
+        }
+    }
+    assert(row_has_red_then_white);
+
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text_decorated("H", Vec2::new(16.0, 4.0), 40.0, Color::rgb(255, 0, 0), TextDecor::none().shadowed(Vec2::new(4.0, 4.0), 3.0, Color::rgb(0, 255, 0)));
+    let shadowed = ui_show(&gpu, &mut ui, &target);
+    let counts = ui_counts(shadowed.as_slice());
+    assert(counts.0 > 50 && counts.1 > 10);
+    // the soft edge has texels between none and all of the shadow
+    let mut between = 0;
+    for i in 0..(64 * 64) {
+        let (r, g) = (shadowed[i * 4], shadowed[i * 4 + 1]);
+        if r < 20 && g > 30 && g < 200 {
+            between += 1;
+        }
+    }
+    assert(between > 10);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn outlined_text_draws_two_quads_a_glyph_where_it_drew_nine_copies() {
+    let gpu = Gpu::headless().unwrap();
+    let input = Input::new();
+    let (target, mut ui) = ui_stage(&gpu);
+    ui.begin(&gpu, &input, 64, 64, 0.016);
+    ui.text_outlined("Hi", Vec2::new(4.0, 4.0), 32.0, Color::white(), Color::rgb(255, 0, 0));
+    let texels = ui_show(&gpu, &mut ui, &target);
+    let counts = ui_counts(texels.as_slice());
+    assert(counts.0 > 20 && counts.2 > 20);
+    assert_eq(gpu.error_count(), 0);
+}

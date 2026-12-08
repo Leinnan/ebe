@@ -23,29 +23,39 @@ hello/
 ## Dependencies
 
 A project can use packages that live outside it. A dependency is a directory with its own
-`ebe.toml` and `src/` tree, declared by path:
+`ebe.toml` and `src/` tree, declared by path, or one of the packages that come with the
+compiler, declared with `vendor = true`:
 
 ```toml
 [package]
 name = "flappy"
 
 [dependencies]
-raylib = { path = "../../vendor/raylib" }
+raylib = { vendor = true }
+geo = { path = "../geo" }
 ```
 
 * The name on the left is the import root and must match the dependency's `[package] name`.
   Its `src/` is the package `raylib`, and `src/shapes/` is `raylib::shapes`.
 * Paths are relative to the `ebe.toml` that declares them.
+* `vendor = true` takes the package of that name from those installed with `ebe`.
 * A package can only import what its own manifest declares: a dependency of a dependency is
   not visible until you list it yourself, and a dependency never sees your project's packages.
 * Dependencies are compiled from source with the project and are never touched by `ebe fmt`.
   Problems with a manifest are reported as errors on that `ebe.toml`.
 
-`vendor/` in the Ebe repository holds packages maintained alongside the compiler:
+`name = { vendor = true }` names one of the packages that come with the compiler, which the
+Ebe repository keeps in `vendor/` (see
+[Vendor packages](../packages-and-native.md#vendor-packages)):
 `vendor/raylib` and `vendor/sdl3` (with `sdl3_image`, `sdl3_ttf` and `sdl3_mixer`) for games
-and media, `vendor/box3d` (with `box3d_raylib`) for 3D physics, `vendor/libui` for native
-windows and controls, `vendor/imgui` for tools, `vendor/tls` for encrypted connections
-over OpenSSL, and `vendor/iroh` for peer-to-peer QUIC connections dialled by public key.
+and media, `vendor/gamekit` and `vendor/engine3d` for games on raylib, `vendor/box3d` (with
+`box3d_raylib`) for 3D physics, `vendor/libui` for native windows and controls, `vendor/imgui`
+for tools, `vendor/tls` for encrypted connections over OpenSSL, `vendor/iroh` for peer-to-peer
+QUIC connections dialled by public key, `vendor/zstd` for Zstandard compression, `vendor/lua`
+for sandboxed Lua 5.4 scripts that call the program, `vendor/yarn` for Yarn Spinner dialogues,
+`vendor/world` for an entity store with queries and systems (with `world_imgui`, an
+inspector over one), and `vendor/tracy` for
+profiling with the Tracy profiler.
 
 ## Native code in a package
 

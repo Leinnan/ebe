@@ -1,0 +1,370 @@
+// Dear ImGui on the engine without a window: windows and widgets drawn into a texture of
+// 320 by 240, the texels read back, and the pointer given to ImGui by hand.
+
+use core::math3d::Vec4;
+use ebegine::gpu::{ColorAttachment, Filter, Format, Gpu, PassDesc, Texture, TextureDesc};
+use ebegine::input::Input;
+use ebegine_imgui;
+use ebegine_imgui::Imgui;
+use imgui;
+
+/// Clears the target to black, draws ImGui's frame over it and gives the texels.
+fn show(gpu: &Gpu, tools: &mut Imgui, target: &Texture) -> Vec<u8> {
+    let encoder = gpu.encoder("imgui");
+    {
+        let colors = [ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))];
+        let mut pass = encoder.render_pass(&PassDesc::new(colors.as_slice()));
+        tools.draw(gpu, &pass);
+        pass.end();
+    }
+    gpu.submit(encoder);
+    gpu.read_texture(target, 0, 0).unwrap()
+}
+
+/// The red, green and blue of the texel at `x`, `y`.
+fn at(texels: [u8], x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * 320 + x) * 4;
+    (texels[i], texels[i + 1], texels[i + 2])
+}
+
+fn near(got: (u8, u8, u8), want: (i32, i32, i32), by: i32) -> bool {
+    (got.0 as i32 - want.0).abs() <= by && (got.1 as i32 - want.1).abs() <= by && (got.2 as i32 - want.2).abs() <= by
+}
+
+/// A window of 200 by 120 at 20, 20: its title bar is 19 high, and what is in it starts
+/// at 28, 47.
+fn window(name: str) -> bool {
+    imgui::set_next_window_pos(imgui::vec2(20.0, 20.0), imgui::COND_ALWAYS);
+    imgui::set_next_window_size(imgui::vec2(200.0, 120.0), imgui::COND_ALWAYS);
+    imgui::begin(name)
+}
+
+/// Two frames of a window with a line of text in it and a button under it (at 28, 64 and
+/// 100 by 40), as texels.
+fn hello(format: Format) -> Vec<u8> {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, format));
+    let mut tools = Imgui::without_window(&gpu, format, 1).unwrap();
+    let mut texels: Vec<u8> = Vec::new();
+    for _ in 0..2 {
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        if window("Tools") {
+            imgui::text("Hello");
+            imgui::button_sized("Press", imgui::vec2(100.0, 40.0));
+        }
+        imgui::end();
+        texels = show(&gpu, &mut tools, &target);
+    }
+    // the font is ImGui's one texture
+    assert_eq(tools.texture_count(), 1);
+    assert(tools.draw_count() >= 1);
+    for error in gpu.take_errors().iter() {
+        println("gpu: {}", error);
+    }
+    assert_eq(gpu.error_count(), 0);
+    texels
+}
+
+/// How many texels of the rows from `top` to `bottom` and the columns from `left` to
+/// `right` are nearly white.
+fn ink(texels: [u8], left: usize, top: usize, right: usize, bottom: usize) -> usize {
+    let mut count = 0;
+    for y in top..bottom {
+        for x in left..right {
+            let (r, g, b) = at(texels, x, y);
+            if r > 200 && g > 200 && b > 200 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn a_window_is_drawn_over_what_is_there() {
+    let texels = hello(Format::Rgba8);
+    // outside the window nothing changed
+    assert_eq(at(texels.as_slice(), 300, 200), (0, 0, 0));
+    assert_eq(at(texels.as_slice(), 10, 10), (0, 0, 0));
+    // the title bar of the window that has the focus: the dark style's blue
+    assert(near(at(texels.as_slice(), 200, 28), (41, 74, 122), 3));
+    // its body is the dark style's grey
+    assert(near(at(texels.as_slice(), 120, 120), (38, 38, 38), 2));
+    // the button lets most of the body through: two fifths of its blue over the grey
+    assert(near(at(texels.as_slice(), 36, 70), (49, 83, 123), 3));
+    // the title and the text are written in white, and nowhere else
+    let title = ink(texels.as_slice(), 20, 20, 220, 39);
+    let text = ink(texels.as_slice(), 20, 39, 220, 62);
+    assert(title > 20 && title < 600);
+    assert(text > 20 && text < 600);
+    assert_eq(ink(texels.as_slice(), 20, 108, 220, 139), 0);
+}
+
+#[test]
+fn colours_are_the_same_on_a_target_that_takes_linear_light() {
+    let texels = hello(Format::Rgba8Srgb);
+    assert_eq(at(texels.as_slice(), 300, 200), (0, 0, 0));
+    // what is opaque comes out as ImGui's own bytes
+    assert(near(at(texels.as_slice(), 200, 28), (41, 74, 122), 3));
+    assert(near(at(texels.as_slice(), 120, 120), (38, 38, 38), 2));
+    assert(ink(texels.as_slice(), 20, 39, 220, 62) > 20);
+    // what is see-through is mixed in linear light: the button over the body is lighter
+    // than ImGui's own mixing of the bytes makes it (49, 83, 123)
+    assert(near(at(texels.as_slice(), 36, 70), (51, 103, 168), 4));
+}
+
+#[test]
+fn the_pointer_presses_a_button_and_the_game_is_told() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+    let io = imgui::io();
+    let mut presses = 0;
+    let mut hovered = false;
+    let mut wanted = false;
+    let mut away = (0u8, 0u8, 0u8);
+    let mut over = (0u8, 0u8, 0u8);
+    for frame in 0..8 {
+        // the button is at 28, 47 and 100 by 40
+        if frame == 2 {
+            io.add_mouse_pos_event(70.0, 60.0);
+        }
+        if frame == 4 {
+            io.add_mouse_button_event(0, true);
+        }
+        if frame == 5 {
+            io.add_mouse_button_event(0, false);
+        }
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        if window("Tools") {
+            if imgui::button_sized("Press", imgui::vec2(100.0, 40.0)) {
+                presses += 1;
+            }
+            if frame == 3 {
+                hovered = imgui::is_item_hovered();
+            }
+        }
+        imgui::end();
+        if frame == 3 {
+            wanted = tools.wants_mouse();
+            // an input that ImGui uses is taken from the game's actions
+            let mut input = Input::new();
+            assert(!input.mouse_taken());
+            tools.claim(&mut input);
+            assert(input.mouse_taken());
+            assert(!input.keyboard_taken());
+        }
+        let texels = show(&gpu, &mut tools, &target);
+        if frame == 1 {
+            away = at(texels.as_slice(), 120, 80);
+        }
+        if frame == 3 {
+            over = at(texels.as_slice(), 120, 80);
+        }
+    }
+    assert(hovered);
+    assert(wanted);
+    assert_eq(presses, 1);
+    // the button is a faint blue, and a full one under the pointer
+    assert(away.2 > away.0 && over.2 > away.2 + 60);
+    assert(near(over, (66, 150, 250), 4));
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_texture_of_the_game_is_shown_and_forgotten() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+    // red on the left, green on the right
+    let picture = gpu.texture_from_rgba("picture", 2, 1, [255u8, 0, 0, 255, 0, 255, 0, 255].as_slice(), false, false);
+    let shown = tools.texture(&gpu, picture.view(), Filter::Nearest);
+    assert(shown.id() != 0);
+    assert_eq(tools.texture_count(), 1);
+    let mut texels: Vec<u8> = Vec::new();
+    for _ in 0..2 {
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        if window("Picture") {
+            // at 28, 47
+            ebegine_imgui::image(shown, imgui::vec2(64.0, 32.0));
+            // and under it mirrored, 4 further down
+            ebegine_imgui::image_part(shown, imgui::vec2(64.0, 32.0), imgui::vec2(1.0, 0.0), imgui::vec2(0.0, 1.0));
+        }
+        imgui::end();
+        texels = show(&gpu, &mut tools, &target);
+    }
+    assert_eq(tools.texture_count(), 2);
+    assert_eq(at(texels.as_slice(), 40, 60), (255, 0, 0));
+    assert_eq(at(texels.as_slice(), 80, 60), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 40, 100), (0, 255, 0));
+    assert_eq(at(texels.as_slice(), 80, 100), (255, 0, 0));
+    tools.forget(shown);
+    assert_eq(tools.texture_count(), 1);
+    // another takes its place
+    let again = tools.texture(&gpu, picture.view(), Filter::Linear);
+    assert_eq(again.id(), shown.id());
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn what_reaches_past_the_target_is_cut_and_a_frame_can_be_skipped() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+    // nothing begun: nothing drawn
+    let texels = show(&gpu, &mut tools, &target);
+    assert_eq(at(texels.as_slice(), 160, 120), (0, 0, 0));
+    assert_eq(tools.draw_count(), 0);
+    let mut texels: Vec<u8> = Vec::new();
+    for frame in 0..3 {
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        // a window that hangs over the right and bottom edges
+        imgui::set_next_window_pos(imgui::vec2(250.0, 200.0), imgui::COND_ALWAYS);
+        imgui::set_next_window_size(imgui::vec2(200.0, 120.0), imgui::COND_ALWAYS);
+        if imgui::begin("Edge") {
+            imgui::text("cut");
+        }
+        imgui::end();
+        if frame == 1 {
+            // a frame that is not shown
+            tools.skip();
+            tools.skip();
+        } else {
+            texels = show(&gpu, &mut tools, &target);
+        }
+    }
+    assert(near(at(texels.as_slice(), 316, 205), (41, 74, 122), 3));
+    assert_eq(at(texels.as_slice(), 100, 100), (0, 0, 0));
+    for error in gpu.take_errors().iter() {
+        println("gpu: {}", error);
+    }
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn imgui_can_be_ended_and_made_again() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    for _ in 0..2 {
+        let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        if window("Tools") {
+            imgui::text("Hello");
+        }
+        imgui::end();
+        let texels = show(&gpu, &mut tools, &target);
+        assert(near(at(texels.as_slice(), 200, 28), (41, 74, 122), 3));
+        assert_eq(tools.texture_count(), 1);
+    }
+    // for a target with four samples a texel too
+    let smooth = Imgui::without_window(&gpu, Format::Rgba16Float, 4);
+    assert(smooth.is_ok());
+    assert_eq(gpu.error_count(), 0);
+}
+
+/// The tools docked round the game: a pane left and one below, the middle left clear.
+fn docked_frame(tools: &mut Imgui, spaces: &mut imgui::Workspaces) -> u32 {
+    tools.begin_sized(320, 240, 1.0 / 60.0);
+    match spaces.needs_layout() {
+        Some(id) => {
+            let layout = imgui::DockLayout::over_viewport(id);
+            let (left, view) = layout.split(layout.root(), imgui::DIR_LEFT, 0.25);
+            let (below, _view) = layout.split(view, imgui::DIR_DOWN, 0.25);
+            layout.dock("Scene", left);
+            layout.dock("Log", below);
+            layout.finish();
+        }
+        None => {}
+    }
+    let id = spaces.submit();
+    for name in ["Scene", "Log"].iter() {
+        if imgui::begin(*name) {
+            imgui::text(*name);
+        }
+        imgui::end();
+    }
+    id
+}
+
+#[test]
+fn tools_docked_round_the_game_leave_it_its_view() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    // the first session, its Imgui dropped at the end
+    let layout = {
+        let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+        imgui::enable_docking(true);
+        let mut spaces = imgui::Workspaces::new(["game"].as_slice());
+        let mut view = None;
+        let mut texels: Vec<u8> = Vec::new();
+        for _ in 0..3 {
+            let id = docked_frame(&mut tools, &mut spaces);
+            view = tools.dock_view(id);
+            texels = show(&gpu, &mut tools, &target);
+        }
+        // the view is the right three quarters, less the bottom quarter, in pixels
+        let v = view.unwrap();
+        assert(v.x >= 78 && v.x <= 84 && v.y == 0);
+        assert(v.x + v.width == 320 && v.height >= 176 && v.height <= 182);
+        // the game shows through the middle; the panes are painted
+        assert_eq(at(texels.as_slice(), 200, 90), (0, 0, 0));
+        assert(at(texels.as_slice(), 40, 120) != (0, 0, 0));
+        assert(at(texels.as_slice(), 200, 220) != (0, 0, 0));
+        let ini = tools.layout();
+        assert(ini.as_str().contains("[Window][Scene]"));
+        ini
+    };
+
+    // another session reads the arrangement and does not lay it out again
+    let mut again = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+    imgui::enable_docking(true);
+    again.load_layout(layout.as_str());
+    let mut spaces = imgui::Workspaces::new(["game"].as_slice());
+    again.begin_sized(320, 240, 1.0 / 60.0);
+    assert(spaces.needs_layout().is_none());
+    spaces.submit();
+    imgui::end_frame();
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_second_workspace_shown_leaves_the_game_its_view_too() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8));
+    let mut tools = Imgui::without_window(&gpu, Format::Rgba8, 1).unwrap();
+    imgui::enable_docking(true);
+    let mut spaces = imgui::Workspaces::new(["one", "two"].as_slice());
+    let mut texels: Vec<u8> = Vec::new();
+    let mut view = None;
+    // the first workspace for three frames, then the second for three
+    for f in 0..6 {
+        if f == 3 {
+            spaces.show(1);
+        }
+        tools.begin_sized(320, 240, 1.0 / 60.0);
+        let name = String::from(spaces.name(spaces.shown()));
+        let pane = format("Pane###{}.pane", name);
+        match spaces.needs_layout() {
+            Some(id) => {
+                let layout = imgui::DockLayout::over_viewport(id);
+                let (left, _view) = layout.split(layout.root(), imgui::DIR_LEFT, 0.25);
+                layout.dock(pane.as_str(), left);
+                layout.finish();
+            }
+            None => {}
+        }
+        let id = spaces.submit();
+        if imgui::begin(pane.as_str()) {
+            imgui::text(name.as_str());
+        }
+        imgui::end();
+        view = tools.dock_view(id);
+        texels = show(&gpu, &mut tools, &target);
+    }
+    // the second one's middle is left clear: the game shows through, the pane is painted
+    let v = view.unwrap();
+    assert(v.x >= 78 && v.x <= 84 && v.width + v.x == 320);
+    assert_eq(at(texels.as_slice(), 200, 120), (0, 0, 0));
+    assert(at(texels.as_slice(), 40, 120) != (0, 0, 0));
+    assert_eq(gpu.error_count(), 0);
+}

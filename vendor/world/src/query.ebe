@@ -1,0 +1,2170 @@
+// Queries: going through the entities that have some components, and `Mut`, the access to
+// a component that records that it was changed.
+
+/// The most component terms a query may have, counting those inside nested tuples.
+const MAX_TERMS: usize = 16;
+
+/// What a query slot holds for an optional term whose component the entity lacks.
+const NO_SLOT: usize = usize::MAX;
+
+/// The change ticks that every [Mut] of one term (or one [World::edit_component]) shares:
+/// the tick a write is marked with, the tick changes are compared with, and whether
+/// anything was marked, so that the table's upper bound is raised once afterwards.
+#[copy]
+struct Ticks {
+    tick: u64,
+    last_run: u64,
+    wrote: bool,
+}
+
+/// Access to a component during a query or [World::edit_component] callback.
+/// Mutable access marks the component changed (see [World::is_changed]).
+pub struct Mut<T> {
+    value: *T,
+    changed: *u64,
+    added: *u64,
+    ticks: *Ticks,
+}
+
+impl<T> Mut<T> {
+    #[inline]
+    fn at(table: &Table<T>, slot: usize, ticks: *Ticks) -> Mut<T> {
+        unchecked {
+            Mut {
+                value: table.values.as_ptr().add(slot),
+                changed: table.changed.as_ptr().add(slot),
+                added: table.added.as_ptr().add(slot),
+                ticks,
+            }
+        }
+    }
+
+    /// Whether the component changed since the running system last ran, or was added.
+    pub fn is_changed(&self) -> bool {
+        unchecked {
+            let ticks = &*self.ticks;
+            self.changed.read() > ticks.last_run
+        }
+    }
+
+    /// Whether the component was added since the running system last ran.
+    pub fn is_added(&self) -> bool {
+        unchecked {
+            let ticks = &*self.ticks;
+            self.added.read() > ticks.last_run
+        }
+    }
+
+    /// The component, to change without marking it changed: for bookkeeping that others
+    /// should not react to.
+    pub fn bypass(&mut self) -> &mut T {
+        unchecked { &mut *self.value }
+    }
+
+    /// Mark the component changed without writing to it.
+    #[inline]
+    pub fn set_changed(&mut self) {
+        unchecked {
+            let ticks = &mut *self.ticks;
+            self.changed.write(ticks.tick);
+            ticks.wrote = true;
+        }
+    }
+}
+
+impl<T> Deref for Mut<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        unchecked { &*self.value }
+    }
+}
+
+impl<T> DerefMut for Mut<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        unchecked {
+            let ticks = &mut *self.ticks;
+            self.changed.write(ticks.tick);
+            ticks.wrote = true;
+            &mut *self.value
+        }
+    }
+}
+
+impl<T> Fmt for Mut<T> {
+    fn fmt(&self, out: &mut String) {
+        fmt_into(unchecked { &*self.value }, out);
+    }
+}
+
+/// Shared access to a component together with its change ticks: the query term `Ref<T>`
+/// yields `&Ref<T>`, which reads as the component and says whether it was added or changed
+/// since the running system last ran.
+pub struct Ref<T> {
+    value: *T,
+    changed: *u64,
+    added: *u64,
+    last_run: u64,
+}
+
+impl<T> Ref<T> {
+    /// Whether the component changed since the running system last ran, or was added.
+    pub fn is_changed(&self) -> bool {
+        unchecked { self.changed.read() > self.last_run }
+    }
+
+    /// Whether the component was added since the running system last ran.
+    pub fn is_added(&self) -> bool {
+        unchecked { self.added.read() > self.last_run }
+    }
+
+    /// The tick the component was last changed at.
+    pub fn changed_tick(&self) -> u64 {
+        unchecked { self.changed.read() }
+    }
+
+    /// The component.
+    pub fn get(&self) -> &T {
+        unchecked { &*self.value }
+    }
+}
+
+impl<T> Deref for Ref<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        unchecked { &*self.value }
+    }
+}
+
+impl<T> Fmt for Ref<T> {
+    fn fmt(&self, out: &mut String) {
+        fmt_into(unchecked { &*self.value }, out);
+    }
+}
+
+/// Components of one type side by side, for writing, from [Query::for_each_slice]: read
+/// them with `as_slice()` or [MutSlice::get], and change them with `as_mut_slice()`, which
+/// marks every one changed, or [MutSlice::get_mut], which marks one.
+pub struct MutSlice<T> {
+    values: *T,
+    changed: *u64,
+    added: *u64,
+    len: usize,
+    ticks: *Ticks,
+}
+
+impl<T> AsSlice for MutSlice<T> {
+    type Item = T;
+
+    /// The components, to read.
+    fn as_slice(&self) -> [T] {
+        unchecked { slice_from_raw(self.values, self.len) }
+    }
+}
+
+impl<T> AsMutSlice for MutSlice<T> {
+    type Item = T;
+
+    /// The components, to change; every one of them counts as changed.
+    fn as_mut_slice(&mut self) -> [mut T] {
+        self.set_changed();
+        unchecked { slice_from_raw_mut(self.values, self.len) }
+    }
+}
+
+impl<T> MutSlice<T> {
+    /// How many components there are.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The components, to change without marking them changed.
+    pub fn bypass(&mut self) -> [mut T] {
+        unchecked { slice_from_raw_mut(self.values, self.len) }
+    }
+
+    /// Component `i`, to read.
+    pub fn get(&self, i: usize) -> &T {
+        assert(i < self.len);
+        unchecked { &*self.values.add(i) }
+    }
+
+    /// Component `i`, to change; it counts as changed.
+    pub fn get_mut(&mut self, i: usize) -> &mut T {
+        assert(i < self.len);
+        unchecked {
+            let ticks = &mut *self.ticks;
+            self.changed.add(i).write(ticks.tick);
+            ticks.wrote = true;
+            &mut *self.values.add(i)
+        }
+    }
+
+    /// Whether component `i` changed since the running system last ran, or was added.
+    pub fn is_changed(&self, i: usize) -> bool {
+        assert(i < self.len);
+        unchecked {
+            let ticks = &*self.ticks;
+            self.changed.add(i).read() > ticks.last_run
+        }
+    }
+
+    /// Whether component `i` was added since the running system last ran.
+    pub fn is_added(&self, i: usize) -> bool {
+        assert(i < self.len);
+        unchecked {
+            let ticks = &*self.ticks;
+            self.added.add(i).read() > ticks.last_run
+        }
+    }
+
+    /// Mark every component changed without writing to them.
+    pub fn set_changed(&mut self) {
+        unchecked {
+            let ticks = &mut *self.ticks;
+            let mut i = 0usize;
+            while i < self.len {
+                self.changed.add(i).write(ticks.tick);
+                i += 1;
+            }
+            ticks.wrote = true;
+        }
+    }
+}
+
+/// Request shared access to `T` in a [Query]: the term yields `&T`.
+pub struct Read<T> {}
+
+/// Request mutable access to `T` in a [Query]: the term yields `&mut Mut<T>`.
+pub struct Write<T> {}
+
+/// Make a term optional in a [Query]: `Opt<Read<T>>` yields `Option<&T>`, and the query
+/// visits entities with or without the component. With a tuple inside, `Some` needs every
+/// one of its components.
+pub struct Opt<Q> {}
+
+/// Ask whether an entity has a `T` in a [Query], without accessing it: the term yields
+/// `bool`, and the query visits entities with or without the component.
+pub struct Has<T> {}
+
+// How a query term takes part.
+const REQUIRED: u8 = 0;
+const OPTIONAL: u8 = 1;
+const PRESENCE: u8 = 2;
+
+#[copy]
+struct Access {
+    id: u64,
+    name: str,
+    write: bool,
+    kind: u8,
+}
+
+impl Access {
+    fn of<T>(write: bool, kind: u8) -> Access {
+        Access { id: type_id::<T>(), name: type_name::<T>(), write, kind }
+    }
+
+    fn none() -> Access {
+        Access { id: 0, name: "", write: false, kind: PRESENCE }
+    }
+
+    /// Whether the term borrows the component (and so takes part in access checks).
+    fn borrows(&self) -> bool {
+        self.kind != PRESENCE
+    }
+}
+
+/// The terms of a query in order, as its data type describes them. They live on the stack
+/// and are described again where they are needed, so that neither making a [Query] nor
+/// running one allocates for them.
+struct Terms {
+    items: [Access; MAX_TERMS],
+    len: usize,
+}
+
+impl Terms {
+    #[inline]
+    fn empty() -> Terms {
+        Terms { items: [Access::none(); MAX_TERMS], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, access: Access) {
+        if self.len == MAX_TERMS {
+            panic("a query has at most {} terms", MAX_TERMS);
+        }
+        self.items[self.len] = access;
+        self.len += 1;
+    }
+}
+
+impl AsSlice for Terms {
+    type Item = Access;
+
+    fn as_slice(&self) -> [Access] {
+        self.items.as_slice()[0..self.len]
+    }
+}
+
+// How a plan's term takes part in the access checks.
+const BORROWS_NOT: u8 = 0;
+const BORROWS_READ: u8 = 1;
+const BORROWS_WRITE: u8 = 2;
+
+/// What a query fetches each row from: the tables of its terms and the ticks of each term.
+struct Fetch {
+    tables: [TableView; MAX_TERMS],
+    ticks: [Ticks; MAX_TERMS],
+}
+
+impl Fetch {
+    #[inline]
+    fn table<T>(&self, i: usize) -> &Table<T> {
+        unchecked { &*(self.tables.as_slice().get_unchecked(i).table as *Table<T>) }
+    }
+
+    #[inline]
+    fn ticks(&self, i: usize) -> *Ticks {
+        unchecked { self.ticks.as_slice().get_unchecked(i) as *Ticks }
+    }
+}
+
+#[inline]
+fn slot_at(slots: [usize], i: usize) -> usize {
+    unchecked { *slots.get_unchecked(i) }
+}
+
+/// The component data requested by a [Query]. Use [Read], [Write], [Ref], [Opt], [Has],
+/// or a tuple of them.
+trait QueryData {
+    type Item;
+    type Row;
+    type Slice;
+    fn describe(out: &mut Terms);
+    /// How many terms this stands for.
+    fn width() -> usize;
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> Row;
+    fn item(row: &mut Row) -> Item;
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> Slice;
+}
+
+impl<T> QueryData for Read<T> {
+    type Item = &T;
+    type Row = &T;
+    type Slice = [T];
+
+    fn describe(out: &mut Terms) {
+        out.push(Access::of::<T>(false, REQUIRED));
+    }
+
+    fn width() -> usize { 1 }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> &T {
+        let i = *at;
+        *at += 1;
+        unchecked {
+            let table = &*(fetch.tables.as_slice().get_unchecked(i).table as *Table<T>);
+            &*table.values.as_ptr().add(*slots.get_unchecked(i))
+        }
+    }
+
+    #[inline]
+    fn item(row: &mut &T) -> &T { *row }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> [T] {
+        let i = *at;
+        *at += 1;
+        unchecked { slice_from_raw(fetch.table::<T>(i).values.as_ptr().add(start), len) }
+    }
+}
+
+impl<T> QueryData for Write<T> {
+    type Item = &mut Mut<T>;
+    type Row = Mut<T>;
+    type Slice = MutSlice<T>;
+
+    fn describe(out: &mut Terms) {
+        out.push(Access::of::<T>(true, REQUIRED));
+    }
+
+    fn width() -> usize { 1 }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> Mut<T> {
+        let i = *at;
+        *at += 1;
+        unchecked {
+            let table = &*(fetch.tables.as_slice().get_unchecked(i).table as *Table<T>);
+            let slot = *slots.get_unchecked(i);
+            Mut {
+                value: table.values.as_ptr().add(slot),
+                changed: table.changed.as_ptr().add(slot),
+                added: table.added.as_ptr().add(slot),
+                ticks: fetch.ticks.as_slice().get_unchecked(i) as *Ticks,
+            }
+        }
+    }
+
+    #[inline]
+    fn item(row: &mut Mut<T>) -> &mut Mut<T> { row }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> MutSlice<T> {
+        let i = *at;
+        *at += 1;
+        let table = fetch.table::<T>(i);
+        unchecked {
+            MutSlice {
+                values: table.values.as_ptr().add(start),
+                changed: table.changed.as_ptr().add(start),
+                added: table.added.as_ptr().add(start),
+                len,
+                ticks: fetch.ticks(i),
+            }
+        }
+    }
+}
+
+impl<T> QueryData for Ref<T> {
+    type Item = &Ref<T>;
+    type Row = Ref<T>;
+    type Slice = [T];
+
+    fn describe(out: &mut Terms) {
+        out.push(Access::of::<T>(false, REQUIRED));
+    }
+
+    fn width() -> usize { 1 }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> Ref<T> {
+        let i = *at;
+        *at += 1;
+        let table = fetch.table::<T>(i);
+        let slot = slot_at(slots, i);
+        unchecked {
+            Ref {
+                value: table.values.as_ptr().add(slot),
+                changed: table.changed.as_ptr().add(slot),
+                added: table.added.as_ptr().add(slot),
+                last_run: (&*fetch.ticks(i)).last_run,
+            }
+        }
+    }
+
+    #[inline]
+    fn item(row: &mut Ref<T>) -> &Ref<T> { row }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> [T] {
+        let i = *at;
+        *at += 1;
+        unchecked { slice_from_raw(fetch.table::<T>(i).values.as_ptr().add(start), len) }
+    }
+}
+
+impl<T> QueryData for Has<T> {
+    type Item = bool;
+    type Row = bool;
+    type Slice = ();
+
+    fn describe(out: &mut Terms) {
+        out.push(Access::of::<T>(false, PRESENCE));
+    }
+
+    fn width() -> usize { 1 }
+
+    #[inline]
+    fn fetch(_fetch: &Fetch, slots: [usize], at: &mut usize) -> bool {
+        let i = *at;
+        *at += 1;
+        slot_at(slots, i) != NO_SLOT
+    }
+
+    #[inline]
+    fn item(row: &mut bool) -> bool { *row }
+
+    fn slice(_fetch: &Fetch, _start: usize, _len: usize, _at: &mut usize) -> () {
+        panic("`Has` terms cannot be read as slices");
+    }
+}
+
+impl<Q: QueryData> QueryData for Opt<Q> {
+    type Item = Option<Q::Item>;
+    type Row = Option<Q::Row>;
+    type Slice = Option<Q::Slice>;
+
+    fn describe(out: &mut Terms) {
+        let start = out.len;
+        Q::describe(out);
+        let mut i = start;
+        while i < out.len {
+            if out.items[i].kind == REQUIRED {
+                out.items[i].kind = OPTIONAL;
+            }
+            i += 1;
+        }
+    }
+
+    fn width() -> usize { Q::width() }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> Option<Q::Row> {
+        let width = Q::width();
+        let mut k = 0usize;
+        while k < width {
+            if slot_at(slots, *at + k) == NO_SLOT {
+                *at += width;
+                return None;
+            }
+            k += 1;
+        }
+        Some(Q::fetch(fetch, slots, at))
+    }
+
+    #[inline]
+    fn item(row: &mut Option<Q::Row>) -> Option<Q::Item> {
+        match row.as_mut() {
+            Some(inner) => Some(Q::item(inner)),
+            None => None,
+        }
+    }
+
+    fn slice(_fetch: &Fetch, _start: usize, _len: usize, _at: &mut usize) -> Option<Q::Slice> {
+        panic("`Opt` terms cannot be read as slices");
+    }
+}
+
+impl<A: QueryData, B: QueryData> QueryData for (A, B) {
+    type Item = (A::Item, B::Item);
+    type Row = (A::Row, B::Row);
+    type Slice = (A::Slice, B::Slice);
+
+    fn describe(out: &mut Terms) {
+        A::describe(out);
+        B::describe(out);
+    }
+
+    fn width() -> usize {
+        A::width() + B::width()
+    }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> (A::Row, B::Row) {
+        let a = A::fetch(fetch, slots, at);
+        let b = B::fetch(fetch, slots, at);
+        (a, b)
+    }
+
+    #[inline]
+    fn item(row: &mut (A::Row, B::Row)) -> (A::Item, B::Item) {
+        (A::item(&mut row._0), B::item(&mut row._1))
+    }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> (A::Slice, B::Slice) {
+        let a = A::slice(fetch, start, len, at);
+        let b = B::slice(fetch, start, len, at);
+        (a, b)
+    }
+}
+
+impl<A: QueryData, B: QueryData, C: QueryData> QueryData for (A, B, C) {
+    type Item = (A::Item, B::Item, C::Item);
+    type Row = (A::Row, B::Row, C::Row);
+    type Slice = (A::Slice, B::Slice, C::Slice);
+
+    fn describe(out: &mut Terms) {
+        A::describe(out);
+        B::describe(out);
+        C::describe(out);
+    }
+
+    fn width() -> usize {
+        A::width() + B::width() + C::width()
+    }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> (A::Row, B::Row, C::Row) {
+        let a = A::fetch(fetch, slots, at);
+        let b = B::fetch(fetch, slots, at);
+        let c = C::fetch(fetch, slots, at);
+        (a, b, c)
+    }
+
+    #[inline]
+    fn item(row: &mut (A::Row, B::Row, C::Row)) -> (A::Item, B::Item, C::Item) {
+        (A::item(&mut row._0), B::item(&mut row._1), C::item(&mut row._2))
+    }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> (A::Slice, B::Slice, C::Slice) {
+        let a = A::slice(fetch, start, len, at);
+        let b = B::slice(fetch, start, len, at);
+        let c = C::slice(fetch, start, len, at);
+        (a, b, c)
+    }
+}
+
+impl<A: QueryData, B: QueryData, C: QueryData, D: QueryData> QueryData for (A, B, C, D) {
+    type Item = (A::Item, B::Item, C::Item, D::Item);
+    type Row = (A::Row, B::Row, C::Row, D::Row);
+    type Slice = (A::Slice, B::Slice, C::Slice, D::Slice);
+
+    fn describe(out: &mut Terms) {
+        A::describe(out);
+        B::describe(out);
+        C::describe(out);
+        D::describe(out);
+    }
+
+    fn width() -> usize {
+        A::width() + B::width() + C::width() + D::width()
+    }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> (A::Row, B::Row, C::Row, D::Row) {
+        let a = A::fetch(fetch, slots, at);
+        let b = B::fetch(fetch, slots, at);
+        let c = C::fetch(fetch, slots, at);
+        let d = D::fetch(fetch, slots, at);
+        (a, b, c, d)
+    }
+
+    #[inline]
+    fn item(row: &mut (A::Row, B::Row, C::Row, D::Row)) -> (A::Item, B::Item, C::Item, D::Item) {
+        (A::item(&mut row._0), B::item(&mut row._1), C::item(&mut row._2), D::item(&mut row._3))
+    }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> (A::Slice, B::Slice, C::Slice, D::Slice) {
+        let a = A::slice(fetch, start, len, at);
+        let b = B::slice(fetch, start, len, at);
+        let c = C::slice(fetch, start, len, at);
+        let d = D::slice(fetch, start, len, at);
+        (a, b, c, d)
+    }
+}
+
+impl<A: QueryData, B: QueryData, C: QueryData, D: QueryData, E: QueryData> QueryData for (A, B, C, D, E) {
+    type Item = (A::Item, B::Item, C::Item, D::Item, E::Item);
+    type Row = (A::Row, B::Row, C::Row, D::Row, E::Row);
+    type Slice = (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice);
+
+    fn describe(out: &mut Terms) {
+        A::describe(out);
+        B::describe(out);
+        C::describe(out);
+        D::describe(out);
+        E::describe(out);
+    }
+
+    fn width() -> usize {
+        A::width() + B::width() + C::width() + D::width() + E::width()
+    }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> (A::Row, B::Row, C::Row, D::Row, E::Row) {
+        let a = A::fetch(fetch, slots, at);
+        let b = B::fetch(fetch, slots, at);
+        let c = C::fetch(fetch, slots, at);
+        let d = D::fetch(fetch, slots, at);
+        let e = E::fetch(fetch, slots, at);
+        (a, b, c, d, e)
+    }
+
+    #[inline]
+    fn item(row: &mut (A::Row, B::Row, C::Row, D::Row, E::Row)) -> (A::Item, B::Item, C::Item, D::Item, E::Item) {
+        (A::item(&mut row._0), B::item(&mut row._1), C::item(&mut row._2), D::item(&mut row._3), E::item(&mut row._4))
+    }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice) {
+        let a = A::slice(fetch, start, len, at);
+        let b = B::slice(fetch, start, len, at);
+        let c = C::slice(fetch, start, len, at);
+        let d = D::slice(fetch, start, len, at);
+        let e = E::slice(fetch, start, len, at);
+        (a, b, c, d, e)
+    }
+}
+
+impl<A: QueryData, B: QueryData, C: QueryData, D: QueryData, E: QueryData, F: QueryData> QueryData for (A, B, C, D, E, F) {
+    type Item = (A::Item, B::Item, C::Item, D::Item, E::Item, F::Item);
+    type Row = (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row);
+    type Slice = (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice, F::Slice);
+
+    fn describe(out: &mut Terms) {
+        A::describe(out);
+        B::describe(out);
+        C::describe(out);
+        D::describe(out);
+        E::describe(out);
+        F::describe(out);
+    }
+
+    fn width() -> usize {
+        A::width() + B::width() + C::width() + D::width() + E::width() + F::width()
+    }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row) {
+        let a = A::fetch(fetch, slots, at);
+        let b = B::fetch(fetch, slots, at);
+        let c = C::fetch(fetch, slots, at);
+        let d = D::fetch(fetch, slots, at);
+        let e = E::fetch(fetch, slots, at);
+        let f = F::fetch(fetch, slots, at);
+        (a, b, c, d, e, f)
+    }
+
+    #[inline]
+    fn item(row: &mut (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row)) -> (A::Item, B::Item, C::Item, D::Item, E::Item, F::Item) {
+        (A::item(&mut row._0), B::item(&mut row._1), C::item(&mut row._2), D::item(&mut row._3), E::item(&mut row._4), F::item(&mut row._5))
+    }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice, F::Slice) {
+        let a = A::slice(fetch, start, len, at);
+        let b = B::slice(fetch, start, len, at);
+        let c = C::slice(fetch, start, len, at);
+        let d = D::slice(fetch, start, len, at);
+        let e = E::slice(fetch, start, len, at);
+        let f = F::slice(fetch, start, len, at);
+        (a, b, c, d, e, f)
+    }
+}
+
+impl<A: QueryData, B: QueryData, C: QueryData, D: QueryData, E: QueryData, F: QueryData, G: QueryData> QueryData for (A, B, C, D, E, F, G) {
+    type Item = (A::Item, B::Item, C::Item, D::Item, E::Item, F::Item, G::Item);
+    type Row = (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row, G::Row);
+    type Slice = (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice, F::Slice, G::Slice);
+
+    fn describe(out: &mut Terms) {
+        A::describe(out);
+        B::describe(out);
+        C::describe(out);
+        D::describe(out);
+        E::describe(out);
+        F::describe(out);
+        G::describe(out);
+    }
+
+    fn width() -> usize {
+        A::width() + B::width() + C::width() + D::width() + E::width() + F::width() + G::width()
+    }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row, G::Row) {
+        let a = A::fetch(fetch, slots, at);
+        let b = B::fetch(fetch, slots, at);
+        let c = C::fetch(fetch, slots, at);
+        let d = D::fetch(fetch, slots, at);
+        let e = E::fetch(fetch, slots, at);
+        let f = F::fetch(fetch, slots, at);
+        let g = G::fetch(fetch, slots, at);
+        (a, b, c, d, e, f, g)
+    }
+
+    #[inline]
+    fn item(row: &mut (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row, G::Row)) -> (A::Item, B::Item, C::Item, D::Item, E::Item, F::Item, G::Item) {
+        (A::item(&mut row._0), B::item(&mut row._1), C::item(&mut row._2), D::item(&mut row._3), E::item(&mut row._4), F::item(&mut row._5), G::item(&mut row._6))
+    }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice, F::Slice, G::Slice) {
+        let a = A::slice(fetch, start, len, at);
+        let b = B::slice(fetch, start, len, at);
+        let c = C::slice(fetch, start, len, at);
+        let d = D::slice(fetch, start, len, at);
+        let e = E::slice(fetch, start, len, at);
+        let f = F::slice(fetch, start, len, at);
+        let g = G::slice(fetch, start, len, at);
+        (a, b, c, d, e, f, g)
+    }
+}
+
+impl<A: QueryData, B: QueryData, C: QueryData, D: QueryData, E: QueryData, F: QueryData, G: QueryData, H: QueryData> QueryData for (A, B, C, D, E, F, G, H) {
+    type Item = (A::Item, B::Item, C::Item, D::Item, E::Item, F::Item, G::Item, H::Item);
+    type Row = (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row, G::Row, H::Row);
+    type Slice = (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice, F::Slice, G::Slice, H::Slice);
+
+    fn describe(out: &mut Terms) {
+        A::describe(out);
+        B::describe(out);
+        C::describe(out);
+        D::describe(out);
+        E::describe(out);
+        F::describe(out);
+        G::describe(out);
+        H::describe(out);
+    }
+
+    fn width() -> usize {
+        A::width() + B::width() + C::width() + D::width() + E::width() + F::width() + G::width() + H::width()
+    }
+
+    #[inline]
+    fn fetch(fetch: &Fetch, slots: [usize], at: &mut usize) -> (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row, G::Row, H::Row) {
+        let a = A::fetch(fetch, slots, at);
+        let b = B::fetch(fetch, slots, at);
+        let c = C::fetch(fetch, slots, at);
+        let d = D::fetch(fetch, slots, at);
+        let e = E::fetch(fetch, slots, at);
+        let f = F::fetch(fetch, slots, at);
+        let g = G::fetch(fetch, slots, at);
+        let h = H::fetch(fetch, slots, at);
+        (a, b, c, d, e, f, g, h)
+    }
+
+    #[inline]
+    fn item(row: &mut (A::Row, B::Row, C::Row, D::Row, E::Row, F::Row, G::Row, H::Row)) -> (A::Item, B::Item, C::Item, D::Item, E::Item, F::Item, G::Item, H::Item) {
+        (A::item(&mut row._0), B::item(&mut row._1), C::item(&mut row._2), D::item(&mut row._3), E::item(&mut row._4), F::item(&mut row._5), G::item(&mut row._6), H::item(&mut row._7))
+    }
+
+    fn slice(fetch: &Fetch, start: usize, len: usize, at: &mut usize) -> (A::Slice, B::Slice, C::Slice, D::Slice, E::Slice, F::Slice, G::Slice, H::Slice) {
+        let a = A::slice(fetch, start, len, at);
+        let b = B::slice(fetch, start, len, at);
+        let c = C::slice(fetch, start, len, at);
+        let d = D::slice(fetch, start, len, at);
+        let e = E::slice(fetch, start, len, at);
+        let f = F::slice(fetch, start, len, at);
+        let g = G::slice(fetch, start, len, at);
+        let h = H::slice(fetch, start, len, at);
+        (a, b, c, d, e, f, g, h)
+    }
+}
+
+/// A tuple of component types, as [Query::any_of] and [World::group] take: `(A, B)` up to
+/// eight of them.
+pub trait Components {
+    fn describe(out: &mut Vec<(u64, str)>);
+    /// The columns of the types, made where there are none yet.
+    fn columns(world: &mut World, out: &mut Vec<u32>);
+}
+
+fn component_ids<S: Components>() -> Vec<u64> {
+    let mut described: Vec<(u64, str)> = Vec::new();
+    S::describe(&mut described);
+    let mut ids: Vec<u64> = Vec::new();
+    for entry in &described {
+        ids.push(entry._0);
+    }
+    ids
+}
+
+#[copy]
+struct Filter {
+    id: u64,
+    kind: u8,
+}
+
+const WITH: u8 = 0;
+const WITHOUT: u8 = 1;
+const CHANGED: u8 = 2;
+const ADDED: u8 = 3;
+
+#[copy]
+struct ResolvedFilter {
+    table: TableView,
+    kind: u8,
+}
+
+impl ResolvedFilter {
+    #[inline]
+    fn pass<D>(&self, entity: Entity, row: usize, since: u64) -> bool {
+        let slot = find_slot::<D>(&self.table, entity, row);
+        if self.kind == WITH {
+            return slot != ABSENT;
+        }
+        if self.kind == WITHOUT {
+            return slot == ABSENT;
+        }
+        if slot == ABSENT {
+            return false;
+        }
+        let ticks = if self.kind == ADDED { self.table.added } else { self.table.changed };
+        unchecked { *(&*ticks).as_slice().get_unchecked(slot as usize) > since }
+    }
+
+    fn max_tick(&self) -> u64 {
+        let tick = if self.kind == ADDED { self.table.max_added } else { self.table.max_changed };
+        unchecked { tick.read() }
+    }
+}
+
+/// The slot of `entity` in `table`, trying dense position `row` first. Generic over the
+/// query's data so that it is compiled with the query's loop, where it can be inlined.
+#[inline]
+fn find_slot<D>(table: &TableView, entity: Entity, row: usize) -> u32 {
+    if row < table.len && unchecked { table.rows.add(row).read() } == entity {
+        return row as u32;
+    }
+    let pages = unchecked { &*table.pages };
+    let page = entity.index as usize / PAGE;
+    if page >= pages.len() {
+        return ABSENT;
+    }
+    let slots = unchecked { pages.as_slice().get_unchecked(page) };
+    if slots.is_empty() {
+        return ABSENT;
+    }
+    let slot = unchecked { *slots.as_slice().get_unchecked(entity.index as usize % PAGE) };
+    if slot != ABSENT && unchecked { table.rows.add(slot as usize).read() } == entity { slot } else { ABSENT }
+}
+
+/// How many filters a [Query] and a [Plan] keep without allocating; more go to a `Vec`.
+const INLINE_FILTERS: usize = 8;
+
+// How the slot of a term is found for each row.
+const ALIGNED: u8 = 0;
+const LOOKUP: u8 = 1;
+const MAYBE: u8 = 2;
+
+/// One run of a query over one world: the tables found, what drives the rows, and the
+/// filters, resolved once before the rows are visited.
+struct Plan {
+    fetch: Fetch,
+    terms: usize,
+    modes: [u8; MAX_TERMS],
+    /// How each term takes part in the access checks: [BORROWS_NOT], [BORROWS_READ],
+    /// [BORROWS_WRITE].
+    borrows: [u8; MAX_TERMS],
+    /// The table whose entities are visited, and how many of its rows.
+    lead: TableView,
+    rows: usize,
+    /// The filters, in `inline` while there are at most [INLINE_FILTERS], else all in
+    /// `more`.
+    inline: [ResolvedFilter; INLINE_FILTERS],
+    filter_count: usize,
+    more: Vec<ResolvedFilter>,
+    any: Vec<Vec<TableView>>,
+    since: u64,
+    spawned: *u64,
+    spawned_len: usize,
+    keep: *Vec<|Entity| -> bool>,
+    has_keep: bool,
+    /// Whether every required term is at the row of the lead, so rows can be sliced.
+    contiguous: bool,
+    /// Whether `any`, `spawned` or `keep` take part.
+    extra: bool,
+    /// Whether a term writes, so that the run takes a write tick.
+    writes: bool,
+}
+
+impl Plan {
+    /// A plan of nothing, which [Query::plan] fills in place: a plan is too large to be
+    /// given back by value on every run.
+    #[inline]
+    fn empty() -> Plan {
+        Plan {
+            fetch: Fetch {
+                tables: [TableView::empty(); MAX_TERMS],
+                ticks: [Ticks { tick: 0, last_run: 0, wrote: false }; MAX_TERMS],
+            },
+            terms: 0,
+            modes: [LOOKUP; MAX_TERMS],
+            borrows: [BORROWS_NOT; MAX_TERMS],
+            lead: TableView::empty(),
+            rows: 0,
+            inline: [ResolvedFilter { table: TableView::empty(), kind: WITH }; INLINE_FILTERS],
+            filter_count: 0,
+            more: Vec::new(),
+            any: Vec::new(),
+            since: 0,
+            spawned: null(),
+            spawned_len: 0,
+            keep: null(),
+            has_keep: false,
+            contiguous: false,
+            extra: false,
+            writes: false,
+        }
+    }
+
+    #[inline]
+    fn push_filter(&mut self, filter: ResolvedFilter) {
+        if self.filter_count < INLINE_FILTERS {
+            self.inline[self.filter_count] = filter;
+            self.filter_count += 1;
+        } else {
+            self.spill_filter(filter);
+        }
+    }
+
+    /// [Plan::push_filter] past [INLINE_FILTERS]: every filter moves to `more`.
+    fn spill_filter(&mut self, filter: ResolvedFilter) {
+        if self.filter_count == INLINE_FILTERS {
+            for i in 0..INLINE_FILTERS {
+                self.more.push(self.inline[i]);
+            }
+        }
+        self.more.push(filter);
+        self.filter_count += 1;
+    }
+
+    /// The resolved filters, in the order they are tested.
+    #[inline]
+    fn filters(&self) -> [ResolvedFilter] {
+        if self.filter_count <= INLINE_FILTERS { self.inline.as_slice()[0..self.filter_count] } else { self.more.as_slice() }
+    }
+
+    /// Whether the entity in row `row` of the lead matches, with the slot of every term put
+    /// in `slots`.
+    #[inline]
+    fn matches<D>(&self, row: usize, entity: Entity, slots: [mut usize]) -> bool {
+        let mut i = 0usize;
+        while i < self.terms {
+            let mode = unchecked { *self.modes.as_slice().get_unchecked(i) };
+            if mode == ALIGNED {
+                unchecked {
+                    *slots.get_unchecked_mut(i) = row;
+                }
+            } else {
+                let table = unchecked { self.fetch.tables.as_slice().get_unchecked(i) };
+                if mode == LOOKUP {
+                    let slot = find_slot::<D>(table, entity, row);
+                    if slot == ABSENT {
+                        return false;
+                    }
+                    unchecked {
+                        *slots.get_unchecked_mut(i) = slot as usize;
+                    }
+                } else {
+                    let slot = if table.exists() { find_slot::<D>(table, entity, row) } else { ABSENT };
+                    unchecked {
+                        *slots.get_unchecked_mut(i) = if slot == ABSENT { NO_SLOT } else { slot as usize };
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.passes::<D>(row, entity)
+    }
+
+    /// Whether the entity passes the filters (the terms aside).
+    #[inline]
+    fn passes<D>(&self, row: usize, entity: Entity) -> bool {
+        let filters = self.filters();
+        let mut i = 0usize;
+        while i < filters.len() {
+            if !unchecked { filters.get_unchecked(i) }.pass::<D>(entity, row, self.since) {
+                return false;
+            }
+            i += 1;
+        }
+        if !self.any.is_empty() && !self.any_pass(entity, row) {
+            return false;
+        }
+        if !self.spawned.is_null() {
+            let index = entity.index as usize;
+            if index >= self.spawned_len || unchecked { self.spawned.add(index).read() } <= self.since {
+                return false;
+            }
+        }
+        if self.has_keep {
+            let keep = unchecked { &*self.keep };
+            for test in keep.iter() {
+                if !test(entity) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn any_pass(&self, entity: Entity, row: usize) -> bool {
+        for group in &self.any {
+            let mut found = false;
+            for table in group {
+                if table.find(entity, row) != ABSENT {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The checks other than terms and filters: `any_of`, `spawned` and `matching`.
+    fn passes_extra<D>(&self, row: usize, entity: Entity) -> bool {
+        if !self.any.is_empty() && !self.any_pass(entity, row) {
+            return false;
+        }
+        if !self.spawned.is_null() {
+            let index = entity.index as usize;
+            if index >= self.spawned_len || unchecked { self.spawned.add(index).read() } <= self.since {
+                return false;
+            }
+        }
+        if self.has_keep {
+            let keep = unchecked { &*self.keep };
+            for test in keep.iter() {
+                if !test(entity) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether nothing but the terms decides which rows match.
+    fn plain(&self) -> bool {
+        self.filter_count == 0 && self.any.is_empty() && self.spawned.is_null() && !self.has_keep
+    }
+
+    /// The slots of `entity` when it matches, looked up without a row to try first.
+    fn lookup<D>(&self, entity: Entity, slots: [mut usize]) -> bool {
+        self.matches::<D>(NO_SLOT, entity, slots)
+    }
+}
+
+/// World access supplied to a query callback. Use it to visit other components,
+/// access resources, or enqueue commands while the current row is borrowed.
+pub struct QueryWorld {
+    world: *World,
+    scope: VisitScope,
+}
+
+impl QueryWorld {
+    fn new(world: &mut World) -> QueryWorld {
+        QueryWorld { world: world as *World, scope: world.visit_scope() }
+    }
+
+    fn access(&self) -> &World {
+        unchecked { &*self.world }
+    }
+
+    fn access_mut(&mut self) -> &mut World {
+        unchecked { &mut *self.world }
+    }
+
+    /// The world, to read: for helpers that take a `&World`. Its reads are checked against
+    /// the access the visit holds, as those made through this `QueryWorld` are, and a
+    /// `&World` makes no structural change.
+    pub fn world(&self) -> &World {
+        self.access()
+    }
+
+    pub fn with_component<T, R>(&self, entity: Entity, visit: |&T| -> R) -> Option<R> {
+        self.access().with_component::<T, R>(entity, visit)
+    }
+
+    pub fn component<T: Clone>(&self, entity: Entity) -> Option<T> {
+        self.access().component::<T>(entity)
+    }
+
+    pub fn edit_component<T, R>(&mut self, entity: Entity, visit: |&mut Mut<T>| -> R) -> Option<R> {
+        self.access_mut().edit_component::<T, R>(entity, visit)
+    }
+
+    pub fn with_reflected(&self, entity: Entity, id: u64, visit: |core::reflect::Ref| -> ()) -> bool {
+        self.access().with_reflected(entity, id, visit)
+    }
+
+    pub fn edit_reflected(&mut self, entity: Entity, id: u64, visit: |core::reflect::Mut| -> bool) -> bool {
+        self.access_mut().edit_reflected(entity, id, visit)
+    }
+
+    pub fn has<T>(&self, entity: Entity) -> bool {
+        self.access().has::<T>(entity)
+    }
+
+    pub fn is_alive(&self, entity: Entity) -> bool {
+        self.access().is_alive(entity)
+    }
+
+    pub fn resource<T>(&self) -> &T {
+        self.access().resource::<T>()
+    }
+
+    pub fn get_resource<T>(&self) -> Option<&T> {
+        self.access().get_resource::<T>()
+    }
+
+    pub fn resource_mut<T>(&mut self) -> &mut T {
+        self.access_mut().resource_mut::<T>()
+    }
+
+    pub fn for_each<D: QueryData>(&mut self, query: &Query<D>, visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
+        query.for_each(self.access_mut(), visit);
+    }
+
+    pub fn find_map<D: QueryData, R>(&mut self, query: &Query<D>, visit: |&mut QueryWorld, Entity, D::Item| -> Option<R>) -> Option<R> {
+        query.find_map::<R>(self.access_mut(), visit)
+    }
+
+    pub fn get<D: QueryData, R>(&mut self, query: &Query<D>, entity: Entity, visit: |&mut QueryWorld, D::Item| -> R) -> Option<R> {
+        query.get::<R>(self.access_mut(), entity, visit)
+    }
+
+    /// Reserve an entity now and make it alive at the next [World::apply_deferred]; give it
+    /// components with [QueryWorld::defer_insert].
+    pub fn spawn(&mut self) -> Entity {
+        self.access_mut().spawn_deferred()
+    }
+
+    pub fn defer_change(&mut self, change: |&mut World| -> ()) {
+        self.access_mut().defer_change(change);
+    }
+
+    pub fn defer_insert<T>(&mut self, entity: Entity, value: T) {
+        self.access_mut().defer_insert(entity, value);
+    }
+
+    pub fn defer_remove<T>(&mut self, entity: Entity) {
+        self.access_mut().defer_remove::<T>(entity);
+    }
+
+    pub fn defer_despawn(&mut self, entity: Entity) {
+        self.access_mut().defer_despawn(entity);
+    }
+
+    pub fn defer_trigger<E>(&mut self, event: E) {
+        self.access_mut().defer_trigger(event);
+    }
+
+    pub fn defer_trigger_on<E>(&mut self, entity: Entity, event: E) {
+        self.access_mut().defer_trigger_on(entity, event);
+    }
+
+    pub fn send<T>(&mut self, message: T) {
+        self.access_mut().send(message);
+    }
+}
+
+/// A reusable query description. It holds no references to a world or its component storage.
+/// Component data is available only inside the callback passed to [Query::for_each],
+/// [Query::find_map] and the others. Copy or clone values you need to keep after the
+/// callback returns.
+pub struct Query<D> {
+    /// The filters, the first [INLINE_FILTERS] in `filters` and the rest in `more_filters`.
+    filters: [Filter; INLINE_FILTERS],
+    filter_count: usize,
+    more_filters: Vec<Filter>,
+    any: Vec<Vec<u64>>,
+    keep: Vec<|Entity| -> bool>,
+    include_disabled: bool,
+    spawned: bool,
+    /// Whether a `changed` or `added` filter takes part, which [Query::unchanged] tests.
+    changes: bool,
+}
+
+impl<D: QueryData> Query<D> {
+    /// A query of the terms `D`. They are checked when it first runs: a term named twice,
+    /// or a hierarchy component written, panics there.
+    pub fn new() -> Query<D> {
+        Query {
+            filters: [Filter { id: 0, kind: WITH }; INLINE_FILTERS],
+            filter_count: 0,
+            more_filters: Vec::new(),
+            any: Vec::new(),
+            keep: Vec::new(),
+            include_disabled: false,
+            spawned: false,
+            changes: false,
+        }
+    }
+
+    /// The terms of the query, in order.
+    fn terms(&self) -> Terms {
+        let mut terms = Terms::empty();
+        D::describe(&mut terms);
+        terms
+    }
+
+    #[inline]
+    fn push_filter(&mut self, filter: Filter) {
+        if self.filter_count < INLINE_FILTERS {
+            self.filters[self.filter_count] = filter;
+        } else {
+            self.more_filters.push(filter);
+        }
+        self.filter_count += 1;
+    }
+
+    /// Whether a `changed` or `added` filter rules every row out, because nothing of its
+    /// component was added or changed since the running system last ran: a test made
+    /// before a plan is, so that a scan that finds nothing costs no more than this.
+    #[inline]
+    fn unchanged(&self, world: &World) -> bool {
+        if !self.changes {
+            return false;
+        }
+        for i in 0..self.filter_count {
+            let filter = self.filter(i);
+            if filter.kind >= CHANGED {
+                let column = match world.column_of(filter.id) {
+                    Some(column) => column,
+                    None => return true,
+                };
+                let view = world.columns[column as usize].view();
+                let tick = if filter.kind == ADDED { view.max_added } else { view.max_changed };
+                if unchecked { tick.read() } <= world.last_run {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn filter(&self, i: usize) -> Filter {
+        if i < INLINE_FILTERS { self.filters[i] } else { self.more_filters[i - INLINE_FILTERS] }
+    }
+
+    /// Only entities that have a `C`.
+    pub fn with<C>(mut self) -> Query<D> {
+        self.include_disabled = self.include_disabled || type_id::<C>() == type_id::<Disabled>();
+        self.push_filter(Filter { id: type_id::<C>(), kind: WITH });
+        self
+    }
+
+    /// Only entities that have no `C`.
+    pub fn without<C>(mut self) -> Query<D> {
+        self.push_filter(Filter { id: type_id::<C>(), kind: WITHOUT });
+        self
+    }
+
+    /// Only entities whose `C` was added or changed since the running system last ran.
+    pub fn changed<C>(mut self) -> Query<D> {
+        self.changes = true;
+        self.push_filter(Filter { id: type_id::<C>(), kind: CHANGED });
+        self
+    }
+
+    /// Only entities whose `C` was added since the running system last ran.
+    pub fn added<C>(mut self) -> Query<D> {
+        self.changes = true;
+        self.push_filter(Filter { id: type_id::<C>(), kind: ADDED });
+        self
+    }
+
+    /// Only entities that have at least one of the component types of `S`, a tuple:
+    /// `any_of::<(Player, Enemy)>()`.
+    pub fn any_of<S: Components>(mut self) -> Query<D> {
+        self.any.push(component_ids::<S>());
+        self
+    }
+
+    /// Only entities spawned since the running system last ran.
+    pub fn spawned(mut self) -> Query<D> {
+        self.spawned = true;
+        self
+    }
+
+    /// Visit [Disabled] entities too.
+    pub fn with_disabled(mut self) -> Query<D> {
+        self.include_disabled = true;
+        self
+    }
+
+    /// Only entities for which `test` says yes.
+    pub fn matching(mut self, test: |Entity| -> bool) -> Query<D> {
+        self.keep.push(test);
+        self
+    }
+
+    /// Find the tables and choose what drives the rows, in `plan` (from [Plan::empty]);
+    /// false when nothing can match. A point plan (`point`) looks every term up, for
+    /// entities given one at a time.
+    fn plan(&self, world: &World, point: bool, plan: &mut Plan) -> bool {
+        plan.since = world.last_run;
+        let mut described = Terms::empty();
+        D::describe(&mut described);
+        let terms = described.as_slice();
+        plan.terms = terms.len();
+        let mut include_disabled = self.include_disabled;
+        for i in 0..terms.len() {
+            let term = &terms[i];
+            if term.borrows() {
+                for j in 0..i {
+                    if term.id == terms[j].id && terms[j].borrows() {
+                        panic("query names component `{}` more than once", term.name);
+                    }
+                }
+            }
+            if term.write {
+                if is_hierarchy_component(term.id) {
+                    panic("use set_parent or remove_parent to change hierarchy components");
+                }
+                plan.writes = true;
+            }
+            include_disabled = include_disabled || (term.id == type_id::<Disabled>() && term.kind == REQUIRED);
+        }
+        // a missing table or nothing changed rules a match out before a term is looked up
+        let mut f = 0usize;
+        while f < self.filter_count {
+            let filter = self.filter(f);
+            f += 1;
+            let table = match world.table_view(filter.id) {
+                Some(table) => table,
+                None if filter.kind == WITHOUT => continue,
+                None => return false,
+            };
+            let resolved = ResolvedFilter { table, kind: filter.kind };
+            if filter.kind >= CHANGED && resolved.max_tick() <= plan.since {
+                return false;
+            }
+            plan.push_filter(resolved);
+        }
+        plan.keep = &self.keep as *Vec<|Entity| -> bool>;
+        plan.has_keep = !self.keep.is_empty();
+        plan.extra = !self.keep.is_empty() || !self.any.is_empty() || self.spawned;
+        let grouped = !world.groups.is_empty();
+        let mut required: Vec<u64> = Vec::new();
+        let mut driver = NO_SLOT;
+        for i in 0..terms.len() {
+            let term = &terms[i];
+            match world.column_of(term.id) {
+                Some(column) => {
+                    let table = &world.columns[column as usize];
+                    if term.write && (table.flags() & RELATION) != 0 {
+                        panic("use set_parent or remove_parent (relate or unrelate) to change `{}`", term.name);
+                    }
+                    plan.fetch.tables[i] = table.view();
+                }
+                None => {
+                    if term.kind == REQUIRED {
+                        return false;
+                    }
+                }
+            }
+            plan.borrows[i] = if !term.borrows() {
+                BORROWS_NOT
+            } else if term.write {
+                BORROWS_WRITE
+            } else {
+                BORROWS_READ
+            };
+            if term.kind == REQUIRED {
+                if grouped {
+                    required.push(term.id);
+                }
+                if driver == NO_SLOT || plan.fetch.tables[i].len() < plan.fetch.tables[driver].len() {
+                    driver = i;
+                }
+            } else {
+                plan.modes[i] = MAYBE;
+            }
+        }
+        let mut lead = if driver == NO_SLOT { TableView::empty() } else { plan.fetch.tables[driver] };
+        let mut lead_is_driver = driver != NO_SLOT;
+        for filter in plan.filters() {
+            if filter.kind == WITH && (!lead.exists() || filter.table.len() < lead.len()) {
+                lead = filter.table;
+                lead_is_driver = false;
+            }
+        }
+        if grouped {
+            for i in 0..self.filter_count {
+                let filter = self.filter(i);
+                if filter.kind == WITH {
+                    required.push(filter.id);
+                }
+            }
+        }
+        for group in &self.any {
+            let mut tables: Vec<TableView> = Vec::new();
+            for id in group {
+                if let Some(table) = world.table_view(id) {
+                    if table.len() != 0 {
+                        tables.push(table);
+                    }
+                }
+            }
+            if tables.is_empty() {
+                return false;
+            }
+            plan.any.push(tables);
+        }
+        if !include_disabled && world.disabled_column != u32::MAX {
+            let table = world.columns[world.disabled_column as usize].view();
+            if table.len() != 0 {
+                plan.push_filter(ResolvedFilter { table, kind: WITHOUT });
+            }
+        }
+        if self.spawned {
+            plan.spawned = world.entities.spawned.as_ptr();
+            plan.spawned_len = world.entities.spawned.len();
+        }
+        if !point {
+            if !lead.exists() {
+                panic("a query needs a required term or a `with` filter to visit entities");
+            }
+            // a group that owns some of the required components drives its rows in step
+            if grouped {
+                if let Some(group) = world.group_for(required.as_slice()) {
+                    if group.len <= lead.len() {
+                        lead = world.table_view(group.owned[0]).unwrap();
+                        lead.len = group.len;
+                        lead_is_driver = false;
+                        for i in 0..terms.len() {
+                            if terms[i].kind == REQUIRED && group.owned.contains(&terms[i].id) {
+                                plan.modes[i] = ALIGNED;
+                            }
+                        }
+                    }
+                }
+            }
+            if lead_is_driver {
+                plan.modes[driver] = ALIGNED;
+            }
+            plan.lead = lead;
+            plan.rows = lead.len();
+            let mut contiguous = true;
+            for i in 0..terms.len() {
+                if plan.modes[i] != ALIGNED {
+                    contiguous = false;
+                }
+            }
+            plan.contiguous = contiguous;
+        }
+        for i in 0..terms.len() {
+            if terms[i].borrows() && plan.fetch.tables[i].exists() {
+                world.check_declared(&terms[i]);
+                plan.fetch.tables[i].check_access(&terms[i], world.running);
+            }
+        }
+        true
+    }
+
+    /// Take the ticks and the access of a plan, before its rows are visited.
+    fn begin(&self, world: &mut World, plan: &mut Plan) {
+        let tick = if plan.writes { world.write_tick() } else { world.tick };
+        let ticks = Ticks { tick, last_run: plan.since, wrote: false };
+        for i in 0..plan.terms {
+            plan.fetch.ticks[i] = ticks;
+            let table = plan.fetch.tables[i];
+            let borrows = plan.borrows[i];
+            if borrows != BORROWS_NOT && table.exists() {
+                table.acquire(borrows == BORROWS_WRITE);
+            }
+        }
+    }
+
+    /// Give back what [Query::begin] took, and raise the change bounds of tables written.
+    fn end(&self, plan: &Plan) {
+        for i in 0..plan.terms {
+            let table = plan.fetch.tables[i];
+            let borrows = plan.borrows[i];
+            if borrows != BORROWS_NOT && table.exists() {
+                table.release(borrows == BORROWS_WRITE);
+                let ticks = plan.fetch.ticks[i];
+                if ticks.wrote {
+                    unchecked {
+                        if ticks.tick > table.max_changed.read() {
+                            table.max_changed.write(ticks.tick);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visit every matching entity. Use the supplied world to read disjoint components or
+    /// queue structural changes for later. The row can only be used during this call.
+    ///
+    /// The row matching is written out in this method, and in [Query::find_map] and
+    /// [Query::count], rather than called: where the code generator does not inline the
+    /// call (instances of generic functions are compiled apart), a call per row costs more
+    /// than the matching itself. Keep the three copies alike.
+    pub fn for_each(&self, world: &mut World, visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
+        if self.unchanged(world) {
+            return;
+        }
+        let mut plan = Plan::empty();
+        if !self.plan(world, false, &mut plan) {
+            return;
+        }
+        self.begin(world, &mut plan);
+        let mut context = QueryWorld::new(world);
+        defer self.end(&plan);
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        let rows = plan.rows;
+        let lead = plan.lead.rows;
+        let terms = plan.terms;
+        let modes = plan.modes.as_slice();
+        let tables = plan.fetch.tables.as_slice();
+        let filters = plan.filters();
+        let since = plan.since;
+        let extra = plan.extra;
+        let mut row = 0usize;
+        if plan.contiguous && plan.plain() {
+            while row < rows {
+                let mut i = 0usize;
+                while i < terms {
+                    unchecked {
+                        *slots.get_unchecked_mut(i) = row;
+                    }
+                    i += 1;
+                }
+                let mut at = 0usize;
+                let mut data = D::fetch(&plan.fetch, slots, &mut at);
+                visit(&mut context, unchecked { lead.add(row).read() }, D::item(&mut data));
+                row += 1;
+            }
+            return;
+        }
+        while row < rows {
+            let entity = unchecked { lead.add(row).read() };
+            // -- row match, written out (see `for_each`) --
+            let mut ok = true;
+            let mut i = 0usize;
+            while i < terms {
+                let mode = unchecked { *modes.get_unchecked(i) };
+                let slot = if mode == ALIGNED {
+                    row
+                } else {
+                    let table = unchecked { tables.get_unchecked(i) };
+                    let mut found = ABSENT;
+                    if row < table.len && unchecked { table.rows.add(row).read() } == entity {
+                        found = row as u32;
+                    } else if table.exists() {
+                        let pages = unchecked { &*table.pages };
+                        let page = entity.index as usize / PAGE;
+                        if page < pages.len() {
+                            let index = unchecked { pages.as_slice().get_unchecked(page) };
+                            if !index.is_empty() {
+                                let at = unchecked { *index.as_slice().get_unchecked(entity.index as usize % PAGE) };
+                                if at != ABSENT && unchecked { table.rows.add(at as usize).read() } == entity {
+                                    found = at;
+                                }
+                            }
+                        }
+                    }
+                    if found == ABSENT {
+                        if mode == LOOKUP {
+                            ok = false;
+                            break;
+                        }
+                        NO_SLOT
+                    } else {
+                        found as usize
+                    }
+                };
+                unchecked {
+                    *slots.get_unchecked_mut(i) = slot;
+                }
+                i += 1;
+            }
+            let mut f = 0usize;
+            while ok && f < filters.len() {
+                let filter = unchecked { filters.get_unchecked(f) };
+                let table = &filter.table;
+                let slot = if row < table.len && unchecked { table.rows.add(row).read() } == entity {
+                    row as u32
+                } else {
+                    find_slot::<D>(table, entity, NO_SLOT)
+                };
+                ok = if filter.kind == WITH {
+                    slot != ABSENT
+                } else if filter.kind == WITHOUT {
+                    slot == ABSENT
+                } else {
+                    let ticks = if filter.kind == ADDED { table.added } else { table.changed };
+                    slot != ABSENT && unchecked { *(&*ticks).as_slice().get_unchecked(slot as usize) } > since
+                };
+                f += 1;
+            }
+            if ok && extra {
+                ok = plan.passes_extra::<D>(row, entity);
+            }
+            // -- end of row match --
+            if ok {
+                let mut at = 0usize;
+                let mut data = D::fetch(&plan.fetch, slots, &mut at);
+                visit(&mut context, entity, D::item(&mut data));
+            }
+            row += 1;
+        }
+    }
+
+    /// Stop at the first callback that returns `Some`. Return owned values only.
+    pub fn find_map<R>(&self, world: &mut World, visit: |&mut QueryWorld, Entity, D::Item| -> Option<R>) -> Option<R> {
+        if self.unchanged(world) {
+            return None;
+        }
+        let mut plan = Plan::empty();
+        if !self.plan(world, false, &mut plan) {
+            return None;
+        }
+        self.begin(world, &mut plan);
+        let mut context = QueryWorld::new(world);
+        defer self.end(&plan);
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        let rows = plan.rows;
+        let lead = plan.lead.rows;
+        let terms = plan.terms;
+        let modes = plan.modes.as_slice();
+        let tables = plan.fetch.tables.as_slice();
+        let filters = plan.filters();
+        let since = plan.since;
+        let extra = plan.extra;
+        let mut row = 0usize;
+        while row < rows {
+            let entity = unchecked { lead.add(row).read() };
+            // -- row match, written out (see `for_each`) --
+            let mut ok = true;
+            let mut i = 0usize;
+            while i < terms {
+                let mode = unchecked { *modes.get_unchecked(i) };
+                let slot = if mode == ALIGNED {
+                    row
+                } else {
+                    let table = unchecked { tables.get_unchecked(i) };
+                    let mut found = ABSENT;
+                    if row < table.len && unchecked { table.rows.add(row).read() } == entity {
+                        found = row as u32;
+                    } else if table.exists() {
+                        let pages = unchecked { &*table.pages };
+                        let page = entity.index as usize / PAGE;
+                        if page < pages.len() {
+                            let index = unchecked { pages.as_slice().get_unchecked(page) };
+                            if !index.is_empty() {
+                                let at = unchecked { *index.as_slice().get_unchecked(entity.index as usize % PAGE) };
+                                if at != ABSENT && unchecked { table.rows.add(at as usize).read() } == entity {
+                                    found = at;
+                                }
+                            }
+                        }
+                    }
+                    if found == ABSENT {
+                        if mode == LOOKUP {
+                            ok = false;
+                            break;
+                        }
+                        NO_SLOT
+                    } else {
+                        found as usize
+                    }
+                };
+                unchecked {
+                    *slots.get_unchecked_mut(i) = slot;
+                }
+                i += 1;
+            }
+            let mut f = 0usize;
+            while ok && f < filters.len() {
+                let filter = unchecked { filters.get_unchecked(f) };
+                let table = &filter.table;
+                let slot = if row < table.len && unchecked { table.rows.add(row).read() } == entity {
+                    row as u32
+                } else {
+                    find_slot::<D>(table, entity, NO_SLOT)
+                };
+                ok = if filter.kind == WITH {
+                    slot != ABSENT
+                } else if filter.kind == WITHOUT {
+                    slot == ABSENT
+                } else {
+                    let ticks = if filter.kind == ADDED { table.added } else { table.changed };
+                    slot != ABSENT && unchecked { *(&*ticks).as_slice().get_unchecked(slot as usize) } > since
+                };
+                f += 1;
+            }
+            if ok && extra {
+                ok = plan.passes_extra::<D>(row, entity);
+            }
+            // -- end of row match --
+            if ok {
+                let mut at = 0usize;
+                let mut data = D::fetch(&plan.fetch, slots, &mut at);
+                if let Some(result) = visit(&mut context, entity, D::item(&mut data)) {
+                    return Some(result);
+                }
+            }
+            row += 1;
+        }
+        None
+    }
+
+    /// Visit matching entities as slices: runs of consecutive rows, each with the entities
+    /// and, for each term, its components side by side. A [Write] term gives a [MutSlice].
+    /// Without filters a run is the whole table. The query needs one required component,
+    /// or required components that a [World::group] owns; [Opt] and [Has] terms cannot be
+    /// sliced.
+    pub fn for_each_slice(&self, world: &mut World, visit: |&mut QueryWorld, [Entity], D::Slice| -> ()) {
+        if self.unchanged(world) {
+            return;
+        }
+        let mut plan = Plan::empty();
+        if !self.plan(world, false, &mut plan) {
+            return;
+        }
+        if !plan.contiguous {
+            panic("slices need a query over one component, or over components a group owns");
+        }
+        self.begin(world, &mut plan);
+        let mut context = QueryWorld::new(world);
+        defer self.end(&plan);
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        let rows = plan.rows;
+        let plain = plan.plain();
+        let mut row = 0usize;
+        while row < rows {
+            let start = row;
+            if plain {
+                row = rows;
+            } else {
+                while row < rows && plan.passes::<D>(row, plan.lead.entity_at(row)) {
+                    row += 1;
+                }
+            }
+            if row > start {
+                let mut at = 0usize;
+                let data = D::slice(&plan.fetch, start, row - start, &mut at);
+                let entities = unchecked { slice_from_raw(plan.lead.rows.add(start), row - start) };
+                visit(&mut context, entities, data);
+            }
+            row += 1;
+        }
+        let _ = slots;
+    }
+
+    /// Visit `entity` when it matches, and give back what the callback returns.
+    pub fn get<R>(&self, world: &mut World, entity: Entity, visit: |&mut QueryWorld, D::Item| -> R) -> Option<R> {
+        if !world.is_alive(entity) {
+            return None;
+        }
+        if self.unchanged(world) {
+            return None;
+        }
+        let mut plan = Plan::empty();
+        if !self.plan(world, true, &mut plan) {
+            return None;
+        }
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        if !plan.lookup::<D>(entity, slots) {
+            return None;
+        }
+        self.begin(world, &mut plan);
+        let mut context = QueryWorld::new(world);
+        defer self.end(&plan);
+        let mut at = 0usize;
+        let mut data = D::fetch(&plan.fetch, slots, &mut at);
+        Some(visit(&mut context, D::item(&mut data)))
+    }
+
+    /// Whether `entity` matches.
+    pub fn contains(&self, world: &World, entity: Entity) -> bool {
+        if !world.is_alive(entity) {
+            return false;
+        }
+        let mut slots = [0usize; MAX_TERMS];
+        if self.unchanged(world) {
+            return false;
+        }
+        let mut plan = Plan::empty();
+        self.plan(world, true, &mut plan) && plan.lookup::<D>(entity, slots.as_mut_slice())
+    }
+
+    /// Visit the entities of `entities` that match, in that order.
+    pub fn for_each_of(&self, world: &mut World, entities: [Entity], visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
+        if self.unchanged(world) {
+            return;
+        }
+        let mut plan = Plan::empty();
+        if !self.plan(world, true, &mut plan) {
+            return;
+        }
+        self.begin(world, &mut plan);
+        let mut context = QueryWorld::new(world);
+        defer self.end(&plan);
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        for entity in entities {
+            if context.access().is_alive(entity) && plan.lookup::<D>(entity, slots) {
+                let mut at = 0usize;
+                let mut data = D::fetch(&plan.fetch, slots, &mut at);
+                visit(&mut context, entity, D::item(&mut data));
+            }
+        }
+    }
+
+    /// Visit the only matching entity; `None`, without a visit, when there are none or
+    /// several.
+    pub fn single<R>(&self, world: &mut World, visit: |&mut QueryWorld, Entity, D::Item| -> R) -> Option<R> {
+        let found = self.matching_entities(world, 2);
+        if found.len() != 1 {
+            return None;
+        }
+        let entity = found[0];
+        self.get::<R>(world, entity, |w: &mut QueryWorld, row: D::Item| -> R { visit(w, entity, row) })
+    }
+
+    /// The matching entities, in the order a visit takes them.
+    pub fn entities(&self, world: &World) -> Vec<Entity> {
+        self.matching_entities(world, NO_SLOT)
+    }
+
+    fn matching_entities(&self, world: &World, limit: usize) -> Vec<Entity> {
+        let mut found: Vec<Entity> = Vec::new();
+        if self.unchanged(world) {
+            return found;
+        }
+        let mut plan = Plan::empty();
+        if !self.plan(world, false, &mut plan) {
+            return found;
+        }
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        let mut row = 0usize;
+        while row < plan.rows && found.len() < limit {
+            let entity = plan.lead.entity_at(row);
+            if plan.matches::<D>(row, entity, slots) {
+                found.push(entity);
+            }
+            row += 1;
+        }
+        found
+    }
+
+    /// Count matching entities without visiting their components.
+    pub fn count(&self, world: &World) -> usize {
+        if self.unchanged(world) {
+            return 0;
+        }
+        let mut plan = Plan::empty();
+        if !self.plan(world, false, &mut plan) {
+            return 0;
+        }
+        if plan.plain() && plan.contiguous {
+            return plan.rows;
+        }
+        let mut slots = [0usize; MAX_TERMS];
+        let slots = slots.as_mut_slice();
+        let rows = plan.rows;
+        let lead = plan.lead.rows;
+        let terms = plan.terms;
+        let modes = plan.modes.as_slice();
+        let tables = plan.fetch.tables.as_slice();
+        let filters = plan.filters();
+        let since = plan.since;
+        let extra = plan.extra;
+        let mut row = 0usize;
+        let mut count = 0usize;
+        while row < rows {
+            let entity = unchecked { lead.add(row).read() };
+            // -- row match, written out (see `for_each`) --
+            let mut ok = true;
+            let mut i = 0usize;
+            while i < terms {
+                let mode = unchecked { *modes.get_unchecked(i) };
+                let slot = if mode == ALIGNED {
+                    row
+                } else {
+                    let table = unchecked { tables.get_unchecked(i) };
+                    let mut found = ABSENT;
+                    if row < table.len && unchecked { table.rows.add(row).read() } == entity {
+                        found = row as u32;
+                    } else if table.exists() {
+                        let pages = unchecked { &*table.pages };
+                        let page = entity.index as usize / PAGE;
+                        if page < pages.len() {
+                            let index = unchecked { pages.as_slice().get_unchecked(page) };
+                            if !index.is_empty() {
+                                let at = unchecked { *index.as_slice().get_unchecked(entity.index as usize % PAGE) };
+                                if at != ABSENT && unchecked { table.rows.add(at as usize).read() } == entity {
+                                    found = at;
+                                }
+                            }
+                        }
+                    }
+                    if found == ABSENT {
+                        if mode == LOOKUP {
+                            ok = false;
+                            break;
+                        }
+                        NO_SLOT
+                    } else {
+                        found as usize
+                    }
+                };
+                unchecked {
+                    *slots.get_unchecked_mut(i) = slot;
+                }
+                i += 1;
+            }
+            let mut f = 0usize;
+            while ok && f < filters.len() {
+                let filter = unchecked { filters.get_unchecked(f) };
+                let table = &filter.table;
+                let slot = if row < table.len && unchecked { table.rows.add(row).read() } == entity {
+                    row as u32
+                } else {
+                    find_slot::<D>(table, entity, NO_SLOT)
+                };
+                ok = if filter.kind == WITH {
+                    slot != ABSENT
+                } else if filter.kind == WITHOUT {
+                    slot == ABSENT
+                } else {
+                    let ticks = if filter.kind == ADDED { table.added } else { table.changed };
+                    slot != ABSENT && unchecked { *(&*ticks).as_slice().get_unchecked(slot as usize) } > since
+                };
+                f += 1;
+            }
+            if ok && extra {
+                ok = plan.passes_extra::<D>(row, entity);
+            }
+            // -- end of row match --
+            if ok {
+                count += 1;
+            }
+            row += 1;
+        }
+        count
+    }
+
+    /// Visit matching entities in the order of the keys `key` gives them, smallest first;
+    /// entities with equal keys in the order a visit takes them.
+    pub fn for_each_sorted_by_key<K>(&self, world: &mut World, key: |&mut QueryWorld, Entity, D::Item| -> K, visit: |&mut QueryWorld, Entity, D::Item| -> ()) {
+        let mut keyed: Vec<(K, Entity)> = Vec::new();
+        let collect = &mut keyed;
+        self.for_each(world, |w: &mut QueryWorld, e: Entity, row: D::Item| {
+            collect.push((key(w, e, row), e));
+        });
+        keyed.as_mut_slice().sort_by(|a: &(K, Entity), b: &(K, Entity)| -> Ordering {
+            if a._0 < b._0 { Ordering::Less } else if a._0 > b._0 { Ordering::Greater } else { Ordering::Equal }
+        });
+        let mut order: Vec<Entity> = Vec::with_capacity(keyed.len());
+        for entry in &keyed {
+            order.push(entry._1);
+        }
+        self.for_each_of(world, order.as_slice(), visit);
+    }
+}
+impl<A, B> Components for (A, B) {
+    fn describe(out: &mut Vec<(u64, str)>) {
+        out.push((type_id::<A>(), type_name::<A>()));
+        out.push((type_id::<B>(), type_name::<B>()));
+    }
+
+    fn columns(world: &mut World, out: &mut Vec<u32>) {
+        out.push(world.column::<A>());
+        out.push(world.column::<B>());
+    }
+}
+
+impl<A, B, C> Components for (A, B, C) {
+    fn describe(out: &mut Vec<(u64, str)>) {
+        out.push((type_id::<A>(), type_name::<A>()));
+        out.push((type_id::<B>(), type_name::<B>()));
+        out.push((type_id::<C>(), type_name::<C>()));
+    }
+
+    fn columns(world: &mut World, out: &mut Vec<u32>) {
+        out.push(world.column::<A>());
+        out.push(world.column::<B>());
+        out.push(world.column::<C>());
+    }
+}
+
+impl<A, B, C, D> Components for (A, B, C, D) {
+    fn describe(out: &mut Vec<(u64, str)>) {
+        out.push((type_id::<A>(), type_name::<A>()));
+        out.push((type_id::<B>(), type_name::<B>()));
+        out.push((type_id::<C>(), type_name::<C>()));
+        out.push((type_id::<D>(), type_name::<D>()));
+    }
+
+    fn columns(world: &mut World, out: &mut Vec<u32>) {
+        out.push(world.column::<A>());
+        out.push(world.column::<B>());
+        out.push(world.column::<C>());
+        out.push(world.column::<D>());
+    }
+}
+
+impl<A, B, C, D, E> Components for (A, B, C, D, E) {
+    fn describe(out: &mut Vec<(u64, str)>) {
+        out.push((type_id::<A>(), type_name::<A>()));
+        out.push((type_id::<B>(), type_name::<B>()));
+        out.push((type_id::<C>(), type_name::<C>()));
+        out.push((type_id::<D>(), type_name::<D>()));
+        out.push((type_id::<E>(), type_name::<E>()));
+    }
+
+    fn columns(world: &mut World, out: &mut Vec<u32>) {
+        out.push(world.column::<A>());
+        out.push(world.column::<B>());
+        out.push(world.column::<C>());
+        out.push(world.column::<D>());
+        out.push(world.column::<E>());
+    }
+}
+
+impl<A, B, C, D, E, F> Components for (A, B, C, D, E, F) {
+    fn describe(out: &mut Vec<(u64, str)>) {
+        out.push((type_id::<A>(), type_name::<A>()));
+        out.push((type_id::<B>(), type_name::<B>()));
+        out.push((type_id::<C>(), type_name::<C>()));
+        out.push((type_id::<D>(), type_name::<D>()));
+        out.push((type_id::<E>(), type_name::<E>()));
+        out.push((type_id::<F>(), type_name::<F>()));
+    }
+
+    fn columns(world: &mut World, out: &mut Vec<u32>) {
+        out.push(world.column::<A>());
+        out.push(world.column::<B>());
+        out.push(world.column::<C>());
+        out.push(world.column::<D>());
+        out.push(world.column::<E>());
+        out.push(world.column::<F>());
+    }
+}
+
+impl<A, B, C, D, E, F, G> Components for (A, B, C, D, E, F, G) {
+    fn describe(out: &mut Vec<(u64, str)>) {
+        out.push((type_id::<A>(), type_name::<A>()));
+        out.push((type_id::<B>(), type_name::<B>()));
+        out.push((type_id::<C>(), type_name::<C>()));
+        out.push((type_id::<D>(), type_name::<D>()));
+        out.push((type_id::<E>(), type_name::<E>()));
+        out.push((type_id::<F>(), type_name::<F>()));
+        out.push((type_id::<G>(), type_name::<G>()));
+    }
+
+    fn columns(world: &mut World, out: &mut Vec<u32>) {
+        out.push(world.column::<A>());
+        out.push(world.column::<B>());
+        out.push(world.column::<C>());
+        out.push(world.column::<D>());
+        out.push(world.column::<E>());
+        out.push(world.column::<F>());
+        out.push(world.column::<G>());
+    }
+}
+
+impl<A, B, C, D, E, F, G, H> Components for (A, B, C, D, E, F, G, H) {
+    fn describe(out: &mut Vec<(u64, str)>) {
+        out.push((type_id::<A>(), type_name::<A>()));
+        out.push((type_id::<B>(), type_name::<B>()));
+        out.push((type_id::<C>(), type_name::<C>()));
+        out.push((type_id::<D>(), type_name::<D>()));
+        out.push((type_id::<E>(), type_name::<E>()));
+        out.push((type_id::<F>(), type_name::<F>()));
+        out.push((type_id::<G>(), type_name::<G>()));
+        out.push((type_id::<H>(), type_name::<H>()));
+    }
+
+    fn columns(world: &mut World, out: &mut Vec<u32>) {
+        out.push(world.column::<A>());
+        out.push(world.column::<B>());
+        out.push(world.column::<C>());
+        out.push(world.column::<D>());
+        out.push(world.column::<E>());
+        out.push(world.column::<F>());
+        out.push(world.column::<G>());
+        out.push(world.column::<H>());
+    }
+}

@@ -1,0 +1,396 @@
+//! Optional MonoGame-style [Game] lifecycle runner over [ebegine::app::App],
+//! [ebegine::input::Input], [ebegine::input::Pads], [ebegine::audio::Mixer] and
+//! [ebegine::kit::FixedStep].
+//!
+//! `App::frame()` remains the primary explicit pull-loop; [run_game] is an optional harness
+//! that removes startup boilerplate for games that prefer MonoGame's `init` / `update` /
+//! `draw` lifecycle with built-in fixed timestep, `is_running_slowly`, `suppress_draw` and
+//! `inactive_sleep_ms`.
+
+use ebegine::app;
+use ebegine::app::{App, AppDesc, Frame, FullscreenMode};
+use ebegine::assets::AssetCache;
+use ebegine::audio::{Mixer, MusicId, SoundId};
+use ebegine::input::{Input, PadSnapshot, Pads, TouchPad};
+use ebegine::kit::{FixedStep, Store, Time};
+
+/// Timing values passed to [Game::update] and [Game::draw] (MonoGame `GameTime` parity).
+#[copy]
+pub struct GameTime {
+    /// Step duration in seconds (the fixed tick length in fixed-step mode, or the frame's
+    /// delta in variable-step mode).
+    pub dt: f32,
+    /// Total elapsed game time in seconds.
+    pub elapsed: f64,
+    /// Actual wall-clock frame delta in seconds.
+    pub real_dt: f32,
+    /// Interpolation fraction (0..1) between the previous and next fixed tick, for smooth
+    /// rendering of [ebegine::kit::Interpolated] values in [Game::draw].
+    pub alpha: f32,
+    /// True when the simulation fell behind and hit [GameConfig::max_steps] ticks in one
+    /// frame (MonoGame `GameTime.IsRunningSlowly`).
+    pub is_running_slowly: bool,
+}
+
+/// Configuration for [run_game].
+#[copy]
+pub struct GameConfig {
+    /// Fixed update frequency in Hz (`Some(60.0)` by default); `None` runs one variable-step
+    /// [Game::update] per frame.
+    pub fixed_hz: Option<f32>,
+    /// Maximum fixed ticks run in a single frame before dropping excess time (default 8).
+    pub max_steps: u32,
+    /// Milliseconds to sleep per frame while the window is unfocused (default 20ms).
+    pub inactive_sleep_ms: u32,
+    /// Open an audio [audio::Mixer] automatically (`Mixer::new_or_silent`) and update it each frame.
+    pub audio: bool,
+    /// Optional hard limit on frames to run (useful for headless tests and benchmarks).
+    pub max_frames: Option<u64>,
+}
+
+impl GameConfig {
+    /// 60 Hz fixed timestep, 20 ms inactive sleep, audio enabled.
+    pub fn fixed_60() -> GameConfig {
+        GameConfig { fixed_hz: Some(60.0), max_steps: 8, inactive_sleep_ms: 20, audio: true, max_frames: None }
+    }
+
+    /// Variable timestep (one update per rendered frame), 20 ms inactive sleep, audio enabled.
+    pub fn variable() -> GameConfig {
+        GameConfig { fixed_hz: None, max_steps: 1, inactive_sleep_ms: 20, audio: true, max_frames: None }
+    }
+}
+
+/// Batched runtime display settings for [GameCtx::apply_display] (MonoGame
+/// `GraphicsDeviceManager` parity). Any `None` field leaves the current setting unchanged.
+#[copy]
+pub struct DisplaySettings {
+    /// Window width and height in system units.
+    pub size: Option<(i32, i32)>,
+    /// Windowed, borderless fullscreen, or exclusive fullscreen.
+    pub fullscreen: Option<FullscreenMode>,
+    /// Toggle vertical sync.
+    pub vsync: Option<bool>,
+    /// Hard FPS cap (0 disables).
+    pub fps_cap: Option<u32>,
+    /// Preferred display refresh rate in Hz (for high-refresh mobile screens).
+    pub display_rate: Option<f32>,
+}
+
+impl DisplaySettings {
+    /// Empty patch (changes nothing until fields are set).
+    pub fn new() -> DisplaySettings {
+        DisplaySettings { size: None, fullscreen: None, vsync: None, fps_cap: None, display_rate: None }
+    }
+
+    /// Sets window size in system units.
+    pub fn with_size(self, width: i32, height: i32) -> DisplaySettings {
+        DisplaySettings { size: Some((width, height)), ..self }
+    }
+
+    /// Sets fullscreen mode.
+    pub fn with_fullscreen(self, mode: FullscreenMode) -> DisplaySettings {
+        DisplaySettings { fullscreen: Some(mode), ..self }
+    }
+
+    /// Sets vertical sync.
+    pub fn with_vsync(self, vsync: bool) -> DisplaySettings {
+        DisplaySettings { vsync: Some(vsync), ..self }
+    }
+
+    /// Sets FPS cap.
+    pub fn with_fps_cap(self, fps: u32) -> DisplaySettings {
+        DisplaySettings { fps_cap: Some(fps), ..self }
+    }
+}
+
+/// Services passed to [Game::init], [Game::update] and [Game::draw].
+pub struct GameCtx {
+    /// The window and GPU device.
+    pub app: App,
+    /// Scoped asset cache rooted at [ebegine::assets::Source::resources].
+    pub assets: AssetCache,
+    /// Saved values, flushed on suspend and clean shutdown.
+    pub store: Store,
+    /// Optional virtual controls. The runner updates them once per frame before game ticks.
+    pub touch_pad: Option<TouchPad>,
+    /// Keyboard, mouse, touches and dropped files.
+    pub input: Input,
+    /// Gamepads manager.
+    pub pads: Pads,
+    /// Latest gamepad snapshots polled this frame.
+    pub pad_snapshots: Vec<PadSnapshot>,
+    /// Optional audio mixer (present when [GameConfig::audio] is true).
+    pub mixer: Option<Mixer>,
+    /// Frame clock (`scale`, `paused`, `max_delta`).
+    pub time: Time,
+    draw_suppressed: bool,
+}
+
+impl GameCtx {
+    /// Whether the app is running on a touch-capable target.
+    pub fn is_touch_device(&self) -> bool {
+        self.app.is_touch_device()
+    }
+
+    /// Loads a sound through the asset source, including mounted packages.
+    pub fn load_sound(&mut self, name: str) -> Result<SoundId, String> {
+        let Some(mixer) = &mut self.mixer else { return Err(String::from("audio mixer is unavailable")) };
+        let bytes = match self.assets.source().bytes(name) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(String::from(error.message())),
+        };
+        mixer.load_sound(bytes.as_slice())
+    }
+
+    /// Loads music through the asset source, including mounted packages.
+    pub fn load_music(&mut self, name: str) -> Result<MusicId, String> {
+        let Some(mixer) = &mut self.mixer else { return Err(String::from("audio mixer is unavailable")) };
+        let bytes = match self.assets.source().bytes(name) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(String::from(error.message())),
+        };
+        mixer.load_music(bytes.as_slice())
+    }
+
+    /// Replaces the touch pad, releasing any keys held by the previous one.
+    pub fn set_touch_pad(&mut self, pad: Option<TouchPad>) {
+        if let Some(old) = &mut self.touch_pad {
+            old.release(&mut self.input);
+        }
+        self.touch_pad = pad;
+    }
+
+    /// Skips [Game::draw] for the current frame (MonoGame `Game.SuppressDraw`).
+    pub fn suppress_draw(&mut self) {
+        self.draw_suppressed = true;
+    }
+
+    /// Applies a batch of display settings to the underlying [app::App].
+    pub fn apply_display(&mut self, settings: &DisplaySettings) {
+        if let Some((w, h)) = settings.size {
+            self.app.set_size(w, h);
+        }
+        if let Some(mode) = settings.fullscreen {
+            self.app.set_fullscreen_mode(mode);
+        }
+        if let Some(v) = settings.vsync {
+            self.app.set_vsync(v);
+        }
+        if let Some(cap) = settings.fps_cap {
+            self.app.set_fps_cap(cap);
+        }
+        if let Some(rate) = settings.display_rate {
+            self.app.set_display_rate(rate);
+        }
+    }
+
+    /// Requests exit after the current frame.
+    pub fn quit(&mut self) {
+        self.app.quit();
+    }
+}
+
+/// Lifecycle trait for [run_game] (MonoGame `Game` class parity).
+///
+/// Only [Game::init], [Game::update], and [Game::draw] are required; all platform/window
+/// hooks have default no-op implementations.
+pub trait Game {
+    /// Called once after the window and GPU open.
+    fn init(&mut self, ctx: &mut GameCtx) -> Result<(), String>;
+    /// Called once per fixed tick (or once per frame in variable mode).
+    fn update(&mut self, ctx: &mut GameCtx, time: GameTime);
+    /// Called once per frame unless [GameCtx::suppress_draw] was called.
+    fn draw(&mut self, ctx: &mut GameCtx, frame: &Frame, time: GameTime);
+
+    /// Called when the framebuffer pixel dimensions change.
+    fn on_resize(&mut self, _ctx: &mut GameCtx, _width: u32, _height: u32) {}
+    /// Called when the window gains or loses OS focus.
+    fn on_focus(&mut self, _ctx: &mut GameCtx, _focused: bool) {}
+    /// Called on the last frame before the app moves to the background (mobile/desktop).
+    fn on_suspend(&mut self, _ctx: &mut GameCtx) {}
+    /// Called on the first frame after returning from the background.
+    fn on_resume(&mut self, _ctx: &mut GameCtx) {}
+    /// Called when the OS signals memory pressure.
+    fn on_low_memory(&mut self, _ctx: &mut GameCtx) {}
+    /// Called once for each file dropped onto the game window.
+    fn on_file_drop(&mut self, _ctx: &mut GameCtx, _path: str) {}
+    /// Called if the GPU device is lost; the game may call `ctx.app.recover_device()` and
+    /// rebuild GPU pipelines/targets.
+    fn on_device_lost(&mut self, _ctx: &mut GameCtx, _reason: str) {}
+    /// Called once during clean shutdown before audio and window teardown.
+    fn on_unload(&mut self, _ctx: &mut GameCtx) {}
+}
+
+/// Why [run_game] stopped with an error.
+pub enum GameError {
+    /// Window or GPU creation failed.
+    App(app::Error),
+    /// [Game::init] returned an error.
+    Init(String),
+}
+
+impl GameError {
+    /// Human-readable error message.
+    pub fn message(&self) -> str {
+        match self {
+            GameError::App(e) => e.message(),
+            GameError::Init(s) => s.as_str(),
+        }
+    }
+}
+
+/// Opens the window/GPU, runs [Game::init], drives the fixed-or-variable update/draw loop,
+/// and cleanly shuts down audio on exit.
+pub fn run_game<G: Game>(desc: &AppDesc, config: &GameConfig, game: &mut G) -> Result<(), GameError> {
+    let startup = core::trace_region("Startup");
+    let mut app_desc = AppDesc { inactive_sleep_ms: config.inactive_sleep_ms, ..*desc };
+    if desc.inactive_sleep_ms > 0 {
+        app_desc.inactive_sleep_ms = desc.inactive_sleep_ms;
+    }
+    let app = match App::new(&app_desc) {
+        Ok(a) => a,
+        Err(e) => return Err(GameError::App(e)),
+    };
+    let mixer = if config.audio {
+        match Mixer::new_or_silent() {
+            Ok(m) => Some(m),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut ctx = GameCtx {
+        app,
+        assets: AssetCache::resources(),
+        store: Store::open(),
+        touch_pad: None,
+        input: Input::new(),
+        pads: Pads::new(),
+        pad_snapshots: Vec::new(),
+        mixer,
+        time: Time::new(),
+        draw_suppressed: false,
+    };
+
+    if let Err(why) = game.init(&mut ctx) {
+        if let Some(m) = ctx.mixer.take() {
+            m.unload();
+        }
+        return Err(GameError::Init(why));
+    }
+
+    let mut fixed = match config.fixed_hz {
+        Some(hz) => {
+            let mut f = FixedStep::new(hz.max(1.0));
+            f.max_steps = config.max_steps.max(1);
+            Some(f)
+        }
+        None => None,
+    };
+
+    let mut last_size = ctx.app.size();
+    let mut last_focused = ctx.app.is_focused();
+    let mut frames_run = 0u64;
+    startup.finish();
+    loop {
+        if let Some(limit) = config.max_frames {
+            if frames_run >= limit {
+                break;
+            }
+        }
+        let frame = match ctx.app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        ctx.draw_suppressed = false;
+        ctx.input.update(&ctx.app);
+        if let Some(pad) = &mut ctx.touch_pad {
+            pad.update(&mut ctx.input);
+        }
+        ctx.pad_snapshots = ctx.pads.poll();
+        ctx.time.update(frame.dt);
+
+        // Dispatch lifecycle hooks before update
+        let cur_size = (frame.width(), frame.height());
+        if cur_size.0 != last_size.0 || cur_size.1 != last_size.1 {
+            last_size = cur_size;
+            game.on_resize(&mut ctx, cur_size.0, cur_size.1);
+        }
+        let cur_focused = ctx.app.is_focused();
+        if cur_focused != last_focused {
+            last_focused = cur_focused;
+            game.on_focus(&mut ctx, cur_focused);
+        }
+        if ctx.app.suspending() {
+            if let Some(pad) = &mut ctx.touch_pad {
+                pad.release(&mut ctx.input);
+            }
+            game.on_suspend(&mut ctx);
+            ctx.store.flush();
+        }
+        if ctx.app.resumed() {
+            game.on_resume(&mut ctx);
+        }
+        if ctx.app.low_memory() {
+            game.on_low_memory(&mut ctx);
+        }
+        if let Some(reason) = ctx.app.device_lost() {
+            game.on_device_lost(&mut ctx, reason.as_str());
+        }
+        let drops = ctx.input.dropped_files();
+        if !drops.is_empty() {
+            let mut drop_paths: Vec<String> = Vec::with_capacity(drops.len());
+            for p in drops.iter() {
+                drop_paths.push(p.clone());
+            }
+            for p in drop_paths.iter() {
+                game.on_file_drop(&mut ctx, p.as_str());
+            }
+        }
+
+        let mut slowly = false;
+        let mut alpha = 1.0f32;
+        match &mut fixed {
+            Some(step) => {
+                let ticks = step.advance(ctx.time.delta);
+                slowly = ticks >= step.max_steps;
+                let step_dt = step.step;
+                let mut t = 0u32;
+                while t < ticks {
+                    let gt = GameTime { dt: step_dt, elapsed: step.elapsed(), real_dt: frame.dt, alpha: 1.0, is_running_slowly: slowly };
+                    game.update(&mut ctx, gt);
+                    t += 1;
+                }
+                alpha = step.alpha();
+            }
+            None => {
+                let gt = GameTime { dt: ctx.time.delta, elapsed: ctx.time.elapsed, real_dt: frame.dt, alpha: 1.0, is_running_slowly: false };
+                game.update(&mut ctx, gt);
+            }
+        }
+
+        if let Some(m) = &mut ctx.mixer {
+            m.update(frame.dt);
+        }
+
+        if !ctx.draw_suppressed {
+            let draw_time = GameTime { dt: ctx.time.delta, elapsed: ctx.time.elapsed, real_dt: frame.dt, alpha, is_running_slowly: slowly };
+            game.draw(&mut ctx, &frame, draw_time);
+        }
+
+        // Browser storage sync is asynchronous. Start it as settings change.
+        if let app::Platform::Web = ctx.app.platform() {
+            ctx.store.flush();
+        }
+        ctx.app.finish(frame);
+        frames_run += 1;
+    }
+
+    game.on_unload(&mut ctx);
+    ctx.store.flush();
+    ctx.assets.unload_all();
+    if let Some(m) = ctx.mixer.take() {
+        m.unload();
+    }
+    Ok(())
+}

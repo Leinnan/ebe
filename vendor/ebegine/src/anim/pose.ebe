@@ -1,0 +1,439 @@
+// Poses: where the bones of one character are.
+
+use core::math3d::{Mat4, Quat, Transform, Vec3};
+use ebegine::kit;
+
+/// Where each bone of a skeleton is: relative to its parent, and in the model's space. The
+/// two are kept in step: clips are sampled and blended relative to the parents and placed in
+/// the model's space once ([Pose::sample], [Pose::blend_clip]); turns, IK and
+/// [Pose::set_bone] work in the model's space, and what they change is worked back to the
+/// parents. A pose copies what it needs of its skeleton, so it stands alone.
+///
+/// A frame of a seated rider: play the clip, lean the spine, reach for the handles.
+///
+/// ```ebe no_run
+/// # use core::math3d::{Quat, Vec3};
+/// # let document = gltf::Document::from_glb(core::fs::read("rider.glb")?.as_slice())?;
+/// # let skeleton = Skeleton::from_gltf(&document, 0);
+/// # let mut animator = Animator::new(Clip::all_from_gltf(&document, &skeleton));
+/// # let mut pose = Pose::new(&skeleton);
+/// # let spine = skeleton.find("spine").unwrap();
+/// # let shoulder = skeleton.find("upperarm_r").unwrap();
+/// # let elbow = skeleton.find("lowerarm_r").unwrap();
+/// # let hand = skeleton.find("hand_r").unwrap();
+/// # let (dt, lean) = (1.0 / 60.0, 0.2);
+/// # let (handle, elbow_hint) = (Vec3::new(0.3, 1.1, 0.5), Vec3::new(0.5, 1.0, -0.5));
+/// animator.update(dt);
+/// animator.sample(&mut pose);
+/// pose.rotate_local(spine, Quat::from_rotation_x(lean));
+/// pose.two_bone_ik(shoulder, elbow, hand, handle, elbow_hint);
+/// ```
+pub struct Pose {
+    local: Vec<Transform>,
+    bones: Vec<Transform>,
+    rest: Vec<Transform>,
+    offsets: Vec<Transform>,
+    parents: Vec<i32>,
+    order: Vec<u32>,
+    moved: Vec<bool>,
+}
+
+impl Pose {
+    /// The rest pose of `skeleton`.
+    pub fn new(skeleton: &Skeleton) -> Pose {
+        let n = skeleton.len();
+        let mut pose = Pose {
+            local: Vec::with_capacity(n),
+            bones: Vec::with_capacity(n),
+            rest: Vec::with_capacity(n),
+            offsets: Vec::with_capacity(n),
+            parents: Vec::with_capacity(n),
+            order: Vec::with_capacity(n),
+            moved: Vec::with_capacity(n),
+        };
+        for b in 0..n {
+            pose.local.push(skeleton.rest(b));
+            pose.bones.push(Transform::IDENTITY);
+            pose.rest.push(skeleton.rest(b));
+            pose.offsets.push(skeleton.offset(b));
+            let parent = match skeleton.parent(b) {
+                Some(p) => p as i32,
+                None => -1,
+            };
+            pose.parents.push(parent);
+            pose.moved.push(false);
+        }
+        pose.order.extend_from_slice(skeleton.order());
+        pose.place();
+        pose
+    }
+
+    /// Puts every bone back at rest.
+    pub fn reset(&mut self) {
+        for b in 0..self.local.len() {
+            self.local[b] = self.rest[b];
+        }
+        self.place();
+    }
+
+    /// How many bones there are.
+    pub fn len(&self) -> usize {
+        self.bones.len()
+    }
+
+    /// Whether there are no bones.
+    pub fn is_empty(&self) -> bool {
+        self.bones.is_empty()
+    }
+
+    /// Where bone `bone` is, in the model's space.
+    pub fn bone(&self, bone: usize) -> Transform {
+        self.bones[bone]
+    }
+
+    /// The bone transform in model space as a matrix.
+    pub fn bone_matrix(&self, bone: usize) -> Mat4 {
+        self.bone(bone).to_matrix()
+    }
+
+    /// World transform of an attachment placed relative to a bone.
+    pub fn socket_world(&self, world: Mat4, bone: usize, local_offset: Transform) -> Mat4 {
+        world * self.bone_matrix(bone) * local_offset.to_matrix()
+    }
+
+    /// Where the joint of bone `bone` is, in the model's space.
+    pub fn position(&self, bone: usize) -> Vec3 {
+        self.bones[bone].translation
+    }
+
+    /// Where bone `bone` is relative to its parent.
+    pub fn local(&self, bone: usize) -> Transform {
+        self.local[bone]
+    }
+
+    /// The bone `bone` hangs from; `None` for a root.
+    pub fn parent(&self, bone: usize) -> Option<usize> {
+        let p = self.parents[bone];
+        if p < 0 { None } else { Some(p as usize) }
+    }
+
+    /// Puts bone `bone` at `transform` relative to its parent; the bones that hang from it
+    /// go with it.
+    pub fn set_local(&mut self, bone: usize, transform: Transform) {
+        self.local[bone] = transform;
+        self.place_below(bone);
+    }
+
+    /// Puts bone `bone` at `transform`, in the model's space; the bones that hang from it
+    /// stay where they are. A ragdoll sets every bone this way.
+    pub fn set_bone(&mut self, bone: usize, transform: Transform) {
+        self.bones[bone] = transform;
+        self.relocal(bone);
+        for b in 0..self.parents.len() {
+            if self.parents[b] == bone as i32 {
+                self.relocal(b);
+            }
+        }
+    }
+
+    /// Sets the pose to `clip` at `seconds`: a looping clip wraps around, one that does not
+    /// holds its last frame. Bones the clip does not move go to rest.
+    pub fn sample(&mut self, clip: &Clip, seconds: f32, looping: bool) {
+        let t = clip_time(clip, seconds, looping);
+        for b in 0..self.local.len() {
+            self.local[b] = match clip.track(b) {
+                Some(track) => track.at(t, self.rest[b]),
+                None => self.rest[b],
+            };
+        }
+        self.place();
+    }
+
+    fn sample_layer(&mut self, clips: [Clip], layer: &AnimLayer) {
+        let blend = if layer.fade > 0.0 { (layer.elapsed / layer.fade).clamp(0.0, 1.0) } else { 1.0 };
+        for b in 0..self.local.len() {
+            let weight = layer.weight * layer.mask.weight(b);
+            if weight <= 0.0 {
+                continue;
+            }
+            let base = self.local[b];
+            let next = layer_target(clips, layer.current, b, base, self.rest[b], layer.additive);
+            let target = if blend < 1.0 {
+                let prev = layer_target(clips, layer.previous, b, base, self.rest[b], layer.additive);
+                mix(prev, next, blend)
+            } else {
+                next
+            };
+            self.local[b] = mix(base, target, weight);
+        }
+        self.place();
+    }
+
+    /// Moves the pose the fraction `weight` of the way to `clip` at `seconds`: 0 leaves it,
+    /// 1 takes the clip's. Layer clips by sampling one and blending the next.
+    pub fn blend_clip(&mut self, clip: &Clip, seconds: f32, looping: bool, weight: f32) {
+        self.blend_clip_by(clip, seconds, looping, weight, None);
+    }
+
+    /// [Pose::blend_clip] with each bone's weight scaled by `mask`: an upper-body swing over
+    /// a walk.
+    pub fn blend_clip_masked(&mut self, clip: &Clip, seconds: f32, looping: bool, weight: f32, mask: &BoneMask) {
+        self.blend_clip_by(clip, seconds, looping, weight, Some(mask));
+    }
+
+    fn blend_clip_by(&mut self, clip: &Clip, seconds: f32, looping: bool, weight: f32, mask: Option<&BoneMask>) {
+        if weight <= 0.0 {
+            return;
+        }
+        let t = clip_time(clip, seconds, looping);
+        for b in 0..self.local.len() {
+            let w = match mask {
+                Some(m) => weight * m.weight(b),
+                None => weight,
+            };
+            if w <= 0.0 {
+                continue;
+            }
+            let target = match clip.track(b) {
+                Some(track) => track.at(t, self.rest[b]),
+                None => self.rest[b],
+            };
+            self.local[b] = if w >= 1.0 { target } else { mix(self.local[b], target, w) };
+        }
+        self.place();
+    }
+
+    /// Adds what `clip` at `seconds` changes from its first frame, `weight` of it, on top of
+    /// the pose (each bone's by `mask` when there is one): a breath, a flinch or a nod over
+    /// whatever plays.
+    pub fn add_clip(&mut self, clip: &Clip, seconds: f32, looping: bool, weight: f32, mask: Option<&BoneMask>) {
+        if weight <= 0.0 {
+            return;
+        }
+        let t = clip_time(clip, seconds, looping);
+        for b in 0..self.local.len() {
+            let track = match clip.track(b) {
+                Some(track) => track,
+                None => continue,
+            };
+            let w = match mask {
+                Some(m) => weight * m.weight(b),
+                None => weight,
+            };
+            if w <= 0.0 {
+                continue;
+            }
+            let from = track.at(0.0, self.rest[b]);
+            let to = track.at(t, self.rest[b]);
+            let turn = Quat::IDENTITY.slerp(from.rotation.inverse() * to.rotation, w);
+            let l = self.local[b];
+            let grow = Vec3::ONE.lerp(to.scale / from.scale, w);
+            self.local[b] = Transform { translation: l.translation + (to.translation - from.translation) * w, rotation: (l.rotation * turn).normalize(), scale: l.scale * grow };
+        }
+        self.place();
+    }
+
+    /// Moves the pose the fraction `weight` of the way to `other`, a pose of the same
+    /// skeleton, bone by bone relative to their parents.
+    pub fn blend(&mut self, other: &Pose, weight: f32) {
+        let count = self.local.len().min(other.local.len());
+        for b in 0..count {
+            self.local[b] = mix(self.local[b], other.local[b], weight);
+        }
+        self.place();
+    }
+
+    /// Turns bone `bone` by `rotation`, given in the model's space, about its joint; the
+    /// bones that hang from it turn with it.
+    pub fn rotate_about(&mut self, bone: usize, rotation: Quat) {
+        let pivot = self.bones[bone].translation;
+        for i in 0..self.moved.len() {
+            self.moved[i] = false;
+        }
+        for k in 0..self.order.len() {
+            let i = self.order[k] as usize;
+            let p = self.parents[i];
+            if i != bone && !(p >= 0 && self.moved[p as usize]) {
+                continue;
+            }
+            self.moved[i] = true;
+            let t = self.bones[i];
+            self.bones[i] = Transform { translation: pivot + rotation * (t.translation - pivot), rotation: (rotation * t.rotation).normalize(), scale: t.scale };
+        }
+        // the bones below moved with it, so only its own place relative to its parent changed
+        self.relocal(bone);
+    }
+
+    /// Turns bone `bone` by `rotation`, given in its parent's space, as turning it relative
+    /// to its parent would; the bones that hang from it turn with it. For a root, the
+    /// parent's space is the model's.
+    pub fn rotate_local(&mut self, bone: usize, rotation: Quat) {
+        let world = match self.parent(bone) {
+            Some(p) => {
+                let r = self.bones[p].rotation;
+                r * rotation * r.inverse()
+            }
+            None => rotation,
+        };
+        self.rotate_about(bone, world);
+    }
+
+    /// Turns bone `bone` about its joint until it faces `rotation` in the model's space; the
+    /// bones that hang from it turn with it.
+    pub fn set_rotation(&mut self, bone: usize, rotation: Quat) {
+        let turn = rotation * self.bones[bone].rotation.inverse();
+        self.rotate_about(bone, turn);
+    }
+
+    /// Bends the limb whose joints are the bones `root`, `mid` and `end`, each hanging from
+    /// the one before, so `end` reaches `target`, the middle joint bending toward `pole`,
+    /// both in the model's space: [kit::two_bone_ik] applied to the skeleton. `end` keeps the
+    /// turn it had relative to `mid`; follow with [Pose::set_rotation] to plant a foot or a
+    /// hand.
+    pub fn two_bone_ik(&mut self, root: usize, mid: usize, end: usize, target: Vec3, pole: Vec3) {
+        let (first, _) = kit::two_bone_ik(self.position(root), self.position(mid), self.position(end), target, pole);
+        self.rotate_about(root, first);
+        // the second turn from where the first left the limb, so rounding does not add up
+        let (_, second) = kit::two_bone_ik(self.position(root), self.position(mid), self.position(end), target, pole);
+        self.rotate_about(mid, second);
+    }
+
+    /// [Pose::two_bone_ik] with the target drawn back as it nears the limb's full reach
+    /// ([kit::soft_reach]), so the limb straightens without a pop: `softness` 0.05 is a good
+    /// start.
+    pub fn two_bone_ik_soft(&mut self, root: usize, mid: usize, end: usize, target: Vec3, pole: Vec3, softness: f32) {
+        let span = (self.position(mid) - self.position(root)).length() + (self.position(end) - self.position(mid)).length();
+        let reach = kit::soft_reach(self.position(root), target, span, softness);
+        self.two_bone_ik(root, mid, end, reach, pole);
+    }
+
+    /// Turns bone `bone` toward `target`, in the model's space, by at most `max_angle`
+    /// radians and by `weight` of the way: a head or a chest following what it looks at.
+    /// `aim` is the direction the bone points along, in its own space (often its local `z`
+    /// or `y`).
+    pub fn look_at(&mut self, bone: usize, aim: Vec3, target: Vec3, max_angle: f32, weight: f32) {
+        let b = self.bones[bone];
+        let facing = b.rotation * aim;
+        let turn = kit::partial(kit::limited_arc(facing, target - b.translation, max_angle), weight);
+        self.rotate_about(bone, turn);
+    }
+
+    /// Turns the bones of `chain`, each hanging from the one before, so the last one's joint
+    /// reaches `target` in the model's space, by [kit::fabrik]; whether it got within
+    /// `tolerance`. Each bone turns the shortest way to face where the next is now.
+    pub fn fabrik(&mut self, chain: [usize], target: Vec3, tolerance: f32, max_iterations: u32) -> bool {
+        if chain.len() < 2 {
+            return false;
+        }
+        let mut joints: Vec<Vec3> = Vec::with_capacity(chain.len());
+        for bone in chain.iter() {
+            joints.push(self.position(*bone));
+        }
+        let reached = kit::fabrik(joints.as_mut_slice(), target, tolerance, max_iterations);
+        for i in 0..chain.len() - 1 {
+            let from = (self.position(chain[i + 1]) - self.position(chain[i])).normalize_or_zero();
+            let to = (joints[i + 1] - self.position(chain[i])).normalize_or_zero();
+            if from.length_squared() > 0.0 && to.length_squared() > 0.0 {
+                self.rotate_about(chain[i], Quat::from_rotation_arc(from, to));
+            }
+        }
+        reached
+    }
+
+    /// The skinning matrix of each bone of `skeleton` in this pose (`pose · bind⁻¹`): what
+    /// moves a vertex from where it was bound to where the pose has it.
+    pub fn matrices(&self, skeleton: &Skeleton) -> Vec<Mat4> {
+        let count = self.bones.len().min(skeleton.len());
+        let mut out: Vec<Mat4> = Vec::with_capacity(count);
+        for b in 0..count {
+            out.push(self.bones[b].to_matrix() * skeleton.inverse_bind(b));
+        }
+        out
+    }
+
+    /// The skinning matrices of a mesh bound to this pose's skeleton by `binding`, one for
+    /// each of the mesh's joints, in its order.
+    pub fn matrices_for(&self, binding: &SkinBinding) -> Vec<Mat4> {
+        let mut out: Vec<Mat4> = Vec::with_capacity(binding.len());
+        for j in 0..binding.len() {
+            let bone = binding.bone(j);
+            let at = if bone < self.bones.len() { self.bones[bone].to_matrix() } else { Mat4::IDENTITY };
+            out.push(at * binding.inverse_bind(j));
+        }
+        out
+    }
+
+    /// Where the parent of bone `b` puts it: the parent's place and the fixed offset.
+    fn above(&self, b: usize) -> Transform {
+        let p = self.parents[b];
+        if p < 0 { self.offsets[b] } else { self.bones[p as usize].mul_transform(self.offsets[b]) }
+    }
+
+    /// Work every bone's place in the model's space out from the parents down.
+    fn place(&mut self) {
+        for k in 0..self.order.len() {
+            let b = self.order[k] as usize;
+            self.bones[b] = self.above(b).mul_transform(self.local[b]);
+        }
+    }
+
+    /// Work out the places of bone `bone` and of what hangs from it.
+    fn place_below(&mut self, bone: usize) {
+        for i in 0..self.moved.len() {
+            self.moved[i] = false;
+        }
+        for k in 0..self.order.len() {
+            let b = self.order[k] as usize;
+            let p = self.parents[b];
+            if b != bone && !(p >= 0 && self.moved[p as usize]) {
+                continue;
+            }
+            self.moved[b] = true;
+            self.bones[b] = self.above(b).mul_transform(self.local[b]);
+        }
+    }
+
+    /// Work bone `b`'s place relative to its parent out from its place in the model's space.
+    fn relocal(&mut self, b: usize) {
+        self.local[b] = relative(self.above(b), self.bones[b]);
+    }
+}
+
+/// `seconds` into a clip, wrapped round for a looping one, held at the ends otherwise.
+fn layer_target(clips: [Clip], active: Option<LayerClip>, bone: usize, base: Transform, rest: Transform, additive: bool) -> Transform {
+    let Some(active) = active else { return base };
+    let clip = &clips[active.clip];
+    let Some(track) = clip.track(bone) else { return base };
+    let t = clip_time(clip, active.time, active.looping);
+    if !additive {
+        return track.at(t, base);
+    }
+    let from = track.at(0.0, rest);
+    let to = track.at(t, rest);
+    let scale = Vec3::new(
+        if from.scale.x.abs() > 0.00001 { to.scale.x / from.scale.x } else { 1.0 },
+        if from.scale.y.abs() > 0.00001 { to.scale.y / from.scale.y } else { 1.0 },
+        if from.scale.z.abs() > 0.00001 { to.scale.z / from.scale.z } else { 1.0 },
+    );
+    Transform {
+        translation: base.translation + to.translation - from.translation,
+        rotation: (base.rotation * (from.rotation.inverse() * to.rotation)).normalize(),
+        scale: base.scale * scale,
+    }
+}
+
+fn clip_time(clip: &Clip, seconds: f32, looping: bool) -> f32 {
+    let length = clip.duration();
+    if length <= 0.0 {
+        return 0.0;
+    }
+    if looping {
+        return seconds - (seconds / length).floor() * length;
+    }
+    seconds.clamp(0.0, length)
+}
+
+/// The transform `t` of the way from `a` to `b`.
+fn mix(a: Transform, b: Transform, t: f32) -> Transform {
+    Transform { translation: a.translation.lerp(b.translation, t), rotation: a.rotation.slerp(b.rotation, t), scale: a.scale.lerp(b.scale, t) }
+}

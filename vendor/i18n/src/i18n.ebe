@@ -1,0 +1,517 @@
+//! Translations from CSV tables, as bevy_mev_i18n reads them.
+//!
+//! The first column holds the keys. Every later column whose header is a language code
+//! (`en`, `pl`, `pt-BR`, `pt_BR`) holds that language's texts; other columns, such as a
+//! `Context` column for translators, are ignored, as are rows without a key. Cells are trimmed
+//! of the spaces around them, and an empty cell means "no translation here" rather than an
+//! empty text. A key twice in one table is an error.
+//!
+//! ```csv
+//! key,Context,en,pl
+//! play,menu button,Play,Graj
+//! enemies_one,,{n} enemy,{n} wróg
+//! enemies_few,,,{n} wrogów
+//! ```
+//!
+//! A [Catalog] holds one or more tables merged in order; a [Translator] is a catalog seen in
+//! one language. Lookups never come back empty: a key missing in the language falls back to
+//! the catalog's first language, and a key missing everywhere comes back as itself (and is
+//! remembered in [Translator::missing]), so a label is never blank.
+//!
+//! ```
+//! use i18n::{Catalog, Locale, Translator};
+//!
+//! let catalog = Catalog::from_csv("key,Context,en,pl\nplay,menu,Play,Graj\nquit,,Quit,\n").unwrap();
+//! let mut polish = Translator::new(catalog, Locale::parse("pl").unwrap());
+//! assert(polish.t("play").as_str() == "Graj");
+//! assert(polish.t("quit").as_str() == "Quit");
+//! assert(polish.t("nope").as_str() == "nope");
+//! ```
+
+use core::csv;
+use core::env;
+use core::Map;
+use core::Set;
+
+/// Why a table could not be read.
+pub enum Error {
+    /// The text is not CSV.
+    Csv(csv::Error),
+    /// No column's header is a language code.
+    NoLocales,
+    /// A key is in the table twice, on this line.
+    DuplicateKey(String, usize),
+}
+
+impl Fmt for Error {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            Error::Csv(e) => format_into(out, "not a translation table: {}", e),
+            Error::NoLocales => out.push_str("no column of the translation table is a language"),
+            Error::DuplicateKey(key, line) => format_into(out, "key `{}` is in the table twice (line {})", key, line),
+        }
+    }
+}
+
+/// A language, and maybe the region it is spoken in: `en`, `pl`, `pt-BR`. Kept in lowercase.
+#[reflect]
+pub struct Locale {
+    /// The two-letter language: `en`.
+    pub lang: String,
+    /// The two-letter region, if any: `br`.
+    pub region: Option<String>,
+}
+
+fn is_two_letters(text: str) -> bool {
+    if text.len() != 2 {
+        return false;
+    }
+    for c in text.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Locale {
+    /// The locale a code names: two letters, then optionally `-` or `_` and two more
+    /// (`en`, `pl_PL`, `pt-BR`), in any case. `None` for anything else.
+    pub fn parse(code: str) -> Option<Locale> {
+        let lower = code.trim().to_lower();
+        let text = lower.as_str();
+        let mut cut = text.len();
+        let mut i = 0;
+        while i < text.len() {
+            let b = text.bytes()[i];
+            if b == b'-' || b == b'_' {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        let lang = text.slice(0, cut);
+        if !is_two_letters(lang) {
+            return None;
+        }
+        if cut == text.len() {
+            return Some(Locale { lang: String::from(lang), region: None });
+        }
+        let region = text.slice(cut + 1, text.len());
+        if !is_two_letters(region) {
+            return None;
+        }
+        Some(Locale { lang: String::from(lang), region: Some(String::from(region)) })
+    }
+
+    /// The locale of a language alone.
+    pub fn lang(lang: str) -> Locale {
+        Locale { lang: lang.to_lower(), region: None }
+    }
+
+    /// The same language without its region.
+    pub fn without_region(&self) -> Locale {
+        Locale { lang: self.lang.clone(), region: None }
+    }
+
+    /// The code: `en`, or `pt-br` with a region.
+    pub fn code(&self) -> String {
+        match &self.region {
+            Some(region) => format("{}-{}", self.lang, region),
+            None => self.lang.clone(),
+        }
+    }
+
+    /// The locale of the system's or the browser's language ([core::env::locale]), if it has
+    /// one that parses.
+    pub fn of_system() -> Option<Locale> {
+        match env::locale() {
+            Some(tag) => Locale::parse(tag.as_str()),
+            None => None,
+        }
+    }
+}
+
+impl Fmt for Locale {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.code().as_str());
+    }
+}
+
+/// Every key once, and for each language a column of texts by the key's place; `None` where
+/// a language has no text for a key.
+pub struct Catalog {
+    keys: Vec<String>,
+    index: Map<String, usize>,
+    /// Languages in the order first seen, each with its column.
+    locales: Vec<Locale>,
+    columns: Vec<Vec<Option<String>>>,
+}
+
+impl Catalog {
+    /// A catalog with nothing in it.
+    pub fn new() -> Catalog {
+        Catalog { keys: Vec::new(), index: Map::new(), locales: Vec::new(), columns: Vec::new() }
+    }
+
+    /// The catalog of one table.
+    pub fn from_csv(text: str) -> Result<Catalog, Error> {
+        let mut catalog = Catalog::new();
+        catalog.merge_csv(text)?;
+        Ok(catalog)
+    }
+
+    /// Lay a table over what is there: its keys and languages are added, and its texts
+    /// replace those there; its empty cells change nothing. A later table can so override
+    /// some texts of a base one, as a mod or a platform's wording would.
+    pub fn merge_csv(&mut self, text: str) -> Result<(), Error> {
+        let options = csv::Options::new().flexible().trim(csv::Trim::All);
+        let mut reader = csv::Reader::with_options(text, options);
+        let headers = match reader.headers() {
+            Ok(record) => record.clone(),
+            Err(e) => return Err(Error::Csv(e)),
+        };
+        // (column in the table, column in the catalog)
+        let mut columns: Vec<(usize, usize)> = Vec::new();
+        let mut i = 1;
+        while i < headers.len() {
+            match Locale::parse(headers.get(i).unwrap()) {
+                Some(locale) => columns.push((i, self.ensure_locale(&locale))),
+                None => {}
+            }
+            i += 1;
+        }
+        if columns.len() == 0 {
+            return Err(Error::NoLocales);
+        }
+        let mut seen: Set<String> = Set::new();
+        loop {
+            let line = reader.line();
+            let record = match reader.next_record() {
+                Some(Ok(record)) => record,
+                Some(Err(e)) => return Err(Error::Csv(e)),
+                None => break,
+            };
+            let key = match record.get(0) {
+                Some(key) => key,
+                None => continue,
+            };
+            if key.is_empty() {
+                continue;
+            }
+            if !seen.insert(String::from(key)) {
+                return Err(Error::DuplicateKey(String::from(key), line));
+            }
+            let at = self.ensure_key(key);
+            for (from, to) in columns.iter() {
+                match record.get(*from) {
+                    Some(cell) => {
+                        if !cell.is_empty() {
+                            self.columns[*to][at] = Some(String::from(cell));
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the text of `key` in `locale`, adding either if it is new; `None` takes the text
+    /// away.
+    pub fn set(&mut self, key: str, locale: &Locale, text: Option<str>) {
+        let column = self.ensure_locale(locale);
+        let at = self.ensure_key(key);
+        self.columns[column][at] = match text {
+            Some(text) => Some(String::from(text)),
+            None => None,
+        };
+    }
+
+    fn ensure_locale(&mut self, locale: &Locale) -> usize {
+        let mut i = 0;
+        while i < self.locales.len() {
+            if self.locales[i].code() == locale.code() {
+                return i;
+            }
+            i += 1;
+        }
+        self.locales.push(locale.clone());
+        let mut column: Vec<Option<String>> = Vec::new();
+        for _ in 0..self.keys.len() {
+            column.push(None);
+        }
+        self.columns.push(column);
+        self.locales.len() - 1
+    }
+
+    fn ensure_key(&mut self, key: str) -> usize {
+        match self.index.get(&String::from(key)) {
+            Some(at) => return *at,
+            None => {}
+        }
+        self.keys.push(String::from(key));
+        self.index.insert(String::from(key), self.keys.len() - 1);
+        let mut i = 0;
+        while i < self.columns.len() {
+            self.columns[i].push(None);
+            i += 1;
+        }
+        self.keys.len() - 1
+    }
+
+    /// The keys, in the order first seen.
+    pub fn keys(&self) -> [String] {
+        self.keys.as_slice()
+    }
+
+    /// The languages, in the order first seen; the first is the one to fall back to.
+    pub fn locales(&self) -> [Locale] {
+        self.locales.as_slice()
+    }
+
+    /// Whether some language has the key (even with no text in any).
+    pub fn contains_key(&self, key: str) -> bool {
+        self.index.get(&String::from(key)).is_some()
+    }
+
+    /// Whether the catalog has texts in this language, or in the language of a regional
+    /// one.
+    pub fn supports(&self, locale: &Locale) -> bool {
+        self.column_of(locale).is_some()
+    }
+
+    /// The column of `locale`, or of its language without the region.
+    fn column_of(&self, locale: &Locale) -> Option<usize> {
+        let code = locale.code();
+        let lang = locale.lang.clone();
+        let mut by_lang: Option<usize> = None;
+        let mut i = 0;
+        while i < self.locales.len() {
+            if self.locales[i].code() == code {
+                return Some(i);
+            }
+            if self.locales[i].region.is_none() && self.locales[i].lang == lang {
+                by_lang = Some(i);
+            }
+            i += 1;
+        }
+        by_lang
+    }
+
+    /// The text of `key` in `locale` (or its language without the region), if it has one.
+    pub fn get(&self, key: str, locale: &Locale) -> Option<str> {
+        let column = self.column_of(locale)?;
+        let at = match self.index.get(&String::from(key)) {
+            Some(at) => *at,
+            None => return None,
+        };
+        match &self.columns[column][at] {
+            Some(text) => Some(text.as_str()),
+            None => None,
+        }
+    }
+
+    /// The text of `key` in `locale`, or in the first language when `locale` is not one the
+    /// catalog has. A key a known language lacks is still `None`.
+    pub fn get_or_first(&self, key: str, locale: &Locale) -> Option<str> {
+        if self.supports(locale) || self.locales.len() == 0 {
+            return self.get(key, locale);
+        }
+        let first = self.locales[0].clone();
+        self.get(key, &first)
+    }
+
+    /// The best language of the catalog for the player: the system's ([Locale::of_system])
+    /// when the catalog has it, otherwise the first.
+    pub fn system_locale(&self) -> Option<Locale> {
+        match Locale::of_system() {
+            Some(locale) => {
+                if self.supports(&locale) {
+                    return Some(locale);
+                }
+            }
+            None => {}
+        }
+        if self.locales.len() == 0 { None } else { Some(self.locales[0].clone()) }
+    }
+}
+
+/// `template` with every `{name}` that `args` has a value for replaced by it; other braces
+/// stay as they are.
+///
+/// ```
+/// use i18n::fill;
+///
+/// assert(fill("{who} hits for {n}", [("n", "12"), ("who", "Ghoul")].as_slice()).as_str() == "Ghoul hits for 12");
+/// assert(fill("{unknown} {", [("n", "1")].as_slice()).as_str() == "{unknown} {");
+/// ```
+pub fn fill(template: str, args: [(str, str)]) -> String {
+    let mut out = String::new();
+    let bytes = template.bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut close = i + 1;
+            while close < bytes.len() && bytes[close] != b'}' && bytes[close] != b'{' {
+                close += 1;
+            }
+            if close < bytes.len() && bytes[close] == b'}' {
+                let name = template.slice(i + 1, close);
+                let mut found: Option<str> = None;
+                for (key, value) in args.iter() {
+                    if *key == name {
+                        found = Some(*value);
+                        break;
+                    }
+                }
+                match found {
+                    Some(value) => {
+                        out.push_str(template.slice(start, i));
+                        out.push_str(value);
+                        i = close + 1;
+                        start = i;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(template.slice(start, bytes.len()));
+    out
+}
+
+/// The CLDR plural category of the whole number `n` in language `lang`: `one`, `few`,
+/// `many` or `other`. Polish, Russian and Ukrainian have their three forms; every other
+/// language counts as English does (`one` and `other`).
+pub fn plural_category(lang: str, n: u64) -> str {
+    let rem10 = n % 10;
+    let rem100 = n % 100;
+    let few = rem10 >= 2 && rem10 <= 4 && !(rem100 >= 12 && rem100 <= 14);
+    if lang == "pl" {
+        if n == 1 {
+            return "one";
+        }
+        return if few { "few" } else { "many" };
+    }
+    if lang == "ru" || lang == "uk" {
+        if rem10 == 1 && rem100 != 11 {
+            return "one";
+        }
+        return if few { "few" } else { "many" };
+    }
+    if n == 1 { "one" } else { "other" }
+}
+
+/// A [Catalog] seen in one language: what a game asks for its labels.
+pub struct Translator {
+    /// The texts.
+    pub catalog: Catalog,
+    locale: Locale,
+    missing: Set<String>,
+}
+
+impl Translator {
+    /// The catalog seen in `locale`.
+    pub fn new(catalog: Catalog, locale: Locale) -> Translator {
+        Translator { catalog, locale, missing: Set::new() }
+    }
+
+    /// The catalog seen in the system's language when it has it, else its first.
+    pub fn for_system(catalog: Catalog) -> Translator {
+        let locale = match catalog.system_locale() {
+            Some(locale) => locale,
+            None => Locale::lang("en"),
+        };
+        Translator::new(catalog, locale)
+    }
+
+    /// The language texts are looked up in.
+    pub fn locale(&self) -> &Locale {
+        &self.locale
+    }
+
+    /// Look texts up in another language from now on.
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+    }
+
+    /// The language plural rules follow: the locale's when the catalog has it, otherwise
+    /// the first language's, which texts then come from.
+    fn rule_lang(&self) -> String {
+        if self.catalog.supports(&self.locale) || self.catalog.locales().len() == 0 {
+            self.locale.lang.clone()
+        } else {
+            self.catalog.locales()[0].lang.clone()
+        }
+    }
+
+    /// The text of `key`: in the language, else in the first language, else the key itself.
+    pub fn t(&mut self, key: str) -> String {
+        match self.lookup(key) {
+            Some(text) => text,
+            None => {
+                self.missing.insert(String::from(key));
+                String::from(key)
+            }
+        }
+    }
+
+    fn lookup(&self, key: str) -> Option<String> {
+        match self.catalog.get_or_first(key, &self.locale) {
+            Some(text) => return Some(String::from(text)),
+            None => {}
+        }
+        if self.catalog.locales().len() == 0 {
+            return None;
+        }
+        let first = self.catalog.locales()[0].clone();
+        match self.catalog.get(key, &first) {
+            Some(text) => Some(String::from(text)),
+            None => None,
+        }
+    }
+
+    /// The text of `key` with its `{name}` slots filled from `args`.
+    pub fn t_args(&mut self, key: str, args: [(str, str)]) -> String {
+        let template = self.t(key);
+        fill(template.as_str(), args)
+    }
+
+    /// The form of `key` for the count `n`, kept under `key_one`, `key_few`, `key_many` or
+    /// `key_other` as [plural_category] says (a missing form falls back to `_other`, then
+    /// `_many`), with `{n}` and `args` filled in. With no form at all it is `key n`.
+    pub fn t_n(&mut self, key: str, n: u64, args: [(str, str)]) -> String {
+        let lang = self.rule_lang();
+        let count = format("{}", n);
+        let forms = [plural_category(lang.as_str(), n), "other", "many"];
+        for form in forms.as_slice().iter() {
+            match self.lookup(format("{}_{}", key, *form).as_str()) {
+                Some(template) => {
+                    let mut all: Vec<(str, str)> = Vec::new();
+                    all.push(("n", count.as_str()));
+                    for arg in args.iter() {
+                        all.push(*arg);
+                    }
+                    return fill(template.as_str(), all.as_slice());
+                }
+                None => {}
+            }
+        }
+        self.missing.insert(String::from(key));
+        format("{} {}", key, n)
+    }
+
+    /// The keys asked for that no language has, sorted: a list for translators.
+    pub fn missing(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for key in self.missing.iter() {
+            keys.push(key.clone());
+        }
+        keys.sort();
+        keys
+    }
+}

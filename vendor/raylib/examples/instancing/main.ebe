@@ -1,0 +1,271 @@
+//! A field of 4,096 cubes drawn in one draw call, each with its own colour, rising and falling
+//! in a wave, next to a flag whose mesh is rewritten every frame, all shadowed by the sun
+//! through a depth-only render texture. One shader draws everything: the placement of each
+//! copy comes from raylib's `instanceTransform` attribute and its colour from a per-instance
+//! attribute of the program's own, at location 13.
+//!
+//! `instancing --screenshot shot.png` saves the 120th frame and quits.
+
+use raylib;
+use raylib::{Camera3D, Color, Material, Matrix, Mesh, Vector2, Vector3};
+
+const SIDE: i32 = 64;
+const FLAG_COLUMNS: i32 = 32;
+const FLAG_ROWS: i32 = 16;
+const SHADOW_SIZE: i32 = 2048;
+
+fn main(args: Vec<String>) {
+    let screenshot = if args.len() > 2 && args[1].as_str() == "--screenshot" { Some(args[2].clone()) } else { None };
+    raylib::set_trace_log_level(raylib::LOG_WARNING);
+    raylib::set_config_flags(raylib::FLAG_MSAA_4X_HINT | raylib::FLAG_VSYNC_HINT);
+    raylib::init_window(960, 600, "Instancing");
+    raylib::set_target_fps(60);
+
+    let shadow = raylib::load_render_texture_depth(SHADOW_SIZE, SHADOW_SIZE).unwrap();
+    let lit = raylib::load_shader_from_memory(Some(glsl(LIT_VS).as_str()), Some(glsl(LIT_FS).as_str())).unwrap();
+    let depth = raylib::load_shader_from_memory(Some(glsl(DEPTH_VS).as_str()), Some(glsl(DEPTH_FS).as_str())).unwrap();
+    let light_matrix_loc = raylib::shader_location(lit, "lightMatrix");
+    let sun_loc = raylib::shader_location(lit, "sunDirection");
+
+    // the lit material reads the shadow map as its second texture, `texture1`
+    let mut material = raylib::load_material_default();
+    material.set_shader(lit);
+    raylib::set_material_texture(&mut material, raylib::MATERIAL_MAP_SPECULAR, shadow.depth);
+    let mut depth_material = raylib::load_material_default();
+    depth_material.set_shader(depth);
+
+    // the cubes: one mesh, a colour for each copy
+    let cube = raylib::gen_mesh_cube(0.32, 1.0, 0.32);
+    let mut colors: Vec<f32> = Vec::new();
+    for i in 0..SIDE * SIDE {
+        let (x, z) = (i % SIDE, i / SIDE);
+        let c = Color::from_hsv(((x + z) * 3) as f32, 0.55, 0.95).to_vector4();
+        colors.extend_from_slice([c.x, c.y, c.z, 1.0].as_slice());
+    }
+    let cube_colors = raylib::load_mesh_instance_attribute(cube, 13, 4, colors.as_slice(), SIDE * SIDE, false);
+
+    // the ground and the flag are drawn "instanced" once, so the same shader draws them
+    let ground = raylib::gen_mesh_plane(40.0, 40.0, 1, 1);
+    let ground_color = raylib::load_mesh_instance_attribute(ground, 13, 4, [0.55, 0.6, 0.66, 1.0].as_slice(), 1, false);
+    let mut flag = make_flag();
+    raylib::upload_mesh(&mut flag, true);
+    let flag_color = raylib::load_mesh_instance_attribute(flag, 13, 4, [0.92, 0.25, 0.3, 1.0].as_slice(), 1, false);
+
+    let sun = Vector3::new(0.75, -0.6, -0.35).normalize();
+    let camera = Camera3D::perspective(Vector3::new(16.0, 15.0, 24.0), Vector3::new(-3.0, 0.0, 0.0), 45.0);
+    let mut transforms: Vec<Matrix> = Vec::with_capacity((SIDE * SIDE) as usize);
+    let mut frame = 0;
+    while !raylib::window_should_close() {
+        let t = raylib::time() as f32;
+        transforms.clear();
+        for i in 0..SIDE * SIDE {
+            let (x, z) = ((i % SIDE) as f32 - 31.5, (i / SIDE) as f32 - 31.5);
+            let d = (x * x + z * z).sqrt() * 0.76;
+            let h = 0.4 + 1.6 * (0.5 + 0.5 * (d * 0.45 - t * 2.0).sin());
+            transforms.push(Matrix::scale(1.0, h, 1.0) * Matrix::translate(x * 0.38, h * 0.5, z * 0.38));
+        }
+        wave_flag(flag, t);
+        let flag_place = [Matrix::translate(-16.0, 0.0, 6.0)];
+        let ground_place = [Matrix::identity()];
+
+        raylib::begin_drawing();
+        unchecked {
+            raylib::rlDisableBackfaceCulling();
+        }
+
+        // the shadow map: the scene's depth as the sun sees it
+        raylib::begin_texture_mode(shadow);
+        raylib::clear_background(Color::white());
+        let sun_camera = Camera3D { position: sun * -30.0, target: Vector3::zero(), up: Vector3::y_axis(), fovy: 40.0, projection: raylib::CAMERA_ORTHOGRAPHIC };
+        raylib::begin_mode_3d(sun_camera);
+        unchecked {
+            raylib::rlSetMatrixProjection(Matrix::ortho(-22.0, 22.0, -22.0, 22.0, 1.0, 70.0));
+        }
+        let light_matrix = raylib::current_view_matrix() * raylib::current_projection_matrix();
+        raylib::draw_mesh_instanced(cube, depth_material, transforms.as_slice());
+        raylib::draw_mesh_instanced(flag, depth_material, flag_place.as_slice());
+        raylib::end_mode_3d();
+        raylib::end_texture_mode();
+
+        raylib::clear_background(Color::hex(0x9fb8cc));
+        raylib::begin_mode_3d(camera);
+        raylib::set_shader_value_matrix(lit, light_matrix_loc, light_matrix);
+        raylib::set_shader_value_vec3(lit, sun_loc, sun);
+        raylib::draw_mesh_instanced(ground, material, ground_place.as_slice());
+        raylib::draw_mesh_instanced(cube, material, transforms.as_slice());
+        raylib::draw_mesh_instanced(flag, material, flag_place.as_slice());
+        raylib::draw_cylinder(Vector3::new(-16.0, 0.0, 6.0), 0.08, 0.08, 6.0, 8, Color::dark_gray());
+        raylib::end_mode_3d();
+        unchecked {
+            raylib::rlEnableBackfaceCulling();
+        }
+
+        // the shadow map in a corner: depth in the red channel
+        let corner = raylib::Rectangle::new(760.0, 400.0, 180.0, 180.0);
+        raylib::draw_texture_pro(shadow.depth, shadow.depth.rect(), corner, Vector2::zero(), 0.0, Color::white());
+        raylib::draw_rectangle_lines_ex(corner, 2.0, Color::dark_gray());
+        raylib::draw_text(format("{} cubes in one draw call, {} fps", SIDE * SIDE, raylib::fps()).as_str(), 20, 20, 20, Color::black());
+        raylib::draw_text("shadow map", 770, 376, 20, Color::black());
+        raylib::end_drawing();
+
+        frame += 1;
+        if frame == 120 {
+            if let Some(path) = &screenshot {
+                raylib::take_screenshot(path.as_str());
+                break;
+            }
+        }
+    }
+    raylib::unload_mesh_attribute(cube_colors);
+    raylib::unload_mesh_attribute(ground_color);
+    raylib::unload_mesh_attribute(flag_color);
+    raylib::unload_mesh(cube);
+    raylib::unload_mesh(ground);
+    raylib::unload_mesh(flag);
+    unload_material_only(material);
+    unload_material_only(depth_material);
+    raylib::unload_shader(lit);
+    raylib::unload_shader(depth);
+    raylib::unload_render_texture(shadow);
+    raylib::close_window();
+}
+
+/// A flag of `FLAG_COLUMNS` by `FLAG_ROWS` squares, 5 by 3 units, hanging from x = 0, its
+/// vertices placed by `wave_flag`.
+fn make_flag() -> Mesh {
+    let count = ((FLAG_COLUMNS + 1) * (FLAG_ROWS + 1)) as usize;
+    let mut vertices: Vec<f32> = Vec::new();
+    vertices.resize(count * 3, 0.0);
+    let mut normals: Vec<f32> = Vec::new();
+    normals.resize(count * 3, 0.0);
+    let mut indices: Vec<u16> = Vec::new();
+    for row in 0..FLAG_ROWS {
+        for column in 0..FLAG_COLUMNS {
+            let a = (row * (FLAG_COLUMNS + 1) + column) as u16;
+            let b = a + 1;
+            let c = a + (FLAG_COLUMNS + 1) as u16;
+            let d = c + 1;
+            indices.extend_from_slice([a, c, b, b, c, d].as_slice());
+        }
+    }
+    let mut mesh = Mesh::from_buffers(vertices.as_slice(), [].as_slice(), normals.as_slice(), [].as_slice(), indices.as_slice());
+    wave_flag_cpu(&mut mesh, 0.0);
+    mesh
+}
+
+/// Move the flag's vertices for time `t` and send them to the GPU.
+fn wave_flag(mesh: Mesh, t: f32) {
+    let mut m = mesh;
+    wave_flag_cpu(&mut m, t);
+    raylib::update_mesh_buffer_f32(mesh, raylib::MESH_BUFFER_POSITIONS, mesh.vertex_data(), 0);
+    raylib::update_mesh_buffer_f32(mesh, raylib::MESH_BUFFER_NORMALS, mesh.normal_data(), 0);
+}
+
+fn wave_flag_cpu(mesh: &mut Mesh, t: f32) {
+    let positions = mesh.vertex_data();
+    let normals = mesh.normal_data();
+    for row in 0..FLAG_ROWS + 1 {
+        for column in 0..FLAG_COLUMNS + 1 {
+            let i = (row * (FLAG_COLUMNS + 1) + column) as usize * 3;
+            let u = column as f32 / FLAG_COLUMNS as f32;
+            let x = u * 5.0;
+            // the wave grows away from the pole
+            let phase = x * 1.4 - t * 4.0;
+            let z = u * 0.6 * phase.sin();
+            let slope = u * 0.6 * 1.4 * phase.cos() + 0.6 / 5.0 * phase.sin();
+            positions[i] = x;
+            positions[i + 1] = 6.0 - row as f32 / FLAG_ROWS as f32 * 3.0;
+            positions[i + 2] = z;
+            let n = Vector3::new(-slope, 0.0, 1.0).normalize();
+            normals[i] = n.x;
+            normals[i + 1] = n.y;
+            normals[i + 2] = n.z;
+        }
+    }
+}
+
+/// Free a material's maps but not its textures (the shadow map is unloaded on its own).
+fn unload_material_only(material: Material) {
+    unchecked {
+        raylib::MemFree(material.maps as *u8);
+    }
+}
+
+fn glsl(source: str) -> String {
+    let mut out = String::from(GLSL_VERSION);
+    out.push_str(source);
+    out
+}
+
+#[cfg(family = "unix", arch = "aarch64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "unix", arch = "x86_64")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(family = "windows")]
+const GLSL_VERSION: str = "#version 330
+";
+#[cfg(arch = "wasm32")]
+const GLSL_VERSION: str = "#version 300 es
+precision highp float;
+";
+
+const LIT_VS: str = "
+in vec3 vertexPosition;
+in vec3 vertexNormal;
+in mat4 instanceTransform;
+layout(location = 13) in vec4 instanceColor;
+uniform mat4 mvp;
+uniform mat4 lightMatrix;
+out vec3 fragNormal;
+out vec4 fragColor;
+out vec4 fragLight;
+
+void main() {
+    vec4 world = instanceTransform * vec4(vertexPosition, 1.0);
+    fragNormal = mat3(instanceTransform) * vertexNormal;
+    fragColor = instanceColor;
+    fragLight = lightMatrix * world;
+    gl_Position = mvp * world;
+}
+";
+
+const LIT_FS: str = "
+in vec3 fragNormal;
+in vec4 fragColor;
+in vec4 fragLight;
+uniform sampler2D texture1;
+uniform vec3 sunDirection;
+out vec4 finalColor;
+
+void main() {
+    vec3 n = normalize(fragNormal);
+    if (!gl_FrontFacing) n = -n;
+    float facing = dot(n, -sunDirection);
+    vec3 p = fragLight.xyz / fragLight.w * 0.5 + 0.5;
+    float bias = mix(0.004, 0.0008, clamp(abs(facing), 0.0, 1.0));
+    float lit = 1.0;
+    if (p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0 && p.z - bias > texture(texture1, p.xy).r) lit = 0.0;
+    float light = 0.38 + 0.62 * max(facing, 0.0) * lit;
+    finalColor = vec4(fragColor.rgb * light, 1.0);
+}
+";
+
+const DEPTH_VS: str = "
+in vec3 vertexPosition;
+in mat4 instanceTransform;
+uniform mat4 mvp;
+
+void main() {
+    gl_Position = mvp * instanceTransform * vec4(vertexPosition, 1.0);
+}
+";
+
+const DEPTH_FS: str = "
+out vec4 finalColor;
+
+void main() {
+    finalColor = vec4(1.0);
+}
+";

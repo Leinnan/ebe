@@ -1,0 +1,186 @@
+// The layers together: a tiny game where each player moves a dot along a line, played over
+// a poor loopback network. The server simulates inputs as they arrive; the client predicts
+// its own dot, keeps its ticks ahead with TickSync, and must end up where the server says.
+
+const RATE: f64 = 64.0;
+const FRAME: f64 = 1.0 / 60.0;
+
+#[copy]
+struct Move {
+    dir: i8,
+}
+
+impl NetInput for Move {
+    fn write(&self, w: &mut Writer) {
+        w.write_i8(self.dir);
+    }
+
+    fn read(r: &mut Reader) -> Result<Move, CodecError> {
+        Ok(Move { dir: r.read_i8()? })
+    }
+}
+
+#[copy]
+struct Pos {
+    x: f32,
+}
+
+impl Predicted for Pos {
+    fn error(&self, other: &Pos) -> f32 {
+        (self.x - other.x).abs()
+    }
+}
+
+fn simulate(p: Pos, m: Move) -> Pos {
+    Pos { x: p.x + m.dir as f32 * 0.1 }
+}
+
+// what the player presses on each tick: back and forth
+fn pressed(tick: Tick) -> Move {
+    Move { dir: if (tick / 50) % 2 == 0 { 1 } else { -1 } }
+}
+
+struct GameServer {
+    net: Server,
+    ticks: FixedTicks,
+    queue: InputQueue<Move>,
+    pos: Pos,
+    client: Option<ClientId>,
+}
+
+struct GameClient {
+    net: Client,
+    ticks: FixedTicks,
+    sync: TickSync,
+    sender: InputSender<Move>,
+    predictor: Predictor<Pos>,
+    pos: Pos,
+    started: bool,
+}
+
+#[test]
+fn a_predicted_player_agrees_with_the_server() {
+    let loop_net = LoopbackNet::new(Conditions::poor(), 7);
+    let server_end = loop_net.endpoint();
+    let server_id = server_end.id();
+    let cfg = Config::named("dots/1");
+    let mut server = GameServer {
+        net: Server::new(Box::new(server_end), cfg),
+        ticks: FixedTicks::new(RATE),
+        queue: InputQueue::new(),
+        pos: Pos { x: 0.0 },
+        client: None,
+    };
+    let mut client = GameClient {
+        net: Client::new(Box::new(loop_net.endpoint()), server_id, cfg, "me".bytes(), 0.0),
+        ticks: FixedTicks::new(RATE),
+        sync: TickSync::new(2.0),
+        sender: InputSender::new(1, 6),
+        predictor: Predictor::new(0.001),
+        pos: Pos { x: 0.0 },
+        started: false,
+    };
+    // the server's tick 0 is a second before the client starts
+    for _ in 0..60 {
+        server.ticks.add_time(FRAME);
+        while let Some(_) = server.ticks.next() {}
+    }
+
+    let mut now = 1.0;
+    let mut checked = 0;
+    while now < 11.0 {
+        now += FRAME;
+
+        // the server: inputs in, ticks, a snapshot every third tick
+        server.net.update(now);
+        for e in server.net.events().into_iter() {
+            match e {
+                ServerEvent::Connected(id, _) => server.client = Some(id),
+                ServerEvent::Message(_, bytes) => {
+                    let _ = server.queue.read(&mut Reader::new(bytes.as_slice()), server.ticks.tick());
+                }
+                _ => {}
+            }
+        }
+        server.ticks.add_time(FRAME);
+        while let Some(tick) = server.ticks.next() {
+            if let Some(m) = server.queue.take(tick) {
+                server.pos = simulate(server.pos, m);
+            }
+            if tick % 3 == 0 {
+                if let Some(id) = server.client {
+                    let mut w = Writer::new();
+                    w.write_u32(tick);
+                    w.write_f32(server.queue.lead() as f32);
+                    w.write_f32(server.pos.x);
+                    server.net.send(id, Delivery::Unreliable, w.bytes()).unwrap();
+                }
+            }
+        }
+        server.net.flush(now);
+
+        // the client: snapshots in, then its own ticks
+        client.net.update(now);
+        for e in client.net.events().into_iter() {
+            if let ClientEvent::Message(bytes) = e {
+                let mut r = Reader::new(bytes.as_slice());
+                let tick = r.read_u32().unwrap();
+                let lead = r.read_f32().unwrap();
+                let x = r.read_f32().unwrap();
+                // start once the round trip is known
+                let rtt = client.net.stats().unwrap().rtt;
+                if !client.started && rtt == 0.0 {
+                    continue;
+                }
+                if !client.started {
+                    client.ticks.set_tick(TickSync::start_tick(tick, rtt, 1.0 / RATE, 2.0));
+                    client.started = true;
+                    continue;
+                }
+                client.sync.report(lead as f64);
+                match client.predictor.confirm(tick, Pos { x }) {
+                    Confirmed::Rollback(from, state) => {
+                        client.pos = state;
+                        let mut t = from + 1;
+                        while t < client.ticks.tick() {
+                            client.pos = simulate(client.pos, client.sender.get(t).unwrap());
+                            client.predictor.record(t, client.pos);
+                            t += 1;
+                        }
+                    }
+                    Confirmed::Matched => checked += 1,
+                    Confirmed::Unknown => {}
+                }
+                client.sender.forget_before(tick);
+            }
+        }
+        if !client.started {
+            client.net.flush(now);
+            continue;
+        }
+        let jump = client.sync.jump();
+        if jump != 0 {
+            client.ticks.set_tick((client.ticks.tick() as i64 + jump as i64) as Tick);
+        }
+        client.ticks.add_time(FRAME * client.sync.time_scale());
+        while let Some(tick) = client.ticks.next() {
+            client.sender.push(tick, pressed(tick));
+            if let Some(m) = client.sender.get(tick) {
+                client.pos = simulate(client.pos, m);
+            }
+            client.predictor.record(tick, client.pos);
+            let mut w = Writer::new();
+            client.sender.write(&mut w);
+            let _ = client.net.send(Delivery::Unreliable, w.bytes());
+        }
+        client.net.flush(now);
+    }
+
+    assert(client.net.is_connected());
+    // the client's lead settles near the target, and few inputs came too late
+    assert(client.sync.lead() > 0.5 && client.sync.lead() < 4.0);
+    assert(server.queue.missed() < 5);
+    // most snapshots matched the prediction; the rest were rolled back to agree
+    assert(checked > 170);
+    assert(client.predictor.rollbacks() < 5);
+}

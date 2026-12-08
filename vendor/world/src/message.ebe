@@ -1,0 +1,130 @@
+// Messages: values one system sends and others read, kept for two updates.
+
+/// The messages of one type, double-buffered as Bevy's are: [Messages::send] adds to the
+/// newer buffer, and [Messages::update] (which [World::update_messages] calls once a frame)
+/// drops the older buffer and makes the newer one older. A message so lives for two updates,
+/// and a reader that looks once an update, before or after the sender, sees each one.
+///
+/// Every message has a number, counting from 0. A [Cursor] remembers the number after the
+/// last one read, so [Messages::read] hands each message to a reader once.
+pub struct Messages<T> {
+    older: Vec<T>,
+    newer: Vec<T>,
+    older_start: u64,
+    newer_start: u64,
+}
+
+impl<T> Messages<T> {
+    /// No messages.
+    pub fn new() -> Messages<T> {
+        Messages { older: Vec::new(), newer: Vec::new(), older_start: 0, newer_start: 0 }
+    }
+
+    /// Add a message.
+    pub fn send(&mut self, message: T) {
+        self.newer.push(message);
+    }
+
+    /// Drop the older buffer: what was sent before the last update is gone.
+    pub fn update(&mut self) {
+        let newer = core::replace(&mut self.newer, Vec::new());
+        self.older = newer;
+        self.older_start = self.newer_start;
+        self.newer_start = self.older_start + self.older.len() as u64;
+    }
+
+    /// The number the next message sent will have.
+    pub fn next_number(&self) -> u64 {
+        self.newer_start + self.newer.len() as u64
+    }
+
+    /// How many messages there are, in both buffers.
+    pub fn len(&self) -> usize {
+        self.older.len() + self.newer.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Forget every message.
+    pub fn clear(&mut self) {
+        self.older_start = self.next_number();
+        self.newer_start = self.older_start;
+        self.older.clear();
+        self.newer.clear();
+    }
+
+    /// Every message there is, oldest first.
+    pub fn iter(&self) -> MessageIter<T> {
+        MessageIter { messages: self as *Messages<T>, at: self.older_start, end: self.next_number() }
+    }
+
+    /// The messages sent since the last update.
+    pub fn iter_new(&self) -> MessageIter<T> {
+        MessageIter { messages: self as *Messages<T>, at: self.newer_start, end: self.next_number() }
+    }
+
+    /// The messages `cursor` has not been given yet, which it then counts as read.
+    pub fn read(&self, cursor: &mut Cursor) -> MessageIter<T> {
+        let from = if cursor.next < self.older_start { self.older_start } else { cursor.next };
+        let end = self.next_number();
+        cursor.next = end;
+        MessageIter { messages: self as *Messages<T>, at: from, end }
+    }
+
+    /// The message numbered `number`, while it is kept.
+    pub fn get(&self, number: u64) -> Option<&T> {
+        if number >= self.newer_start {
+            let i = (number - self.newer_start) as usize;
+            if i < self.newer.len() {
+                return Some(&self.newer[i]);
+            }
+            return None;
+        }
+        if number >= self.older_start {
+            return Some(&self.older[(number - self.older_start) as usize]);
+        }
+        None
+    }
+}
+
+/// Where a reader of messages is: the number of the next message it has not read. Each
+/// reader keeps its own, in a closure it captured into or in a resource.
+#[copy]
+#[reflect]
+pub struct Cursor {
+    next: u64,
+}
+
+impl Cursor {
+    /// A reader that has read nothing yet.
+    pub fn new() -> Cursor {
+        Cursor { next: 0 }
+    }
+
+    /// A reader that skips what was sent before now.
+    pub fn at_end<T>(messages: &Messages<T>) -> Cursor {
+        Cursor { next: messages.next_number() }
+    }
+}
+
+/// Messages by reference, from [Messages::iter], [Messages::iter_new] or [Messages::read].
+pub struct MessageIter<T> {
+    messages: *Messages<T>,
+    at: u64,
+    end: u64,
+}
+
+impl<T> Iterator for MessageIter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
+        if self.at >= self.end {
+            return None;
+        }
+        let number = self.at;
+        self.at += 1;
+        unchecked { (&*self.messages).get(number) }
+    }
+}

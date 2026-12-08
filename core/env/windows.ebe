@@ -18,12 +18,25 @@ extern "C" {
     fn GetTempPathW(size: u32, buffer: *u16) -> u32;
     fn GetModuleFileNameW(module: *u8, buffer: *u16, size: u32) -> u32;
     fn GetComputerNameExW(kind: i32, buffer: *u16, size: *u32) -> i32;
+    fn GetUserDefaultLocaleName(name: *u16, size: i32) -> i32;
 }
 
 #[cfg(os = "windows")]
 #[link(name = "advapi32")]
 extern "C" {
     fn GetUserNameW(buffer: *u16, size: *u32) -> i32;
+}
+
+#[cfg(os = "windows")]
+#[link(name = "shell32")]
+extern "C" {
+    fn SHGetKnownFolderPath(id: *u8, flags: u32, token: *u8, path: **u16) -> i32;
+}
+
+#[cfg(os = "windows")]
+#[link(name = "ole32")]
+extern "C" {
+    fn CoTaskMemFree(memory: *u8);
 }
 
 /// The operating system the program was built for: `"macos"`, `"linux"` or `"windows"`.
@@ -184,7 +197,7 @@ fn without_trailing_separator(dir: String) -> String {
     dir
 }
 
-/// The user's home directory: `USERPROFILE`, or `HOMEDRIVE` and `HOMEPATH`.
+/// The user's home directory: `USERPROFILE`, or the Profile known folder.
 #[cfg(os = "windows")]
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(home) = var("USERPROFILE") {
@@ -192,9 +205,7 @@ pub fn home_dir() -> Option<PathBuf> {
             return Some(PathBuf::from_string(home));
         }
     }
-    let drive = var("HOMEDRIVE")?;
-    let path = var("HOMEPATH")?;
-    Some(PathBuf::from_string(format("{}{}", drive, path)))
+    known_folder(PROFILE)
 }
 
 /// The name the user is logged in as.
@@ -212,28 +223,156 @@ pub fn username() -> Option<String> {
 /// Where programs keep the user's settings: the roaming application data directory.
 #[cfg(os = "windows")]
 pub fn config_dir() -> Option<PathBuf> {
-    known_dir("APPDATA")
+    known_folder(ROAMING_APP_DATA)
+}
+
+/// Where programs keep settings that stay on this machine: the local application data
+/// directory.
+#[cfg(os = "windows")]
+pub fn config_local_dir() -> Option<PathBuf> {
+    known_folder(LOCAL_APP_DATA)
 }
 
 /// Where programs keep files they can make again: the local application data directory.
 #[cfg(os = "windows")]
 pub fn cache_dir() -> Option<PathBuf> {
-    known_dir("LOCALAPPDATA")
+    known_folder(LOCAL_APP_DATA)
 }
 
 /// Where programs keep the user's data: the roaming application data directory.
 #[cfg(os = "windows")]
 pub fn data_dir() -> Option<PathBuf> {
-    known_dir("APPDATA")
+    known_folder(ROAMING_APP_DATA)
 }
 
+/// Where programs keep data that stays on this machine: the local application data
+/// directory.
 #[cfg(os = "windows")]
-fn known_dir(name: str) -> Option<PathBuf> {
-    let value = var(name)?;
-    if value.is_empty() {
-        return None;
+pub fn data_local_dir() -> Option<PathBuf> {
+    known_folder(LOCAL_APP_DATA)
+}
+
+/// Where the user's own programs go: Windows has no such place.
+#[cfg(os = "windows")]
+pub fn executable_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Where programs keep their preferences: the roaming application data directory.
+#[cfg(os = "windows")]
+pub fn preference_dir() -> Option<PathBuf> {
+    known_folder(ROAMING_APP_DATA)
+}
+
+/// Where programs keep files that last as long as the user's session: Windows has none.
+#[cfg(os = "windows")]
+pub fn runtime_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Where programs keep state such as history and logs: Windows has no such place.
+#[cfg(os = "windows")]
+pub fn state_dir() -> Option<PathBuf> {
+    None
+}
+
+/// The user's music: the Music known folder.
+#[cfg(os = "windows")]
+pub fn audio_dir() -> Option<PathBuf> {
+    known_folder(MUSIC)
+}
+
+/// The user's desktop: the Desktop known folder.
+#[cfg(os = "windows")]
+pub fn desktop_dir() -> Option<PathBuf> {
+    known_folder(DESKTOP)
+}
+
+/// The user's documents: the Documents known folder.
+#[cfg(os = "windows")]
+pub fn document_dir() -> Option<PathBuf> {
+    known_folder(DOCUMENTS)
+}
+
+/// Where the user's downloads go: the Downloads known folder.
+#[cfg(os = "windows")]
+pub fn download_dir() -> Option<PathBuf> {
+    known_folder(DOWNLOADS)
+}
+
+/// Where the user's own fonts go: Windows installs fonts for everyone, so `None`.
+#[cfg(os = "windows")]
+pub fn font_dir() -> Option<PathBuf> {
+    None
+}
+
+/// The user's pictures: the Pictures known folder.
+#[cfg(os = "windows")]
+pub fn picture_dir() -> Option<PathBuf> {
+    known_folder(PICTURES)
+}
+
+/// What users share with others: the Public known folder, shared by every user.
+#[cfg(os = "windows")]
+pub fn public_dir() -> Option<PathBuf> {
+    known_folder(PUBLIC)
+}
+
+/// The user's document templates: the Templates known folder.
+#[cfg(os = "windows")]
+pub fn template_dir() -> Option<PathBuf> {
+    known_folder(TEMPLATES)
+}
+
+/// The user's videos: the Videos known folder.
+#[cfg(os = "windows")]
+pub fn video_dir() -> Option<PathBuf> {
+    known_folder(VIDEOS)
+}
+
+// The known folders, as the four parts of their GUIDs (`KnownFolders.h`).
+#[cfg(os = "windows")]
+const PROFILE: (u32, u16, u16, u64) = (0x5e6c858f, 0x0e22, 0x4760, 0x9afeea3317b67173);
+#[cfg(os = "windows")]
+const ROAMING_APP_DATA: (u32, u16, u16, u64) = (0x3eb685db, 0x65f9, 0x4cf6, 0xa03ae3ef65729f3d);
+#[cfg(os = "windows")]
+const LOCAL_APP_DATA: (u32, u16, u16, u64) = (0xf1b32785, 0x6fba, 0x4fcf, 0x9d557b8e7f157091);
+#[cfg(os = "windows")]
+const MUSIC: (u32, u16, u16, u64) = (0x4bd8d571, 0x6d19, 0x48d3, 0xbe97422220080e43);
+#[cfg(os = "windows")]
+const DESKTOP: (u32, u16, u16, u64) = (0xb4bfcc3a, 0xdb2c, 0x424c, 0xb0297fe99a87c641);
+#[cfg(os = "windows")]
+const DOCUMENTS: (u32, u16, u16, u64) = (0xfdd39ad0, 0x238f, 0x46af, 0xadb46c85480369c7);
+#[cfg(os = "windows")]
+const DOWNLOADS: (u32, u16, u16, u64) = (0x374de290, 0x123f, 0x4565, 0x916439c4925e467b);
+#[cfg(os = "windows")]
+const PICTURES: (u32, u16, u16, u64) = (0x33e28130, 0x4e1e, 0x4676, 0x835a98395c3bc3bb);
+#[cfg(os = "windows")]
+const PUBLIC: (u32, u16, u16, u64) = (0xdfdf76a2, 0xc82a, 0x4d63, 0x906a5644ac457385);
+#[cfg(os = "windows")]
+const TEMPLATES: (u32, u16, u16, u64) = (0xa63293e8, 0x664e, 0x48db, 0xa079df759e0509f7);
+#[cfg(os = "windows")]
+const VIDEOS: (u32, u16, u16, u64) = (0x18989b1d, 0x99b5, 0x455b, 0x841cab7c74e4ddfc);
+
+/// The path of a known folder, as `SHGetKnownFolderPath` says for the user the program runs
+/// as. `id` is the folder's GUID in its four parts.
+#[cfg(os = "windows")]
+fn known_folder(id: (u32, u16, u16, u64)) -> Option<PathBuf> {
+    let (a, b, c, d) = id;
+    let mut guid = guid_bytes(a, b, c, d);
+    let mut path = null::<u16>();
+    let code = unchecked { SHGetKnownFolderPath(guid.as_mut_slice().ptr(), 0, null::<u8>(), &mut path as **u16) };
+    // the path is the caller's to free, also when the call fails
+    let found = if code == 0 && !path.is_null() {
+        let text = unchecked { os::from_wide_ptr(path) };
+        if text.is_empty() { None } else { Some(PathBuf::from_string(text)) }
+    } else {
+        None
+    };
+    unchecked {
+        CoTaskMemFree(path as *u8);
     }
-    Some(PathBuf::from_string(value))
+    found
 }
 
 /// The absolute path of the program's executable.
@@ -267,4 +406,41 @@ pub fn hostname() -> Result<String, Error> {
         return Err(Error::from_code(os::last_error(), "hostname"));
     }
     Ok(os::from_wide(buffer.as_slice()[0..size as usize]))
+}
+
+/// The language and region the user chose for the system, as a BCP 47 tag such as `en-US`
+/// or `pl-PL`: the user's locale. `None` when the system does not say.
+#[cfg(os = "windows")]
+pub fn locale() -> Option<String> {
+    // LOCALE_NAME_MAX_LENGTH
+    let mut buffer: [u16; 85] = [0; 85];
+    let got = unchecked { GetUserDefaultLocaleName(buffer.as_mut_slice().ptr(), 85) };
+    if got <= 1 {
+        return None;
+    }
+    // the count takes in the NUL
+    Some(os::from_wide(buffer.as_slice()[0..(got - 1) as usize]))
+}
+
+/// A GUID as Windows keeps it in memory: the first three parts little-endian, then the
+/// eight bytes of the last in order. Not only for Windows, so that every system tests it.
+fn guid_bytes(a: u32, b: u16, c: u16, d: u64) -> [u8; 16] {
+    let mut guid: [u8; 16] = [0; 16];
+    let mut i: u32 = 0;
+    while i < 4 {
+        let shift = 8 * i;
+        guid[i as usize] = (a >> shift) as u8;
+        i += 1;
+    }
+    guid[4] = b as u8;
+    guid[5] = (b >> 8) as u8;
+    guid[6] = c as u8;
+    guid[7] = (c >> 8) as u8;
+    let mut j: u64 = 0;
+    while j < 8 {
+        let shift = 56 - 8 * j;
+        guid[(8 + j) as usize] = (d >> shift) as u8;
+        j += 1;
+    }
+    guid
 }

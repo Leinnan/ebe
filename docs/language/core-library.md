@@ -23,21 +23,23 @@
 | `Option<T>` | `is_some`, `is_none`, `unwrap`, `expect`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `ok_or`, `ok_or_else`, `take`, `as_ref`, `as_mut`, `get_or_insert_with`, `map`, `map_or`, `map_or_else`, `and_then`, `or`, `or_else`, `xor`, `filter`, `zip`, `is_some_and`, `is_none_or`. |
 | `Result<T, E>` | `is_ok`, `is_err`, `unwrap`, `expect`, `unwrap_err`, `expect_err`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `ok`, `err`, `as_ref`, `map`, `map_err`, `map_or`, `map_or_else`, `and`, `and_then`, `or`, `or_else`, `is_ok_and`, `is_err_and`. |
 | `core::io` | `stdin`, `stdout`, `stderr` (`Stdin`, `Stdout`, `Stderr`), `read_line`; the traits `Read`, `Write`, `BufRead`, `Seek` (`seek`, `rewind`, `stream_position`, with `SeekFrom`), `AsFd`; `BufReader`, `BufWriter`, `Cursor`, `copy`; `io::Error` (`kind`, `code`, `detail`, `new`, `from_code`, `last`, `is`) and `ErrorKind`; `Poller` (`new`, `add`, `modify`, `delete`, `add_fd`, `modify_fd`, `delete_fd`, `wait`, `waker`), `Interest`, `Event`, `Waker` (`wake`, `clone`). See *Text, bytes, and I/O* and *Many connections on one thread*. |
-| `core::net` | `Ipv4Addr`, `Ipv6Addr`, `IpAddr`, `SocketAddr` (`parse`, `{}`), `resolve`; `TcpListener` (`bind`, `bind_addr`, `local_addr`, `port`, `accept`, `incoming`, `set_nonblocking`, `try_clone`), `TcpStream` (`connect`, `connect_timeout`, `connect_addr`, `connect_addr_timeout`, `shutdown`, `set_read_timeout`, `set_write_timeout`, `set_timeout`, `set_nodelay`, `set_keepalive`, `set_ttl`, `set_nonblocking`, `peek`, `try_clone`, `take_error`, `peer_addr`, `local_addr`, and `Read`/`Write`), `UdpSocket` (`bind`, `bind_addr`, `send_to`, `send_to_host`, `recv_from`, `connect`, `send`, `recv`, timeouts, `set_broadcast`, `set_ttl`, multicast), `UnixListener`, `UnixStream` (`connect`, `pair`), `Shutdown`: see *Networking*. |
+| `core::net` | `Ipv4Addr`, `Ipv6Addr`, `IpAddr`, `SocketAddr` (`parse`, `{}`), `resolve`; `TcpListener` (`bind`, `bind_addr`, `local_addr`, `port`, `accept`, `incoming`, `set_nonblocking`, `try_clone`), `TcpStream` (`connect`, `connect_timeout`, `connect_addr`, `connect_addr_timeout`, `shutdown`, `set_read_timeout`, `set_write_timeout`, `set_timeout`, `set_nodelay`, `set_keepalive`, `set_ttl`, `set_nonblocking`, `peek`, `try_clone`, `take_error`, `peer_addr`, `local_addr`, and `Read`/`Write`), `UdpSocket` (`bind`, `bind_addr`, `send_to`, `send_to_host`, `recv_from`, `connect`, `send`, `recv`, timeouts, `set_broadcast`, `set_ttl`, multicast), `UnixListener`, `UnixStream` (`connect`, `pair`), `Shutdown`; `interfaces()` and `Interface` (`prefix_len`): see *Networking*. |
 | `core::url` | `Url` (`parse`, `join`, `scheme`, `username`, `password`, `host`, `port`, `port_or_default`, `path`, `query`, `fragment`, `query_pairs`, `query_value`, `add_query_pair`, `set_query`, `set_path`, `set_fragment`, `request_target`, `host_header`, `{}`), `ParseError`, `default_port`: see *URLs and HTTP*. |
 | `core::app` | `name`, `id`, `version`, `icon_png`: what `[metadata]` in `ebe.toml` says about the running program; `resource_dir`: where its resources are, bundled or not (see [*Packages, Dependencies & Native C*](../packages-and-native.md)). |
 | `core::encoding` | `base64_encode`, `base64_decode`, `base64url_encode`, `hex_encode`, `hex_decode`, `percent_encode`, `percent_encode_except`, `percent_decode`, `form_encode`, `form_decode`, `is_unreserved`. |
 | `core::http` | `get`, `Client` (`new`, `get`, `send`, `open`, `timeout`, `connect_timeout`, `max_redirects`, `limits`, `user_agent`, `connector`), `Request`, `Response`, `Streaming`, `Method`, `Headers`, `Server` (`bind`, `serve`, `port`, `limits`, `timeout`), `serve_connection`, `Limits`, the traits `Stream` and `Connector`, `TcpConnector`, `Connection`, `connect_tcp`, the parsers and `BodyReader`, `format_date`, `reason_phrase`, `http::Error`: see *URLs and HTTP*. |
 | `core::http::ws` | `connect`, `connect_with`, `accept`, `accept_head`, `handshake`, `accept_key`, `is_upgrade`, `WebSocket` (`send`, `send_text`, `send_binary`, `ping`, `recv`, `close`, `is_closed`, `set_max_message`), `Message`, close codes: see *WebSocket*. |
 | `core::digest` | `sha1`, `sha256`, `Sha1`, `Sha256`, `hmac_sha256`, `equal_in_constant_time`. |
+| `core::compress` | `inflate` (raw DEFLATE), `inflate_prefix`, `zlib_decompress`, `gzip_decompress` (checked with their checksums); `deflate(data, level)`, `zlib_compress`, `gzip_compress`, `DEFAULT_LEVEL` (levels 0 to 9 as zlib's, about zlib's sizes); `crc32`, `Crc32`, `adler32`, `compress::Error`. |
+| `core::zip` | `Archive::open(path)`, `Archive::new(bytes)`, `entries`, `len`, `find`, `read(index)`, `read_file(name)`, `read_text(name)`; `Entry` (`name`, `method`, `size`, `compressed_size`, `crc32`, `is_dir`), `Method`, `zip::Error`; `Writer` (`new`, `set_level`, `add(name, bytes, method)`, `add_dir`, `finish`), `xor(bytes, key)`. Stored and DEFLATE entries, CRC-checked; written archives are the same bytes for the same entries; no zip64 or encryption. |
 | `core::fs` | `read`, `read_to_string`, `write`, `write_str`, `append`, `write_atomic`; `File` (`open`, `create`, `create_new`, `append`, `options`, `from_fd`, `path`, `metadata`, `set_len`, `sync_all`, `set_permissions`, `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, `try_clone`, `close`, `into_raw`, `into_fd`; `Read`, `Write`, `Seek`), `OpenOptions` (`read`, `write`, `append`, `truncate`, `create`, `create_new`, `mode`, `open`); `metadata`, `symlink_metadata`, `Metadata` (`file_type`, `is_file`, `is_dir`, `is_symlink`, `len`, `permissions`, `modified`, `accessed`, `changed`, `created`, `uid`, `gid`, `links`, `inode`, `device`, `blocks`), `FileType`, `Permissions` (`from_mode`, `mode`, `set_mode`, `readonly`, `set_readonly`, `{}` as `rw-r--r--`); `exists`, `try_exists`, `is_file`, `is_dir`, `set_permissions`, `set_times`, `set_modified`, `remove_file`, `rename`, `copy`, `hard_link`, `symlink`, `read_link`, `canonicalize`; `create_dir`, `create_dir_all`, `remove_dir`, `remove_dir_all`, `read_dir` (`ReadDir`, `DirEntry`: `path`, `into_path`, `file_name`, `file_type`, `metadata`), `list_dir`; `walk` (`Walk`: `max_depth`, `min_depth`, `follow_links`, `skip_hidden`, `sorted`, `prune`; `WalkEntry`: `path`, `into_path`, `file_name`, `depth`, `file_type`, `is_symlink`, `metadata`); `TempDir` (`new`, `new_in`, `path`, `join`, `keep`, `close`), `TempFile` (`new`, `new_in`, `with_prefix`, `path`, `file`, `persist`, `keep`). See *Files and directories*. |
 | `core::path` | `Path` (`new`, `as_str`, `is_absolute`, `is_relative`, `is_empty`, `components`, `file_name`, `file_stem`, `extension`, `parent`, `ancestors`, `join`, `with_extension`, `with_file_name`, `starts_with`, `ends_with`, `strip_prefix`, `normalize`, `to_path_buf`), `PathBuf` (`new`, `from`, `from_string`, `push`, `pop`, `set_file_name`, `set_extension`, `as_path`, `into_string`, and the methods of `Path`), `Component`, `AsPath`: see *Paths*. |
-| `core::env` | `var`, `has_var`, `vars`, `set_var` and `remove_var` (unchecked), `current_dir`, `set_current_dir`, `temp_dir`, `home_dir`, `config_dir`, `cache_dir`, `data_dir`, `current_exe`, `hostname`, `username`, `OS`, `ARCH`: see *The environment*. Arguments are a parameter of `main`. |
+| `core::env` | `var`, `has_var`, `vars`, `set_var` and `remove_var` (unchecked), `current_dir`, `set_current_dir`, `temp_dir`, `home_dir`, `cache_dir`, `config_dir`, `config_local_dir`, `data_dir`, `data_local_dir`, `executable_dir`, `preference_dir`, `runtime_dir`, `state_dir`, `audio_dir`, `desktop_dir`, `document_dir`, `download_dir`, `font_dir`, `picture_dir`, `public_dir`, `template_dir`, `video_dir`, `ProjectDirs` (`from`, `from_path`, `project_path`, `cache_dir`, `config_dir`, `config_local_dir`, `data_dir`, `data_local_dir`, `preference_dir`, `runtime_dir`, `state_dir`), `current_exe`, `hostname`, `username`, `locale`, `OS`, `ARCH`: see *The environment*. Arguments are a parameter of `main`. |
 | `core::time` | `unix_seconds`, `unix_millis`, `unix_nanos`, `sleep(duration)`; `Duration` (`from_secs`, `from_millis`, `from_micros`, `from_nanos`, `from_secs_f64`, `zero`, `max`, `as_secs`, `as_millis`, `as_micros`, `as_nanos`, `as_secs_f64`, `subsec_nanos`, `is_zero`, `times`, `divided`, `+`, `-`, comparison, `{}` as `1.5s`); `Instant` (`now`, `elapsed`, `since`, `remaining`, `Instant + Duration`, `Instant - Instant`); `SystemTime` (`now`, `unix_epoch`, `from_unix`, `unix_seconds`, `subsec_nanos`, `duration_since`, `elapsed`, `to_utc`, `to_local`, `+` and `-` with a `Duration`, comparison, `{}` as RFC 3339 in UTC); `Date` (`new`, `from_days`, `parse`, `year`, `month`, `day`, `ordinal`, `weekday`, `days_since_epoch`, `add_days`, `days_until`, `at`), `DateTime` (`date`, `hour`, `minute`, `second`, `nanos`, `offset`; `from_system_time`, `to_system_time`, `to_offset`, `to_utc`, `to_local`, `weekday`, `parse_rfc3339`, `format`, `+`/`-` with a `Duration`), `Month`, `Weekday`, `now_utc`, `now_local`, `today`, `local_offset`, `is_leap_year`, `days_in_month`: see *Dates and times*. Every time limit in `core` is a `Duration`; arithmetic stops at zero. |
-| `core::thread` | `spawn`, `spawn_with`, `Builder` (`new`, `name`, `stack_size`, `spawn` giving a `Result`), `JoinHandle` (`join`, `detach`, `is_finished`), `yield_now`, `current_id`, `current_name`, `available_parallelism`; `Pool` (`new`, `for_all_processors`, `run`, `run_with`, `submit`, `threads`), `Task` (`wait`, `is_done`); `par_map`, `par_for_each`, `par_chunks_mut`: see [*Threads*](threads.md). |
+| `core::thread` | `spawn`, `spawn_with`, `Builder` (`new`, `name`, `stack_size`, `spawn` giving a `Result`), `JoinHandle` (`join`, `detach`, `is_finished`), `yield_now`, `current_id`, `current_name`, `available_parallelism`; `Pool` (`new`, `for_all_processors`, `run`, `run_with`, `submit`, `threads`, `for_each`, `chunks_mut`), `Task` (`wait`, `is_done`); `par_map`, `par_for_each`, `par_chunks_mut`: see [*Threads*](threads.md). |
 | `core::sync` | `Atomic<T>`: `new`, `load`, `store`, `swap`, `compare_exchange`, `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, `fetch_xor`, `into_inner`. `Arc<T>`: `new`, `clone`, `share`, `strong_count`, `ptr_eq`, `as_ref`. `Mutex<T>`: `new`, `lock`, `try_lock`, `with`, `into_inner`. `RwLock<T>`: `new`, `read`, `write`, `into_inner`. `Condvar`: `new`, `wait`, `wait_timeout`, `notify_one`, `notify_all`. `Once`: `new`, `call`, `is_done`. `channel::<T>()`, `bounded::<T>(n)`, `Sender<T>`: `send`, `clone`; `Receiver<T>`: `recv`, `try_recv`, `recv_timeout`, `is_closed`, and `for`. See [*Threads*](threads.md). |
 | `Cell<T>` | `core::Cell`: `new`, `get`, `set`, `replace`, `into_inner`; a value changed through `&`, on one thread. |
-| `core::rand` | `Rng`: `new(seed)`, `from_time`, `from_entropy`, `next_u64`, `below`, `range`, `range_inclusive`, `index`, `float`, `range_f32`, `range_f64`, `next_bool`, `chance(p)`, `shuffle(view)`, `choose(view)`, `weighted_index(weights)`; `fill_entropy(buffer)` and `entropy_u64()`, bytes from the operating system that are fit for keys, as a `Result` (`from_entropy` panics without them). |
+| `core::rand` | `Rng`: `new(seed)`, `from_time`, `from_entropy`, `next_u64`, `below`, `range`, `range_inclusive`, `index`, `float`, `range_f32`, `range_f64`, `next_bool`, `chance(p)`, `shuffle(view)`, `choose(view)`, `weighted_index(weights)`; `fill_entropy(buffer)` and `entropy_u64()`, bytes from the operating system that are fit for keys, as a `Result` (`from_entropy` panics without them). `ChaCha`, the numbers of Rust's `rand` 0.9 bit for bit: `std_rng(seed)` (`StdRng::seed_from_u64`), `chacha8`, `chacha20`, `seed_from_u64(seed, rounds)`, `from_seed(bytes, rounds)`, `next_u32`, `next_u64`, `fill_bytes`, and `rand`'s sampling: `range_i32`, `range_u32`, `range_i64`, `range_u64`, `range_usize` (each also `_inclusive`), `range_f32`, `range_f64`, `random_f32`, `random_f64`, `random_bool(p)`, `random_ratio(n, d)`, `index(len)`, `choose(view)`, `shuffle(view)`. |
 | `core::cli` | `Command` (`new`, `about`, `version`, `after_help`, `arg`, `subcommand`, `subcommand_required`, `name`, `parse`, `parse_or_exit`, `usage`, `help`), `Arg` (`flag`, `count`, `option`, `positional`; `short`, `long`, `help`, `value_name`, `required`, `many`, `default`, `env`, `choices`, `hide`), `Matches` (`flag`, `count`, `value`, `values`, `is_given`, `int`, `uint`, `float`, `subcommand`), `Error` (`kind`, `message`, `new`, `exit_code`, `exit`), `ErrorKind`, `USAGE`; `parse::<T>`, `parse_or_exit::<T>`, `command_of::<T>` for a `#[reflect]` struct: see *Command-line arguments*. |
 | `core::term` | `is_terminal`, `stdin_is_terminal`, `stdout_is_terminal`, `stderr_is_terminal`, `size`, `size_of_fd`, `width`, `Size`; `Style` (`new`, `fg`, `bg`, `bold`, `dim`, `italic`, `underline`, `reverse`, `paint`, `paint_for`, `prefix`), `Color` (16 named, `Ansi256`, `Rgb`; `paint`), `Painted`, `Stream`, `colors_enabled`; `RESET`, `CLEAR_SCREEN`, `CLEAR_LINE`, `CLEAR_BELOW`, `HIDE_CURSOR`, `SHOW_CURSOR`, `ENTER_ALT_SCREEN`, `LEAVE_ALT_SCREEN`, `LINE_START`, `move_to`, `move_up`; `display_width`, `char_width`, `wrap`, `pad`; `RawMode` (`enable`, `enable_fd`, `disable`), `Keys` (`new`, `from_fd`, `next`, `next_timeout`), `Key`, `decode_key`; `prompt`, `confirm`, `read_password`; `Pty` (`open`, `name`, `open_terminal`, `set_size`; `Read`, `Write`): see *Terminals*. |
 | `core::signal` | `Signal` (`number`, `from_number`, `name`), `Signals` (`new`, `wait`, `try_next`, `wait_timeout`; `AsFd`), `on_interrupt`, `ignore`, `reset`, `raise`: see *Signals*. |
@@ -45,20 +47,28 @@
 | `core::shell` | `split(line)`, `quote(arg)`, `join(args)`: see *Patterns and shell words*. |
 | `core::process` | `Command` (`new`, `from_line`, `arg`, `args`, `args_owned`, `push_arg`, `env`, `env_remove`, `env_clear`, `dir`, `stdin`, `stdout`, `stderr`, `process_group`, `timeout`, `spawn`, `status`, `output`, `run`, `read`), `Stdio` (`Inherit`, `Pipe`, `Null`, `File`, `Fd`, `from_child`), `Child` (`id`, `stdin`, `stdout`, `stderr`, `wait`, `try_wait`, `wait_timeout`, `kill`, `signal`, `wait_with_output`), `ChildStdin`, `ChildStdout`, `ChildStderr`, `ExitStatus` (`success`, `code`, `signal`, `check`), `Output` (`status`, `stdout`, `stderr`, `stdout_text`, `stderr_text`), `Pipeline` (`new`, `then`, `status`, `output`, `run`), `pipe()`, `id()`, `parent_id()`, `kill(pid, signal)`; `ExitCode` (`new`, `success`, `failure`, `code`, `is_success`), `exit(code)`, `abort()`: see *Running programs*. |
 | `core::os` | `errno`, `set_errno`, the error codes (`ENOENT`, `EAGAIN`, `ECONNREFUSED`, …), `cstring(text)`, `c_bytes(ptr)` (unchecked), `Fd` (`from_raw`, `raw`, `into_raw`, `try_clone`, `read`, `write`, `write_all`, `close`): for code that calls the system itself. |
+| `core::simd` | `F32x4`, `I32x4`, `U32x4`: four lanes worked on with one vector instruction (NEON, SSE, simd128): `new`, `splat`, `ZERO`, `ONE`, `from_array`, `to_array`, `lane`, `with_lane`, `+`, `-`, `*`, `/` and `-x` lane by lane (and by an `f32`), `min`, `max`, `clamp`, `abs`, `cmp_eq`, `cmp_ne`, `cmp_lt`, `cmp_le`, `cmp_gt`, `cmp_ge`, `select`, `reduce_sum`, `reduce_min`, `reduce_max`; for `F32x4` also `sqrt`, `recip`, `floor`, `ceil`, `trunc`, `round_even`, `fract`, `mul_add`, `lerp`, `dot`, `permute`, `is_nan`, `from_slice`, `write_to`, `to_i32x4` and `to_u32x4` (saturating), `to_bits`, `from_bits`; for the integer ones `and`, `or`, `xor`, `not` and conversions. `Mask32x4`, what comparisons give: `new`, `test`, `all`, `any`, `none`, `bitmask`, `and`, `or`, `xor`, `not`, `ALL`, `NONE`. The lanes are the fields `x`, `y`, `z`, `w`; a value is 16 bytes aligned to 16, and integer lanes wrap. |
 | `core::math` | `sqrt`, `pow`, `exp`, `ln`, `log10`, `sin`, `cos`, `tan`, `atan2`, `floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `clamp`, `PI`. |
-| numbers | Methods of `f32` and `f64`: `sqrt`, `cbrt`, `powf`, `powi`, `exp`, `ln`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sin_cos`, `hypot`, `floor`, `ceil`, `round`, `trunc`, `fract`, `abs`, `signum`, `min`, `max`, `clamp`, `lerp`, `rem_euclid`, `to_radians`, `to_degrees`, `is_nan`, `is_finite`, `is_infinite`; the `f32` ones compute in `f32`. Constants of both: `MIN`, `MAX`, `EPSILON`, `MIN_POSITIVE`, `INFINITY`, `NEG_INFINITY`, `NAN`, `PI`, `TAU`, `E`, `FRAC_PI_2`, `FRAC_PI_3`, `FRAC_PI_4`, `SQRT_2`, `LN_2`, `LN_10` (`f32::PI`). Methods of the integer types: `min`, `max`, `clamp`, `pow`, and for the signed ones `abs`, `signum`, `rem_euclid`, `div_euclid`. Arithmetic that says when it overflows: `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_neg`, `checked_pow` (`None` when it does not fit), `overflowing_add`, `overflowing_sub`, `overflowing_mul` (the wrapped result and whether it wrapped), `saturating_add`, `saturating_sub`, `saturating_mul` (stopping at `MIN` or `MAX`), and `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg` for code that means to wrap. Bits: `leading_zeros`, `trailing_zeros`, `count_ones`, `count_zeros`, `leading_ones`, `trailing_ones`, `rotate_left`, `rotate_right`, `swap_bytes`; byte order: `to_be`, `to_le`, `from_be`, `from_le`; bytes: `to_le_bytes`, `to_be_bytes`, `to_ne_bytes`, `from_le_bytes`, `from_be_bytes`, `from_ne_bytes` (arrays of `u8`, for every type but `isize` and `usize`). For the unsigned ones also `is_power_of_two`, `next_power_of_two` and `widening_mul` (the whole product as low and high halves). |
+| numbers | Methods of `f32` and `f64`: `sqrt`, `cbrt`, `powf`, `powi`, `exp`, `ln`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sin_cos`, `hypot`, `floor`, `ceil`, `round`, `trunc`, `fract`, `abs`, `signum`, `min`, `max`, `clamp`, `lerp`, `rem_euclid`, `to_radians`, `to_degrees`, `is_nan`, `is_finite`, `is_infinite`, `to_bits`, `from_bits`; the `f32` ones compute in `f32`. Constants of both: `MIN`, `MAX`, `EPSILON`, `MIN_POSITIVE`, `INFINITY`, `NEG_INFINITY`, `NAN`, `PI`, `TAU`, `E`, `FRAC_PI_2`, `FRAC_PI_3`, `FRAC_PI_4`, `SQRT_2`, `LN_2`, `LN_10` (`f32::PI`). Methods of the integer types: `min`, `max`, `clamp`, `pow`, and for the signed ones `abs`, `signum`, `rem_euclid`, `div_euclid`. Arithmetic that says when it overflows: `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_neg`, `checked_pow` (`None` when it does not fit), `overflowing_add`, `overflowing_sub`, `overflowing_mul` (the wrapped result and whether it wrapped), `saturating_add`, `saturating_sub`, `saturating_mul` (stopping at `MIN` or `MAX`), and `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg` for code that means to wrap. Bits: `leading_zeros`, `trailing_zeros`, `count_ones`, `count_zeros`, `leading_ones`, `trailing_ones`, `rotate_left`, `rotate_right`, `swap_bytes`; byte order: `to_be`, `to_le`, `from_be`, `from_le`; bytes: `to_le_bytes`, `to_be_bytes`, `to_ne_bytes`, `from_le_bytes`, `from_be_bytes`, `from_ne_bytes` (arrays of `u8`, for every type but `isize` and `usize`). For the unsigned ones also `is_power_of_two`, `next_power_of_two` and `widening_mul` (the whole product as low and high halves). |
 | `core::reflect` | `TypeInfo`, `Ref`, `Mut`, `Value`, `Builder`: see [*Reflection*](reflection.md). |
+| `core::math3d` | 3D math in `f32` with glam's names, right-handed, Y up, column-major: `Vec2`, `Vec3` (12 bytes, as raylib's `Vector3` and Box3D's `Vec3`), `Vec4`, `Vec3A` (a `Vec3` in four SIMD lanes), `IVec2`, `IVec3`, `UVec2`, `DVec2`, `DVec3`; `Quat`; `Mat3`, `Mat3A`, `Mat4`, `Affine3A`; `EulerRot`; Bevy's `Transform` (translation, rotation, scale, forward is -Z); `Plane`, `Ray3`, `Aabb3`, `Frustum`. Vectors have `ZERO`, `ONE`, `X`, `NEG_Z` and the like, operators with each other and with `f32` on either side, `dot`, `cross`, `length`, `normalize`, `normalize_or_zero`, `try_normalize`, `lerp`, `distance`, `project_onto`, `reject_from`, `clamp_length`, `angle_between`, swizzles such as `xz`, `abs_diff_eq`. Quaternions have `from_axis_angle`, `from_rotation_x`/`y`/`z`, `from_euler`/`to_euler`, `from_rotation_arc`, `from_mat3`, `look_to_rh`, `slerp`, `inverse`, `* Vec3`; matrices `from_scale_rotation_translation`, `look_at_rh`, `perspective_rh`, `perspective_rh_gl`, `orthographic_rh_gl`, `inverse`, `determinant`, `transform_point3`, `to_scale_rotation_translation`. `Vec4`, `Vec3A`, `Quat`, `Mat4`, `Mat3A` and `Affine3A` work on `core::simd` lanes. raylib and Box3D convert their types with `from_math3d` and `to_math3d`. |
 | `core::json` | `to_string(&value)`, `from_str::<T>(text)`, `write(ref, &mut out)`, `read(text, info)`, `read_into(text, mut_ref)`, `json::Error`: see [*JSON*](reflection.md#json). |
+| `core::ron` | `to_string(&value)`, `to_string_pretty(&value)`, `from_str::<T>(text)`, `write(ref, &mut out)`, `write_pretty`, `read(text, info)`, `read_into(text, mut_ref)`, `ron::Error` (with the `line` and `column`): RON as Rust's `ron` crate writes it, with `#[ron(rename)]`, `#[ron(skip)]` and `#[default]`; see [*RON*](reflection.md#ron). |
+| `core::toml` | `parse(text)`, `write_table(&table, &style)`, `Table`, `Value`, `Style`, `to_string(&value)`, `to_string_styled`, `from_str::<T>(text)`, `to_value`, `from_value`, `write(ref, &style, &mut out)`, `read(text, info)`, `read_into(text, mut_ref)`, `toml::Error` (with the `line` and `column`): TOML 1.1 as Rust's `toml` crate reads and writes it, with `#[toml(rename, rename_all, skip, skip_empty, flatten, deny_unknown_fields, transparent, tag, untagged)]` and `#[default]`; see [*TOML*](reflection.md#toml). |
+| `core::csv` | `Reader` (`new`, `with_options`, `headers`, an iterator of records), `records(text)`, `records_with(text, options)`, `Record`, `Options`, `Trim`, `Writer` (`write_record`, `write_field`, `end_record`, `finish`), `QuoteStyle`, `from_str::<T>(text)`, `from_str_with`, `to_string(rows)`, `write_rows`, `write_row`, `csv::Error` (with the `line`): CSV as Rust's `csv` crate reads and writes it, records into `#[reflect]` structs by column name with `#[csv(rename, rename_all, skip, transparent)]` and `#[default]`; see [*CSV*](reflection.md#csv). |
+| `core::msgpack` | `to_vec(&value)`, `to_vec_named`, `write(ref, named, &mut out)`, `from_slice::<T>(bytes)`, `read(bytes, info)`, `read_from(&mut reader, info)`, `Value` (`parse(bytes)`, `get`, `at`, `as_*`, `write`, `to_bytes`), `Reader` (`head`, `skip`, `value`), `Head`, `write_nil`/`bool`/`int`/`uint`/`f32`/`f64`/`str`/`bin`/`array_len`/`map_len`/`ext`, `msgpack::Error`: MessagePack as Rust's `rmp-serde` writes `serde` types, structs as arrays (or maps), fields at the end defaulted when missing, with `#[msgpack(rename, rename_all, skip, skip_empty, transparent)]`; see [*MessagePack*](reflection.md#messagepack). |
 | `core::dylib` | `Library` (`open(path)`, `this_program()`, `symbol(name)`): shared libraries loaded while the program runs, and the addresses of the names in them (`dlopen`/`dlsym`, `LoadLibraryA`/`GetProcAddress`). A library stays loaded until the program ends; an Ebe library is made with `[lib]` and `#[export]`. |
 | `core::hot` | `keep(name, &mut value)`, `restore(name, &mut value)`, `active()`: values that live through the restarts of `ebe watch`; see [*Watching*](../getting-started.md#watching). |
 | ordering | `core::min`, `core::max`, `core::clamp` for any type. |
-| memory | `core::swap`, `core::replace`; `core::alloc`, `core::grow`, `core::dealloc` (unchecked); `core::SendPtr<T>`, a raw pointer that crosses between threads on your word. |
+| memory | `core::swap`, `core::replace`; `core::alloc`, `core::grow`, `core::dealloc` (unchecked); `core::SendPtr<T>`, a raw pointer that crosses between threads on your word; `core::trim_heap()`, which gives memory freed in bulk back to the system. |
 
 `Vec::sort` puts the elements in ascending order and keeps equal ones in their order.
 `sort_by(compare)` takes a closure `|&T, &T| -> Ordering` that says which of its arguments
 comes first, as `cmp` does: `items.sort_by(|a, b| a.price.cmp(&b.price))`, and
 `.then(..)` and `.reverse()` combine and turn such orders around. `Ordering` is `Less`,
 `Equal` or `Greater`, with `is_lt`, `is_le`, `is_gt`, `is_ge`, `is_eq`, `is_ne`.
+`sort_unstable`, `sort_unstable_by` and `sort_unstable_by_key` sort in place without
+allocating, and may change the order of equal elements.
 
 The sources are in `core/` and are readable Ebe; go-to-definition in an editor opens them.
 
@@ -254,11 +264,11 @@ fn main() {
 `core::env` is what a program finds around it when it starts:
 
 ```ebe
-use core::{env, fs, io};
+use core::{app, env, fs, io};
 
 fn main() -> Result<(), io::Error> {
     let editor = env::var("EDITOR").unwrap_or(String::from("vi"));
-    let settings = env::config_dir().unwrap().join("myapp/settings.json");
+    let settings = app::project_dirs().unwrap().config_dir().join("settings.json");
     if fs::exists(settings.as_path()) { println("using {}", settings); }
     println("{} on {} {} as {}", env::current_exe()?, env::OS, env::ARCH, env::username().unwrap());
     Ok(())
@@ -273,12 +283,39 @@ fn main() -> Result<(), io::Error> {
   variables of its own through `process::Command`.
 * `current_dir()` and `set_current_dir(path)`: where relative paths start, for every
   thread at once.
-* `home_dir()`, `temp_dir()`, and where programs keep things: `config_dir()`,
-  `cache_dir()` and `data_dir()`. These are `~/Library/Application Support` and
-  `~/Library/Caches` on macOS, and the XDG directories (`~/.config`, `~/.cache`,
-  `~/.local/share`) on Linux.
+* `home_dir()`, `temp_dir()`, and the places the system's conventions name, after the Rust
+  crate `directories`. Each is an `Option<PathBuf>`, `None` where the system has no such
+  place:
+
+  | function | macOS | Linux | Windows |
+  |---|---|---|---|
+  | `cache_dir` | `~/Library/Caches` | `$XDG_CACHE_HOME` or `~/.cache` | local app data |
+  | `config_dir` | `~/Library/Application Support` | `$XDG_CONFIG_HOME` or `~/.config` | roaming app data |
+  | `config_local_dir` | as `config_dir` | as `config_dir` | local app data |
+  | `data_dir` | `~/Library/Application Support` | `$XDG_DATA_HOME` or `~/.local/share` | roaming app data |
+  | `data_local_dir` | as `data_dir` | as `data_dir` | local app data |
+  | `executable_dir` | – | `$XDG_BIN_HOME` or `~/.local/bin` | – |
+  | `preference_dir` | `~/Library/Preferences` | as `config_dir` | roaming app data |
+  | `runtime_dir` | – | `$XDG_RUNTIME_DIR` | – |
+  | `state_dir` | – | `$XDG_STATE_HOME` or `~/.local/state` | – |
+  | `audio_dir`, `desktop_dir`, `document_dir`, `download_dir`, `picture_dir`, `public_dir`, `video_dir` | `~/Music`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Public`, `~/Movies` | from `user-dirs.dirs` in the config directory | the known folders |
+  | `template_dir` | – | from `user-dirs.dirs` | Templates |
+  | `font_dir` | `~/Library/Fonts` | `fonts` in `data_dir` | – |
+
+  An XDG variable counts only when it holds an absolute path. On Windows the paths come
+  from `SHGetKnownFolderPath`, so folders the user moved are found. In the browser the
+  answers are Linux's, inside Emscripten's file system.
+* `ProjectDirs` is one program's own place in each of these: `ProjectDirs::from("com",
+  "Foo Corp", "Bar App")` is `com.Foo-Corp.Bar-App` on macOS, `barapp` on Linux and
+  `Foo Corp\Bar App` (with `cache`, `config` and `data` inside) on Windows;
+  `ProjectDirs::from_path` takes the name as it is. `core::app::project_dirs()` names it
+  from `[metadata]`. Nothing is made on disk.
 * `current_exe()`, `hostname()`, `username()`, and the constants `OS` (`"macos"` or
   `"linux"`) and `ARCH` (`"aarch64"` or `"x86_64"`).
+* `locale()` is the language the user chose for the system, as a tag such as `pl-PL`, for
+  picking a translation: the first preferred language on macOS, the user's locale on
+  Windows, `navigator.language` in the browser, and on Linux `LC_ALL`, `LC_MESSAGES` or
+  `LANG` without the encoding (`None` for `C`).
 
 ## Running programs
 
@@ -685,6 +722,11 @@ fn main() -> Result<(), io::Error> {
   port)` takes a name. After `connect(address)`, `send` and `recv` need no address.
   `set_broadcast`, `join_multicast_v4`, `join_multicast_v6` and their `leave_` partners, and
   the timeouts of a stream.
+* **Interfaces.** `interfaces()` lists the addresses of this machine's network
+  interfaces: each `Interface` has a `name`, `index`, `ip`, `netmask` (and `prefix_len()`),
+  an IPv4 `broadcast` address where the interface has one, and whether it is `up` or
+  `loopback`. A game finds the local networks to announce itself on this way. In the
+  browser the list is empty.
 * **Unix sockets** connect programs on this machine through a path: `UnixListener::bind(path)`
   and `accept()`, `UnixStream::connect(path)`, and `UnixStream::pair()` for two connected
   ends. The path stays when the listener is gone.
@@ -842,7 +884,7 @@ fn main() {
   `parse_response_head`, `BodyReader`, `write_response` and `write_chunk` are the parts it
   is made of.
 
-`examples/fetch` is a small command-line client in the manner of curl.
+`vendor/tls/examples/fetch` is a small command-line client in the manner of curl.
 
 ### WebSocket
 
@@ -893,11 +935,11 @@ fn main() -> Result<(), http::Error> {
 `vendor/tls` encrypts connections with OpenSSL 3, which it finds with `pkg-config`: install
 it with `brew install openssl@3` on macOS (Homebrew's place is searched without any setup),
 `dnf install openssl-devel` on Fedora, or `apt install libssl-dev` on Debian and Ubuntu. A
-project depends on it by path, as on any vendored package:
+project depends on it as on any vendor package:
 
 ```toml
 [dependencies]
-tls = { path = "../../vendor/tls" }
+tls = { vendor = true }
 ```
 
 ```ebe

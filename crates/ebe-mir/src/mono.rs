@@ -49,6 +49,8 @@ pub struct AppInfo {
     pub name: String,
     pub id: String,
     pub version: String,
+    /// Who makes the program; empty when not said.
+    pub organization: String,
     /// The hash and length of the PNG of the icon, which the code generator is handed.
     pub icon: Option<([u8; 32], u64)>,
 }
@@ -72,6 +74,12 @@ fn const_value(value: &ebe_sema::consteval::ConstVal) -> ConstValue {
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
+
+/// What `type_id::<T>()` (when `id`) or `type_name::<T>()` is for a known type: the hash of
+/// its key ([Env::type_key]), which is also its `TypeInfo.id`, or its path.
+pub fn type_const(id: bool, ty: &Ty, env: &Env) -> Const {
+    if id { Const::Int(fnv(&env.type_key(ty)) as i128, Ty::U64) } else { Const::Str(env.display_path(ty)) }
+}
 
 pub fn fnv(text: &str) -> u64 {
     let mut hash: u64 = FNV_OFFSET;
@@ -358,6 +366,8 @@ pub fn needs_drop(ty: &Ty, env: &Env) -> bool {
 struct Subst<'a> {
     targs: &'a [Ty],
     env: Option<&'a Env>,
+    /// For questions about a type once it is known, as `needs_drop::<T>()`.
+    types: &'a Env,
 }
 
 impl Subst<'_> {
@@ -378,7 +388,28 @@ impl Subst<'_> {
             | Const::SizeOf(ty)
             | Const::AlignOf(ty)
             | Const::TypeInfo(ty) => self.ty(ty),
-            Const::StaticBlock(_) | Const::ConstData(_) => {}
+            Const::NeedsDrop(ty) | Const::IsCopy(ty) => {
+                self.ty(ty);
+                if !ty.has_param() {
+                    let env = self.types;
+                    let answer = match c {
+                        Const::NeedsDrop(ty) => needs_drop(ty, env),
+                        Const::IsCopy(ty) => env.is_copy(ty),
+                        _ => false,
+                    };
+                    *c = Const::Bool(answer);
+                }
+            }
+            Const::TypeId(_) | Const::TypeName(_) => {
+                let id = matches!(c, Const::TypeId(_));
+                let (Const::TypeId(ty) | Const::TypeName(ty)) = c else { return };
+                self.ty(ty);
+                if !ty.has_param() {
+                    let answer = type_const(id, ty, self.types);
+                    *c = answer;
+                }
+            }
+            Const::StaticBlock(_) | Const::ConstData(_) | Const::Counters(_) => {}
             Const::Fn(_, ts) | Const::VariantCtor(_, ts, _) => ts.iter_mut().for_each(|t| self.ty(t)),
             Const::Vtable(concrete, dynamic) => {
                 self.ty(concrete);
@@ -405,7 +436,7 @@ impl Subst<'_> {
 pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, String> {
     let mut out = body.clone();
     out.generics.clear();
-    let s = Subst { targs, env: body.projections.then_some(env) };
+    let s = Subst { targs, env: body.projections.then_some(env), types: env };
     for local in &mut out.locals {
         s.ty(&mut local.ty);
     }
@@ -470,6 +501,10 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, String> 
                         ));
                     }
                 }
+                Rvalue::Simd { ty, args, .. } => {
+                    args.iter_mut().for_each(|a| s.operand(a));
+                    s.ty(ty);
+                }
                 Rvalue::Atomic { op, ty, ptr, args } => {
                     s.operand(ptr);
                     args.iter_mut().for_each(|a| s.operand(a));
@@ -488,7 +523,7 @@ pub fn subst_body(body: &Body, targs: &[Ty], env: &Env) -> Result<Body, String> 
                     fields.iter_mut().for_each(|f| s.operand(f));
                 }
                 Rvalue::Array(elems) => elems.iter_mut().for_each(|f| s.operand(f)),
-                Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::FrameAddress => {}
             }
         }
         match &mut block.term {
@@ -679,10 +714,12 @@ pub fn references(body: &Body, env: &Env) -> Vec<Instance> {
                     operand_refs(ptr, env, &mut out);
                     args.iter().for_each(|a| operand_refs(a, env, &mut out));
                 }
-                Rvalue::Int { args, .. } => args.iter().for_each(|a| operand_refs(a, env, &mut out)),
+                Rvalue::Int { args, .. } | Rvalue::Simd { args, .. } => {
+                    args.iter().for_each(|a| operand_refs(a, env, &mut out))
+                }
                 Rvalue::Aggregate { fields, .. } => fields.iter().for_each(|f| operand_refs(f, env, &mut out)),
                 Rvalue::Array(elems) => elems.iter().for_each(|f| operand_refs(f, env, &mut out)),
-                Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) => {}
+                Rvalue::Ref(_) | Rvalue::Discriminant(_) | Rvalue::Len(_) | Rvalue::FrameAddress => {}
             }
         }
         match &block.term {
@@ -727,12 +764,15 @@ pub struct Made {
     refs: Vec<Instance>,
     /// A fingerprint of the body, which the engine works out once.
     pub fingerprint: OnceLock<[u8; 32]>,
+    /// A fingerprint of the body without its positions in the source, which a hot build
+    /// works out once.
+    pub code_hash: OnceLock<[u8; 32]>,
 }
 
 impl Made {
     pub fn new(body: Body, env: &Env) -> Self {
         let refs = references(&body, env);
-        Made { body, refs, fingerprint: OnceLock::new() }
+        Made { body, refs, fingerprint: OnceLock::new(), code_hash: OnceLock::new() }
     }
 }
 
@@ -912,8 +952,8 @@ fn claim(owners: &mut HashMap<String, Instance>, symbol: &str, inst: &Instance) 
 pub fn collect<'b>(
     roots: &[Instance],
     whole: &[&'b Body],
-    body_of: &dyn Fn(DefId) -> Option<&'b Body>,
-    fingerprint_of: &dyn Fn(DefId) -> Option<([u8; 32], [u8; 32])>,
+    body_of: &(dyn Fn(DefId) -> Option<&'b Body> + Sync),
+    fingerprint_of: &(dyn Fn(DefId) -> Option<([u8; 32], [u8; 32])> + Sync),
     env: &Env,
     lang: &GlueLang,
     app: &AppInfo,
@@ -986,31 +1026,6 @@ pub fn collect<'b>(
     let mut new_statics: StaticByInstance = HashMap::with_capacity(old_statics.len());
     let mut generic_fps: Vec<(DefId, [u8; 32])> = Vec::new();
     let mut seen_generic: HashSet<DefId> = HashSet::new();
-    // What a checked body refers to: reused while the body's MIR fingerprint matches AND
-    // either the global interface is unchanged or the file's checked fingerprint & global
-    // impls hash are unchanged.
-    let mut refs_of = |body: &Body| -> Arc<Vec<Instance>> {
-        let fps = fingerprint_of(body.def);
-        if let Some((body_fp, file_fp)) = fps
-            && !old_refs.is_empty()
-        {
-            if let Some((_, _, refs)) = new_refs.get(&body.def) {
-                return refs.clone();
-            }
-            if let Some((old_body, old_file, refs)) = old_refs.get(&body.def)
-                && *old_body == body_fp
-                && (same_global || (same_impls && *old_file == file_fp))
-            {
-                new_refs.insert(body.def, (body_fp, file_fp, refs.clone()));
-                return refs.clone();
-            }
-        }
-        let refs = Arc::new(references(body, env));
-        if let Some((body_fp, file_fp)) = fps {
-            new_refs.insert(body.def, (body_fp, file_fp, refs.clone()));
-        }
-        refs
-    };
     let mut items: BTreeMap<String, Item> = BTreeMap::new();
     let mut statics: BTreeMap<String, Arc<MadeStatic>> = BTreeMap::new();
     // found the first time a type is described; most programs never need it
@@ -1019,19 +1034,61 @@ pub fn collect<'b>(
     let mut seen: HashSet<Instance> = HashSet::with_capacity(old_made.len() + whole.len());
     let mut work: Vec<Instance> = roots.to_vec();
     let mut live: BTreeSet<DefId> = BTreeSet::new();
-    for body in whole {
-        live.insert(body.def);
-        work.extend(refs_of(body).iter().cloned());
-    }
-    // A function compiled with its file: note that the program has it and go on from what
-    // it refers to. A declaration of a C function has no body and leads nowhere.
-    let mut reach = |def: DefId, work: &mut Vec<Instance>| {
-        if live.insert(def)
-            && let Some(body) = body_of(def)
-        {
-            work.extend(refs_of(body).iter().cloned());
+
+    // Extract references for a batch of bodies, reusing cached reference sets and running
+    // uncached scans across all cores when the batch is large enough to amortise thread sync.
+    let collect_refs_batch = |bodies: &[&Body],
+                              new_refs: &mut RefsByDef,
+                              work: &mut Vec<Instance>| {
+        let mut results: Vec<Option<Arc<Vec<Instance>>>> = vec![None; bodies.len()];
+        let mut uncached: Vec<UncachedRef<'_>> = Vec::new();
+        for (idx, body) in bodies.iter().enumerate() {
+            let fps = fingerprint_of(body.def);
+            if let Some((body_fp, file_fp)) = fps
+                && !old_refs.is_empty()
+            {
+                if let Some((_, _, refs)) = new_refs.get(&body.def) {
+                    results[idx] = Some(refs.clone());
+                    continue;
+                }
+                if let Some((old_body, old_file, refs)) = old_refs.get(&body.def)
+                    && *old_body == body_fp
+                    && (same_global || (same_impls && *old_file == file_fp))
+                {
+                    new_refs.insert(body.def, (body_fp, file_fp, refs.clone()));
+                    results[idx] = Some(refs.clone());
+                    continue;
+                }
+            }
+            uncached.push(UncachedRef { idx, body, fps });
+        }
+        if uncached.len() >= 32 {
+            let computed = par_map(&uncached, |entry| Arc::new(references(entry.body, env)));
+            for (entry, refs) in uncached.into_iter().zip(computed) {
+                if let Some((body_fp, file_fp)) = entry.fps {
+                    new_refs.insert(entry.body.def, (body_fp, file_fp, refs.clone()));
+                }
+                results[entry.idx] = Some(refs);
+            }
+        } else {
+            for entry in uncached {
+                let refs = Arc::new(references(entry.body, env));
+                if let Some((body_fp, file_fp)) = entry.fps {
+                    new_refs.insert(entry.body.def, (body_fp, file_fp, refs.clone()));
+                }
+                results[entry.idx] = Some(refs);
+            }
+        }
+        for refs in results.into_iter().flatten() {
+            work.extend(refs.iter().cloned());
         }
     };
+
+    for body in whole {
+        live.insert(body.def);
+    }
+    collect_refs_batch(whole, &mut new_refs, &mut work);
+
     // a generated function from the last collection, if it was made from the same body and
     // its recorded environment reads still match
     let mut reuse = |inst: &Instance, from: Option<[u8; 32]>| -> Option<(Dependencies, String, Arc<Made>)> {
@@ -1056,245 +1113,256 @@ pub fn collect<'b>(
             None
         }
     };
-    while let Some(inst) = work.pop() {
-        if !seen.insert(inst.clone()) {
-            continue;
+
+    // Process the reachability frontier in waves so independent generic instantiations,
+    // compiler-derived glue, reflection tables, and library body scans run in parallel across
+    // cores while merging deterministically in wave order.
+    while !work.is_empty() {
+        let wave = std::mem::take(&mut work);
+        let mut reach_bodies: Vec<&Body> = Vec::new();
+        let mut build_jobs: Vec<BuildJob<'b>> = Vec::new();
+        let mut reused_fns: Vec<ReusedFn> = Vec::new();
+        let mut reused_statics: Vec<(Instance, Option<Dependencies>, Arc<MadeStatic>)> = Vec::new();
+
+        for inst in wave {
+            if !seen.insert(inst.clone()) {
+                continue;
+            }
+            match &inst {
+                Instance::Fn(id, targs) => {
+                    let Some(sig) = env.fn_sig(*id) else {
+                        return Err("internal error: reference to an unknown function".into());
+                    };
+                    if sig.is_extern || targs.is_empty() {
+                        if live.insert(*id)
+                            && let Some(body) = body_of(*id)
+                        {
+                            reach_bodies.push(body);
+                        }
+                        continue;
+                    }
+                    let Some(generic) = body_of(*id) else {
+                        return Err(format!(
+                            "function `{}` cannot be instantiated because it has errors",
+                            sig.name
+                        ));
+                    };
+                    if targs.iter().any(|t| t.has_param() || t.has_error()) {
+                        return Err(format!(
+                            "could not determine the type arguments for a call to `{}`",
+                            sig.name
+                        ));
+                    }
+                    let from = fingerprint_of(*id).map(|(fp, _)| fp);
+                    if let Some(fp) = from
+                        && seen_generic.insert(*id)
+                    {
+                        generic_fps.push((*id, fp));
+                    }
+                    match reuse(&inst, from).filter(|_| from.is_some()) {
+                        Some((deps, symbol, made)) => reused_fns.push((inst, from, deps, symbol, made)),
+                        None => build_jobs.push(BuildJob::Fn { inst, generic, from }),
+                    }
+                }
+                Instance::Closure { def, targs, .. } => {
+                    if targs.is_empty() {
+                        if live.insert(*def)
+                            && let Some(body) = body_of(*def)
+                        {
+                            reach_bodies.push(body);
+                        }
+                        continue;
+                    }
+                    let Some(generic) = body_of(*def) else {
+                        return Err("a closure cannot be instantiated because it has errors".into());
+                    };
+                    if targs.iter().any(|t| t.has_param() || t.has_error()) {
+                        return Err("could not determine the type arguments for a closure".into());
+                    }
+                    let from = fingerprint_of(*def).map(|(fp, _)| fp);
+                    if let Some(fp) = from
+                        && seen_generic.insert(*def)
+                    {
+                        generic_fps.push((*def, fp));
+                    }
+                    match reuse(&inst, from).filter(|_| from.is_some()) {
+                        Some((deps, symbol, made)) => reused_fns.push((inst, from, deps, symbol, made)),
+                        None => build_jobs.push(BuildJob::Closure { inst, generic, from }),
+                    }
+                }
+                Instance::Glue(..) | Instance::Ctor(..) | Instance::CEntry(..) => match reuse(&inst, None) {
+                    Some((deps, symbol, made)) => reused_fns.push((inst, None, deps, symbol, made)),
+                    None => build_jobs.push(BuildJob::Synthesized(inst)),
+                },
+                Instance::Main => continue,
+                Instance::AppInfo(field) => {
+                    use ebe_sema::hir::AppField;
+                    let value = match field {
+                        AppField::Name => ConstValue::Str(app.name.clone()),
+                        AppField::Id => ConstValue::Str(app.id.clone()),
+                        AppField::Version => ConstValue::Str(app.version.clone()),
+                        AppField::Organization => ConstValue::Str(app.organization.clone()),
+                        AppField::Icon => match app.icon {
+                            Some((hash, len)) => ConstValue::Include { hash, len },
+                            None => ConstValue::Slice(Vec::new()),
+                        },
+                    };
+                    let data = Static { symbol: inst.symbol(env), ty: field.ty(), value };
+                    reused_statics.push((inst, None, Arc::new(MadeStatic::new(data, Vec::new()))));
+                }
+                Instance::Vtable(..) | Instance::ConstData(..) | Instance::Static(..) => {
+                    match reuse_static(&inst) {
+                        Some((deps, made)) => reused_statics.push((inst, Some(deps), made)),
+                        None => build_jobs.push(BuildJob::Static(inst)),
+                    }
+                }
+                Instance::TypeInfo(..) => match reuse_static(&inst) {
+                    Some((deps, made)) => reused_statics.push((inst, Some(deps), made)),
+                    None => {
+                        if reflect_lang.is_none() {
+                            reflect_lang = Some(ReflectLang::find(env)?);
+                        }
+                        build_jobs.push(BuildJob::TypeInfo(inst));
+                    }
+                },
+            }
         }
-        let body = match &inst {
-            Instance::Fn(id, targs) => {
-                let Some(sig) = env.fn_sig(*id) else {
-                    return Err("internal error: reference to an unknown function".into());
-                };
-                if sig.is_extern || targs.is_empty() {
-                    reach(*id, &mut work);
-                    continue;
-                }
-                let Some(generic) = body_of(*id) else {
-                    return Err(format!(
-                        "function `{}` cannot be instantiated because it has errors",
-                        sig.name
-                    ));
-                };
-                if targs.iter().any(|t| t.has_param() || t.has_error()) {
-                    return Err(format!(
-                        "could not determine the type arguments for a call to `{}`",
-                        sig.name
-                    ));
-                }
-                let from = fingerprint_of(*id).map(|(fp, _)| fp);
-                if let Some(fp) = from
-                    && seen_generic.insert(*id)
-                {
-                    generic_fps.push((*id, fp));
-                }
-                match reuse(&inst, from).filter(|_| from.is_some()) {
-                    Some(found) => Generated::Reused(from, found),
-                    None => {
+
+        if !reach_bodies.is_empty() {
+            collect_refs_batch(&reach_bodies, &mut new_refs, &mut work);
+        }
+
+        for (inst, from, deps, symbol, made) in reused_fns {
+            work.extend(made.refs.iter().cloned());
+            claim(&mut owners, &symbol, &inst)?;
+            new_made.insert(inst.clone(), (from, deps, symbol.clone(), made.clone()));
+            items.insert(symbol.clone(), Item { instance: inst, symbol, made });
+        }
+
+        for (inst, deps, made) in reused_statics {
+            claim(&mut owners, &made.data.symbol, &inst)?;
+            work.extend(made.refs.iter().cloned());
+            statics.insert(made.data.symbol.clone(), made.clone());
+            if let Some(deps) = deps {
+                new_statics.insert(inst, (deps, made));
+            }
+        }
+
+        if !build_jobs.is_empty() {
+            let rlang = reflect_lang.as_ref();
+            let run_job = |job: &BuildJob<'b>| -> Result<BuiltItem, String> {
+                match job {
+                    BuildJob::Fn { inst, generic, from } => {
+                        let Instance::Fn(_, targs) = inst else { unreachable!() };
                         let (built, deps) = Dependencies::record(env, || {
-                            check_instance(&inst, env)?;
+                            check_instance(inst, env)?;
                             let body = subst_body(generic, targs, env)?;
                             let symbol = inst.symbol(env);
                             Ok::<_, String>((symbol, Arc::new(Made::new(body, env))))
                         });
                         let (symbol, made) = built?;
-                        Generated::New(from, deps, symbol, made)
+                        Ok(BuiltItem::Fn { inst: inst.clone(), from: *from, deps, symbol, made })
                     }
-                }
-            }
-            Instance::Closure { def, targs, .. } => {
-                if targs.is_empty() {
-                    // compiled with the file of the function it is written in
-                    reach(*def, &mut work);
-                    continue;
-                }
-                let Some(generic) = body_of(*def) else {
-                    return Err("a closure cannot be instantiated because it has errors".into());
-                };
-                if targs.iter().any(|t| t.has_param() || t.has_error()) {
-                    return Err("could not determine the type arguments for a closure".into());
-                }
-                let from = fingerprint_of(*def).map(|(fp, _)| fp);
-                if let Some(fp) = from
-                    && seen_generic.insert(*def)
-                {
-                    generic_fps.push((*def, fp));
-                }
-                match reuse(&inst, from).filter(|_| from.is_some()) {
-                    Some(found) => Generated::Reused(from, found),
-                    None => {
+                    BuildJob::Closure { inst, generic, from } => {
+                        let Instance::Closure { targs, .. } = inst else { unreachable!() };
                         let (built, deps) = Dependencies::record(env, || {
-                            check_instance(&inst, env)?;
+                            check_instance(inst, env)?;
                             let body = subst_body(generic, targs, env)?;
                             let symbol = inst.symbol(env);
                             Ok::<_, String>((symbol, Arc::new(Made::new(body, env))))
                         });
                         let (symbol, made) = built?;
-                        Generated::New(from, deps, symbol, made)
+                        Ok(BuiltItem::Fn { inst: inst.clone(), from: *from, deps, symbol, made })
                     }
-                }
-            }
-            // made from the types alone
-            Instance::Glue(kind, ty) => match reuse(&inst, None) {
-                Some(found) => Generated::Reused(None, found),
-                None => {
-                    let (built, deps) = Dependencies::record(env, || {
-                        check_instance(&inst, env)?;
-                        let body = glue::build(*kind, ty, env, lang);
-                        let symbol = inst.symbol(env);
-                        Ok::<_, String>((symbol, Arc::new(Made::new(body, env))))
-                    });
-                    let (symbol, made) = built?;
-                    Generated::New(None, deps, symbol, made)
-                }
-            },
-            Instance::Ctor(adt, targs, variant) => match reuse(&inst, None) {
-                Some(found) => Generated::Reused(None, found),
-                None => {
-                    let (built, deps) = Dependencies::record(env, || {
-                        check_instance(&inst, env)?;
-                        let body = glue::build_ctor(*adt, targs, *variant, env);
-                        let symbol = inst.symbol(env);
-                        Ok::<_, String>((symbol, Arc::new(Made::new(body, env))))
-                    });
-                    let (symbol, made) = built?;
-                    Generated::New(None, deps, symbol, made)
-                }
-            },
-            Instance::CEntry(inner) => match reuse(&inst, None) {
-                Some(found) => Generated::Reused(None, found),
-                None => {
-                    let (built, deps) = Dependencies::record(env, || {
-                        check_instance(&inst, env)?;
-                        let body = glue::build_c_entry(inner, env, lang)?;
-                        let symbol = inst.symbol(env);
-                        Ok::<_, String>((symbol, Arc::new(Made::new(body, env))))
-                    });
-                    let (symbol, made) = built?;
-                    Generated::New(None, deps, symbol, made)
-                }
-            },
-            Instance::Main => continue,
-            Instance::Vtable(ty, dynamic) => {
-                let (deps, made) = match reuse_static(&inst) {
-                    Some(reused) => reused,
-                    None => {
+                    BuildJob::Synthesized(inst) => {
                         let (built, deps) = Dependencies::record(env, || {
-                            check_instance(&inst, env)?;
-                            if ty.has_param() || ty.has_error() {
-                                return Err("could not determine the type a `dyn` value is made from".into());
+                            check_instance(inst, env)?;
+                            let body = match inst {
+                                Instance::Glue(kind, ty) => glue::build(*kind, ty, env, lang),
+                                Instance::Ctor(adt, targs, variant) => glue::build_ctor(*adt, targs, *variant, env),
+                                Instance::CEntry(inner) => glue::build_c_entry(inner, env, lang)?,
+                                _ => unreachable!(),
+                            };
+                            let symbol = inst.symbol(env);
+                            Ok::<_, String>((symbol, Arc::new(Made::new(body, env))))
+                        });
+                        let (symbol, made) = built?;
+                        Ok(BuiltItem::Fn { inst: inst.clone(), from: None, deps, symbol, made })
+                    }
+                    BuildJob::Static(inst) => {
+                        let (built, deps) = Dependencies::record(env, || match inst {
+                            Instance::Vtable(ty, dynamic) => {
+                                check_instance(inst, env)?;
+                                if ty.has_param() || ty.has_error() {
+                                    return Err("could not determine the type a `dyn` value is made from".into());
+                                }
+                                let data = crate::dynamic::vtable(ty, dynamic, env)?;
+                                let mut r = Vec::new();
+                                reflect::references(&data.value, &mut r);
+                                Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
                             }
-                            let data = crate::dynamic::vtable(ty, dynamic, env)?;
+                            Instance::ConstData(id) => {
+                                let Some(sig) = env.const_sig(*id) else {
+                                    return Err("internal error: reference to an unknown constant".into());
+                                };
+                                let Some(value) = &sig.aggregate else {
+                                    return Err(format!("internal error: the constant `{}` has no value", sig.name));
+                                };
+                                let data = Static { symbol: inst.symbol(env), ty: sig.ty.clone(), value: const_value(value) };
+                                Ok(Arc::new(MadeStatic::new(data, Vec::new())))
+                            }
+                            Instance::Static(id) => {
+                                let Some(sig) = env.static_sig(*id) else {
+                                    return Err("internal error: reference to an unknown static".into());
+                                };
+                                let data = Static {
+                                    symbol: inst.symbol(env),
+                                    ty: crate::mir::static_block_ty(env, &sig.ty),
+                                    value: ConstValue::Zeroed,
+                                };
+                                Ok(Arc::new(MadeStatic::new(data, Vec::new())))
+                            }
+                            _ => unreachable!(),
+                        });
+                        Ok(BuiltItem::Static { inst: inst.clone(), deps, made: built? })
+                    }
+                    BuildJob::TypeInfo(inst) => {
+                        let Instance::TypeInfo(ty) = inst else { unreachable!() };
+                        let rlang = rlang.expect("reflect_lang resolved");
+                        let (built, deps) = Dependencies::record(env, || {
+                            check_instance(inst, env)?;
+                            let data = reflect::type_info(ty, env, rlang)?;
                             let mut r = Vec::new();
                             reflect::references(&data.value, &mut r);
                             Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
                         });
-                        (deps, built?)
+                        Ok(BuiltItem::Static { inst: inst.clone(), deps, made: built? })
                     }
-                };
-                claim(&mut owners, &made.data.symbol, &inst)?;
-                work.extend(made.refs.iter().cloned());
-                statics.insert(made.data.symbol.clone(), made.clone());
-                new_statics.insert(inst, (deps, made));
-                continue;
-            }
-            Instance::ConstData(id) => {
-                let (deps, made) = match reuse_static(&inst) {
-                    Some(reused) => reused,
-                    None => {
-                        let (built, deps) = Dependencies::record(env, || {
-                            let Some(sig) = env.const_sig(*id) else {
-                                return Err("internal error: reference to an unknown constant".into());
-                            };
-                            let Some(value) = &sig.aggregate else {
-                                return Err(format!("internal error: the constant `{}` has no value", sig.name));
-                            };
-                            let data = Static { symbol: inst.symbol(env), ty: sig.ty.clone(), value: const_value(value) };
-                            Ok::<_, String>(Arc::new(MadeStatic::new(data, Vec::new())))
-                        });
-                        (deps, built?)
+                }
+            };
+            let built: Vec<Result<BuiltItem, String>> = if build_jobs.len() >= 16 {
+                par_map(&build_jobs, run_job)
+            } else {
+                build_jobs.iter().map(run_job).collect()
+            };
+            for item in built {
+                match item? {
+                    BuiltItem::Fn { inst, from, deps, symbol, made } => {
+                        work.extend(made.refs.iter().cloned());
+                        claim(&mut owners, &symbol, &inst)?;
+                        new_made.insert(inst.clone(), (from, deps, symbol.clone(), made.clone()));
+                        items.insert(symbol.clone(), Item { instance: inst, symbol, made });
                     }
-                };
-                claim(&mut owners, &made.data.symbol, &inst)?;
-                statics.insert(made.data.symbol.clone(), made.clone());
-                new_statics.insert(inst, (deps, made));
-                continue;
-            }
-            Instance::AppInfo(field) => {
-                use ebe_sema::hir::AppField;
-                let value = match field {
-                    AppField::Name => ConstValue::Str(app.name.clone()),
-                    AppField::Id => ConstValue::Str(app.id.clone()),
-                    AppField::Version => ConstValue::Str(app.version.clone()),
-                    AppField::Icon => match app.icon {
-                        Some((hash, len)) => ConstValue::Include { hash, len },
-                        None => ConstValue::Slice(Vec::new()),
-                    },
-                };
-                let data = Static { symbol: inst.symbol(env), ty: field.ty(), value };
-                let made = Arc::new(MadeStatic::new(data, Vec::new()));
-                claim(&mut owners, &made.data.symbol, &inst)?;
-                statics.insert(made.data.symbol.clone(), made);
-                continue;
-            }
-            Instance::Static(id) => {
-                let (deps, made) = match reuse_static(&inst) {
-                    Some(reused) => reused,
-                    None => {
-                        let (built, deps) = Dependencies::record(env, || {
-                            let Some(sig) = env.static_sig(*id) else {
-                                return Err("internal error: reference to an unknown static".into());
-                            };
-                            // room for the value, which the first use makes
-                            let data = Static {
-                                symbol: inst.symbol(env),
-                                ty: crate::mir::static_block_ty(env, &sig.ty),
-                                value: ConstValue::Zeroed,
-                            };
-                            Ok::<_, String>(Arc::new(MadeStatic::new(data, Vec::new())))
-                        });
-                        (deps, built?)
+                    BuiltItem::Static { inst, deps, made } => {
+                        claim(&mut owners, &made.data.symbol, &inst)?;
+                        work.extend(made.refs.iter().cloned());
+                        statics.insert(made.data.symbol.clone(), made.clone());
+                        new_statics.insert(inst, (deps, made));
                     }
-                };
-                claim(&mut owners, &made.data.symbol, &inst)?;
-                statics.insert(made.data.symbol.clone(), made.clone());
-                new_statics.insert(inst, (deps, made));
-                continue;
+                }
             }
-            Instance::TypeInfo(ty) => {
-                let (deps, made) = match reuse_static(&inst) {
-                    Some(reused) => reused,
-                    None => {
-                        let lang = match &reflect_lang {
-                            Some(lang) => lang,
-                            None => reflect_lang.insert(ReflectLang::find(env)?),
-                        };
-                        let (built, deps) = Dependencies::record(env, || {
-                            check_instance(&inst, env)?;
-                            let data = reflect::type_info(ty, env, lang)?;
-                            let mut r = Vec::new();
-                            reflect::references(&data.value, &mut r);
-                            Ok::<_, String>(Arc::new(MadeStatic::new(data, r)))
-                        });
-                        (deps, built?)
-                    }
-                };
-                claim(&mut owners, &made.data.symbol, &inst)?;
-                work.extend(made.refs.iter().cloned());
-                statics.insert(made.data.symbol.clone(), made.clone());
-                new_statics.insert(inst, (deps, made));
-                continue;
-            }
-        };
-        let (from, deps, symbol, made) = match body {
-            Generated::Reused(from, (deps, symbol, made)) => (from, deps, symbol, made),
-            Generated::New(from, deps, symbol, made) => (from, deps, symbol, made),
-        };
-        work.extend(made.refs.iter().cloned());
-        claim(&mut owners, &symbol, &inst)?;
-        new_made.insert(inst.clone(), (from, deps, symbol.clone(), made.clone()));
-        items.insert(symbol.clone(), Item { instance: inst, symbol, made });
+        }
     }
-    drop(refs_of);
     drop(reuse);
     drop(reuse_static);
     let collected = Collected { fns: items, statics, live };
@@ -1312,16 +1380,64 @@ pub fn collect<'b>(
     Ok(collected)
 }
 
+struct UncachedRef<'a> {
+    idx: usize,
+    body: &'a Body,
+    fps: Option<([u8; 32], [u8; 32])>,
+}
+
+type ReusedFn = (Instance, Option<[u8; 32]>, Dependencies, String, Arc<Made>);
+
+enum BuildJob<'b> {
+    Fn { inst: Instance, generic: &'b Body, from: Option<[u8; 32]> },
+    Closure { inst: Instance, generic: &'b Body, from: Option<[u8; 32]> },
+    Synthesized(Instance),
+    Static(Instance),
+    TypeInfo(Instance),
+}
+
+enum BuiltItem {
+    Fn { inst: Instance, from: Option<[u8; 32]>, deps: Dependencies, symbol: String, made: Arc<Made> },
+    Static { inst: Instance, deps: Dependencies, made: Arc<MadeStatic> },
+}
+
+/// Apply `f` to every item across available cores, preserving order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done: Vec<(usize, R)> = Vec::new();
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(index) else { break };
+            done.push((index, f(item)));
+        }
+        done
+    };
+    let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
+        let mut parts = vec![work()];
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => parts.push(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        parts
+    });
+    let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for (index, result) in parts.into_iter().flatten() {
+        slots[index] = Some(result);
+    }
+    slots.into_iter().flatten().collect()
+}
+
 /// Free what the last collection made and this one did not use on another thread: freeing
 /// thousands of function bodies takes longer than making the plan wait for it is worth.
 fn drop_elsewhere<T: Send + 'static>(value: T) {
     // when no thread starts, the value goes with the closure, here
     let _ = std::thread::Builder::new().name("ebe-free".into()).spawn(move || drop(value));
-}
-
-/// A generated function: from the last collection (with its symbol), or made now; with the
-/// fingerprint of the generic body it is made from.
-enum Generated {
-    Reused(Option<[u8; 32]>, (Dependencies, String, Arc<Made>)),
-    New(Option<[u8; 32]>, Dependencies, String, Arc<Made>),
 }

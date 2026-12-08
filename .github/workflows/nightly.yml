@@ -1,0 +1,149 @@
+name: Nightly
+
+# Builds a nightly of every platform and publishes it, when started by hand (`just nightly`,
+# or Actions > Nightly > Run workflow). The archives go to a dated release,
+# `nightly-YYYY-MM-DD`, which never changes afterwards; the rolling release `nightly` holds
+# only `NIGHTLY`, the name of the latest dated release, and its `nightly.json`, replaced
+# last, so an installer never sees archives and checksums of two different nightlies.
+# Dated nightlies beyond the newest 14 are deleted. See docs/distribution.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to build"
+        type: string
+        default: main
+      publish:
+        description: "Publish the nightly (otherwise build and check only)"
+        type: boolean
+        default: true
+      replace:
+        description: "Replace today's nightly if there is one already"
+        type: boolean
+        default: false
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  KEEP: 14
+
+jobs:
+  prepare:
+    name: Name the nightly
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.name.outputs.sha }}
+      tag: ${{ steps.name.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Commit and tag
+        id: name
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          tag="nightly-$(date -u +%Y-%m-%d)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building $sha as $tag"
+          if [[ "${{ inputs.publish }}" == "true" && "${{ inputs.replace }}" != "true" ]] \
+            && gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::$tag is published already; run again with 'replace' to build it anew"
+            exit 1
+          fi
+
+  build:
+    name: Build
+    needs: prepare
+    uses: ./.github/workflows/build-dist.yml
+    with:
+      channel: nightly
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: ebe-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: site-demos
+          path: dist
+      - name: Checksums and manifest
+        run: |
+          cargo xtask checksums dist
+          cargo xtask manifest dist --tag "$TAG" --channel nightly
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/ebe-*"
+      - name: Create the dated release
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          if gh release view "$TAG" --repo "$repo" > /dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$repo" --cleanup-tag --yes
+          fi
+          {
+            echo "Nightly build of \`$SHA\`, $(date -u +%Y-%m-%d)."
+            echo
+            echo "Install the latest nightly with \`curl -fsSL https://ebe.mevlyshkin.com/install.sh | sh\`"
+            echo "(\`irm https://ebe.mevlyshkin.com/install.ps1 | iex\` on Windows), or this one with"
+            echo "\`EBE_VERSION=$TAG\` set. Each archive holds \`ebe\` with LLVM, the vendor packages and"
+            echo "their licences. \`site-demos.tar.gz\` holds the website's WebAssembly demos, built with it."
+          } > notes.md
+          gh release create "$TAG" --repo "$repo" --target "$SHA" --prerelease --latest=false \
+            --title "Nightly $(date -u +%Y-%m-%d)" --notes-file notes.md \
+            dist/ebe-* dist/SHA256SUMS dist/nightly.json dist/site-demos.tar.gz
+      - name: Point the nightly release at it
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          echo "$TAG" > NIGHTLY
+          if gh release view nightly --repo "$repo" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$repo/git/refs/tags/nightly" -f sha="$SHA" -F force=true > /dev/null
+          else
+            gh release create nightly --repo "$repo" --target "$SHA" --prerelease --latest=false \
+              --title "Nightly (latest)" \
+              --notes "Names the latest nightly in NIGHTLY, with its nightly.json; the archives are in that dated release. The install scripts read it."
+          fi
+          gh release upload nightly --repo "$repo" --clobber NIGHTLY dist/nightly.json
+      - name: Delete old nightlies
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          gh release list --repo "$repo" --limit 200 --json tagName --jq '.[].tagName' \
+            | grep -E '^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort -r | tail -n +$((KEEP + 1)) \
+            | while read -r old; do
+                if [[ "$old" != "$TAG" ]]; then
+                  echo "deleting $old"
+                  gh release delete "$old" --repo "$repo" --cleanup-tag --yes
+                fi
+              done

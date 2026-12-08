@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ebe Inspect</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="live-dot" title="Live connected"></span>
+      <strong>ebe inspect</strong>
+      <span class="project-name" id="project-name">Loading…</span>
+      <span class="pill" id="rev-pill">rev 0</span>
+    </div>
+    <div class="controls">
+      <input id="global-search" type="search" placeholder="Jump to symbol or package (/)…" autocomplete="off" />
+      <select id="scope-select" title="Package scope">
+        <option value="project">Project</option>
+        <option value="deps">+ Dependencies</option>
+        <option value="all">All (+ core)</option>
+      </select>
+      <label class="toggle" title="Color nodes by test coverage when loaded">
+        <input type="checkbox" id="coverage-toggle" />
+        <span>Coverage</span>
+      </label>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="arch">Architecture</button>
+    <button class="tab" data-tab="calls">Call Explorer</button>
+    <button class="tab" data-tab="types">Types &amp; Traits</button>
+    <button class="tab" data-tab="diff">Semantic Diff</button>
+    <button class="tab" data-tab="flow">Flow &amp; Slice</button>
+    <button class="tab" data-tab="trace">Trace &amp; Coverage</button>
+  </nav>
+
+  <main id="app-main">
+    <!-- 1. Architecture Map -->
+    <section class="panel active" id="panel-arch">
+      <p class="muted" id="analysis-status" aria-live="polite"></p>
+      <div class="stats-bar" id="arch-stats"></div>
+      <div class="split">
+        <div class="canvas-card">
+          <div class="card-header">
+            <h3>Package Dependency Map</h3>
+            <span class="muted" id="arch-hint">Click a package to inspect its symbols</span>
+          </div>
+          <div class="svg-host" id="arch-svg-host"></div>
+          <div class="card-header" style="margin-top:16px">
+            <h3>Complexity &amp; Fan-In Hotspots</h3>
+          </div>
+          <div class="table-wrap" id="hotspots-wrap"></div>
+        </div>
+        <aside class="side-card" id="arch-detail">
+          <div class="empty">Select a package or hotspot to inspect details.</div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 2. Call Explorer (Sourcetrail-style) -->
+    <section class="panel" id="panel-calls">
+      <div class="toolbar">
+        <div class="picker">
+          <input id="call-symbol-input" type="text" role="combobox" aria-label="Function to explore" aria-autocomplete="list" aria-expanded="false" aria-controls="call-symbol-list" autocomplete="off" spellcheck="false" placeholder="Search functions and methods…" />
+          <ul id="call-symbol-list" class="picker-list" role="listbox" aria-label="Functions" hidden></ul>
+        </div>
+        <label>Depth <input id="call-depth" type="range" min="1" max="4" value="2" /><span id="call-depth-val">2</span></label>
+        <label class="toggle"><input type="checkbox" id="filter-direct" checked /> Direct</label>
+        <label class="toggle"><input type="checkbox" id="filter-trait" checked /> Trait</label>
+        <label class="toggle"><input type="checkbox" id="filter-extern" checked /> Extern C</label>
+        <label class="toggle"><input type="checkbox" id="filter-glue" /> Glue</label>
+        <label class="toggle"><input type="checkbox" id="filter-indirect" /> Indirect sites</label>
+        <label class="toggle" title="Leave out test functions"><input type="checkbox" id="filter-hide-tests" checked /> Hide tests</label>
+        <label class="toggle" title="Show calls into core, such as the formatting and printing a println makes"><input type="checkbox" id="filter-core" /> Core calls</label>
+        <button id="open-flow-from-call" class="btn">Inspect CFG &amp; Slice →</button>
+      </div>
+      <div class="split">
+        <div class="canvas-card">
+          <div class="card-header">
+            <div class="seg" role="group" aria-label="Call Explorer view">
+              <button class="view-btn active" data-view="graph" aria-pressed="true">Graph</button>
+              <button class="view-btn" data-view="outline" aria-pressed="false">Outline</button>
+            </div>
+            <nav class="trail" id="call-trail" aria-label="Recently focused functions"></nav>
+          </div>
+          <p class="muted call-limit" id="call-limit" aria-live="polite"></p>
+          <div class="svg-host" id="call-svg-host"></div>
+          <div class="outline-host" id="call-outline-host" style="display:none"></div>
+        </div>
+        <aside class="side-card">
+          <div class="card-header">
+            <h3 id="call-source-title">Source</h3>
+            <div id="call-editor-links" class="links"></div>
+          </div>
+          <div id="call-symbol-meta" class="meta-badges"></div>
+          <pre class="source-view" id="call-source-view"><span class="muted">Select a function to inspect source and callers/callees.</span></pre>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 3. Types & Traits -->
+    <section class="panel" id="panel-types">
+      <div class="toolbar">
+        <input id="type-filter" type="search" placeholder="Filter structs, enums, traits…" />
+        <label class="toggle"><input type="checkbox" id="type-only-drop" /> needs_drop</label>
+        <label class="toggle"><input type="checkbox" id="type-only-copy" /> #[copy]</label>
+        <label class="toggle"><input type="checkbox" id="type-only-reflect" /> #[reflect]</label>
+      </div>
+      <div class="split">
+        <div class="canvas-card">
+          <div class="card-header"><h3>Type &amp; Trait Relationships</h3><span class="muted" id="type-limit"></span></div>
+          <div class="svg-host" id="types-svg-host"></div>
+        </div>
+        <aside class="side-card" id="types-list"></aside>
+      </div>
+    </section>
+
+    <!-- 4. Semantic Diff & Review -->
+    <section class="panel" id="panel-diff">
+      <div class="toolbar">
+        <label>Base git ref: <input id="diff-ref-input" type="text" value="HEAD~1" placeholder="main, HEAD~1, sha…" /></label>
+        <button id="diff-run-btn" class="btn primary">Compute Semantic Diff</button>
+        <label class="toggle"><input type="checkbox" id="diff-show-cosmetic" /> Show cosmetic-only</label>
+        <span class="muted" id="diff-status" aria-live="polite"></span>
+      </div>
+      <div class="stats-bar" id="diff-stats"></div>
+      <div class="split">
+        <div class="canvas-card">
+          <div class="card-header"><h3>Symbol Changes</h3></div>
+          <div class="table-wrap" id="diff-changes-wrap"></div>
+          <div id="diff-source" aria-live="polite"></div>
+          <div class="card-header" style="margin-top:16px"><h3>Transitive Blast Radius (Unchanged Callers)</h3></div>
+          <div class="table-wrap" id="diff-blast-wrap"></div>
+        </div>
+        <aside class="side-card">
+          <div class="card-header"><h3>Review Clusters</h3></div>
+          <div id="diff-clusters"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 5. Control, Error (?) & Dataflow Slice -->
+    <section class="panel" id="panel-flow">
+      <div class="toolbar">
+        <div class="seg">
+          <button class="seg-btn active" data-sub="cfg">Function CFG &amp; Slice</button>
+          <button class="seg-btn" data-sub="errors">Error (?) Propagation</button>
+        </div>
+        <div class="picker">
+          <input id="flow-symbol-input" type="text" role="combobox" aria-label="Function for the CFG" aria-autocomplete="list" aria-expanded="false" aria-controls="flow-symbol-list" autocomplete="off" spellcheck="false" placeholder="Search a function for its CFG…" />
+          <ul id="flow-symbol-list" class="picker-list" role="listbox" aria-label="Functions" hidden></ul>
+        </div>
+        <button id="flow-load-btn" class="btn primary">Load Flow</button>
+        <select id="slice-dir" aria-label="Slice direction">
+          <option value="both">Slice: Both</option>
+          <option value="backward">Slice: Backward</option>
+          <option value="forward">Slice: Forward</option>
+        </select>
+        <button id="slice-clear-btn" class="btn">Clear Slice</button>
+      </div>
+      <div id="flow-sub-cfg">
+        <div class="split">
+          <div class="canvas-card">
+            <div class="card-header">
+              <h3>Control-Flow Graph (MIR)</h3>
+              <span class="muted">Amber = loop header · Dashed = drop cleanup</span>
+            </div>
+            <div class="svg-host" id="cfg-svg-host"></div>
+            <div class="card-header" style="margin-top:16px"><h3>Ownership Lifecycle</h3></div>
+            <div class="table-wrap" id="ownership-wrap"></div>
+          </div>
+          <aside class="side-card">
+            <div class="card-header">
+              <h3 id="flow-source-title">Focus Slice Source</h3>
+              <span class="muted" id="slice-status" aria-live="polite">Select a local in the source or use a local chip</span>
+            </div>
+            <div id="flow-locals" class="chips"></div>
+            <pre class="source-view" id="flow-source-view"><span class="muted">Load a function to inspect its CFG and dataflow slice.</span></pre>
+          </aside>
+        </div>
+      </div>
+      <div id="flow-sub-errors" style="display:none">
+        <div class="canvas-card">
+          <div class="card-header"><h3>Result / Option Error Propagation</h3></div>
+          <div class="svg-host" id="errors-svg-host"></div>
+          <div class="table-wrap" id="errors-table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Runtime Trace & Coverage -->
+    <section class="panel" id="panel-trace">
+      <p class="muted" id="trace-warnings" aria-live="polite"></p>
+      <div class="stats-bar" id="trace-stats"></div>
+      <div class="canvas-card trace-card">
+        <div class="card-header">
+          <h3>Timeline</h3>
+          <span class="muted trace-hint" id="timeline-status">Scroll to zoom, drag to pan.</span>
+          <button id="timeline-reset-btn" class="btn" type="button">Show All</button>
+        </div>
+        <div id="timeline-host" class="trace-canvas-host"><canvas id="timeline-canvas" tabindex="0" aria-label="Trace timeline with regions, frames and calls per thread"></canvas></div>
+      </div>
+      <section class="canvas-card trace-card" id="trace-structure" hidden>
+        <div class="card-header trace-structure-header">
+          <h3>Frames &amp; Regions</h3>
+          <label id="trace-process-label">Process <select id="trace-process"></select></label>
+          <label id="trace-stream-label">Frame stream <select id="trace-stream"></select></label>
+        </div>
+        <div class="trace-structure-grid">
+          <div>
+            <div class="card-header"><h4>Regions</h4><button class="btn" type="button" id="trace-clear-region">All frames</button></div>
+            <div class="table-wrap" id="trace-region-table"></div>
+            <div class="trace-pager" id="trace-region-page"></div>
+          </div>
+          <div>
+            <div class="card-header"><h4 id="trace-frame-heading">Frames</h4></div>
+            <div class="table-wrap" id="trace-frame-table"></div>
+            <div class="trace-pager" id="trace-frame-page"></div>
+          </div>
+        </div>
+        <div id="trace-region-detail" aria-live="polite"></div>
+        <div id="trace-frame-detail" aria-live="polite"></div>
+      </section>
+      <div class="split">
+        <div class="canvas-card">
+          <div class="card-header">
+            <h3>Call Flamegraph</h3>
+            <input id="trace-search" class="trace-search" type="search" placeholder="Highlight functions…" aria-label="Highlight functions by name" />
+            <button id="flame-up-btn" class="btn" type="button" style="display:none">Up</button>
+            <button id="flame-reset-btn" class="btn" type="button" style="display:none">Reset Zoom</button>
+          </div>
+          <p class="muted trace-hint" id="flame-status"></p>
+          <div id="flame-host" class="trace-canvas-host"><canvas id="flame-canvas" tabindex="0" aria-label="Call flame graph"></canvas></div>
+          <div class="card-header" style="margin-top:16px"><h3>Functions</h3><span class="muted trace-hint" id="functions-status"></span></div>
+          <div class="table-wrap" id="functions-wrap"></div>
+        </div>
+        <aside class="side-card">
+          <div class="card-header"><h3>Selected Call</h3></div>
+          <div id="trace-detail"><p class="muted">Click a call in the timeline, the flame graph or the table.</p></div>
+          <div class="card-header" style="margin-top:16px"><h3>Dynamic Edges &amp; Coverage</h3></div>
+          <div id="coverage-summary"></div>
+          <div class="table-wrap" id="dynamic-edges-wrap"></div>
+          <div class="card-header" style="margin-top:16px"><h3>Package Call Sequence</h3></div>
+          <div class="table-wrap" id="sequence-wrap"></div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <div id="search-modal" class="search-dropdown" style="display:none"></div>
+  <div id="trace-tip" class="trace-tip" role="tooltip" style="display:none"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

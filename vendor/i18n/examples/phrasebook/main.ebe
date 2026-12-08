@@ -1,0 +1,69 @@
+//! Prints a few messages in the reader's language, from the translation table in
+//! `messages.csv`, which the program carries in itself. The language is the system's when the
+//! table has it, else English; `--lang` picks one, and a name after it is greeted.
+//!
+//!     ebe run --example phrasebook
+//!     ebe run --example phrasebook -- --lang pl Ania
+//!     ebe run --example phrasebook -- --lang de-AT
+//!
+//! German has no `weather` line, so it comes from English, the table's first language. Polish
+//! shows its three plural forms: 1 list, 2 listy, 5 listów, 22 listy.
+
+use core::process::ExitCode;
+use i18n::{Catalog, Locale, Translator};
+
+static MESSAGES: str = include_str("messages.csv");
+
+const USAGE: str = "usage: phrasebook [--lang CODE] [NAME]";
+
+fn run(args: Vec<String>) -> Result<(), String> {
+    let catalog = Catalog::from_csv(MESSAGES).map_err(|e| format("messages.csv: {}", e))?;
+    let mut t = Translator::for_system(catalog);
+    let mut name = String::from("Sam");
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--lang" && i + 1 < args.len() {
+            i += 1;
+            match Locale::parse(args[i].as_str()) {
+                Some(locale) => t.set_locale(locale),
+                None => return Err(format("{} is not a language code\n{}", args[i], USAGE)),
+            }
+        } else if arg.starts_with("-") {
+            return Err(format("unknown option {}\n{}", arg, USAGE));
+        } else {
+            name = String::from(arg);
+        }
+        i += 1;
+    }
+    // A language the table lacks still reads, in English; say so rather than hide it.
+    if !t.catalog.supports(t.locale()) {
+        eprintln("phrasebook: no texts in {}, so they are in English", t.locale());
+    }
+
+    let who = [("name", name.as_str())];
+    println("{}", t.t_args("greeting", who.as_slice()));
+    println("{}", t.t("language"));
+    for n in [1u64, 2, 5, 22].as_slice().iter() {
+        println("{}", t.t_n("inbox", *n, [].as_slice()));
+    }
+    println("{}", t.t_args("weather", [("city", "Gdańsk"), ("degrees", "4")].as_slice()));
+    println("{}", t.t_args("farewell", who.as_slice()));
+
+    // A key that no column has comes back as itself and is listed for the translators.
+    println("{}", t.t("postscript"));
+    for key in t.missing().iter() {
+        eprintln("phrasebook: no language has `{}`", key);
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    match run(args) {
+        Ok(_) => ExitCode::success(),
+        Err(message) => {
+            eprintln("phrasebook: {}", message);
+            ExitCode::failure()
+        }
+    }
+}

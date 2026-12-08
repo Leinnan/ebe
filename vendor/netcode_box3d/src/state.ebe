@@ -1,0 +1,147 @@
+//! Body states as bytes, and how far apart two of them are.
+
+use box3d::{BodyState, Quat, Vec3};
+use netcode::{CodecError, Interpolate, Reader, Writer};
+
+/// How finely [write_state] writes velocities: within `±max_speed` metres a second and
+/// `±max_spin` radians a second, in `velocity_bits` bits each (8 to 32, rounded up to whole
+/// bytes). Positions are written whole and rotations in 4 bytes, whatever the format.
+#[copy]
+pub struct StateFormat {
+    /// The fastest a body's center may move, in metres a second; faster is written as this.
+    pub max_speed: f32,
+    /// The fastest a body may spin, in radians a second.
+    pub max_spin: f32,
+    /// Bits for each component of a velocity.
+    pub velocity_bits: u32,
+}
+
+impl StateFormat {
+    /// Up to 100 m/s and 50 rad/s, in 16 bits: steps of 3 mm/s and 1.5 mrad/s.
+    pub const DEFAULT: StateFormat = StateFormat { max_speed: 100.0, max_spin: 50.0, velocity_bits: 16 };
+}
+
+const FLAG_AWAKE: u8 = 1;
+const FLAG_MOVING: u8 = 2;
+
+/// Write `state`: a flags byte, the position (12 bytes), the rotation (4), and unless the
+/// body is still, its velocities.
+pub fn write_state(w: &mut Writer, state: &BodyState, format: &StateFormat) {
+    let still = state.linear_velocity.length_squared() == 0.0 && state.angular_velocity.length_squared() == 0.0;
+    let mut flags = 0u8;
+    if state.awake {
+        flags = flags | FLAG_AWAKE;
+    }
+    if !still {
+        flags = flags | FLAG_MOVING;
+    }
+    w.write_u8(flags);
+    w.write_f32(state.position.x);
+    w.write_f32(state.position.y);
+    w.write_f32(state.position.z);
+    let q = state.rotation;
+    w.write_quat(q.x, q.y, q.z, q.w);
+    if !still {
+        let v = state.linear_velocity;
+        let s = format.max_speed;
+        w.write_ranged(v.x, -s, s, format.velocity_bits);
+        w.write_ranged(v.y, -s, s, format.velocity_bits);
+        w.write_ranged(v.z, -s, s, format.velocity_bits);
+        let a = state.angular_velocity;
+        let m = format.max_spin;
+        w.write_ranged(a.x, -m, m, format.velocity_bits);
+        w.write_ranged(a.y, -m, m, format.velocity_bits);
+        w.write_ranged(a.z, -m, m, format.velocity_bits);
+    }
+}
+
+/// Read a state [write_state] wrote in the same format.
+pub fn read_state(r: &mut Reader, format: &StateFormat) -> Result<BodyState, CodecError> {
+    let flags = r.read_u8()?;
+    if flags & !(FLAG_AWAKE | FLAG_MOVING) != 0 {
+        return Err(CodecError::Invalid("unknown body state flags".to_string()));
+    }
+    let position = Vec3::new(r.read_f32()?, r.read_f32()?, r.read_f32()?);
+    let (x, y, z, w) = r.read_quat()?;
+    let mut state = BodyState {
+        position,
+        rotation: Quat { x, y, z, w },
+        linear_velocity: Vec3::zero(),
+        angular_velocity: Vec3::zero(),
+        awake: flags & FLAG_AWAKE != 0,
+    };
+    if flags & FLAG_MOVING != 0 {
+        let s = format.max_speed;
+        let b = format.velocity_bits;
+        state.linear_velocity = Vec3::new(r.read_ranged(-s, s, b)?, r.read_ranged(-s, s, b)?, r.read_ranged(-s, s, b)?);
+        let m = format.max_spin;
+        state.angular_velocity = Vec3::new(r.read_ranged(-m, m, b)?, r.read_ranged(-m, m, b)?, r.read_ranged(-m, m, b)?);
+    }
+    Ok(state)
+}
+
+/// `state` as a client reads it after [write_state]. A server that gives its bodies these
+/// states after each snapshot keeps them exactly where clients think they are.
+pub fn quantize(state: &BodyState, format: &StateFormat) -> BodyState {
+    let mut w = Writer::with_capacity(32);
+    write_state(&mut w, state, format);
+    match read_state(&mut Reader::new(w.bytes()), format) {
+        Ok(s) => s,
+        Err(_) => *state,
+    }
+}
+
+/// How far apart two states may be and still count as the same: in metres, radians, and
+/// metres (or radians) a second.
+#[copy]
+pub struct Tolerance {
+    /// Distance between positions.
+    pub position: f32,
+    /// Angle between rotations.
+    pub rotation: f32,
+    /// Difference of linear velocities, and of angular velocities.
+    pub velocity: f32,
+}
+
+impl Tolerance {
+    /// 1 cm, 0.01 rad (half a degree), 0.05 m/s: tighter than anyone sees, looser than the
+    /// rounding of [write_state] and the steps Box3D does not repeat exactly.
+    pub const DEFAULT: Tolerance = Tolerance { position: 0.01, rotation: 0.01, velocity: 0.05 };
+
+    /// Whether `a` and `b` are within it.
+    pub fn accepts(&self, a: &BodyState, b: &BodyState) -> bool {
+        a.position.distance(b.position) <= self.position
+            && angle_between(a.rotation, b.rotation) <= self.rotation
+            && a.linear_velocity.distance(b.linear_velocity) <= self.velocity
+            && a.angular_velocity.distance(b.angular_velocity) <= self.velocity
+    }
+}
+
+/// The angle in radians of the rotation from `a` to `b`, from 0 to π.
+pub fn angle_between(a: Quat, b: Quat) -> f32 {
+    let dot = (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs().min(1.0);
+    2.0 * dot.acos()
+}
+
+impl Interpolate for BodyState {
+    fn interpolate(&self, other: &BodyState, t: f32) -> BodyState {
+        BodyState {
+            position: self.position.lerp(other.position, t),
+            rotation: self.rotation.nlerp(other.rotation, t),
+            linear_velocity: self.linear_velocity.lerp(other.linear_velocity, t),
+            angular_velocity: self.angular_velocity.lerp(other.angular_velocity, t),
+            awake: if t < 0.5 { self.awake } else { other.awake },
+        }
+    }
+
+    fn extrapolate(&self, seconds: f32) -> BodyState {
+        let mut s = *self;
+        s.position = s.position + s.linear_velocity * seconds;
+        let w = s.angular_velocity;
+        let speed = w.length();
+        if speed > 1e-6 {
+            s.rotation = (Quat::from_axis_angle(w / speed, speed * seconds) * s.rotation).normalize();
+        }
+        s
+    }
+}

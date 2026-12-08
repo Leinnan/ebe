@@ -1,0 +1,312 @@
+// Frames joined over time: a view drawn moved by a part of a pixel each frame, and what
+// is remembered of it mixed in.
+
+use core::math3d::{Mat4, Vec3};
+use ebegine::gpu::{Format, Texture, Tier};
+use ebegine::post::{Taa, TaaSettings};
+use ebegine::render;
+use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, SceneSettings, SceneTargets, View, ViewId, Viewport};
+
+/// What joins the frames of a stage's views.
+fn joiner(stage: &mut Stage) -> Taa {
+    match Taa::new(&stage.gpu, &mut stage.library) {
+        Ok(taa) => taa,
+        Err(error) => panic("nothing to join frames with: {}", error.message()),
+    }
+}
+
+/// One frame of the view `id`, moved by a part of a pixel and joined to the ones before:
+/// the scene as it was drawn, and the picture the frames make together.
+fn joined_frame(stage: &mut Stage, graph: &mut FrameGraph, taa: &mut Taa, id: ViewId, view: &View, list: &DrawList, how: &TaaSettings) -> (SceneTargets, Texture) {
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, ..SceneSettings::new().jittered() };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, graph, id, view, &Lighting::new(), list, &settings);
+    let joined = taa.resolve(&stage.gpu, &encoder, graph, id, &scene, how);
+    stage.gpu.submit(encoder);
+    (scene, joined)
+}
+
+/// The red of every texel of a 64 by 64 target of half floats, rows from the top.
+fn reds(stage: &Stage, texture: &Texture) -> Vec<f32> {
+    let bytes = stage.gpu.read_texture(texture, 0, 0).unwrap();
+    let texel = bytes.len() / (64 * 64);
+    let mut found: Vec<f32> = Vec::new();
+    for i in 0..64 * 64 {
+        found.push(render::half_to_f32(bytes[i * texel] as u16 | (bytes[i * texel + 1] as u16) << 8));
+    }
+    found
+}
+
+/// How many texels are neither black nor red.
+fn between(reds: [f32]) -> i32 {
+    let mut count = 0;
+    for red in reds.iter() {
+        if *red > 0.03 && *red < 0.97 {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The camera of the tests, `right` units to the right of where it stands.
+fn front_from(right: f32) -> View {
+    Camera::orthographic(2.0).looking_at(Vec3::new(right, 0.0, 5.0), Vec3::new(right, 0.0, 0.0), Vec3::Y).seen_in(Viewport::new(64, 64))
+}
+
+// a texel is a 32nd of a unit: a plate of one unit moved right by `texels` has its left
+// edge that far into the column of texels 16
+fn plate_into(list: &mut DrawList, plate: &render::Mesh, red: &render::Material, texels: f32) {
+    list.draw(plate, red, Mat4::from_translation(Vec3::new(texels / 32.0, 0.0, 0.0)));
+}
+
+#[test]
+fn a_scene_without_a_prepass_has_nothing_to_join_it_by() {
+    let mut stage = stage(Format::Rgba8);
+    let mut taa = joiner(&mut stage);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    // four samples a texel are drawn the plain way on every tier
+    graph.begin();
+    stage.renderer.begin(&stage.gpu, 0.0);
+    let encoder = stage.gpu.encoder("frame");
+    let settings = SceneSettings { sky: false, ..SceneSettings::new().jittered().multisampled(4) };
+    let scene = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &list, &settings);
+    let joined = taa.resolve(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &scene, &TaaSettings::new());
+    stage.gpu.submit(encoder);
+    assert(scene.motion.is_none());
+    assert_eq(joined.view().id(), scene.color.view().id());
+    assert(!graph.has("taa"));
+    // and the picture was not moved
+    assert_eq((scene.jitter.x, scene.jitter.y), (0.0, 0.0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_picture_is_moved_by_a_part_of_a_pixel_that_comes_round_again() {
+    let mut places: Vec<(f32, f32)> = Vec::new();
+    for frame in 0..16u64 {
+        let by = render::jitter_of(frame);
+        assert(by.x >= -0.5 && by.x < 0.5 && by.y >= -0.5 && by.y < 0.5);
+        places.push((by.x, by.y));
+    }
+    for i in 0..8 {
+        assert_eq(places[i], places[i + 8]);
+        for j in 0..i {
+            assert(places[i] != places[j]);
+        }
+    }
+    // they lie to every side of the middle
+    let (mut left, mut above) = (0, 0);
+    for i in 0..8 {
+        if places[i].0 < 0.0 {
+            left += 1;
+        }
+        if places[i].1 < 0.0 {
+            above += 1;
+        }
+    }
+    assert(left >= 3 && left <= 5 && above >= 3 && above <= 5);
+}
+
+#[test]
+fn frames_joined_over_time_smooth_the_edges_of_what_stands_still() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut taa = joiner(&mut stage);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    // a plate turned a little, so that every edge of it crosses texels
+    list.draw(&plate, &red, Mat4::from_rotation_z(0.3));
+    let mut graph = FrameGraph::new();
+    let how = TaaSettings::new();
+
+    // the first frame is as it was drawn: a texel is red or it is not
+    let (scene, joined) = joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &how);
+    assert_eq((graph.passes()[0].as_str(), graph.passes()[1].as_str(), graph.passes()[2].as_str()), ("scene prepass", "scene", "taa"));
+    assert(graph.has("taa"));
+    assert((joined.width(), joined.height()) == (64, 64) && joined.format() == Format::Rgba16Float);
+    assert(joined.view().id() != scene.color.view().id());
+    assert_eq(between(reds(&stage, &scene.color).as_slice()), 0);
+    assert_eq(between(reds(&stage, &joined).as_slice()), 0);
+    assert(scene.jitter.x != 0.0 || scene.jitter.y != 0.0);
+
+    // after a while every frame is still stairs, and what they make together is not
+    let mut last = (scene, joined);
+    for _ in 0..40 {
+        last = joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &how);
+    }
+    assert_eq(between(reds(&stage, &last.0.color).as_slice()), 0);
+    let soft = reds(&stage, &last.1);
+    assert(between(soft.as_slice()) > 60);
+    // away from the edges nothing changed
+    assert(soft[32 * 64 + 32] > 0.999 && soft[32 * 64 + 32] < 1.001);
+    assert(soft[4 * 64 + 4] < 0.001 && soft[60 * 64 + 32] < 0.001);
+
+    // what was remembered can be forgotten: the frame as it is again
+    let (_, cut) = joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &TaaSettings { forget: true, ..how });
+    assert_eq(between(reds(&stage, &cut).as_slice()), 0);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn an_edge_within_a_texel_comes_out_as_the_part_it_covers() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut taa = joiner(&mut stage);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut graph = FrameGraph::new();
+    for (into, least, most) in [(0.2f32, 0.6f32, 0.95f32), (0.8, 0.05, 0.4)] {
+        // the plate's left edge is `into` of the way through the texels of column 16
+        let mut list = DrawList::new();
+        plate_into(&mut list, &plate, &red, into);
+        let mut joined = None;
+        for frame in 0..48 {
+            let how = TaaSettings { forget: frame == 0, ..TaaSettings::new() };
+            joined = Some(joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &how).1.clone());
+        }
+        let soft = reds(&stage, &joined.unwrap());
+        let row = 32 * 64;
+        assert(soft[row + 15] < 0.001);
+        assert(soft[row + 16] > least && soft[row + 16] < most);
+        assert(soft[row + 17] > 0.999);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn what_stands_still_has_not_moved_though_the_picture_is() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut taa = joiner(&mut stage);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let mut graph = FrameGraph::new();
+    let how = TaaSettings::new();
+    let (first, _) = joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &how);
+    let (second, _) = joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &how);
+    assert(first.jitter.x != second.jitter.x && first.jitter.y != second.jitter.y);
+    let motion = match &second.motion {
+        Some(motion) => motion.clone(),
+        None => panic("no motion"),
+    };
+    for (x, y) in [(32usize, 32usize), (20, 44), (46, 18)] {
+        assert_eq(moved(&stage, &motion, x, y), (0.0, 0.0));
+    }
+    // a point that does not move is where it was
+    let same = second.clip_before_from_clip.to_cols_array();
+    let identity = Mat4::IDENTITY.to_cols_array();
+    for i in 0..16 {
+        assert((same[i] - identity[i]).abs() < 0.0001);
+    }
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn nothing_trails_behind_what_moves() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut taa = joiner(&mut stage);
+    let (plate, red) = (plate(&stage, 0.5), red(&stage));
+    let mut graph = FrameGraph::new();
+    let how = TaaSettings::new();
+    let mut joined = None;
+    for frame in 0..24 {
+        // twenty frames on the left, then to the right by eight texels a frame
+        let x = if frame < 20 { -0.5 } else { -0.5 + 0.25 * (frame - 19) as f32 };
+        let mut list = DrawList::new();
+        list.key(7);
+        list.draw(&plate, &red, Mat4::from_translation(Vec3::new(x, 0.0, 0.0)));
+        list.key(0);
+        joined = Some(joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &how).1.clone());
+    }
+    // it is at 0.5 now: texels 40 to 56, and was at texels 8 to 24 for a long time
+    let seen = reds(&stage, &joined.unwrap());
+    let row = 32 * 64;
+    assert(seen[row + 48] > 0.99);
+    assert(seen[row + 16] < 0.01 && seen[row + 12] < 0.01 && seen[row + 20] < 0.01);
+    // nor where it was a frame ago
+    assert(seen[row + 34] < 0.01);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_camera_that_moves_takes_what_is_remembered_with_it() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut taa = joiner(&mut stage);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut list = DrawList::new();
+    plate_into(&mut list, &plate, &red, 0.55);
+    let mut graph = FrameGraph::new();
+    let how = TaaSettings::new();
+    let mut joined = None;
+    for _ in 0..40 {
+        joined = Some(joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front(), &list, &how).1.clone());
+    }
+    let row = 32 * 64;
+    let still = reds(&stage, &joined.unwrap());
+    assert(still[row + 16] > 0.25 && still[row + 16] < 0.75);
+    // the camera steps four texels to the right: everything is four texels further left,
+    // the edge with the softness it had, where one frame alone has stairs
+    let (scene, after) = joined_frame(&mut stage, &mut graph, &mut taa, ViewId::MAIN, &front_from(0.125), &list, &how);
+    let alone = reds(&stage, &scene.color);
+    assert(alone[row + 12] == 0.0 || alone[row + 12] == 1.0);
+    let moving = reds(&stage, &after);
+    assert(moving[row + 11] < 0.001 && moving[row + 13] > 0.999);
+    assert(moving[row + 12] > 0.25 && moving[row + 12] < 0.75);
+    assert((moving[row + 12] - still[row + 16]).abs() < 0.2);
+    // where a point that stands still was a frame ago: four texels of sixty-four further
+    // right, an eighth of clip space
+    assert((scene.clip_before_from_clip.w_axis.x - 0.125).abs() < 0.0001);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn each_view_remembers_its_own_frames() {
+    let mut stage = stage(Format::Rgba8);
+    if !stage.gpu.tier().at_least(Tier::High) {
+        return;
+    }
+    let mut taa = joiner(&mut stage);
+    let (plate, red) = (plate(&stage, 1.0), red(&stage));
+    let mut whole = DrawList::new();
+    whole.draw(&plate, &red, Mat4::IDENTITY);
+    let empty = DrawList::new();
+    let mut graph = FrameGraph::new();
+    let how = TaaSettings::new();
+    let other = ViewId::new(1);
+    let mut pictures = None;
+    for _ in 0..3 {
+        // two views a frame: one of a plate, one of nothing
+        graph.begin();
+        stage.renderer.begin(&stage.gpu, 0.0);
+        let encoder = stage.gpu.encoder("frame");
+        let settings = SceneSettings { sky: false, ..SceneSettings::new().jittered() };
+        let first = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &front(), &Lighting::new(), &whole, &settings);
+        let one = taa.resolve(&stage.gpu, &encoder, &mut graph, ViewId::MAIN, &first, &how);
+        let second = stage.renderer.render_view(&stage.gpu, &encoder, &mut graph, other, &front(), &Lighting::new(), &empty, &settings);
+        let two = taa.resolve(&stage.gpu, &encoder, &mut graph, other, &second, &how);
+        stage.gpu.submit(encoder);
+        pictures = Some((one, two));
+    }
+    assert(graph.has("taa") && graph.has("taa 1"));
+    let (one, two) = pictures.unwrap();
+    assert(reds(&stage, &one)[32 * 64 + 32] > 0.999);
+    assert(reds(&stage, &two)[32 * 64 + 32] < 0.001);
+    assert(clean(&mut stage));
+}

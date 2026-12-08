@@ -1,0 +1,435 @@
+//! Shaders and render pipelines.
+
+use ebegine::kit::LoadTimer;
+use wgpu;
+
+/// Compiled WGSL: the vertex and fragment functions of pipelines.
+pub struct Shader {
+    raw: wgpu::ShaderModule,
+}
+
+impl Shader {
+    /// The wgpu shader module itself. Not portable.
+    pub fn raw(&self) -> &wgpu::ShaderModule {
+        &self.raw
+    }
+}
+
+/// One attribute of a vertex: where it is in the vertex's bytes and which `@location` of
+/// the vertex function it is.
+#[copy]
+pub struct VertexAttr {
+    /// The `@location` in the shader.
+    pub location: u32,
+    /// What it is in the buffer.
+    pub format: VertexFormat,
+    /// Where it starts in the vertex, in bytes.
+    pub offset: u32,
+}
+
+impl VertexAttr {
+    /// An attribute.
+    pub fn new(location: u32, format: VertexFormat, offset: u32) -> VertexAttr {
+        VertexAttr { location, format, offset }
+    }
+}
+
+/// How the vertices of one vertex buffer are laid out.
+#[copy]
+pub struct VertexLayout {
+    /// The bytes from one vertex to the next.
+    pub stride: u32,
+    /// The buffer holds a value for each instance, not for each vertex.
+    pub instanced: bool,
+    /// The attributes of a vertex.
+    pub attrs: [VertexAttr],
+}
+
+impl VertexLayout {
+    /// A buffer of vertices.
+    pub fn new(stride: u32, attrs: [VertexAttr]) -> VertexLayout {
+        VertexLayout { stride, instanced: false, attrs }
+    }
+
+    /// A buffer of values that change with each instance.
+    pub fn instanced(stride: u32, attrs: [VertexAttr]) -> VertexLayout {
+        VertexLayout { stride, instanced: true, attrs }
+    }
+}
+
+/// How a pipeline writes one colour target of a pass.
+#[copy]
+pub struct ColorTarget {
+    /// The target's format.
+    pub format: Format,
+    /// How what is drawn joins what is there.
+    pub blend: Blend,
+    /// Whether the colour is written at all: false for a pipeline that only fills depth or
+    /// stencil. When true, [ColorTarget::write_mask] chooses which channels are written.
+    pub write: bool,
+    /// Which of red, green, blue and alpha are written ([ColorMask::ALL] by default).
+    pub write_mask: u64,
+}
+
+impl ColorTarget {
+    /// Replaces what is there, writing all four channels.
+    pub fn new(format: Format) -> ColorTarget {
+        ColorTarget { format, blend: Blend::Replace, write: true, write_mask: ColorMask::ALL }
+    }
+
+    /// Blended with what is there, writing all four channels.
+    pub fn blended(format: Format, blend: Blend) -> ColorTarget {
+        ColorTarget { format, blend, write: true, write_mask: ColorMask::ALL }
+    }
+
+    /// The same target writing only the channels of `mask` ([ColorMask::RED], etc.).
+    pub fn with_mask(self, mask: u64) -> ColorTarget {
+        ColorTarget { write: mask != ColorMask::NONE, write_mask: mask, ..self }
+    }
+}
+
+/// How a pipeline tests and updates the stencil buffer for one side of a triangle.
+#[copy]
+pub struct StencilFace {
+    /// How the reference value ([RenderPass::set_stencil_reference]) compares to the stored
+    /// stencil value for the test to pass.
+    pub compare: Compare,
+    /// What becomes of the stored stencil value when the stencil test fails.
+    pub fail: StencilOp,
+    /// What becomes of it when the stencil test passes and the depth test fails.
+    pub depth_fail: StencilOp,
+    /// What becomes of it when both pass.
+    pub pass: StencilOp,
+}
+
+impl StencilFace {
+    /// Always passes and keeps the stored value: no stencil effect.
+    pub fn keep() -> StencilFace {
+        StencilFace { compare: Compare::Always, fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep }
+    }
+
+    /// Always passes and writes the reference value when depth passes.
+    pub fn replace() -> StencilFace {
+        StencilFace { compare: Compare::Always, fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Replace }
+    }
+
+    /// Passes when the stored value equals the reference value, keeping it unchanged.
+    pub fn equal() -> StencilFace {
+        StencilFace { compare: Compare::Equal, fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep }
+    }
+
+    /// Passes when the stored value differs from the reference value, keeping it unchanged.
+    pub fn not_equal() -> StencilFace {
+        StencilFace { compare: Compare::NotEqual, fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep }
+    }
+
+    fn raw(self) -> wgpu::StencilFaceState {
+        wgpu::StencilFaceState { compare: self.compare.raw(), fail_op: self.fail.raw(), depth_fail_op: self.depth_fail.raw(), pass_op: self.pass.raw() }
+    }
+}
+
+/// How a pipeline uses the stencil channel of a depth-stencil target.
+#[copy]
+pub struct StencilState {
+    /// Stencil operations for front-facing triangles.
+    pub front: StencilFace,
+    /// Stencil operations for back-facing triangles.
+    pub back: StencilFace,
+    /// Bitmask applied to both reference and stored values before comparing.
+    pub read_mask: u32,
+    /// Bitmask applied to stencil writes.
+    pub write_mask: u32,
+}
+
+impl StencilState {
+    /// No stencil testing or writing (the default).
+    pub fn disabled() -> StencilState {
+        StencilState { front: StencilFace::keep(), back: StencilFace::keep(), read_mask: 0xFF, write_mask: 0xFF }
+    }
+
+    /// Writes the reference value (masked by `mask`) into the stencil buffer on every drawn
+    /// fragment (front and back).
+    pub fn write_mask(mask: u32) -> StencilState {
+        StencilState { front: StencilFace::replace(), back: StencilFace::replace(), read_mask: 0xFF, write_mask: mask }
+    }
+
+    /// Draws only where the stored stencil value equals the reference value (under `mask`),
+    /// leaving the stencil buffer unchanged.
+    pub fn test_equal(mask: u32) -> StencilState {
+        StencilState { front: StencilFace::equal(), back: StencilFace::equal(), read_mask: mask, write_mask: 0 }
+    }
+
+    /// Draws only where the stored stencil value differs from the reference value (under
+    /// `mask`), leaving the stencil buffer unchanged.
+    pub fn test_not_equal(mask: u32) -> StencilState {
+        StencilState { front: StencilFace::not_equal(), back: StencilFace::not_equal(), read_mask: mask, write_mask: 0 }
+    }
+}
+
+/// How a pipeline uses the depth (and optional stencil) target of a pass.
+#[copy]
+pub struct DepthState {
+    /// The depth target's format.
+    pub format: Format,
+    /// Whether what is drawn leaves its depth behind.
+    pub write: bool,
+    /// The test a fragment's depth passes to be drawn. Depth runs from 0 (near) to 1.
+    pub compare: Compare,
+    /// A constant pushed onto each depth, in the smallest steps of the format: for shadow
+    /// maps.
+    pub bias: i32,
+    /// A push that grows with the slope of the surface: for shadow maps.
+    pub slope_bias: f32,
+    /// The maximum depth bias applied; 0 for no clamp.
+    pub bias_clamp: f32,
+    /// Stencil test and operations (ignored when `format` has no stencil channel).
+    pub stencil: StencilState,
+}
+
+impl DepthState {
+    /// Tests and writes: what solid things are drawn with.
+    pub fn new(format: Format) -> DepthState {
+        DepthState { format, write: true, compare: Compare::Less, bias: 0, slope_bias: 0.0, bias_clamp: 0.0, stencil: StencilState::disabled() }
+    }
+
+    /// Tests and leaves the depth as it is: what see-through things are drawn with.
+    pub fn read_only(format: Format) -> DepthState {
+        DepthState { write: false, compare: Compare::LessEqual, ..DepthState::new(format) }
+    }
+
+    /// Leaves depth untested and unwritten while applying `stencil` on a depth-stencil
+    /// target (such as 2D stencil masking).
+    pub fn stencil_only(format: Format, stencil: StencilState) -> DepthState {
+        DepthState { write: false, compare: Compare::Always, stencil, ..DepthState::new(format) }
+    }
+}
+
+/// What [Gpu::pipeline] makes.
+pub struct PipelineDesc {
+    /// A name for error messages and GPU debuggers.
+    pub label: str,
+    /// The shader with both functions.
+    pub shader: &Shader,
+    /// The name of the `@vertex` function.
+    pub vertex_entry: str,
+    /// The name of the `@fragment` function; empty for a pipeline that only fills depth.
+    pub fragment_entry: str,
+    /// The layout of each `@group` the shader has, in order. At most 4.
+    pub layouts: [&BindLayout],
+    /// The layout of each vertex buffer, in the order of their slots.
+    pub buffers: [VertexLayout],
+    /// The colour targets of the passes it draws in. At most 4.
+    pub targets: [ColorTarget],
+    /// How it uses the depth target, when the pass has one.
+    pub depth: Option<DepthState>,
+    /// Which side of a triangle is left out.
+    pub cull: Cull,
+    /// Which winding order is considered the front face.
+    pub front_face: FrontFace,
+    /// Solid triangles or wireframe edges ([Caps::wireframe]).
+    pub fill_mode: FillMode,
+    /// What the vertices make.
+    pub topology: Topology,
+    /// Samples per texel of the targets.
+    pub samples: u32,
+    /// With multisampling: the alpha a fragment writes decides how many of its samples are
+    /// covered, which gives cut-out edges that are smooth.
+    pub alpha_to_coverage: bool,
+}
+
+impl PipelineDesc {
+    /// Triangles with back faces left out, no depth, one sample; the functions are called
+    /// `vs` and `fs`.
+    pub fn new(shader: &Shader, layouts: [&BindLayout], buffers: [VertexLayout], targets: [ColorTarget]) -> PipelineDesc {
+        PipelineDesc {
+            label: "",
+            shader,
+            vertex_entry: "vs",
+            fragment_entry: "fs",
+            layouts,
+            buffers,
+            targets,
+            depth: None,
+            cull: Cull::Back,
+            front_face: FrontFace::Ccw,
+            fill_mode: FillMode::Solid,
+            topology: Topology::Triangles,
+            samples: 1,
+            alpha_to_coverage: false,
+        }
+    }
+}
+
+/// How draws turn vertices into texels: a shader, the layouts it reads, and the state of
+/// the targets.
+pub struct Pipeline {
+    raw: wgpu::RenderPipeline,
+}
+
+impl Pipeline {
+    /// The wgpu pipeline itself. Not portable.
+    pub fn raw(&self) -> &wgpu::RenderPipeline {
+        &self.raw
+    }
+}
+
+impl Gpu {
+    /// Compiles WGSL. A mistake in it is the error, with the compiler's message and the
+    /// place.
+    pub fn shader(&self, label: str, wgsl: str) -> Result<Shader, Error> {
+        let timer = LoadTimer::start();
+        let made = match self.device.create_shader_module(label, wgsl) {
+            Ok(raw) => Ok(Shader { raw }),
+            Err(error) => Err(Error::Shader(String::from(error.message()))),
+        };
+        timer.done("shader", label);
+        made
+    }
+
+    /// Compiles several pieces of WGSL, each a label and its text, and waits once to hear
+    /// about them all: what [Gpu::shader] would have given for each, in their order. In a
+    /// browser each wait lets the page's events run, so a renderer with dozens of shaders
+    /// starts sooner this way.
+    pub fn shaders(&self, sources: [(str, str)]) -> Vec<Result<Shader, Error>> {
+        let timer = LoadTimer::start();
+        let mut made: Vec<wgpu::ShaderModule> = Vec::with_capacity(sources.len());
+        for source in sources.iter() {
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            made.push(self.device.create_shader_module_unchecked(source.0, source.1));
+        }
+        // scopes nest, and an error goes to the one pushed last before it: each scope
+        // holds back what is wrong with its own shader and no other's
+        let answers = self.device.pop_error_scopes(sources.len());
+        let mut shaders: Vec<Result<Shader, Error>> = Vec::with_capacity(sources.len());
+        let mut index = 0;
+        for raw in made.into_iter() {
+            match &answers[index] {
+                Some(error) => shaders.push(Err(Error::Shader(String::from(error.message())))),
+                None => shaders.push(Ok(Shader { raw })),
+            }
+            index += 1;
+        }
+        if sources.len() > 0 {
+            timer.done("shaders", format("{} x{}", sources[0].0, sources.len()).as_str());
+        }
+        shaders
+    }
+
+    /// Compiles WGSL without waiting to hear whether it compiled, for the ones made in the
+    /// middle of a frame: a mistake in it is counted among the GPU's errors
+    /// ([Gpu::error_count], [Gpu::take_errors]) a little later, and pipelines made of the
+    /// shader draw nothing.
+    pub fn shader_now(&self, label: str, wgsl: str) -> Shader {
+        let timer = LoadTimer::start();
+        let shader = Shader { raw: self.device.create_shader_module_unchecked(label, wgsl) };
+        timer.done("shader", label);
+        shader
+    }
+
+    /// Makes a pipeline. One that does not fit its shader (a `@location` without an
+    /// attribute, a `@group` whose layout differs) is the error.
+    ///
+    /// In a browser the answer is waited for by letting the page's events run, and the
+    /// page takes back the canvas texture of a frame that is being drawn: make pipelines
+    /// before the loop, or with [pipeline_now](Gpu::pipeline_now) inside it. The same
+    /// holds for [shader](Gpu::shader).
+    pub fn pipeline(&self, desc: &PipelineDesc) -> Result<Pipeline, Error> {
+        let timer = LoadTimer::start();
+        let made = self.make_pipeline(desc, true);
+        timer.done("pipeline", desc.label);
+        made
+    }
+
+    /// Makes a pipeline without waiting to hear whether it fits its shader, for the ones
+    /// made in the middle of a frame. The error here is only what is known without
+    /// asking; a misfit is counted among the GPU's errors ([Gpu::error_count],
+    /// [Gpu::take_errors]) a little later, and the pipeline draws nothing.
+    pub fn pipeline_now(&self, desc: &PipelineDesc) -> Result<Pipeline, Error> {
+        let timer = LoadTimer::start();
+        let made = self.make_pipeline(desc, false);
+        timer.done("pipeline", desc.label);
+        made
+    }
+
+    fn make_pipeline(&self, desc: &PipelineDesc, wait: bool) -> Result<Pipeline, Error> {
+        if desc.layouts.len() > 4 || desc.targets.len() > 4 {
+            return Err(Error::Pipeline(format("pipeline `{}`: at most 4 bind groups and 4 colour targets", desc.label)));
+        }
+        let mut layouts: Vec<&wgpu::BindGroupLayout> = Vec::new();
+        for layout in desc.layouts.iter() {
+            layouts.push(&layout.raw);
+        }
+        let layout = self.device.create_pipeline_layout(desc.label, layouts.as_slice());
+
+        // the attributes of every buffer, kept while the descriptor points into them
+        let mut attrs: Vec<Vec<wgpu::VertexAttribute>> = Vec::new();
+        for buffer in desc.buffers.iter() {
+            let mut of_buffer = Vec::new();
+            for attr in buffer.attrs.iter() {
+                of_buffer.push(wgpu::VertexAttribute::new(attr.location, attr.format.raw(), attr.offset as u64));
+            }
+            attrs.push(of_buffer);
+        }
+        let mut buffers: Vec<wgpu::VertexBufferLayout> = Vec::new();
+        let mut i = 0;
+        while i < desc.buffers.len() {
+            let of_buffer = attrs[i].as_slice();
+            if desc.buffers[i].instanced {
+                buffers.push(wgpu::VertexBufferLayout::instanced(desc.buffers[i].stride as u64, of_buffer));
+            } else {
+                buffers.push(wgpu::VertexBufferLayout::new(desc.buffers[i].stride as u64, of_buffer));
+            }
+            i += 1;
+        }
+
+        let mut targets: Vec<wgpu::ColorTargetState> = Vec::new();
+        for target in desc.targets.iter() {
+            targets.push(wgpu::ColorTargetState {
+                format: target.format.raw(),
+                blend: target.blend.raw(),
+                write_mask: if target.write { target.write_mask } else { wgpu::COLOR_WRITE_MASK_NONE },
+            });
+        }
+        let depth_stencil = match desc.depth {
+            Some(depth) => Some(wgpu::DepthStencilState {
+                depth_write_enabled: depth.write,
+                depth_bias: depth.bias,
+                depth_bias_slope_scale: depth.slope_bias,
+                depth_bias_clamp: depth.bias_clamp,
+                stencil_front: depth.stencil.front.raw(),
+                stencil_back: depth.stencil.back.raw(),
+                stencil_read_mask: depth.stencil.read_mask,
+                stencil_write_mask: depth.stencil.write_mask,
+                ..wgpu::DepthStencilState::new(depth.format.raw(), depth.compare.raw())
+            }),
+            None => None,
+        };
+        let fragment = if desc.fragment_entry.is_empty() {
+            None
+        } else {
+            Some(wgpu::FragmentState { module: &desc.shader.raw, entry_point: desc.fragment_entry, constants: [].as_slice(), targets: targets.as_slice() })
+        };
+        let descriptor = wgpu::RenderPipelineDescriptor {
+            label: desc.label,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &desc.shader.raw, entry_point: desc.vertex_entry, constants: [].as_slice(), buffers: buffers.as_slice() },
+            primitive: wgpu::PrimitiveState {
+                topology: desc.topology.raw(),
+                front_face: desc.front_face.raw(),
+                cull_mode: desc.cull.raw(),
+                polygon_mode: desc.fill_mode.raw(),
+                ..wgpu::PrimitiveState::new()
+            },
+            depth_stencil,
+            multisample: wgpu::MultisampleState { alpha_to_coverage_enabled: desc.alpha_to_coverage, ..wgpu::MultisampleState::samples(desc.samples) },
+            fragment,
+        };
+        if !wait {
+            return Ok(Pipeline { raw: self.device.create_render_pipeline_unchecked(&descriptor) });
+        }
+        match self.device.create_render_pipeline(&descriptor) {
+            Ok(raw) => Ok(Pipeline { raw }),
+            Err(error) => Err(Error::Pipeline(String::from(error.message()))),
+        }
+    }
+}

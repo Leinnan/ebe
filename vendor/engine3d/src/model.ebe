@@ -1,0 +1,89 @@
+// Models loaded from files (glTF, OBJ, IQM), drawn lit and skinned by the renderer.
+
+use core::math3d::Mat4;
+use raylib;
+use raylib::{Color, Matrix, Model, Texture};
+
+impl PbrMaterial {
+    /// A material for each of `model`'s, in order, as [Renderer::draw_model] takes them: the
+    /// colour and its texture, the normal, occlusion and emissive maps, and how metallic and
+    /// rough it is. raylib reads the metal and roughness factors of a glTF material only with
+    /// its metallic-roughness texture, which it splits in two and is left out here; without
+    /// one the material is not metallic, of roughness 0.8. Normal maps need meshes with
+    /// tangents.
+    pub fn from_model(model: &Model) -> Vec<PbrMaterial> {
+        let default_id = unchecked { raylib::rlGetTextureIdDefault() };
+        let texture = |t: Texture| -> Option<Texture> { if t.id == 0 || t.id == default_id { None } else { Some(t) } };
+        let mut out = Vec::with_capacity(model.material_count as usize);
+        for i in 0..model.material_count {
+            let m = model.material(i);
+            let map = |k: i32| -> raylib::MaterialMap { unchecked { m.maps.add(k as usize).read() } };
+            let albedo = map(raylib::MATERIAL_MAP_ALBEDO);
+            let metal = map(raylib::MATERIAL_MAP_METALNESS);
+            let rough = map(raylib::MATERIAL_MAP_ROUGHNESS);
+            let emission = map(raylib::MATERIAL_MAP_EMISSION);
+            let factors = metal.texture.id != 0;
+            let mut p = PbrMaterial::new(albedo.color);
+            p.base_texture = texture(albedo.texture);
+            p.metallic = if factors { metal.value } else { 0.0 };
+            p.roughness = if factors { rough.value } else { 0.8 };
+            p.normal_texture = texture(map(raylib::MATERIAL_MAP_NORMAL).texture);
+            p.occlusion_texture = texture(map(raylib::MATERIAL_MAP_OCCLUSION).texture);
+            p.emissive = Color::rgb(emission.color.r, emission.color.g, emission.color.b);
+            p.emissive_texture = texture(emission.texture);
+            if p.emissive_texture.is_some() && p.emissive.r == 0 && p.emissive.g == 0 && p.emissive.b == 0 {
+                p.emissive = Color::rgb(255, 255, 255);
+            }
+            out.push(p);
+        }
+        out
+    }
+}
+
+impl Renderer {
+    /// Draws each mesh of `model` lit, with the one of `materials` its material index picks
+    /// (the last for an index past them; [PbrMaterial::from_model] gives one each), placed by
+    /// `transform` after the model's own transform. Meshes with bone weights are skinned on
+    /// the GPU by the model's bone matrices, which [Pose::apply] works out. Call between
+    /// [Camera::begin] and [Camera::end], after [Renderer::prepare].
+    pub fn draw_model(&self, model: &Model, materials: [PbrMaterial], transform: Mat4) {
+        self.draw_model_with(model, materials, transform, false);
+    }
+
+    /// Draws `model` into the shadow map as a caster, skinned as [Renderer::draw_model] draws
+    /// it; between [Renderer::begin_shadow] and [Renderer::end_shadow].
+    pub fn draw_shadow_model(&self, model: &Model, materials: [PbrMaterial], transform: Mat4) {
+        self.draw_model_with(model, materials, transform, true);
+    }
+
+    fn draw_model_with(&self, model: &Model, materials: [PbrMaterial], transform: Mat4, shadow: bool) {
+        if materials.is_empty() {
+            panic("draw_model needs a material");
+        }
+        let place = Matrix::from_math3d(transform * model.transform.to_math3d());
+        let bones = model.bone_count();
+        let gpu = bones > 0 && bones as usize <= MAX_BONES && !unchecked { model.bone_matrices.is_null() };
+        for i in 0..model.mesh_count {
+            let mesh = *model.mesh(i);
+            let index = unchecked { model.mesh_material.add(i as usize).read() };
+            let material = &materials[(index.max(0) as usize).min(materials.len() - 1)];
+            let p = &self.programs[material.surface.index as usize];
+            let (shader, skinned, matrices) = if shadow { (p.depth, p.depth_skinned, p.depth_bones) } else { (p.shader, p.locs.skinned, p.locs.bones) };
+            let m = if shadow { self.depth_material(material) } else { self.lit_material(material) };
+            let skin = gpu && !unchecked { mesh.bone_indices.is_null() || mesh.bone_weights.is_null() };
+            if skin {
+                raylib::set_shader_value_i32(shader, skinned, 1);
+                unchecked {
+                    raylib::rlEnableShader(shader.id);
+                    raylib::rlSetUniformMatrices(matrices, model.bone_matrices, bones);
+                }
+            }
+            begin_sides(material);
+            raylib::draw_mesh(mesh, m, place);
+            end_sides(material);
+            if skin {
+                raylib::set_shader_value_i32(shader, skinned, 0);
+            }
+        }
+    }
+}

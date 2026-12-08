@@ -1,0 +1,127 @@
+//! Looking for a scene's light ahead of time, a little a frame: [Baker].
+//!
+//! The volumes a scene keeps its light in ([Renderer::set_irradiance]) and the places it
+//! is mirrored from ([Renderer::set_probes]) are filled by drawing the scene many times
+//! over, which is too much for one frame of a game that goes on. A baker goes through
+//! them a step a frame: every place of every volume, as many times as light is followed
+//! from surface to surface, and then every probe, twice, so that what is mirrored shows
+//! what mirrors it and the light the volumes keep.
+//!
+//! ```ebe no_run
+//! # use core::fs;
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::shader::Library;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let filter = EnvironmentFilter::new(app.gpu(), &mut library)?;
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let list = DrawList::new();
+//! # let (center, size) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(12.0, 4.0, 8.0));
+//! renderer.set_irradiance(app.gpu(), [IrradianceVolume::room(center, size, 2.0)].as_slice());
+//! renderer.set_probes(app.gpu(), [Probe::room(center, size)].as_slice(), 128);
+//! let mut baker = Baker::new(3);
+//! // in each frame, after `renderer.begin`, until it says it is done:
+//! if baker.step(&mut renderer, app.gpu(), &filter, &lighting, &list, 16) {
+//!     fs::write("room.probes", renderer.irradiance_bytes(app.gpu())?.as_slice())?;
+//! }
+//! ```
+
+use ebegine::gpu::Gpu;
+
+/// What goes through a scene's volumes and probes, a step at a time.
+pub struct Baker {
+    // how many times every place of the volumes is looked from, and how many it has been
+    times: u32,
+    time: u32,
+    // the volume and the place in it that are next
+    volume: usize,
+    place: u32,
+    // the probe that is next, and how many times all of them have been drawn
+    probe: usize,
+    round: u32,
+    done: bool,
+}
+
+impl Baker {
+    /// A baker that follows light by way of `bounces` surfaces, one at least: every place
+    /// of the scene's volumes is looked from that many times.
+    pub fn new(bounces: u32) -> Baker {
+        Baker { times: if bounces < 1 { 1 } else { bounces }, time: 0, volume: 0, place: 0, probe: 0, round: 0, done: false }
+    }
+
+    /// Whether nothing is left to look for.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// How much of the work is done, 0 to 1, counting each place of a volume as one
+    /// piece of it and each probe as eight.
+    pub fn progress(&self, renderer: &Renderer) -> f32 {
+        if self.done {
+            return 1.0;
+        }
+        let volumes = renderer.irradiance();
+        let (mut places, mut before) = (0u32, 0u32);
+        for i in 0..volumes.len() {
+            if i < self.volume {
+                before += volumes[i].places();
+            }
+            places += volumes[i].places();
+        }
+        let probes = renderer.probes().len() as u32;
+        let whole = places * self.times + probes * 16;
+        if whole == 0 {
+            return 1.0;
+        }
+        let had = if self.time < self.times { places * self.time + before + self.place } else { places * self.times + (self.round * probes + self.probe as u32) * 8 };
+        had as f32 / whole as f32
+    }
+
+    /// Does a frame's part of the work, after [Renderer::begin]: looks from the next
+    /// `places` places of the scene's volumes ([Renderer::bake_irradiance]), or, once all
+    /// of them have been looked from often enough, draws the next of the scene's probes
+    /// ([Renderer::capture_probe]). The scene is `list` under `lighting`, as for the
+    /// frame's own views. True once nothing is left, and from then on.
+    pub fn step(&mut self, renderer: &mut Renderer, gpu: &Gpu, filter: &EnvironmentFilter, lighting: &Lighting, list: &DrawList, places: u32) -> bool {
+        if self.done {
+            return true;
+        }
+        let volumes = renderer.irradiance();
+        if self.time < self.times && volumes.len() > 0 {
+            let mut left = if places < 1 { 1 } else { places };
+            while left > 0 && self.time < self.times {
+                let room = volumes[self.volume];
+                let rest = room.places() - self.place;
+                let count = if left < rest { left } else { rest };
+                renderer.bake_irradiance(gpu, filter, self.volume, self.place, count, lighting, list);
+                self.place += count;
+                left -= count;
+                if self.place >= room.places() {
+                    self.place = 0;
+                    self.volume += 1;
+                    if self.volume >= volumes.len() {
+                        self.volume = 0;
+                        self.time += 1;
+                    }
+                }
+            }
+            return false;
+        }
+        let probes = renderer.probes().len();
+        if self.round < 2 && probes > 0 {
+            renderer.capture_probe(gpu, filter, self.probe, lighting, list);
+            self.probe += 1;
+            if self.probe >= probes {
+                self.probe = 0;
+                self.round += 1;
+            }
+            if self.round < 2 {
+                return false;
+            }
+        }
+        self.done = true;
+        true
+    }
+}

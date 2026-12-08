@@ -1,0 +1,258 @@
+//! Keyframed Hermite/Catmull-Rom animation curves with pre/post loop modes (MonoGame
+//! `Curve` / `CurveKey` parity).
+
+/// How a [Curve] behaves before its first key or after its last key.
+#[copy]
+#[reflect]
+pub enum CurveLoop {
+    /// Clamps to the endpoint key's value.
+    Constant,
+    /// Wraps around to repeat from the opposite end.
+    Cycle,
+    /// Repeats while accumulating the total vertical offset each cycle.
+    CycleOffset,
+    /// Ping-pongs back and forth between the endpoints.
+    Oscillate,
+    /// Extrapolates linearly along the endpoint's tangent.
+    Linear,
+}
+
+/// Automatic tangent calculation rule for [Curve::compute_tangents].
+#[copy]
+#[reflect]
+pub enum CurveTangent {
+    /// Zero slope at every key.
+    Flat,
+    /// Straight-line slope pointing towards the neighbouring key.
+    Linear,
+    /// Smooth Catmull-Rom slope across the previous and next keys.
+    Smooth,
+}
+
+/// One control point on a [Curve].
+#[copy]
+#[reflect]
+pub struct CurveKey {
+    /// Horizontal position (e.g. time in seconds).
+    pub position: f32,
+    /// Value at `position`.
+    pub value: f32,
+    /// Incoming slope (dy/dt arriving from the left).
+    pub tangent_in: f32,
+    /// Outgoing slope (dy/dt leaving to the right).
+    pub tangent_out: f32,
+    /// When true, holds `value` flat until the next key instead of interpolating.
+    pub step: bool,
+}
+
+impl CurveKey {
+    /// A smooth key at `(position, value)` with zero tangents.
+    pub fn new(position: f32, value: f32) -> CurveKey {
+        CurveKey { position, value, tangent_in: 0.0, tangent_out: 0.0, step: false }
+    }
+
+    /// A key with explicit incoming and outgoing tangents.
+    pub fn with_tangents(position: f32, value: f32, tangent_in: f32, tangent_out: f32) -> CurveKey {
+        CurveKey { position, value, tangent_in, tangent_out, step: false }
+    }
+
+    /// A stepped key that holds `value` until the next key.
+    pub fn stepped(position: f32, value: f32) -> CurveKey {
+        CurveKey { position, value, tangent_in: 0.0, tangent_out: 0.0, step: true }
+    }
+}
+
+/// Cubic Hermite interpolation between `(v1, t1)` and `(v2, t2)` at `t` in `0..1`.
+pub fn hermite(v1: f32, t1: f32, v2: f32, t2: f32, t: f32) -> f32 {
+    let t2s = t * t;
+    let t3s = t2s * t;
+    let h00 = 2.0 * t3s - 3.0 * t2s + 1.0;
+    let h10 = t3s - 2.0 * t2s + t;
+    let h01 = -2.0 * t3s + 3.0 * t2s;
+    let h11 = t3s - t2s;
+    h00 * v1 + h10 * t1 + h01 * v2 + h11 * t2
+}
+
+/// Catmull-Rom spline interpolation between `v2` and `v3` (guided by `v1` and `v4`) at `t`
+/// in `0..1`.
+pub fn catmull_rom(v1: f32, v2: f32, v3: f32, v4: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * v2) + (-v1 + v3) * t + (2.0 * v1 - 5.0 * v2 + 4.0 * v3 - v4) * t2 + (-v1 + 3.0 * v2 - 3.0 * v3 + v4) * t3)
+}
+
+/// A 1D piecewise-cubic Hermite curve sorted by [CurveKey::position].
+pub struct Curve {
+    /// Behaviour for positions before the first key.
+    pub pre_loop: CurveLoop,
+    /// Behaviour for positions after the last key.
+    pub post_loop: CurveLoop,
+    keys: Vec<CurveKey>,
+}
+
+impl Curve {
+    /// An empty curve with [CurveLoop::Constant] endpoints.
+    pub fn new() -> Curve {
+        Curve { pre_loop: CurveLoop::Constant, post_loop: CurveLoop::Constant, keys: Vec::new() }
+    }
+
+    /// Inserts `key` keeping keys ordered by ascending `position`.
+    pub fn add_key(&mut self, key: CurveKey) {
+        let mut i = 0;
+        while i < self.keys.len() && self.keys[i].position <= key.position {
+            i += 1;
+        }
+        self.keys.insert(i, key);
+    }
+
+    /// Read-only slice of keys in position order.
+    pub fn keys(&self) -> [CurveKey] {
+        self.keys.as_slice()
+    }
+
+    /// Number of keys.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Recomputes `tangent_in` and `tangent_out` for every key according to `kind`.
+    pub fn compute_tangents(&mut self, kind: CurveTangent) {
+        let n = self.keys.len();
+        if n == 0 {
+            return;
+        }
+        for i in 0..n {
+            let prev = if i > 0 { i - 1 } else { 0 };
+            let next = if i + 1 < n { i + 1 } else { n - 1 };
+            let dp_prev = self.keys[i].position - self.keys[prev].position;
+            let dp_next = self.keys[next].position - self.keys[i].position;
+            let dp_span = self.keys[next].position - self.keys[prev].position;
+            match kind {
+                CurveTangent::Flat => {
+                    self.keys[i].tangent_in = 0.0;
+                    self.keys[i].tangent_out = 0.0;
+                }
+                CurveTangent::Linear => {
+                    let slope_in = if dp_prev > 0.000001 { (self.keys[i].value - self.keys[prev].value) / dp_prev } else { 0.0 };
+                    let slope_out = if dp_next > 0.000001 { (self.keys[next].value - self.keys[i].value) / dp_next } else { 0.0 };
+                    self.keys[i].tangent_in = if i == 0 { slope_out } else { slope_in };
+                    self.keys[i].tangent_out = if i + 1 == n { slope_in } else { slope_out };
+                }
+                CurveTangent::Smooth => {
+                    let slope = if dp_span > 0.000001 { (self.keys[next].value - self.keys[prev].value) / dp_span } else { 0.0 };
+                    self.keys[i].tangent_in = slope;
+                    self.keys[i].tangent_out = slope;
+                }
+            }
+        }
+    }
+
+    /// Evaluates the curve at `position`, applying `pre_loop` or `post_loop` outside the
+    /// key range.
+    pub fn evaluate(&self, position: f32) -> f32 {
+        let n = self.keys.len();
+        if n == 0 {
+            return 0.0;
+        }
+        if n == 1 {
+            return self.keys[0].value;
+        }
+        let first = self.keys[0];
+        let last = self.keys[n - 1];
+        let span = last.position - first.position;
+
+        if position < first.position {
+            return match self.pre_loop {
+                CurveLoop::Constant => first.value,
+                CurveLoop::Linear => first.value + first.tangent_in * (position - first.position),
+                CurveLoop::Cycle => {
+                    if span <= 0.000001 {
+                        first.value
+                    } else {
+                        let cycles = ((first.position - position) / span).ceil();
+                        self.eval_clamped(position + cycles * span)
+                    }
+                }
+                CurveLoop::CycleOffset => {
+                    if span <= 0.000001 {
+                        first.value
+                    } else {
+                        let cycles = ((first.position - position) / span).ceil();
+                        self.eval_clamped(position + cycles * span) - cycles * (last.value - first.value)
+                    }
+                }
+                CurveLoop::Oscillate => {
+                    if span <= 0.000001 {
+                        first.value
+                    } else {
+                        let cycles = ((first.position - position) / span).ceil() as i32;
+                        let wrapped = position + cycles as f32 * span;
+                        let p = if cycles % 2 == 1 { last.position - (wrapped - first.position) } else { wrapped };
+                        self.eval_clamped(p)
+                    }
+                }
+            };
+        }
+        if position > last.position {
+            return match self.post_loop {
+                CurveLoop::Constant => last.value,
+                CurveLoop::Linear => last.value + last.tangent_out * (position - last.position),
+                CurveLoop::Cycle => {
+                    if span <= 0.000001 {
+                        last.value
+                    } else {
+                        let cycles = ((position - first.position) / span).floor();
+                        self.eval_clamped(position - cycles * span)
+                    }
+                }
+                CurveLoop::CycleOffset => {
+                    if span <= 0.000001 {
+                        last.value
+                    } else {
+                        let cycles = ((position - first.position) / span).floor();
+                        self.eval_clamped(position - cycles * span) + cycles * (last.value - first.value)
+                    }
+                }
+                CurveLoop::Oscillate => {
+                    if span <= 0.000001 {
+                        last.value
+                    } else {
+                        let cycles = ((position - first.position) / span).floor() as i32;
+                        let wrapped = position - cycles as f32 * span;
+                        let p = if cycles % 2 == 1 { last.position - (wrapped - first.position) } else { wrapped };
+                        self.eval_clamped(p)
+                    }
+                }
+            };
+        }
+        self.eval_clamped(position)
+    }
+
+    fn eval_clamped(&self, position: f32) -> f32 {
+        let n = self.keys.len();
+        if position <= self.keys[0].position {
+            return self.keys[0].value;
+        }
+        if position >= self.keys[n - 1].position {
+            return self.keys[n - 1].value;
+        }
+        let mut i = 0;
+        while i + 1 < n {
+            let a = self.keys[i];
+            let b = self.keys[i + 1];
+            if position <= b.position {
+                if a.step {
+                    return a.value;
+                }
+                let dt = b.position - a.position;
+                if dt <= 0.000001 {
+                    return a.value;
+                }
+                let t = (position - a.position) / dt;
+                return hermite(a.value, a.tangent_out * dt, b.value, b.tangent_in * dt, t);
+            }
+            i += 1;
+        }
+        self.keys[n - 1].value
+    }
+}

@@ -6,7 +6,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 
 export const INSTALL_HINT =
-  "the `ebe` executable was not found on PATH; build it with `cargo install --path crates/ebe`, or set `ebe.path`";
+  "the `ebe` executable was not found on PATH; install it with `curl -fsSL https://ebe.mevlyshkin.com/install.sh | sh` (`irm https://ebe.mevlyshkin.com/install.ps1 | iex` on Windows), build it with `cargo install --path crates/ebe`, or set `ebe.path`";
 
 function isFile(candidate: string): boolean {
   try {

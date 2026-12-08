@@ -1,0 +1,1222 @@
+//! What the ebegine engine can draw, in one hall, with a panel that turns each part on and
+//! off and says what a frame costs: the scene every later piece of rendering is tried in.
+//! The hall is made of boxes, columns and balls (`hall.ebe`); a glTF scene, such as the
+//! Sponza palace, takes its place with `--scene`. Its lamps and spots cast shadows, and on
+//! the High tier, which sorts lights into clusters, two rows of small lights stand along
+//! its walls.
+//!
+//!   ebegine-showcase                      a window; Escape quits, F toggles fullscreen,
+//!                                         Tab hides the panel, the right mouse button
+//!                                         turns the camera and the wheel moves it
+//!   ebegine-showcase --scene a.glb        the hall of a file (.glb or .gltf) instead of the one
+//!                                         made here; fetch-assets.sh fetches Sponza, as
+//!                                         assets/fetched/Sponza/Sponza.gltf
+//!   ebegine-showcase --gallery DIR        stand the models of glTF's newer materials in the
+//!                                         hall, as fetch-assets.sh fetches them into DIR
+//!                                         (assets/fetched): sheen, anisotropy, a clear coat,
+//!                                         glass
+//!   ebegine-showcase --tier baseline      hold the GPU to a tier: baseline, high or ultra
+//!   ebegine-showcase --size 1920x1080     the size of the window, or of the texture
+//!   ebegine-showcase --taa                one sample a texel and the frames joined over
+//!                                         time, then sharpened: what a device of the High
+//!                                         tier does unless told otherwise
+//!   ebegine-showcase --samples 4          four samples a texel: what a device of the
+//!                                         Baseline tier does
+//!   ebegine-showcase --samples 1          one sample a texel and nothing else: on the High
+//!                                         tier the scene is then drawn after a prepass
+//!   ebegine-showcase --without bounce     start with one of the High tier's parts off,
+//!                                         to see what it does: candles, soft, corners,
+//!                                         mirrors, bounce, probe, volume, air, mist, panel
+//!                                         or bars; may be given more than once
+//!   ebegine-showcase --bake FILE          look for the light the hall keeps, write it to
+//!                                         FILE and quit: with --still --headless, what
+//!                                         assets/hall.probes was made by
+//!   ebegine-showcase --follow             the exposure follows the light, as a camera's
+//!                                         does: it is measured each frame and what was
+//!                                         found is printed at the end
+//!   ebegine-showcase --focus              only what the camera looks at is sharp, as through
+//!                                         a lens: before and behind it is blurred (High tier)
+//!   ebegine-showcase --smear              what moves is smeared along the way it went, as
+//!                                         a camera's shutter leaves it (High tier)
+//!   ebegine-showcase --scale 0.5          draw the scene at half the picture's size each way
+//!                                         and join its frames into the whole picture (High
+//!                                         tier, with frames joined)
+//!   ebegine-showcase --look               the picture looked up in a colourist's table:
+//!                                         shadows towards teal, light towards orange
+//!   ebegine-showcase --flare              the glints a lens throws back of bright lights,
+//!                                         brighter where its glass is dirty
+//!   ebegine-showcase --smaa               edges smoothed by their shapes, read off the
+//!                                         finished picture
+//!   ebegine-showcase --weighted           the glass summed whatever its order, not sorted
+//!   ebegine-showcase --soft-edges 0.3     see-through things fade into the solid things
+//!                                         so near behind them (High tier, one sample)
+//!   ebegine-showcase --sparks             a fountain of sparks on the emblem that the GPU
+//!                                         moves, bouncing off the hall (High tier)
+//!   ebegine-showcase --gpu-culling        the GPU finds the solid things in view and draws
+//!                                         them indirectly (High tier, after a prepass)
+//!   ebegine-showcase --occlusion-culling  with --gpu-culling, also leave out what is hidden
+//!                                         behind what is in front
+//!   ebegine-showcase --bindless           the materials read from one table, bound once
+//!                                         (Ultra tier)
+//!   ebegine-showcase --multi-draw         with --gpu-culling, the draws of one pipeline and
+//!                                         group in one call
+//!   ebegine-showcase --lods               the scene's meshes simplified into levels of detail,
+//!                                         each drawn where its error is under a pixel, fading
+//!                                         into the next on the High tier
+//!   ebegine-showcase --no-panel           start with the panel hidden
+//!   ebegine-showcase --frames 60          draw 60 frames and quit
+//!   ebegine-showcase --still              time stands still: every frame is the same
+//!   ebegine-showcase --headless           no window: draw to a texture
+//!   ebegine-showcase --screenshot a.png   save the frame before the last
+//!   ebegine-showcase --golden DIR         compare the last frame with the picture kept in
+//!                                         DIR for this tier and this way of drawing
+//!                                         (UPDATE_GOLDEN=1 keeps it)
+//!   ebegine-showcase --timings            print what each pass cost on the GPU at the end
+
+use core::fs;
+use core::math3d::{Mat4, Vec2, Vec3};
+use ebegine::app::{App, AppDesc};
+use ebegine::golden::Golden;
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, Tier};
+use ebegine::input;
+use ebegine::input::Input;
+use ebegine::post;
+use ebegine::post::{AutoExposure, Bloom, DynamicScale, FlareSettings, Focus, FocusSettings, GradingTable, LensFlare, Meter, MotionBlur, MotionBlurSettings, Post, PostSettings, Smaa, Taa, TaaSettings, Tonemap};
+use ebegine::render::{Atmosphere, Baker, Bounce, Cookie, can_draw_bindless, DrawList, EnvironmentFilter, Fog, FrameGraph, GpuParticles, LampStats, Lighting, LodDesc, Mist, Model, Occlusion, OrbitCamera, ParticleSettings, PointLight, Reflections, Renderer, SceneSettings, Shadows, Sky, SkyMaker, SpotLight, Stats, Sun, Transparency, ViewId, Viewport};
+use ebegine::shader::Library;
+use ebegine_imgui::Imgui;
+use gfx_core::{Color, Image};
+use imgui;
+
+/// What the panel turns on and off.
+struct Settings {
+    sun: bool,
+    sun_shadows: bool,
+    sun_power: f32,
+    // where the sun stands: around the hall and above the horizon, in radians
+    sun_turn: f32,
+    sun_height: f32,
+    cascades: i32,
+    // shadows whose edges widen with distance, and the small ones found in the picture
+    soft: bool,
+    // the light from all around kept out of corners and creases
+    occlusion: bool,
+    // the picture itself mirrored in what is smooth
+    mirrors: bool,
+    // whether what is lit in the picture lights what is beside it
+    thrown: bool,
+    // whether what is in the hall mirrors the hall as it is seen from its middle
+    probe: bool,
+    // whether the hall is to be looked at again from its middle
+    look_again: bool,
+    // whether the hall is lit by the light kept at places all through it
+    kept: bool,
+    // whether that light is to be looked for again
+    keep_again: bool,
+    lamps: bool,
+    lamp_shadows: bool,
+    lamp_power: f32,
+    spots: bool,
+    // the small lights along the walls
+    candles: bool,
+    sky_light: f32,
+    surroundings: bool,
+    // the sky as air makes it for where the sun is, in place of one of three colours
+    air: bool,
+    // how many times a clear day's haze
+    haze: f32,
+    fog: bool,
+    // mist in the hall that the sun and the lamps light, and how thick
+    mist: bool,
+    mist_thick: f32,
+    // a rectangle that glows under the beams, and how bright its face is
+    panel: bool,
+    panel_power: f32,
+    // the first spot shines through the bars of a window
+    bars: bool,
+    glass: bool,
+    // pictures laid on the floor and the back wall
+    decals: bool,
+    // the see-through things summed whatever their order, and how far in front of the
+    // solid things they fade into them
+    weighted: bool,
+    soft_edges: f32,
+    // a fountain of sparks the GPU moves, bouncing off the hall
+    sparks: bool,
+    // the solid things culled by the GPU and drawn indirectly
+    gpu_culling: bool,
+    // and what is hidden left out by it
+    occlusion_culling: bool,
+    // the materials read from one table of them
+    bindless: bool,
+    // the draws the GPU fills made in runs
+    multi_draw: bool,
+    // how many pixels the error of a level of detail may cover, and whether levels fade
+    lod_error: f32,
+    lod_fade: bool,
+    // how many meshes have levels of detail
+    lods_made: usize,
+    // four samples a texel
+    samples: bool,
+    // one sample a texel, and the frames joined over time
+    joined: bool,
+    // how much the joined picture is sharpened
+    sharpen: f32,
+    fxaa: bool,
+    // edges smoothed by their shapes
+    smaa: bool,
+    bloom: bool,
+    // 0 clamped, 1 AgX, 2 filmic
+    tonemap: i32,
+    exposure: f32,
+    // the exposure follows the light: what is measured is multiplied by `exposure`
+    follow: bool,
+    // what the meter last gave, for the panel
+    followed: f32,
+    // only what the camera looks at is sharp, through a lens open at f/`stop`
+    focus: bool,
+    stop: f32,
+    // what moves smeared, through a shutter open `shutter` of the frame
+    smear: bool,
+    shutter: f32,
+    // the scene drawn at `scale` of the picture's size each way, and frames joined into
+    // the whole; the scale found to keep a frame within `frame_ms` on the GPU, if `fitted`
+    scale: f32,
+    fitted: bool,
+    frame_ms: f32,
+    // the size the scene was last drawn at
+    drawn_at: (u32, u32),
+    // how much of the colourist's table the picture is looked up in
+    look: bool,
+    looked: f32,
+    // the glints of the lens
+    flare: bool,
+    film: bool,
+    turning: bool,
+}
+
+impl Settings {
+    fn new() -> Settings {
+        Settings {
+            sun: true,
+            sun_shadows: true,
+            sun_power: 2.0,
+            sun_turn: 0.5,
+            sun_height: 0.95,
+            cascades: 3,
+            soft: false,
+            occlusion: false,
+            mirrors: false,
+            thrown: false,
+            probe: false,
+            look_again: false,
+            kept: false,
+            keep_again: false,
+            lamps: true,
+            lamp_shadows: true,
+            lamp_power: 2.5,
+            spots: true,
+            candles: false,
+            sky_light: 0.35,
+            surroundings: true,
+            air: true,
+            haze: 1.0,
+            fog: true,
+            mist: false,
+            mist_thick: 0.02,
+            panel: false,
+            panel_power: 5.0,
+            bars: false,
+            glass: true,
+            decals: true,
+            weighted: false,
+            soft_edges: 0.0,
+            sparks: false,
+            gpu_culling: false,
+            occlusion_culling: false,
+            bindless: false,
+            multi_draw: false,
+            lod_error: 1.0,
+            lod_fade: false,
+            lods_made: 0,
+            samples: true,
+            joined: false,
+            sharpen: 0.5,
+            fxaa: false,
+            smaa: false,
+            bloom: true,
+            tonemap: 1,
+            exposure: 1.0,
+            follow: false,
+            followed: 1.0,
+            focus: false,
+            stop: 4.0,
+            smear: false,
+            shutter: 0.5,
+            scale: 1.0,
+            fitted: false,
+            frame_ms: 8.0,
+            drawn_at: (0, 0),
+            look: false,
+            looked: 1.0,
+            flare: false,
+            film: false,
+            turning: false,
+        }
+    }
+}
+
+// how high the hall stands over the ground the sky is seen from, in kilometres
+const EYE_HEIGHT: f32 = 0.2;
+
+/// The air over the hall as the settings have it.
+fn air_of(settings: &Settings) -> Atmosphere {
+    Atmosphere::earth().with_haze(settings.haze)
+}
+
+/// The sun of the settings as it shines above the air.
+// sparks thrown up from the emblem, falling back as embers
+fn spark_settings() -> ParticleSettings {
+    ParticleSettings { rate: 1500.0, spread: 0.3, speed: Vec2::new(3.0, 5.0), lifetime: Vec2::new(1.5, 2.5), gravity: Vec3::new(0.0, -9.8, 0.0), drag: 0.1, size: Vec2::new(0.04, 0.015), color_start: Color::rgba(255, 210, 140, 255), color_end: Color::rgba(255, 70, 20, 0), intensity: 8.0, ..ParticleSettings::new() }
+}
+
+fn sun_above(settings: &Settings) -> Sun {
+    let (turn, height) = (settings.sun_turn, settings.sun_height);
+    let towards_sun = Vec3::new(height.cos() * turn.sin(), height.sin(), height.cos() * turn.cos());
+    Sun { intensity: if settings.sun { settings.sun_power } else { 0.0 }, shadows: settings.sun_shadows, ..Sun::new(-towards_sun) }
+}
+
+/// The light of the hall as the settings have it.
+fn lighting(settings: &Settings, time: f32, bars: Cookie) -> Lighting {
+    let mut light = Lighting::dark();
+    // the sky that air makes is the hall's environment, which lights it; a sky of three
+    // colours lights it by those
+    light.sky = Sky { ambient: if settings.air { 0.0 } else { settings.sky_light }, ..Sky::day() };
+    if settings.sun {
+        // under air the sun is what the air leaves of it: less and redder when low
+        light.sun = Some(if settings.air { air_of(settings).sun_below(EYE_HEIGHT, sun_above(settings)) } else { sun_above(settings) });
+    }
+    light.shadows = Shadows { cascades: settings.cascades.clamp(1, 4) as u32, distance: 45.0, ..Shadows::new() };
+    if settings.soft {
+        light.shadows = light.shadows.softened();
+    }
+    if settings.lamps {
+        for i in 0..LAMPS {
+            let lamp = PointLight::new(lamp_at(i, time), lamp_color(i), settings.lamp_power, 11.0);
+            light.points.push(if settings.lamp_shadows { lamp.with_shadows() } else { lamp });
+        }
+    }
+    if settings.spots {
+        for i in 0..SPOTS {
+            let (from, at) = spot_at(i);
+            let color = if i == 0 { Color::rgb(255, 236, 200) } else { Color::rgb(200, 225, 255) };
+            let spot = SpotLight::new(from, at - from, color, settings.lamp_power * 18.0, 16.0, 0.38).with_inner(0.28);
+            let spot = if i == 0 && settings.bars { spot.with_cookie(bars) } else { spot };
+            light.spots.push(if settings.lamp_shadows { spot.with_shadows() } else { spot });
+        }
+    }
+    if settings.candles && settings.lamps {
+        for i in 0..CANDLES {
+            light.points.push(PointLight::new(candle_at(i), candle_color(i), settings.lamp_power * 0.5, 3.2));
+        }
+    }
+    if settings.panel {
+        light.areas.push(panel_light(settings.panel_power));
+    }
+    if settings.fog {
+        light.fog = Fog::distance(Color::rgb(185, 205, 225), 30.0, 140.0);
+    }
+    if settings.mist {
+        // thickest up to a head's height, thinning under the roof
+        light.mist = Mist { ambient: 0.4, ..Mist::new(settings.mist_thick).with_height(1.6, 0.5).with_reach(48.0) };
+    }
+    light.environment = if settings.surroundings || settings.air { 1.0 } else { 0.0 };
+    light
+}
+
+/// The lens the camera looks through: sharp `distance` away, where it looks. A lens of a
+/// camera as small as people carry blurs next to nothing of a hall seen from ten metres
+/// off, so this is the lens of a camera with film twenty centimetres tall: the blur of a
+/// photograph of a model of the hall.
+fn looked_at(settings: &Settings, distance: f32) -> FocusSettings {
+    FocusSettings::new(distance).with_stop(settings.stop).with_film(0.2)
+}
+
+/// The dirt on the lens: smudges of grease and specks of dust, more of them towards the
+/// edges, where fingers touch the glass.
+fn smudges() -> Image {
+    let mut image = Image::filled(128, 72, Color::rgb(0, 0, 0));
+    let mut seed = 12345u32;
+    for spot in 0..60 {
+        // a small generator of numbers that look random, the same every run
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let (x, y) = (((seed >> 8) % 128) as i32, ((seed >> 20) % 72) as i32);
+        let size: i32 = if spot < 12 { 9 } else { 3 };
+        let edge = ((x as f32 - 64.0).abs() / 64.0).max((y as f32 - 36.0).abs() / 36.0);
+        let strength = 60.0 + 160.0 * edge;
+        for dy in 0..size * 2 {
+            for dx in 0..size * 2 {
+                let (px, py) = (x + dx, y + dy);
+                let (fx, fy) = ((dx - size) as f32, (dy - size) as f32);
+                let d = (fx * fx + fy * fy).sqrt() / size as f32;
+                if px < 128 && py < 72 && d < 1.0 {
+                    let was = image.get(px, py).r as f32;
+                    let v = (was + strength * (1.0 - d)).min(255.0) as u8;
+                    image.set(px, py, Color::rgb(v, v, v));
+                }
+            }
+        }
+    }
+    image
+}
+
+/// What the pictures kept of a scene are named by: `hall` for the hall made here, and the
+/// name of a scene's file without its folder and kind, in small letters (`sponza`).
+fn scene_name(scene: &Option<String>) -> String {
+    match scene {
+        Some(path) => {
+            let file = match path.rfind('/') {
+                Some(at) => path.as_str()[at + 1..],
+                None => path.as_str(),
+            };
+            let stem = match file.rfind('.') {
+                Some(at) => file[0..at],
+                None => file,
+            };
+            stem.to_lower()
+        }
+        None => String::from("hall"),
+    }
+}
+
+/// The models of glTF's newer materials that the gallery stands in the hall, as
+/// fetch-assets.sh fetches them: cloth with sheen, brushed metal, car paint under a clear
+/// coat, and glass that light passes through.
+const GALLERY: [str; 4] = ["SheenChair", "AnisotropyBarnLamp", "ClearCoatCarPaint", "TransmissionTest"];
+
+/// How far towards the open front of the hall the gallery stands.
+const GALLERY_Z: f32 = 2.2;
+
+/// The gallery's models fetched into `dir`, each with where it stands: in a row across the
+/// hall between the columns, on the floor, 1.6 across at most. A model that was not
+/// fetched is left out.
+fn gallery(gpu: &Gpu, renderer: &Renderer, dir: str) -> Result<Vec<(Model, Mat4)>, String> {
+    let mut shown: Vec<(Model, Mat4)> = Vec::new();
+    for i in 0..GALLERY.len() {
+        let path = format("{}/{}/{}.glb", dir, GALLERY[i], GALLERY[i]);
+        if !fs::exists(path.as_str()) {
+            eprintln("ebegine-showcase: {} was not fetched (fetch-assets.sh)", path);
+            continue;
+        }
+        let model = Model::open(gpu, renderer, GALLERY[i], path.as_str())?;
+        let (low, high) = (model.bounds.min, model.bounds.max);
+        let size = high - low;
+        let scale = 1.6 / size.x.max(size.y).max(size.z).max(0.001);
+        let middle = (low + high) * 0.5;
+        let x = (i as f32 - (GALLERY.len() - 1) as f32 / 2.0) * 3.0;
+        let place = Mat4::from_translation(Vec3::new(x, 0.0, GALLERY_Z)) * Mat4::from_scale(Vec3::new(scale, scale, scale)) * Mat4::from_translation(Vec3::new(-middle.x, -low.y, -middle.z));
+        shown.push((model, place));
+    }
+    Ok(shown)
+}
+
+/// The look of a film graded at dusk, as a colourist's table: the dark parts towards
+/// teal, the bright ones towards orange, a little more contrast between them.
+fn dusk() -> GradingTable {
+    let mut table = GradingTable::identity(17);
+    for i in 0..table.colors.len() {
+        let c = table.colors[i];
+        let bright = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+        let steeper = bright * bright * (3.0 - 2.0 * bright);
+        let tint = Vec3::new(-0.04, 0.03, 0.05) * (1.0 - bright) + Vec3::new(0.06, 0.02, -0.05) * bright;
+        let graded = c + Vec3::new(1.0, 1.0, 1.0) * ((steeper - bright) * 0.6) + tint;
+        table.colors[i] = Vec3::new(graded.x.clamp(0.0, 1.0), graded.y.clamp(0.0, 1.0), graded.z.clamp(0.0, 1.0));
+    }
+    table
+}
+
+/// How the light becomes the picture, as the settings have it.
+fn picture(settings: &Settings) -> PostSettings {
+    let tonemap = if settings.tonemap == 0 { Tonemap::Clamp } else if settings.tonemap == 1 { Tonemap::AgX } else { Tonemap::Filmic };
+    PostSettings {
+        exposure: settings.exposure,
+        tonemap,
+        bloom: if settings.bloom { Bloom::of_lights(1.0, 0.25) } else { Bloom::off() },
+        fxaa: settings.fxaa,
+        sharpen: if settings.joined { settings.sharpen } else { 0.0 },
+        vignette: if settings.film { 0.4 } else { 0.0 },
+        grain: if settings.film { 0.025 } else { 0.0 },
+        dither: true,
+        graded: if settings.look { settings.looked } else { 0.0 },
+        ..PostSettings::new()
+    }
+}
+
+/// The panel: what the GPU is, what is lit and how, how the picture is made, and what the
+/// frame before cost.
+fn panel(settings: &mut Settings, app: &App, graph: &FrameGraph, stats: Stats, shadow_maps: usize, lamps: LampStats, baked: Option<f32>) {
+    imgui::set_next_window_pos(imgui::vec2(16.0, 16.0), imgui::COND_FIRST_USE_EVER);
+    imgui::set_next_window_size(imgui::vec2(300.0, 0.0), imgui::COND_FIRST_USE_EVER);
+    if imgui::begin("Showcase") {
+        imgui::text(format("{} on {}", app.gpu().adapter_name(), app.gpu().backend()).as_str());
+        imgui::text_disabled(format("tier {}, {} frames a second", app.gpu().tier().name(), app.fps() as i32).as_str());
+
+        imgui::separator_text("Light");
+        imgui::checkbox("sun", &mut settings.sun);
+        imgui::same_line();
+        imgui::checkbox("its shadows", &mut settings.sun_shadows);
+        imgui::slider_f32("sun's light", &mut settings.sun_power, 0.0, 8.0);
+        imgui::slider_f32("around", &mut settings.sun_turn, -3.14, 3.14);
+        imgui::slider_f32("above", &mut settings.sun_height, -0.2, 1.5);
+        imgui::checkbox("the sky that air makes", &mut settings.air);
+        if settings.air {
+            imgui::slider_f32("haze", &mut settings.haze, 0.0, 20.0);
+        }
+        imgui::slider_i32("slices", &mut settings.cascades, 1, 4);
+        if app.gpu().tier().at_least(Tier::High) {
+            imgui::checkbox("soft shadows, and small ones", &mut settings.soft);
+        }
+        imgui::checkbox("lamps", &mut settings.lamps);
+        imgui::same_line();
+        imgui::checkbox("their shadows", &mut settings.lamp_shadows);
+        imgui::slider_f32("lamps' light", &mut settings.lamp_power, 0.0, 8.0);
+        imgui::checkbox("spots", &mut settings.spots);
+        imgui::same_line();
+        imgui::checkbox("small lights", &mut settings.candles);
+        if lamps.unshadowed > 0 || lamps.dropped > 0 {
+            imgui::text_disabled(format("{} lights, {} without their shadows", lamps.lights, lamps.unshadowed).as_str());
+        } else {
+            imgui::text_disabled(format("{} lights", lamps.lights).as_str());
+        }
+        imgui::slider_f32("sky's light", &mut settings.sky_light, 0.0, 1.5);
+        if app.gpu().tier().at_least(Tier::High) {
+            imgui::checkbox("less of it in corners", &mut settings.occlusion);
+            imgui::checkbox("the picture mirrored in what is smooth", &mut settings.mirrors);
+            imgui::checkbox("light thrown back by what is lit", &mut settings.thrown);
+            imgui::checkbox("light kept all through the hall", &mut settings.kept);
+            if settings.kept {
+                imgui::same_line();
+                match baked {
+                    Some(part) => imgui::text_disabled(format("looking, {:.0}%", part * 100.0).as_str()),
+                    None => {
+                        if imgui::small_button("look for it again") {
+                            settings.keep_again = true;
+                        }
+                    }
+                }
+            }
+            imgui::checkbox("the hall mirrored from its middle", &mut settings.probe);
+            if settings.probe {
+                imgui::same_line();
+                if imgui::small_button("look again") {
+                    settings.look_again = true;
+                }
+            }
+        }
+        imgui::checkbox("surroundings", &mut settings.surroundings);
+        imgui::same_line();
+        imgui::checkbox("fog", &mut settings.fog);
+        imgui::same_line();
+        imgui::checkbox("glass", &mut settings.glass);
+        imgui::same_line();
+        imgui::checkbox("decals", &mut settings.decals);
+        imgui::checkbox("glass summed", &mut settings.weighted);
+        if app.gpu().tier().at_least(Tier::High) {
+            imgui::same_line();
+            imgui::slider_f32("soft edges", &mut settings.soft_edges, 0.0, 1.0);
+        }
+        if app.gpu().tier().at_least(Tier::High) {
+            imgui::checkbox("sparks on the GPU", &mut settings.sparks);
+            imgui::same_line();
+            imgui::checkbox("culled on the GPU", &mut settings.gpu_culling);
+            if settings.gpu_culling {
+                imgui::same_line();
+                imgui::checkbox("hidden ones too", &mut settings.occlusion_culling);
+                if app.gpu().caps().multi_draw {
+                    imgui::same_line();
+                    imgui::checkbox("in runs", &mut settings.multi_draw);
+                }
+            }
+        }
+        if can_draw_bindless(app.gpu()) {
+            imgui::checkbox("bindless materials", &mut settings.bindless);
+        }
+        if settings.lods_made > 0 {
+            imgui::slider_f32("level error (pixels)", &mut settings.lod_error, 0.0, 16.0);
+            if app.gpu().tier().at_least(Tier::High) {
+                imgui::same_line();
+                imgui::checkbox("levels fade", &mut settings.lod_fade);
+            }
+        }
+        if app.gpu().tier().at_least(Tier::High) {
+            imgui::checkbox("panel that glows", &mut settings.panel);
+            imgui::same_line();
+            imgui::checkbox("spot through bars", &mut settings.bars);
+            if settings.panel {
+                imgui::slider_f32("panel's light", &mut settings.panel_power, 0.0, 12.0);
+            }
+            imgui::checkbox("mist the lights light", &mut settings.mist);
+            if settings.mist {
+                imgui::slider_f32("thick", &mut settings.mist_thick, 0.0, 0.3);
+            }
+        }
+
+        imgui::separator_text("Picture");
+        let high = app.gpu().tier().at_least(Tier::High);
+        if imgui::checkbox("4 samples", &mut settings.samples) && settings.samples {
+            settings.joined = false;
+        }
+        imgui::same_line();
+        imgui::checkbox("FXAA", &mut settings.fxaa);
+        imgui::same_line();
+        imgui::checkbox("SMAA", &mut settings.smaa);
+        imgui::same_line();
+        imgui::checkbox("glow", &mut settings.bloom);
+        if high {
+            if imgui::checkbox("frames joined over time", &mut settings.joined) && settings.joined {
+                settings.samples = false;
+            }
+            if settings.joined {
+                imgui::slider_f32("sharpened", &mut settings.sharpen, 0.0, 1.0);
+                if settings.fitted {
+                    imgui::text_disabled(format("drawn at {}x{}", settings.drawn_at.0, settings.drawn_at.1).as_str());
+                } else {
+                    imgui::slider_f32("drawn at", &mut settings.scale, 0.5, 1.0);
+                }
+                imgui::checkbox("within", &mut settings.fitted);
+                if settings.fitted {
+                    imgui::same_line();
+                    imgui::slider_f32("ms a frame", &mut settings.frame_ms, 2.0, 33.0);
+                }
+            }
+            if !settings.samples {
+                imgui::text_disabled("drawn after a prepass: depth, normals, motion");
+                imgui::checkbox("only what is looked at is sharp", &mut settings.focus);
+                if settings.focus {
+                    imgui::slider_f32("lens open at f/", &mut settings.stop, 0.7, 16.0);
+                }
+                imgui::checkbox("what moves smeared", &mut settings.smear);
+                if settings.smear {
+                    imgui::slider_f32("shutter open", &mut settings.shutter, 0.0, 1.0);
+                }
+            }
+        }
+        imgui::combo("tone map", &mut settings.tonemap, ["clamped", "AgX", "filmic"].as_slice());
+        imgui::slider_f32("exposure", &mut settings.exposure, 0.1, 4.0);
+        imgui::checkbox("exposure follows the light", &mut settings.follow);
+        if settings.follow {
+            imgui::same_line();
+            imgui::text_disabled(format("{} times", (settings.followed * 100.0).round() / 100.0).as_str());
+        }
+        imgui::checkbox("glints of the lens", &mut settings.flare);
+        imgui::checkbox("a colourist's look", &mut settings.look);
+        if settings.look {
+            imgui::same_line();
+            imgui::slider_f32("of it", &mut settings.looked, 0.0, 1.0);
+        }
+        imgui::checkbox("film", &mut settings.film);
+        imgui::same_line();
+        imgui::checkbox("turn the camera", &mut settings.turning);
+
+        imgui::separator_text("Frame");
+        imgui::text(format("{} draws of {} instances, {} left out", stats.draws, stats.instances, stats.culled).as_str());
+        imgui::text(format("{} triangles from {} views, {} shadow maps", stats.triangles, stats.views, shadow_maps).as_str());
+        if graph.times().len() == 0 {
+            imgui::text_disabled("this GPU does not time passes");
+        } else if imgui::begin_table("passes", 2, 0) {
+            // the shadow maps are a pass each: one row for them all
+            let (mut maps, mut shadows) = (0, 0.0f32);
+            for time in graph.times().iter() {
+                if time.name.as_str().contains(" shadows ") {
+                    maps += 1;
+                    shadows += time.ms;
+                }
+            }
+            if maps > 0 {
+                imgui::table_next_row();
+                imgui::table_next_column();
+                imgui::text(format("{} shadow maps", maps).as_str());
+                imgui::table_next_column();
+                imgui::text(format("{:.2} ms", shadows).as_str());
+            }
+            for time in graph.times().iter() {
+                if time.name.as_str().contains(" shadows ") {
+                    continue;
+                }
+                imgui::table_next_row();
+                imgui::table_next_column();
+                imgui::text(time.name.as_str());
+                imgui::table_next_column();
+                imgui::text(format("{:.2} ms", time.ms).as_str());
+            }
+            imgui::table_next_row();
+            imgui::table_next_column();
+            imgui::text_disabled("all on the GPU");
+            imgui::table_next_column();
+            imgui::text_disabled(format("{:.2} ms", graph.total_ms()).as_str());
+            imgui::end_table();
+        }
+    }
+    imgui::end();
+}
+
+struct Options {
+    frames: Option<u64>,
+    still: bool,
+    // the exposure follows the light
+    follow: bool,
+    // only what the camera looks at is sharp
+    focus: bool,
+    // what moves smeared
+    smear: bool,
+    // the colourist's table
+    look: bool,
+    // the glints of the lens
+    flare: bool,
+    // edges smoothed by their shapes
+    smaa: bool,
+    weighted: bool,
+    soft_edges: f32,
+    sparks: bool,
+    gpu_culling: bool,
+    occlusion_culling: bool,
+    bindless: bool,
+    multi_draw: bool,
+    lods: bool,
+    // the scene drawn at this part of the picture's size each way
+    scale: f32,
+    headless: bool,
+    panel: bool,
+    timings: bool,
+    tier: Tier,
+    size: Option<(i32, i32)>,
+    scene: Option<String>,
+    // the folder the models of the gallery were fetched into
+    gallery: Option<String>,
+    screenshot: Option<String>,
+    golden: Option<String>,
+    // how edges are smoothed: 0 as the tier does it best (frames joined over time on the
+    // High tier, four samples a texel on the Baseline tier), 1 four samples, 2 not at
+    // all, 3 frames joined
+    edges: i32,
+    // the parts of the High tier that start off
+    without: Vec<String>,
+    // where the light the hall keeps is written, by a run that looks for it
+    bake: Option<String>,
+}
+
+// the light the hall keeps, as a run with --bake found it
+static HALL_LIGHT: [u8] = include_bytes("assets/hall.probes");
+
+fn run(options: &Options) -> Result<(), String> {
+    let (width, height) = match options.size {
+        Some(size) => size,
+        None => if options.headless { (960, 540) } else { (1280, 720) },
+    };
+    let desc = if options.headless { AppDesc::headless(width, height) } else { AppDesc::new("ebegine showcase", width, height) };
+    let mut app = App::new(&AppDesc { max_tier: options.tier, ..desc }).map_err(|e| String::from(e.message()))?;
+    let mut keys = Input::new();
+
+    let mut library = Library::new();
+    let mut renderer = Renderer::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    let mut post = Post::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    post.set_grading_table(app.gpu(), &dusk());
+    let mut glints = LensFlare::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    glints.set_dirt(app.gpu(), &smudges());
+    let mut smoother = Smaa::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    // the pipelines of the last pass are made before the first frame, which a browser
+    // would lose to the wait
+    post.prepare(app.gpu(), app.format()).map_err(|e| String::from(e.message()))?;
+    // joining frames needs what only the High tier's prepass leaves
+    let high = app.gpu().tier().at_least(Tier::High);
+    let mut taa = if high { Some(Taa::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?) } else { None };
+    let mut meter = Meter::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    let mut shutter = if high { Some(MotionBlur::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?) } else { None };
+    let mut lens = if high { Some(Focus::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?) } else { None };
+    let mut tools = Imgui::new(&app).map_err(|e| String::from(e.message()))?;
+    imgui::io().set_ini_filename(None);
+
+    let hall = Hall::new(app.gpu(), &renderer);
+    // what the first spot shines through: no picture below the High tier
+    let bars = renderer.add_cookie(app.gpu(), &window_bars());
+    // surfaces with layers, which glTF files of newer materials are drawn with
+    renderer.add_layered(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    let mut palace = match &options.scene {
+        Some(path) => Some(Model::open(app.gpu(), &renderer, "scene", path.as_str())?),
+        None => None,
+    };
+    let mut standing = match &options.gallery {
+        Some(dir) => gallery(app.gpu(), &renderer, dir.as_str())?,
+        None => Vec::new(),
+    };
+    // levels of detail of the scene's meshes and the gallery's
+    let mut lods_made = 0;
+    if options.lods {
+        let desc = LodDesc::new();
+        if let Some(model) = &mut palace {
+            lods_made += model.make_lods(app.gpu(), &desc);
+        }
+        for shown in standing.iter_mut() {
+            lods_made += shown.0.make_lods(app.gpu(), &desc);
+        }
+    }
+    let filter = EnvironmentFilter::new(app.gpu(), &mut library).map_err(|e| String::from(e.message()))?;
+    let maker = SkyMaker::new(app.gpu(), &mut library, 128).map_err(|e| String::from(e.message()))?;
+    // what the sky was last made for: whether air makes it, where the sun is, how
+    // bright, and the haze
+    let mut sky_of = (false, 0.0f32, 0.0f32, -1.0f32, 0.0f32);
+    renderer.set_environment(app.gpu(), surroundings(app.gpu(), &filter, &Sky::day()), false);
+
+    // the hall from beside its row of balls; a palace down the middle of its atrium; the
+    // gallery from outside, over the low wall at the front
+    let mut orbit = if !standing.is_empty() {
+        OrbitCamera::looking_from(Vec3::new(0.0, 3.0, 8.8), Vec3::new(0.0, 0.5, GALLERY_Z))
+    } else if palace.is_some() { OrbitCamera::looking_from(Vec3::new(-11.5, 1.7, -0.5), Vec3::new(4.0, 3.2, -0.5)) } else { OrbitCamera::looking_from(Vec3::new(-10.6, 2.5, 2.3), Vec3::new(0.0, 1.2, -0.4)) };
+    orbit.lock_key = input::KEY_NULL;
+    orbit.max_distance = 40.0;
+    orbit.snap();
+
+    let mut graph = FrameGraph::new();
+    graph.time_passes(app.gpu(), 48);
+    let mut list = DrawList::new();
+    let mut sparks = if high { Some(GpuParticles::new(app.gpu(), &mut renderer, &mut library, "sparks", spark_settings(), 8192, None, true).map_err(|e| String::from(e.message()))?) } else { None };
+    match &mut sparks {
+        Some(sparks) => {
+            sparks.transform = Mat4::from_translation(Vec3::new(-0.2, 0.05, 2.45));
+            sparks.bounce = 0.4;
+        }
+        None => {}
+    }
+    let mut settings = Settings::new();
+    settings.joined = high && (options.edges == 0 || options.edges == 3);
+    settings.samples = !settings.joined && options.edges < 2;
+    // more lights than a loop over them takes, where they are sorted into clusters,
+    // shadows at that tier's best, and corners that the light from all around is kept out of
+    settings.candles = high;
+    settings.soft = high;
+    settings.occlusion = high;
+    settings.mirrors = high;
+    settings.thrown = high;
+    // the hall made here has a probe in it; the hall of a file is another room
+    settings.probe = high && palace.is_none();
+    settings.kept = high && palace.is_none();
+    settings.follow = options.follow;
+    settings.focus = options.focus;
+    settings.smear = options.smear;
+    settings.look = options.look;
+    settings.flare = options.flare;
+    settings.smaa = options.smaa;
+    settings.weighted = options.weighted;
+    settings.soft_edges = options.soft_edges;
+    settings.sparks = options.sparks;
+    settings.gpu_culling = options.gpu_culling;
+    settings.occlusion_culling = options.occlusion_culling;
+    settings.bindless = options.bindless;
+    settings.multi_draw = options.multi_draw;
+    settings.lods_made = lods_made;
+    settings.lod_fade = options.lods;
+    settings.scale = options.scale;
+    let mut scaler = DynamicScale::new(settings.frame_ms);
+    settings.mist = high;
+    settings.panel = high;
+    settings.bars = high;
+    for part in options.without.iter() {
+        match part.as_str() {
+            "candles" => settings.candles = false,
+            "soft" => settings.soft = false,
+            "corners" => settings.occlusion = false,
+            "mirrors" => settings.mirrors = false,
+            "bounce" => settings.thrown = false,
+            "probe" => settings.probe = false,
+            "volume" => settings.kept = false,
+            "air" => settings.air = false,
+            "mist" => settings.mist = false,
+            "panel" => settings.panel = false,
+            "bars" => settings.bars = false,
+            other => eprintln("ebegine-showcase: there is no part called {}", other),
+        }
+    }
+    let mut shown = options.panel;
+    let mut drawn = 0u64;
+    // what looks for the hall's light, while it does
+    let mut baker: Option<Baker> = None;
+    if options.bake.is_some() {
+        if !settings.kept {
+            return Err(String::from("--bake looks for the light of the hall made here, on the High tier"));
+        }
+        settings.keep_again = true;
+    }
+    loop {
+        let frame = match app.frame() {
+            Some(frame) => frame,
+            None => break,
+        };
+        keys.update(&app);
+        tools.begin(&app, &frame);
+        tools.claim(&mut keys);
+        if keys.key_pressed(input::KEY_ESCAPE) {
+            app.quit();
+        }
+        if keys.key_pressed(input::KEY_F) {
+            app.set_fullscreen(!app.is_fullscreen());
+        }
+        if keys.key_pressed(input::KEY_TAB) {
+            shown = !shown;
+        }
+        let time = if options.still { 2.0 } else { frame.time as f32 };
+        let dt = if options.still { 0.0 } else { frame.dt };
+
+        if !options.still {
+            if keys.mouse_down(input::MOUSE_BUTTON_RIGHT) && !keys.mouse_taken() {
+                orbit.turn(keys.mouse_delta() / app.scale());
+            }
+            if settings.turning {
+                orbit.yaw += dt * 0.15;
+            }
+            orbit.update(&mut app, &keys, dt);
+        }
+        let (width, height) = (frame.width(), frame.height());
+        // the scene drawn smaller where its frames are joined into the whole picture
+        if settings.fitted && settings.joined {
+            scaler.target = settings.frame_ms;
+            settings.scale = scaler.update(graph.total_ms());
+        }
+        let (drawn_width, drawn_height) = if settings.joined { post::scaled_size(width, height, settings.scale) } else { (width, height) };
+        settings.drawn_at = (drawn_width, drawn_height);
+        let view = orbit.camera().with_range(0.1, 300.0).seen_in(Viewport::new(drawn_width, drawn_height));
+
+        list.clear();
+        match &palace {
+            Some(palace) => palace.draw(&mut list, Mat4::IDENTITY),
+            None => {}
+        }
+        for (model, place) in standing.iter() {
+            model.draw(&mut list, *place);
+        }
+        hall.draw(&mut list, time, palace.is_none(), settings.glass, settings.decals, settings.candles && settings.lamps, if settings.panel { settings.panel_power } else { 0.0 });
+
+        // the frame: the shadow maps, the scene as light, the picture of it, the panel
+        graph.begin_timed(app.gpu());
+        // the sky again whenever the sun has moved or the air has changed: drawn into a
+        // cube, which is made the hall's environment and is what is seen of the sky
+        let above = sun_above(&settings);
+        let sky_now = (settings.air, settings.sun_turn, settings.sun_height, above.intensity, settings.haze);
+        if sky_now.0 != sky_of.0 || sky_now.1 != sky_of.1 || sky_now.2 != sky_of.2 || sky_now.3 != sky_of.3 || sky_now.4 != sky_of.4 {
+            if settings.air {
+                maker.draw(app.gpu(), &air_of(&settings), EYE_HEIGHT, above.direction, above.color.linear() * above.intensity);
+                renderer.set_environment(app.gpu(), Some(maker.environment(app.gpu(), &filter, 64)), true);
+            } else if sky_of.0 {
+                renderer.set_environment(app.gpu(), surroundings(app.gpu(), &filter, &Sky::day()), false);
+            }
+            sky_of = sky_now;
+        }
+        renderer.begin(app.gpu(), time);
+        // the light the hall keeps: as it was found and written down, or looked for
+        // again, a few places a frame, by way of three surfaces
+        if settings.kept && (renderer.irradiance().len() == 0 || settings.keep_again) {
+            if settings.keep_again {
+                renderer.set_irradiance(app.gpu(), [hall_volume()].as_slice());
+                baker = Some(Baker::new(3));
+            } else {
+                match renderer.set_irradiance_from(app.gpu(), HALL_LIGHT) {
+                    Ok(_) => {}
+                    Err(why) => {
+                        eprintln("ebegine-showcase: {}", why);
+                        settings.kept = false;
+                    }
+                }
+            }
+        } else if !settings.kept && renderer.irradiance().len() > 0 {
+            renderer.set_irradiance(app.gpu(), [hall_volume()].as_slice().split_at(0).0);
+            baker = None;
+        }
+        settings.keep_again = false;
+        let mut found = false;
+        match &mut baker {
+            Some(baker) => found = baker.step(&mut renderer, app.gpu(), &filter, &lighting(&settings, time, bars), &list, if options.bake.is_some() { 36 } else { 12 }),
+            None => {}
+        }
+        if found {
+            baker = None;
+            match &options.bake {
+                Some(path) => {
+                    let bytes = renderer.irradiance_bytes(app.gpu()).map_err(|e| String::from(e.message()))?;
+                    fs::write(path.as_str(), bytes.as_slice()).map_err(|e| format("{}: {}", path, e))?;
+                    println("the light the hall keeps is in {}: {} bytes", path, bytes.len());
+                    app.quit();
+                }
+                None => {}
+            }
+        }
+        // the hall as it is seen from its middle, for what is in it to mirror: looked at
+        // once, and then again for what is mirrored to show what mirrors it
+        if settings.probe && (renderer.probes().len() == 0 || settings.look_again) {
+            if renderer.probes().len() == 0 {
+                renderer.set_probes(app.gpu(), [hall_probe()].as_slice(), 128);
+            }
+            for _ in 0..2 {
+                renderer.capture_probe(app.gpu(), &filter, 0, &lighting(&settings, time, bars), &list);
+            }
+        } else if !settings.probe && renderer.probes().len() > 0 {
+            renderer.set_probes(app.gpu(), [hall_probe()].as_slice().split_at(0).0, 128);
+        }
+        settings.look_again = false;
+        let occlusion = if settings.occlusion { Occlusion::new() } else { Occlusion::off() };
+        let reflections = if settings.mirrors { Reflections::new() } else { Reflections::off() };
+        let bounce = if settings.thrown { Bounce::new() } else { Bounce::off() };
+        let transparency = if settings.weighted { Transparency::Weighted } else { Transparency::Sorted };
+        renderer.set_lod_error(settings.lod_error);
+        if settings.lod_fade != (renderer.lod_fade() > 0.0) {
+            settings.lod_fade = renderer.set_lod_fade(if settings.lod_fade { 0.5 } else { 0.0 });
+        }
+        if renderer.bindless() != settings.bindless {
+            // where the device cannot, it stays off
+            settings.bindless = renderer.set_bindless(app.gpu(), settings.bindless);
+        }
+        let how = SceneSettings { jitter: settings.joined, occlusion, reflections, bounce, transparency, soft_edges: settings.soft_edges, gpu_culling: settings.gpu_culling, occlusion_culling: settings.occlusion_culling, multi_draw: settings.multi_draw, ..SceneSettings::new().multisampled(if settings.samples { 4 } else { 1 }) };
+        // the sparks moved before they are drawn, and bounced off what the view saw last
+        match &mut sparks {
+            Some(sparks) => {
+                if settings.sparks {
+                    sparks.simulate(app.gpu(), frame.encoder(), &mut graph, if options.still { 1.0 / 60.0 } else { dt.min(0.05) });
+                    sparks.draw(&mut list);
+                }
+            }
+            None => {}
+        }
+        let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting(&settings, time, bars), &list, &how);
+        match &mut sparks {
+            Some(sparks) => sparks.collide_with(&scene, &view),
+            None => {}
+        }
+        let prepass = scene.normal.is_some();
+        // the frames of the view joined, where they are: the light the picture is made of
+        let light = match &mut taa {
+            Some(taa) => if settings.joined { taa.resolve(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene, &TaaSettings::new().upscaled_to(width, height)) } else { scene.color.clone() },
+            None => scene.color.clone(),
+        };
+        // what the camera looks at sharp, and what is before and behind it blurred
+        let light = match &mut lens {
+            Some(lens) => if settings.focus { lens.blur(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &light, &scene, &view, &looked_at(&settings, orbit.distance)) } else { light },
+            None => light,
+        };
+        // and what moves smeared along the way it went
+        let light = match &mut shutter {
+            Some(shutter) => if settings.smear { shutter.blur(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &light, &scene, &view, &MotionBlurSettings::new().with_shutter(settings.shutter)) } else { light },
+            None => light,
+        };
+        // and the glints the lens throws back of what is brightest
+        let light = if settings.flare { glints.apply(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &light, &FlareSettings::new()) } else { light };
+        let mut look = picture(&settings);
+        if settings.follow {
+            // a frame of a picture that stands still counts as a sixtieth of a second
+            let passed = if options.still { 1.0 / 60.0 } else { frame.dt };
+            settings.followed = meter.measure(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &light, &AutoExposure::new(), passed);
+            look.exposure *= settings.followed;
+        }
+        if settings.smaa {
+            // the picture made into a target of its own, and its edges smoothed onto the screen
+            let made = graph.color(app.gpu(), "picture", width, height, Format::Rgba8);
+            post.apply(app.gpu(), frame.encoder(), &mut graph, &light, made.view(), &look, time);
+            smoother.apply(app.gpu(), frame.encoder(), &mut graph, &made, frame.view());
+        } else {
+            post.apply(app.gpu(), frame.encoder(), &mut graph, &light, frame.view(), &look, time);
+        }
+        let stats = renderer.stats();
+        if shown {
+            let baked = match &baker {
+                Some(baker) => Some(baker.progress(&renderer)),
+                None => None,
+            };
+            panel(&mut settings, &app, &graph, stats, renderer.shadow_views(), renderer.lamp_stats(), baked);
+        }
+        {
+            // ImGui's frame is ended by drawing it, shown or not
+            let over = [ColorAttachment::keep(frame.view())];
+            let mut pass = graph.pass(frame.encoder(), "panel", &PassDesc::new(over.as_slice()));
+            tools.draw(app.gpu(), &pass);
+            pass.end();
+        }
+        graph.end(frame.encoder());
+        let passes = graph.passes().len();
+        app.finish(frame);
+        // the shaders the frame asked for and drew without: the glass summed, holes cut by
+        // coverage
+        if renderer.pending() > 0 {
+            match renderer.prepare(app.gpu(), &library) {
+                Ok(_) => {}
+                Err(error) => eprintln("ebegine-showcase: {}", error.message()),
+            }
+        }
+
+        drawn += 1;
+        let last = match options.frames {
+            Some(most) => drawn >= most,
+            None => false,
+        };
+        if drawn == 3 {
+            let mut wrong = app.gpu().error_count() as usize;
+            for error in renderer.take_errors().iter() {
+                eprintln("ebegine-showcase: {}", error);
+                wrong += 1;
+            }
+            for error in post.take_errors().iter() {
+                eprintln("ebegine-showcase: {}", error);
+                wrong += 1;
+            }
+            println("drawing {}x{}, {} errors", width, height, wrong);
+            let lamps = renderer.lamp_stats();
+            println("tier {}: {} draws from {} views in {} passes, {} shadow maps", app.gpu().tier().name(), stats.draws, stats.views, passes, renderer.shadow_views());
+            println("{} lights, {} without their shadows, {} left out of full clusters", lamps.lights, lamps.unshadowed, lamps.dropped);
+        }
+        if !last && options.frames == Some(drawn + 1) {
+            match &options.screenshot {
+                Some(path) => app.screenshot(path.as_str()),
+                None => {}
+            }
+        }
+        if last {
+            if options.headless {
+                let image = app.captured().map_err(|e| String::from(e.message()))?;
+                // the red wall beside the camera, the blue one at the far end, and the floor
+                let (w, h) = (image.width, image.height);
+                let (red, blue, floor) = (image.get(w / 20, h * 3 / 10), image.get(w * 57 / 100, h / 3), image.get(w * 62 / 100, h * 85 / 100));
+                println("back {} {} {}, end {} {} {}, floor {} {} {}", red.r, red.g, red.b, blue.r, blue.g, blue.b, floor.r, floor.g, floor.b);
+                match &options.golden {
+                    Some(dir) => {
+                        // a picture a tier, and more of the tier that has a prepass
+                        let way = if settings.joined { "_taa" } else if prepass { "_prepass" } else if settings.samples { "" } else { "_plain" };
+                        let scene = if options.gallery.is_some() { String::from("gallery") } else { scene_name(&options.scene) };
+                        // Ultra draws what High draws, only in fewer calls
+                        let name = format("{}_{}{}", scene, app.gpu().tier().at_most(Tier::High).name(), way);
+                        match Golden::new(dir.as_str()).check(name.as_str(), &image) {
+                            Ok(_) => println("the picture is the one kept as {}", name),
+                            Err(said) => println("golden: {}", said),
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if options.timings {
+                // the answers of the last frames are still on their way: wait for them
+                app.gpu().wait_idle();
+                graph.begin_timed(app.gpu());
+                println("{} passes timed", graph.times().len());
+                for time in graph.times().iter() {
+                    println("  {}: {:.3} ms", time.name, time.ms);
+                }
+            }
+            if settings.follow {
+                println("the exposure followed the light to {:.2} times", settings.followed);
+            }
+            if settings.drawn_at != (width, height) {
+                println("the scene was drawn at {}x{}", settings.drawn_at.0, settings.drawn_at.1);
+            }
+            println("{} errors at the end", app.gpu().error_count());
+            app.quit();
+        }
+    }
+    Ok(())
+}
+
+fn main(args: Vec<String>) {
+    let mut options = Options { frames: None, still: false, headless: false, panel: true, timings: false, tier: Tier::Ultra, size: None, scene: None, gallery: None, screenshot: None, golden: None, edges: 0, without: Vec::new(), bake: None, follow: false, focus: false, smear: false, scale: 1.0, look: false, flare: false, smaa: false, weighted: false, soft_edges: 0.0, sparks: false, gpu_culling: false, occlusion_culling: false, bindless: false, multi_draw: false, lods: false };
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--still" {
+            options.still = true;
+        } else if arg == "--follow" {
+            options.follow = true;
+        } else if arg == "--focus" {
+            options.focus = true;
+        } else if arg == "--smear" {
+            options.smear = true;
+        } else if arg == "--look" {
+            options.look = true;
+        } else if arg == "--flare" {
+            options.flare = true;
+        } else if arg == "--smaa" {
+            options.smaa = true;
+        } else if arg == "--weighted" {
+            options.weighted = true;
+        } else if arg == "--sparks" {
+            options.sparks = true;
+        } else if arg == "--gpu-culling" {
+            options.gpu_culling = true;
+        } else if arg == "--occlusion-culling" {
+            options.occlusion_culling = true;
+        } else if arg == "--bindless" {
+            options.bindless = true;
+        } else if arg == "--multi-draw" {
+            options.multi_draw = true;
+        } else if arg == "--lods" {
+            options.lods = true;
+        } else if arg == "--soft-edges" && i + 1 < args.len() {
+            i += 1;
+            match args[i].as_str().parse_float() {
+                Ok(soft) => options.soft_edges = (soft as f32).clamp(0.0, 10.0),
+                Err(_) => eprintln("ebegine-showcase: soft edges are a distance, as in 0.3"),
+            }
+        } else if arg == "--scale" && i + 1 < args.len() {
+            i += 1;
+            match args[i].as_str().parse_float() {
+                Ok(scale) => options.scale = (scale as f32).clamp(0.25, 1.0),
+                Err(_) => eprintln("ebegine-showcase: a scale is a number, as in 0.5"),
+            }
+        } else if arg == "--headless" {
+            options.headless = true;
+        } else if arg == "--no-panel" {
+            options.panel = false;
+        } else if arg == "--timings" {
+            options.timings = true;
+        } else if arg == "--frames" && i + 1 < args.len() {
+            i += 1;
+            options.frames = args[i].as_str().parse_uint().ok();
+        } else if arg == "--tier" && i + 1 < args.len() {
+            i += 1;
+            match Tier::named(args[i].as_str()) {
+                Some(tier) => options.tier = tier,
+                None => eprintln("ebegine-showcase: no tier is called {}", args[i]),
+            }
+        } else if arg == "--size" && i + 1 < args.len() {
+            i += 1;
+            match args[i].as_str().split_once("x") {
+                Some((wide, high)) => match (wide.parse_uint(), high.parse_uint()) {
+                    (Ok(wide), Ok(high)) => options.size = Some((wide as i32, high as i32)),
+                    _ => eprintln("ebegine-showcase: a size is two numbers, as in 1280x720"),
+                },
+                None => eprintln("ebegine-showcase: a size is two numbers, as in 1280x720"),
+            }
+        } else if arg == "--samples" && i + 1 < args.len() {
+            i += 1;
+            options.edges = if args[i].as_str() == "1" { 2 } else { 1 };
+        } else if arg == "--taa" {
+            options.edges = 3;
+        } else if arg == "--without" && i + 1 < args.len() {
+            i += 1;
+            options.without.push(args[i].clone());
+        } else if arg == "--scene" && i + 1 < args.len() {
+            i += 1;
+            options.scene = Some(args[i].clone());
+        } else if arg == "--gallery" && i + 1 < args.len() {
+            i += 1;
+            options.gallery = Some(args[i].clone());
+        } else if arg == "--screenshot" && i + 1 < args.len() {
+            i += 1;
+            options.screenshot = Some(args[i].clone());
+        } else if arg == "--golden" && i + 1 < args.len() {
+            i += 1;
+            options.golden = Some(args[i].clone());
+        } else if arg == "--bake" && i + 1 < args.len() {
+            i += 1;
+            options.bake = Some(args[i].clone());
+        }
+        i += 1;
+    }
+    match run(&options) {
+        Ok(_) => {}
+        Err(why) => eprintln("ebegine-showcase: {}", why),
+    }
+    println("done");
+}

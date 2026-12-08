@@ -9,11 +9,11 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use ebe_doc_model::{DocImpl, DocItem, DocKind, DocMember, DocPackage, DocPiece, DocSource, Docs};
+use ebe_doc_model::{DocExample, DocImpl, DocItem, DocKind, DocLibrary, DocMember, DocPackage, DocPiece, DocSource, Docs};
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::json::item_address;
-use crate::links::{Address, From, Linker, Style, Target, package_name, qualified};
+use crate::links::{Address, From, Linker, Style, Target, example_command, example_target, package_name, qualified};
 use crate::{GROUPS, MARKDOWN, Page, is_ebe, kind_title, shown_lines, summary_text};
 
 /// The Markdown files, and the links in doc comments that name nothing.
@@ -23,6 +23,21 @@ pub fn render_markdown(docs: &Docs) -> (Vec<Page>, Vec<String>) {
     let mut pages = Vec::new();
     if !docs.packages.iter().any(|p| p.path.is_empty()) {
         pages.push(Page { path: "index.md".to_string(), contents: writer.front_page(None) });
+    }
+    // the examples of a library are listed in its top package's file, which a library whose
+    // files all sit in sub-packages lacks
+    for library in docs.libraries.iter().filter(|l| !l.examples.is_empty() && !l.name.is_empty()) {
+        if !docs.packages.iter().any(|p| p.path == library.name) {
+            let top = DocPackage { path: library.name.clone(), library: library.name.clone(), ..DocPackage::default() };
+            let file = Target::Package(top.path.clone()).md_file();
+            pages.push(Page { contents: writer.package_page(&top, &file), path: file });
+        }
+    }
+    for library in &docs.libraries {
+        for example in &library.examples {
+            let file = example_target(&library.name, example).md_file();
+            pages.push(Page { contents: writer.example_page(library, example, &file), path: file });
+        }
     }
     for package in &docs.packages {
         let file = Target::Package(package.path.clone()).md_file();
@@ -121,6 +136,7 @@ impl<'a> Writer<'a> {
             out.push_str(&self.doc(doc, from, 2));
             out.push_str("\n\n");
         }
+        out.push_str(&self.examples("", from));
         let others: Vec<&DocPackage> = self.docs.packages.iter().filter(|p| !p.path.is_empty()).collect();
         if !others.is_empty() {
             out.push_str("## Packages\n\n");
@@ -147,7 +163,55 @@ impl<'a> Writer<'a> {
             out.push_str(&self.doc(doc, from, 2));
             out.push_str("\n\n");
         }
+        out.push_str(&self.examples(&package.path, from));
         out.push_str(&self.items(package, file));
+        tidy(out)
+    }
+
+    /// The examples of the library whose top package is `package`, one line each.
+    fn examples(&self, package: &str, from: From<'_>) -> String {
+        let Some(library) = self.docs.libraries.iter().find(|l| l.name == package && !l.examples.is_empty()) else {
+            return String::new();
+        };
+        let mut out = "## Examples\n\n".to_string();
+        for example in &library.examples {
+            let address = Address::page(example_target(&library.name, example));
+            out.push_str(&format!("- {}", self.link(&example.name, from, &address)));
+            if let Some(summary) = example.doc.as_deref().map(summary_text).filter(|s| !s.is_empty()) {
+                out.push_str(&format!(": {summary}"));
+            }
+            out.push_str(&format!(" Run it with `{}`.\n", example_command(library, &example.name)));
+        }
+        out.push('\n');
+        out
+    }
+
+    /// The file of an example: what it shows, how to run it, its files and what it prints.
+    fn example_page(&self, library: &DocLibrary, example: &DocExample, file: &str) -> String {
+        let from = From { package: &library.name, file };
+        let of = match library.name.as_str() {
+            "" => format!("the project `{}`", self.docs.name),
+            name => format!("the library `{name}`"),
+        };
+        let mut out = format!(
+            "# Example `{}`\n\nAn example of {of}. Run it with `{}`.\n\n",
+            example.name,
+            example_command(library, &example.name)
+        );
+        if let Some(doc) = &example.doc {
+            out.push_str(&self.doc(doc, from, 1));
+            out.push_str("\n\n");
+        }
+        for source in &example.files {
+            out.push_str(&format!("## `{}`\n\n```ebe\n{}", source.path, source.source));
+            if !source.source.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("```\n\n");
+        }
+        if let Some(printed) = &example.output {
+            out.push_str(&format!("## Output\n\n```text\n{printed}```\n"));
+        }
         tidy(out)
     }
 
@@ -207,6 +271,11 @@ impl<'a> Writer<'a> {
 
     /// Where an item is declared and on which systems it is there.
     fn where_it_is(&self, item: &DocItem) -> String {
+        let notice = match item.deprecated.as_deref() {
+            Some("") => "**Deprecated.**\n\n".to_string(),
+            Some(note) => format!("**Deprecated:** {note}\n\n"),
+            None => String::new(),
+        };
         let mut out = String::new();
         if let Some(DocSource { file, line }) = &item.source {
             out.push_str(&format!("Declared in `{file}` line {line}."));
@@ -226,7 +295,7 @@ impl<'a> Writer<'a> {
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        out
+        notice + &out
     }
 
     fn type_page(&self, package: &DocPackage, item: &DocItem, file: &str) -> String {
@@ -306,9 +375,15 @@ impl<'a> Writer<'a> {
 
     /// One thing by its address, for `show`.
     fn show(&self, name: &str, address: &Address) -> Option<String> {
+        if let Target::Example { library, name } = &address.target {
+            let library = self.docs.libraries.iter().find(|l| l.name == *library)?;
+            let example = library.examples.iter().find(|e| e.name == *name)?;
+            return Some(self.example_page(library, example, ""));
+        }
         let package = self.docs.packages.iter().find(|p| p.path == address.target.package())?;
         let from = From { package: &package.path, file: "" };
         match (&address.target, &address.anchor) {
+            (Target::Example { .. }, _) => None,
             (Target::Package(_), None) => Some(self.package_page(package, "")),
             (Target::Package(_), Some(anchor)) => {
                 let item = package.items.iter().find(|i| format!("{}.{}", i.kind.word(), i.name) == *anchor)?;
@@ -376,11 +451,12 @@ fn tidy(text: String) -> String {
 /// A doc comment as Markdown for a file: `[Name]` gets the address of what it names, ATX
 /// headings go below `level`, and examples become Ebe blocks without their hidden lines.
 fn rewrite(text: &str, linker: &Linker, from: From<'_>, level: usize) -> String {
+    let from_page = from;
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let resolve = |link: pulldown_cmark::BrokenLink<'_>| {
         linker.resolve(from, &link.reference).map(|url| (url.into(), "".into()))
     };
-    let mut code: Option<(Range<usize>, String)> = None;
+    let mut code: Option<(Range<usize>, String, Option<String>)> = None;
     for (event, range) in Parser::new_with_broken_link_callback(text, MARKDOWN, Some(resolve)).into_offset_iter() {
         match event {
             Event::Start(Tag::Link { link_type, dest_url, .. }) => {
@@ -409,20 +485,34 @@ fn rewrite(text: &str, linker: &Linker, from: From<'_>, level: usize) -> String 
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 if is_ebe(&kind) {
-                    code = Some((range, String::new()));
+                    let from = match &kind {
+                        CodeBlockKind::Fenced(info) => ebe_doc_model::examples::Fence::parse(info).from,
+                        CodeBlockKind::Indented => None,
+                    };
+                    code = Some((range, String::new(), from));
                 } else if let CodeBlockKind::Fenced(_) = kind {
                     code = None;
                 }
             }
             Event::Text(body) => {
-                if let Some((_, content)) = &mut code {
+                if let Some((_, content, _)) = &mut code {
                     content.push_str(&body);
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((range, content)) = code.take() {
+                if let Some((range, content, from)) = code.take() {
                     let ends_line = text[range.clone()].ends_with('\n');
-                    let mut block = format!("```ebe\n{}```", shown_lines(&content));
+                    let (code, printed) = ebe_doc_model::examples::split_output(&shown_lines(&content));
+                    let mut block = format!("```ebe\n{code}```");
+                    if let Some(file) = from {
+                        match linker.example_of_file(from_page.package, &file).filter(|_| linker.style() != Style::Plain) {
+                            Some(example) => block.push_str(&format!("\n\nFrom [`{file}`]({}).", linker.address(from_page, example))),
+                            None => block.push_str(&format!("\n\nFrom `{file}`.")),
+                        }
+                    }
+                    if let Some(printed) = printed {
+                        block.push_str(&format!("\n\nOutput:\n\n```text\n{printed}```"));
+                    }
                     if ends_line {
                         block.push('\n');
                     }

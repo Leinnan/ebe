@@ -630,3 +630,35 @@ fn string_literals_normalize_crlf_line_endings_but_keep_escapes() {
     assert_eq!(crate::unescape_string("\"one\\r\\ntwo\"").unwrap(), "one\r\ntwo");
     assert_eq!(crate::unescape_c_string("\"a\r\nb\\r\\n\"").unwrap(), b"a\nb\r\n");
 }
+
+#[test]
+fn struct_update_base() {
+    let src = "fn f() { let a = S { a: 1, ..base() }; let b = T { ..d }; if x == U { .. } {} }";
+    let parsed = parse(src);
+    let exprs: Vec<ast::StructExpr> = parsed.syntax().descendants().filter_map(ast::StructExpr::cast).collect();
+    assert_eq!(exprs.len(), 2, "a struct literal cannot stand in an `if` header");
+    assert_eq!(exprs[0].fields().count(), 1);
+    let base = exprs[0].base().and_then(|b| b.expr()).unwrap();
+    assert_eq!(base.syntax().text().to_string(), "base()");
+    assert_eq!(exprs[1].fields().count(), 0);
+    assert_eq!(exprs[1].base().and_then(|b| b.expr()).unwrap().syntax().text().to_string(), "d");
+    let errs = errors("fn f() { S { ..b, }; }");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("must come last"), "{errs:?}");
+    let errs = errors("fn f() { S { a: 1, .. }; }");
+    assert!(errs.iter().any(|e| e.contains("expected an expression")), "{errs:?}");
+}
+
+#[test]
+fn type_alias_items() {
+    let parsed = parse("pub type Map2<V> = Map<String, V>;\ntype Meters = f32;\nfn type_of(type: i32) {}");
+    let aliases: Vec<ast::TypeAlias> = parsed.syntax().descendants().filter_map(ast::TypeAlias::cast).collect();
+    assert_eq!(aliases.len(), 2);
+    assert_eq!(aliases[0].name().unwrap().text(), "Map2");
+    assert_eq!(aliases[0].generic_params().unwrap().syntax().text().to_string(), "<V>");
+    assert_eq!(aliases[0].ty().unwrap().syntax().text().to_string(), "Map<String, V>");
+    assert!(ast::is_pub(aliases[0].syntax()));
+    assert_eq!(aliases[1].ty().unwrap().syntax().text().to_string(), "f32");
+    assert!(errors("type A = ;").iter().any(|e| e.contains("expected a type")), "{:?}", errors("type A = ;"));
+    assert!(!errors("type A i32;").is_empty());
+}

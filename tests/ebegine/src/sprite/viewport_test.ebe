@@ -1,0 +1,96 @@
+// Phase 1D tests: VirtualViewport stretch modes (Letterbox, Crop, Expand, IntegerScale, Disabled),
+// pointer coordinate unprojection, and WorldTarget::prepare_virtual headless rendering.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu::{ColorAttachment, Filter, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::sprite::{Scene2d, Sprite, StretchMode, TextureId, View2d, VirtualViewport, WorldTarget};
+use gfx_core::Color;
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+#[test]
+fn virtual_viewport_letterbox_and_pointer_mapping() {
+    // 320x180 (16:9) inside 1000x1000 square window -> width fits 1000, height = 562.5, y = 218.75
+    let mut vp = VirtualViewport::new(320, 180, StretchMode::Letterbox);
+    vp.update(1000, 1000);
+    assert_eq(vp.logical_size(), (320, 180));
+    assert(approx(vp.dest.x, 0.0));
+    assert(approx(vp.dest.y, 218.75));
+    assert(approx(vp.dest.width, 1000.0));
+    assert(approx(vp.dest.height, 562.5));
+
+    // Point in top black bar returns None; clamped returns y = 0
+    assert(vp.to_virtual(Vec2::new(500.0, 10.0)).is_none());
+    let clamped = vp.to_virtual_clamped(Vec2::new(500.0, 10.0));
+    assert(approx(clamped.x, 160.0) && approx(clamped.y, 0.0));
+
+    // Center round-trips cleanly
+    let mid = vp.to_virtual(Vec2::new(500.0, 500.0)).unwrap();
+    assert(approx(mid.x, 160.0) && approx(mid.y, 90.0));
+    let back = vp.to_window(mid);
+    assert(approx(back.x, 500.0) && approx(back.y, 500.0));
+}
+
+#[test]
+fn virtual_viewport_integer_scale_expand_and_crop() {
+    // IntegerScale: 320x180 inside 1000x600 -> 3x = 960x540 centered at (20, 30)
+    let mut int_vp = VirtualViewport::new(320, 180, StretchMode::IntegerScale);
+    int_vp.update(1000, 600);
+    assert(approx(int_vp.dest.width, 960.0));
+    assert(approx(int_vp.dest.height, 540.0));
+    assert(approx(int_vp.dest.x, 20.0));
+    assert(approx(int_vp.dest.y, 30.0));
+
+    // Expand: 320x180 inside 1280x600 (2.133:1) -> height stays 180, width expands to 384
+    let mut exp_vp = VirtualViewport::new(320, 180, StretchMode::Expand);
+    exp_vp.update(1280, 600);
+    assert_eq(exp_vp.logical_height, 180);
+    assert_eq(exp_vp.logical_width, 384);
+
+    // Crop: 320x180 inside 1000x1000 -> height matches 1000, width overflows to 1777.78
+    let mut crop_vp = VirtualViewport::new(320, 180, StretchMode::Crop);
+    crop_vp.update(1000, 1000);
+    assert(crop_vp.dest.width > 1700.0 && crop_vp.dest.x < 0.0);
+}
+
+#[test]
+fn world_target_renders_virtual_viewport_letterbox_bars() {
+    let gpu = Gpu::headless().unwrap();
+    let mut vp = VirtualViewport::new(32, 16, StretchMode::IntegerScale);
+    vp.update(64, 64); // 2x -> 64x32 centered at y=16..48
+
+    let mut world = WorldTarget::new(Format::Rgba8Srgb, 1, 1.0);
+    assert(world.prepare_virtual(&gpu, &vp));
+    assert_eq(world.size(), (32, 16));
+    assert(!world.prepare_virtual(&gpu, &vp));
+
+    let window = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8Srgb));
+    let mut scene = Scene2d::new(&gpu, world.format(), 1).unwrap();
+    let mut screen = Scene2d::new(&gpu, Format::Rgba8Srgb, 1).unwrap();
+    let pic = screen.texture(world.view(), Filter::Nearest, false);
+
+    scene.begin(&gpu, 32, 16, View2d::pixels(32, 16), 0.0);
+    scene.add(Sprite::new(TextureId::white(), Vec2::new(16.0, 8.0), Vec2::new(32.0, 16.0)).tinted(Color::rgb(255, 0, 0)));
+
+    let encoder = gpu.encoder("vp");
+    {
+        let pass = encoder.render_pass(&PassDesc::new([world.attachment(Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        scene.draw(&gpu, &pass);
+    }
+    screen.begin(&gpu, 64, 64, View2d::pixels(64, 64), 0.0);
+    screen.add(world.cover_virtual(pic, &vp));
+    {
+        let pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(window.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        screen.draw(&gpu, &pass);
+    }
+    gpu.submit(encoder);
+
+    let pixels = gpu.read_texture(&window, 0, 0).unwrap();
+    // Top bar pixel (y=4, x=32) should be black; center pixel (y=32, x=32) should be red
+    let top_i = (4 * 64 + 32) * 4;
+    let mid_i = (32 * 64 + 32) * 4;
+    assert(pixels[top_i] < 10 && pixels[top_i + 1] < 10);
+    assert(pixels[mid_i] > 200 && pixels[mid_i + 1] < 20);
+}

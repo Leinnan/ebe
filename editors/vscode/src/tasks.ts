@@ -8,7 +8,7 @@ import { findRoot, workspaceRoots } from "./roots";
 
 export const TASK_TYPE = "ebe";
 
-export type EbeCommand = "check" | "build" | "run" | "watch" | "test" | "fmt";
+export type EbeCommand = "check" | "build" | "run" | "watch" | "test" | "fmt" | "inspect";
 
 export interface EbeTaskDefinition extends vscode.TaskDefinition {
   command: EbeCommand;

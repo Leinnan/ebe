@@ -1,0 +1,78 @@
+//! The renderer's lookup tables in one texture, so the lit shaders spend one texture unit on
+//! them: the split-sum BRDF table ([brdf_lut_data]) and Tony McMapface's 48³ tone-map table
+//! laid out as 48 slices side by side.
+//!
+//! The atlas is [LUT_ATLAS_WIDTH] x [LUT_ATLAS_HEIGHT] half floats (RGBA): rows 0 to 47 hold
+//! the tone map, blue slice `b` in columns `48·b` to `48·b + 47` (red across, green up);
+//! rows 48 to 111, columns 0 to 63, the BRDF table (n·v across, roughness up; red the scale,
+//! green the bias). The shaders' `brdfLookup` and `tonyMcMapface` read it.
+
+use gl;
+use gl::{Format, Texture};
+
+/// The side of the tone map's cube.
+pub const TONY_SIZE: i32 = 48;
+/// The atlas's width: 48 slices of 48.
+pub const LUT_ATLAS_WIDTH: i32 = 48 * 48;
+/// The atlas's height: the tone map's 48 rows, then the BRDF table's.
+pub const LUT_ATLAS_HEIGHT: i32 = 48 + BRDF_LUT_SIZE;
+
+/// The light of an RGB9E5 texel (`GL_RGB9_E5`: three 9-bit mantissas sharing a 5-bit
+/// exponent).
+pub fn decode_rgb9e5(bits: u32) -> (f32, f32, f32) {
+    let scale = (2.0f32).powf(((bits >> 27) as i32 - 15 - 9) as f32);
+    ((bits & 0x1ff) as f32 * scale, ((bits >> 9) & 0x1ff) as f32 * scale, ((bits >> 18) & 0x1ff) as f32 * scale)
+}
+
+/// The atlas's texels: the BRDF table, and the tone map from `tony` (48³ RGB9E5 texels as
+/// [load_tonemap_lut] takes them) or black.
+pub fn lut_atlas_data(tony: Option<[u8]>) -> Vec<u8> {
+    let (w, h) = (LUT_ATLAS_WIDTH as usize, LUT_ATLAS_HEIGHT as usize);
+    let mut out: Vec<u8> = Vec::with_capacity(w * h * 8);
+    for _ in 0..(w * h * 8) {
+        out.push(0);
+    }
+    let put = |out: &mut Vec<u8>, x: usize, y: usize, c: [f32; 4]| {
+        let at = (y * w + x) * 8;
+        for k in 0..4 {
+            let hb = half_bits(c[k]);
+            out[at + k * 2] = (hb & 0xff) as u8;
+            out[at + k * 2 + 1] = (hb >> 8) as u8;
+        }
+    };
+    if let Some(t) = tony {
+        let n = TONY_SIZE as usize;
+        if t.len() == n * n * n * 4 {
+            for b in 0..n {
+                for g in 0..n {
+                    for r in 0..n {
+                        let i = (r + n * (g + n * b)) * 4;
+                        let bits = t[i] as u32 | (t[i + 1] as u32) << 8 | (t[i + 2] as u32) << 16 | (t[i + 3] as u32) << 24;
+                        let (cr, cg, cb) = decode_rgb9e5(bits);
+                        put(&mut out, b * n + r, g, [cr, cg, cb, 1.0]);
+                    }
+                }
+            }
+        }
+    }
+    let brdf = brdf_lut_data(BRDF_LUT_SIZE, 256);
+    let s = BRDF_LUT_SIZE as usize;
+    for y in 0..s {
+        for x in 0..s {
+            let i = (y * s + x) * 4;
+            let a = half_to_f32(brdf[i] as u16 | (brdf[i + 1] as u16) << 8);
+            let b = half_to_f32(brdf[i + 2] as u16 | (brdf[i + 3] as u16) << 8);
+            put(&mut out, x, 48 + y, [a, b, 0.0, 1.0]);
+        }
+    }
+    out
+}
+
+/// The atlas on the GPU: RGBA16F, bilinear, clamped.
+pub fn lut_atlas(tony: Option<[u8]>) -> Texture {
+    let data = lut_atlas_data(tony);
+    let t = Texture::new_2d(LUT_ATLAS_WIDTH, LUT_ATLAS_HEIGHT, Format::Rgba16F, Some(data.as_slice()), false);
+    t.set_filter(gl::Filter::Linear);
+    t.set_wrap(gl::Wrap::Clamp);
+    t
+}

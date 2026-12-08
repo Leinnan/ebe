@@ -117,6 +117,9 @@ fn version_info(meta: &Metadata, exe: &str) -> Vec<u8> {
     if let Some(copyright) = &meta.copyright {
         strings.push(text_block("LegalCopyright", copyright));
     }
+    if let Some(organization) = &meta.organization {
+        strings.insert(0, text_block("CompanyName", organization));
+    }
     let table = block("040904B0", &[], 0, true, &strings);
     let string_info = block("StringFileInfo", &[], 0, true, &[table]);
     let translation: Vec<u8> = [LANGUAGE, 1200].into_iter().flat_map(u16::to_le_bytes).collect();
@@ -154,11 +157,24 @@ mod tests {
             version: "1.2.3".into(),
             description: Some("A game".into()),
             copyright: Some("(c) 2026".into()),
+            organization: None,
             icon: None,
             categories: Vec::new(),
             resources: Vec::new(),
             windows_subsystem: Subsystem::Gui,
+            orientations: Vec::new(),
+            ios: Default::default(),
+            android: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_organization_is_the_company() {
+        let text = |res: &[u8]| String::from_utf16_lossy(&res.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+        let without = version_info(&meta(), "game.exe");
+        assert!(!text(&without).contains("CompanyName"));
+        let with = version_info(&Metadata { organization: Some("Example Co".into()), ..meta() }, "game.exe");
+        assert!(text(&with).contains("CompanyName") && text(&with).contains("Example Co"), "{}", text(&with));
     }
 
     fn u32_at(b: &[u8], at: usize) -> u32 {

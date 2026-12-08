@@ -1,0 +1,126 @@
+//! Files by their paths, wherever the files that come with the program are kept.
+//!
+//! On a desktop, on iOS and in a browser the files a program brings (the `resources` of
+//! `[metadata]`) are files in a directory, and `core::fs` reads them. An Android app's are
+//! inside its package, where only the system finds them. The functions here read a file
+//! `core::fs` reads the same way, and on Android also one packed with the app, by the path
+//! it has in the project. The engine's own loaders go through them ([assets::Source], the
+//! mixer's files, a model's, a shader library's), so `"assets/hero.png"` names the same
+//! file on every system.
+//!
+//! What a program writes is not among them: saves go to [kit::Store] or to a directory of
+//! `core::app`, with `core::fs`.
+
+use core::env;
+use core::fs;
+use core::zip;
+use sdl3;
+
+/// Whether `path` is for SDL to find: a relative one in an Android app, which is in the
+/// app's own directory or packed with it (an app runs in no directory of its own). The
+/// app's activity says that it is one; a test or a tool started from a shell on the phone
+/// has files like any program.
+#[cfg(os = "android")]
+fn packed(path: str) -> bool {
+    !path.starts_with("/") && env::var("EBE_APK").is_some()
+}
+
+/// Opens an Android pak through ranged reads, if SDL can find its packed asset.
+#[cfg(os = "android")]
+pub fn packed_archive(path: str, key: u8) -> Option<Result<zip::Archive, zip::Error>> {
+    if !packed(path) {
+        return None;
+    }
+    let Ok(len) = sdl3::file_size(path) else { return None };
+    let path = String::from(path);
+    Some(zip::Archive::from_ranges(len, |offset: u64, size: usize| -> Result<Vec<u8>, zip::Error> {
+        let mut bytes = sdl3::read_file_range(path.as_str(), offset, size).map_err(|message| zip::Error { message })?;
+        zip::xor(bytes.as_mut_slice(), key);
+        Ok(bytes)
+    }))
+}
+
+/// Packed Android assets are unavailable on this target, so this always returns `None`.
+#[cfg(not(os = "android"))]
+pub fn packed_archive(_path: str, _key: u8) -> Option<Result<zip::Archive, zip::Error>> {
+    None
+}
+
+/// The whole of the file at `path`.
+#[cfg(os = "android")]
+pub fn read(path: str) -> Result<Vec<u8>, String> {
+    if packed(path) {
+        if let Ok(bytes) = sdl3::load_file(path) {
+            return Ok(bytes);
+        }
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err(format("{}", error)),
+    }
+}
+
+/// The whole of the file at `path`.
+#[cfg(not(os = "android"))]
+pub fn read(path: str) -> Result<Vec<u8>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err(format("{}", error)),
+    }
+}
+
+/// The file at `path` as text.
+pub fn read_text(path: str) -> Result<String, String> {
+    let bytes = read(path)?;
+    match String::from_utf8(bytes.as_slice()) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(String::from("it is not UTF-8 text")),
+    }
+}
+
+/// Whether there is a file at `path`.
+#[cfg(os = "android")]
+pub fn is_file(path: str) -> bool {
+    (packed(path) && sdl3::is_file(path)) || fs::is_file(path)
+}
+
+/// Whether there is a file at `path`.
+#[cfg(not(os = "android"))]
+pub fn is_file(path: str) -> bool {
+    fs::is_file(path)
+}
+
+fn listed(path: str) -> Result<Vec<String>, String> {
+    let entries = match fs::read_dir(if path.is_empty() { "." } else { path }) {
+        Ok(entries) => entries,
+        Err(error) => return Err(format("{}", error)),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => names.push(String::from(entry.file_name())),
+            Err(_) => {}
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The names of what is directly in the directory at `path` (`""` for the one the program
+/// runs in), sorted.
+#[cfg(os = "android")]
+pub fn list_dir(path: str) -> Result<Vec<String>, String> {
+    if packed(path) {
+        if let Ok(names) = sdl3::list_dir(path) {
+            return Ok(names);
+        }
+    }
+    listed(path)
+}
+
+/// The names of what is directly in the directory at `path` (`""` for the one the program
+/// runs in), sorted.
+#[cfg(not(os = "android"))]
+pub fn list_dir(path: str) -> Result<Vec<String>, String> {
+    listed(path)
+}

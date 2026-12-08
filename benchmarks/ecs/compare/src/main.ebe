@@ -1,0 +1,173 @@
+use core::time::Instant;
+
+const ENTITIES: usize = 20000;
+const PASSES: usize = 50;
+const SELECTIVE_PASSES: usize = 200;
+const SMALL_PASSES: usize = 100000;
+const SYSTEM_PASSES: usize = 20;
+const TOGGLE_PASSES: usize = 5;
+
+#[copy]
+struct Position { x: u32 }
+#[copy]
+struct Velocity { x: u32 }
+#[copy]
+struct Mass { x: u32 }
+struct Selected {}
+struct Hidden {}
+struct Toggle {}
+struct A {}
+struct B {}
+struct C {}
+struct D {}
+struct E {}
+
+#[copy]
+struct Input {
+    position: Position,
+    velocity: Velocity,
+    mass: Mass,
+    selected: bool,
+    hidden: bool,
+    mask: usize,
+}
+
+fn inputs(many_tables: bool) -> Vec<Input> {
+    let mut rng = 2654435769u32;
+    let mut rows: Vec<Input> = Vec::with_capacity(ENTITIES);
+    for i in 0..ENTITIES {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        rows.push(Input {
+            position: Position { x: rng % 1000 },
+            velocity: Velocity { x: rng % 19 },
+            mass: Mass { x: 1 + rng % 3 },
+            selected: i % 100 == 0,
+            hidden: false,
+            mask: if many_tables { i % 32 } else { 0 },
+        });
+    }
+    rows
+}
+
+fn small_inputs() -> Vec<Input> {
+    let mut rows = Vec::new();
+    for i in 0..6u32 {
+        rows.push(Input {
+            position: Position { x: i },
+            velocity: Velocity { x: i + 1 },
+            mass: Mass { x: 1 },
+            selected: i < 5,
+            hidden: i == 4,
+            mask: 0,
+        });
+    }
+    rows
+}
+
+fn movement(position: u32, velocity: u32) -> u32 {
+    let mut state = (position + velocity) | 1;
+    for _ in 0..64 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+    }
+    position % 1000 + state % 7
+}
+
+#[copy]
+enum Work {
+    Single,
+    DenseRows,
+    DenseBatch,
+    Join3,
+    Selective,
+    SmallQueries,
+    Toggle,
+    Churn,
+    Parallel(i32),
+}
+
+impl Work {
+    fn name(self) -> str {
+        match self {
+            Work::Single => "single",
+            Work::DenseRows => "dense_rows",
+            Work::DenseBatch => "dense_batch",
+            Work::Join3 => "join3",
+            Work::Selective => "selective",
+            Work::SmallQueries => "small_queries",
+            Work::Toggle => "toggle",
+            Work::Churn => "churn",
+            Work::Parallel(1) => "system_1",
+            Work::Parallel(2) => "system_2",
+            Work::Parallel(_) => "system_4",
+        }
+    }
+}
+
+#[copy]
+struct Sample {
+    nanos: u64,
+    checksum: u64,
+}
+
+fn sample(start: Instant, checksum: u64) -> Sample {
+    Sample { nanos: start.elapsed().as_nanos(), checksum }
+}
+
+fn report(layout: str, work: Work, inputs: [Input], repeats: usize) {
+    let mut world_times: Vec<u64> = Vec::with_capacity(repeats);
+    let mut flecs_times: Vec<u64> = Vec::with_capacity(repeats);
+    let mut checksum = None;
+    for run in 0..repeats + 1 {
+        let (world, flecs) = if run % 2 == 0 {
+            (run_world(work, inputs), run_flecs(work, inputs))
+        } else {
+            let flecs = run_flecs(work, inputs);
+            (run_world(work, inputs), flecs)
+        };
+        assert_eq(world.checksum, flecs.checksum, "{} {}", layout, work.name());
+        if let Some(expected) = checksum {
+            assert_eq(world.checksum, expected, "{} {} repeat", layout, work.name());
+        }
+        checksum = Some(world.checksum);
+        if run > 0 {
+            world_times.push(world.nanos);
+            flecs_times.push(flecs.nanos);
+        }
+    }
+    world_times.as_mut_slice().sort();
+    flecs_times.as_mut_slice().sort();
+    let w = world_times.as_slice();
+    let f = flecs_times.as_slice();
+    println(
+        "{} {} {:.3} [{:.3}, {:.3}] {:.3} [{:.3}, {:.3}] {}",
+        layout,
+        work.name(),
+        ms(w[repeats / 2]),
+        ms(w[0]),
+        ms(w[repeats - 1]),
+        ms(f[repeats / 2]),
+        ms(f[0]),
+        ms(f[repeats - 1]),
+        checksum.unwrap(),
+    );
+}
+
+fn ms(nanos: u64) -> f64 {
+    nanos as f64 / 1000000.0
+}
+
+fn main(args: Vec<String>) {
+    let repeats = if args.len() > 1 { args[1].as_str().parse_int().unwrap_or(7).max(1) as usize } else { 7 };
+    println("layout workload world_ms [min, max] flecs_ms [min, max] checksum");
+    for many in [false, true] {
+        let fixture = inputs(many);
+        let layout = if many { "many" } else { "few" };
+        for work in [Work::Single, Work::DenseRows, Work::DenseBatch, Work::Join3, Work::Selective, Work::Toggle, Work::Parallel(1), Work::Parallel(2), Work::Parallel(4)] {
+            report(layout, work, fixture.as_slice(), repeats);
+        }
+    }
+    report("small", Work::SmallQueries, small_inputs().as_slice(), repeats);
+    report("empty", Work::Churn, [].as_slice(), repeats);
+}

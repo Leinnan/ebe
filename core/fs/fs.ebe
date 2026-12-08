@@ -54,7 +54,7 @@ extern "C" {
     fn mkstemp(template: *u8) -> i32;
 }
 
-#[cfg(os = "macos", arch = "x86_64")]
+#[cfg(apple, arch = "x86_64")]
 extern "C" {
     #[link_name("fstatat$INODE64")]
     fn fstatat(dirfd: i32, path: *u8, buffer: *u8, flags: i32) -> i32;
@@ -62,13 +62,13 @@ extern "C" {
     fn fstat(fd: i32, buffer: *u8) -> i32;
 }
 
-#[cfg(os = "macos", arch = "aarch64")]
+#[cfg(apple, arch = "aarch64")]
 extern "C" {
     fn fstatat(dirfd: i32, path: *u8, buffer: *u8, flags: i32) -> i32;
     fn fstat(fd: i32, buffer: *u8) -> i32;
 }
 
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 extern "C" {
     fn fstatat(dirfd: i32, path: *u8, buffer: *u8, flags: i32) -> i32;
     fn fstat(fd: i32, buffer: *u8) -> i32;
@@ -78,62 +78,62 @@ const O_RDONLY: i32 = 0;
 const O_WRONLY: i32 = 1;
 const O_RDWR: i32 = 2;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_APPEND: i32 = 8;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const O_APPEND: i32 = 1024;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_CREAT: i32 = 512;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const O_CREAT: i32 = 64;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_TRUNC: i32 = 1024;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const O_TRUNC: i32 = 512;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_EXCL: i32 = 2048;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const O_EXCL: i32 = 128;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_CLOEXEC: i32 = 16777216;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const O_CLOEXEC: i32 = 524288;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_NOFOLLOW: i32 = 256;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const O_NOFOLLOW: i32 = 131072;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const O_NOFOLLOW: i32 = 32768;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const O_NOFOLLOW: i32 = 131072;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const O_DIRECTORY: i32 = 1048576;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const O_DIRECTORY: i32 = 65536;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const O_DIRECTORY: i32 = 16384;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const O_DIRECTORY: i32 = 65536;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const AT_FDCWD: i32 = -2;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const AT_FDCWD: i32 = -100;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const AT_SYMLINK_NOFOLLOW: i32 = 32;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const AT_SYMLINK_NOFOLLOW: i32 = 256;
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const UTIME_OMIT: i64 = -2;
-#[cfg(os = "linux")]
+#[cfg(linux_like)]
 const UTIME_OMIT: i64 = 1073741822;
 
 const SEEK_SET: i32 = 0;
@@ -165,11 +165,16 @@ fn c_path(path: str) -> Result<String, Error> {
 /// `BufWriter` for many small ones. It is closed when it is dropped; `close` reports an
 /// error that closing finds.
 ///
-/// ```
+/// ```no_run
+/// use core::fs::File;
+/// use core::io::{BufRead, BufReader, Write};
+///
 /// let mut log = File::append("app.log")?;
 /// log.write_str("started\n")?;
 /// let mut config = BufReader::new(File::open("app.conf")?);
-/// while let Some(line) = config.read_line()? { ... }
+/// while let Some(line) = config.read_line()? {
+///     println("{}", line);
+/// }
 /// ```
 pub struct File {
     fd: Fd,
@@ -217,11 +222,11 @@ impl File {
     /// What the system knows about the file.
     #[cfg(family = "unix")]
     pub fn metadata(&self) -> Result<Metadata, Error> {
-        let mut buffer: [u8; STAT_SIZE] = [0; STAT_SIZE];
-        if unchecked { fstat(self.fd.raw(), buffer.as_mut_slice().ptr()) } != 0 {
+        let mut words: [u64; STAT_WORDS] = [0; STAT_WORDS];
+        if unchecked { fstat(self.fd.raw(), words.as_mut_slice().ptr() as *u8) } != 0 {
             return Err(Error::last(self.path.as_str()));
         }
-        Ok(metadata_from(buffer.as_slice()))
+        Ok(metadata_from(stat_bytes(&words).as_slice()))
     }
 
     /// Make the file `len` bytes long, cutting off the end or adding zeros.
@@ -387,7 +392,9 @@ impl !Sync for File {}
 
 /// The ways a file can be opened, chosen one at a time:
 ///
-/// ```
+/// ```no_run
+/// use core::fs::OpenOptions;
+///
 /// let file = OpenOptions::new().read(true).write(true).create(true).open("data.bin")?;
 /// let private = OpenOptions::new().write(true).create_new(true).mode(0o600).open("key")?;
 /// ```
@@ -507,10 +514,28 @@ impl OpenOptions {
 
 // Whole files at once.
 
-/// Everything in a file, as bytes.
+/// Everything in a file, as bytes. The file is asked how long it is and read into a buffer
+/// of that size, with as few reads as the system allows; reading goes on past that size, so
+/// a file that grows meanwhile, or one that does not know its size (a pipe, `/proc`), is
+/// read whole too.
 pub fn read<P: AsPath>(path: P) -> Result<Vec<u8>, Error> {
     let mut file = File::open(path.as_path())?;
-    let mut bytes: Vec<u8> = Vec::new();
+    let size = match file.metadata() {
+        Ok(meta) => meta.len() as usize,
+        Err(_) => 0,
+    };
+    let mut bytes: Vec<u8> = Vec::with_capacity(size);
+    while bytes.len() < size {
+        let at = bytes.len();
+        let spare = unchecked { slice_from_raw_mut(bytes.as_ptr().add(at), size - at) };
+        let count = file.read(spare)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        unchecked {
+            bytes.set_len(at + count);
+        }
+    }
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -519,7 +544,7 @@ pub fn read<P: AsPath>(path: P) -> Result<Vec<u8>, Error> {
 pub fn read_to_string<P: AsPath>(path: P) -> Result<String, Error> {
     let path = path.as_path();
     let bytes = read(path)?;
-    match String::from_utf8(bytes.as_slice()) {
+    match String::from_utf8_vec(bytes) {
         Ok(text) => Ok(text),
         Err(e) => Err(Error::new(ErrorKind::InvalidData, format("{}: not UTF-8 at byte {}", path, e.offset).as_str())),
     }
@@ -796,139 +821,159 @@ impl Metadata {
 // Where the fields of C's `struct stat` are. Its layout differs between systems and
 // processors; the macOS one is the 64-bit-inode layout.
 
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const STAT_SIZE: usize = 144;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_DEV: usize = 0;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_DEV_LEN: usize = 4;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_MODE: usize = 4;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_MODE_LEN: usize = 2;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_NLINK: usize = 6;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_NLINK_LEN: usize = 2;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_INO: usize = 8;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_UID: usize = 16;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_GID: usize = 20;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_ATIME: usize = 32;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_MTIME: usize = 48;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_CTIME: usize = 64;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_BIRTHTIME: usize = 80;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_SIZE: usize = 96;
-#[cfg(os = "macos")]
+#[cfg(apple)]
 const ST_BLOCKS: usize = 104;
 
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const STAT_SIZE: usize = 144;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_DEV: usize = 0;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_DEV_LEN: usize = 8;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_INO: usize = 8;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_NLINK: usize = 16;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_NLINK_LEN: usize = 8;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_MODE: usize = 24;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_MODE_LEN: usize = 4;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_UID: usize = 28;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_GID: usize = 32;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_SIZE: usize = 48;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_BLOCKS: usize = 64;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_ATIME: usize = 72;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_MTIME: usize = 88;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_CTIME: usize = 104;
-#[cfg(os = "linux", arch = "x86_64")]
+#[cfg(linux_like, arch = "x86_64")]
 const ST_BIRTHTIME: usize = 0;
 
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const STAT_SIZE: usize = 128;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_DEV: usize = 0;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_DEV_LEN: usize = 8;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_INO: usize = 8;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_MODE: usize = 16;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_MODE_LEN: usize = 4;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_NLINK: usize = 20;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_NLINK_LEN: usize = 4;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_UID: usize = 24;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_GID: usize = 28;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_SIZE: usize = 48;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_BLOCKS: usize = 64;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_ATIME: usize = 72;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_MTIME: usize = 88;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_CTIME: usize = 104;
-#[cfg(os = "linux", arch = "aarch64")]
+#[cfg(linux_like, arch = "aarch64")]
 const ST_BIRTHTIME: usize = 0;
 
 // Emscripten's `struct stat` in WebAssembly: 32-bit device and block counts, a 64-bit inode
 // at the end, and `timespec`s of a 64-bit `time_t` and a 32-bit `long` (padded).
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const STAT_SIZE: usize = 96;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_DEV: usize = 0;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_DEV_LEN: usize = 4;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_INO: usize = 88;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_MODE: usize = 4;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_MODE_LEN: usize = 4;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_NLINK: usize = 8;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_NLINK_LEN: usize = 4;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_UID: usize = 12;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_GID: usize = 16;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_SIZE: usize = 24;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_BLOCKS: usize = 36;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_ATIME: usize = 40;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_MTIME: usize = 56;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_CTIME: usize = 72;
-#[cfg(os = "linux", arch = "wasm32")]
+#[cfg(linux_like, arch = "wasm32")]
 const ST_BIRTHTIME: usize = 0;
+
+// `struct stat` is filled in words, which are aligned as the C struct is: Emscripten writes
+// it with 32-bit stores at the address rounded down to four, so into a buffer of bytes that
+// happened to start between two words every field landed early and a folder read as a file.
+#[cfg(family = "unix")]
+const STAT_WORDS: usize = STAT_SIZE / 8;
+
+/// The bytes of a `struct stat` filled in words, little-endian as every system Ebe runs on
+/// stores them.
+#[cfg(family = "unix")]
+fn stat_bytes(words: &[u64; STAT_WORDS]) -> [u8; STAT_SIZE] {
+    let mut bytes: [u8; STAT_SIZE] = [0; STAT_SIZE];
+    for i in 0..STAT_WORDS {
+        for k in 0..8 {
+            let shift = 8 * k as u64;
+            bytes[i * 8 + k] = (words[i] >> shift) as u8;
+        }
+    }
+    bytes
+}
 
 /// An unsigned number of `len` bytes at `at`, as the processor (little-endian on every
 /// system Ebe runs on) stores it.
@@ -969,11 +1014,11 @@ fn metadata_from(buffer: [u8]) -> Metadata {
 #[cfg(family = "unix")]
 fn stat_at(dirfd: i32, path: str, flags: i32) -> Result<Metadata, Error> {
     let name = c_path(path)?;
-    let mut buffer: [u8; STAT_SIZE] = [0; STAT_SIZE];
-    if unchecked { fstatat(dirfd, name.as_str().ptr(), buffer.as_mut_slice().ptr(), flags) } != 0 {
+    let mut words: [u64; STAT_WORDS] = [0; STAT_WORDS];
+    if unchecked { fstatat(dirfd, name.as_str().ptr(), words.as_mut_slice().ptr() as *u8, flags) } != 0 {
         return Err(Error::last(path));
     }
-    Ok(metadata_from(buffer.as_slice()))
+    Ok(metadata_from(stat_bytes(&words).as_slice()))
 }
 
 /// What the system knows about the file at `path`, following links to what they point at.

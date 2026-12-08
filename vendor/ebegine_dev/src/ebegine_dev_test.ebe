@@ -1,0 +1,96 @@
+use core::math3d::{Ray3, Vec3, Vec4};
+use ebegine::audio::Mixer;
+use ebegine::gizmos::Gizmos;
+use ebegine::gpu::{ColorAttachment, Format, Gpu, PassDesc, TextureDesc};
+use ebegine::post::PostSettings;
+use ebegine::render::{FrameGraph, Lighting, SceneSettings};
+use ebegine_imgui::Imgui;
+use ebegine_world::{Transform3d, register_all};
+use world::{Name, World};
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+#[test]
+fn transform_gizmo_picks_and_drags_translate_and_scale() {
+    let mut gizmo = TransformGizmo::new();
+    let eye = Vec3::new(0.0, 0.0, 5.0);
+    let mut tf = Transform3d::from_xyz(0.0, 0.0, 0.0);
+
+    // Ray aiming straight at +X handle around (0.4, 0.0, 0.0)
+    let r1 = Ray3::new(eye, (Vec3::new(0.4, 0.0, 0.0) - eye).normalize());
+    let changed1 = gizmo.update(r1, eye, true, true, &mut tf);
+    assert(!changed1);
+    assert(gizmo.is_dragging());
+
+    // Drag right to x = 2.4 -> translation moves by +2.0 along X
+    let r2 = Ray3::new(eye, (Vec3::new(2.4, 0.0, 0.0) - eye).normalize());
+    let changed2 = gizmo.update(r2, eye, false, true, &mut tf);
+    assert(changed2);
+    assert(approx(tf.translation.x, 2.0));
+    assert(approx(tf.translation.y, 0.0));
+
+    // Release mouse stops drag
+    let _ = gizmo.update(r2, eye, false, false, &mut tf);
+    assert(!gizmo.is_dragging());
+
+    // Switch to Scale mode with snap
+    gizmo.mode = GizmoMode::Scale;
+    let r3 = Ray3::new(eye, (Vec3::new(2.4, 0.0, 0.0) - eye).normalize());
+    let _ = gizmo.update(r3, eye, true, true, &mut tf);
+    assert(gizmo.is_dragging());
+    let r4 = Ray3::new(eye, (Vec3::new(3.3, 0.0, 0.0) - eye).normalize());
+    assert(gizmo.update(r4, eye, false, true, &mut tf));
+    assert(tf.scale.x > 1.5);
+}
+
+#[test]
+fn dev_overlay_renders_all_panels_headlessly() {
+    let gpu = Gpu::headless().unwrap();
+    let target = gpu.texture(&TextureDesc::target(320, 240, Format::Rgba8Srgb));
+    let mut tools = Imgui::without_window(&gpu, Format::Rgba8Srgb, 1).unwrap();
+    let mut gizmos = Gizmos::new(&gpu, Format::Rgba8Srgb, None, 1).unwrap();
+
+    let mut overlay = DevOverlay::new();
+    overlay.show_audio = true;
+    overlay.toast("Reloaded shader", 2.0);
+    assert_eq(overlay.toast_count(), 1);
+    overlay.record_frame(1.0 / 60.0);
+
+    let mut w = World::new();
+    register_all(&mut w);
+    let hero = w.spawn();
+    w.insert(hero, Name::new("hero"));
+    w.insert(hero, Transform3d::from_xyz(1.0, 2.0, 3.0));
+    overlay.inspector.select(Some(hero));
+
+    let mut lighting = Lighting::day(Vec3::new(-0.3, -1.0, -0.2));
+    let mut post = PostSettings::film();
+    let mut scene_cfg = SceneSettings::new();
+    let graph = FrameGraph::new();
+    let mut mixer = Mixer::silent().unwrap();
+
+    tools.begin_sized(320, 240, 1.0 / 60.0);
+    overlay.draw_profiler(Some(&graph), None, None, None);
+    let _ = overlay.draw_scene_editor(&mut w, [hero].as_slice());
+    overlay.draw_environment(&mut lighting, &mut post, &mut scene_cfg);
+    overlay.draw_audio_mixer(&mut mixer);
+    overlay.draw_toasts();
+
+    gizmos.begin();
+    overlay.gizmo.draw(&mut gizmos, &w.component::<Transform3d>(hero).unwrap(), Vec3::new(0.0, 2.0, 6.0));
+    assert(gizmos.vertex_count() > 0);
+
+    let encoder = gpu.encoder("dev");
+    {
+        let pass = encoder.render_pass(&PassDesc::new([ColorAttachment::clear(target.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        tools.draw(&gpu, &pass);
+    }
+    gpu.submit(encoder);
+    mixer.unload();
+
+    // Advance past toast lifetime
+    overlay.record_frame(3.0);
+    assert_eq(overlay.toast_count(), 0);
+}

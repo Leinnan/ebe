@@ -1,0 +1,220 @@
+//! Box3D on the engine: what a physics world holds, drawn as the engine's gizmos, and
+//! ragdolls of the engine's models.
+//!
+//! ```ebe no_run
+//! # use box3d::{DrawOptions, Vec3, World, WorldDef};
+//! # use core::math3d;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::assets::Source;
+//! # use ebegine::draw2d::Draw2d;
+//! # use ebegine::gizmos::Gizmos;
+//! # use ebegine::gpu::Format;
+//! # use ebegine::render::{Camera, Viewport};
+//! # use ebegine::text::Font;
+//! # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let world = World::new(&WorldDef::new())?;
+//! # let mut gizmos = Gizmos::new(app.gpu(), app.format(), Some(Format::Depth24), 1)?;
+//! # let mut draw = Draw2d::new(app.gpu(), app.format())?;
+//! # let font = Font::new(app.gpu(), Source::resources().bytes("fonts/Body.ttf")?)?;
+//! # let camera = Camera::perspective(1.0).looking_at(math3d::Vec3::new(0.0, 4.0, 12.0), math3d::Vec3::ZERO, math3d::Vec3::Y);
+//! # let viewport = Viewport::new(1280, 720);
+//! let mut physics_draw = PhysicsDraw::new();
+//! // each frame, between `gizmos.begin()` and `gizmos.flush(..)`:
+//! physics_draw.eye = camera.position();
+//! physics_draw.draw(world, &mut gizmos, &DrawOptions::around(Vec3::from_math3d(camera.position()), 40.0));
+//! // after the pass, the names and numbers Box3D wrote, with the game's own font:
+//! for label in physics_draw.labels().iter() {
+//!     if let Some(at) = camera.world_to_screen(label.at, viewport) {
+//!         font.draw(&mut draw, label.text.as_str(), at, 16.0, 0.0, label.color);
+//!     }
+//! }
+//! ```
+//!
+//! [PhysicsDraw::draw] is `World::draw` with a `box3d::DebugDraw` that adds to a
+//! [Gizmos]: solids see-through with their outlines, the triangles of meshes and height
+//! fields shaded by how they face a light. Box3D's vectors, rotations, transforms and boxes
+//! turn into those of `core::math3d`, which the engine uses, with their own `to_math3d` and
+//! `from_math3d`.
+//!
+//! For ragdolls of the engine's models, [skeleton_of] reads a model's skeleton for
+//! `box3d_ragdoll`, [pose_of] gives a pose as a ragdoll takes one, and [set_pose] puts a
+//! pose where a ragdoll is.
+
+use box3d;
+use box3d::{AABB, DebugDraw, DrawOptions, World};
+use box3d_ragdoll::{BlueprintError, SkeletonDef};
+use core::math3d::{Quat, Transform, Vec3};
+use ebegine::gizmos::Gizmos;
+use ebegine::render::{Model, Pose};
+use gfx_core::Color;
+
+/// A Box3D colour (`0xRRGGBB`) as the engine's, `alpha` opaque (0 to 1).
+pub fn color(rgb: u32, alpha: f32) -> Color {
+    Color::hex(rgb & 0xFFFFFF).fade(alpha.max(0.0).min(1.0))
+}
+
+/// Text Box3D wrote at a place in the world: a body's name, a joint's number.
+pub struct Label {
+    /// Where, in the world.
+    pub at: Vec3,
+    /// What.
+    pub text: String,
+    /// In which colour.
+    pub color: Color,
+}
+
+/// How a Box3D world is drawn as gizmos, and the text of the last drawing.
+pub struct PhysicsDraw {
+    /// Where the world is seen from: the edges of triangles are drawn a little toward it,
+    /// so that their own filling does not hide them.
+    pub eye: Vec3,
+    /// How long the axes of a transform are drawn.
+    pub axis_length: f32,
+    /// How opaque spheres, capsules and the triangles of meshes and height fields are
+    /// filled, 0 to 1; 0 draws only their outlines.
+    pub fill_alpha: f32,
+    /// Whether the edges of triangles are drawn.
+    pub triangle_edges: bool,
+    /// Where the light that shades triangles comes from: a unit vector toward it.
+    pub light: Vec3,
+    labels: Vec<Label>,
+}
+
+/// What `World::draw` draws with: the settings, and the gizmos added to.
+struct Painter {
+    how: &mut PhysicsDraw,
+    gizmos: &mut Gizmos,
+}
+
+impl PhysicsDraw {
+    /// Axes 0.3 long, fillings that let half of what is behind them through, edges on
+    /// triangles, the light from above.
+    pub fn new() -> PhysicsDraw {
+        PhysicsDraw { eye: Vec3::new(0.0, 0.0, 0.0), axis_length: 0.3, fill_alpha: 0.5, triangle_edges: true, light: Vec3::new(0.4, 0.8, 0.45).normalize(), labels: Vec::new() }
+    }
+
+    /// Adds what `options` shows of `world` to `gizmos`, and keeps the text Box3D wrote
+    /// for [PhysicsDraw::labels], forgetting that of the drawing before.
+    pub fn draw(&mut self, world: World, gizmos: &mut Gizmos, options: &DrawOptions) {
+        self.labels.clear();
+        let mut painter = Painter { how: self, gizmos };
+        world.draw(&mut painter, options);
+    }
+
+    /// The text of the last [PhysicsDraw::draw], for the game to write where a camera
+    /// sees each place.
+    pub fn labels(&self) -> [Label] {
+        self.labels.as_slice()
+    }
+}
+
+impl DebugDraw for Painter {
+    fn segment(&mut self, p1: box3d::Vec3, p2: box3d::Vec3, c: u32) {
+        self.gizmos.line(p1.to_math3d(), p2.to_math3d(), color(c, 1.0));
+    }
+
+    fn transform(&mut self, t: box3d::Transform) {
+        self.gizmos.axes(t.p.to_math3d(), t.q.to_math3d(), self.how.axis_length);
+    }
+
+    fn point(&mut self, p: box3d::Vec3, size: f32, c: u32) {
+        self.gizmos.cross(p.to_math3d(), size * 0.01, color(c, 1.0));
+    }
+
+    fn sphere(&mut self, center: box3d::Vec3, radius: f32, c: u32, alpha: f32) {
+        let fill = alpha * self.how.fill_alpha;
+        if fill > 0.0 {
+            self.gizmos.solid_sphere(center.to_math3d(), radius, color(c, fill));
+        }
+        self.gizmos.sphere(center.to_math3d(), radius, color(c, 1.0));
+    }
+
+    fn capsule(&mut self, p1: box3d::Vec3, p2: box3d::Vec3, radius: f32, c: u32, alpha: f32) {
+        let (from, to) = (p1.to_math3d(), p2.to_math3d());
+        let fill = alpha * self.how.fill_alpha;
+        if fill > 0.0 {
+            let filled = color(c, fill);
+            self.gizmos.solid_cylinder(from, to, radius, radius, filled);
+            self.gizmos.solid_sphere(from, radius, filled);
+            self.gizmos.solid_sphere(to, radius, filled);
+        }
+        self.gizmos.capsule(from, to, radius, color(c, 1.0));
+    }
+
+    fn bounds(&mut self, aabb: AABB, c: u32) {
+        self.gizmos.bounds(aabb.lower.to_math3d(), aabb.upper.to_math3d(), color(c, 1.0));
+    }
+
+    fn cuboid(&mut self, extents: box3d::Vec3, t: box3d::Transform, c: u32) {
+        self.gizmos.cuboid_turned(t.p.to_math3d(), t.q.to_math3d(), extents.to_math3d() * 2.0, color(c, 1.0));
+    }
+
+    fn triangle(&mut self, a: box3d::Vec3, b: box3d::Vec3, c: box3d::Vec3, rgb: u32) {
+        let (a, b, c) = (a.to_math3d(), b.to_math3d(), c.to_math3d());
+        if self.how.fill_alpha > 0.0 {
+            // lit from `light` on either side, never quite dark
+            let normal = (b - a).cross(c - a).normalize_or_zero();
+            let lit = 0.35 + 0.65 * normal.dot(self.how.light).abs();
+            let base = color(rgb, self.how.fill_alpha);
+            self.gizmos.triangle(a, b, c, Color::rgba((base.r as f32 * lit) as u8, (base.g as f32 * lit) as u8, (base.b as f32 * lit) as u8, base.a));
+        }
+        if self.how.triangle_edges {
+            let eye = self.how.eye;
+            let (ea, eb, ec) = (a + (eye - a) * 0.002, b + (eye - b) * 0.002, c + (eye - c) * 0.002);
+            let edge = color(rgb, 1.0);
+            self.gizmos.line(ea, eb, edge);
+            self.gizmos.line(eb, ec, edge);
+            self.gizmos.line(ec, ea, edge);
+        }
+    }
+
+    fn text(&mut self, p: box3d::Vec3, text: str, c: u32) {
+        self.how.labels.push(Label { at: p.to_math3d(), text: text.to_string(), color: color(c, 1.0) });
+    }
+}
+
+/// The skeleton of `model` (its bones' names, parents and bind poses, in the model's
+/// space), to bind a ragdoll profile to.
+pub fn skeleton_of(model: &Model) -> Result<SkeletonDef, BlueprintError> {
+    let mut names: Vec<String> = Vec::new();
+    let mut parents: Vec<i32> = Vec::new();
+    let mut bind: Vec<box3d::Transform> = Vec::new();
+    let mut i = 0;
+    while i < model.bones.len() {
+        names.push(model.bones[i].name.clone());
+        parents.push(model.bones[i].parent);
+        bind.push(box3d_transform(model.bind_pose[i]));
+        i += 1;
+    }
+    SkeletonDef::new(names, parents, bind)
+}
+
+/// `pose` as a ragdoll takes one: a transform a bone, in the model's space. What a ragdoll
+/// is started from and follows.
+pub fn pose_of(pose: &Pose) -> Vec<box3d::Transform> {
+    let mut out: Vec<box3d::Transform> = Vec::with_capacity(pose.len());
+    let mut i = 0;
+    while i < pose.len() {
+        out.push(box3d_transform(pose.bone(i)));
+        i += 1;
+    }
+    out
+}
+
+/// Puts the bones of `pose` where `transforms` has them (a transform a bone in the
+/// model's space, as a ragdoll's `model_pose` gives), each keeping its size.
+pub fn set_pose(pose: &mut Pose, transforms: [box3d::Transform]) {
+    let count = pose.len().min(transforms.len());
+    let mut i = 0;
+    while i < count {
+        let t = transforms[i];
+        pose.set_bone(i, Transform { translation: t.p.to_math3d(), rotation: t.q.to_math3d(), scale: pose.bone(i).scale });
+        i += 1;
+    }
+}
+
+/// A transform of the engine's as Box3D's: its place and its turn, without its size.
+fn box3d_transform(t: Transform) -> box3d::Transform {
+    let turn: Quat = t.rotation.normalize();
+    box3d::Transform { p: box3d::Vec3::from_math3d(t.translation), q: box3d::Quat::from_math3d(turn) }
+}

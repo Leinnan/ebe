@@ -1,0 +1,90 @@
+// Skin bindings: a mesh skinned to one skeleton, bent by another's bones of the same names.
+
+use core::math3d::Mat4;
+
+/// The bones of a skeleton that bend the joints of a mesh skinned to another, matched by
+/// name, with the mesh's own inverse bind matrices: a helmet, boots or a cloak modelled apart
+/// from the body and put on it. [Pose::matrices_for] gives the mesh's skinning matrices.
+///
+/// ```ebe no_run
+/// # let body = gltf::Document::from_glb(core::fs::read("body.glb")?.as_slice())?;
+/// # let boots_file = gltf::Document::from_glb(core::fs::read("boots.glb")?.as_slice())?;
+/// # let body_skeleton = Skeleton::from_gltf(&body, 0);
+/// # let boots_skeleton = Skeleton::from_gltf(&boots_file, 0);
+/// # let pose = Pose::new(&body_skeleton);
+/// let boots = SkinBinding::new(&boots_skeleton, &body_skeleton);
+/// let matrices = pose.matrices_for(&boots);
+/// ```
+pub struct SkinBinding {
+    bones: Vec<u32>,
+    inverse_bind: Vec<Mat4>,
+    missing: Vec<String>,
+}
+
+impl SkinBinding {
+    /// The binding of a mesh skinned to `part` (its joints, their names and inverse bind
+    /// matrices: [Skeleton::from_gltf] of the part's file) to the bones of `skeleton` with
+    /// the same names. A joint whose name `skeleton` has not goes with the nearest joint above
+    /// it that it has, else with bone 0; [SkinBinding::missing] names them.
+    pub fn new(part: &Skeleton, skeleton: &Skeleton) -> SkinBinding {
+        let mut bones: Vec<u32> = Vec::with_capacity(part.len());
+        let mut inverse_bind: Vec<Mat4> = Vec::with_capacity(part.len());
+        let mut missing: Vec<String> = Vec::new();
+        for j in 0..part.len() {
+            inverse_bind.push(part.inverse_bind(j));
+            let mut at = Some(j);
+            let mut found: Option<usize> = None;
+            while let Some(k) = at {
+                if let Some(bone) = skeleton.find(part.name(k)) {
+                    found = Some(bone);
+                    break;
+                }
+                at = part.parent(k);
+            }
+            if skeleton.find(part.name(j)).is_none() {
+                missing.push(String::from(part.name(j)));
+            }
+            bones.push(found.unwrap_or(0) as u32);
+        }
+        SkinBinding { bones, inverse_bind, missing }
+    }
+
+    /// A binding of joints named `names`, with these inverse bind matrices, to the bones of
+    /// `skeleton` with the same names; a name it has not goes with bone 0.
+    pub fn by_name(names: [str], inverse_bind: [Mat4], skeleton: &Skeleton) -> SkinBinding {
+        let mut bones: Vec<u32> = Vec::with_capacity(names.len());
+        let mut binds: Vec<Mat4> = Vec::with_capacity(names.len());
+        let mut missing: Vec<String> = Vec::new();
+        for j in 0..names.len() {
+            binds.push(if j < inverse_bind.len() { inverse_bind[j] } else { Mat4::IDENTITY });
+            match skeleton.find(names[j]) {
+                Some(bone) => bones.push(bone as u32),
+                None => {
+                    missing.push(String::from(names[j]));
+                    bones.push(0);
+                }
+            }
+        }
+        SkinBinding { bones, inverse_bind: binds, missing }
+    }
+
+    /// How many joints the mesh has.
+    pub fn len(&self) -> usize {
+        self.bones.len()
+    }
+
+    /// The bone that bends joint `joint`.
+    pub fn bone(&self, joint: usize) -> usize {
+        self.bones[joint] as usize
+    }
+
+    /// The mesh's inverse bind matrix of joint `joint`.
+    pub fn inverse_bind(&self, joint: usize) -> Mat4 {
+        self.inverse_bind[joint]
+    }
+
+    /// The names of the mesh's joints the skeleton has not.
+    pub fn missing(&self) -> [String] {
+        self.missing.as_slice()
+    }
+}

@@ -1,0 +1,275 @@
+//! Gamepads through SDL, numbered as raylib numbers their buttons and axes.
+
+use core::Cell;
+use sdl3;
+use sdl3::Gamepad;
+
+/// Buttons a [PadSnapshot] holds, by raylib's numbers (0 is unknown).
+pub const PAD_BUTTONS: usize = 18;
+/// Axes a [PadSnapshot] holds, by raylib's numbers.
+pub const PAD_AXES: usize = 6;
+
+/// No button: the number raylib keeps for buttons it does not know.
+pub const PAD_BUTTON_UNKNOWN: i32 = 0;
+/// Up on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_UP: i32 = 1;
+/// Right on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_RIGHT: i32 = 2;
+/// Down on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_DOWN: i32 = 3;
+/// Left on the d-pad.
+pub const PAD_BUTTON_LEFT_FACE_LEFT: i32 = 4;
+/// Y / triangle.
+pub const PAD_BUTTON_RIGHT_FACE_UP: i32 = 5;
+/// B / circle.
+pub const PAD_BUTTON_RIGHT_FACE_RIGHT: i32 = 6;
+/// A / cross.
+pub const PAD_BUTTON_RIGHT_FACE_DOWN: i32 = 7;
+/// X / square.
+pub const PAD_BUTTON_RIGHT_FACE_LEFT: i32 = 8;
+/// The left shoulder.
+pub const PAD_BUTTON_LEFT_TRIGGER_1: i32 = 9;
+/// The left trigger, down while pulled past a tenth of the way ([PAD_AXIS_LEFT_TRIGGER]).
+pub const PAD_BUTTON_LEFT_TRIGGER_2: i32 = 10;
+/// The right shoulder.
+pub const PAD_BUTTON_RIGHT_TRIGGER_1: i32 = 11;
+/// The right trigger, down while pulled past a tenth of the way ([PAD_AXIS_RIGHT_TRIGGER]).
+pub const PAD_BUTTON_RIGHT_TRIGGER_2: i32 = 12;
+/// Back / select / share.
+pub const PAD_BUTTON_MIDDLE_LEFT: i32 = 13;
+/// The guide button.
+pub const PAD_BUTTON_MIDDLE: i32 = 14;
+/// Start / menu / options.
+pub const PAD_BUTTON_MIDDLE_RIGHT: i32 = 15;
+/// Pressing the left stick in.
+pub const PAD_BUTTON_LEFT_THUMB: i32 = 16;
+/// Pressing the right stick in.
+pub const PAD_BUTTON_RIGHT_THUMB: i32 = 17;
+
+/// The left stick across, from -1 (left) to 1 (right).
+pub const PAD_AXIS_LEFT_X: i32 = 0;
+/// The left stick up and down, from -1 (up) to 1 (down).
+pub const PAD_AXIS_LEFT_Y: i32 = 1;
+/// The right stick across, from -1 (left) to 1 (right).
+pub const PAD_AXIS_RIGHT_X: i32 = 2;
+/// The right stick up and down, from -1 (up) to 1 (down).
+pub const PAD_AXIS_RIGHT_Y: i32 = 3;
+/// The left trigger, from -1 (at rest) to 1 (pulled all the way), as raylib reads it.
+pub const PAD_AXIS_LEFT_TRIGGER: i32 = 4;
+/// The right trigger, from -1 (at rest) to 1 (pulled all the way), as raylib reads it.
+pub const PAD_AXIS_RIGHT_TRIGGER: i32 = 5;
+
+/// How far (of -1..1) a trigger is pulled before its button is down, as raylib does.
+pub const TRIGGER_BUTTON_THRESHOLD: f32 = 0.1;
+
+/// The SDL button behind each raylib-numbered button (-1 for none: unknown, the triggers,
+/// which come from their axes).
+pub fn sdl_button_for(button: i32) -> i32 {
+    match button {
+        PAD_BUTTON_LEFT_FACE_UP => sdl3::GAMEPAD_BUTTON_DPAD_UP,
+        PAD_BUTTON_LEFT_FACE_RIGHT => sdl3::GAMEPAD_BUTTON_DPAD_RIGHT,
+        PAD_BUTTON_LEFT_FACE_DOWN => sdl3::GAMEPAD_BUTTON_DPAD_DOWN,
+        PAD_BUTTON_LEFT_FACE_LEFT => sdl3::GAMEPAD_BUTTON_DPAD_LEFT,
+        PAD_BUTTON_RIGHT_FACE_UP => sdl3::GAMEPAD_BUTTON_NORTH,
+        PAD_BUTTON_RIGHT_FACE_RIGHT => sdl3::GAMEPAD_BUTTON_EAST,
+        PAD_BUTTON_RIGHT_FACE_DOWN => sdl3::GAMEPAD_BUTTON_SOUTH,
+        PAD_BUTTON_RIGHT_FACE_LEFT => sdl3::GAMEPAD_BUTTON_WEST,
+        PAD_BUTTON_LEFT_TRIGGER_1 => sdl3::GAMEPAD_BUTTON_LEFT_SHOULDER,
+        PAD_BUTTON_RIGHT_TRIGGER_1 => sdl3::GAMEPAD_BUTTON_RIGHT_SHOULDER,
+        PAD_BUTTON_MIDDLE_LEFT => sdl3::GAMEPAD_BUTTON_BACK,
+        PAD_BUTTON_MIDDLE => sdl3::GAMEPAD_BUTTON_GUIDE,
+        PAD_BUTTON_MIDDLE_RIGHT => sdl3::GAMEPAD_BUTTON_START,
+        PAD_BUTTON_LEFT_THUMB => sdl3::GAMEPAD_BUTTON_LEFT_STICK,
+        PAD_BUTTON_RIGHT_THUMB => sdl3::GAMEPAD_BUTTON_RIGHT_STICK,
+        _ => -1,
+    }
+}
+
+/// A stick's raw SDL value (-32768..32767) as -1..1.
+pub fn stick_value(raw: i16) -> f32 {
+    (raw as f32 / 32767.0).clamp(-1.0, 1.0)
+}
+
+/// A trigger's raw SDL value (0..32767) as raylib's -1 (at rest) to 1 (pulled).
+pub fn trigger_value(raw: i16) -> f32 {
+    ((raw as f32).max(0.0) / 32767.0 * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
+/// A motor strength 0..1 as SDL's 0..65535.
+pub fn motor_level(strength: f32) -> u16 {
+    (strength.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+}
+
+/// One pad in one frame.
+pub struct PadSnapshot {
+    /// SDL's id for the pad: stays the same while it is connected, never reused.
+    pub id: i32,
+    /// The pad's name as SDL reports it, as "Xbox Series X Controller".
+    pub name: String,
+    /// The USB vendor id, when SDL knows it.
+    pub vendor: Option<u16>,
+    /// The USB product id, when SDL knows it.
+    pub product: Option<u16>,
+    /// Buttons held, by raylib's numbers.
+    pub down: [bool; PAD_BUTTONS],
+    /// Buttons that went down since the last poll.
+    pub pressed: [bool; PAD_BUTTONS],
+    /// Axes, by raylib's numbers.
+    pub axes: [f32; PAD_AXES],
+}
+
+struct OpenPad {
+    id: u32,
+    pad: Gamepad,
+    down: [bool; PAD_BUTTONS],
+}
+
+/// Every gamepad SDL knows, opened. SDL's gamepad subsystem starts on the first poll; when it
+/// cannot, that is logged once and there are no pads.
+pub struct Pads {
+    /// 0 not started, 1 running, 2 failed (never retried).
+    state: u8,
+    open: Vec<OpenPad>,
+}
+
+impl Pads {
+    /// No pads yet; SDL's gamepads start on the first poll.
+    pub fn new() -> Pads {
+        Pads { state: 0, open: Vec::new() }
+    }
+
+    fn start(&mut self) -> bool {
+        if self.state == 0 {
+            sdl3::set_hint(sdl3::HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+            match sdl3::init_subsystem(sdl3::INIT_GAMEPAD) {
+                Ok(_) => self.state = 1,
+                Err(e) => {
+                    eprintln("pads: SDL gamepads did not start ({}); no pads", e);
+                    self.state = 2;
+                }
+            }
+        }
+        self.state == 1
+    }
+
+    /// Opens pads that arrived and closes those that left.
+    fn refresh(&mut self) {
+        unchecked {
+            sdl3::sys::SDL_UpdateGamepads();
+        }
+        let ids = sdl3::gamepads();
+        let mut i = 0;
+        while i < self.open.len() {
+            if ids.contains(&self.open[i].id) {
+                i += 1;
+            } else {
+                let gone = self.open.remove(i);
+                gone.pad.close();
+            }
+        }
+        for id in ids.iter() {
+            if self.open.iter().any(|p| p.id == *id) {
+                continue;
+            }
+            match Gamepad::open(*id) {
+                Ok(pad) => self.open.push(OpenPad { id: *id, pad, down: [false; PAD_BUTTONS] }),
+                Err(e) => eprintln("pads: cannot open gamepad {}: {}", id, e),
+            }
+        }
+    }
+
+    /// The pads now, in the order they were connected.
+    pub fn poll(&mut self) -> Vec<PadSnapshot> {
+        let mut out = Vec::new();
+        if !self.start() {
+            return out;
+        }
+        self.refresh();
+        for p in self.open.iter_mut() {
+            let mut axes: [f32; PAD_AXES] = [0.0; PAD_AXES];
+            axes[PAD_AXIS_LEFT_X as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_LEFTX));
+            axes[PAD_AXIS_LEFT_Y as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_LEFTY));
+            axes[PAD_AXIS_RIGHT_X as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_RIGHTX));
+            axes[PAD_AXIS_RIGHT_Y as usize] = stick_value(p.pad.axis(sdl3::GAMEPAD_AXIS_RIGHTY));
+            axes[PAD_AXIS_LEFT_TRIGGER as usize] = trigger_value(p.pad.axis(sdl3::GAMEPAD_AXIS_LEFT_TRIGGER));
+            axes[PAD_AXIS_RIGHT_TRIGGER as usize] = trigger_value(p.pad.axis(sdl3::GAMEPAD_AXIS_RIGHT_TRIGGER));
+            let mut down = [false; PAD_BUTTONS];
+            for b in 1..PAD_BUTTONS {
+                let sdl = sdl_button_for(b as i32);
+                if sdl >= 0 {
+                    down[b] = p.pad.button(sdl);
+                }
+            }
+            down[PAD_BUTTON_LEFT_TRIGGER_2 as usize] = axes[PAD_AXIS_LEFT_TRIGGER as usize] > TRIGGER_BUTTON_THRESHOLD;
+            down[PAD_BUTTON_RIGHT_TRIGGER_2 as usize] = axes[PAD_AXIS_RIGHT_TRIGGER as usize] > TRIGGER_BUTTON_THRESHOLD;
+            let mut pressed = [false; PAD_BUTTONS];
+            for b in 0..PAD_BUTTONS {
+                pressed[b] = down[b] && !p.down[b];
+            }
+            p.down = down;
+            let (vendor, product) = unchecked { (sdl3::sys::SDL_GetGamepadVendor(p.pad.raw()), sdl3::sys::SDL_GetGamepadProduct(p.pad.raw())) };
+            out.push(PadSnapshot {
+                id: p.id as i32,
+                name: p.pad.name(),
+                vendor: if vendor != 0 { Some(vendor) } else { None },
+                product: if product != 0 { Some(product) } else { None },
+                down,
+                pressed,
+                axes,
+            });
+        }
+        out
+    }
+
+    /// Shakes pad `id`: the heavy motor at `strong`, the light one at `weak` (0..1), for
+    /// `millis` (0 stops it). Whether the pad took it.
+    pub fn rumble(&mut self, id: i32, strong: f32, weak: f32, millis: u32) -> bool {
+        if id < 0 || !self.start() {
+            return false;
+        }
+        for p in self.open.iter() {
+            if p.id as i32 == id {
+                return p.pad.rumble(motor_level(strong), motor_level(weak), millis);
+            }
+        }
+        false
+    }
+
+    /// Stops every motor and closes the pads (SDL keeps running; the next poll opens them
+    /// again).
+    pub fn close(&mut self) {
+        for p in self.open.iter() {
+            let _ = p.pad.rumble(0, 0, 0);
+            p.pad.close();
+        }
+        self.open.clear();
+    }
+}
+
+#[thread_local]
+static THREAD_PADS: Cell<Option<Pads>> = Cell::new(None);
+
+fn with_pads<R>(f: |&mut Pads| -> R) -> R {
+    let mut pads = match THREAD_PADS.replace(None) {
+        Some(p) => p,
+        None => Pads::new(),
+    };
+    let r = f(&mut pads);
+    THREAD_PADS.set(Some(pads));
+    r
+}
+
+/// [Pads::poll] on this thread's pads.
+pub fn poll_pads() -> Vec<PadSnapshot> {
+    with_pads(|p| p.poll())
+}
+
+/// [Pads::rumble] on this thread's pads.
+pub fn rumble_pad(id: i32, strong: f32, weak: f32, millis: u32) -> bool {
+    with_pads(|p| p.rumble(id, strong, weak, millis))
+}
+
+/// [Pads::close] on this thread's pads.
+pub fn close_pads() {
+    with_pads(|p| p.close())
+}

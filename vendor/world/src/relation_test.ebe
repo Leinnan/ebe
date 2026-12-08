@@ -1,0 +1,270 @@
+// Tests of relationships, lifecycle hooks and observers, propagating events and
+// incremental transform propagation.
+
+#[copy]
+struct Follows { leader: Entity }
+struct Followers { list: Vec<Entity> }
+
+impl Relationship for Follows {
+    type Target = Followers;
+    fn target(&self) -> Entity { self.leader }
+    fn to(target: Entity) -> Follows { Follows { leader: target } }
+    fn sources(target: &Followers) -> [Entity] { target.list.as_slice() }
+    fn sources_mut(target: &mut Followers) -> &mut Vec<Entity> { &mut target.list }
+    fn collection(sources: Vec<Entity>) -> Followers { Followers { list: sources } }
+    fn linked() -> bool { false }
+    fn reflexive() -> bool { true }
+}
+
+#[copy]
+struct Owns { owner: Entity }
+struct Owned { list: Vec<Entity> }
+
+impl Relationship for Owns {
+    type Target = Owned;
+    fn target(&self) -> Entity { self.owner }
+    fn to(target: Entity) -> Owns { Owns { owner: target } }
+    fn sources(target: &Owned) -> [Entity] { target.list.as_slice() }
+    fn sources_mut(target: &mut Owned) -> &mut Vec<Entity> { &mut target.list }
+    fn collection(sources: Vec<Entity>) -> Owned { Owned { list: sources } }
+}
+
+struct Lx { v: i32 }
+struct Gx { v: i32 }
+struct Click { n: i32 }
+struct Hurt {}
+
+#[test]
+fn relationships_keep_both_sides_in_step() {
+    let mut w = World::new();
+    let a = w.spawn();
+    let b = w.spawn();
+    let leader = w.spawn();
+    w.relate::<Follows>(a, leader);
+    w.relate::<Follows>(b, leader);
+    assert(w.target::<Follows>(a) == Some(leader));
+    assert_eq(w.sources::<Follows>(leader).len(), 2);
+    let mut seen = 0;
+    let count = &mut seen;
+    w.for_each_source::<Follows>(leader, |_e| {
+        *count += 1;
+    });
+    assert_eq(seen, 2);
+    // moving a source takes it from its old target's list
+    w.relate::<Follows>(b, a);
+    assert_eq(w.sources::<Follows>(leader).len(), 1);
+    assert_eq(w.related_below::<Follows>(leader).len(), 2);
+    assert(w.related_root::<Follows>(b) == leader);
+    w.unrelate::<Follows>(a);
+    assert(!w.has::<Followers>(leader));
+    // a reflexive relationship allows itself as target
+    w.relate::<Follows>(a, a);
+    assert(w.target::<Follows>(a) == Some(a));
+    assert(w.related_root::<Follows>(a) == a);
+}
+
+#[test]
+fn despawning_a_target_despawns_linked_sources_or_frees_the_others() {
+    let mut w = World::new();
+    let owner = w.spawn();
+    let sword = w.spawn();
+    let shield = w.spawn();
+    w.relate::<Owns>(sword, owner);
+    w.relate::<Owns>(shield, owner);
+    let leader = w.spawn();
+    let fan = w.spawn();
+    w.relate::<Follows>(fan, leader);
+    w.despawn(owner);
+    assert(!w.is_alive(sword) && !w.is_alive(shield));
+    w.despawn(leader);
+    assert(w.is_alive(fan));
+    assert(w.target::<Follows>(fan).is_none());
+    // despawning a source takes it from its target's list
+    let owner = w.spawn();
+    let ring = w.spawn();
+    let gem = w.spawn();
+    w.relate::<Owns>(ring, owner);
+    w.relate::<Owns>(gem, owner);
+    w.despawn(ring);
+    assert_eq(w.sources::<Owns>(owner).len(), 1);
+}
+
+#[test(panics = "to itself")]
+fn an_irreflexive_relationship_refuses_itself() {
+    let mut w = World::new();
+    let a = w.spawn();
+    w.relate::<Owns>(a, a);
+}
+
+#[test(panics = "use set_parent or remove_parent")]
+fn relationship_components_are_not_inserted_directly() {
+    let mut w = World::new();
+    let a = w.spawn();
+    let b = w.spawn();
+    w.relationship::<Owns>();
+    w.insert(a, Owns { owner: b });
+}
+
+#[test]
+fn replace_and_despawn_hooks_run_in_order() {
+    let mut w = World::new();
+    w.insert_resource(String::new());
+    w.on_replace::<Lx>(|w: &mut World, e: Entity| {
+        let v = w.component_value_lx(e);
+        w.resource_mut::<String>().push_str(format("replace {} ", v).as_str());
+    });
+    w.on_remove::<Lx>(|w: &mut World, _e: Entity| {
+        w.resource_mut::<String>().push_str("remove ");
+    });
+    w.on_despawn::<Lx>(|w: &mut World, _e: Entity| {
+        w.resource_mut::<String>().push_str("despawn ");
+    });
+    let e = w.spawn();
+    w.insert(e, Lx { v: 1 });
+    w.insert(e, Lx { v: 2 });
+    w.despawn(e);
+    assert_eq(w.resource::<String>().as_str(), "replace 1 despawn replace 2 remove ");
+}
+
+impl World {
+    fn component_value_lx(&self, e: Entity) -> i32 {
+        self.with_component::<Lx, i32>(e, |l: &Lx| -> i32 { l.v }).unwrap_or(-1)
+    }
+}
+
+#[test]
+fn lifecycle_events_reach_observers() {
+    let mut w = World::new();
+    w.insert_resource(String::new());
+    w.observe_add::<Lx>(|w: &mut World, on: &On<OnAdd<Lx>>| {
+        let _ = on.entity();
+        w.resource_mut::<String>().push_str("add ");
+    });
+    w.observe_insert::<Lx>(|w: &mut World, _on: &On<OnInsert<Lx>>| {
+        w.resource_mut::<String>().push_str("insert ");
+    });
+    w.observe_replace::<Lx>(|w: &mut World, _on: &On<OnReplace<Lx>>| {
+        w.resource_mut::<String>().push_str("replace ");
+    });
+    w.observe_remove::<Lx>(|w: &mut World, _on: &On<OnRemove<Lx>>| {
+        w.resource_mut::<String>().push_str("remove ");
+    });
+    w.observe(|w: &mut World, _on: &On<Despawned>| {
+        w.resource_mut::<String>().push_str("despawned ");
+    });
+    let e = w.spawn();
+    w.insert(e, Lx { v: 1 });
+    w.insert(e, Lx { v: 2 });
+    w.remove::<Lx>(e);
+    w.insert(e, Lx { v: 3 });
+    w.despawn(e);
+    assert_eq(w.resource::<String>().as_str(), "add insert replace insert replace remove add insert despawned replace remove ");
+}
+
+#[test]
+fn observers_follow_their_conditions() {
+    let mut w = World::new();
+    w.insert_resource(0i32);
+    let id = w.observe(|w: &mut World, click: &On<Click>| {
+        *w.resource_mut::<i32>() += click.n;
+    });
+    assert(w.observer_run_if(id, |w: &mut World| *w.resource::<i32>() < 10));
+    w.trigger(Click { n: 6 });
+    w.trigger(Click { n: 6 });
+    w.trigger(Click { n: 6 });
+    assert_eq(*w.resource::<i32>(), 12);
+}
+
+#[test]
+fn entity_observers_are_found_by_entity() {
+    let mut w = World::new();
+    w.insert_resource(0i32);
+    let mut es: Vec<Entity> = Vec::new();
+    for i in 0..50 {
+        let e = w.spawn();
+        w.observe_entity(e, |w: &mut World, click: &On<Click>| {
+            *w.resource_mut::<i32>() += click.n;
+        });
+        es.push(e);
+        if i == 10 {
+            w.observe(|w: &mut World, _click: &On<Click>| {
+                *w.resource_mut::<i32>() += 1000;
+            });
+        }
+    }
+    w.trigger_on(es[20], Click { n: 3 });
+    assert_eq(*w.resource::<i32>(), 1003);
+    w.despawn(es[20]);
+    assert_eq(w.observer_count::<Click>(), 50);
+}
+
+#[test]
+fn events_propagate_up_a_relationship_until_stopped() {
+    let mut w = World::new();
+    w.insert_resource(String::new());
+    let root = w.spawn();
+    let mid = w.spawn();
+    let leaf = w.spawn();
+    w.set_parent(mid, root);
+    w.set_parent(leaf, mid);
+    for e in [root, mid, leaf] {
+        w.observe_entity(e, |w: &mut World, on: &On<Hurt>| {
+            let line = format("{}<{} ", on.target().unwrap().index(), on.origin().unwrap().index());
+            w.resource_mut::<String>().push_str(line.as_str());
+        });
+    }
+    w.trigger_propagating::<Hurt, ChildOf>(leaf, Hurt {});
+    let expect = format("{}<{} {}<{} {}<{} ", leaf.index(), leaf.index(), mid.index(), leaf.index(), root.index(), leaf.index());
+    assert_eq(w.resource::<String>().as_str(), expect.as_str());
+    // an observer can stop it
+    *w.resource_mut::<String>() = String::new();
+    w.observe_entity(mid, |_w: &mut World, on: &On<Hurt>| {
+        on.stop_propagation();
+    });
+    w.trigger_propagating::<Hurt, ChildOf>(leaf, Hurt {});
+    assert(!w.resource::<String>().as_str().contains(format("{}<", root.index()).as_str()));
+}
+
+fn carry_x(w: &mut World) {
+    propagate::<Lx, Gx>(w, |l: &Lx| Gx { v: l.v }, |p: &Gx, l: &Lx| Gx { v: p.v + l.v });
+}
+
+#[test]
+fn propagation_carries_down_only_what_changed() {
+    let mut w = World::new();
+    let root = w.spawn();
+    w.insert(root, Lx { v: 100 });
+    let child = w.spawn();
+    w.insert(child, Lx { v: 10 });
+    w.set_parent(child, root);
+    let leaf = w.spawn();
+    w.insert(leaf, Lx { v: 1 });
+    w.set_parent(leaf, child);
+    let other = w.spawn();
+    w.insert(other, Lx { v: 5 });
+    let mut s = Schedule::new();
+    s.add("carry", carry_x);
+    s.run(&mut w);
+    assert_eq(w.component::<Gx>(leaf).unwrap().v, 111);
+    // nothing moved: nothing is marked changed
+    let since = w.change_tick();
+    s.run(&mut w);
+    w.begin_system(since);
+    assert(!w.is_changed::<Gx>(leaf) && !w.is_changed::<Gx>(root));
+    // the middle moves: below it changes, the root does not
+    w.edit_component::<Lx, ()>(child, |l| {
+        l.v = 20;
+    });
+    let since = w.change_tick();
+    s.run(&mut w);
+    w.begin_system(since);
+    assert_eq(w.component::<Gx>(leaf).unwrap().v, 121);
+    assert(w.is_changed::<Gx>(leaf) && !w.is_changed::<Gx>(root));
+    // reparenting and losing a parent are noticed
+    w.set_parent(leaf, other);
+    s.run(&mut w);
+    assert_eq(w.component::<Gx>(leaf).unwrap().v, 6);
+    w.remove_parent(leaf);
+    s.run(&mut w);
+    assert_eq(w.component::<Gx>(leaf).unwrap().v, 1);
+}

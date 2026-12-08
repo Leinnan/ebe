@@ -1,0 +1,77 @@
+// Tests of the meter's values.
+
+use ebegine::kit::Meter;
+
+#[test]
+fn a_loss_drops_the_fill_and_leaves_a_ghost() {
+    let mut m = Meter::new(1.0);
+    assert(m.is_settled());
+    m.set(0.5);
+    assert_eq(m.fraction, 0.5);
+    assert_eq(m.shown, 0.5);
+    assert_eq(m.ghost, 1.0);
+    assert_eq(m.ghost_span(), 0.5);
+    assert(!m.is_settled());
+    // the ghost drains at 0.6 a second
+    m.update(0.5);
+    assert((m.ghost - 0.7).abs() < 1e-6);
+    assert_eq(m.shown, 0.5);
+    m.update(1.0);
+    assert_eq(m.ghost, 0.5);
+    assert_eq(m.ghost_span(), 0.0);
+    assert(m.is_settled());
+}
+
+#[test]
+fn a_second_loss_keeps_the_ghost_of_the_first() {
+    let mut m = Meter::new(0.9);
+    m.set(0.6);
+    m.update(0.1);
+    m.set(0.3);
+    assert((m.ghost - 0.84).abs() < 1e-6);
+    assert_eq(m.shown, 0.3);
+}
+
+#[test]
+fn a_gain_fills_up_over_a_moment() {
+    let mut m = Meter::new(0.2);
+    m.set(0.8);
+    assert_eq(m.fraction, 0.8);
+    assert_eq(m.shown, 0.2);
+    assert_eq(m.ghost_span(), 0.0);
+    assert(!m.is_settled());
+    // half of the way left in a twentieth of a second
+    m.update(0.05);
+    assert((m.shown - 0.5).abs() < 1e-6);
+    assert_eq(m.ghost, m.shown);
+    for _ in 0..100 {
+        m.update(0.05);
+    }
+    assert_eq(m.shown, 0.8);
+    assert(m.is_settled());
+}
+
+#[test]
+fn values_are_kept_from_0_to_1() {
+    let mut m = Meter::new(1.5);
+    assert_eq(m.fraction, 1.0);
+    m.set(-2.0);
+    assert_eq(m.fraction, 0.0);
+    assert_eq(m.shown, 0.0);
+    assert_eq(m.ghost, 1.0);
+}
+
+#[test]
+fn the_fill_pulses_only_while_the_value_is_low() {
+    let m = Meter::new(0.2);
+    assert(m.is_low(0.25));
+    assert(!m.is_low(0.2));
+    assert(!m.is_low(0.0));
+    assert_eq(m.pulse(0.0, 1.0), 0.0);
+    assert_eq(m.pulse(0.1, 1.0), 0.0);
+    assert_eq(m.pulse(0.25, 0.0), 0.25);
+    for i in 0..100 {
+        let p = m.pulse(0.25, i as f32 * 0.07);
+        assert(p >= 0.0 && p <= 0.5);
+    }
+}

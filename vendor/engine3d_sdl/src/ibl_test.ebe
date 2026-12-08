@@ -1,0 +1,110 @@
+use core::math3d::Vec3;
+use gl;
+
+#[test]
+fn half_floats_round_trip_the_common_values() {
+    assert_eq(half_bits(0.0), 0);
+    assert_eq(half_bits(1.0), 0x3c00);
+    assert_eq(half_bits(0.5), 0x3800);
+    assert_eq(half_bits(-2.0), 0xc000);
+    assert_eq(half_bits(1.0e9), 0x7c00);
+}
+
+#[test]
+fn the_brdf_table_matches_a_brute_force_integration() {
+    // Reference values from integrating D·V·n·l over the hemisphere on a fine grid (no
+    // importance sampling), with the same GGX and height-correlated Smith terms
+    let cases = [(0.5f32, 0.5f32, 0.8349f32, 0.0223f32), (0.1, 1.0, 0.7363, 0.0239), (0.2, 0.2, 0.6782, 0.2969), (0.9, 0.3, 0.9893, 0.0001)];
+    for (nv, r, a, b) in cases {
+        let v = integrate_brdf(nv, r, 1024);
+        assert((v.x - a).abs() < 0.01);
+        assert((v.y - b).abs() < 0.01);
+    }
+    let smooth = integrate_brdf(1.0, 0.05, 256);
+    assert((smooth.x - 1.0).abs() < 0.01 && smooth.y < 0.001);
+}
+
+#[test]
+fn snowcube_headers_are_checked() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(SNOWCUBE_MAGIC.as_slice());
+    for v in [2u32, 2, 2] {
+        bytes.extend_from_slice([(v & 0xff) as u8, 0, 0, 0].as_slice());
+    }
+    // 2x2 and 1x1 levels, 8 bytes a texel, six faces
+    for _ in 0..(5 * 8 * 6) {
+        bytes.push(0);
+    }
+    assert_eq(snowcube_header(bytes.as_slice()), Ok((2, 2)));
+    bytes.pop();
+    assert(snowcube_header(bytes.as_slice()).is_err());
+}
+
+#[test]
+fn half_floats_decode() {
+    assert_eq(half_to_f32(0x3c00), 1.0);
+    assert_eq(half_to_f32(0xc000), -2.0);
+    assert_eq(half_to_f32(half_bits(0.3125)), 0.3125);
+}
+
+#[test]
+fn cube_texel_directions_point_out_of_their_faces() {
+    assert(cube_texel_direction(0, 4, 4, 8).x > 0.9);
+    assert(cube_texel_direction(1, 4, 4, 8).x < -0.9);
+    assert(cube_texel_direction(2, 4, 4, 8).y > 0.9);
+    assert(cube_texel_direction(3, 4, 4, 8).y < -0.9);
+    assert(cube_texel_direction(4, 4, 4, 8).z > 0.9);
+    assert(cube_texel_direction(5, 4, 4, 8).z < -0.9);
+    // the top row of a side face is up
+    assert(cube_texel_direction(0, 4, 0, 8).y > 0.5);
+}
+
+fn uniform_snowcube(size: u32, value: f32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(SNOWCUBE_MAGIC.as_slice());
+    for v in [size, size, 1u32] {
+        bytes.extend_from_slice([(v & 0xff) as u8, (v >> 8) as u8, 0, 0].as_slice());
+    }
+    let h = half_bits(value);
+    for _ in 0..(size * size * 6) {
+        for c in 0..4 {
+            let bits = if c == 3 { half_bits(1.0) } else { h };
+            bytes.push((bits & 0xff) as u8);
+            bytes.push((bits >> 8) as u8);
+        }
+    }
+    bytes
+}
+
+#[test]
+fn a_uniform_sky_projects_to_its_own_light_in_every_direction() {
+    let bytes = uniform_snowcube(8, 0.5);
+    let sh = snowcube_sh(bytes.as_slice()).unwrap();
+    let ibl = Ibl { sh, specular: gl::Texture::none(), intensity: 1.0 };
+    for d in [Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.6, -0.8, 0.0)] {
+        let e = ibl.irradiance(d);
+        assert((e.x - 0.5).abs() < 0.01 && (e.z - 0.5).abs() < 0.01);
+    }
+}
+
+#[test]
+fn rgb9e5_texels_decode() {
+    // exponent 15 + 9 = 24 makes the mantissa its own value over 2^0... 1.0 is 256 at exp 16
+    let one = (16u32 << 27) | 256;
+    let (r, g, b) = decode_rgb9e5(one);
+    assert_eq(r, 1.0);
+    assert_eq(g, 0.0);
+    assert_eq(b, 0.0);
+    let half_blue = (15u32 << 27) | (256u32 << 18);
+    assert_eq(decode_rgb9e5(half_blue).2, 0.5);
+}
+
+#[test]
+fn the_lut_atlas_holds_the_brdf_table_below_the_tone_map() {
+    let data = lut_atlas_data(None);
+    assert_eq(data.len(), (LUT_ATLAS_WIDTH * LUT_ATLAS_HEIGHT * 8) as usize);
+    // facing and smooth (n·v and roughness texel 63 and 0): a scale near 1
+    let at = ((48 * LUT_ATLAS_WIDTH + 63) * 8) as usize;
+    let scale = half_to_f32(data[at] as u16 | (data[at + 1] as u16) << 8);
+    assert(scale > 0.9);
+}

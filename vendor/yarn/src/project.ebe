@@ -1,0 +1,332 @@
+// Compiled Yarn programs, as the compiler's JSON has them and as the machine runs them.
+
+use core::json;
+use core::Map;
+
+/// The JSON `yarn-compile` writes: the program, the lines and the compiler's warnings.
+#[reflect]
+struct CompiledFile {
+    program: ProgramJson,
+    lines: Map<String, LineInfo>,
+    warnings: Vec<String>,
+}
+
+/// `yarnspinner_core::Program` as `serde` writes it.
+#[reflect]
+struct ProgramJson {
+    name: String,
+    nodes: Map<String, NodeJson>,
+    initial_values: Map<String, OperandJson>,
+}
+
+#[reflect]
+struct NodeJson {
+    name: String,
+    instructions: Vec<InstructionJson>,
+    labels: Map<String, i32>,
+    tags: Vec<String>,
+    source_text_string_id: String,
+    headers: Vec<HeaderJson>,
+}
+
+#[reflect]
+struct HeaderJson {
+    key: String,
+    value: String,
+}
+
+#[reflect]
+struct InstructionJson {
+    opcode: i32,
+    operands: Vec<OperandJson>,
+}
+
+#[reflect]
+struct OperandJson {
+    value: Option<OperandValue>,
+}
+
+#[reflect]
+enum OperandValue {
+    StringValue(String),
+    BoolValue(bool),
+    FloatValue(f32),
+}
+
+/// What the compiler knows of a line: its text in the language the dialogue was written in,
+/// where it is, and its hashtags (`#line:` ids among them).
+#[reflect]
+pub struct LineInfo {
+    /// The text, in the language the dialogue was written in.
+    pub text: String,
+    /// The node it is in.
+    pub node: String,
+    /// The file it is in.
+    pub file: String,
+    /// Its line in the file, from 1.
+    pub line: usize,
+    /// The hashtags after it, without the `#`: `line:start_1`, `escape`.
+    pub tags: Vec<String>,
+    /// Whether the compiler made up its id, the line having no `#line:` tag.
+    pub implicit: bool,
+}
+
+/// One instruction, its operands checked and its labels turned into places when the program
+/// is loaded.
+enum Op {
+    JumpTo(usize),
+    /// Jump to the label named on top of the stack.
+    Jump,
+    /// A line: its id and how many values to take off the stack for its `{0}`, `{1}`, ..
+    RunLine(String, usize),
+    RunCommand(String, usize),
+    /// An option: its line id, the label it leads to, its substitutions and whether a
+    /// condition's value is on the stack.
+    AddOption(String, String, usize, bool),
+    ShowOptions,
+    PushString(String),
+    PushFloat(f32),
+    PushBool(bool),
+    JumpIfFalse(usize),
+    Pop,
+    CallFunc(String),
+    PushVariable(String),
+    StoreVariable(String),
+    Stop,
+    RunNode,
+}
+
+/// A node, ready to run.
+struct NodeCode {
+    name: String,
+    ops: Vec<Op>,
+    labels: Map<String, usize>,
+    tags: Vec<String>,
+    headers: Vec<(String, String)>,
+}
+
+/// A compiled Yarn program with its lines, loaded from what `yarn-compile` wrote, and the
+/// translations of its lines. Dialogues share one through an `Arc`.
+///
+/// ```ebe
+/// use core::Map;
+/// use core::sync::Arc;
+///
+/// let mut polish: Map<String, String> = Map::new();
+/// polish.insert(String::from("start_welcome"), String::from("Burmistrz: Witaj w Zaciszu, {0}!"));
+/// let project = Arc::new(Project::from_json(include_str("../fixtures/village.json"))?.with_texts("pl", polish));
+/// let mut dialogue = Dialogue::new(project.share());
+/// ```
+pub struct Project {
+    nodes: Vec<NodeCode>,
+    by_name: Map<String, usize>,
+    initial: Map<String, Value>,
+    lines: Map<String, LineInfo>,
+    /// Language code to line id to text.
+    texts: Map<String, Map<String, String>>,
+    warnings: Vec<String>,
+}
+
+impl Project {
+    /// The project `yarn-compile` wrote as JSON.
+    pub fn from_json(text: str) -> Result<Project, Error> {
+        let file: CompiledFile = match json::from_str(text) {
+            Ok(f) => f,
+            Err(error) => return Err(Error::new(format("the compiled program does not read: {}", error.message))),
+        };
+        let CompiledFile { program, lines, warnings } = file;
+        let mut nodes: Vec<NodeCode> = Vec::new();
+        let mut by_name: Map<String, usize> = Map::new();
+        for entry in program.nodes.iter() {
+            let node = node_code(entry.1)?;
+            by_name.insert(node.name.clone(), nodes.len());
+            nodes.push(node);
+        }
+        let mut initial: Map<String, Value> = Map::new();
+        for entry in program.initial_values.iter() {
+            initial.insert(entry.0.clone(), value_of(entry.1, entry.0.as_str())?);
+        }
+        let project = Project { nodes, by_name, initial, lines, texts: Map::new(), warnings };
+        Ok(project)
+    }
+
+    /// With the texts of `language` (`"pl"`), by line id. An id may leave out the `line:`
+    /// in front, as a spreadsheet of translations often does.
+    pub fn with_texts(self, language: str, texts: Map<String, String>) -> Project {
+        let mut project = self;
+        let mut table: Map<String, String> = Map::new();
+        for entry in texts.iter() {
+            let id = if entry.0.as_str().starts_with("line:") { entry.0.clone() } else { format("line:{}", entry.0) };
+            table.insert(id, entry.1.clone());
+        }
+        project.texts.insert(String::from(language), table);
+        project
+    }
+
+    /// Whether there is a node called `name`.
+    pub fn has_node(&self, name: str) -> bool {
+        self.by_name.get(&String::from(name)).is_some()
+    }
+
+    /// The names of the nodes, in order.
+    pub fn node_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::with_capacity(self.nodes.len());
+        for node in self.nodes.iter() {
+            names.push(node.name.clone());
+        }
+        names
+    }
+
+    /// The tags of node `name` (its `tags:` header split at spaces).
+    pub fn node_tags(&self, name: str) -> Option<&Vec<String>> {
+        match self.node_index(name) {
+            Some(i) => Some(&self.nodes[i].tags),
+            None => None,
+        }
+    }
+
+    /// The value of header `key` of node `name` (`title`, `tags` or one of the writer's).
+    pub fn node_header(&self, name: str, key: str) -> Option<str> {
+        match self.node_index(name) {
+            Some(i) => {
+                for header in self.nodes[i].headers.iter() {
+                    if header.0.as_str() == key {
+                        return Some(header.1.as_str());
+                    }
+                }
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// What the compiler knows of line `id`.
+    pub fn line(&self, id: str) -> Option<&LineInfo> {
+        self.lines.get(&String::from(id))
+    }
+
+    /// The ids of every line, in order.
+    pub fn line_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::with_capacity(self.lines.len());
+        for entry in self.lines.iter() {
+            ids.push(entry.0.clone());
+        }
+        ids
+    }
+
+    /// The text of line `id` in `language`, or in the language it was written in when
+    /// there is no translation.
+    pub fn text(&self, id: str, language: str) -> Option<str> {
+        let key = String::from(id);
+        match self.texts.get(&String::from(language)) {
+            Some(table) => match table.get(&key) {
+                Some(text) => return Some(text.as_str()),
+                None => {}
+            },
+            None => {}
+        }
+        match self.lines.get(&key) {
+            Some(info) => Some(info.text.as_str()),
+            None => None,
+        }
+    }
+
+    /// The value a variable starts with, as the program declares it.
+    pub fn initial_value(&self, name: str) -> Option<&Value> {
+        self.initial.get(&String::from(name))
+    }
+
+    /// The compiler's warnings.
+    pub fn warnings(&self) -> &Vec<String> {
+        &self.warnings
+    }
+
+    fn node_index(&self, name: str) -> Option<usize> {
+        match self.by_name.get(&String::from(name)) {
+            Some(i) => Some(*i),
+            None => None,
+        }
+    }
+}
+
+fn value_of(operand: &OperandJson, what: str) -> Result<Value, Error> {
+    match &operand.value {
+        Some(OperandValue::StringValue(text)) => Ok(Value::Str(text.clone())),
+        Some(OperandValue::BoolValue(b)) => Ok(Value::Bool(*b)),
+        Some(OperandValue::FloatValue(f)) => Ok(Value::Number(*f)),
+        None => Err(Error::new(format("{} has no value", what))),
+    }
+}
+
+fn operand_text(ins: &InstructionJson, at: usize, node: str) -> Result<String, Error> {
+    if at < ins.operands.len() {
+        match &ins.operands[at].value {
+            Some(OperandValue::StringValue(text)) => return Ok(text.clone()),
+            _ => {}
+        }
+    }
+    Err(Error::new(format("node {}: instruction {} lacks text operand {}", node, ins.opcode, at)))
+}
+
+fn operand_number(ins: &InstructionJson, at: usize, node: str) -> Result<f32, Error> {
+    if at < ins.operands.len() {
+        match &ins.operands[at].value {
+            Some(OperandValue::FloatValue(f)) => return Ok(*f),
+            _ => {}
+        }
+    }
+    Err(Error::new(format("node {}: instruction {} lacks number operand {}", node, ins.opcode, at)))
+}
+
+fn operand_bool(ins: &InstructionJson, at: usize, node: str) -> Result<bool, Error> {
+    if at < ins.operands.len() {
+        match &ins.operands[at].value {
+            Some(OperandValue::BoolValue(b)) => return Ok(*b),
+            _ => {}
+        }
+    }
+    Err(Error::new(format("node {}: instruction {} lacks boolean operand {}", node, ins.opcode, at)))
+}
+
+fn label_at(labels: &Map<String, usize>, name: String, node: str) -> Result<usize, Error> {
+    match labels.get(&name) {
+        Some(at) => Ok(*at),
+        None => Err(Error::new(format("node {}: no label {}", node, name))),
+    }
+}
+
+fn node_code(json: &NodeJson) -> Result<NodeCode, Error> {
+    let name = json.name.as_str();
+    let mut labels: Map<String, usize> = Map::new();
+    for entry in json.labels.iter() {
+        labels.insert(entry.0.clone(), *entry.1 as usize);
+    }
+    let mut ops: Vec<Op> = Vec::with_capacity(json.instructions.len());
+    for ins in json.instructions.iter() {
+        let op = match ins.opcode {
+            0 => Op::JumpTo(label_at(&labels, operand_text(ins, 0, name)?, name)?),
+            1 => Op::Jump,
+            2 => Op::RunLine(operand_text(ins, 0, name)?, operand_number(ins, 1, name)? as usize),
+            3 => Op::RunCommand(operand_text(ins, 0, name)?, operand_number(ins, 1, name)? as usize),
+            4 => Op::AddOption(operand_text(ins, 0, name)?, operand_text(ins, 1, name)?, operand_number(ins, 2, name)? as usize, operand_bool(ins, 3, name)?),
+            5 => Op::ShowOptions,
+            6 => Op::PushString(operand_text(ins, 0, name)?),
+            7 => Op::PushFloat(operand_number(ins, 0, name)?),
+            8 => Op::PushBool(operand_bool(ins, 0, name)?),
+            10 => Op::JumpIfFalse(label_at(&labels, operand_text(ins, 0, name)?, name)?),
+            11 => Op::Pop,
+            12 => Op::CallFunc(operand_text(ins, 0, name)?),
+            13 => Op::PushVariable(operand_text(ins, 0, name)?),
+            14 => Op::StoreVariable(operand_text(ins, 0, name)?),
+            15 => Op::Stop,
+            16 => Op::RunNode,
+            other => return Err(Error::new(format("node {}: unknown instruction {} (PushNull is Yarn 1)", name, other))),
+        };
+        ops.push(op);
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for header in json.headers.iter() {
+        headers.push((header.key.clone(), header.value.clone()));
+    }
+    Ok(NodeCode { name: json.name.clone(), ops, labels, tags: json.tags.clone(), headers })
+}

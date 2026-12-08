@@ -1,0 +1,373 @@
+// Input actions, read through a stand-in for the devices and from an input and gamepad
+// snapshots made by hand.
+
+use ebegine::input::{ActionId, ActionMap, Binding, Devices, Input, KEY_A, KEY_D, KEY_LEFT, KEY_RIGHT, KEY_SPACE, KEY_W, MOUSE_BUTTON_LEFT, MOUSE_BUTTON_SIDE, PAD_AXES, PAD_AXIS_LEFT_X, PAD_AXIS_LEFT_Y, PAD_AXIS_RIGHT_TRIGGER, PAD_BUTTONS, PAD_BUTTON_RIGHT_FACE_DOWN, PadKind, PadSnapshot, PlayerInput, capture, dead_zone, radial_dead_zone};
+use core::math3d::Vec2;
+use sdl3;
+use sdl3::Event;
+
+fn sample_map() -> (ActionMap, ActionId, ActionId, ActionId) {
+    let mut map = ActionMap::new();
+    let steer = map.axis("steer", [Binding::Keys(KEY_A, KEY_D), Binding::Axis(PAD_AXIS_LEFT_X)].as_slice());
+    let push = map.button("push", [Binding::Key(KEY_W), Binding::Trigger(PAD_AXIS_RIGHT_TRIGGER)].as_slice());
+    let walk = map.axis2("walk", [Binding::Axis(0)].as_slice(), [Binding::Axis(1)].as_slice());
+    (map, steer, push, walk)
+}
+
+/// A pad at rest: the sticks in the middle, the triggers let go.
+fn pad_at_rest(id: i32) -> PadSnapshot {
+    let mut axes = [0.0; PAD_AXES];
+    axes[4] = -1.0;
+    axes[5] = -1.0;
+    PadSnapshot { id: id, name: String::from("test pad"), vendor: None, product: None, kind: PadKind::Unknown, down: [false; PAD_BUTTONS], pressed: [false; PAD_BUTTONS], axes: axes, gyro: None, accel: None, touches: Vec::new() }
+}
+
+#[test]
+fn a_release_point_keeps_a_stick_near_the_press_point_from_chattering() {
+    let (mut map, _, push, _) = sample_map();
+    map.action(push).press_point = 0.6;
+    map.action(push).release_point = 0.4;
+    let mut p = PlayerInput::new(Devices::all());
+    // pushed past the press point, then wavering about the middle, then let go
+    let frames = [0.0, 0.65, 0.5, 0.58, 0.45, 0.35, 0.55, 0.62];
+    let mut downs: Vec<bool> = Vec::new();
+    let mut presses = 0;
+    for v in frames.iter() {
+        let value = *v;
+        p.update_with(&map, |b: Binding| -> f32 {
+            match b {
+                Binding::Trigger(_) => value,
+                _ => 0.0,
+            }
+        });
+        downs.push(p.down(push));
+        if p.pressed(push) {
+            presses += 1;
+        }
+    }
+    assert_eq(downs, [false, true, true, true, true, false, false, true].as_slice().to_vec());
+    assert_eq(presses, 2);
+    // a saved map without one keeps the press point as the release point
+    let old = ActionMap::from_ron("(actions: [(name: \"push\", kind: Button, bindings: [Key(87)], y_bindings: [], dead_zone: 0.2, press_point: 0.5)])").unwrap();
+    assert_eq(old.actions[0].release_point, 0.0);
+}
+
+#[test]
+fn buttons_go_down_and_up_once() {
+    let (map, _, push, _) = sample_map();
+    let mut p = PlayerInput::new(Devices::all());
+    let frames = [0.0, 1.0, 1.0, 0.3, 0.7, 0.0];
+    let mut seen: Vec<(bool, bool, bool)> = Vec::new();
+    for v in frames.iter() {
+        let value = *v;
+        p.update_with(&map, |b: Binding| -> f32 {
+            match b {
+                Binding::Trigger(_) => value,
+                _ => 0.0,
+            }
+        });
+        seen.push((p.down(push), p.pressed(push), p.released(push)));
+    }
+    assert_eq(seen[0], (false, false, false));
+    assert_eq(seen[1], (true, true, false));
+    assert_eq(seen[2], (true, false, false));
+    assert_eq(seen[3], (false, false, true));
+    assert_eq(seen[4], (true, true, false));
+    assert_eq(seen[5], (false, false, true));
+}
+
+#[test]
+fn axes_take_the_strongest_binding_past_the_dead_zone() {
+    let (map, steer, _, _) = sample_map();
+    let mut p = PlayerInput::new(Devices::all());
+    // the stick at 0.15 is inside the dead zone; the keys win at full
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Keys(_, _) => -1.0,
+            Binding::Axis(_) => 0.15,
+            _ => 0.0,
+        }
+    });
+    assert_eq(p.value(steer), -1.0);
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Axis(_) => 0.6,
+            _ => 0.0,
+        }
+    });
+    assert(p.value(steer) > 0.49 && p.value(steer) < 0.51);
+    assert_eq(dead_zone(0.1, 0.2), 0.0);
+    assert_eq(dead_zone(-1.0, 0.2), -1.0);
+    assert_eq(dead_zone(1.0, 1.0), 0.0);
+}
+
+#[test]
+fn two_dimensional_axes_have_a_round_dead_zone() {
+    let (map, _, _, walk) = sample_map();
+    let mut p = PlayerInput::new(Devices::all());
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Axis(0) => 0.12,
+            Binding::Axis(1) => 0.12,
+            _ => 0.0,
+        }
+    });
+    assert_eq(p.vector(walk).x, 0.0);
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Axis(0) => 1.0,
+            Binding::Axis(1) => 1.0,
+            _ => 0.0,
+        }
+    });
+    let v = p.vector(walk);
+    let length = (v.x * v.x + v.y * v.y).sqrt();
+    assert(length > 0.999 && length < 1.001 && v.x > 0.7);
+    let small = radial_dead_zone(Vec2::new(0.1, 0.1), 0.2);
+    assert_eq((small.x, small.y), (0.0, 0.0));
+}
+
+#[test]
+fn maps_save_as_ron_and_merge_into_newer_ones() {
+    let (mut map, steer, _, _) = sample_map();
+    map.rebind(steer, 0, Binding::Keys(KEY_LEFT, KEY_RIGHT));
+    map.action(steer).dead_zone = 0.3;
+    let text = map.to_ron();
+    let saved = ActionMap::from_ron(text.as_str()).unwrap();
+    assert_eq(saved.actions.len(), 3);
+    // a newer game has an action the save does not, which keeps its defaults
+    let (mut newer, steer2, _, _) = sample_map();
+    let jump = newer.button("jump", [Binding::Key(KEY_SPACE)].as_slice());
+    newer.merge_saved(&saved);
+    assert_eq(newer.actions[steer2.index].dead_zone, 0.3);
+    match newer.actions[steer2.index].bindings[0] {
+        Binding::Keys(a, b) => assert_eq((a, b), (KEY_LEFT, KEY_RIGHT)),
+        _ => panic("the rebinding was not kept"),
+    }
+    assert_eq(newer.actions[jump.index].bindings.len(), 1);
+    assert(ActionMap::from_ron("not ron").is_err());
+    assert_eq(newer.find("jump").unwrap().index, jump.index);
+    assert(newer.find("fly").is_none());
+}
+
+#[test]
+fn a_saved_map_holds_keys_by_their_numbers() {
+    let mut map = ActionMap::new();
+    map.button("jump", [Binding::Key(KEY_SPACE), Binding::Button(PAD_BUTTON_RIGHT_FACE_DOWN)].as_slice());
+    let text = map.to_ron();
+    assert(text.contains("Key(32)") && text.contains("Button(7)"));
+}
+
+#[test]
+fn a_player_reads_the_input_and_their_pad() {
+    let (map, steer, push, walk) = sample_map();
+    let mut input = Input::new();
+    let mut pad = pad_at_rest(40);
+    let mut player = PlayerInput::new(Devices::all());
+
+    input.feed(&key_down(sdl3::SCANCODE_D, false));
+    input.feed(&key_down(sdl3::SCANCODE_W, false));
+    player.update(&map, &input, [pad_at_rest(40)].as_slice());
+    assert_eq(player.value(steer), 1.0);
+    assert(player.pressed(push) && player.down(push));
+    assert_eq(player.vector(walk).x, 0.0);
+
+    // the keys let go, the stick pushed up and left, the trigger pulled
+    input.begin_frame(800, 600, 1.0);
+    input.feed(&key_up(sdl3::SCANCODE_D));
+    input.feed(&key_up(sdl3::SCANCODE_W));
+    pad.axes[PAD_AXIS_LEFT_X as usize] = -1.0;
+    pad.axes[PAD_AXIS_LEFT_Y as usize] = -1.0;
+    pad.axes[PAD_AXIS_RIGHT_TRIGGER as usize] = 1.0;
+    player.update(&map, &input, [pad].as_slice());
+    assert_eq(player.value(steer), -1.0);
+    assert(player.down(push) && !player.pressed(push));
+    assert(player.vector(walk).x < -0.7 && player.vector(walk).y < -0.7);
+
+    // without a pad a trigger reads as at rest, not as halfway
+    input.begin_frame(800, 600, 1.0);
+    player.update(&map, &input, [].as_slice());
+    assert(!player.down(push) && player.released(push));
+    assert_eq(player.value(steer), 0.0);
+}
+
+#[test]
+fn players_read_only_their_own_devices() {
+    let (map, steer, push, _) = sample_map();
+    let mut input = Input::new();
+    input.feed(&key_down(sdl3::SCANCODE_A, false));
+    input.feed(&key_down(sdl3::SCANCODE_W, false));
+    let mut second = pad_at_rest(41);
+    second.axes[PAD_AXIS_LEFT_X as usize] = 1.0;
+    let pads = [pad_at_rest(40), second];
+
+    let mut keyboard = PlayerInput::new(Devices::keyboard_and_mouse());
+    let mut first = PlayerInput::new(Devices::gamepad(0));
+    let mut other = PlayerInput::new(Devices::gamepad(1));
+    keyboard.update(&map, &input, pads.as_slice());
+    first.update(&map, &input, pads.as_slice());
+    other.update(&map, &input, pads.as_slice());
+    assert_eq((keyboard.value(steer), keyboard.down(push)), (-1.0, true));
+    assert_eq((first.value(steer), first.down(push)), (0.0, false));
+    assert_eq((other.value(steer), other.down(push)), (1.0, false));
+}
+
+#[test]
+fn a_player_reads_nothing_from_a_device_a_ui_took() {
+    let mut map = ActionMap::new();
+    let jump = map.button("jump", [Binding::Key(KEY_SPACE)].as_slice());
+    let fire = map.button("fire", [Binding::Mouse(MOUSE_BUTTON_LEFT)].as_slice());
+    let mut input = Input::new();
+    let mut player = PlayerInput::new(Devices::keyboard_and_mouse());
+    input.feed(&key_down(sdl3::SCANCODE_SPACE, false));
+    input.feed(&Event::MouseButtonDown { button: 1, x: 5.0, y: 5.0, clicks: 1, window_id: 1 });
+    input.take_keyboard();
+    player.update(&map, &input, [].as_slice());
+    assert(!player.down(jump) && player.down(fire));
+    assert(capture(Devices::keyboard_and_mouse(), &input, [].as_slice()) == Some(Binding::Mouse(MOUSE_BUTTON_LEFT)));
+    input.take_mouse();
+    player.update(&map, &input, [].as_slice());
+    assert(!player.down(jump) && !player.down(fire) && player.released(fire));
+    assert(capture(Devices::keyboard_and_mouse(), &input, [].as_slice()).is_none());
+
+    // given back at the next frame, the key still held counts again
+    input.begin_frame(800, 600, 1.0);
+    player.update(&map, &input, [].as_slice());
+    assert(player.pressed(jump) && player.pressed(fire));
+}
+
+#[test]
+fn a_key_injected_by_a_touch_pad_drives_an_action() {
+    let mut map = ActionMap::new();
+    let jump = map.button("jump", [Binding::Key(KEY_SPACE)].as_slice());
+    let mut input = Input::new();
+    let mut player = PlayerInput::new(Devices::keyboard_and_mouse());
+    input.inject_key(KEY_SPACE, true);
+    player.update(&map, &input, [].as_slice());
+    assert(player.pressed(jump));
+    input.begin_frame(800, 600, 1.0);
+    input.inject_key(KEY_SPACE, false);
+    player.update(&map, &input, [].as_slice());
+    assert(player.released(jump));
+}
+
+#[test]
+fn capture_gives_the_first_input_touched() {
+    let mut input = Input::new();
+    let devices = Devices::all();
+    assert(capture(devices, &input, [].as_slice()).is_none());
+
+    input.feed(&key_down(sdl3::SCANCODE_W, false));
+    assert(capture(devices, &input, [].as_slice()) == Some(Binding::Key(KEY_W)));
+    // a key that is only held is not touched anew
+    input.begin_frame(800, 600, 1.0);
+    assert(capture(devices, &input, [].as_slice()).is_none());
+
+    input.feed(&Event::MouseButtonDown { button: 4, x: 5.0, y: 5.0, clicks: 1, window_id: 1 });
+    assert(capture(devices, &input, [].as_slice()) == Some(Binding::Mouse(MOUSE_BUTTON_SIDE)));
+    assert(capture(Devices::gamepad(0), &input, [].as_slice()).is_none());
+
+    input.begin_frame(800, 600, 1.0);
+    let mut pad = pad_at_rest(40);
+    assert(capture(devices, &input, [pad_at_rest(40)].as_slice()).is_none());
+    pad.axes[PAD_AXIS_LEFT_Y as usize] = -0.9;
+    assert(capture(devices, &input, [pad].as_slice()) == Some(Binding::AxisNegative(PAD_AXIS_LEFT_Y)));
+    let mut pulled = pad_at_rest(40);
+    pulled.axes[PAD_AXIS_RIGHT_TRIGGER as usize] = 0.5;
+    assert(capture(devices, &input, [pulled].as_slice()) == Some(Binding::Trigger(PAD_AXIS_RIGHT_TRIGGER)));
+    let mut pressed = pad_at_rest(40);
+    pressed.pressed[PAD_BUTTON_RIGHT_FACE_DOWN as usize] = true;
+    assert(capture(devices, &input, [pressed].as_slice()) == Some(Binding::Button(PAD_BUTTON_RIGHT_FACE_DOWN)));
+}
+
+#[test]
+fn actions_in_a_context_are_read_only_while_it_is_on() {
+    let (mut map, steer, push, _) = sample_map();
+    map.in_context("play", [push].as_slice());
+    let open = map.button("open", [Binding::Key(KEY_SPACE)].as_slice());
+    map.in_context("menu", [open].as_slice());
+    let mut p = PlayerInput::new(Devices::all());
+    // every input held; nothing on: only the action in no context is read
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.value(steer) > 0.99 && !p.down(push) && !p.down(open));
+    p.enable("play");
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.pressed(push) && !p.down(open));
+    // to the menu: push comes up as it stops being read, open goes down
+    p.switch_to("menu");
+    assert(p.is_on("menu") && !p.is_on("play"));
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.released(push) && p.pressed(open) && p.value(steer) > 0.99);
+    // suspended, nothing is read, not even what is in no context
+    p.suspend();
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.is_suspended() && p.released(open) && p.value(steer) == 0.0);
+    p.resume();
+    p.disable("menu");
+    p.enable("play");
+    p.enable("play");
+    assert_eq(p.contexts().len(), 1);
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.pressed(push) && !p.down(open));
+    // the contexts are the game's: kept through saving, and from a map saved before them
+    let text = map.to_ron();
+    let saved = ActionMap::from_ron(text.as_str()).unwrap();
+    assert_eq(saved.actions[push.index].context.as_str(), "play");
+    let old = ActionMap::from_ron("(actions: [(name: \"push\", kind: Button, bindings: [Key(87)], y_bindings: [], dead_zone: 0.2, press_point: 0.5)])").unwrap();
+    assert(old.actions[0].context.is_empty());
+    map.merge_saved(&old);
+    assert_eq(map.actions[push.index].context.as_str(), "play");
+}
+
+#[test]
+fn a_player_waiting_for_release_does_not_act_on_what_was_held_before() {
+    let (mut map, _, push, _) = sample_map();
+    map.in_context("play", [push].as_slice());
+    let open = map.button("open", [Binding::Key(KEY_SPACE)].as_slice());
+    map.in_context("menu", [open].as_slice());
+    let mut p = PlayerInput::new(Devices::all());
+    p.wait_for_release = true;
+    p.enable("menu");
+    // pressed in the menu, it opens; held on into play, it does not push
+    p.update_with(&map, |_b: Binding| -> f32 { 0.0 });
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.pressed(open));
+    p.switch_to("play");
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.released(open) && !p.down(push));
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(!p.down(push) && !p.released(push));
+    // let go and pressed again, it pushes
+    p.update_with(&map, |_b: Binding| -> f32 { 0.0 });
+    assert(!p.released(push));
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.pressed(push));
+    // the same after a suspension
+    p.suspend();
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    p.resume();
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(!p.down(push));
+    // what was up when it began to be read goes down as usual
+    p.update_with(&map, |_b: Binding| -> f32 { 0.0 });
+    p.switch_to("menu");
+    p.update_with(&map, |_b: Binding| -> f32 { 0.0 });
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    assert(p.pressed(open));
+}
+
+#[test]
+fn reading_actions_in_contexts_allocates_nothing() {
+    let (mut map, _, push, _) = sample_map();
+    map.in_context("play", [push].as_slice());
+    let mut p = PlayerInput::new(Devices::all());
+    p.enable("menu");
+    p.enable("play");
+    // a closure that captures nothing allocates nothing
+    p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    let before = core::leak_checkpoint();
+    for _f in 0..10 {
+        p.update_with(&map, |_b: Binding| -> f32 { 1.0 });
+    }
+    assert_eq(core::leak_checkpoint() - before, 0);
+}

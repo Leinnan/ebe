@@ -1,0 +1,101 @@
+// Tests of input actions, read through a stand-in for the devices.
+
+fn sample_map() -> (ActionMap, ActionId, ActionId, ActionId) {
+    let mut map = ActionMap::new();
+    let steer = map.axis("steer", [Binding::Keys(KEY_A, KEY_D), Binding::Axis(PAD_AXIS_LEFT_X)].as_slice());
+    let push = map.button("push", [Binding::Key(KEY_W), Binding::Trigger(PAD_AXIS_RIGHT_TRIGGER)].as_slice());
+    let walk = map.axis2("walk", [Binding::Axis(0)].as_slice(), [Binding::Axis(1)].as_slice());
+    (map, steer, push, walk)
+}
+
+#[test]
+fn buttons_go_down_and_up_once() {
+    let (map, _, push, _) = sample_map();
+    let mut p = PlayerInput::new(Devices::all());
+    let frames = [0.0, 1.0, 1.0, 0.3, 0.7, 0.0];
+    let mut seen: Vec<(bool, bool, bool)> = Vec::new();
+    for v in frames.iter() {
+        let value = *v;
+        p.update_with(&map, |b: Binding| -> f32 {
+            match b {
+                Binding::Trigger(_) => value,
+                _ => 0.0,
+            }
+        });
+        seen.push((p.down(push), p.pressed(push), p.released(push)));
+    }
+    assert_eq(seen[1], (true, true, false));
+    assert_eq(seen[2], (true, false, false));
+    assert_eq(seen[3], (false, false, true));
+    assert_eq(seen[4], (true, true, false));
+    assert_eq(seen[5], (false, false, true));
+}
+
+#[test]
+fn axes_take_the_strongest_binding_past_the_dead_zone() {
+    let (map, steer, _, _) = sample_map();
+    let mut p = PlayerInput::new(Devices::all());
+    // the stick at 0.15 is inside the dead zone; the keys win at full
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Keys(_, _) => -1.0,
+            Binding::Axis(_) => 0.15,
+            _ => 0.0,
+        }
+    });
+    assert_eq(p.value(steer), -1.0);
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Axis(_) => 0.6,
+            _ => 0.0,
+        }
+    });
+    assert(p.value(steer) > 0.49 && p.value(steer) < 0.51);
+    assert_eq(dead_zone(0.1, 0.2), 0.0);
+    assert_eq(dead_zone(-1.0, 0.2), -1.0);
+}
+
+#[test]
+fn two_dimensional_axes_have_a_round_dead_zone() {
+    let (map, _, _, walk) = sample_map();
+    let mut p = PlayerInput::new(Devices::all());
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Axis(0) => 0.12,
+            Binding::Axis(1) => 0.12,
+            _ => 0.0,
+        }
+    });
+    assert_eq(p.vector(walk).x, 0.0);
+    p.update_with(&map, |b: Binding| -> f32 {
+        match b {
+            Binding::Axis(0) => 1.0,
+            Binding::Axis(1) => 1.0,
+            _ => 0.0,
+        }
+    });
+    let v = p.vector(walk);
+    let length = (v.x * v.x + v.y * v.y).sqrt();
+    assert(length > 0.999 && length < 1.001 && v.x > 0.7);
+}
+
+#[test]
+fn maps_save_as_ron_and_merge_into_newer_ones() {
+    let (mut map, steer, _, _) = sample_map();
+    map.rebind(steer, 0, Binding::Keys(KEY_LEFT, KEY_RIGHT));
+    map.action(steer).dead_zone = 0.3;
+    let text = map.to_ron();
+    let saved = ActionMap::from_ron(text.as_str()).unwrap();
+    assert_eq(saved.actions.len(), 3);
+    // a newer game has an action the save does not, which keeps its defaults
+    let (mut newer, steer2, _, _) = sample_map();
+    let jump = newer.button("jump", [Binding::Key(KEY_SPACE)].as_slice());
+    newer.merge_saved(&saved);
+    assert_eq(newer.actions[steer2.index].dead_zone, 0.3);
+    match newer.actions[steer2.index].bindings[0] {
+        Binding::Keys(a, b) => assert_eq((a, b), (KEY_LEFT, KEY_RIGHT)),
+        _ => panic("the rebinding was not kept"),
+    }
+    assert_eq(newer.actions[jump.index].bindings.len(), 1);
+    assert(ActionMap::from_ron("not ron").is_err());
+}

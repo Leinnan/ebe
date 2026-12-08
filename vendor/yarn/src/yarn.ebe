@@ -1,0 +1,54 @@
+//! Yarn Spinner dialogues: a machine in Ebe that runs programs compiled from `.yarn` files,
+//! with their lines, options, commands, functions, variables and markup.
+//!
+//! The compiling is left to Yarn Spinner's own compiler, run ahead of time: `yarn-compile`,
+//! a small Rust program over the `yarnspinner` crate, writes a program with its lines as
+//! JSON, and [Project::from_json] loads it. Programs written for Yarn Spinner 2 and later run
+//! unchanged.
+//!
+//! - **Projects.** A [Project] is a compiled program with the text of its lines, shared by
+//!   dialogues through an `Arc`. [Project::with_texts] adds a translation by line id.
+//! - **Dialogues.** [Dialogue::set_node] picks where to start; [Dialogue::advance] runs until
+//!   there is a [Line], options or a [Command] for the game, and returns the [Event]s on the
+//!   way. [Dialogue::select_option] answers options.
+//! - **Variables.** `$gold` and the rest are kept in a [MemoryStorage], which a save keeps as
+//!   it is (it is `#[reflect]`), or in the game's own state through [Storage].
+//! - **Functions.** The standard ones (`visited`, `dice`, `round_places` and the rest) are
+//!   there; [Dialogue::add_function] adds the game's.
+//! - **Markup.** Lines come with their `[wave]` attributes, the `character` who says them,
+//!   and `select`, `plural`, `ordinal` and `nomarkup` done ([parse_markup]); plural cases
+//!   follow the CLDR rules of the dialogue's language ([plural_case]).
+//!
+//! ```ebe
+//! use core::sync::Arc;
+//! use yarn::{Dialogue, Event, Project, Value};
+//! # use yarn::{Command, DialogueOption, Error};
+//! # fn run_command(command: &Command) {}
+//! # fn choose(options: &Vec<DialogueOption>) -> usize { options.len() - 1 }
+//!
+//! let project = Arc::new(Project::from_json(include_str("../fixtures/village.json"))?);
+//! let mut dialogue = Dialogue::new(project.share());
+//! let wolves = |_args: [Value]| -> Result<Value, Error> { Ok(Value::Number(3.0)) };
+//! dialogue.add_function("wolves", wolves);
+//! dialogue.set_node("Start")?;
+//! 'talk: loop {
+//!     for event in dialogue.advance()?.into_iter() {
+//!         match event {
+//!             Event::Line(line) => println("{}: {}", line.character().unwrap_or("?"), line.text_without_character()),
+//!             Event::Command(command) => run_command(&command),
+//!             Event::Options(options) => dialogue.select_option(choose(&options))?,
+//!             Event::DialogueComplete => break 'talk,
+//!             _ => {}
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! # Where it differs from Yarn Spinner
+//!
+//! Text positions count characters (Unicode scalar values), not grapheme clusters, and lines
+//! are not normalised to NFC. Plural rules are written out for the languages
+//! [plural_case] lists, not taken from ICU. A `plural` or `ordinal` marker with no text for
+//! the case falls back to its `other`, and `\%` in its text is a `%`. When `<<jump>>` moves
+//! to another node, [Event::NodeComplete] names the node left, not the one jumped to.
+//! `random` and `dice` are seeded ([Dialogue::seed]), so runs repeat.

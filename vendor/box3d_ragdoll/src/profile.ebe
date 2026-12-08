@@ -1,0 +1,537 @@
+//! What a ragdoll is made of, before it meets a skeleton: its bones, the capsules, spheres and
+//! boxes of each, their masses and how far each joint turns. A [RagdollProfile] is plain
+//! data, `#[reflect]` all through, so it is written by hand, read with `core::ron` or
+//! `core::json`, or made of a game's own file format.
+
+use box3d::{Quat, Vec3};
+
+const PI: f32 = 3.14159265;
+
+/// A range of angles in radians, from `min` to `max`.
+#[copy]
+#[reflect]
+pub struct AngleRange {
+    /// The smallest angle.
+    pub min: f32,
+    /// The largest angle.
+    pub max: f32,
+}
+
+impl AngleRange {
+    /// Every angle: half a turn each way.
+    pub const FREE: AngleRange = AngleRange { min: -3.14159265, max: 3.14159265 };
+    /// Only the angle 0.
+    pub const LOCKED: AngleRange = AngleRange { min: 0.0, max: 0.0 };
+
+    /// The range from `min` to `max` radians, in either order.
+    pub fn new(min: f32, max: f32) -> AngleRange {
+        if min <= max { AngleRange { min, max } } else { AngleRange { min: max, max: min } }
+    }
+
+    /// The range from `min` to `max` degrees, in either order.
+    pub fn degrees(min: f32, max: f32) -> AngleRange {
+        AngleRange::new(min.to_radians(), max.to_radians())
+    }
+
+    /// The range from `-limit` to `limit` degrees.
+    pub fn symmetric_degrees(limit: f32) -> AngleRange {
+        AngleRange::degrees(-limit, limit)
+    }
+
+    /// Whether `angle` is in the range.
+    pub fn contains(self, angle: f32) -> bool {
+        self.min <= angle && angle <= self.max
+    }
+
+    /// `angle` moved into the range.
+    pub fn clamp(self, angle: f32) -> f32 {
+        angle.max(self.min).min(self.max)
+    }
+
+    /// The range seen in a mirror: from `-max` to `-min`.
+    pub fn mirrored(self) -> AngleRange {
+        AngleRange { min: -self.max, max: -self.min }
+    }
+
+    /// Whether the range is a whole turn, which limits nothing.
+    pub fn is_free(self) -> bool {
+        self.max - self.min >= 2.0 * PI - 1.0e-4
+    }
+
+    /// How wide the range is, in radians.
+    pub fn width(self) -> f32 {
+        self.max - self.min
+    }
+
+    /// The middle of the range.
+    pub fn center(self) -> f32 {
+        0.5 * (self.min + self.max)
+    }
+
+    /// How far `angle` is outside the range, 0 inside it.
+    pub fn excess(self, angle: f32) -> f32 {
+        if angle < self.min { self.min - angle } else if angle > self.max { angle - self.max } else { 0.0 }
+    }
+}
+
+/// The geometry of one shape of a bone, in the bone's own frame (as the skeleton's bind pose
+/// places it).
+#[copy]
+#[reflect]
+pub enum ShapeGeometry {
+    /// A capsule around the segment from `a` to `b`.
+    Capsule { a: Vec3, b: Vec3, radius: f32 },
+    /// A sphere.
+    Sphere { center: Vec3, radius: f32 },
+    /// A box of `half_extents`, turned by `rotation` about its `center`.
+    Box { center: Vec3, half_extents: Vec3, rotation: Quat },
+}
+
+impl ShapeGeometry {
+    /// The volume.
+    pub fn volume(self) -> f32 {
+        match self {
+            ShapeGeometry::Capsule { a, b, radius } => {
+                let r2 = radius * radius;
+                PI * r2 * a.distance(b) + 4.0 / 3.0 * PI * r2 * radius
+            }
+            ShapeGeometry::Sphere { radius, .. } => 4.0 / 3.0 * PI * radius * radius * radius,
+            ShapeGeometry::Box { half_extents, .. } => 8.0 * half_extents.x * half_extents.y * half_extents.z,
+        }
+    }
+
+    /// The segment along the shape: a capsule's, a sphere's center twice, or the box's
+    /// longest axis through its center.
+    pub fn segment(self) -> (Vec3, Vec3) {
+        match self {
+            ShapeGeometry::Capsule { a, b, .. } => (a, b),
+            ShapeGeometry::Sphere { center, .. } => (center, center),
+            ShapeGeometry::Box { center, half_extents, rotation } => {
+                let h = half_extents;
+                let axis = if h.x >= h.y && h.x >= h.z {
+                    Vec3::new(h.x, 0.0, 0.0)
+                } else if h.y >= h.z {
+                    Vec3::new(0.0, h.y, 0.0)
+                } else {
+                    Vec3::new(0.0, 0.0, h.z)
+                };
+                let d = rotation.rotate(axis);
+                (center - d, center + d)
+            }
+        }
+    }
+
+    /// The radius around [ShapeGeometry::segment]: a box's is that of its other two axes.
+    pub fn radius(self) -> f32 {
+        match self {
+            ShapeGeometry::Capsule { radius, .. } => radius,
+            ShapeGeometry::Sphere { radius, .. } => radius,
+            ShapeGeometry::Box { half_extents, .. } => {
+                let h = half_extents;
+                let m = h.x.max(h.y).max(h.z);
+                let (p, q) = if m == h.x { (h.y, h.z) } else if m == h.y { (h.x, h.z) } else { (h.x, h.y) };
+                (p * p + q * q).sqrt()
+            }
+        }
+    }
+
+    /// How far `point` is from the shape's surface, below 0 inside (a box counts as its
+    /// segment and radius).
+    pub fn distance(self, point: Vec3) -> f32 {
+        let (a, b) = self.segment();
+        point.distance(closest_on_segment(a, b, point)) - self.radius()
+    }
+
+    /// The shape scaled by `s` about the bone's origin.
+    pub fn scaled(self, s: f32) -> ShapeGeometry {
+        match self {
+            ShapeGeometry::Capsule { a, b, radius } => ShapeGeometry::Capsule { a: a * s, b: b * s, radius: radius * s },
+            ShapeGeometry::Sphere { center, radius } => ShapeGeometry::Sphere { center: center * s, radius: radius * s },
+            ShapeGeometry::Box { center, half_extents, rotation } => ShapeGeometry::Box { center: center * s, half_extents: half_extents * s, rotation },
+        }
+    }
+
+    /// The shape seen in the mirror `x = 0` of the bone's frame.
+    pub fn mirrored(self) -> ShapeGeometry {
+        match self {
+            ShapeGeometry::Capsule { a, b, radius } => ShapeGeometry::Capsule { a: mirror(a), b: mirror(b), radius },
+            ShapeGeometry::Sphere { center, radius } => ShapeGeometry::Sphere { center: mirror(center), radius },
+            ShapeGeometry::Box { center, half_extents, rotation } => {
+                // a reflected rotation: the axis mirrored as a vector, the angle reversed
+                ShapeGeometry::Box { center: mirror(center), half_extents, rotation: Quat { x: rotation.x, y: -rotation.y, z: -rotation.z, w: rotation.w } }
+            }
+        }
+    }
+
+    /// The lowest point of the shape placed by `rotation` and `position`, along y.
+    pub fn lowest(self, position: Vec3, rotation: Quat) -> f32 {
+        let (a, b) = self.segment();
+        let ya = position.y + rotation.rotate(a).y;
+        let yb = position.y + rotation.rotate(b).y;
+        ya.min(yb) - self.radius()
+    }
+}
+
+/// `v` seen in the mirror `x = 0`.
+pub fn mirror(v: Vec3) -> Vec3 {
+    Vec3::new(-v.x, v.y, v.z)
+}
+
+/// The point of the segment from `a` to `b` closest to `p`.
+pub fn closest_on_segment(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
+    let d = b - a;
+    let l2 = d.length_squared();
+    if l2 < 1.0e-12 {
+        return a;
+    }
+    let t = ((p - a).dot(d) / l2).clamp(0.0, 1.0);
+    a + d * t
+}
+
+/// One shape of a bone.
+#[copy]
+#[reflect]
+pub struct BoneShape {
+    /// The geometry, in the bone's frame.
+    pub geometry: ShapeGeometry,
+    /// Whether the shape is only for the ragdoll and not a hit volume (Warband's flag). The
+    /// ragdoll gives it a body all the same; the flag is for the game's own hit tests.
+    #[default]
+    pub ragdoll_only: bool,
+}
+
+/// How a joint's limits become a Box3D joint.
+#[copy]
+#[reflect]
+pub enum JointKind {
+    /// A hinge when the twist and one of swing and tilt are narrow (5 degrees or less), else
+    /// a ball.
+    Auto,
+    /// A ball joint (Box3D's spherical joint): the swing and tilt ranges become a cone
+    /// around their middle, and the twist range is kept.
+    Ball,
+    /// A hinge (Box3D's revolute joint) about the axis of the wider of swing and tilt, whose
+    /// range is kept exactly; the other two are held at their middles.
+    Hinge,
+}
+
+/// How far the joint between a bone and its parent turns. The angles are those of
+/// [JointAngles] in the joint's frame: its x axis is `twist_axis`, its y axis `tilt_axis`
+/// (made square to x), and its z axis their cross product. **Swing** turns x toward z,
+/// **tilt** turns x toward y, and **twist** turns about x. Both axes are directions in the
+/// skeleton's model frame at its bind pose.
+#[copy]
+#[reflect]
+pub struct JointLimits {
+    /// The twist axis, usually along the bone. Without it: along the bone's first shape,
+    /// else toward its first child, else the bone's own x axis.
+    pub twist_axis: Option<Vec3>,
+    /// The tilt axis. Without it: any direction square to the twist axis.
+    pub tilt_axis: Option<Vec3>,
+    /// The twist range, about the twist axis.
+    pub twist: AngleRange,
+    /// The swing range, toward the joint's z axis.
+    pub swing: AngleRange,
+    /// The tilt range, toward the tilt axis.
+    pub tilt: AngleRange,
+    /// Which Box3D joint the limits become.
+    #[default(Auto)]
+    pub kind: JointKind,
+}
+
+impl JointLimits {
+    /// Limits that let the joint turn freely in swing and twist, and tilt a quarter turn
+    /// each way, about axes found from the bones.
+    pub fn free() -> JointLimits {
+        JointLimits {
+            twist_axis: None,
+            tilt_axis: None,
+            twist: AngleRange::FREE,
+            swing: AngleRange::FREE,
+            tilt: AngleRange::new(-0.5 * PI, 0.5 * PI),
+            kind: JointKind::Auto,
+        }
+    }
+
+    /// The limits `twist`, `swing` and `tilt`, about axes found from the bones.
+    pub fn new(twist: AngleRange, swing: AngleRange, tilt: AngleRange) -> JointLimits {
+        JointLimits { twist_axis: None, tilt_axis: None, twist, swing, tilt, kind: JointKind::Auto }
+    }
+
+    /// A hinge that swings over `swing` and neither twists nor tilts.
+    pub fn hinge(swing: AngleRange) -> JointLimits {
+        JointLimits { twist_axis: None, tilt_axis: None, twist: AngleRange::LOCKED, swing, tilt: AngleRange::LOCKED, kind: JointKind::Hinge }
+    }
+
+    /// The limits with these axes, in the skeleton's model frame at its bind pose.
+    pub fn with_axes(self, twist_axis: Vec3, tilt_axis: Vec3) -> JointLimits {
+        JointLimits { twist_axis: Some(twist_axis), tilt_axis: Some(tilt_axis), ..self }
+    }
+
+    /// The limits made into Box3D's joint of `kind`.
+    pub fn with_kind(self, kind: JointKind) -> JointLimits {
+        JointLimits { kind, ..self }
+    }
+
+    /// The limits seen in the mirror `x = 0`: the axes mirrored, swing and twist reversed.
+    pub fn mirrored(self) -> JointLimits {
+        JointLimits {
+            twist_axis: self.twist_axis.map(mirror),
+            tilt_axis: self.tilt_axis.map(mirror),
+            twist: self.twist.mirrored(),
+            swing: self.swing.mirrored(),
+            tilt: self.tilt,
+            kind: self.kind,
+        }
+    }
+}
+
+/// One bone of a ragdoll.
+#[reflect]
+pub struct BoneProfile {
+    /// The bone's name, as the skeleton calls it.
+    pub name: String,
+    /// The mass of its body in kilograms; 0 for a bone without a body, which keeps its pose
+    /// relative to its parent.
+    pub mass: f32,
+    /// Its shapes; none for a bone without a body.
+    #[default]
+    pub shapes: Vec<BoneShape>,
+    /// The limits of the joint to its parent's body; none for a root, or a free joint.
+    #[default]
+    pub joint: Option<JointLimits>,
+    /// The bone whose body this one is jointed to, when not its nearest ancestor with a body
+    /// (for rigs whose limbs are roots of the skeleton).
+    #[default]
+    pub parent: Option<String>,
+    /// How strongly a powered ragdoll's joint follows the animation, times the ragdoll's
+    /// strength: 1 as set, 0 limp.
+    #[default(1.0)]
+    pub strength: f32,
+}
+
+impl BoneProfile {
+    /// A bone of `mass` kilograms without shapes or a joint yet.
+    pub fn new(name: str, mass: f32) -> BoneProfile {
+        BoneProfile { name: name.to_string(), mass, shapes: Vec::new(), joint: None, parent: None, strength: 1.0 }
+    }
+
+    /// The bone with a capsule from `a` to `b` added.
+    pub fn with_capsule(self, a: Vec3, b: Vec3, radius: f32) -> BoneProfile {
+        self.with_shape(ShapeGeometry::Capsule { a, b, radius })
+    }
+
+    /// The bone with a sphere added.
+    pub fn with_sphere(self, center: Vec3, radius: f32) -> BoneProfile {
+        self.with_shape(ShapeGeometry::Sphere { center, radius })
+    }
+
+    /// The bone with a box added.
+    pub fn with_box(self, center: Vec3, half_extents: Vec3, rotation: Quat) -> BoneProfile {
+        self.with_shape(ShapeGeometry::Box { center, half_extents, rotation })
+    }
+
+    /// The bone with a shape of `geometry` added.
+    pub fn with_shape(self, geometry: ShapeGeometry) -> BoneProfile {
+        let mut bone = self;
+        bone.shapes.push(BoneShape { geometry, ragdoll_only: false });
+        bone
+    }
+
+    /// The bone with these joint limits.
+    pub fn with_joint(self, limits: JointLimits) -> BoneProfile {
+        let mut bone = self;
+        bone.joint = Some(limits);
+        bone
+    }
+
+    /// The bone jointed to the body of the bone named `parent`.
+    pub fn with_parent(self, parent: str) -> BoneProfile {
+        let mut bone = self;
+        bone.parent = Some(parent.to_string());
+        bone
+    }
+
+    /// The bone with this drive strength.
+    pub fn with_strength(self, strength: f32) -> BoneProfile {
+        let mut bone = self;
+        bone.strength = strength;
+        bone
+    }
+
+    /// Whether the bone gets a body: it has mass and shapes.
+    pub fn is_physical(&self) -> bool {
+        self.mass > 0.0 && !self.shapes.is_empty()
+    }
+
+    /// The volume of its shapes.
+    pub fn volume(&self) -> f32 {
+        let mut v = 0.0;
+        for shape in &self.shapes {
+            v += shape.geometry.volume();
+        }
+        v
+    }
+
+    /// The bone seen in the mirror `x = 0` of its frame, with `from` replaced by `to` in its
+    /// name and its parent's.
+    pub fn mirrored(&self, from: str, to: str) -> BoneProfile {
+        let mut shapes = Vec::new();
+        for shape in &self.shapes {
+            shapes.push(BoneShape { geometry: shape.geometry.mirrored(), ragdoll_only: shape.ragdoll_only });
+        }
+        BoneProfile {
+            name: self.name.replace(from, to),
+            mass: self.mass,
+            shapes,
+            joint: self.joint.map(|j| j.mirrored()),
+            parent: match &self.parent {
+                Some(p) => Some(p.replace(from, to)),
+                None => None,
+            },
+            strength: self.strength,
+        }
+    }
+}
+
+/// What is wrong with a profile.
+#[reflect]
+pub enum ProfileError {
+    /// The profile has no bone with a body.
+    Empty,
+    /// Two bones have this name.
+    Duplicate(String),
+    /// This bone's mass is negative or not a number.
+    Mass(String),
+    /// A shape of this bone has a size that is negative or not a number.
+    Shape(String),
+    /// A range of this bone's joint has its ends the wrong way round, or not numbers.
+    Range(String),
+    /// An axis of this bone's joint has no length.
+    Axis(String),
+    /// This bone names a parent the profile does not have.
+    Parent(String),
+}
+
+impl Fmt for ProfileError {
+    fn fmt(&self, out: &mut String) {
+        match self {
+            ProfileError::Empty => format_into(out, "the profile has no bone with mass and shapes"),
+            ProfileError::Duplicate(b) => format_into(out, "two bones are named {}", b),
+            ProfileError::Mass(b) => format_into(out, "bone {}: the mass must be 0 or more", b),
+            ProfileError::Shape(b) => format_into(out, "bone {}: a shape has a negative size", b),
+            ProfileError::Range(b) => format_into(out, "bone {}: a joint range has min above max", b),
+            ProfileError::Axis(b) => format_into(out, "bone {}: a joint axis has no length", b),
+            ProfileError::Parent(b) => format_into(out, "bone {}: its parent is not in the profile", b),
+        }
+    }
+}
+
+/// A ragdoll: its bones, each with a mass, shapes and the limits of the joint to its parent.
+#[reflect]
+pub struct RagdollProfile {
+    /// A name for the profile.
+    pub name: String,
+    /// The bones. Their order does not matter when they are bound to a skeleton by name.
+    pub bones: Vec<BoneProfile>,
+}
+
+impl RagdollProfile {
+    /// A profile without bones yet.
+    pub fn new(name: str) -> RagdollProfile {
+        RagdollProfile { name: name.to_string(), bones: Vec::new() }
+    }
+
+    /// The profile with `bone` added.
+    pub fn with_bone(self, bone: BoneProfile) -> RagdollProfile {
+        let mut profile = self;
+        profile.bones.push(bone);
+        profile
+    }
+
+    /// The bone named `name`.
+    pub fn bone(&self, name: str) -> Option<&BoneProfile> {
+        for bone in &self.bones {
+            if bone.name.as_str() == name {
+                return Some(bone);
+            }
+        }
+        None
+    }
+
+    /// The mass of the bones with bodies, in kilograms.
+    pub fn total_mass(&self) -> f32 {
+        let mut m = 0.0;
+        for bone in &self.bones {
+            if bone.is_physical() {
+                m += bone.mass;
+            }
+        }
+        m
+    }
+
+    /// The profile with a mirrored copy of each bone whose name has `from` in it, named with
+    /// `to` instead: the right side made from the left. Shapes and joint axes are mirrored in
+    /// `x = 0`, so it suits skeletons whose sides mirror each other across x.
+    pub fn mirror(self, from: str, to: str) -> RagdollProfile {
+        let mut profile = self;
+        let mut added = Vec::new();
+        for bone in &profile.bones {
+            if bone.name.contains(from) {
+                added.push(bone.mirrored(from, to));
+            }
+        }
+        profile.bones.append(&mut added);
+        profile
+    }
+
+    /// Check the profile: unique names, masses and sizes of 0 or more, ranges the right way
+    /// round, axes with length, and parents that are in it.
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        let mut physical = false;
+        for (i, bone) in self.bones.iter().enumerate() {
+            let name = bone.name.clone();
+            for other in &self.bones[i + 1..] {
+                if other.name == bone.name {
+                    return Err(ProfileError::Duplicate(name));
+                }
+            }
+            if !(bone.mass >= 0.0) || !bone.mass.is_finite() {
+                return Err(ProfileError::Mass(name));
+            }
+            for shape in &bone.shapes {
+                let ok = match shape.geometry {
+                    ShapeGeometry::Capsule { radius, .. } => radius >= 0.0 && radius.is_finite(),
+                    ShapeGeometry::Sphere { radius, .. } => radius >= 0.0 && radius.is_finite(),
+                    ShapeGeometry::Box { half_extents, .. } => half_extents.x >= 0.0 && half_extents.y >= 0.0 && half_extents.z >= 0.0,
+                };
+                if !ok {
+                    return Err(ProfileError::Shape(name));
+                }
+            }
+            if let Some(limits) = bone.joint {
+                for range in [limits.twist, limits.swing, limits.tilt] {
+                    if !(range.min <= range.max) {
+                        return Err(ProfileError::Range(name));
+                    }
+                }
+                for axis in [limits.twist_axis, limits.tilt_axis] {
+                    if let Some(a) = axis {
+                        if !(a.length() > 1.0e-6) {
+                            return Err(ProfileError::Axis(name));
+                        }
+                    }
+                }
+            }
+            if let Some(parent) = &bone.parent {
+                if self.bone(parent.as_str()).is_none() {
+                    return Err(ProfileError::Parent(name));
+                }
+            }
+            if bone.is_physical() {
+                physical = true;
+            }
+        }
+        if physical { Ok(()) } else { Err(ProfileError::Empty) }
+    }
+}

@@ -1,0 +1,173 @@
+//! What a phone has that SDL does not tell: a tap of its motor, the accessibility settings
+//! of its system, the rate of its display, what UIKit says of the screen's edges and how an
+//! iPhone's sound sits among other apps'. Each asks the system through this package's shim
+//! (native/shim) and does nothing, or answers `None`, on a system without it.
+
+use sdl3::sys;
+
+/// How strong a tap of the phone's motor is.
+#[copy]
+#[reflect]
+pub enum Haptic {
+    /// The lightest: something picked up, a step of a slider.
+    Light,
+    /// A button that takes effect.
+    Medium,
+    /// Something heavy landing.
+    Heavy,
+}
+
+/// The accessibility settings of the system.
+pub struct Accessibility {
+    /// Motion is to be kept down: iOS's Reduce Motion, Android's animations turned off.
+    pub reduce_motion: bool,
+    /// Colours are to stand further apart: iOS's Increase Contrast. Android does not say.
+    pub more_contrast: bool,
+    /// Text is to be bold.
+    pub bold_text: bool,
+    /// A screen reader is running: VoiceOver, or TalkBack exploring by touch.
+    pub screen_reader: bool,
+    /// The size of text asked for: UIKit's name of the category on iOS
+    /// (`"UICTContentSizeCategoryL"` as usual), the scale as a number on Android (`"1.00"`
+    /// as usual).
+    pub text_size: String,
+}
+
+/// What UIKit says of a window's edges.
+#[copy]
+pub struct ScreenEdges {
+    /// How far the safe area is from the top of the window, in points.
+    pub top: f32,
+    /// How far it is from the bottom.
+    pub bottom: f32,
+    /// How far it is from the left.
+    pub left: f32,
+    /// How far it is from the right.
+    pub right: f32,
+    /// The edges whose system gestures the app puts off until a second swipe, as a
+    /// `UIRectEdge`: 1 top, 2 left, 4 bottom, 8 right.
+    pub deferred_edges: u32,
+    /// Whether the home indicator hides itself.
+    pub home_indicator_auto_hidden: bool,
+}
+
+#[cfg(any(os = "ios", os = "android"))]
+extern "C" {
+    fn ebe_sdl3_haptic(strength: i32);
+    fn ebe_sdl3_accessibility() -> i32;
+    fn ebe_sdl3_text_size() -> *u8;
+}
+
+#[cfg(os = "ios")]
+extern "C" {
+    fn ebe_sdl3_screen_edges(window: *sys::SDL_Window, insets: *f32, deferred: *u32, indicator_hidden: *bool) -> bool;
+    fn ebe_sdl3_audio_session(silent_switch: bool, mix: bool, duck: bool) -> bool;
+}
+
+#[cfg(os = "android")]
+extern "C" {
+    fn ebe_sdl3_android_frame_rate(window: *sys::SDL_Window, fps: f32) -> bool;
+}
+
+/// Taps the phone's motor once. On Android the app needs the `VIBRATE` permission
+/// (`[metadata.android] permissions`), and gets nothing without it. Nothing happens on a
+/// system without a motor to tap.
+#[cfg(any(os = "ios", os = "android"))]
+pub fn haptic(strength: Haptic) {
+    let number = match strength {
+        Haptic::Light => 0,
+        Haptic::Medium => 1,
+        Haptic::Heavy => 2,
+    };
+    unchecked {
+        ebe_sdl3_haptic(number);
+    }
+}
+
+/// Taps the phone's motor once. On Android the app needs the `VIBRATE` permission
+/// (`[metadata.android] permissions`), and gets nothing without it. Nothing happens on a
+/// system without a motor to tap.
+#[cfg(not(any(os = "ios", os = "android")))]
+pub fn haptic(_strength: Haptic) {}
+
+/// The accessibility settings of the system as they are now: they change while the program
+/// runs, so ask again now and then. `None` on a desktop, in a browser, and for a program
+/// that is not an app.
+#[cfg(any(os = "ios", os = "android"))]
+pub fn accessibility() -> Option<Accessibility> {
+    let flags = unchecked { ebe_sdl3_accessibility() };
+    if flags < 0 {
+        return None;
+    }
+    let text_size = unchecked { from_c(ebe_sdl3_text_size()) };
+    Some(Accessibility { reduce_motion: flags & 1 != 0, more_contrast: flags & 2 != 0, bold_text: flags & 4 != 0, screen_reader: flags & 8 != 0, text_size })
+}
+
+/// The accessibility settings of the system as they are now: they change while the program
+/// runs, so ask again now and then. `None` on a desktop, in a browser, and for a program
+/// that is not an app.
+#[cfg(not(any(os = "ios", os = "android")))]
+pub fn accessibility() -> Option<Accessibility> {
+    None
+}
+
+/// What UIKit says of `window`'s edges. `None` off iOS.
+#[cfg(os = "ios")]
+pub fn screen_edges(window: Window) -> Option<ScreenEdges> {
+    let mut insets: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
+    let mut deferred: u32 = 0;
+    let mut hidden = false;
+    let known = unchecked { ebe_sdl3_screen_edges(window.raw(), &mut insets[0] as *f32, &mut deferred as *u32, &mut hidden as *bool) };
+    if !known {
+        return None;
+    }
+    Some(ScreenEdges { top: insets[0], bottom: insets[1], left: insets[2], right: insets[3], deferred_edges: deferred, home_indicator_auto_hidden: hidden })
+}
+
+/// What UIKit says of `window`'s edges. `None` off iOS.
+#[cfg(not(os = "ios"))]
+pub fn screen_edges(_window: Window) -> Option<ScreenEdges> {
+    None
+}
+
+/// Asks the display for `fps` frames a second for what `window` draws to: a phone whose
+/// display does 90 or 120 can be kept at 60, and the other way round. Android 11 and later
+/// only; Android gives the window another surface each time the app is back on the screen,
+/// so call it every frame (asking the same again costs nothing). Whether something was
+/// asked.
+#[cfg(os = "android")]
+pub fn request_frame_rate(window: Window, fps: f32) -> bool {
+    unchecked { ebe_sdl3_android_frame_rate(window.raw(), fps) }
+}
+
+/// Asks the display for `fps` frames a second for what `window` draws to: a phone whose
+/// display does 90 or 120 can be kept at 60, and the other way round. Android 11 and later
+/// only; Android gives the window another surface each time the app is back on the screen,
+/// so call it every frame (asking the same again costs nothing). Whether something was
+/// asked.
+#[cfg(not(os = "android"))]
+pub fn request_frame_rate(_window: Window, _fps: f32) -> bool {
+    false
+}
+
+/// How an iPhone app's sound sits among other apps': whether the Ring/Silent switch mutes
+/// it (`silent_switch`), whether other apps' sound goes on under it (`mix`), and whether
+/// that is made quieter meanwhile (`duck`). SDL's own choice, made whenever a sound device
+/// opens or closes, is `(false, true, true)`: call this after opening the device. A game
+/// that leaves the user's music alone asks for `(false, true, false)`. Whether the system
+/// took it; `false` off iOS.
+#[cfg(os = "ios")]
+pub fn set_audio_session(silent_switch: bool, mix: bool, duck: bool) -> bool {
+    unchecked { ebe_sdl3_audio_session(silent_switch, mix, duck) }
+}
+
+/// How an iPhone app's sound sits among other apps': whether the Ring/Silent switch mutes
+/// it (`silent_switch`), whether other apps' sound goes on under it (`mix`), and whether
+/// that is made quieter meanwhile (`duck`). SDL's own choice, made whenever a sound device
+/// opens or closes, is `(false, true, true)`: call this after opening the device. A game
+/// that leaves the user's music alone asks for `(false, true, false)`. Whether the system
+/// took it; `false` off iOS.
+#[cfg(not(os = "ios"))]
+pub fn set_audio_session(_silent_switch: bool, _mix: bool, _duck: bool) -> bool {
+    false
+}

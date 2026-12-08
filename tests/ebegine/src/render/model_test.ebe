@@ -1,0 +1,459 @@
+// Models from glTF files, the clips and poses that bend them, and particles.
+
+use core::math3d::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
+use core::zip;
+use ebegine::anim::BoneAliasMap;
+use ebegine::assets::Source;
+use ebegine::gpu::Format;
+use ebegine::render::{Animator, Clip, DrawList, EmitShape, Emitter, Instance, Lighting, Model, ParticleSettings, Particles, Snowfall, Sun};
+use gfx_core::Color;
+
+// a figure of one skinned mesh of 196 vertices with one textured material, 12 bones and
+// four clips; it stands on the origin, two units high, its arms out to 1.36 on each side
+static GREENMAN: [u8] = include_bytes("../../../../vendor/ebegine/examples/model/assets/greenman.glb");
+
+fn greenman(stage: &Stage) -> Model {
+    match Model::from_glb(&stage.gpu, &stage.renderer, "greenman", GREENMAN) {
+        Ok(model) => model,
+        Err(error) => panic("no model: {}", error),
+    }
+}
+
+/// Where the figure fills the middle of the tests' picture.
+fn standing() -> Mat4 {
+    Mat4::from_translation(Vec3::new(0.0, -0.7, 0.0)) * Mat4::from_scale(Vec3::splat(0.7))
+}
+
+/// How many texels of two pictures differ.
+fn differing(a: [u8], b: [u8]) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2] {
+            count += 1;
+        }
+        i += 4;
+    }
+    count
+}
+
+/// How many texels of a picture are not black.
+fn lit_texels(texels: [u8]) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < texels.len() {
+        if texels[i] as u32 + texels[i + 1] as u32 + texels[i + 2] as u32 > 0 {
+            count += 1;
+        }
+        i += 4;
+    }
+    count
+}
+
+#[test]
+fn a_model_has_the_meshes_materials_and_bones_of_its_file() {
+    let stage = stage(Format::Rgba8);
+    let model = greenman(&stage);
+    assert_eq((model.mesh_count(), model.materials.len(), model.material_descs.len(), model.textures.len()), (1, 2, 2, 1));
+    assert_eq(model.mesh_material[0], 1);
+    assert_eq(model.meshes[0].vertex_count(), 196);
+    assert_eq(model.mesh_data[0].positions.len(), 196);
+    assert(model.is_skinned() && model.meshes[0].is_skinned());
+    assert_eq(model.bone_count(), 12);
+    assert_eq(model.bones[0].name.as_str(), "root");
+    assert_eq(model.bones[0].parent, -1);
+    // each bone hangs from the nearest joint above it
+    let (low, hand) = (model.find_bone("body_low").unwrap(), model.find_bone("hand_R").unwrap());
+    assert_eq(model.bones[hand].parent, low as i32);
+    assert(model.find_bone("tail").is_none());
+    // two units high, its arms spread
+    assert(about(model.bounds.max.y, 1.990) && about(model.bounds.max.x, 1.360));
+    assert(Model::from_glb(&stage.gpu, &stage.renderer, "nothing", [1u8, 2, 3].as_slice()).is_err());
+}
+
+#[test]
+fn a_model_is_drawn_with_its_own_materials_or_others() {
+    let mut stage = stage(Format::Rgba8);
+    let model = greenman(&stage);
+    let mut list = DrawList::new();
+    model.draw(&mut list, standing());
+    assert_eq(list.len(), 1);
+    let own = show(&mut stage, &front(), &list);
+    // the figure is in the middle, with nothing in the corners
+    assert(lit_texels(own.as_slice()) > 300);
+    assert(at(own.as_slice(), 32, 30) != (0, 0, 0));
+    assert_eq(at(own.as_slice(), 2, 2), (0, 0, 0));
+    assert_eq(at(own.as_slice(), 61, 2), (0, 0, 0));
+
+    // all in red: the same shape
+    list.clear();
+    model.draw_with(&mut list, [red(&stage)].as_slice(), standing(), None, None);
+    let painted = show(&mut stage, &front(), &list);
+    assert_eq(lit_texels(painted.as_slice()), lit_texels(own.as_slice()));
+    assert_eq(at(painted.as_slice(), 32, 30), (255, 0, 0));
+
+    // a mesh that is not there is not drawn
+    list.clear();
+    model.draw_parts(&mut list, standing(), [3usize].as_slice(), None);
+    assert(list.is_empty());
+    model.draw_parts(&mut list, standing(), [0usize].as_slice(), None);
+    assert_eq(list.len(), 1);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn a_pose_bends_a_model() {
+    let mut stage = stage(Format::Rgba8);
+    let model = greenman(&stage);
+    let mut list = DrawList::new();
+    model.draw(&mut list, standing());
+    let modelled = show(&mut stage, &front(), &list);
+
+    // the pose it was modelled in changes nothing
+    let mut pose = model.pose();
+    assert_eq(pose.len(), 12);
+    for matrix in pose.matrices(&model.skeleton).iter() {
+        assert(about3(matrix.transform_point3(Vec3::new(0.3, 0.6, 0.9)), Vec3::new(0.3, 0.6, 0.9)));
+    }
+    list.clear();
+    model.draw_posed(&mut list, standing(), &pose);
+    assert_eq(list.skin_count(), 1);
+    let bound = show(&mut stage, &front(), &list);
+    assert(differing(bound.as_slice(), modelled.as_slice()) < 8);
+
+    // bowed deeply from the waist: another picture
+    let waist = model.find_bone("body_low").unwrap();
+    pose.rotate_about(waist, Quat::from_rotation_z(1.2));
+    list.clear();
+    model.draw_posed(&mut list, standing(), &pose);
+    let bowed = show(&mut stage, &front(), &list);
+    assert(differing(bowed.as_slice(), modelled.as_slice()) > 100);
+
+    // one skin for two drawings of it
+    list.clear();
+    let skin = model.skin(&pose, &mut list);
+    model.draw_skinned(&mut list, standing(), skin);
+    model.draw_parts(&mut list, standing() * Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)), [0usize].as_slice(), Some(skin));
+    assert_eq((list.skin_count(), list.len()), (1, 2));
+    let twice = show(&mut stage, &front(), &list);
+    assert(differing(twice.as_slice(), bowed.as_slice()) < 8);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn turning_a_bone_turns_what_hangs_from_it() {
+    let stage = stage(Format::Rgba8);
+    let model = greenman(&stage);
+    let mut pose = model.pose();
+    let (root, low, up, hat, hand, leg) = (0, model.find_bone("body_low").unwrap(), model.find_bone("body_up").unwrap(), model.find_bone("socket_hat").unwrap(), model.find_bone("hand_R").unwrap(), model.find_bone("leg_L").unwrap());
+    assert_eq(pose.parent(root), None);
+    assert_eq(pose.parent(hand), Some(low));
+    let (pivot, was_hand, was_leg) = (pose.position(low), pose.position(hand), pose.position(leg));
+    let turn = Quat::from_rotation_y(1.5707964);
+    pose.rotate_about(low, turn);
+    assert(about3(pose.position(low), pivot));
+    assert(about3(pose.position(hand), pivot + turn * (was_hand - pivot)));
+    // the legs hang from the root, not from the waist
+    assert(about3(pose.position(leg), was_leg));
+
+    // a bone faces where it is told to
+    pose.set_rotation(up, Quat::IDENTITY);
+    assert(pose.bone(up).rotation.dot(Quat::IDENTITY).abs() > 0.9999);
+
+    // the chain from the root to the hat reaches for a point within its length
+    pose.reset();
+    let chain = [root, low, up, hat];
+    let mut length = 0.0;
+    for i in 0..3 {
+        length += (pose.position(chain[i + 1]) - pose.position(chain[i])).length();
+    }
+    let target = pose.position(root) + Vec3::new(0.6, 0.7, 0.1).normalize() * (length * 0.9);
+    assert(pose.fabrik(chain.as_slice(), target, 0.001, 32));
+    assert((pose.position(hat) - target).length() < 0.01);
+    for i in 0..3 {
+        length -= (pose.position(chain[i + 1]) - pose.position(chain[i])).length();
+    }
+    assert(length.abs() < 0.001);
+
+    // an arm of two bones bends to put its end on a point
+    pose.reset();
+    let reach = pose.position(low) + Vec3::new(-0.3, 0.4, 0.2);
+    pose.two_bone_ik(root, low, hand, reach, Vec3::new(0.0, 0.0, 1.0));
+    assert((pose.position(hand) - reach).length() < 0.01);
+
+    // put back as modelled
+    pose.reset();
+    assert(about3(pose.position(hand), was_hand));
+}
+
+#[test]
+fn clips_are_sampled_between_their_frames() {
+    let stage = stage(Format::Rgba8);
+    let model = greenman(&stage);
+    let clips = model.clips();
+    assert_eq(clips.len(), 4);
+    assert_eq(clips[1].name.as_str(), "1_idle");
+    assert(clips[1].tracks().len() > 0 && clips[1].tracks().len() <= 12);
+    assert(clips[2].duration() > 0.2);
+
+    // a clip made here: every bone a unit to the right over one second
+    let rest = model.pose();
+    let mut frames: Vec<Transform> = Vec::new();
+    for shift in [0.0f32, 1.0] {
+        for bone in 0..model.bone_count() {
+            let at = rest.bone(bone);
+            frames.push(Transform { translation: at.translation + Vec3::new(shift, 0.0, 0.0), ..at });
+        }
+    }
+    let slide = Clip::from_frames("slide", &model.skeleton, 1.0, frames.as_slice()).unwrap();
+    assert_eq(slide.tracks().len(), 12);
+    assert(about(slide.duration(), 1.0));
+    assert(Clip::from_frames("short", &model.skeleton, 1.0, Vec::new().as_slice()).is_none());
+    let mut pose = model.pose();
+    let home = pose.position(3);
+    pose.sample(&slide, 0.25, false);
+    assert(about3(pose.position(3), home + Vec3::new(0.25, 0.0, 0.0)));
+    // past its end it holds the last frame, or starts again
+    pose.sample(&slide, 5.0, false);
+    assert(about3(pose.position(3), home + Vec3::new(1.0, 0.0, 0.0)));
+    pose.sample(&slide, 2.0, true);
+    assert(about3(pose.position(3), home));
+    // half of the way to a frame
+    pose.blend_clip(&slide, 1.0, false, 0.5);
+    assert(about3(pose.position(3), home + Vec3::new(0.5, 0.0, 0.0)));
+    let other = model.pose();
+    pose.blend(&other, 1.0);
+    assert(about3(pose.position(3), home));
+
+    // the walk moves the hands
+    let mut walking = model.pose();
+    walking.sample(&clips[2], 0.13, true);
+    let hand = model.find_bone("hand_R").unwrap();
+    assert((walking.position(hand) - other.position(hand)).length() > 0.01);
+}
+
+#[test]
+fn an_animator_plays_and_fades_clips() {
+    let stage = stage(Format::Rgba8);
+    let model = greenman(&stage);
+    let mut animator = Animator::new(model.clips());
+    assert_eq(animator.clip_count(), 4);
+    let (idle, walk) = (animator.find("1_idle").unwrap(), animator.find("2_move").unwrap());
+    assert(animator.find("9_fly").is_none());
+    assert_eq(animator.clip_at(walk).name.as_str(), "2_move");
+    let length = animator.duration(walk);
+    assert(length > 0.2);
+
+    // a looping clip wraps around
+    animator.play(walk, true);
+    animator.update(length + 0.1);
+    assert(about(animator.time(), 0.1));
+    assert(!animator.is_finished());
+    // one that does not stays at its end
+    animator.play(walk, false);
+    animator.update(length + 0.1);
+    assert(about(animator.time(), length));
+    assert(animator.is_finished());
+    // twice as fast
+    animator.play(walk, true);
+    animator.speed = 2.0;
+    animator.update(0.05);
+    assert(about(animator.time(), 0.1));
+    animator.speed = 1.0;
+    animator.set_time(0.2);
+    assert(about(animator.time(), 0.2));
+
+    // a fade goes from one clip's pose to the other's
+    let mut pose = model.pose();
+    let hand = model.find_bone("hand_R").unwrap();
+    animator.play(idle, true);
+    animator.sample(&mut pose);
+    let from = pose.position(hand);
+    animator.crossfade(walk, 0.5, true);
+    assert_eq(animator.clip(), walk);
+    assert(about(animator.blend(), 0.0));
+    animator.sample(&mut pose);
+    assert(about3(pose.position(hand), from));
+    animator.update(0.25);
+    assert(about(animator.blend(), 0.5));
+    animator.update(0.3);
+    assert(about(animator.blend(), 1.0));
+    let mut walking = model.pose();
+    walking.sample(animator.clip_at(walk), animator.time(), true);
+    animator.sample(&mut pose);
+    assert(about3(pose.position(hand), walking.position(hand)));
+}
+
+#[test]
+fn an_emitter_starts_moves_and_lets_go_of_particles() {
+    let settings = ParticleSettings { rate: 10.0, max: 25, spread: 0.0, speed: Vec2::new(2.0, 2.0), lifetime: Vec2::new(1.0, 1.0), ..ParticleSettings::new() };
+    let mut emitter = Emitter::new(settings, 7);
+    assert(emitter.is_empty());
+    for _ in 0..5 {
+        emitter.update(0.1);
+    }
+    // ten a second for half a second, each going straight up at two units a second
+    assert_eq(emitter.len(), 5);
+    let mut highest = 0.0;
+    for i in 0..emitter.len() {
+        let p = emitter.position(i);
+        assert(about(p.x, 0.0) && about(p.z, 0.0));
+        highest = if p.y > highest { p.y } else { highest };
+    }
+    // the first has moved in each of the five steps
+    assert(about(highest, 1.0));
+    // a burst, but no more than the most allowed
+    emitter.burst(100);
+    assert_eq(emitter.len(), 25);
+    // they live a second
+    emitter.emitting = false;
+    emitter.update(1.01);
+    assert_eq(emitter.len(), 0);
+
+    // started where the emitter is, in its shape, and pulled down
+    let falling = ParticleSettings { rate: 0.0, shape: EmitShape::Box(Vec3::new(0.5, 0.0, 0.5)), speed: Vec2::ZERO, gravity: Vec3::new(0.0, -10.0, 0.0), lifetime: Vec2::new(5.0, 5.0), ..ParticleSettings::new() };
+    let mut rain = Emitter::new(falling, 3);
+    rain.transform = Mat4::from_translation(Vec3::new(10.0, 4.0, 0.0));
+    rain.burst(20);
+    rain.update(0.5);
+    for i in 0..rain.len() {
+        let p = rain.position(i);
+        assert(p.x >= 9.5 && p.x <= 10.5 && p.z >= -0.5 && p.z <= 0.5);
+        assert(p.y < 4.0 && p.y > 0.0);
+    }
+    rain.clear();
+    assert(rain.is_empty());
+}
+
+#[test]
+fn snow_stays_in_the_box_around_the_camera() {
+    let mut snow = Snowfall::new(200, Vec3::new(8.0, 6.0, 8.0), 11);
+    snow.sway = 0.0;
+    assert_eq(snow.len(), 200);
+    let before = snow.position(0);
+    snow.update(0.1, Vec3::ZERO);
+    assert(snow.position(0).y < before.y || snow.position(0).y > before.y + 3.0);
+    // the camera goes far away, and the flakes are around it there
+    let eye = Vec3::new(100.0, 50.0, -30.0);
+    for _ in 0..20 {
+        snow.update(0.1, eye);
+    }
+    for i in 0..snow.len() {
+        let from = snow.position(i) - eye;
+        assert(from.x.abs() <= 4.001 && from.y.abs() <= 3.001 && from.z.abs() <= 4.001);
+    }
+}
+
+#[test]
+fn particles_are_drawn_as_soft_dots_that_face_the_camera() {
+    let mut stage = stage(Format::Rgba8);
+    let mut dots = match Particles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "dots", None, false) {
+        Ok(particles) => particles,
+        Err(error) => panic("no particles: {}", error.message()),
+    };
+    // one particle that stays at the origin, a unit wide, red
+    let settings = ParticleSettings { rate: 0.0, speed: Vec2::ZERO, size: Vec2::new(1.0, 1.0), color_start: Color::rgb(255, 0, 0), color_end: Color::rgb(255, 0, 0), ..ParticleSettings::new() };
+    let mut emitter = Emitter::new(settings, 1);
+    emitter.burst(1);
+    emitter.update(0.01);
+    let view = front();
+    let mut list = DrawList::new();
+    dots.clear();
+    dots.add(&view, &emitter);
+    assert_eq(dots.len(), 1);
+    dots.draw(&stage.gpu, &mut list);
+    assert_eq(list.len(), 1);
+    let texels = show(&mut stage, &view, &list);
+    // whole in the middle, gone at the edge of its quad
+    assert(close(at(texels.as_slice(), 32, 32), (255, 0, 0)));
+    let edge = at(texels.as_slice(), 32, 18);
+    assert(edge.0 < 40 && edge.1 == 0);
+    assert_eq(at(texels.as_slice(), 32, 8), (0, 0, 0));
+
+    // half as bright by the light around it
+    dots.light = Vec3::splat(0.5);
+    list.clear();
+    dots.draw(&stage.gpu, &mut list);
+    let dim = show(&mut stage, &view, &list);
+    assert(close(at(dim.as_slice(), 32, 32), (128, 0, 0)));
+
+    // snow through the same dots: something is drawn, and nothing after a clear
+    let mut snow = Snowfall::new(300, Vec3::new(2.0, 2.0, 2.0), 5);
+    snow.size = 0.2;
+    snow.update(0.1, Vec3::ZERO);
+    dots.light = Vec3::ONE;
+    dots.clear();
+    assert(dots.is_empty());
+    dots.add_snow(&view, &snow);
+    assert(dots.len() > 100);
+    list.clear();
+    dots.draw(&stage.gpu, &mut list);
+    let flakes = show(&mut stage, &view, &list);
+    assert(lit_texels(flakes.as_slice()) > 200);
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn glowing_particles_add_their_light() {
+    let mut stage = stage(Format::Rgba8);
+    let mut sparks = match Particles::new(&stage.gpu, &mut stage.renderer, &mut stage.library, "sparks", None, true) {
+        Ok(particles) => particles,
+        Err(error) => panic("no particles: {}", error.message()),
+    };
+    // a dim blue particle, twice as bright as its colour, over a red plate
+    let settings = ParticleSettings { rate: 0.0, speed: Vec2::ZERO, size: Vec2::new(1.0, 1.0), color_start: Color::from_linear(Vec3::new(0.0, 0.0, 0.25), 1.0), color_end: Color::from_linear(Vec3::new(0.0, 0.0, 0.25), 1.0), intensity: 2.0, ..ParticleSettings::new() };
+    let mut emitter = Emitter::new(settings, 1);
+    emitter.transform = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0));
+    emitter.burst(1);
+    emitter.update(0.01);
+    let (plate, red) = (plate(&stage, 2.0), red(&stage));
+    let view = front();
+    let mut list = DrawList::new();
+    sparks.clear();
+    sparks.add(&view, &emitter);
+    sparks.draw(&stage.gpu, &mut list);
+    list.draw(&plate, &red, Mat4::IDENTITY);
+    let texels = show(&mut stage, &view, &list);
+    assert(close(at(texels.as_slice(), 32, 32), (255, 0, 128)));
+    assert_eq(at(texels.as_slice(), 4, 4), (255, 0, 0));
+    assert(clean(&mut stage));
+}
+
+#[test]
+fn the_light_around_is_the_skys_and_half_the_suns() {
+    let mut light = Lighting::dark();
+    assert(about3(light.around(), Vec3::ZERO));
+    light.ambient = Vec3::new(0.1, 0.2, 0.3);
+    light.sun = Some(Sun { color: Color::white(), intensity: 2.0, ..Sun::new(Vec3::new(0.0, -1.0, 0.0)) });
+    assert(about3(light.around(), Vec3::new(1.1, 1.2, 1.3)));
+}
+
+#[test]
+fn packaged_model_supports_tint_instancing_and_external_clips() {
+    let mut stage = stage(Format::Rgba8);
+    let mut zip = zip::Writer::new();
+    zip.add("models/figure.glb", GREENMAN, zip::Method::Stored).unwrap();
+    let mut source = Source::new();
+    source.add_pak_bytes(zip.finish().unwrap()).unwrap();
+    let model = Model::from_source(&stage.gpu, &stage.renderer, &source, "figure", "models/figure.glb").unwrap();
+    let clips = model.load_clips_from_glb(GREENMAN, Some(&BoneAliasMap::humanoid())).unwrap();
+    assert_eq(clips.len(), model.clips().len());
+    assert(!clips[0].tracks().is_empty());
+    let mut list = DrawList::new();
+    let mut pose = model.pose();
+    pose.sample(&clips[0], 0.25, true);
+    model.draw_posed(&mut list, standing(), &pose);
+    let normal = show(&mut stage, &front(), &list);
+    assert(lit_texels(normal.as_slice()) > 0);
+    list.clear();
+    model.draw_posed_tinted(&mut list, standing(), &pose, Vec4::new(0.0, 0.0, 0.0, 1.0));
+    let dark = show(&mut stage, &front(), &list);
+    assert(differing(normal.as_slice(), dark.as_slice()) > 100);
+    list.clear();
+    let a = Instance::new(Mat4::from_translation(Vec3::new(-0.3, -0.5, 0.0)) * Mat4::from_scale(Vec3::splat(0.25)));
+    let b = Instance::new(Mat4::from_translation(Vec3::new(0.3, -0.5, 0.0)) * Mat4::from_scale(Vec3::splat(0.25)));
+    model.draw_instances(&mut list, [a, b].as_slice());
+    let _ = show(&mut stage, &front(), &list);
+    assert_eq(stage.renderer.stats().instances, 2);
+    assert(clean(&mut stage));
+}

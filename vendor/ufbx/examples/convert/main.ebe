@@ -1,0 +1,105 @@
+//! Turns an FBX (or OBJ) file into a .glb, converted to Y up and metres:
+//!
+//!     ebe run --example convert -- character.fbx character.glb
+//!     ebe run --example convert -- --embed --rate 60 character.fbx character.glb
+//!     ebe run --example convert -- --info walk.fbx
+//!
+//! Textures beside the FBX file are named in the .glb as files; --embed puts them in it.
+//! --info prints the node tree (bones marked) and the animation stacks instead.
+
+use core::cli;
+use core::fs;
+use core::path::{Path, PathBuf};
+use core::process::ExitCode;
+use ufbx::{LoadOptions, Scene};
+
+/// Turn an FBX file into a .glb.
+#[reflect]
+#[version("0.1.0")]
+struct Args {
+    /// Print the node tree and animation stacks instead of writing a file
+    info: bool,
+    /// Put the textures beside the FBX file in the .glb
+    embed: bool,
+    /// Keep the file's own axes and units
+    as_written: bool,
+    /// Keys a second where curves are not linear
+    #[default("30")]
+    rate: f64,
+    /// The FBX or OBJ file to read
+    #[positional]
+    input: PathBuf,
+    /// The .glb file to write
+    #[positional]
+    output: Vec<PathBuf>,
+}
+
+fn print_tree(scene: &Scene, node: usize, depth: usize) {
+    let n = &scene.nodes[node];
+    let mut line = String::new();
+    for _ in 0..depth {
+        line.push_str("  ");
+    }
+    line.push_str(if n.name.is_empty() { "(root)" } else { n.name.as_str() });
+    if n.bone {
+        line.push_str(" [bone]");
+    }
+    if n.mesh.is_some() {
+        line.push_str(" [mesh]");
+    }
+    println("{}", line);
+    for c in n.children.iter() {
+        print_tree(scene, *c, depth + 1);
+    }
+}
+
+fn run(args: Args) -> Result<(), String> {
+    let input = String::from(args.input.as_str());
+    let named = input.clone();
+    let bytes = fs::read(input.as_str()).map_err(|e| format("{}: {}", named, e))?;
+    let options = if args.as_written { LoadOptions::new().as_written() } else { LoadOptions::new() };
+    let scene = Scene::load(bytes.as_slice(), &options)?;
+    if args.info {
+        println("{} nodes, {} meshes, {} metres a unit, {} fps", scene.nodes.len(), scene.mesh_count(), scene.settings.unit_meters, scene.settings.frames_per_second);
+        print_tree(&scene, 0, 0);
+        for s in scene.stacks.iter() {
+            println("stack {}: {:.3} s to {:.3} s", s.name, s.start, s.end);
+        }
+        return Ok(());
+    }
+    if args.output.is_empty() {
+        return Err(String::from("say where to write the .glb"));
+    }
+    let mut doc = scene.to_document(args.rate)?;
+    if args.embed {
+        let folder = match Path::new(input.as_str()).parent() {
+            Some(p) => String::from(p.as_str()),
+            None => String::from("."),
+        };
+        for image in doc.images.iter_mut() {
+            if image.bytes.is_empty() && !image.name.is_empty() {
+                match fs::read(format("{}/{}", folder, image.name).as_str()) {
+                    Ok(b) => image.bytes = b,
+                    Err(_) => eprintln("fbx-convert: {} is not beside the file; left as a file", image.name),
+                }
+            }
+        }
+    }
+    let out = String::from(args.output[0].as_str());
+    let glb = doc.to_glb("ebe fbx-convert");
+    let named_out = out.clone();
+    fs::write(out.as_str(), glb.as_slice()).map_err(|e| format("{}: {}", named_out, e))?;
+    println("{}: {} nodes, {} meshes, {} skins, {} animations, {} bytes", out, doc.nodes.len(), doc.meshes.len(), doc.skins.len(), doc.animations.len(), glb.len());
+    Ok(())
+}
+
+fn main(args: Vec<String>) -> ExitCode {
+    let args: Args = cli::parse_or_exit(args.as_slice());
+    match run(args) {
+        Ok(_) => ExitCode::new(0),
+        Err(e) => {
+            eprintln("fbx-convert: {}", e);
+            ExitCode::new(1)
+        }
+    }
+}

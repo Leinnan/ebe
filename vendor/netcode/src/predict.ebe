@@ -1,0 +1,97 @@
+//! What a client runs ahead of the server for the things it controls: it simulates its own
+//! inputs at once, keeps what it predicted, and when the server's state for a tick
+//! disagrees, starts again from the server's state and replays the inputs since.
+//!
+//! [Predictor] keeps the predictions of one state; `netcode_box3d` does the same for a
+//! whole physics world.
+
+/// A state whose predictions can be checked against the server's.
+pub trait Predicted: Clone {
+    /// How far apart two states are, in whatever unit [Predictor::new]'s threshold is in:
+    /// metres, say.
+    fn error(&self, other: &Self) -> f32;
+}
+
+/// The outcome of checking a prediction with [Predictor::confirm].
+pub enum Confirmed<S> {
+    /// The prediction was close enough: carry on.
+    Matched,
+    /// It was not: set the state to `state`, the server's for `tick`, and simulate the
+    /// ticks after it again with the inputs kept for them, recording each one anew.
+    Rollback(Tick, S),
+    /// Nothing was predicted for that tick: it is too old, or not simulated yet.
+    Unknown,
+}
+
+/// How many ticks of predictions a [Predictor] keeps.
+const PREDICTIONS_KEPT: u32 = 256;
+
+/// The states a client predicted for one thing, by tick.
+pub struct Predictor<S> {
+    threshold: f32,
+    // states after ticks first..first+states.len()
+    first: Tick,
+    states: Vec<S>,
+    rollbacks: u32,
+}
+
+impl<S: Predicted> Predictor<S> {
+    /// A predictor that rolls back when the server's state is more than `threshold` from
+    /// the one predicted.
+    pub fn new(threshold: f32) -> Predictor<S> {
+        Predictor { threshold, first: 0, states: Vec::new(), rollbacks: 0 }
+    }
+
+    /// Record the state after simulating `tick`. Recording a tick again (when replaying)
+    /// forgets the ones after it.
+    pub fn record(&mut self, tick: Tick, state: S) {
+        let end = self.first + self.states.len() as u32;
+        if self.states.is_empty() || tick < self.first || tick > end {
+            self.first = tick;
+            self.states.clear();
+        } else if tick < end {
+            self.states.truncate((tick - self.first) as usize);
+        }
+        self.states.push(state);
+        if self.states.len() as u32 > PREDICTIONS_KEPT {
+            self.states.remove(0);
+            self.first += 1;
+        }
+    }
+
+    /// The state predicted for `tick`.
+    pub fn get(&self, tick: Tick) -> Option<S> {
+        if tick < self.first || tick >= self.first + self.states.len() as u32 {
+            return None;
+        }
+        Some(self.states[(tick - self.first) as usize].clone())
+    }
+
+    /// Check the server's `state` after `tick` against the prediction, and forget the
+    /// predictions before it.
+    pub fn confirm(&mut self, tick: Tick, state: S) -> Confirmed<S> {
+        let predicted = match self.get(tick) {
+            Some(p) => p,
+            None => return Confirmed::Unknown,
+        };
+        let drop = (tick - self.first) as usize;
+        self.states.drain(0..drop);
+        self.first = tick;
+        if predicted.error(&state) <= self.threshold {
+            return Confirmed::Matched;
+        }
+        self.rollbacks += 1;
+        self.states[0] = state.clone();
+        Confirmed::Rollback(tick, state)
+    }
+
+    /// The newest tick predicted.
+    pub fn newest(&self) -> Option<Tick> {
+        if self.states.is_empty() { None } else { Some(self.first + self.states.len() as u32 - 1) }
+    }
+
+    /// How many rollbacks [Predictor::confirm] asked for.
+    pub fn rollbacks(&self) -> u32 {
+        self.rollbacks
+    }
+}

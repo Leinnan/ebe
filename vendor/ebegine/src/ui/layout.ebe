@@ -1,0 +1,169 @@
+// Laying rectangles out: centred, in columns, rows and grids, and against the corners and
+// edges of another. Plain arithmetic, in whatever units the rectangles are in.
+
+use gfx_core::Rect;
+
+/// A `width` by `height` rectangle centred in `outer`.
+pub fn centered(outer: Rect, width: f32, height: f32) -> Rect {
+    Rect::new(outer.x + (outer.width - width) * 0.5, outer.y + (outer.height - height) * 0.5, width, height)
+}
+
+/// Rectangles one under another, `gap` apart, `width` wide, starting at `x`, `y`.
+#[copy]
+pub struct Column {
+    /// The left edge of the rectangles.
+    pub x: f32,
+    /// The top of the next rectangle.
+    pub y: f32,
+    /// The width of the rectangles.
+    pub width: f32,
+    /// The space between one rectangle and the next.
+    pub gap: f32,
+}
+
+impl Column {
+    /// A column whose first rectangle has its top-left corner at `x`, `y`.
+    pub fn new(x: f32, y: f32, width: f32, gap: f32) -> Column {
+        Column { x, y, width, gap }
+    }
+
+    /// A column centred horizontally in `outer`, starting at its `y`.
+    pub fn centered_in(outer: Rect, y: f32, width: f32, gap: f32) -> Column {
+        Column { x: outer.x + (outer.width - width) * 0.5, y, width, gap }
+    }
+
+    /// The next rectangle, `height` tall.
+    pub fn next(&mut self, height: f32) -> Rect {
+        let r = Rect::new(self.x, self.y, self.width, height);
+        self.y += height + self.gap;
+        r
+    }
+
+    /// Leave `height` empty.
+    pub fn skip(&mut self, height: f32) {
+        self.y += height;
+    }
+}
+
+/// Rectangles side by side, `gap` apart, `height` tall, starting at `x`, `y`.
+#[copy]
+pub struct Row {
+    /// The left edge of the next rectangle.
+    pub x: f32,
+    /// The top of the rectangles.
+    pub y: f32,
+    /// The height of the rectangles.
+    pub height: f32,
+    /// The space between one rectangle and the next.
+    pub gap: f32,
+}
+
+impl Row {
+    /// A row whose first rectangle has its top-left corner at `x`, `y`.
+    pub fn new(x: f32, y: f32, height: f32, gap: f32) -> Row {
+        Row { x, y, height, gap }
+    }
+
+    /// A row of rectangles as wide as `widths` and `gap` apart, centred horizontally in
+    /// `outer` at its `y`.
+    pub fn centered_in(outer: Rect, y: f32, height: f32, gap: f32, widths: [f32]) -> Row {
+        let mut total = 0.0;
+        for w in widths.iter() {
+            total += *w;
+        }
+        total += gap * (widths.len().max(1) - 1) as f32;
+        Row { x: outer.x + (outer.width - total) * 0.5, y, height, gap }
+    }
+
+    /// The next rectangle, `width` wide.
+    pub fn next(&mut self, width: f32) -> Rect {
+        let r = Rect::new(self.x, self.y, width, self.height);
+        self.x += width + self.gap;
+        r
+    }
+
+    /// Leave `width` empty.
+    pub fn skip(&mut self, width: f32) {
+        self.x += width;
+    }
+}
+
+/// Cells of a grid, numbered along the rows as [Focus::update_grid] moves through them.
+#[copy]
+pub struct Grid {
+    /// The top-left corner of the first cell.
+    pub x: f32,
+    /// The top of the first row.
+    pub y: f32,
+    /// A cell's width.
+    pub cell_width: f32,
+    /// A cell's height.
+    pub cell_height: f32,
+    /// Cells in a row.
+    pub columns: i32,
+    /// The space between cells.
+    pub gap: f32,
+}
+
+impl Grid {
+    /// `columns` cells to a row filling `outer`'s width, each `cell_height` tall.
+    pub fn filling(outer: Rect, columns: i32, cell_height: f32, gap: f32) -> Grid {
+        let columns = columns.max(1);
+        let cell_width = (outer.width - gap * (columns - 1) as f32) / columns as f32;
+        Grid { x: outer.x, y: outer.y, cell_width, cell_height, columns, gap }
+    }
+
+    /// Cell `index`.
+    pub fn cell(&self, index: i32) -> Rect {
+        let (col, row) = (index % self.columns, index / self.columns);
+        Rect::new(self.x + col as f32 * (self.cell_width + self.gap), self.y + row as f32 * (self.cell_height + self.gap), self.cell_width, self.cell_height)
+    }
+}
+
+/// Where in a rectangle something is put: a corner, the middle of an edge, or the centre.
+#[copy]
+#[reflect]
+pub enum Corner {
+    /// The top-left corner.
+    TopLeft,
+    /// The middle of the top edge.
+    Top,
+    /// The top-right corner.
+    TopRight,
+    /// The middle of the left edge.
+    Left,
+    /// The centre.
+    Center,
+    /// The middle of the right edge.
+    Right,
+    /// The bottom-left corner.
+    BottomLeft,
+    /// The middle of the bottom edge.
+    Bottom,
+    /// The bottom-right corner.
+    BottomRight,
+}
+
+/// A `width` by `height` rectangle at `corner` in `outer`, kept `margin` from the edges it
+/// is against: a HUD's corners and edges.
+pub fn anchored(outer: Rect, corner: Corner, width: f32, height: f32, margin: f32) -> Rect {
+    let (fx, fy) = match corner {
+        Corner::TopLeft => (0.0, 0.0),
+        Corner::Top => (0.5, 0.0),
+        Corner::TopRight => (1.0, 0.0),
+        Corner::Left => (0.0, 0.5),
+        Corner::Center => (0.5, 0.5),
+        Corner::Right => (1.0, 0.5),
+        Corner::BottomLeft => (0.0, 1.0),
+        Corner::Bottom => (0.5, 1.0),
+        Corner::BottomRight => (1.0, 1.0),
+    };
+    let x = outer.x + margin + (outer.width - width - 2.0 * margin) * fx;
+    let y = outer.y + margin + (outer.height - height - 2.0 * margin) * fy;
+    Rect::new(x, y, width, height)
+}
+
+/// `rect` made `by` smaller on every side.
+pub fn inset(rect: Rect, by: f32) -> Rect {
+    Rect::new(rect.x + by, rect.y + by, (rect.width - 2.0 * by).max(0.0), (rect.height - 2.0 * by).max(0.0))
+}

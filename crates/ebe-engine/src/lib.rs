@@ -6,13 +6,21 @@
 //! then in the redb cache, so unchanged inputs are never recomputed, across requests and
 //! across daemon restarts.
 
-pub use ebe_bundle::{app, bundle, metadata};
+pub use ebe_bundle::{app, bundle, metadata, project, signing};
 mod build;
+pub mod coverage;
 pub mod deps;
 mod doc;
 pub mod ice;
 mod include;
+pub mod inspect;
+mod inspect_calls;
+pub mod inspect_diff;
 mod par;
+pub mod profile;
+pub mod progress;
+pub mod trace;
+pub mod vendor;
 pub use ebe_test_runner as runner;
 mod workspace;
 
@@ -33,16 +41,22 @@ use ebe_sema::{IdeRef, build_package, package_deps};
 use ebe_syntax::Parse;
 use serde::{Deserialize, Serialize};
 
-pub use build::{Bins, BuildResult, HotPatch, build_dir, core_test_build_dir, test_build_dir};
+pub use build::{Bins, BuildResult, HotPatch, build_dir, core_doctest_build_dir, core_doctest_sources, core_test_build_dir, test_build_dir};
 pub use runner::TestInfo;
 pub use ebe_doc_model::{
     DocFile, DocImpl, DocItem, DocKind, DocLibrary, DocLink, DocMember, DocPackage, DocPiece, DocScope, DocSource, Docs,
     prim_page,
 };
-pub use ebe_codegen::{Backend, BuildOptions, BuildProfile};
+pub use ebe_codegen::{Backend, BuildOptions, BuildProfile, Instrument, Lto, ProfileName, TargetCpu, cc, emscripten_tool, toolchain};
+pub use ebe_native::rust_target;
+pub use ebe_sema::target;
 pub use ebe_sema::ty::{Code, DiagData, Severity, Span};
 pub use build::TestLens;
-pub use workspace::{Bin, Binary, Dependency, Manifest, Native, Source, TestScope, Workspace, find_root, read_manifest};
+pub use progress::{Progress, Snapshot};
+pub use workspace::{
+    Bin, Binary, Dependency, FeatureSelection, Manifest, Native, Source, TestScope, Workspace, feature_directory,
+    find_root, materialise_core, parse_manifest, read_manifest, select_features, selected_features,
+};
 
 /// Which file contents a request sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +85,9 @@ pub struct Counters {
     pub plans: u32,
     /// Native libraries compiled from C sources.
     pub native: u32,
+    /// The C sources compiled for them.
+    #[serde(default)]
+    pub c_files: u32,
     /// Results loaded from the persistent cache.
     pub disk_hits: u32,
 }
@@ -81,6 +98,8 @@ pub struct Counters {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Timings {
+    /// Waiting for a build that was running already. No stage of that build is counted.
+    pub queued: u64,
     /// Looking for changed files and manifests.
     pub scan: u64,
     pub parse: u64,
@@ -107,8 +126,9 @@ pub struct Timings {
 
 impl Timings {
     /// The stages in the order they run, with their names.
-    pub fn stages(&self) -> [(&'static str, u64); 12] {
+    pub fn stages(&self) -> [(&'static str, u64); 13] {
         [
+            ("queued", self.queued),
             ("scan", self.scan),
             ("parse", self.parse),
             ("items", self.items),
@@ -190,6 +210,10 @@ pub struct Checked {
     pub(crate) includes: Vec<include::Included>,
     #[serde(skip)]
     mir_fingerprints: OnceLock<Vec<Hash>>,
+    /// The bodies' code without where it is in the file, which a hot build compares its
+    /// patches by; worked out once, when a hot build first asks.
+    #[serde(skip)]
+    code_hashes: OnceLock<Vec<Hash>>,
 }
 
 /// On-demand IDE tables for one file (references and expression types for hover, goto,
@@ -198,6 +222,7 @@ pub struct Checked {
 pub struct IdeInfo {
     pub refs: Vec<IdeRef>,
     pub types: Vec<(Span, ebe_sema::Ty)>,
+    pub local_types: Vec<(Span, ebe_sema::Ty)>,
 }
 
 struct Tracked<T> {
@@ -220,6 +245,11 @@ impl Checked {
     /// A fingerprint of the MIR of the function at `index` of `mir`.
     pub(crate) fn mir_fingerprint(&self, index: usize) -> Hash {
         self.mir_fingerprints.get_or_init(|| self.mir.iter().map(build::serialized_hash).collect())[index]
+    }
+
+    /// [build::code_hash] of the body at `index`.
+    pub(crate) fn code_hash(&self, index: usize) -> Hash {
+        self.code_hashes.get_or_init(|| self.mir.iter().map(build::code_hash).collect())[index]
     }
 
     pub(crate) fn has_mir_fingerprints(&self) -> bool {
@@ -332,11 +362,11 @@ fn parse_source(key: &str, text: &str) -> ParseResult {
     }
 }
 
-fn lower_items_with_bytes(parsed: &ParseResult) -> (ItemsResult, Vec<u8>) {
+fn lower_items_with_bytes(parsed: &ParseResult, features: &ebe_sema::cfg::Features) -> (ItemsResult, Vec<u8>) {
     if parsed.failed {
         ice::taint();
     }
-    let tree = ebe_sema::item_tree::lower(&parsed.parse.tree());
+    let tree = ebe_sema::item_tree::lower(&parsed.parse.tree(), features);
     let bytes = postcard::to_stdvec(&tree).unwrap_or_default();
     let hash = ebe_cache::hash(&bytes);
     (ItemsResult { tree, hash }, bytes)
@@ -370,6 +400,7 @@ fn check_one(file: CheckFile, parsed: &ParseResult, env: &Env) -> (Checked, Dura
             mir: Vec::new(),
             includes: Vec::new(),
             mir_fingerprints: OnceLock::new(),
+            code_hashes: OnceLock::new(),
         };
         (checked, Duration::ZERO)
     })
@@ -433,6 +464,7 @@ fn check_one_unguarded(file: CheckFile, parsed: &ParseResult, env: &Env) -> (Che
     (Checked {
         diagnostics, mir: bodies, includes: included.into_inner(),
         mir_fingerprints: OnceLock::new(),
+        code_hashes: OnceLock::new(),
     }, lowering)
 }
 
@@ -503,7 +535,7 @@ fn make<T>(
     cache: &Cache,
     persist: bool,
     (stage, key, fp): (Stage, &str, Hash),
-    decode: impl FnOnce(&[u8]) -> Option<T>,
+    decode: impl Fn(&[u8]) -> Option<T>,
     encode: impl FnOnce(&T) -> Vec<u8>,
     compute: impl FnOnce() -> Option<T>,
     spent: &mut Spent,
@@ -547,6 +579,7 @@ pub(crate) struct State {
     /// The immutable `core/` directory has been scanned into `files` already.
     pub(crate) core_scanned: bool,
     disk_revision: u64,
+    inspect_graphs: Vec<inspect::CachedGraph>,
     disk_packages: Option<Arc<Packages>>,
     /// Each file's `ItemTree` hash when `disk_packages` was built, so pure body edits that
     /// leave item trees unchanged reuse `disk_packages` and `Env.revision` in O(1).
@@ -573,9 +606,10 @@ pub(crate) struct State {
     pub(crate) object_files: HashMap<PathBuf, FileStamp>,
     /// Link keys whose persisted `object_files` stamps were loaded from `redb` already.
     pub(crate) loaded_object_dirs: std::collections::HashSet<PathBuf>,
-    /// The build memos this daemon wrote, by key: the disk revision and the programs' stamps
-    /// they were written for.
-    pub(crate) memos: HashMap<String, (u64, Vec<Option<FileStamp>>)>,
+    /// The build memos this daemon wrote, by key, with the disk revision and the programs'
+    /// stamps they were written for.
+    #[allow(clippy::type_complexity)]
+    pub(crate) memos: HashMap<String, ((u64, Vec<Option<FileStamp>>), Arc<build::BuildMemo>)>,
     /// What the last link plan's `mono::collect` worked out, for the next one.
     pub(crate) mono_cache: ebe_mir::mono::MonoCache,
     /// Links of programs whose own code calls frameworks that a C package's dev shared
@@ -591,14 +625,9 @@ pub(crate) struct State {
     pub timings: Timings,
     /// Time already attributed to stages inside the one being timed; see `Session::timed`.
     nested: Duration,
-    next_file_id: u32,
 }
 
 impl State {
-    pub(crate) fn mem_is_empty(&self) -> bool {
-        self.mem.iter().all(HashMap::is_empty)
-    }
-
     pub(crate) fn mem_stage(&self, stage: Stage) -> &HashMap<String, Vec<(Hash, MemValue)>> {
         &self.mem[stage.index()]
     }
@@ -613,6 +642,7 @@ impl State {
         self.object_files.clear();
         self.loaded_object_dirs.clear();
         self.mono_cache = Default::default();
+        self.memos.clear();
         self.pending.clear();
         self.links.clear();
         self.hot_bases.clear();
@@ -738,16 +768,21 @@ pub struct Engine {
     /// What belongs to this compiler build in the workspace: its cache, its copy of the
     /// core library, its object files. See `state_dir`.
     own: PathBuf,
+    build_context: Option<String>,
     /// Replaced as a whole when a manifest changes. Lock order: `state` before `workspace`.
     workspace: RwLock<Arc<Workspace>>,
     cache: Arc<Cache>,
     writer: Writer,
     state: Mutex<State>,
     build_lock: Mutex<()>,
+    /// The progress of the build that holds `build_lock`, for the requests waiting for it.
+    active: progress::Active,
     /// Whose tests are read and built.
     scope: TestScope,
     /// The files included with `include_str` and `include_bytes` so far.
     includes: include::Includes,
+    /// Functions a traced build leaves out (`--trace-exclude`): `package::function` globs.
+    trace_exclude: Mutex<Vec<String>>,
 }
 
 /// Identifies the running compiler build: the package version plus a stamp of the
@@ -764,13 +799,13 @@ pub struct Engine {
 pub fn build_id(root: &Path) -> String {
     static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let stamp = STAMP.get_or_init(|| executable_stamp(root, true).unwrap_or_else(|| "unknown".to_string()));
-    format!("{}-{stamp}{}", env!("CARGO_PKG_VERSION"), build_id_salt())
+    format!("{}-{stamp}{}{}", env!("CARGO_PKG_VERSION"), build_id_salt(), vendor::build_id_salt())
 }
 
 /// Compute the handshake version without creating workspace files.
 pub fn client_build_id(root: &Path) -> String {
     let stamp = executable_stamp(root, false).unwrap_or_else(|| "unknown".to_string());
-    format!("{}-{stamp}{}", env!("CARGO_PKG_VERSION"), build_id_salt())
+    format!("{}-{stamp}{}{}", env!("CARGO_PKG_VERSION"), build_id_salt(), vendor::build_id_salt())
 }
 
 /// For tests, which need two compiler builds and have one: `EBE_BUILD_ID_SALT` makes this
@@ -836,6 +871,16 @@ pub fn state_dir(root: &Path, build_id: &str) -> PathBuf {
 }
 
 impl Engine {
+    /// Leave the functions `patterns` match out of the next traced builds: globs over
+    /// `package::function` (`function` for the root package), where `*` matches anything.
+    pub fn set_trace_exclude(&self, patterns: Vec<String>) {
+        *self.trace_exclude.lock().unwrap_or_else(|e| e.into_inner()) = patterns;
+    }
+
+    pub(crate) fn trace_exclude(&self) -> Vec<String> {
+        self.trace_exclude.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn open(root: &Path) -> Result<Engine, String> {
         Engine::open_with(root, &build_id(root))
     }
@@ -848,32 +893,71 @@ impl Engine {
     /// the core library, which the project's engine leaves out, and builds them. It keeps a
     /// cache of its own, as it sees other files.
     pub fn open_scoped(root: &Path, build_id: &str, scope: TestScope) -> Result<Engine, String> {
+        Self::open_instance_scoped(root, build_id, build_id, scope, None)
+    }
+
+    /// Open a project engine with private state for this daemon instance.
+    pub fn open_instance(root: &Path, build_id: &str, instance: &str, build_context: Option<String>) -> Result<Engine, String> {
+        Self::open_instance_scoped(root, build_id, instance, TestScope::Project, build_context)
+    }
+
+    fn open_instance_scoped(
+        root: &Path, build_id: &str, instance: &str, scope: TestScope, build_context: Option<String>,
+    ) -> Result<Engine, String> {
         ice::install_hook();
         let root = dunce::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        let state = state_dir(&root, build_id);
-        let workspace = Workspace::load(&root)?.with_core(state.join("core"));
-        workspace::materialise_core(&workspace.core)?;
+        let state = state_dir(&root, instance);
+        let workspace = if scope == TestScope::CoreDoc {
+            // the copy with the examples' test files, which `ebe test --doc --core` wrote
+            Workspace::load(&root)?.with_core(build::core_doctest_sources(&root))
+        } else {
+            // In the machine-wide cache when it is on: the core library's files are then in
+            // the same place for every project, which is what their debug information names,
+            // so that projects share their objects.
+            let shared = ebe_cache::shared::global();
+            let core = match shared {
+                Some(store) => store.dir().join(store.compiler(build_id, "core")),
+                None => state.join("core"),
+            };
+            let workspace = Workspace::load(&root)?.with_core(core);
+            // one process writes it out at a time
+            let _lock = shared.and_then(|store| store.lock(&store.compiler(build_id, "core-lock"), &[0; 32]));
+            workspace::materialise_core(&workspace.core)?;
+            workspace
+        };
         // a build for another target keeps a cache of its own: what `#[cfg]` keeps and how big
         // a `usize` is differ
-        let own_dir = if scope == TestScope::Core {
-            state.join("core-test")
-        } else if ebe_sema::target::current().is_wasm() {
-            state.join("web")
-        } else {
-            state.clone()
+        let other = build::other_target_dir();
+        let own_dir = match (scope.is_core(), other) {
+            (true, _) if scope == TestScope::CoreDoc => state.join("core-doctest"),
+            (true, None) => state.join("core-test"),
+            // the browser's tests of `core` have shared the host's directory so far
+            (true, Some(_)) if ebe_sema::target::current().is_wasm() => state.join("core-test"),
+            (true, Some(other)) => state.join(other).join("core-test"),
+            (false, Some(other)) => state.join(other),
+            (false, None) => state.clone(),
         };
+        // so does a build with other features than the defaults, which the daemon builds with
+        let own_dir = feature_directory(own_dir);
         std::fs::create_dir_all(&own_dir).map_err(|e| format!("{}: {e}", own_dir.display()))?;
         let cache_path = own_dir.join("cache.redb");
-        let cache = Arc::new(Cache::open(&cache_path, build_id)?);
-        let next_file_id = cache.next_file_id();
+        // The project keeps a cache for each target and choice of features in a directory of
+        // its own, but the machine-wide cache behind it is one store: what was checked with
+        // one target's `#[cfg]` must not be found by a build for another, whose items differ.
+        let variant = own_dir.strip_prefix(&state).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let cache_id = if variant.is_empty() { build_id.to_string() } else { format!("{build_id}/{variant}") };
+        let cache = Arc::new(Cache::open(&cache_path, &cache_id)?);
         let engine = Engine {
             root,
             own: state,
+            build_context,
             workspace: RwLock::new(Arc::new(workspace)),
             writer: Writer::start(cache.clone()),
             cache,
             build_lock: Mutex::new(()),
+            active: progress::Active::default(),
             includes: include::Includes::default(),
+            trace_exclude: Mutex::new(Vec::new()),
             scope,
             state: Mutex::new(State {
                 files: BTreeMap::new(),
@@ -881,6 +965,7 @@ impl Engine {
                 files_scanned: false,
                 core_scanned: false,
                 disk_revision: 0,
+                inspect_graphs: Vec::new(),
                 disk_packages: None,
                 disk_packages_items: HashMap::new(),
                 disk_packages_dirty: BTreeSet::new(),
@@ -904,7 +989,6 @@ impl Engine {
                 counters: Counters::default(),
                 timings: Timings::default(),
                 nested: Duration::ZERO,
-                next_file_id,
             }),
         };
         engine.sync_disk();
@@ -1091,7 +1175,7 @@ impl Engine {
     ) -> Session<'a> {
         let ws = self.workspace();
         let mut session = Session {
-            engine: self, st, ws, view, buffers, persist: true, packages: None, speculative: None,
+            engine: self, st, ws, view, buffers, persist: true, packages: None, speculative: None, progress: None,
         };
         // Results are persisted only when they describe what is on disk.
         session.persist = match buffers {
@@ -1107,18 +1191,26 @@ impl Engine {
 
     /// Diagnostics for every file in the workspace, and for the manifests.
     pub fn diagnostics(&self, view: View) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
+        self.diagnostics_reporting(view, &Progress::new())
+    }
+
+    /// `diagnostics`, saying in `progress` how far the checking is.
+    pub fn diagnostics_reporting(&self, view: View, progress: &Progress) -> BTreeMap<PathBuf, Vec<FileDiagnostic>> {
         let mut s = self.session(view);
+        s.progress = Some(progress.clone());
+        progress.begin(progress::Stage::Check, 0);
         let out = s.diagnostics();
         s.flush();
         out
     }
 
-    /// Absolute paths of the workspace's own source files (not the core library).
+    /// Absolute paths of the workspace's own source files, `src/` and its examples (not the
+    /// core library's, nor its dependencies').
     pub fn source_files(&self) -> Vec<PathBuf> {
         let st = self.lock();
         st.files
             .iter()
-            .filter(|(logical, _)| logical.starts_with("src/"))
+            .filter(|(logical, _)| logical.starts_with("src/") || logical.starts_with("examples/"))
             .map(|(_, f)| f.abs.clone())
             .collect()
     }
@@ -1145,6 +1237,8 @@ pub struct Session<'e> {
     persist: bool,
     packages: Option<Arc<Packages>>,
     speculative: Option<BTreeMap<String, Arc<str>>>,
+    /// Where a build says how far it is. An editor's session has none.
+    pub(crate) progress: Option<Progress>,
 }
 
 pub fn package_of(logical: &str) -> String {
@@ -1155,6 +1249,13 @@ pub fn package_of(logical: &str) -> String {
     if dir == "src" {
         return String::new();
     }
+    // an example of a single file is a package of its own: `examples/blink.ebe` is
+    // `examples/blink`
+    if dir == ebe_sema::scope::EXAMPLES {
+        let stem = logical[dir.len() + 1..].strip_suffix(".ebe").unwrap_or(&logical[dir.len() + 1..]);
+        let stem = stem.strip_suffix("_test").unwrap_or(stem);
+        return format!("{dir}/{stem}");
+    }
     dir.strip_prefix("src/").unwrap_or(dir).to_string()
 }
 
@@ -1162,7 +1263,16 @@ fn always_active_package(pkg: &str) -> bool {
     !ebe_sema::scope::is_core_package(pkg)
         || matches!(pkg, ebe_sema::scope::CORE | ebe_sema::scope::REFLECT)
         // The Windows runtime in `core` calls through to `core/os`.
-        || (cfg!(windows) && ebe_sema::target::current().is_host() && pkg == "core/os")
+        || (ebe_sema::target::current().is_windows() && pkg == "core/os")
+}
+
+/// Whose features a file sees: `""` for a file of the project, else the first segment of
+/// its logical path (a dependency's name, or `core`).
+fn file_owner(logical: &str) -> &str {
+    match logical.split('/').next().unwrap_or(logical) {
+        "src" => "",
+        first => first,
+    }
 }
 
 /// The dependency that owns a package, or `None` for the project's own packages.
@@ -1233,6 +1343,19 @@ impl Session<'_> {
 
     pub fn logical(&self, abs: &Path) -> Option<String> {
         self.ws.logical(&self.engine.root, abs)
+    }
+
+    /// Whether a package is in a project's import roots for this source file.
+    pub fn project_can_import(&self, logical: &str, scope: &ebe_sema::scope::PackageScope) -> bool {
+        if !logical.starts_with("src/") || scope.path.is_empty() {
+            return false;
+        }
+        if scope.owner.is_empty() {
+            return !self.ws.manifest.bin.values().any(|bin| bin.package_path() == scope.path);
+        }
+        scope.owner == ebe_sema::scope::CORE
+            || self.ws.direct_deps(None).contains(&scope.owner)
+            || (logical.ends_with("_test.ebe") && self.ws.dev_roots().contains(&scope.owner))
     }
 
     fn matches_disk(&self, logical: &str, text: &str) -> bool {
@@ -1322,7 +1445,7 @@ impl Session<'_> {
         stage: Stage,
         key: &str,
         fp: Hash,
-        decode: impl FnOnce(&[u8]) -> Option<T>,
+        decode: impl Fn(&[u8]) -> Option<T>,
         encode: impl FnOnce(&T) -> Vec<u8>,
         compute: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<Arc<T>, String> {
@@ -1466,6 +1589,7 @@ impl Session<'_> {
             return;
         }
         self.st.required_core.insert(pkg.to_string());
+        self.st.inspect_graphs.clear();
         self.packages = None;
         self.st.disk_packages_stale = true;
     }
@@ -1476,6 +1600,7 @@ impl Session<'_> {
             return;
         }
         self.st.all_core_required = true;
+        self.st.inspect_graphs.clear();
         self.packages = None;
         self.st.disk_packages_stale = true;
     }
@@ -1487,7 +1612,7 @@ impl Session<'_> {
     /// this the stage functions below find every result in memory. With fewer than two files
     /// to do, they do the work themselves.
     pub(crate) fn warm(&mut self) {
-        let load_all_core = self.engine.scope == TestScope::Core || self.st.all_core_required;
+        let load_all_core = self.engine.scope.is_core() || self.st.all_core_required;
         let initial_paths: Vec<String> = if load_all_core {
             self.paths()
         } else {
@@ -1516,12 +1641,15 @@ impl Session<'_> {
             abs: PathBuf,
             syntax: Option<Arc<ParseResult>>,
             items: bool,
+            items_fp: Hash,
+            features: ebe_sema::cfg::Features,
         }
         let mut jobs: Vec<Job> = Vec::new();
         for path in paths {
             let Some(hash) = self.content_hash(path) else { continue };
+            let (items_fp, features) = self.items_inputs(path, hash);
             let syntax = self.remembered::<ParseResult>(Stage::Syntax, path, hash);
-            let items = self.remembered::<ItemsResult>(Stage::Items, path, hash).is_some();
+            let items = self.remembered::<ItemsResult>(Stage::Items, path, items_fp).is_some();
             if syntax.is_some() && items {
                 continue;
             }
@@ -1532,13 +1660,17 @@ impl Session<'_> {
                 |t| t.len() as u64,
             );
             let text = overlay.or_else(|| entry.text.clone());
-            jobs.push(Job { key: path.clone(), hash, size, text, abs: entry.abs.clone(), syntax, items });
+            jobs.push(Job { key: path.clone(), hash, size, text, abs: entry.abs.clone(), syntax, items, items_fp, features });
         }
         if jobs.len() < 2 {
             return;
         }
         jobs.sort_by_key(|job| std::cmp::Reverse(job.size));
         let (cache, persist) = (&self.engine.cache, self.persist);
+        let progress = self.progress.as_ref();
+        if let Some(progress) = progress {
+            progress.begin(progress::Stage::Parse, jobs.len());
+        }
         let start = Instant::now();
         let made = par::map_with(
             &jobs,
@@ -1583,15 +1715,15 @@ impl Session<'_> {
                 } else {
                     let read_start = Instant::now();
                     let stored = match items_reader.as_ref() {
-                        Some(reader) => reader.get_if(&job.key, job.hash, decode_items),
-                        None => cache.get_if(Stage::Items, &job.key, job.hash, decode_items),
+                        Some(reader) => reader.get_if(&job.key, job.items_fp, decode_items),
+                        None => cache.get_if(Stage::Items, &job.key, job.items_fp, decode_items),
                     };
                     lowering.read += read_start.elapsed();
                     if let Some(value) = stored {
                         Some(Made { value: Arc::new(value), from_disk: true, payload: None })
                     } else if let Some(parsed) = syntax.as_deref() {
                         let comp_start = Instant::now();
-                        let ((value, bytes), tainted) = ice::tainted(|| lower_items_with_bytes(parsed));
+                        let ((value, bytes), tainted) = ice::tainted(|| lower_items_with_bytes(parsed, &job.features));
                         lowering.compute += comp_start.elapsed();
                         let payload = (persist && !tainted).then_some(bytes);
                         Some(Made { value: Arc::new(value), from_disk: false, payload })
@@ -1599,6 +1731,9 @@ impl Session<'_> {
                         None
                     }
                 };
+                if let Some(progress) = progress {
+                    progress.tick();
+                }
                 (made_syntax, made_items, parsing, lowering)
             },
         );
@@ -1609,7 +1744,7 @@ impl Session<'_> {
                 self.adopt(Stage::Syntax, &job.key, job.hash, made);
             }
             if let Some(made) = items {
-                self.adopt(Stage::Items, &job.key, job.hash, made);
+                self.adopt(Stage::Items, &job.key, job.items_fp, made);
             }
             spent[0] += parsing.read + lowering.read;
             spent[1] += parsing.compute;
@@ -1686,13 +1821,21 @@ impl Session<'_> {
         jobs.sort_by_key(|job| std::cmp::Reverse(u32::from(job.syntax.parse.green.text_len())));
         let (cache, persist, env) = (&self.engine.cache, self.persist, &packages.env);
         let includes = &self.engine.includes;
+        let progress = self.progress.as_ref();
+        if let Some(progress) = progress {
+            progress.begin(progress::Stage::Check, jobs.len());
+        }
         let start = Instant::now();
         let made = par::map_with(
             &jobs,
             || cache.read_session().and_then(|s| s.stage(Stage::Checked)),
             |reader, job| {
                 let file = CheckFile { key: &job.key, id: job.id, abs: &job.abs, includes };
-                make_checked(reader.as_ref(), cache, persist, (file, job.fp), &job.syntax, env)
+                let made = make_checked(reader.as_ref(), cache, persist, (file, job.fp), &job.syntax, env);
+                if let Some(progress) = progress {
+                    progress.tick();
+                }
+                made
             },
         );
         let wall = start.elapsed();
@@ -1722,9 +1865,23 @@ impl Session<'_> {
         );
     }
 
+    /// The fingerprint of a file's item tree, and the features it is lowered with: those of
+    /// the package that owns the file, which only count when its manifest declares any.
+    fn items_inputs(&self, logical: &str, content: Hash) -> (Hash, ebe_sema::cfg::Features) {
+        let ws = self.engine.workspace();
+        let features = ws.features_of(file_owner(logical));
+        if features.declared.is_empty() {
+            return (content, features.clone());
+        }
+        let mut fp = Fingerprint::new("items with features v1");
+        fp.hash(&content).bytes(&postcard::to_stdvec(features).unwrap_or_default());
+        (fp.finish(), features.clone())
+    }
+
     /// The source inputs to checking. Environment reads are validated separately.
     fn checked_inputs(&mut self, logical: &str) -> Option<(FileId, Hash, Hash)> {
         let content = self.content_hash(logical)?;
+        let (content, _) = self.items_inputs(logical, content);
         let id = self.file_id(logical)?;
         let mut fp = Fingerprint::new("checked dependencies v1");
         fp.hash(&content).bytes(&id.0.to_le_bytes());
@@ -1759,7 +1916,8 @@ impl Session<'_> {
     }
 
     pub fn items(&mut self, logical: &str) -> Option<Arc<ItemsResult>> {
-        let hash = self.content_hash(logical)?;
+        let content = self.content_hash(logical)?;
+        let (hash, features) = self.items_inputs(logical, content);
         if let Some(value) = self.remembered::<ItemsResult>(Stage::Items, logical, hash) {
             return Some(value);
         }
@@ -1775,7 +1933,7 @@ impl Session<'_> {
             None => {
                 let parsed = self.parse(logical)?;
                 let ((v, bytes), tainted) = ice::tainted(|| {
-                    self.timed(|t| &mut t.items, |_| lower_items_with_bytes(&parsed))
+                    self.timed(|t| &mut t.items, |_| lower_items_with_bytes(&parsed, &features))
                 });
                 self.count(Stage::Items);
                 if self.persist && !tainted {
@@ -1836,10 +1994,18 @@ impl Session<'_> {
             .map(|(pkg, _)| pkg.split('/').next().unwrap_or(pkg).to_string())
             .collect();
         let ws = self.ws.clone();
+        // the name the project's own sources may give themselves (`use imgui::sys;` inside
+        // imgui), unless a package of the workspace, a dependency say, has it
+        let self_name_owned = Some(ws.manifest.package.name.clone()).filter(|n| !n.is_empty() && !names.contains(n.as_str()));
+        let self_name = self_name_owned.as_deref();
+        let dev_roots = ws.dev_roots();
         let visibility = |pkg: &str, files: &[String]| -> (String, BTreeSet<String>) {
             let from_src = files.iter().any(|f| f.starts_with("src/"));
             let owner = package_owner(pkg, &ws, from_src);
+            // an example sees the package as its users do: by its name, not its packages'
+            let example = ebe_sema::scope::example_root(pkg).is_some() && !from_src;
             let mut roots: BTreeSet<String> = match owner {
+                None if example => dev_roots.clone(),
                 None => own_roots.clone(),
                 Some(name) => BTreeSet::from([name.to_string()]),
             };
@@ -1853,7 +2019,7 @@ impl Session<'_> {
         let mut deps: HashMap<String, BTreeSet<String>> = HashMap::new();
         // what the files other than tests import, to tell a cycle that only a test makes
         let mut program_deps: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let load_all_core = self.engine.scope == TestScope::Core || self.st.all_core_required;
+        let load_all_core = self.engine.scope.is_core() || self.st.all_core_required;
         let mut active_pkgs: BTreeSet<String> = BTreeSet::new();
         let mut core_queue: Vec<String> = Vec::new();
         let load_pkg = |this: &mut Self,
@@ -1888,9 +2054,14 @@ impl Session<'_> {
                     }
                 }
             }
-            let pkg_deps = package_deps(pkg, &pkg_trees, &names);
+            // the project's own sources may put its name before their paths, and so may its
+            // examples and the dependencies that depend on it back
+            let names_it = files.iter().any(|f| f.starts_with("src/") || f.starts_with("examples/"))
+                || ws.names_project.contains(pkg.split('/').next().unwrap_or(pkg));
+            let own = names_it.then_some(self_name).flatten();
+            let pkg_deps = package_deps(pkg, &pkg_trees, &names, own);
             deps.insert(pkg.to_string(), pkg_deps.clone());
-            program_deps.insert(pkg.to_string(), package_deps(pkg, &program_trees, &names));
+            program_deps.insert(pkg.to_string(), package_deps(pkg, &program_trees, &names, own));
             (pkg_deps, has_tests)
         };
         if load_all_core {
@@ -1986,6 +2157,7 @@ impl Session<'_> {
         }
 
         let mut env = Env::new(names.clone());
+        env.set_self_name(self_name_owned.clone());
         // Code sees the impls of its own project or dependency, of what that depends on,
         // and of `core`.
         let mut owners: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -1993,7 +2165,13 @@ impl Session<'_> {
             let mut seen: BTreeSet<String> = BTreeSet::new();
             let mut todo = vec![owner.unwrap_or_default().to_string()];
             while let Some(name) = todo.pop() {
-                let deps = ws.direct_deps((!name.is_empty()).then_some(name.as_str()));
+                let mut deps = ws.direct_deps((!name.is_empty()).then_some(name.as_str()));
+                if name.is_empty() {
+                    // the project's examples and tests use its dev-dependencies
+                    deps.extend(ws.dev_roots());
+                } else if ws.names_project.contains(&name) {
+                    deps.insert(String::new());
+                }
                 if seen.insert(name) {
                     todo.extend(deps);
                 }
@@ -2047,6 +2225,9 @@ impl Session<'_> {
             visible_roots: BTreeSet<String>,
             test_files: BTreeSet<FileId>,
             binaries: BTreeMap<String, String>,
+            features: ebe_sema::cfg::Features,
+            dev_roots: BTreeSet<String>,
+            names_project: bool,
         }
         for level in levels {
             let mut jobs: Vec<Job> = Vec::new();
@@ -2067,10 +2248,16 @@ impl Session<'_> {
                 // are validated via recorded `Dependencies`.
                 let mut fp = Fingerprint::new("package dependencies v2");
                 fp.str(pkg).str(&owner).hash(&cycles_hash);
+                let features = ws.features_of(&owner).clone();
+                fp.bytes(&postcard::to_stdvec(&features).unwrap_or_default());
                 for (package, name) in &binaries {
                     fp.str(package).str(name);
                 }
                 fp.str(&visible_roots.iter().cloned().collect::<Vec<_>>().join(","));
+                // the project's packages may name its dev-dependencies in their test files
+                let pkg_dev_roots = if owner.is_empty() { dev_roots.clone() } else { BTreeSet::new() };
+                let names_project = !owner.is_empty() && ws.names_project.contains(&owner);
+                fp.str(&pkg_dev_roots.iter().cloned().collect::<Vec<_>>().join(",")).bytes(&[u8::from(names_project)]);
                 let mut inputs: Vec<(FileId, Arc<ItemsResult>)> = Vec::new();
                 let mut test_files: BTreeSet<FileId> = BTreeSet::new();
                 for f in files {
@@ -2084,7 +2271,16 @@ impl Session<'_> {
                 jobs.push(Job {
                     pkg: pkg.clone(),
                     fp: fp.finish(),
-                    input: Some(PackageInputOwned { files: inputs, owner, visible_roots, test_files, binaries }),
+                    input: Some(PackageInputOwned {
+                        files: inputs,
+                        owner,
+                        visible_roots,
+                        test_files,
+                        binaries,
+                        features,
+                        dev_roots: pkg_dev_roots,
+                        names_project,
+                    }),
                 });
             }
             // what memory or the cache has already
@@ -2144,6 +2340,9 @@ impl Session<'_> {
                         visible_roots: Some(owned.visible_roots.clone()),
                         test_files: owned.test_files.clone(),
                         binaries: owned.binaries.clone(),
+                        features: owned.features.clone(),
+                        dev_roots: owned.dev_roots.clone(),
+                        names_project: owned.names_project,
                     };
                     let comp_start = Instant::now();
                     let ((scope, dependencies), tainted) = ice::tainted(|| {
@@ -2283,7 +2482,7 @@ impl Session<'_> {
             let mut refs = check.refs;
             refs.extend(ebe_sema::ide::static_refs(id, &tree, env));
             refs.sort_by_key(|r| r.span);
-            Arc::new(IdeInfo { refs, types: check.types })
+            Arc::new(IdeInfo { refs, types: check.types, local_types: check.local_types })
         });
         let record = Arc::new(Tracked { dependencies, value: info.clone() });
         let entries = self.st.ide_cache.entry(logical.to_string()).or_default();

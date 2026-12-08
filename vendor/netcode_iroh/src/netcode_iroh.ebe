@@ -1,0 +1,245 @@
+//! A `netcode::Transport` over iroh: players reach a server by its public key, from
+//! anywhere, through NATs where iroh can punch a hole and through a relay where it cannot.
+//! The netcode protocol runs on QUIC datagrams, so it behaves as it does over UDP: QUIC
+//! adds encryption, and its own congestion control under netcode's.
+//!
+//! ```no_run
+//! # use iroh::Endpoint;
+//! # use iroh::ticket::EndpointTicket;
+//! # use netcode::{Client, Config, Server};
+//! # const ALPN: str = "my-game/1";
+//! # let config = Config::named("my-game/1");
+//! # let ticket = "endpoint...";
+//! # let name = "Ada";
+//! # let now = 0.0;
+//! // the server
+//! let endpoint = Endpoint::builder().alpn(ALPN).bind()?;
+//! endpoint.online()?;
+//! println("join with {}", EndpointTicket::new(endpoint.addr()));
+//! let mut server = Server::new(Box::new(IrohTransport::listen(endpoint)), config);
+//!
+//! // a client
+//! let addr = EndpointTicket::parse(ticket)?.endpoint_addr();
+//! let (transport, peer) = IrohTransport::connect(Endpoint::bind()?, addr, ALPN)?;
+//! let mut client = Client::new(Box::new(transport), peer, config, name.bytes(), now);
+//! ```
+//!
+//! iroh's calls wait, so the transport reads each connection on a thread of its own, and a
+//! server accepts on another; [netcode::Transport::recv] takes what they have read.
+
+use core::sync::{Arc, Atomic, Mutex};
+use core::thread;
+use core::time::Duration;
+use iroh::{Connection, Endpoint, EndpointAddr, Error};
+use netcode::{Datagram, PeerId, Transport};
+
+/// The largest datagram an [IrohTransport] sends unless a connection says it takes less:
+/// what fits a QUIC packet on a path that carries 1280 bytes, the least IPv6 allows.
+pub const IROH_MAX_DATAGRAM: usize = 1100;
+
+/// Datagrams waiting to be read are dropped beyond this many, as a full socket buffer
+/// drops them.
+const MAX_QUEUED: usize = 4096;
+
+struct Peer {
+    connection: Option<Arc<Connection>>,
+    name: String,
+}
+
+struct Shared {
+    incoming: Deque<Datagram>,
+    peers: Vec<Peer>,
+    max: usize,
+    dropped: u64,
+}
+
+/// Datagrams over iroh connections, to peers numbered in the order they connected.
+///
+/// A server's transport ([IrohTransport::listen]) takes every connection made to its
+/// endpoint; a client's ([IrohTransport::connect]) has the one connection it made.
+/// Dropping the transport closes its connections, and a server's endpoint.
+pub struct IrohTransport {
+    endpoint: Endpoint,
+    shared: Arc<Mutex<Shared>>,
+    closing: Arc<Atomic<bool>>,
+    listening: bool,
+}
+
+struct Job {
+    shared: Arc<Mutex<Shared>>,
+    closing: Arc<Atomic<bool>>,
+}
+
+impl Job {
+    fn share(&self) -> Job {
+        Job { shared: self.shared.share(), closing: self.closing.share() }
+    }
+}
+
+/// Add a connection as a peer and start reading it.
+fn add_peer(job: Job, connection: Connection, name: String) -> PeerId {
+    let size = match connection.max_datagram_size() {
+        Some(n) => n,
+        None => IROH_MAX_DATAGRAM,
+    };
+    let connection = Arc::new(connection);
+    let id = {
+        let mut shared = job.shared.lock();
+        let id = shared.peers.len() as PeerId;
+        shared.peers.push(Peer { connection: Some(connection.share()), name });
+        if size < shared.max {
+            shared.max = size;
+        }
+        id
+    };
+    thread::spawn_with((job, connection, id), |args| read_loop(args)).detach();
+    id
+}
+
+/// Read a connection's datagrams into the queue until it closes or the transport does.
+fn read_loop(args: (Job, Arc<Connection>, PeerId)) {
+    let (job, connection, id) = args;
+    while !job.closing.load() {
+        match connection.read_datagram_timeout(Duration::from_millis(200)) {
+            Ok(bytes) => {
+                let mut shared = job.shared.lock();
+                if shared.incoming.len() < MAX_QUEUED {
+                    shared.incoming.push_back(Datagram { from: id, bytes });
+                } else {
+                    shared.dropped += 1;
+                }
+            }
+            Err(Error::Timeout(_)) => {}
+            Err(_) => break,
+        }
+    }
+    // the connection is gone: sends to it are lost from now on, as the protocol expects
+    let mut shared = job.shared.lock();
+    shared.peers[id as usize].connection = None;
+}
+
+/// Take every connection made to the endpoint until it closes.
+fn accept_loop(args: (Job, Endpoint)) {
+    let (job, endpoint) = args;
+    let mut count = 0u32;
+    loop {
+        let incoming = match endpoint.accept() {
+            Some(i) => i,
+            None => return,
+        };
+        if job.closing.load() {
+            return;
+        }
+        // a connection that fails its handshake is no peer
+        if let Ok(connection) = incoming.accept() {
+            count += 1;
+            add_peer(job.share(), connection, format("iroh peer {}", count));
+        }
+    }
+}
+
+impl IrohTransport {
+    fn new(endpoint: Endpoint, listening: bool) -> IrohTransport {
+        let shared = Shared { incoming: Deque::new(), peers: Vec::new(), max: IROH_MAX_DATAGRAM, dropped: 0 };
+        IrohTransport { endpoint, shared: Arc::new(Mutex::new(shared)), closing: Arc::new(Atomic::new(false)), listening }
+    }
+
+    fn job(&self) -> Job {
+        Job { shared: self.shared.share(), closing: self.closing.share() }
+    }
+
+    /// A server's transport, taking every connection made to `endpoint` for the ALPNs it
+    /// was bound with.
+    pub fn listen(endpoint: Endpoint) -> IrohTransport {
+        let transport = IrohTransport::new(endpoint.clone(), true);
+        thread::spawn_with((transport.job(), endpoint), |args| accept_loop(args)).detach();
+        transport
+    }
+
+    /// A client's transport: connect to `addr` for `alpn`, waiting for the handshake, and
+    /// give the transport and the server's peer number.
+    pub fn connect(endpoint: Endpoint, addr: EndpointAddr, alpn: str) -> Result<(IrohTransport, PeerId), Error> {
+        let name = format("{}", addr.id);
+        let connection = endpoint.connect(addr, alpn)?;
+        let transport = IrohTransport::new(endpoint, false);
+        let peer = add_peer(transport.job(), connection, name);
+        Ok((transport, peer))
+    }
+
+    /// The endpoint.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// How many peers have connected, including those gone since.
+    pub fn peer_count(&self) -> usize {
+        self.shared.lock().peers.len()
+    }
+
+    /// Whether the connection to `peer` is open.
+    pub fn is_open(&self, peer: PeerId) -> bool {
+        let shared = self.shared.lock();
+        (peer as usize) < shared.peers.len() && shared.peers[peer as usize].connection.is_some()
+    }
+
+    /// The round trip to `peer` as QUIC measures it.
+    pub fn rtt(&self, peer: PeerId) -> Option<Duration> {
+        match self.connection(peer) {
+            Some(c) => Some(c.rtt()),
+            None => None,
+        }
+    }
+
+    /// Datagrams dropped because too many were waiting to be read.
+    pub fn dropped(&self) -> u64 {
+        self.shared.lock().dropped
+    }
+
+    fn connection(&self, peer: PeerId) -> Option<Arc<Connection>> {
+        let shared = self.shared.lock();
+        if (peer as usize) >= shared.peers.len() {
+            return None;
+        }
+        match &shared.peers[peer as usize].connection {
+            Some(c) => Some(c.share()),
+            None => None,
+        }
+    }
+}
+
+impl Transport for IrohTransport {
+    fn send(&mut self, to: PeerId, bytes: [u8], _now: f64) {
+        if let Some(connection) = self.connection(to) {
+            // a datagram QUIC cannot send now is lost, as on any network
+            let _ = connection.send_datagram(bytes);
+        }
+    }
+
+    fn recv(&mut self, _now: f64) -> Option<Datagram> {
+        self.shared.lock().incoming.pop_front()
+    }
+
+    fn max_datagram(&self) -> usize {
+        self.shared.lock().max
+    }
+
+    fn describe(&self, peer: PeerId) -> String {
+        let shared = self.shared.lock();
+        if (peer as usize) < shared.peers.len() { shared.peers[peer as usize].name.clone() } else { format("unknown peer {}", peer) }
+    }
+}
+
+impl Drop for IrohTransport {
+    fn drop(&mut self) {
+        // the reading threads stop within 200 ms and let go of their connections, which
+        // closes them
+        self.closing.store(true);
+        if self.listening {
+            self.endpoint.close();
+        }
+        let mut shared = self.shared.lock();
+        for p in shared.peers.iter_mut() {
+            p.connection = None;
+        }
+    }
+}

@@ -1,0 +1,117 @@
+// Phase 1E tests: HighPass, BandPass, StereoDelay, Compressor DSP effects (standalone and
+// bus graph integration on silent mixer), plus pull-style feed_stream_to watermark feeder.
+
+use ebegine::audio::{BandPass, Bus, Compressor, CompressorSettings, Delay, HighPass, Mixer, StereoDelay};
+
+fn sine_wave(freq: f32, rate: f32, frames: usize) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let v = (f32::TAU * freq * (i as f32 / rate)).sin();
+        out.push(v);
+        out.push(v);
+    }
+    out
+}
+
+fn rms_tail(samples: [f32]) -> f32 {
+    let start = samples.len() / 2;
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    let mut i = start;
+    while i < samples.len() {
+        sum += samples[i] * samples[i];
+        count += 1;
+        i += 1;
+    }
+    if count == 0 { 0.0 } else { (sum / count as f32).sqrt() }
+}
+
+#[test]
+fn high_pass_attenuates_bass_and_passes_treble() {
+    let rate = 48000.0f32;
+    let mut low = sine_wave(60.0, rate, 2048);
+    let mut high = sine_wave(4000.0, rate, 2048);
+
+    let mut hp1 = HighPass::new();
+    hp1.set(1000.0, 0.707, rate);
+    hp1.process_buffer(low.as_mut_slice(), 2);
+
+    let mut hp2 = HighPass::new();
+    hp2.set(1000.0, 0.707, rate);
+    hp2.process_buffer(high.as_mut_slice(), 2);
+
+    assert(rms_tail(low.as_slice()) < 0.05);
+    assert(rms_tail(high.as_slice()) > 0.6);
+}
+
+#[test]
+fn band_pass_passes_center_and_rejects_extremes() {
+    let rate = 48000.0f32;
+    let mut center = sine_wave(1000.0, rate, 2048);
+    let mut bass = sine_wave(60.0, rate, 2048);
+
+    let mut bp1 = BandPass::new();
+    bp1.set(1000.0, 2.0, rate);
+    bp1.process_buffer(center.as_mut_slice(), 2);
+
+    let mut bp2 = BandPass::new();
+    bp2.set(1000.0, 2.0, rate);
+    bp2.process_buffer(bass.as_mut_slice(), 2);
+
+    assert(rms_tail(center.as_slice()) > 0.5);
+    assert(rms_tail(bass.as_slice()) < 0.1);
+}
+
+#[test]
+fn stereo_delay_produces_echo_after_delay_time() {
+    let rate = 1000.0f32;
+    let mut d = StereoDelay::new(Delay::new(0.01, 0.5, 1.0).with_ping_pong(true), rate);
+    // Impulse at frame 0 on left channel only (10 frames = 10ms)
+    let mut buf: Vec<f32> = Vec::with_capacity(60);
+    for _ in 0..60 {
+        buf.push(0.0);
+    }
+    buf[0] = 1.0;
+    d.process_buffer(buf.as_mut_slice(), 2);
+    // Original dry impulse at frame 0 (L), first echo at frame 10 (L = 1.0), ping-pong second echo at frame 20 (R = 0.5)
+    assert(buf[0] > 0.9);
+    assert(buf[10 * 2] > 0.9);
+    assert(buf[20 * 2 + 1] > 0.4);
+}
+
+#[test]
+fn compressor_reduces_loud_signal_above_threshold() {
+    let rate = 48000.0f32;
+    let mut loud = sine_wave(440.0, rate, 4096);
+    let before = rms_tail(loud.as_slice());
+    let mut comp = Compressor::new(CompressorSettings::new(-18.0, 8.0));
+    comp.process_buffer(loud.as_mut_slice(), 2, rate);
+    let after = rms_tail(loud.as_slice());
+    assert(after < before * 0.6);
+}
+
+#[test]
+fn bus_graph_dsp_and_feed_stream_to_on_silent_mixer() {
+    let mut mixer = Mixer::silent().unwrap();
+    let fx = mixer.bus_id(Bus::Effects);
+    mixer.set_high_pass(fx, 120.0, 0.707);
+    mixer.set_band_pass(fx, 0.0, 1.0);
+    mixer.set_delay(fx, Some(Delay::new(0.05, 0.3, 0.25)));
+    mixer.set_compressor(fx, Some(CompressorSettings::new(-12.0, 4.0)));
+
+    let stream = mixer.open_stream(48000, 2, Bus::Effects).unwrap();
+    let filled = mixer.feed_stream_to(stream, 1024, &|buf: &mut Vec<f32>, frames: usize| {
+        for f in 0..frames {
+            buf[f * 2] = 0.5;
+            buf[f * 2 + 1] = 0.5;
+        }
+    });
+    assert_eq(filled, 1024);
+    // Already at target -> 0 frames generated
+    let again = mixer.feed_stream_to(stream, 1024, &|_buf: &mut Vec<f32>, _frames: usize| {});
+    assert_eq(again, 0);
+
+    let out = mixer.render(512);
+    assert(!out.is_empty());
+    mixer.unload();
+}

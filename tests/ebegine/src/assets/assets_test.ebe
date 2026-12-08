@@ -1,0 +1,317 @@
+// A source of files: memory, directories and paks, and what is made of the bytes.
+
+use core::encoding::base64_decode;
+use core::fs;
+use core::testing::Test;
+use core::zip;
+use ebegine::assets;
+use ebegine::assets::{Error, Source};
+use ebegine::gpu::{Gpu, TextureKind};
+use ebegine::shader::Library;
+use gfx_core::{Color, Image};
+
+// An archive made with Info-ZIP's `zip`: `a.txt` stored ("hello zip" and a newline), the
+// directory `dir/`, and `dir/b.txt` deflated ("repeat me " 500 times and a newline).
+const ARCHIVE: str = "UEsDBAoAAAAAANmFgl1IyRFICgAAAAoAAAAFABwAYS50eHRVVAkAA2k9EGtpPRBrdXgLAAEE9QEAAAQAAAAAaGVsbG8gemlwClBLAwQKAAAAAADZhYJdAAAAAAAAAAAAAAAABAAcAGRpci9VVAkAA2k9EGtpPRBrdXgLAAEE9QEAAAQAAAAAUEsDBBQAAAAIANmFgl1H8txgKgAAAIkTAAAJABwAZGlyL2IudHh0VVQJAANpPRBraT0Qa3V4CwABBPUBAAAEAAAAAO3GsQkAIAwEwN4psprFl4KE7I9T2N1V17nZUyfVZmZmZmZmZmZm9mnrAVBLAQIeAwoAAAAAANmFgl1IyRFICgAAAAoAAAAFABgAAAAAAAAAAACkgQAAAABhLnR4dFVUBQADaT0Qa3V4CwABBPUBAAAEAAAAAFBLAQIeAwoAAAAAANmFgl0AAAAAAAAAAAAAAAAEABgAAAAAAAAAEADtQUkAAABkaXIvVVQFAANpPRBrdXgLAAEE9QEAAAQAAAAAUEsBAh4DFAAAAAgA2YWCXUfy3GAqAAAAiRMAAAkAGAAAAAAAAQAAAKSBhwAAAGRpci9iLnR4dFVUBQADaT0Qa3V4CwABBPUBAAAEAAAAAFBLBQYAAAAAAwADAOQAAAD0AAAAAAA=";
+
+fn bytes_of(text: str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(text.bytes());
+    bytes
+}
+
+fn names(source: &Source, dir: str) -> String {
+    let mut all = String::new();
+    for name in source.list(dir).iter() {
+        if !all.is_empty() {
+            all.push_str(" ");
+        }
+        all.push_str(name.as_str());
+    }
+    all
+}
+
+#[test]
+fn files_in_memory_are_had_by_name() {
+    let mut files = Source::new();
+    assert(!files.has("a.txt"));
+    files.add_memory("a.txt", bytes_of("one"));
+    files.add_memory("levels/1.txt", bytes_of("first"));
+    files.add_memory("levels/2.txt", bytes_of("second"));
+    files.add_memory("levels/deep/3.txt", bytes_of("third"));
+    assert(files.has("a.txt") && files.has("levels/2.txt") && !files.has("levels"));
+    assert_eq(files.text("levels/1.txt").unwrap().as_str(), "first");
+    assert_eq(files.bytes("a.txt").unwrap().len(), 3);
+    assert_eq(names(&files, "").as_str(), "a.txt");
+    assert_eq(names(&files, "levels").as_str(), "levels/1.txt levels/2.txt");
+    assert_eq(names(&files, "levels/").as_str(), "levels/1.txt levels/2.txt");
+    assert_eq(names(&files, "levels/deep").as_str(), "levels/deep/3.txt");
+    assert(files.path_of("a.txt").is_none());
+}
+
+#[test]
+fn a_missing_file_and_a_wrong_name_say_so() {
+    let mut files = Source::new();
+    files.add_memory("a.txt", bytes_of("one"));
+    match files.bytes("b.txt") {
+        Err(Error::Missing(message)) => assert(message.as_str().contains("b.txt")),
+        _ => assert(false),
+    }
+    for name in ["", "/etc/passwd", "../a.txt", "levels/../../a.txt", "levels\\1.txt"].as_slice().iter() {
+        assert(!files.has(*name));
+        match files.bytes(*name) {
+            Err(Error::Missing(_)) => {}
+            _ => assert(false),
+        }
+    }
+    let mut not_text: Vec<u8> = Vec::new();
+    not_text.push(255);
+    not_text.push(254);
+    files.add_memory("noise.bin", not_text);
+    match files.text("noise.bin") {
+        Err(Error::Decode(message)) => assert(message.as_str().contains("noise.bin")),
+        _ => assert(false),
+    }
+    match files.image("a.txt") {
+        Err(Error::Decode(message)) => assert(message.as_str().contains("a.txt")),
+        _ => assert(false),
+    }
+    match files.gltf("a.txt") {
+        Err(Error::Decode(message)) => assert(message.as_str().contains("a.txt")),
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn a_directory_is_read_and_listed(t: &mut Test) {
+    let dir = format("{}", t.temp_dir());
+    fs::create_dir_all(format("{}/art/big", dir).as_str()).unwrap();
+    fs::write(format("{}/art/b.txt", dir).as_str(), "bee".bytes()).unwrap();
+    fs::write(format("{}/art/a.txt", dir).as_str(), "ay".bytes()).unwrap();
+    fs::write(format("{}/art/big/c.txt", dir).as_str(), "sea".bytes()).unwrap();
+    fs::write(format("{}/top.txt", dir).as_str(), "top".bytes()).unwrap();
+
+    let files = Source::dir(dir.as_str());
+    assert(files.has("art/a.txt") && !files.has("art") && !files.has("art/z.txt"));
+    assert_eq(files.text("art/big/c.txt").unwrap().as_str(), "sea");
+    // a directory is not among the files of the one above it
+    assert_eq(names(&files, "art").as_str(), "art/a.txt art/b.txt");
+    assert_eq(names(&files, "").as_str(), "top.txt");
+    assert_eq(names(&files, "nowhere").as_str(), "");
+    assert_eq(files.path_of("art/a.txt").unwrap(), format("{}/art/a.txt", dir));
+    assert(files.path_of("art/z.txt").is_none());
+}
+
+#[test]
+fn a_pak_is_read_and_listed() {
+    let mut files = Source::new();
+    files.add_pak_bytes(base64_decode(ARCHIVE).unwrap()).unwrap();
+    assert(files.has("a.txt") && files.has("dir/b.txt") && !files.has("dir") && !files.has("dir/"));
+    assert_eq(files.text("a.txt").unwrap().as_str(), "hello zip\n");
+    assert_eq(files.bytes("dir/b.txt").unwrap().len(), 5001);
+    assert_eq(names(&files, "").as_str(), "a.txt");
+    assert_eq(names(&files, "dir").as_str(), "dir/b.txt");
+    assert(files.path_of("a.txt").is_none());
+    match files.add_pak_bytes(bytes_of("not an archive")) {
+        Err(Error::Decode(_)) => {}
+        _ => assert(false),
+    }
+    match files.add_pak("/nowhere/at/all.pak") {
+        Err(Error::Read(message)) => assert(message.as_str().contains("all.pak")),
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn a_pak_hidden_behind_a_key_opens_with_it(t: &mut Test) {
+    let mut writer = zip::Writer::new();
+    writer.add("maps/a.txt", "hidden".bytes(), zip::Method::Deflated).unwrap();
+    let mut bytes = writer.finish().unwrap();
+    zip::xor(bytes.as_mut_slice(), 0x55);
+    let path = format("{}", t.temp_dir().join("game.pak"));
+    fs::write(path.as_str(), bytes.as_slice()).unwrap();
+    let mut files = Source::new();
+    assert(files.add_pak(path.as_str()).is_err());
+    files.add_pak_xor(path.as_str(), 0x55).unwrap();
+    assert_eq(files.text("maps/a.txt").unwrap().as_str(), "hidden");
+    match files.add_pak_xor(path.as_str(), 0x56) {
+        Err(Error::Decode(message)) => assert(message.as_str().contains("game.pak")),
+        _ => assert(false),
+    }
+}
+
+#[test]
+fn a_trusted_pak_is_read_without_checking_crcs(t: &mut Test) {
+    // a stored entry whose bytes changed after the archive was written: its CRC-32 no longer
+    // matches
+    let mut writer = zip::Writer::new();
+    writer.add("a.txt", "hello pak".bytes(), zip::Method::Stored).unwrap();
+    let mut bytes = writer.finish().unwrap();
+    let mut at = 0;
+    while bytes[at..at + 5] != "hello".bytes() {
+        at += 1;
+    }
+    bytes[at] = 'j' as u8;
+    let path = format("{}", t.temp_dir().join("game.pak"));
+    fs::write(path.as_str(), bytes.as_slice()).unwrap();
+
+    let mut checked = Source::new();
+    checked.add_pak(path.as_str()).unwrap();
+    match checked.bytes("a.txt") {
+        Err(Error::Read(message)) => assert(message.as_str().contains("a.txt")),
+        _ => assert(false),
+    }
+    let mut trusted = Source::new();
+    trusted.add_pak_trusted(path.as_str()).unwrap();
+    assert_eq(trusted.text("a.txt").unwrap().as_str(), "jello pak");
+    assert(trusted.add_pak_trusted("/nowhere/at/all.pak").is_err());
+
+    // an archive opened elsewhere, trusted or not
+    let mut added = Source::new();
+    added.add_archive(zip::Archive::new(bytes.clone()).unwrap(), false);
+    assert(added.bytes("a.txt").is_err());
+    added.add_archive(zip::Archive::new(bytes).unwrap(), true);
+    assert_eq(added.text("a.txt").unwrap().as_str(), "jello pak");
+    assert(added.has("a.txt"));
+}
+
+#[test]
+fn the_place_added_last_is_asked_first(t: &mut Test) {
+    let dir = format("{}", t.temp_dir());
+    fs::write(format("{}/a.txt", dir).as_str(), "from the directory".bytes()).unwrap();
+    fs::write(format("{}/only.txt", dir).as_str(), "only here".bytes()).unwrap();
+
+    let mut files = Source::dir(dir.as_str());
+    assert_eq(files.text("a.txt").unwrap().as_str(), "from the directory");
+    files.add_pak_bytes(base64_decode(ARCHIVE).unwrap()).unwrap();
+    assert_eq(files.text("a.txt").unwrap().as_str(), "hello zip\n");
+    // the file on disk is no longer the one that is read
+    assert(files.path_of("a.txt").is_none());
+    assert(files.path_of("only.txt").is_some());
+    files.add_memory("a.txt", bytes_of("patched"));
+    files.add_memory("a.txt", bytes_of("patched again"));
+    assert_eq(files.text("a.txt").unwrap().as_str(), "patched again");
+    assert_eq(files.text("only.txt").unwrap().as_str(), "only here");
+    // each name once, whatever has it
+    assert_eq(names(&files, "").as_str(), "a.txt only.txt");
+}
+
+#[test]
+fn shaders_of_a_directory_become_modules(t: &mut Test) {
+    let dir = format("{}", t.temp_dir());
+    fs::create_dir_all(format("{}/shaders", dir).as_str()).unwrap();
+    fs::write(format("{}/shaders/math.wgsl", dir).as_str(), "const HALF = 0.5;".bytes()).unwrap();
+    fs::write(format("{}/shaders/notes.txt", dir).as_str(), "not a shader".bytes()).unwrap();
+    let mut files = Source::dir(dir.as_str());
+    files.add_memory("shaders/sky.wgsl", bytes_of("#import math\nfn sky() -> f32 { return HALF; }"));
+
+    let mut library = Library::new();
+    assert_eq(files.shaders(&mut library, "shaders").unwrap(), 2);
+    assert(library.has("math") && library.has("sky") && !library.has("notes"));
+    let composed = library.compose("sky", [].as_slice()).unwrap();
+    assert(composed.source().contains("const HALF") && composed.source().contains("fn sky"));
+    assert_eq(files.shaders(&mut library, "nowhere").unwrap(), 0);
+}
+
+/// An image of one colour a column, saved as a PNG file's bytes.
+fn strip_png(t: &mut Test, colors: [Color], height: i32) -> Vec<u8> {
+    let cell = height;
+    let mut image = Image::filled(cell * colors.len() as i32, height, Color::rgb(0, 0, 0));
+    let mut i = 0;
+    while i < colors.len() {
+        for y in 0..height {
+            for x in 0..cell {
+                image.set(i as i32 * cell + x, y, colors[i]);
+            }
+        }
+        i += 1;
+    }
+    let path = format("{}", t.temp_dir().join("strip.png"));
+    image.save_png(path.as_str()).unwrap();
+    fs::read(path.as_str()).unwrap()
+}
+
+#[test]
+fn an_image_becomes_a_texture_with_its_levels(t: &mut Test) {
+    let gpu = Gpu::headless().unwrap();
+    let mut files = Source::new();
+    files.add_memory("art/two.png", strip_png(t, [Color::rgb(255, 0, 0), Color::rgb(0, 0, 255)].as_slice(), 4));
+    let image = files.image("art/two.png").unwrap();
+    assert_eq((image.width, image.height), (8, 4));
+    assert_eq((image.get(0, 0).r, image.get(7, 3).b), (255, 255));
+
+    let plain = files.texture(&gpu, "art/two.png", true, false).unwrap();
+    assert_eq((plain.width(), plain.height(), plain.mips()), (8, 4, 1));
+    assert(plain.format().is_srgb());
+    let with_levels = files.texture(&gpu, "art/two.png", false, true).unwrap();
+    assert_eq(with_levels.mips(), 4);
+    assert(!with_levels.format().is_srgb());
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn a_ktx2_file_becomes_a_texture_with_the_levels_it_has() {
+    let gpu = Gpu::headless().unwrap();
+    let mut files = Source::new();
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(include_bytes("../../../../vendor/basisu/testdata/quarters_etc1s.ktx2"));
+    files.add_memory("art/quarters.ktx2", bytes);
+    let texture = files.texture(&gpu, "art/quarters.ktx2", true, false).unwrap();
+    assert_eq((texture.width(), texture.height(), texture.mips()), (32, 32, 6));
+    assert(texture.format().is_srgb());
+    // its texels, transcoded, for what reads them on the CPU
+    let image = files.image("art/quarters.ktx2").unwrap();
+    assert_eq((image.width, image.height), (32, 32));
+    assert(image.get(4, 4).r > 200 && image.get(4, 4).g < 60);
+    files.add_memory("art/broken.ktx2", bytes_of("not a picture"));
+    assert(files.texture(&gpu, "art/broken.ktx2", true, false).is_err());
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn six_squares_side_by_side_become_a_cube(t: &mut Test) {
+    let gpu = Gpu::headless().unwrap();
+    let faces = [Color::rgb(255, 0, 0), Color::rgb(0, 255, 0), Color::rgb(0, 0, 255), Color::rgb(255, 255, 0), Color::rgb(0, 255, 255), Color::rgb(255, 0, 255)];
+    let mut files = Source::new();
+    files.add_memory("sky.png", strip_png(t, faces.as_slice(), 4));
+    files.add_memory("flat.png", strip_png(t, [Color::rgb(1, 2, 3), Color::rgb(4, 5, 6)].as_slice(), 4));
+
+    let cube = files.cube(&gpu, "sky.png", true, true).unwrap();
+    assert_eq((cube.width(), cube.height(), cube.layers(), cube.mips()), (4, 4, 6, 3));
+    match cube.kind() {
+        TextureKind::Cube => {}
+        _ => assert(false),
+    }
+    match files.cube(&gpu, "flat.png", true, false) {
+        Err(Error::Decode(message)) => assert(message.as_str().contains("flat.png")),
+        _ => assert(false),
+    }
+    // six images that are not of one size are not a cube either
+    let mut uneven: Vec<Image> = Vec::new();
+    for i in 0..6 {
+        uneven.push(Image::filled(if i == 3 { 2 } else { 4 }, 4, Color::rgb(9, 9, 9)));
+    }
+    assert(assets::cube_from_faces(&gpu, "uneven", uneven.as_slice(), false, false).is_none());
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn gltf_from_pak_resolves_a_relative_buffer_uri() {
+    let json = "{\"asset\":{\"version\":\"2.0\"},
+        \"buffers\":[{\"uri\":\"../data/shape%20positions.bin\",\"byteLength\":36}],
+        \"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],
+        \"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],
+        \"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}";
+    let mut buffer = Vec::new();
+    for x in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter() {
+        buffer.extend_from_slice(x.to_bits().to_le_bytes().as_slice());
+    }
+    let mut pak = zip::Writer::new();
+    pak.add("models/triangle.gltf", json.bytes(), zip::Method::Stored).unwrap();
+    pak.add("data/shape positions.bin", buffer.as_slice(), zip::Method::Stored).unwrap();
+    let mut source = Source::new();
+    source.add_pak_bytes(pak.finish().unwrap()).unwrap();
+    let doc = source.gltf("models/triangle.gltf").unwrap();
+    assert_eq(doc.meshes[0].primitives[0].positions.len(), 3);
+    assert_eq(doc.meshes[0].primitives[0].positions[1].x, 1.0);
+}

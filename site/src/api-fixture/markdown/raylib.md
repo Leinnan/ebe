@@ -4,6 +4,10 @@ Package `raylib` of the library `raylib` 6.2.0. Import it with `use raylib;`.
 
 raylib 6.2, a library for games and graphics programs. Open a window with [init_window](raylib.md) and draw in [Color](raylib/struct.Color.md).
 
+## Examples
+
+- [`window`](raylib/example.window.md): Opens a window with init_window and clears it to a Color. Run it with `cd ../../vendor/raylib && ebe run --example window`.
+
 ## Structs
 
 - [`Color`](raylib/struct.Color.md): A colour with its opacity, a byte each.

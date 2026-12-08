@@ -1,0 +1,96 @@
+//! Noise for shaders: a small square image of smooth random values that tiles, baked once,
+//! for fog that drifts, water that shimmers and anything else that wants to look less even
+//! than a formula. Sampling one texture is far cheaper than noise worked out per pixel.
+//!
+//! Each of its four channels is a different noise: red of four octaves on a lattice of 4
+//! cells across, green of two on 2 (broad, for warping where the others are read), blue of
+//! three on 8 and alpha of four on 6. All of them tile, so the texture repeats without seams.
+
+use gfx_core::Image;
+
+/// Channel `c`'s lattice: cells across the texture for its first octave, and its octaves.
+fn channel(c: usize) -> (i32, i32) {
+    match c {
+        0 => (4, 4),
+        1 => (2, 2),
+        2 => (8, 3),
+        _ => (6, 4),
+    }
+}
+
+/// The pixels of a `size` by `size` noise texture, four bytes (red, green, blue, alpha) each,
+/// row by row. The same `size` and `seed` always give the same pixels. A `size` under 1
+/// counts as 1.
+pub fn noise_pixels(size: i32, seed: u64) -> Vec<u8> {
+    let n = size.max(1);
+    let mut out: Vec<u8> = Vec::with_capacity((n * n * 4) as usize);
+    let s = (seed ^ (seed >> 32)) as u32;
+    for y in 0..n {
+        for x in 0..n {
+            let u = x as f32 / n as f32;
+            let v = y as f32 / n as f32;
+            for c in 0..4 {
+                let (period, octaves) = channel(c);
+                let value = fbm(u, v, period, octaves, s ^ ((c as u32 + 1) * 0x9E3779B9));
+                // value noise gathers around the middle: spread it out to use the whole range
+                let spread = ((value - 0.5) * 1.7 + 0.5).clamp(0.0, 1.0);
+                out.push((spread * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// A `size` by `size` noise image (see [noise_pixels]), to upload as a texture that repeats
+/// and is smoothly filtered.
+pub fn noise_image(size: i32, seed: u64) -> Image {
+    let n = size.max(1);
+    Image::from_rgba(n, n, noise_pixels(n, seed))
+}
+
+/// Octaves of value noise at (`u`, `v`) in the unit square, the first on a lattice `period`
+/// cells across, each next one twice as fine and half as strong; from 0 to 1. It repeats
+/// from one side of the square to the other. The same arguments always give the same value.
+pub fn fbm(u: f32, v: f32, period: i32, octaves: i32, seed: u32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut weight = 0.5f32;
+    let mut total = 0.0f32;
+    let mut p = period;
+    for o in 0..octaves {
+        sum += value_noise(u * p as f32, v * p as f32, p, seed ^ (o as u32 * 0x85EBCA6B)) * weight;
+        total += weight;
+        weight *= 0.5;
+        p *= 2;
+    }
+    sum / total
+}
+
+/// Smoothly blended random values at the corners of a lattice that wraps every `period` cells.
+fn value_noise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let corner = |cx: i32, cy: i32| -> f32 {
+        let wx = ((cx % period) + period) % period;
+        let wy = ((cy % period) + period) % period;
+        (hash(wx as u32, wy as u32, seed) >> 8) as f32 / 16777216.0
+    };
+    let a = corner(ix, iy);
+    let b = corner(ix + 1, iy);
+    let c = corner(ix, iy + 1);
+    let d = corner(ix + 1, iy + 1);
+    let top = a + (b - a) * sx;
+    let bottom = c + (d - c) * sx;
+    top + (bottom - top) * sy
+}
+
+fn hash(x: u32, y: u32, seed: u32) -> u32 {
+    let mut h = x * 0x8DA6B343 ^ y * 0xD8163841 ^ seed * 0xCB1AB31F;
+    h ^= h >> 13;
+    h = h * 0x5BD1E995;
+    h ^= h >> 15;
+    h
+}

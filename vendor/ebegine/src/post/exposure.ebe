@@ -1,0 +1,403 @@
+//! Exposure that follows the light: what a camera does when it is carried from a dark
+//! room into the sun.
+//!
+//! [PostSettings::exposure] is one number, right for one kind of light. A [Meter] finds
+//! it for the light there is: each frame a small pass (`meter`) draws how bright the
+//! scene is into a picture of [METER_WIDTH] by [METER_HEIGHT] texels, each texel the
+//! brightness of the part of the scene it stands for, in stops (powers of two). The
+//! picture comes back from the GPU a few frames later without the frame waiting for it
+//! ([Gpu::read_texture_later]), and what is found in it, on the CPU, is how bright the
+//! scene is taken to be: the mean of its texels in stops, the darkest and the brightest
+//! of them left out ([AutoExposure::darkest], [AutoExposure::brightest]), so that neither
+//! a black corner nor a lamp in view decides, and the middle counting for more than the
+//! edges ([AutoExposure::center]). The exposure then follows what would bring that to
+//! middle grey, faster towards the light than towards the dark, as an eye does.
+//!
+//! It is the same on every tier, and nothing in it waits for the GPU.
+//!
+//! ```ebe no_run
+//! # use core::math3d::Vec3;
+//! # use ebegine::app::{App, AppDesc};
+//! # use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, Renderer, SceneSettings, ViewId, Viewport};
+//! # use ebegine::shader::Library;
+//! # let mut app = App::new(&AppDesc::new("Game", 1280, 720))?;
+//! # let frame = app.frame().unwrap();
+//! # let mut library = Library::new();
+//! # let mut renderer = Renderer::new(app.gpu(), &mut library)?;
+//! # let mut graph = FrameGraph::new();
+//! # let list = DrawList::new();
+//! # let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(frame.width(), frame.height()));
+//! # let lighting = Lighting::day(Vec3::new(-0.4, -1.0, -0.3));
+//! # let scene = renderer.render_view(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &view, &lighting, &list, &SceneSettings::new());
+//! # let mut post = Post::new(app.gpu(), &mut library)?;
+//! # let settings = PostSettings::film();
+//! # let time = frame.time as f32;
+//! # let look = PostSettings::film();
+//! # let dt = frame.dt;
+//! let mut meter = Meter::new(app.gpu(), &mut library)?;
+//! // each frame, with the scene's light as it was drawn
+//! let exposure = meter.measure(app.gpu(), frame.encoder(), &mut graph, ViewId::MAIN, &scene.color, &AutoExposure::new(), dt);
+//! post.apply(app.gpu(), frame.encoder(), &mut graph, &scene.color, frame.view(), &PostSettings { exposure, ..look }, time);
+//! ```
+
+use core::Ordering;
+use core::math3d::Vec4;
+use ebegine::gpu;
+use ebegine::gpu::{Bind, BindGroup, BindLayout, Buffer, BufferKind, ColorAttachment, ColorTarget, Cull, Encoder, Format, Gpu, LayoutEntry, PassDesc, Pipeline, PipelineDesc, Readback, Sampler, SamplerDesc, Texture, VertexLayout};
+use ebegine::render::{Error, FrameGraph, ViewId};
+use ebegine::shader::Library;
+
+/// Texels across the picture a [Meter] measures the light in.
+pub const METER_WIDTH: u32 = 64;
+/// Texels down the picture a [Meter] measures the light in.
+pub const METER_HEIGHT: u32 = 36;
+
+// the stops a meter's picture holds: from this many under a light of 1 to as many over
+const METER_STOPS: f32 = 16.0;
+
+/// How a [Meter] finds the exposure.
+#[copy]
+pub struct AutoExposure {
+    /// What the measured light is brought to: 0.18, the grey in the middle between black
+    /// and white.
+    pub grey: f32,
+    /// The least the light is multiplied by, in stops: -3 is an eighth.
+    pub least: f32,
+    /// The most the light is multiplied by, in stops: 3 is eight times.
+    pub most: f32,
+    /// Stops added to what is found: for a scene meant to look darker or brighter than a
+    /// camera would have it.
+    pub compensation: f32,
+    /// How much darker a dark scene is left than middle grey, 0 to 1: at 0 night is as
+    /// bright as day, at 1 a scene a thousandth as bright as daylight is left about two
+    /// stops darker (the key of Krawczyk, Myszkowski and Seidel, 2005).
+    pub night: f32,
+    /// The part of the picture, from its darkest texel up, that is left out of the
+    /// measure: 0 to 1.
+    pub darkest: f32,
+    /// The part of the picture, from its darkest texel up, past which the brightest are
+    /// left out: `darkest` to 1.
+    pub brightest: f32,
+    /// How much more the middle of the picture counts than its edges: 0 not at all, 1
+    /// the corners not at all.
+    pub center: f32,
+    /// How fast the exposure comes down when the light grows, in stops a second.
+    pub to_light: f32,
+    /// How fast the exposure comes up when the light goes, in stops a second.
+    pub to_dark: f32,
+}
+
+impl AutoExposure {
+    /// Middle grey, three stops either way, the darker half and the brightest twentieth
+    /// left out, the middle counting for more, three stops a second towards the light and
+    /// one towards the dark.
+    pub fn new() -> AutoExposure {
+        AutoExposure { grey: 0.18, least: -3.0, most: 3.0, compensation: 0.0, night: 0.0, darkest: 0.5, brightest: 0.95, center: 0.5, to_light: 3.0, to_dark: 1.0 }
+    }
+
+    /// The exposure kept between `least` and `most` stops.
+    pub fn within(self, least: f32, most: f32) -> AutoExposure {
+        AutoExposure { least, most, ..self }
+    }
+
+    /// The exposure `stops` over what is found.
+    pub fn with_compensation(self, stops: f32) -> AutoExposure {
+        AutoExposure { compensation: stops, ..self }
+    }
+}
+
+/// How bright each texel of a meter's picture is, in stops: 0 is a light of 1, -1 half of
+/// it. `texels` are the picture's bytes, four a texel.
+pub fn metered_stops(texels: [u8]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(texels.len() / 4);
+    for texel in 0..texels.len() / 4 {
+        // sixteen bits over the first two bytes
+        let part = (texels[texel * 4] as f32 * 256.0 + texels[texel * 4 + 1] as f32) / 65535.0;
+        out.push((part * 2.0 - 1.0) * METER_STOPS);
+    }
+    out
+}
+
+/// How bright a scene is taken to be, in stops: the mean of `stops`, the brightness of
+/// each texel of a picture `width` across, without the darkest and the brightest of them
+/// and with the middle counting for more, as `settings` say.
+pub fn measured_stops(stops: [f32], width: usize, settings: &AutoExposure) -> f32 {
+    if stops.len() == 0 || width == 0 {
+        return 0.0;
+    }
+    let height = (stops.len() + width - 1) / width;
+    // each texel's weight, and the texels in order from the darkest
+    let mut order: Vec<(f32, f32)> = Vec::with_capacity(stops.len());
+    let mut total = 0.0f32;
+    let center = settings.center.clamp(0.0, 1.0);
+    for i in 0..stops.len() {
+        let x = ((i % width) as f32 + 0.5) / width as f32 * 2.0 - 1.0;
+        let y = ((i / width) as f32 + 0.5) / height as f32 * 2.0 - 1.0;
+        let weight = (1.0 - center * (x * x + y * y) * 0.5).max(0.0);
+        order.push((stops[i], weight));
+        total += weight;
+    }
+    if total <= 0.0 {
+        return 0.0;
+    }
+    order.sort_by(darker_first);
+    let low = settings.darkest.clamp(0.0, 0.99) * total;
+    let high = settings.brightest.clamp(0.0, 1.0).max(settings.darkest.clamp(0.0, 0.99) + 0.01) * total;
+    // the weight of each texel that lies between the two marks
+    let (mut before, mut sum, mut counted) = (0.0f32, 0.0f32, 0.0f32);
+    for one in order.iter() {
+        let (from, to) = (before, before + one.1);
+        let part = to.min(high) - from.max(low);
+        if part > 0.0 {
+            sum += one.0 * part;
+            counted += part;
+        }
+        before = to;
+    }
+    if counted <= 0.0 { order[order.len() / 2].0 } else { sum / counted }
+}
+
+fn darker_first(a: &(f32, f32), b: &(f32, f32)) -> Ordering {
+    if a.0 < b.0 {
+        Ordering::Less
+    } else if a.0 > b.0 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// The exposure, in stops, that brings a scene as bright as `measured` stops to the grey
+/// of `settings`, within what they allow.
+pub fn wanted_stops(measured: f32, settings: &AutoExposure) -> f32 {
+    let mut grey = settings.grey.max(0.0001);
+    if settings.night > 0.0 {
+        // the darker the scene, the darker the grey it is brought to
+        let light = (2.0f32).powf(measured);
+        let key = 1.03 - 2.0 / (2.0 + (light + 1.0).ln() / (10.0f32).ln());
+        // the key for a light of 1 is 0.1608: as it is from there up, and lower below
+        grey *= 1.0 + settings.night.clamp(0.0, 1.0) * ((key / 0.1608).min(1.0) - 1.0);
+    }
+    (grey.max(0.0001).ln() / (2.0f32).ln() - measured + settings.compensation).clamp(settings.least.min(settings.most), settings.most)
+}
+
+/// The exposure, in stops, `dt` seconds after it was `now` on its way to `wanted`: down
+/// by no more than [AutoExposure::to_light] a second, up by no more than
+/// [AutoExposure::to_dark].
+pub fn followed_stops(now: f32, wanted: f32, dt: f32, settings: &AutoExposure) -> f32 {
+    let dt = dt.max(0.0);
+    if wanted < now {
+        (now - settings.to_light.max(0.0) * dt).max(wanted)
+    } else {
+        (now + settings.to_dark.max(0.0) * dt).min(wanted)
+    }
+}
+
+// a bind group and the scene it reads
+struct MeterGroup {
+    id: u64,
+    group: BindGroup,
+}
+
+// what is kept for one of a game's views
+struct MeterView {
+    index: u32,
+    // the name of its picture's target, made once
+    name: String,
+    values: Buffer,
+    groups: Vec<MeterGroup>,
+    // the picture on its way back
+    reading: Option<Readback>,
+    // whether the picture has been drawn in a frame that is over
+    drawn: bool,
+    // the exposure now and the one it is on its way to, in stops; `found` once a picture
+    // has come back
+    stops: f32,
+    wanted: f32,
+    found: bool,
+}
+
+/// Finds the exposure for the light a view has ([AutoExposure]). The picture it measures
+/// each view in is kept in the [FrameGraph] it is given (`meter`, and `meter 1` and so on
+/// for the other views).
+pub struct Meter {
+    layout: BindLayout,
+    pipeline: Pipeline,
+    linear: Sampler,
+    views: Vec<MeterView>,
+}
+
+impl Meter {
+    /// What measures the light, whose shader is put together in `library`, which gets the
+    /// module `post_meter`.
+    pub fn new(gpu: &Gpu, library: &mut Library) -> Result<Meter, Error> {
+        let layout = gpu.bind_layout("meter", [LayoutEntry::uniform(0, gpu::FRAGMENT), LayoutEntry::texture(1, 2)].as_slice());
+        if !library.has("post_meter") {
+            library.add("post_meter", METER_WGSL);
+        }
+        let no_defines: Vec<str> = Vec::new();
+        let shader = match library.build(gpu, "post_meter", no_defines.as_slice()) {
+            Ok(shader) => shader,
+            Err(error) => return Err(Error::Shader(error)),
+        };
+        let no_buffers: Vec<VertexLayout> = Vec::new();
+        let made = gpu.pipeline(&PipelineDesc {
+            label: "meter",
+            vertex_entry: "vs_meter",
+            fragment_entry: "fs_meter",
+            cull: Cull::None,
+            ..PipelineDesc::new(&shader, [&layout].as_slice(), no_buffers.as_slice(), [ColorTarget::new(Format::Rgba8)].as_slice())
+        });
+        let pipeline = match made {
+            Ok(pipeline) => pipeline,
+            Err(error) => return Err(Error::Gpu(error)),
+        };
+        Ok(Meter { layout, pipeline, linear: gpu.sampler(&SamplerDesc::linear()), views: Vec::new() })
+    }
+
+    /// Measures the light of the view `id` in `scene`, what was drawn of it this frame
+    /// (light, before any exposure), in a pass named `meter` on `encoder`, and gives what
+    /// to multiply that light by now: [PostSettings::exposure] for this frame. `dt` is the
+    /// seconds since the frame before. Once a frame for each view.
+    ///
+    /// It is 1 until the first picture has come back, a few frames in, and then at once
+    /// what that picture asks for; from there on it follows.
+    pub fn measure(&mut self, gpu: &Gpu, encoder: &Encoder, graph: &mut FrameGraph, id: ViewId, scene: &Texture, settings: &AutoExposure, dt: f32) -> f32 {
+        let mut at = self.views.len();
+        for index in 0..self.views.len() {
+            if self.views[index].index == id.index() {
+                at = index;
+                break;
+            }
+        }
+        if at == self.views.len() {
+            let name = if id.index() == 0 { String::from("meter") } else { format("meter {}", id.index()) };
+            self.views.push(MeterView { index: id.index(), name, values: gpu.buffer("meter", BufferKind::Uniform, 16), groups: Vec::new(), reading: None, drawn: false, stops: 0.0, wanted: 0.0, found: false });
+        }
+        let picture = graph.color(gpu, self.views[at].name.as_str(), METER_WIDTH, METER_HEIGHT, Format::Rgba8);
+        let kept = &mut self.views[at];
+
+        // what came back, if it has
+        let mut answer: Option<Vec<u8>> = None;
+        let mut over = false;
+        if let Some(reading) = &mut kept.reading {
+            if let Some(texels) = reading.take(gpu) {
+                over = true;
+                match texels {
+                    Ok(texels) => answer = Some(texels),
+                    Err(_) => {}
+                }
+            }
+        }
+        if over {
+            kept.reading = None;
+        }
+        if let Some(texels) = answer {
+            let stops = metered_stops(texels.as_slice());
+            kept.wanted = wanted_stops(measured_stops(stops.as_slice(), METER_WIDTH as usize, settings), settings);
+            if !kept.found {
+                kept.stops = kept.wanted;
+                kept.found = true;
+            }
+        }
+        if kept.found {
+            kept.stops = followed_stops(kept.stops, kept.wanted.clamp(settings.least.min(settings.most), settings.most), dt, settings);
+        }
+        // the picture of the frame before is asked for, then this frame's drawn over it
+        if kept.reading.is_none() && kept.drawn {
+            kept.reading = Some(gpu.read_texture_later(&picture, 0, 0));
+        }
+
+        let (width, height) = (scene.width(), scene.height());
+        gpu.write_buffer(&kept.values, 0, gpu::bytes_of([1.0 / width as f32, 1.0 / height as f32, width as f32 / METER_WIDTH as f32, height as f32 / METER_HEIGHT as f32].as_slice()));
+        let id = scene.view().id();
+        let mut found = kept.groups.len();
+        for index in 0..kept.groups.len() {
+            if kept.groups[index].id == id {
+                found = index;
+                break;
+            }
+        }
+        if found == kept.groups.len() {
+            // two a view: a scene that frames were joined into is one of two taking turns
+            if kept.groups.len() >= 2 {
+                let _ = kept.groups.remove(0);
+            }
+            let group = gpu.bind_group("meter", &self.layout, [Bind::uniform(0, &kept.values), Bind::texture(1, scene.view(), 2, &self.linear)].as_slice());
+            kept.groups.push(MeterGroup { id, group });
+            found = kept.groups.len() - 1;
+        }
+        let mut pass = graph.pass(encoder, kept.name.as_str(), &PassDesc::new([ColorAttachment::clear(picture.view(), Vec4::new(0.0, 0.0, 0.0, 1.0))].as_slice()));
+        pass.pipeline(&self.pipeline);
+        pass.bind(0, &kept.groups[found].group);
+        pass.draw(3, 1);
+        pass.end();
+        kept.drawn = true;
+        (2.0f32).powf(kept.stops)
+    }
+
+    /// The exposure of the view `id` now, in stops: 0 before anything was measured.
+    pub fn stops(&self, id: ViewId) -> f32 {
+        for view in self.views.iter() {
+            if view.index == id.index() {
+                return view.stops;
+            }
+        }
+        0.0
+    }
+
+    /// Whether a picture of the view `id` has come back yet.
+    pub fn has_measured(&self, id: ViewId) -> bool {
+        for view in self.views.iter() {
+            if view.index == id.index() {
+                return view.found;
+            }
+        }
+        false
+    }
+}
+
+/// The module `post_meter`: how bright each part of a scene is, in stops, as sixteen bits
+/// over the red and the green of a small picture.
+pub const METER_WGSL: str = "
+struct Meter {
+    // one texel of the scene (xy), and how many of them a texel of the picture stands for
+    // across and down (zw)
+    texel: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> meter: Meter;
+@group(0) @binding(1) var scene: texture_2d<f32>;
+@group(0) @binding(2) var scene_sampler: sampler;
+
+struct MeterOut {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn vs_meter(@builtin(vertex_index) index: u32) -> MeterOut {
+    let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: MeterOut;
+    out.clip = vec4f(p * 2.0 - vec2f(1.0), 0.0, 1.0);
+    out.uv = vec2f(p.x, 1.0 - p.y);
+    return out;
+}
+
+@fragment fn fs_meter(in: MeterOut) -> @location(0) vec4f {
+    // sixteen places spread over the part of the scene this texel stands for, each the
+    // mean of four texels
+    let spread = meter.texel.xy * meter.texel.zw * 0.25;
+    var light = 0.0;
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            let at = in.uv + (vec2f(f32(x), f32(y)) - vec2f(1.5)) * spread;
+            let c = textureSampleLevel(scene, scene_sampler, at, 0.0).rgb;
+            light += dot(max(c, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+        }
+    }
+    let stops = log2(max(light / 16.0, 0.0000153));
+    let part = clamp(stops / 32.0 + 0.5, 0.0, 1.0) * 65535.0;
+    let high = floor(part / 256.0);
+    return vec4f(high / 255.0, (part - high * 256.0) / 255.0, 0.0, 1.0);
+}
+";

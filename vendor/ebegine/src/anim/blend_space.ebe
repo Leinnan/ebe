@@ -1,0 +1,230 @@
+//! 1D and 2D animation blend spaces (Godot `AnimationNodeBlendSpace1D` / `2D` parity):
+//! smoothly blends multiple skeletal [Clip]s by a scalar speed or 2D movement vector,
+//! with optional normalized cycle-phase synchronization so locomotion footsteps stay in step.
+
+use core::math3d::Vec2;
+
+/// One clip placed along a 1D parameter axis (e.g. `0.0` idle, `2.0` walk, `6.0` run).
+#[copy]
+pub struct BlendPoint1D {
+    /// Parameter value where this clip has weight `1.0`.
+    pub position: f32,
+    /// Index into the clip list.
+    pub clip: usize,
+}
+
+/// Blends skeletal clips along a 1D scalar parameter.
+pub struct BlendSpace1D {
+    points: Vec<BlendPoint1D>,
+    /// When true (default), samples blended clips at the same normalized `[0..1)` cycle
+    /// fraction so walk↔run strides stay synchronized.
+    pub phase_sync: bool,
+}
+
+impl BlendSpace1D {
+    /// Empty 1D blend space with phase synchronization enabled.
+    pub fn new() -> BlendSpace1D {
+        BlendSpace1D { points: Vec::new(), phase_sync: true }
+    }
+
+    /// Toggles normalized cycle-phase synchronization.
+    pub fn with_phase_sync(mut self, phase_sync: bool) -> BlendSpace1D {
+        self.phase_sync = phase_sync;
+        self
+    }
+
+    /// Adds a clip at `position`, keeping points sorted by ascending position.
+    pub fn add(&mut self, position: f32, clip: usize) {
+        self.points.push(BlendPoint1D { position, clip });
+        // Insertion sort by position
+        let mut i = self.points.len() - 1;
+        while i > 0 && self.points[i - 1].position > self.points[i].position {
+            let tmp = self.points[i];
+            self.points[i] = self.points[i - 1];
+            self.points[i - 1] = tmp;
+            i -= 1;
+        }
+    }
+
+    /// Returns `(clip_index, weight)` pairs whose weights sum to `1.0` for `value`.
+    pub fn evaluate(&self, value: f32) -> Vec<(usize, f32)> {
+        let mut out: Vec<(usize, f32)> = Vec::new();
+        let n = self.points.len();
+        if n == 0 {
+            return out;
+        }
+        if n == 1 || value <= self.points[0].position {
+            out.push((self.points[0].clip, 1.0));
+            return out;
+        }
+        if value >= self.points[n - 1].position {
+            out.push((self.points[n - 1].clip, 1.0));
+            return out;
+        }
+        for i in 0..(n - 1) {
+            let a = self.points[i];
+            let b = self.points[i + 1];
+            if value >= a.position && value <= b.position {
+                let span = (b.position - a.position).max(0.0001);
+                let t = ((value - a.position) / span).clamp(0.0, 1.0);
+                if t <= 0.0001 {
+                    out.push((a.clip, 1.0));
+                } else if t >= 0.9999 {
+                    out.push((b.clip, 1.0));
+                } else {
+                    out.push((a.clip, 1.0 - t));
+                    out.push((b.clip, t));
+                }
+                return out;
+            }
+        }
+        out.push((self.points[n - 1].clip, 1.0));
+        out
+    }
+
+    /// Weighted duration of active clips at `value`, for advancing normalized phase.
+    pub fn blended_duration(&self, clips: [Clip], value: f32) -> f32 {
+        let weights = self.evaluate(value);
+        let mut dur = 0.0f32;
+        for (c, w) in weights.iter() {
+            if *c < clips.len() {
+                dur += clips[*c].duration() * *w;
+            }
+        }
+        dur
+    }
+
+    /// Samples this blend space into `pose` at parameter `value` and playback `time` (or
+    /// normalized `phase` in `0..1` when [BlendSpace1D::phase_sync] is true).
+    pub fn sample(&self, clips: [Clip], value: f32, time: f32, phase: f32, looping: bool, pose: &mut Pose) {
+        let weights = self.evaluate(value);
+        if weights.is_empty() {
+            return;
+        }
+        let mut accum = 0.0f32;
+        for i in 0..weights.len() {
+            let (clip_idx, w) = weights[i];
+            if clip_idx >= clips.len() || w <= 0.0001 {
+                continue;
+            }
+            let clip = &clips[clip_idx];
+            let sample_t = if self.phase_sync { phase * clip.duration() } else { time };
+            if accum <= 0.0001 {
+                pose.sample(clip, sample_t, looping);
+                accum = w;
+            } else {
+                let next_accum = accum + w;
+                pose.blend_clip(clip, sample_t, looping, w / next_accum);
+                accum = next_accum;
+            }
+        }
+    }
+}
+
+/// One clip placed in a 2D parameter plane (e.g. `(strafe, forward)`).
+#[copy]
+pub struct BlendPoint2D {
+    /// 2D parameter coordinates where this clip has weight `1.0`.
+    pub position: Vec2,
+    /// Index into the clip list.
+    pub clip: usize,
+}
+
+/// Blends skeletal clips across a 2D parameter plane (e.g. 8-way directional locomotion)
+/// using normalized inverse-distance weighting with exact interpolation at sample points.
+pub struct BlendSpace2D {
+    points: Vec<BlendPoint2D>,
+    /// When true (default), samples active clips at the same normalized `[0..1)` cycle.
+    pub phase_sync: bool,
+}
+
+impl BlendSpace2D {
+    /// Empty 2D blend space with phase synchronization enabled.
+    pub fn new() -> BlendSpace2D {
+        BlendSpace2D { points: Vec::new(), phase_sync: true }
+    }
+
+    /// Toggles normalized cycle-phase synchronization.
+    pub fn with_phase_sync(mut self, phase_sync: bool) -> BlendSpace2D {
+        self.phase_sync = phase_sync;
+        self
+    }
+
+    /// Adds a clip at 2D parameter `position`.
+    pub fn add(&mut self, position: Vec2, clip: usize) {
+        self.points.push(BlendPoint2D { position, clip });
+    }
+
+    /// Returns `(clip_index, weight)` pairs whose weights sum to `1.0` for `value`.
+    pub fn evaluate(&self, value: Vec2) -> Vec<(usize, f32)> {
+        let mut out: Vec<(usize, f32)> = Vec::new();
+        let n = self.points.len();
+        if n == 0 {
+            return out;
+        }
+        if n == 1 {
+            out.push((self.points[0].clip, 1.0));
+            return out;
+        }
+        // Check exact hit first
+        for p in self.points.iter() {
+            if (value - p.position).length_squared() < 1e-6 {
+                out.push((p.clip, 1.0));
+                return out;
+            }
+        }
+        // Shepard inverse-distance squared weights
+        let mut sum = 0.0f32;
+        let mut raw: Vec<(usize, f32)> = Vec::with_capacity(n);
+        for p in self.points.iter() {
+            let d2 = (value - p.position).length_squared();
+            let w = 1.0 / d2;
+            sum += w;
+            raw.push((p.clip, w));
+        }
+        for (c, w) in raw.iter() {
+            let norm = *w / sum;
+            if norm > 0.001 {
+                out.push((*c, norm));
+            }
+        }
+        out
+    }
+
+    /// Weighted duration of active clips at `value`.
+    pub fn blended_duration(&self, clips: [Clip], value: Vec2) -> f32 {
+        let weights = self.evaluate(value);
+        let mut dur = 0.0f32;
+        for (c, w) in weights.iter() {
+            if *c < clips.len() {
+                dur += clips[*c].duration() * *w;
+            }
+        }
+        dur
+    }
+
+    /// Samples this 2D blend space into `pose`.
+    pub fn sample(&self, clips: [Clip], value: Vec2, time: f32, phase: f32, looping: bool, pose: &mut Pose) {
+        let weights = self.evaluate(value);
+        if weights.is_empty() {
+            return;
+        }
+        let mut accum = 0.0f32;
+        for i in 0..weights.len() {
+            let (clip_idx, w) = weights[i];
+            if clip_idx >= clips.len() || w <= 0.0001 {
+                continue;
+            }
+            let clip = &clips[clip_idx];
+            let sample_t = if self.phase_sync { phase * clip.duration() } else { time };
+            if accum <= 0.0001 {
+                pose.sample(clip, sample_t, looping);
+                accum = w;
+            } else {
+                let next_accum = accum + w;
+                pose.blend_clip(clip, sample_t, looping, w / next_accum);
+                accum = next_accum;
+            }
+        }
+    }
+}

@@ -46,7 +46,7 @@ pub(super) struct Scope<'cx> {
 
 impl<'cx> Debug<'cx> {
     pub fn new(cx: &'cx Context, module: &Module<'cx>, name: &str, paths: &SourcePaths, optimized: bool) -> Debug<'cx> {
-        let root = paths.root.to_string_lossy();
+        let root = paths.package_dir(name).to_string_lossy();
         let (builder, unit) = module.create_debug_info_builder(
             true,
             DWARFSourceLanguage::C99,

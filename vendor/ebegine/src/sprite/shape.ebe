@@ -1,0 +1,215 @@
+//! Triangles of a 2D world: shapes built on the CPU and meshes kept on the GPU, drawn in a
+//! [Scene2d] among its sprites in the order of their depth.
+
+use core::math3d::{Vec2, Vec4};
+use ebegine::gpu;
+use ebegine::gpu::{Buffer, BufferKind, Gpu};
+use gfx_core::Rect;
+
+/// Triangles built on the CPU: each vertex a place (in units about the placement's
+/// position), texture coordinates (0 to 1 across the placement's part of its texture), a
+/// colour in linear light and four numbers of its own, which a material reads as the
+/// starting `extra1`. Drawn with [Scene2d::add_shape], or kept on the GPU as a [Mesh2d].
+///
+/// ```ebe no_run
+/// # use core::math3d::{Vec2, Vec4};
+/// # use ebegine::app::{App, AppDesc};
+/// # let app = App::new(&AppDesc::new("Game", 1280, 720))?;
+/// # let mut scene = Scene2d::new(app.gpu(), app.format(), 1)?;
+/// # use ebegine::gpu::Blend;
+/// # let glow = scene.plain(app.gpu(), Blend::Additive)?;
+/// # let points = [Vec2::new(0.0, 0.0), Vec2::new(40.0, 10.0), Vec2::new(80.0, 0.0)];
+/// let mut trail = Shape2d::new();
+/// trail.ribbon(points.as_slice(), [6.0, 1.0].as_slice(), [Vec4::new(1.0, 0.6, 0.2, 1.0)].as_slice());
+/// scene.add_shape(&trail, Sprite::placing(scene.white(), Vec2::ZERO).at_z(1.45).in_material(glow));
+/// ```
+pub struct Shape2d {
+    vertices: Vec<f32>,
+    indices: Vec<u32>,
+}
+
+impl Shape2d {
+    /// No triangles.
+    pub fn new() -> Shape2d {
+        Shape2d { vertices: Vec::new(), indices: Vec::new() }
+    }
+
+    /// Forgets the triangles, keeping the room they took.
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+    }
+
+    /// How many vertices there are.
+    pub fn len(&self) -> usize {
+        self.vertices.len() / MESH_FLOATS
+    }
+
+    /// Whether there are no triangles.
+    pub fn is_empty(&self) -> bool {
+        self.indices.len() == 0
+    }
+
+    /// How many indices there are: three a triangle.
+    pub fn index_count(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Adds a vertex; gives its number, for [Shape2d::triangle].
+    pub fn vertex(&mut self, at: Vec2, uv: Vec2, color: Vec4, data: Vec4) -> u32 {
+        let number = self.len() as u32;
+        self.vertices.extend_from_slice([at.x, at.y, uv.x, uv.y, color.x, color.y, color.z, color.w, data.x, data.y, data.z, data.w].as_slice());
+        number
+    }
+
+    /// Adds a triangle of three vertices by their numbers.
+    pub fn triangle(&mut self, a: u32, b: u32, c: u32) {
+        self.indices.push(a);
+        self.indices.push(b);
+        self.indices.push(c);
+    }
+
+    /// Adds two triangles of four vertices in order round their edge.
+    pub fn quad(&mut self, a: u32, b: u32, c: u32, d: u32) {
+        self.triangle(a, b, c);
+        self.triangle(a, c, d);
+    }
+
+    /// A rectangle of one colour, texture coordinates (0, 0) at its corner `rect.x`,
+    /// `rect.y` and (1, 1) at the opposite one.
+    pub fn rect(&mut self, rect: Rect, color: Vec4) {
+        let zero = Vec4::new(0.0, 0.0, 0.0, 0.0);
+        let (x0, y0, x1, y1) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        let a = self.vertex(Vec2::new(x0, y0), Vec2::new(0.0, 0.0), color, zero);
+        let b = self.vertex(Vec2::new(x1, y0), Vec2::new(1.0, 0.0), color, zero);
+        let c = self.vertex(Vec2::new(x1, y1), Vec2::new(1.0, 1.0), color, zero);
+        let d = self.vertex(Vec2::new(x0, y1), Vec2::new(0.0, 1.0), color, zero);
+        self.quad(a, b, c, d);
+    }
+
+    /// A disc of `segments` triangles about its centre, coloured `center` there and `rim`
+    /// at its edge, with texture coordinates over the square about it. Its own four numbers
+    /// are the distance from the centre as a fraction of the radius, then the angle.
+    pub fn disc(&mut self, center: Vec2, radius: f32, segments: u32, middle: Vec4, rim: Vec4) {
+        let n = if segments < 3 { 3 } else { segments };
+        let hub = self.vertex(center, Vec2::new(0.5, 0.5), middle, Vec4::new(0.0, 0.0, 0.0, 0.0));
+        let mut i = 0;
+        while i <= n {
+            let angle = i as f32 / n as f32 * 6.2831855;
+            let (sin, cos) = (angle.sin(), angle.cos());
+            self.vertex(Vec2::new(center.x + cos * radius, center.y + sin * radius), Vec2::new(0.5 + 0.5 * cos, 0.5 - 0.5 * sin), rim, Vec4::new(1.0, angle, 0.0, 0.0));
+            if i > 0 {
+                self.triangle(hub, hub + i, hub + i + 1);
+            }
+            i += 1;
+        }
+    }
+
+    /// A band along `points`, as a line renderer, a trail, a chain or a beam is: as wide
+    /// at each point as `widths` says and of the colour `colors` says (one of either is for
+    /// every point; otherwise one a point), its joins mitred. The texture's `u` goes from 0
+    /// to 1 along it and `v` from 0 to 1 across it; its own four numbers are the distance
+    /// along it in units and its whole length.
+    pub fn ribbon(&mut self, points: [Vec2], widths: [f32], colors: [Vec4]) {
+        let n = points.len();
+        if n < 2 || widths.len() == 0 || colors.len() == 0 {
+            return;
+        }
+        let mut total = 0.0;
+        let mut i = 1;
+        while i < n {
+            total += (points[i] - points[i - 1]).length();
+            i += 1;
+        }
+        let length = if total > 0.0 { total } else { 1.0 };
+        let first = self.len() as u32;
+        let mut along = 0.0;
+        let mut i = 0;
+        while i < n {
+            if i > 0 {
+                along += (points[i] - points[i - 1]).length();
+            }
+            let before = if i > 0 { direction(points[i] - points[i - 1]) } else { direction(points[1] - points[0]) };
+            let after = if i + 1 < n { direction(points[i + 1] - points[i]) } else { before };
+            let mut tangent = before + after;
+            if tangent.length() < 0.0001 {
+                tangent = before;
+            }
+            let tangent = direction(tangent);
+            let normal = Vec2::new(-tangent.y, tangent.x);
+            // the mitre is longer where the band turns, but not more than twice as long
+            let side = Vec2::new(-before.y, before.x);
+            let cos = normal.x * side.x + normal.y * side.y;
+            let stretch = 1.0 / (if cos > 0.5 { cos } else { 0.5 });
+            let half = (if widths.len() == n { widths[i] } else { widths[0] }) * 0.5 * stretch;
+            let color = if colors.len() == n { colors[i] } else { colors[0] };
+            let u = along / length;
+            let data = Vec4::new(along, total, 0.0, 0.0);
+            self.vertex(points[i] + normal * half, Vec2::new(u, 0.0), color, data);
+            self.vertex(points[i] - normal * half, Vec2::new(u, 1.0), color, data);
+            if i > 0 {
+                let at = first + (i as u32) * 2;
+                self.quad(at - 2, at, at + 1, at - 1);
+            }
+            i += 1;
+        }
+    }
+}
+
+fn direction(v: Vec2) -> Vec2 {
+    let length = v.length();
+    if length > 0.0 { v * (1.0 / length) } else { Vec2::new(1.0, 0.0) }
+}
+
+/// Triangles kept on the GPU, drawn with [Scene2d::add_mesh] as often as a frame likes
+/// without being sent again.
+pub struct Mesh2d {
+    vertices: Option<Buffer>,
+    indices: Option<Buffer>,
+    count: u32,
+}
+
+impl Mesh2d {
+    /// A mesh of a shape's triangles.
+    pub fn new(gpu: &Gpu, shape: &Shape2d) -> Mesh2d {
+        let mut mesh = Mesh2d { vertices: None, indices: None, count: 0 };
+        mesh.update(gpu, shape);
+        mesh
+    }
+
+    /// Puts a shape's triangles in place of the mesh's, in the same buffers when they fit.
+    pub fn update(&mut self, gpu: &Gpu, shape: &Shape2d) {
+        self.count = shape.indices.len() as u32;
+        if self.count == 0 {
+            return;
+        }
+        let vertex_bytes = (shape.vertices.len() * 4) as u64;
+        let index_bytes = (shape.indices.len() * 4) as u64;
+        let vertices_fit = match &self.vertices {
+            Some(buffer) => buffer.size() >= vertex_bytes,
+            None => false,
+        };
+        if !vertices_fit {
+            self.vertices = Some(gpu.buffer("2d mesh", BufferKind::Vertex, vertex_bytes));
+        }
+        let indices_fit = match &self.indices {
+            Some(buffer) => buffer.size() >= index_bytes,
+            None => false,
+        };
+        if !indices_fit {
+            self.indices = Some(gpu.buffer("2d mesh indices", BufferKind::Index, index_bytes));
+        }
+        match (&self.vertices, &self.indices) {
+            (Some(vertices), Some(indices)) => {
+                gpu.write_buffer(vertices, 0, gpu::bytes_of(shape.vertices.as_slice()));
+                gpu.write_buffer(indices, 0, gpu::bytes_of(shape.indices.as_slice()));
+            }
+            _ => {}
+        }
+    }
+
+    /// How many indices the mesh draws.
+    pub fn index_count(&self) -> u32 {
+        self.count
+    }
+}

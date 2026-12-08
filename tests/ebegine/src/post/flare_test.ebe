@@ -1,0 +1,137 @@
+// The glints of a lens: a bright light leaves copies of itself across the middle of the
+// picture, and dirt on the lens brightens them.
+
+use ebegine::gpu::{Format, Gpu, Texture, TextureDesc};
+use ebegine::post::{FlareSettings, LensFlare};
+use ebegine::render;
+use ebegine::render::{FrameGraph, ViewId};
+use ebegine::shader::Library;
+use gfx_core::Image;
+
+/// A dark picture of half floats, 64 by 64, with a bright square of four texels a side
+/// whose corner is at `x`, `y`.
+fn lamp_at(gpu: &Gpu, x: u32, y: u32, light: f32) -> Texture {
+    let texture = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba16Float));
+    let mut bytes: Vec<u8> = Vec::new();
+    for row in 0..64u32 {
+        for column in 0..64u32 {
+            let lit = column >= x && column < x + 4 && row >= y && row < y + 4;
+            let v = if lit { light } else { 0.01 };
+            for part in [v, v, v, 1.0] {
+                let half = render::half_bits(part);
+                bytes.push((half & 0xff) as u8);
+                bytes.push((half >> 8) as u8);
+            }
+        }
+    }
+    gpu.write_texture(&texture, 0, 0, bytes.as_slice());
+    texture
+}
+
+/// The light of every texel of a 64 by 64 picture of half floats: the mean of its colours.
+fn lights_of(gpu: &Gpu, texture: &Texture) -> Vec<f32> {
+    let bytes = gpu.read_texture(texture, 0, 0).unwrap();
+    let mut found: Vec<f32> = Vec::new();
+    for i in 0..64 * 64 {
+        let mut sum = 0.0f32;
+        for part in 0..3 {
+            let at = i * 8 + part * 2;
+            sum += render::half_to_f32(bytes[at] as u16 | (bytes[at + 1] as u16) << 8);
+        }
+        found.push(sum / 3.0);
+    }
+    found
+}
+
+/// The most light in the square of texels from `x0`, `y0` to `x1`, `y1`.
+fn most_in(lights: [f32], x0: usize, y0: usize, x1: usize, y1: usize) -> f32 {
+    let mut most = 0.0f32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            most = most.max(lights[y * 64 + x]);
+        }
+    }
+    most
+}
+
+/// The glint at `x`, `y`: its light above the dark picture's.
+fn glint_at(lights: [f32], x: usize, y: usize) -> f32 {
+    lights[y * 64 + x] - 0.01
+}
+
+fn glinted(gpu: &Gpu, flare: &mut LensFlare, graph: &mut FrameGraph, light: &Texture, settings: &FlareSettings) -> Texture {
+    graph.begin();
+    let encoder = gpu.encoder("frame");
+    let out = flare.apply(gpu, &encoder, graph, ViewId::MAIN, light, settings);
+    gpu.submit(encoder);
+    out
+}
+
+fn lens(gpu: &Gpu) -> LensFlare {
+    let mut library = Library::new();
+    match LensFlare::new(gpu, &mut library) {
+        Ok(flare) => flare,
+        Err(error) => panic("no lens: {}", error.message()),
+    }
+}
+
+#[test]
+fn a_bright_light_leaves_ghosts_across_the_middle() {
+    let gpu = Gpu::headless().unwrap();
+    let mut flare = lens(&gpu);
+    let mut graph = FrameGraph::new();
+    // a lamp in the top left corner, far past the threshold
+    let light = lamp_at(&gpu, 8, 8, 400.0);
+    let settings = FlareSettings::new().with_intensity(0.05);
+    let out = glinted(&gpu, &mut flare, &mut graph, &light, &settings);
+    assert(graph.has("flare bright") && graph.has("flare ghosts") && graph.has("flare smoothed") && graph.has("flare"));
+    let (before, after) = (lights_of(&gpu, &light), lights_of(&gpu, &out));
+    // the lamp is as it was, and its first ghost is where it would be mirrored across the
+    // middle: towards the bottom right
+    assert(after[10 * 64 + 10] >= before[10 * 64 + 10]);
+    let mirrored = most_in(after.as_slice(), 44, 44, 60, 60);
+    let corner = most_in(after.as_slice(), 0, 48, 12, 63);
+    println("in the mirrored corner {}, in the other {}", mirrored, corner);
+    // (the dark picture is 0.01 everywhere)
+    assert(mirrored - 0.01 > 0.02 && corner - 0.01 < 0.1 * (mirrored - 0.01));
+    // a light under the threshold leaves none
+    let dim = lamp_at(&gpu, 8, 8, 1.0);
+    let out = glinted(&gpu, &mut flare, &mut graph, &dim, &settings);
+    let (before, after) = (lights_of(&gpu, &dim), lights_of(&gpu, &out));
+    for i in 0..64 * 64 {
+        assert((before[i] - after[i]).abs() < 0.001);
+    }
+    // nor do glints of no brightness, which give the light back
+    let same = glinted(&gpu, &mut flare, &mut graph, &light, &settings.with_intensity(0.0));
+    assert_eq(same.view().id(), light.view().id());
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn dirt_on_the_lens_brightens_the_glints_where_it_is() {
+    let gpu = Gpu::headless().unwrap();
+    let mut flare = lens(&gpu);
+    let mut graph = FrameGraph::new();
+    // a lamp at the middle of the top, whose ghosts fall down the middle of the picture
+    let light = lamp_at(&gpu, 30, 4, 400.0);
+    let settings = FlareSettings { halo: 0.0, ..FlareSettings::new().with_intensity(0.05) };
+    let clean = lights_of(&gpu, &glinted(&gpu, &mut flare, &mut graph, &light, &settings));
+    // dirt over the right half
+    let mut pixels: Vec<u8> = Vec::new();
+    for _ in 0..8 {
+        for column in 0..8 {
+            let v: u8 = if column >= 4 { 255 } else { 0 };
+            pixels.extend_from_slice([v, v, v, 255].as_slice());
+        }
+    }
+    flare.set_dirt(&gpu, &Image::from_rgba(8, 8, pixels));
+    let dirty = lights_of(&gpu, &glinted(&gpu, &mut flare, &mut graph, &light, &FlareSettings { dirt: 2.0, ..settings }));
+    // down the middle, on the left of it the same, on the right three times as bright
+    let (clean_left, clean_right) = (glint_at(clean.as_slice(), 27, 50), glint_at(clean.as_slice(), 36, 50));
+    let (dirty_left, dirty_right) = (glint_at(dirty.as_slice(), 27, 50), glint_at(dirty.as_slice(), 36, 50));
+    println("clean {} {}, dirty {} {}", clean_left, clean_right, dirty_left, dirty_right);
+    assert(clean_right > 0.001);
+    assert((dirty_left - clean_left).abs() < 0.1 * clean_left + 0.0005);
+    assert(dirty_right > 2.5 * clean_right);
+    assert_eq(gpu.error_count(), 0);
+}

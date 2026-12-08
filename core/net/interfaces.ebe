@@ -1,0 +1,363 @@
+// The network interfaces of this machine and their addresses.
+
+use core::io::{Error, ErrorKind};
+use core::os;
+
+/// One address of a network interface of this machine, as [interfaces] lists them. An
+/// interface with several addresses (an IPv4 one and IPv6 ones, say) comes once for each.
+pub struct Interface {
+    /// The interface's name: `en0`, `eth0`, `lo`, or on Windows the name the user sees,
+    /// such as `Wi-Fi`.
+    pub name: String,
+    /// The system's number for the interface, as an IPv6 scope takes it; 0 when unknown.
+    pub index: u32,
+    /// The address.
+    pub ip: IpAddr,
+    /// Which bits of [Interface::ip] are the network's, when the system says.
+    pub netmask: Option<IpAddr>,
+    /// Where a message to every machine on the network goes, for an IPv4 address of an
+    /// interface that can broadcast.
+    pub broadcast: Option<Ipv4Addr>,
+    /// Whether the interface is up.
+    pub up: bool,
+    /// Whether the interface only reaches this machine.
+    pub loopback: bool,
+}
+
+impl Interface {
+    /// How many leading bits of the address are the network's, from [Interface::netmask].
+    pub fn prefix_len(&self) -> Option<u32> {
+        let mask = match self.netmask {
+            Some(mask) => mask,
+            None => return None,
+        };
+        let mut bits = 0u32;
+        match mask {
+            IpAddr::V4(v4) => {
+                for b in v4.octets() {
+                    bits += (b as u32).count_ones();
+                }
+            }
+            IpAddr::V6(v6) => {
+                for b in v6.octets() {
+                    bits += (b as u32).count_ones();
+                }
+            }
+        }
+        Some(bits)
+    }
+}
+
+impl Fmt for Interface {
+    fn fmt(&self, out: &mut String) {
+        out.push_str(self.name.as_str());
+        out.push_str(" ");
+        fmt_into(&self.ip, out);
+        if let Some(bits) = self.prefix_len() {
+            out.push_str("/");
+            fmt_into(&bits, out);
+        }
+    }
+}
+
+/// The addresses of this machine's network interfaces, loopback ones included: what a
+/// program looks through to broadcast on each local network, or to tell a player which
+/// address to join. Interfaces that are down are listed too, with [Interface::up] false.
+///
+/// In the browser there is nothing to list, and the answer is empty.
+///
+/// ```
+/// use core::net;
+///
+/// for interface in &net::interfaces().unwrap() {
+///     if interface.up && !interface.loopback {
+///         if let Some(broadcast) = interface.broadcast {
+///             println("{}: broadcast to {}", interface, broadcast);
+///         }
+///     }
+/// }
+/// ```
+pub fn interfaces() -> Result<Vec<Interface>, Error> {
+    system_interfaces()
+}
+
+#[cfg(linux_like, arch = "wasm32")]
+fn system_interfaces() -> Result<Vec<Interface>, Error> {
+    Ok(Vec::new())
+}
+
+// Unix: `getifaddrs`, whose list has the same shape on macOS and Linux.
+
+#[cfg(family = "unix")]
+extern "C" {
+    fn getifaddrs(list: **IfAddrs) -> i32;
+    fn freeifaddrs(list: *IfAddrs);
+    fn if_nametoindex(name: *u8) -> u32;
+}
+
+/// C's `struct ifaddrs`. `broadcast` is the other end instead on a point-to-point link.
+#[cfg(family = "unix")]
+#[copy]
+struct IfAddrs {
+    next: *IfAddrs,
+    name: *u8,
+    flags: u32,
+    address: *u8,
+    netmask: *u8,
+    broadcast: *u8,
+    data: *u8,
+}
+
+const IFF_UP: u32 = 1;
+const IFF_BROADCAST: u32 = 2;
+const IFF_LOOPBACK: u32 = 8;
+
+#[cfg(family = "unix", not(arch = "wasm32"))]
+fn system_interfaces() -> Result<Vec<Interface>, Error> {
+    let mut list: *IfAddrs = null();
+    if unchecked { getifaddrs(&mut list as **IfAddrs) } != 0 {
+        return Err(Error::last("listing the network interfaces"));
+    }
+    let mut found: Vec<Interface> = Vec::new();
+    let mut at = list;
+    while !at.is_null() {
+        let entry = unchecked { *at };
+        at = entry.next;
+        if entry.address.is_null() || entry.name.is_null() {
+            continue;
+        }
+        let family = unchecked { family_at(entry.address) };
+        let ip = match unchecked { ip_at(entry.address, family) } {
+            Some(ip) => ip,
+            None => continue,
+        };
+        let netmask = unchecked { ip_at(entry.netmask, family) };
+        let broadcast = if entry.flags & IFF_BROADCAST != 0 {
+            match unchecked { ip_at(entry.broadcast, family) } {
+                Some(IpAddr::V4(v4)) => Some(v4),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let index = unchecked { if_nametoindex(entry.name) };
+        let interface = Interface {
+            name: String::from_utf8_lossy(unchecked { os::c_bytes(entry.name) }),
+            index,
+            ip,
+            netmask,
+            broadcast,
+            up: entry.flags & IFF_UP != 0,
+            loopback: entry.flags & IFF_LOOPBACK != 0,
+        };
+        found.push(interface);
+    }
+    unchecked {
+        freeifaddrs(list);
+    }
+    Ok(found)
+}
+
+/// The family of the system's address at `address`.
+#[cfg(family = "unix")]
+unchecked fn family_at(address: *u8) -> i32 {
+    let head: [u8; 2] = [address.read(), address.add(1).read()];
+    family_in(head.as_slice())
+}
+
+/// How many bytes of the address at `address` there are. macOS says in its first byte, and
+/// a netmask can be shorter than an address, with the rest taken as zeros.
+#[cfg(apple)]
+unchecked fn address_bytes(address: *u8, family: i32) -> usize {
+    let said = address.read() as usize;
+    let room = if family == AF_INET { 16 } else { 28 };
+    if said < room { said } else { room }
+}
+
+#[cfg(linux_like)]
+unchecked fn address_bytes(_address: *u8, family: i32) -> usize {
+    if family == AF_INET { 16 } else { 28 }
+}
+
+/// The IP address of the system's address at `address`, taken as of `family` (a netmask
+/// on macOS may not say its family); `None` for an address of another family.
+#[cfg(family = "unix")]
+unchecked fn ip_at(address: *u8, family: i32) -> Option<IpAddr> {
+    if address.is_null() || (family != AF_INET && family != AF_INET6) {
+        return None;
+    }
+    let mut raw = RawAddress::empty();
+    let count = address_bytes(address, family);
+    let mut i = 0;
+    while i < count {
+        raw.bytes[i] = address.add(i).read();
+        i += 1;
+    }
+    let length: u32 = if family == AF_INET { 16 } else { 28 };
+    put_family(raw.bytes.as_mut_slice(), length, family);
+    raw.length = length;
+    match SocketAddr::from_raw(&raw) {
+        Some(address) => Some(address.ip()),
+        None => None,
+    }
+}
+
+// Windows: `GetAdaptersAddresses`, an adapter at a time with its addresses under it.
+
+#[cfg(os = "windows")]
+#[link(name = "iphlpapi")]
+extern "C" {
+    fn GetAdaptersAddresses(family: u32, flags: u32, reserved: *u8, adapters: *u8, size: *u32) -> u32;
+}
+
+/// The start of Windows's `IP_ADAPTER_ADDRESSES`, as far as this package reads it.
+#[cfg(os = "windows")]
+#[copy]
+struct Adapter {
+    length: u32,
+    index: u32,
+    next: *Adapter,
+    adapter_name: *u8,
+    first_unicast: *UnicastAddress,
+    first_anycast: *u8,
+    first_multicast: *u8,
+    first_dns_server: *u8,
+    dns_suffix: *u16,
+    description: *u16,
+    friendly_name: *u16,
+    physical_address: u64,
+    physical_length: u32,
+    flags: u32,
+    mtu: u32,
+    if_type: u32,
+    oper_status: u32,
+    ipv6_index: u32,
+}
+
+/// The start of Windows's `IP_ADAPTER_UNICAST_ADDRESS`.
+#[cfg(os = "windows")]
+#[copy]
+struct UnicastAddress {
+    length: u32,
+    flags: u32,
+    next: *UnicastAddress,
+    address: *u8,
+    address_length: i32,
+    padding: i32,
+    prefix_origin: i32,
+    suffix_origin: i32,
+    dad_state: i32,
+    valid_lifetime: u32,
+    preferred_lifetime: u32,
+    lease_lifetime: u32,
+    prefix_length: u8,
+}
+
+/// Leave out anycast, multicast and DNS server addresses.
+const GAA_SKIPPED: u32 = 0x2 | 0x4 | 0x8;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_OPER_STATUS_UP: u32 = 1;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_NO_DATA: u32 = 232;
+
+#[cfg(os = "windows")]
+fn system_interfaces() -> Result<Vec<Interface>, Error> {
+    let mut found: Vec<Interface> = Vec::new();
+    // in u64s, for the alignment of the pointers in it
+    let mut room: Vec<u64> = Vec::new();
+    room.resize(2048, 0);
+    let mut tries = 0;
+    loop {
+        let mut size = (room.len() * 8) as u32;
+        let status = unchecked { GetAdaptersAddresses(0, GAA_SKIPPED, null(), room.as_mut_slice().ptr() as *u8, &mut size as *u32) };
+        if status == 0 {
+            break;
+        }
+        if status == ERROR_NO_DATA {
+            return Ok(found);
+        }
+        tries += 1;
+        if status != ERROR_BUFFER_OVERFLOW || tries > 4 {
+            return Err(Error::from_code(os::error_code(status), "listing the network interfaces"));
+        }
+        room.resize((size as usize + 7) / 8, 0);
+    }
+    let mut adapter = room.as_mut_slice().ptr() as *Adapter;
+    while !adapter.is_null() {
+        let a = unchecked { *adapter };
+        adapter = a.next;
+        let name = if a.friendly_name.is_null() { String::new() } else { unchecked { os::from_wide_ptr(a.friendly_name) } };
+        let mut unicast = a.first_unicast;
+        while !unicast.is_null() {
+            let u = unchecked { *unicast };
+            unicast = u.next;
+            if u.address.is_null() {
+                continue;
+            }
+            let mut raw = RawAddress::empty();
+            let count = if u.address_length < 0 { 0 } else if u.address_length > 28 { 28 } else { u.address_length as usize };
+            let mut i = 0;
+            while i < count {
+                raw.bytes[i] = unchecked { u.address.add(i).read() };
+                i += 1;
+            }
+            raw.length = count as u32;
+            let ip = match SocketAddr::from_raw(&raw) {
+                Some(address) => address.ip(),
+                None => continue,
+            };
+            let loopback = a.if_type == IF_TYPE_SOFTWARE_LOOPBACK;
+            let netmask = netmask_of(ip, u.prefix_length as u32);
+            let broadcast = match (ip, netmask) {
+                (IpAddr::V4(v4), IpAddr::V4(mask)) if !loopback => {
+                    let o = v4.octets();
+                    let m = mask.octets();
+                    Some(Ipv4Addr::new(o[0] | !m[0], o[1] | !m[1], o[2] | !m[2], o[3] | !m[3]))
+                }
+                _ => None,
+            };
+            let interface = Interface {
+                name: name.clone(),
+                index: if ip.is_ipv4() || a.ipv6_index == 0 { a.index } else { a.ipv6_index },
+                ip,
+                netmask: Some(netmask),
+                broadcast,
+                up: a.oper_status == IF_OPER_STATUS_UP,
+                loopback,
+            };
+            found.push(interface);
+        }
+    }
+    Ok(found)
+}
+
+/// The netmask of `prefix` leading bits, for an address of `ip`'s family.
+fn netmask_of(ip: IpAddr, prefix: u32) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => {
+            let mut o: [u8; 4] = [0; 4];
+            fill_mask(o.as_mut_slice(), prefix);
+            IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3]))
+        }
+        IpAddr::V6(_) => {
+            let mut o: [u8; 16] = [0; 16];
+            fill_mask(o.as_mut_slice(), prefix);
+            IpAddr::V6(Ipv6Addr::from_octets(o))
+        }
+    }
+}
+
+fn fill_mask(bytes: [mut u8], prefix: u32) {
+    let mut left = prefix;
+    let mut i = 0;
+    while i < bytes.len() && left > 0 {
+        if left >= 8 {
+            bytes[i] = 0xff;
+            left -= 8;
+        } else {
+            bytes[i] = (0xff00u32 >> left) as u8;
+            left = 0;
+        }
+        i += 1;
+    }
+}

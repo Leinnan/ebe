@@ -1,0 +1,76 @@
+//! A meter for health and the like: a bar whose fill moves to a new value, with a pale
+//! "ghost" of a loss that lingers behind the fill and drains away, so a hit reads as a chunk
+//! knocked off. Here are the values only; whoever draws the bar reads them.
+
+/// What a meter shows. Tell it the new value with `set` and step it with `update`; a drawer
+/// fills the bar up to `shown`, and from there to `ghost` in the ghost's colour.
+#[copy]
+#[reflect]
+pub struct Meter {
+    /// The value it stands for, from 0 to 1.
+    pub fraction: f32,
+    /// The fill drawn now, easing up to `fraction` on a gain and dropping to it on a loss.
+    pub shown: f32,
+    /// Where a loss started from; drains down to `shown`.
+    pub ghost: f32,
+    /// How fast the ghost drains, in fractions a second.
+    pub drain: f32,
+    /// How fast a gain fills, as a share of the way left per second.
+    pub rise: f32,
+}
+
+impl Meter {
+    /// A meter standing at `fraction`.
+    pub fn new(fraction: f32) -> Meter {
+        let f = fraction.clamp(0.0, 1.0);
+        Meter { fraction: f, shown: f, ghost: f, drain: 0.6, rise: 10.0 }
+    }
+
+    /// A new value: a loss leaves a ghost at the old fill, a gain fills up over a moment.
+    pub fn set(&mut self, fraction: f32) {
+        let f = fraction.clamp(0.0, 1.0);
+        if f < self.shown {
+            self.ghost = self.ghost.max(self.shown);
+            self.shown = f;
+        }
+        self.fraction = f;
+    }
+
+    /// Move on by `dt` seconds.
+    pub fn update(&mut self, dt: f32) {
+        if self.shown < self.fraction {
+            self.shown = self.shown.lerp(self.fraction, (self.rise * dt).min(1.0));
+            if self.fraction - self.shown < 0.002 {
+                self.shown = self.fraction;
+            }
+        }
+        if self.ghost > self.shown {
+            self.ghost = (self.ghost - self.drain * dt).max(self.shown);
+        } else {
+            self.ghost = self.shown;
+        }
+    }
+
+    /// Whether it has stopped moving.
+    pub fn is_settled(&self) -> bool {
+        self.shown == self.fraction && self.ghost <= self.shown
+    }
+
+    /// The share of the bar the ghost covers past the fill, from `shown` on: 0 without a loss
+    /// still draining.
+    pub fn ghost_span(&self) -> f32 {
+        (self.ghost - self.shown).max(0.0)
+    }
+
+    /// Whether the value is under `below`, where a drawer makes the fill pulse; never for a
+    /// `below` of 0.
+    pub fn is_low(&self, below: f32) -> bool {
+        below > 0.0 && self.fraction < below
+    }
+
+    /// How much brighter to draw the fill at `time` seconds while the value is under `below`:
+    /// a wave from 0 to 0.5, six radians a second; 0 while the value is not low.
+    pub fn pulse(&self, below: f32, time: f32) -> f32 {
+        if self.is_low(below) { 0.25 + 0.25 * (time * 6.0).sin() } else { 0.0 }
+    }
+}

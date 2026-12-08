@@ -1,0 +1,108 @@
+//! Deterministic value-type input snapshots (MonoGame `KeyboardState`/`MouseState`/
+//! `GamePadState` parity) for frame-to-frame edge comparisons, replay recording, rollback,
+//! and unit testing without an SDL window.
+
+use core::math3d::Vec2;
+
+/// Immutable value snapshot of keyboard, mouse, and gamepad state at one tick.
+pub struct InputSnapshot {
+    /// Bitset of held keys (6 x 64 = 384 keys covering `KEY_COUNT`).
+    pub keys: [u64; 6],
+    /// Mouse pointer position in framebuffer pixels.
+    pub mouse: Vec2,
+    /// Scroll wheel delta for this tick.
+    pub wheel: Vec2,
+    /// Bitmask of held mouse buttons.
+    pub mouse_buttons: u32,
+    /// Gamepad snapshots captured at this tick.
+    pub pads: Vec<PadSnapshot>,
+}
+
+impl InputSnapshot {
+    /// Empty snapshot with nothing held.
+    pub fn empty() -> InputSnapshot {
+        InputSnapshot {
+            keys: [0; 6],
+            mouse: Vec2::ZERO,
+            wheel: Vec2::ZERO,
+            mouse_buttons: 0,
+            pads: Vec::new(),
+        }
+    }
+
+    /// Captures the current state of `input` and `pads` into a plain value snapshot.
+    pub fn capture(input: &Input, pads: [PadSnapshot]) -> InputSnapshot {
+        let mut pad_vec: Vec<PadSnapshot> = Vec::with_capacity(pads.len());
+        for p in pads.iter() {
+            pad_vec.push(p.clone());
+        }
+        let mut keys = [0u64; 6];
+        for i in 0..6 {
+            keys[i] = input.held.bits[i] | input.injected.bits[i] | input.tapped.bits[i];
+        }
+        InputSnapshot {
+            keys,
+            mouse: input.mouse,
+            wheel: input.wheel,
+            mouse_buttons: input.buttons_down | input.buttons_tapped,
+            pads: pad_vec,
+        }
+    }
+
+    /// Sets or clears a key in this snapshot (handy for tests and synthetic replays).
+    pub fn set_key(&mut self, key: i32, down: bool) {
+        if key <= 0 || key >= KEY_COUNT {
+            return;
+        }
+        let i = (key / 64) as usize;
+        let bit = (1 as u64) << ((key % 64) as u64);
+        if down {
+            self.keys[i] = self.keys[i] | bit;
+        } else {
+            self.keys[i] = self.keys[i] & !bit;
+        }
+    }
+
+    /// Sets or clears a mouse button in this snapshot.
+    pub fn set_mouse_button(&mut self, button: i32, down: bool) {
+        let bit = button_bit(button);
+        if down {
+            self.mouse_buttons = self.mouse_buttons | bit;
+        } else {
+            self.mouse_buttons = self.mouse_buttons & !bit;
+        }
+    }
+
+    /// Whether `key` is held in this snapshot.
+    pub fn key_down(&self, key: i32) -> bool {
+        if key <= 0 || key >= KEY_COUNT {
+            return false;
+        }
+        self.keys[(key / 64) as usize] & ((1 as u64) << ((key % 64) as u64)) != 0
+    }
+
+    /// Whether `key` transitioned from up in `prev` to down in `self`.
+    pub fn key_pressed_since(&self, prev: &InputSnapshot, key: i32) -> bool {
+        self.key_down(key) && !prev.key_down(key)
+    }
+
+    /// Whether `key` transitioned from down in `prev` to up in `self`.
+    pub fn key_released_since(&self, prev: &InputSnapshot, key: i32) -> bool {
+        !self.key_down(key) && prev.key_down(key)
+    }
+
+    /// Whether mouse `button` is held in this snapshot.
+    pub fn mouse_down(&self, button: i32) -> bool {
+        self.mouse_buttons & button_bit(button) != 0
+    }
+
+    /// Whether mouse `button` was pressed since `prev`.
+    pub fn mouse_pressed_since(&self, prev: &InputSnapshot, button: i32) -> bool {
+        self.mouse_down(button) && !prev.mouse_down(button)
+    }
+
+    /// Whether mouse `button` was released since `prev`.
+    pub fn mouse_released_since(&self, prev: &InputSnapshot, button: i32) -> bool {
+        !self.mouse_down(button) && prev.mouse_down(button)
+    }
+}

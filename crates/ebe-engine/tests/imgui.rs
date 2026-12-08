@@ -389,8 +389,8 @@ fn the_package_checks_cleanly() {
 /// The examples type-check against the packages in this repository. No C compiler needed.
 #[test]
 fn the_examples_check_cleanly() {
-    let particles = include_str!("../../../examples/particles/src/main.ebe");
-    let explorer = include_str!("../../../examples/explorer/src/main.ebe");
+    let particles = include_str!("../../../vendor/imgui_raylib/examples/particles/main.ebe");
+    let explorer = include_str!("../../../vendor/imgui_glfw/examples/explorer/main.ebe");
     for (name, packages, main) in [
         ("particles", &["imgui", "imgui_raylib", "raylib"][..], particles),
         ("explorer", &["imgui", "imgui_glfw"][..], explorer),
@@ -398,11 +398,6 @@ fn the_examples_check_cleanly() {
         let ws = Workspace::with_manifest(&manifest(name, packages), &[("src/main.ebe", main)]);
         let found = problems(&ws);
         assert!(found.is_empty(), "{name}:\n{}", found.join("\n"));
-        let declared = ebe_engine::Workspace::load(&repo(&format!("examples/{name}"))).unwrap();
-        assert!(declared.errors.is_empty(), "{:?}", declared.errors);
-        for package in packages {
-            assert_eq!(declared.deps[*package].root, repo(&format!("vendor/{package}")));
-        }
     }
 }
 

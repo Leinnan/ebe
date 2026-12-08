@@ -1,0 +1,123 @@
+// Edges smoothed by their shapes: a slanted edge drawn with stairs comes out nearer to how
+// much of each texel it covers, and what has no stairs is left as it is.
+
+use ebegine::gpu::{Format, Gpu, Texture, TextureDesc};
+use ebegine::post::Smaa;
+use ebegine::render::FrameGraph;
+use ebegine::shader::Library;
+
+/// How much of the texel at `x`, `y` lies below the line `y = slope * x + at`, rows from
+/// the top: from sixteen by sixteen places in it.
+fn covered(x: u32, y: u32, slope: f32, at: f32) -> f32 {
+    let mut inside = 0;
+    for j in 0..16 {
+        for i in 0..16 {
+            let (px, py) = (x as f32 + (i as f32 + 0.5) / 16.0, y as f32 + (j as f32 + 0.5) / 16.0);
+            if py > slope * px + at {
+                inside += 1;
+            }
+        }
+    }
+    inside as f32 / 256.0
+}
+
+/// A picture of 64 by 64 bytes: white below the line, black above it, each texel as its
+/// middle is (stairs), and how much of each the line truly leaves white.
+fn stairs(gpu: &Gpu, slope: f32, at: f32) -> (Texture, Vec<f32>) {
+    let texture = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let (mut bytes, mut truth): (Vec<u8>, Vec<f32>) = (Vec::new(), Vec::new());
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let middle = (y as f32 + 0.5) > slope * (x as f32 + 0.5) + at;
+            let v: u8 = if middle { 255 } else { 0 };
+            bytes.extend_from_slice([v, v, v, 255].as_slice());
+            truth.push(covered(x, y, slope, at));
+        }
+    }
+    gpu.write_texture(&texture, 0, 0, bytes.as_slice());
+    (texture, truth)
+}
+
+fn smoothed(gpu: &Gpu, smaa: &mut Smaa, graph: &mut FrameGraph, picture: &Texture) -> Vec<f32> {
+    let out = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    graph.begin();
+    let encoder = gpu.encoder("frame");
+    smaa.apply(gpu, &encoder, graph, picture, out.view());
+    gpu.submit(encoder);
+    let bytes = gpu.read_texture(&out, 0, 0).unwrap();
+    let mut found: Vec<f32> = Vec::new();
+    for i in 0..64 * 64 {
+        found.push(bytes[i * 4] as f32 / 255.0);
+    }
+    found
+}
+
+/// The mean of how far `values` are from `truth`, over the texels the line passes through.
+fn off_from(values: [f32], truth: [f32]) -> f32 {
+    let (mut sum, mut count) = (0.0f32, 0);
+    for i in 0..values.len() {
+        if truth[i] > 0.001 && truth[i] < 0.999 {
+            sum += (values[i] - truth[i]).abs();
+            count += 1;
+        }
+    }
+    sum / count as f32
+}
+
+fn smoother(gpu: &Gpu) -> Smaa {
+    let mut library = Library::new();
+    match Smaa::new(gpu, &mut library) {
+        Ok(smaa) => smaa,
+        Err(error) => panic("nothing to smooth with: {}", error.message()),
+    }
+}
+
+#[test]
+fn a_slanted_edge_comes_out_nearer_to_what_it_covers() {
+    let gpu = Gpu::headless().unwrap();
+    let mut smaa = smoother(&gpu);
+    let mut graph = FrameGraph::new();
+    // nearly flat, steep, and the other way: each read along rows and along columns
+    for (slope, at) in [(0.2f32, 20.3f32), (-0.3, 45.1), (3.0, -60.0), (-2.5, 120.2)] {
+        let (picture, truth) = stairs(&gpu, slope, at);
+        let mut stepped: Vec<f32> = Vec::new();
+        let bytes = gpu.read_texture(&picture, 0, 0).unwrap();
+        for i in 0..64 * 64 {
+            stepped.push(bytes[i * 4] as f32 / 255.0);
+        }
+        let smooth = smoothed(&gpu, &mut smaa, &mut graph, &picture);
+        let (before, after) = (off_from(stepped.as_slice(), truth.as_slice()), off_from(smooth.as_slice(), truth.as_slice()));
+        println("slope {}: off by {} with stairs, {} smoothed", slope, before, after);
+        assert(after < before * 0.6);
+    }
+    assert(graph.has("smaa edges") && graph.has("smaa weights"));
+    assert(smaa.take_errors().len() == 0);
+    assert_eq(gpu.error_count(), 0);
+}
+
+#[test]
+fn what_has_no_stairs_is_left_as_it_is() {
+    let gpu = Gpu::headless().unwrap();
+    let mut smaa = smoother(&gpu);
+    let mut graph = FrameGraph::new();
+    // a straight edge down the whole of the middle: no steps, nothing to smooth
+    let texture = gpu.texture(&TextureDesc::target(64, 64, Format::Rgba8));
+    let mut bytes: Vec<u8> = Vec::new();
+    for _ in 0..64u32 {
+        for x in 0..64u32 {
+            let v: u8 = if x >= 32 { 200 } else { 30 };
+            bytes.extend_from_slice([v, v, v, 255].as_slice());
+        }
+    }
+    gpu.write_texture(&texture, 0, 0, bytes.as_slice());
+    let smooth = smoothed(&gpu, &mut smaa, &mut graph, &texture);
+    let mut changed = 0;
+    for i in 0..64 * 64 {
+        if (smooth[i] * 255.0 - bytes[i * 4] as f32).abs() > 1.5 {
+            changed += 1;
+        }
+    }
+    println("{} texels changed", changed);
+    assert_eq(changed, 0);
+    assert_eq(gpu.error_count(), 0);
+}

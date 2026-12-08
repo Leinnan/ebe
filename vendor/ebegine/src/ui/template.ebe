@@ -1,0 +1,1529 @@
+// Templates written in bevy_hui's markup, read and built into a [Tree]: the `.html` files of
+// a Bevy game's UI moved over unchanged. See [Template] and [Templates].
+
+use core::math3d::{Vec2, Vec3, Vec4};
+use ebegine::draw2d::EffectId;
+use ebegine::kit::Ease;
+use ebegine::layout::{Display, Edges, NodeId, Position, Style, Val};
+use gfx_core::Color;
+
+const NONE: usize = usize::MAX;
+
+/// An attribute of an element: `prefix:key="value"`, the prefix empty when there is none
+/// (`hover`, `pressed`, `active` for styles of a state, `tag` for the game's own).
+pub struct Attr {
+    /// `hover`, `pressed`, `active`, `tag` or empty.
+    pub prefix: String,
+    /// The name after the prefix.
+    pub key: String,
+    /// The value, entities decoded.
+    pub value: String,
+}
+
+impl Attr {
+    fn copy(&self) -> Attr {
+        Attr { prefix: String::from(self.prefix.as_str()), key: String::from(self.key.as_str()), value: String::from(self.value.as_str()) }
+    }
+}
+
+/// An element of a template: its tag, attributes, the text in it (trimmed, entities
+/// decoded) and the elements in it, as indices into [Template::elements].
+pub struct Element {
+    /// `node`, `text`, `button`, `image`, `slot` or a component's name.
+    pub tag: String,
+    /// Its attributes in order.
+    pub attrs: Vec<Attr>,
+    /// The text in it.
+    pub text: String,
+    /// The elements in it.
+    pub children: Vec<usize>,
+    /// The line it starts on, from 1.
+    pub line: usize,
+}
+
+impl Element {
+    /// The value of the attribute `key` without a prefix.
+    pub fn attr(&self, key: str) -> Option<str> {
+        for a in self.attrs.iter() {
+            if a.prefix.len() == 0 && a.key.as_str() == key {
+                return Some(a.value.as_str());
+            }
+        }
+        None
+    }
+}
+
+/// What went wrong reading or building a template, and on which line.
+pub struct TemplateError {
+    /// What went wrong.
+    pub message: String,
+    /// The line, from 1; 0 when there is none.
+    pub line: usize,
+}
+
+/// A template in bevy_hui's markup:
+///
+/// ```html
+/// <template>
+///     <property name="title">Paused</property>
+///     <node width="100%" height="100%" justify_content="center" align_items="center">
+///         <button id="resume" padding="8px 16px" background="#303040" hover:background="#505060"
+///                 delay="0.1s" ease="cubic_out" on_press="resume">
+///             <text font_size="24" font_color="#FFFFFF">{title}</text>
+///         </button>
+///     </node>
+/// </template>
+/// ```
+///
+/// Properties have defaults and are given when the template is built; `{name}` in an
+/// attribute or in text is the value of a property. Elements are `node`, `text`, `button`,
+/// `image` (its picture named by `src`), `slot` (where a component's children go) or the
+/// name of a component: another template, whose properties are given by the component's
+/// attributes. Attributes are bevy_hui's styles (`width`, `padding`, `background`,
+/// `border_radius`, `shadow_color`, `font_size`, `text_shadow`, `delay`, `ease` and the
+/// rest), `hover:`, `pressed:` and `active:` styles, actions (`on_press`, `on_spawn`,
+/// `on_enter`, `on_exit`, `on_change`), `id` and `tag:key` attributes for the game.
+pub struct Template {
+    /// The name it gives itself with `<name>`, or empty.
+    pub name: String,
+    /// Its properties and their defaults, in order.
+    pub properties: Vec<(String, String)>,
+    /// Its elements, each before those in it.
+    pub elements: Vec<Element>,
+    /// The elements at its top.
+    pub roots: Vec<usize>,
+}
+
+impl Template {
+    /// Read a template.
+    pub fn parse(text: str) -> Result<Template, TemplateError> {
+        let mut r = Reader { text, bytes: text.bytes(), pos: 0, line: 1, line_pos: 0 };
+        let mut t = Template { name: String::new(), properties: Vec::new(), elements: Vec::new(), roots: Vec::new() };
+        r.skip_misc()?;
+        if !r.at("<template") {
+            return r.fail("a template starts with `<template>`");
+        }
+        let (_, _, closed) = r.open_tag()?;
+        if closed {
+            return Ok(t);
+        }
+        loop {
+            r.skip_misc()?;
+            if r.pos >= r.bytes.len() {
+                return r.fail("`<template>` is not closed");
+            }
+            if r.at("</") {
+                let name = r.close_tag()?;
+                if name.as_str() != "template" {
+                    return r.fail(format("`</{}>` closes nothing", name).as_str());
+                }
+                break;
+            }
+            if r.peek() != b'<' {
+                while r.pos < r.bytes.len() && r.peek() != b'<' {
+                    r.pos += 1;
+                }
+                continue;
+            }
+            let line = r.line_now();
+            let (tag, attrs, closed) = r.open_tag()?;
+            if tag.as_str() == "property" || tag.as_str() == "name" {
+                let content = if closed { String::new() } else { r.content(tag.as_str())? };
+                if tag.as_str() == "name" {
+                    t.name = content;
+                } else {
+                    let mut key = String::new();
+                    for a in attrs.iter() {
+                        if a.key.as_str() == "name" {
+                            key = String::from(a.value.as_str());
+                        }
+                    }
+                    if key.len() == 0 {
+                        return Err(TemplateError { message: String::from("a `<property>` without a `name`"), line });
+                    }
+                    t.properties.push((key, content));
+                }
+                continue;
+            }
+            let id = r.element(&mut t, tag, attrs, closed, line, 0)?;
+            t.roots.push(id);
+        }
+        Ok(t)
+    }
+
+    /// The default of the property `name`.
+    pub fn property(&self, name: str) -> Option<str> {
+        for p in self.properties.iter() {
+            if p.0.as_str() == name {
+                return Some(p.1.as_str());
+            }
+        }
+        None
+    }
+}
+
+struct Reader {
+    text: str,
+    bytes: [u8],
+    pos: usize,
+    line: usize,
+    line_pos: usize,
+}
+
+impl Reader {
+    fn peek(&self) -> u8 {
+        self.peek_at(0)
+    }
+
+    fn peek_at(&self, ahead: usize) -> u8 {
+        if self.pos + ahead < self.bytes.len() { self.bytes[self.pos + ahead] } else { 0 }
+    }
+
+    fn at(&self, s: str) -> bool {
+        self.text.slice(self.pos, self.bytes.len()).starts_with(s)
+    }
+
+    fn line_now(&mut self) -> usize {
+        while self.line_pos < self.pos && self.line_pos < self.bytes.len() {
+            if self.bytes[self.line_pos] == b'\n' {
+                self.line += 1;
+            }
+            self.line_pos += 1;
+        }
+        self.line
+    }
+
+    fn fail<T>(&mut self, message: str) -> Result<T, TemplateError> {
+        let line = self.line_now();
+        Err(TemplateError { message: String::from(message), line })
+    }
+
+    fn skip_space(&mut self) {
+        while self.pos < self.bytes.len() && is_blank(self.peek()) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_until(&mut self, end: str) -> Result<(), TemplateError> {
+        match self.text.slice(self.pos, self.bytes.len()).find(end) {
+            Some(at) => {
+                self.pos += at + end.len();
+                Ok(())
+            }
+            None => self.fail(format("`{}` is missing", end).as_str()),
+        }
+    }
+
+    // blanks, comments, `<?xml ?>` and `<!DOCTYPE>`
+    fn skip_misc(&mut self) -> Result<(), TemplateError> {
+        loop {
+            self.skip_space();
+            if self.at("<!--") {
+                self.skip_until("-->")?;
+            } else if self.at("<?") {
+                self.skip_until("?>")?;
+            } else if self.at("<!") {
+                self.skip_until(">")?;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn name(&mut self) -> String {
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.peek();
+            let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-' || b == b':' || b == b'.';
+            if !ok {
+                break;
+            }
+            self.pos += 1;
+        }
+        String::from(self.text.slice(start, self.pos))
+    }
+
+    // `<tag attr="value" ...>` or `.../>`: the tag, its attributes and whether it closed itself
+    fn open_tag(&mut self) -> Result<(String, Vec<Attr>, bool), TemplateError> {
+        self.pos += 1;
+        let tag = self.name();
+        if tag.len() == 0 {
+            return self.fail("a `<` without a tag");
+        }
+        let mut attrs: Vec<Attr> = Vec::new();
+        loop {
+            self.skip_space();
+            let b = self.peek();
+            if b == 0 {
+                return self.fail(format("`<{}` is not closed", tag).as_str());
+            }
+            if b == b'>' {
+                self.pos += 1;
+                return Ok((tag, attrs, false));
+            }
+            if b == b'/' && self.peek_at(1) == b'>' {
+                self.pos += 2;
+                return Ok((tag, attrs, true));
+            }
+            let key = self.name();
+            if key.len() == 0 {
+                return self.fail(format("`{}` in `<{}>`", self.text.slice(self.pos, self.pos + 1), tag).as_str());
+            }
+            self.skip_space();
+            let mut value = String::new();
+            if self.peek() == b'=' {
+                self.pos += 1;
+                self.skip_space();
+                let quote = self.peek();
+                if quote == b'"' || quote == b'\'' {
+                    self.pos += 1;
+                    let start = self.pos;
+                    while self.pos < self.bytes.len() && self.peek() != quote {
+                        self.pos += 1;
+                    }
+                    if self.pos >= self.bytes.len() {
+                        return self.fail(format("the value of `{}` is not closed", key).as_str());
+                    }
+                    value = decode(self.text.slice(start, self.pos));
+                    self.pos += 1;
+                } else {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len() && !is_blank(self.peek()) && self.peek() != b'>' && !(self.peek() == b'/' && self.peek_at(1) == b'>') {
+                        self.pos += 1;
+                    }
+                    value = decode(self.text.slice(start, self.pos));
+                }
+            }
+            let attr = match key.as_str().split_once(':') {
+                Some(pair) => Attr { prefix: String::from(pair.0), key: String::from(pair.1), value },
+                None => Attr { prefix: String::new(), key: String::from(key.as_str()), value },
+            };
+            attrs.push(attr);
+        }
+    }
+
+    // `</tag >`
+    fn close_tag(&mut self) -> Result<String, TemplateError> {
+        self.pos += 2;
+        let name = self.name();
+        self.skip_space();
+        if self.peek() != b'>' {
+            return self.fail(format("`</{}` is not closed", name).as_str());
+        }
+        self.pos += 1;
+        Ok(name)
+    }
+
+    // the text up to `</tag>`, trimmed
+    fn content(&mut self, tag: str) -> Result<String, TemplateError> {
+        let mut text = String::new();
+        loop {
+            let start = self.pos;
+            while self.pos < self.bytes.len() && self.peek() != b'<' {
+                self.pos += 1;
+            }
+            text.push_str(decode(self.text.slice(start, self.pos)).as_str());
+            if self.pos >= self.bytes.len() {
+                return self.fail(format("`<{}>` is not closed", tag).as_str());
+            }
+            if self.at("<!--") {
+                self.skip_until("-->")?;
+                continue;
+            }
+            if self.at("</") {
+                let name = self.close_tag()?;
+                if name.as_str() != tag {
+                    return self.fail(format("`</{}>` where `</{}>` was expected", name, tag).as_str());
+                }
+                return Ok(String::from(text.as_str().trim()));
+            }
+            return self.fail(format("an element inside `<{}>`", tag).as_str());
+        }
+    }
+
+    fn element(&mut self, t: &mut Template, tag: String, attrs: Vec<Attr>, closed: bool, line: usize, depth: usize) -> Result<usize, TemplateError> {
+        if depth > 256 {
+            return self.fail("elements nested too deep");
+        }
+        let id = t.elements.len();
+        t.elements.push(Element { tag, attrs, text: String::new(), children: Vec::new(), line });
+        if closed {
+            return Ok(id);
+        }
+        let mut text = String::new();
+        loop {
+            let start = self.pos;
+            while self.pos < self.bytes.len() && self.peek() != b'<' {
+                self.pos += 1;
+            }
+            if self.pos > start {
+                text.push_str(decode(self.text.slice(start, self.pos)).as_str());
+            }
+            if self.pos >= self.bytes.len() {
+                return self.fail(format("`<{}>` from line {} is not closed", t.elements[id].tag, line).as_str());
+            }
+            if self.at("<!--") {
+                self.skip_until("-->")?;
+                continue;
+            }
+            if self.at("</") {
+                let name = self.close_tag()?;
+                if name.as_str() != t.elements[id].tag.as_str() {
+                    return self.fail(format("`</{}>` closes `<{}>` from line {}", name, t.elements[id].tag, line).as_str());
+                }
+                break;
+            }
+            let child_line = self.line_now();
+            let (ctag, cattrs, cclosed) = self.open_tag()?;
+            let child = self.element(t, ctag, cattrs, cclosed, child_line, depth + 1)?;
+            t.elements[id].children.push(child);
+        }
+        t.elements[id].text = String::from(text.as_str().trim());
+        Ok(id)
+    }
+}
+
+fn is_blank(b: u8) -> bool {
+    b == b' ' || b == b'\n' || b == b'\t' || b == b'\r'
+}
+
+// `&amp;` and the rest, and `&#NN;` / `&#xHH;`
+fn decode(text: str) -> String {
+    if !text.contains('&') {
+        return String::from(text);
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        match rest.find('&') {
+            None => {
+                out.push_str(rest);
+                return out;
+            }
+            Some(at) => {
+                out.push_str(rest.slice(0, at));
+                let after = rest.slice(at, rest.len());
+                let end = match after.find(';') {
+                    Some(e) => e,
+                    None => {
+                        out.push_str(after);
+                        return out;
+                    }
+                };
+                let entity = after.slice(1, end);
+                let known = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(core::char_from(160)),
+                    _ => {
+                        if entity.starts_with("#x") || entity.starts_with("#X") {
+                            match entity.slice(2, entity.len()).parse_uint_radix(16) {
+                                Ok(code) => Some(core::char_from(code as u32)),
+                                Err(_) => None,
+                            }
+                        } else if entity.starts_with("#") {
+                            match entity.slice(1, entity.len()).parse_uint() {
+                                Ok(code) => Some(core::char_from(code as u32)),
+                                Err(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match known {
+                    Some(c) => {
+                        out.push_char(c);
+                        rest = after.slice(end + 1, after.len());
+                    }
+                    None => {
+                        out.push_char('&');
+                        rest = after.slice(1, after.len());
+                    }
+                }
+            }
+        }
+    }
+}
+
+// values, as bevy_hui reads them
+
+/// A colour as bevy_hui writes one: `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA` (sRGB), or
+/// `rgb(r, g, b)` and `rgba(r, g, b, a)` with components between 0 and 1 in linear light.
+pub fn parse_color(text: str) -> Option<Color> {
+    let t = text.trim();
+    if t == "transparent" || t == "none" {
+        return Some(Color::rgba(0, 0, 0, 0));
+    }
+    if t.starts_with("#") {
+        let hex = t.slice(1, t.len());
+        let n = match hex.parse_uint_radix(16) {
+            Ok(n) => n as u32,
+            Err(_) => return None,
+        };
+        let nib = |shift: u32| -> u8 { (((n >> shift) & 15) * 17) as u8 };
+        return match hex.len() {
+            3 => Some(Color::rgb(nib(8), nib(4), nib(0))),
+            4 => Some(Color::rgba(nib(12), nib(8), nib(4), nib(0))),
+            6 => Some(Color::hex(n)),
+            8 => Some(Color::hex_rgba(n)),
+            _ => None,
+        };
+    }
+    let open = match t.find('(') {
+        Some(i) => i,
+        None => return None,
+    };
+    if !t.ends_with(")") {
+        return None;
+    }
+    let name = t.slice(0, open).trim();
+    if name != "rgb" && name != "rgba" {
+        return None;
+    }
+    let mut parts: Vec<f32> = Vec::new();
+    for p in t.slice(open + 1, t.len() - 1).split(",") {
+        match p.trim().parse_float() {
+            Ok(f) => parts.push(f as f32),
+            Err(_) => return None,
+        }
+    }
+    if parts.len() < 3 {
+        return None;
+    }
+    let alpha = if parts.len() > 3 { parts[3] } else { 1.0 };
+    Some(Color::from_linear(Vec3::new(parts[0], parts[1], parts[2]), alpha))
+}
+
+/// A length as bevy_hui writes one: `auto`, `12px`, `50%`, `10vw`, `10vh`, `5vmin`,
+/// `5vmax`, `0`, a bare number of pixels, or `1.5rem` / `2em` taken as 16 pixels each.
+pub fn parse_val(text: str) -> Option<Val> {
+    let t = text.trim();
+    if t == "auto" {
+        return Some(Val::Auto);
+    }
+    let units = ["px", "%", "vmin", "vmax", "vw", "vh", "rem", "em"];
+    for unit in units.iter() {
+        if t.ends_with(*unit) {
+            let n = match t.slice(0, t.len() - unit.len()).trim().parse_float() {
+                Ok(n) => n as f32,
+                Err(_) => return None,
+            };
+            return Some(match *unit {
+                "px" => Val::Px(n),
+                "%" => Val::Percent(n),
+                "vmin" => Val::VMin(n),
+                "vmax" => Val::VMax(n),
+                "vw" => Val::Vw(n),
+                "vh" => Val::Vh(n),
+                _ => Val::Px(n * 16.0),
+            });
+        }
+    }
+    match t.parse_float() {
+        Ok(n) => Some(Val::Px(n as f32)),
+        Err(_) => None,
+    }
+}
+
+/// Sides as bevy_hui writes them: one length for all four, two for the horizontal sides
+/// and then the vertical ones (the other way round from CSS), three for top, the sides and
+/// bottom, four for top, right, bottom and left.
+pub fn parse_edges(text: str) -> Option<Edges> {
+    let mut vals: Vec<Val> = Vec::new();
+    for p in text.split_whitespace() {
+        match parse_val(p) {
+            Some(v) => vals.push(v),
+            None => return None,
+        }
+    }
+    match vals.len() {
+        1 => Some(Edges::all(vals[0])),
+        2 => Some(Edges::axes(vals[0], vals[1])),
+        3 => Some(Edges::new(vals[1], vals[1], vals[0], vals[2])),
+        4 => Some(Edges::new(vals[3], vals[1], vals[0], vals[2])),
+        _ => None,
+    }
+}
+
+/// Seconds as bevy_hui writes them: `0.2s`, `200ms` or a bare number of seconds.
+pub fn parse_seconds(text: str) -> Option<f32> {
+    let t = text.trim();
+    let (number, scale) = if t.ends_with("ms") {
+        (t.slice(0, t.len() - 2), 0.001)
+    } else if t.ends_with("s") {
+        (t.slice(0, t.len() - 1), 1.0)
+    } else {
+        (t, 1.0)
+    };
+    match number.trim().parse_float() {
+        Ok(n) => Some(n as f32 * scale),
+        Err(_) => None,
+    }
+}
+
+/// A pair written `(x, y)`.
+pub fn parse_vec2(text: str) -> Option<Vec2> {
+    let t = text.trim().trim_start_matches('(').trim_end_matches(')');
+    let (a, b) = match t.split_once(",") {
+        Some(pair) => pair,
+        None => return None,
+    };
+    match (a.trim().parse_float(), b.trim().parse_float()) {
+        (Ok(x), Ok(y)) => Some(Vec2::new(x as f32, y as f32)),
+        _ => None,
+    }
+}
+
+// pixels of a length that has them, for things drawn rather than laid out
+fn pixels(v: Val) -> f32 {
+    match v {
+        Val::Px(n) => n,
+        _ => 0.0,
+    }
+}
+
+fn is_layout_key(key: str) -> bool {
+    match key {
+        "bottom" | "top" | "right" | "left" | "height" | "width" | "padding" | "margin" | "border" | "max_height" | "max_width" | "min_height" | "min_width" | "position" | "display" | "zindex" | "global_zindex" | "aspect_ratio" | "overflow" | "align_self" | "align_items" | "align_content" | "justify_self" | "justify_items" | "justify_content" | "flex_direction" | "flex_wrap" | "flex_grow" | "flex_shrink" | "flex_basis" | "row_gap" | "column_gap" | "grid_auto_flow" | "grid_template_rows" | "grid_template_columns" | "grid_auto_rows" | "grid_auto_columns" | "grid_row" | "grid_column" => true,
+        _ => false,
+    }
+}
+
+/// Whether `key` is one of bevy_hui's style attributes: on a component's tag, these style
+/// the component's top node and every other attribute gives a property.
+pub fn is_style_key(key: str) -> bool {
+    if is_layout_key(key) {
+        return true;
+    }
+    match key {
+        "outline" | "background" | "border_color" | "border_radius" | "font" | "font_color" | "text_layout" | "font_size" | "line_height" | "letter_spacing" | "font_weight" | "font_style" | "delay" | "ease" | "image_color" | "image_region" | "image_mode" | "shadow_color" | "shadow_offset" | "shadow_blur" | "shadow_spread" | "text_shadow" | "atlas" | "duration" | "direction" | "iterations" | "fps" | "frames" | "pickable" => true,
+        _ => false,
+    }
+}
+
+// a component tag's own attributes, never properties
+fn is_own_key(key: str) -> bool {
+    key == "id" || key == "src" || key == "target" || key == "watch" || key.starts_with("on_")
+}
+
+// one layout attribute onto a style
+fn set_layout(style: &mut Style, key: str, value: str) -> Result<(), String> {
+    let bad = || -> Result<(), String> { Err(format("`{}` is not a value of `{}`", value, key)) };
+    match key {
+        "padding" | "margin" | "border" => {
+            let edges = match parse_edges(value) {
+                Some(e) => e,
+                None => return bad(),
+            };
+            match key {
+                "padding" => style.padding = edges,
+                "margin" => style.margin = edges,
+                _ => style.border = edges,
+            }
+            Ok(())
+        }
+        "bottom" | "top" | "right" | "left" | "height" | "width" | "max_height" | "max_width" | "min_height" | "min_width" | "flex_basis" | "row_gap" | "column_gap" => {
+            let v = match parse_val(value) {
+                Some(v) => v,
+                None => return bad(),
+            };
+            match key {
+                "bottom" => style.inset.bottom = v,
+                "top" => style.inset.top = v,
+                "right" => style.inset.right = v,
+                "left" => style.inset.left = v,
+                "height" => style.height = v,
+                "width" => style.width = v,
+                "max_height" => style.max_height = v,
+                "max_width" => style.max_width = v,
+                "min_height" => style.min_height = v,
+                "min_width" => style.min_width = v,
+                "flex_basis" => style.flex_basis = v,
+                "row_gap" => style.row_gap = v,
+                _ => style.column_gap = v,
+            }
+            Ok(())
+        }
+        "display" => {
+            style.display = match value.trim() {
+                "flex" | "block" => Display::Flex,
+                "grid" => Display::Grid,
+                "none" => Display::None,
+                _ => return bad(),
+            };
+            Ok(())
+        }
+        "zindex" => style.set_property("z-index", value),
+        "global_zindex" => style.set_property("global-z-index", value),
+        _ => {
+            let css_key = key.replace('_', "-");
+            let css_value = value.trim().replace('_', "-");
+            style.set_property(css_key.as_str(), css_value.as_str())
+        }
+    }
+}
+
+/// Where templates are kept by name for components, and the fonts and pictures their
+/// `font` and `src` attributes name by path.
+pub struct Templates {
+    names: Vec<String>,
+    list: Vec<Template>,
+    fonts: Vec<(String, Family)>,
+    images: Vec<(String, Image)>,
+}
+
+impl Templates {
+    /// No templates, fonts or pictures.
+    pub fn new() -> Templates {
+        Templates { names: Vec::new(), list: Vec::new(), fonts: Vec::new(), images: Vec::new() }
+    }
+
+    /// Keep `template` as the component `name`: elements `<name ...>` build it.
+    pub fn add(&mut self, name: str, template: Template) {
+        match self.find(name) {
+            Some(i) => self.list[i] = template,
+            None => {
+                self.names.push(String::from(name));
+                self.list.push(template);
+            }
+        }
+    }
+
+    /// Read `text` and keep it as the component `name`.
+    pub fn add_text(&mut self, name: str, text: str) -> Result<(), TemplateError> {
+        let t = Template::parse(text)?;
+        self.add(name, t);
+        Ok(())
+    }
+
+    /// Whether there is a template called `name`.
+    pub fn has(&self, name: str) -> bool {
+        self.find(name).is_some()
+    }
+
+    /// The font family that `font="path"` names.
+    pub fn add_font(&mut self, path: str, family: Family) {
+        self.fonts.push((String::from(path), family));
+    }
+
+    /// The picture that `src="path"` names.
+    pub fn add_image(&mut self, path: str, image: Image) {
+        self.images.push((String::from(path), image));
+    }
+
+    fn find(&self, name: str) -> Option<usize> {
+        let mut i = 0;
+        while i < self.names.len() {
+            if self.names[i].as_str() == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Build the template kept as `name` under `parent`, with `props` over its defaults.
+    pub fn build_named(&self, tree: &mut Tree, parent: NodeId, name: str, props: [(str, str)]) -> Result<Built, TemplateError> {
+        match self.find(name) {
+            Some(i) => self.grow_root(tree, parent, i, &self.list[i], props),
+            None => Err(TemplateError { message: format("no template `{}`", name), line: 0 }),
+        }
+    }
+
+    /// Build `template` under `parent`, with `props` over its defaults; its components are
+    /// the templates kept here. Under [Tree::screen] its top nodes are laid out against the
+    /// screen, as Bevy's root nodes are.
+    pub fn build(&self, tree: &mut Tree, parent: NodeId, template: &Template, props: [(str, str)]) -> Result<Built, TemplateError> {
+        self.grow_root(tree, parent, NONE, template, props)
+    }
+
+    fn grow_root(&self, tree: &mut Tree, parent: NodeId, src: usize, template: &Template, props: [(str, str)]) -> Result<Built, TemplateError> {
+        let mut built = Built { roots: Vec::new(), made: Vec::new(), scopes: Vec::new(), fonts: Vec::new(), images: Vec::new() };
+        for f in self.fonts.iter() {
+            built.fonts.push((String::from(f.0.as_str()), f.1));
+        }
+        for i in self.images.iter() {
+            built.images.push((String::from(i.0.as_str()), i.1));
+        }
+        let mut scope = Scope { parent: NONE, root: None, defaults: Vec::new(), given: Vec::new(), values: Vec::new() };
+        for p in template.properties.iter() {
+            scope.defaults.push((String::from(p.0.as_str()), String::from(p.1.as_str())));
+        }
+        for p in props.iter() {
+            scope.given.push((String::from(p.0), String::from(p.1)));
+        }
+        built.scopes.push(scope);
+        built.resolve(0);
+        let on_screen = parent == tree.screen();
+        let slot = Slot { src: NONE, children: Vec::new(), scope: NONE };
+        let no_extra: Vec<Attr> = Vec::new();
+        for r in template.roots.iter() {
+            let first = built.made.len();
+            self.grow(&mut built, tree, template, src, *r, parent, 0, &no_extra, &slot, 0)?;
+            if first < built.made.len() {
+                if on_screen {
+                    built.made[first].on_screen = true;
+                    built.made[first].force = true;
+                    built.apply(tree, first);
+                }
+                built.roots.push(built.made[first].node);
+            }
+        }
+        Ok(built)
+    }
+
+    // copies of what an element of the root template (`src` NONE) or a kept one holds
+    fn element_of(&self, root: &Template, src: usize, el: usize) -> (String, Vec<Attr>, String, Vec<usize>, usize) {
+        let e = if src == NONE { &root.elements[el] } else { &self.list[src].elements[el] };
+        let mut attrs: Vec<Attr> = Vec::new();
+        for a in e.attrs.iter() {
+            attrs.push(a.copy());
+        }
+        (String::from(e.tag.as_str()), attrs, String::from(e.text.as_str()), e.children.clone(), e.line)
+    }
+
+    fn grow(&self, built: &mut Built, tree: &mut Tree, root: &Template, src: usize, el: usize, parent: NodeId, scope: usize, extra: &Vec<Attr>, slot: &Slot, depth: usize) -> Result<(), TemplateError> {
+        let (tag, attrs, text, children, line) = self.element_of(root, src, el);
+        if depth > 64 {
+            return Err(TemplateError { message: format("`<{}>`: templates include each other", tag), line });
+        }
+        let kind = match tag.as_str() {
+            "node" | "template" | "div" => MADE_NODE,
+            "text" => MADE_TEXT,
+            "image" => MADE_IMAGE,
+            "button" => MADE_BUTTON,
+            "slot" => {
+                let none = Slot { src: NONE, children: Vec::new(), scope: NONE };
+                for c in slot.children.iter() {
+                    self.grow(built, tree, root, slot.src, *c, parent, slot.scope, &Vec::new(), &none, depth + 1)?;
+                }
+                return Ok(());
+            }
+            _ => {
+                let comp = match self.find(tag.as_str()) {
+                    Some(i) => i,
+                    None => return Err(TemplateError { message: format("`<{}>` is no element and no template", tag), line }),
+                };
+                // its properties come from the attributes that style nothing
+                let mut inner = Scope { parent: scope, root: None, defaults: Vec::new(), given: Vec::new(), values: Vec::new() };
+                for p in self.list[comp].properties.iter() {
+                    inner.defaults.push((String::from(p.0.as_str()), String::from(p.1.as_str())));
+                }
+                let mut own: Vec<Attr> = Vec::new();
+                for a in attrs.iter() {
+                    if a.prefix.len() == 0 && !is_style_key(a.key.as_str()) && !is_own_key(a.key.as_str()) {
+                        inner.given.push((String::from(a.key.as_str()), String::from(a.value.as_str())));
+                    } else {
+                        own.push(a.copy());
+                    }
+                }
+                for a in extra.iter() {
+                    own.push(a.copy());
+                }
+                let index = built.scopes.len();
+                built.scopes.push(inner);
+                built.resolve(index);
+                let inner_slot = Slot { src, children, scope };
+                let first = built.made.len();
+                let roots = self.list[comp].roots.clone();
+                for r in roots.iter() {
+                    self.grow(built, tree, root, comp, *r, parent, index, &own, &inner_slot, depth + 1)?;
+                }
+                if first < built.made.len() {
+                    built.scopes[index].root = Some(built.made[first].node);
+                }
+                return Ok(());
+            }
+        };
+        let mut all = attrs;
+        for a in extra.iter() {
+            all.push(a.copy());
+        }
+        let node = match kind {
+            MADE_TEXT => tree.label(parent, Style::new(), "", TextStyle::new(20.0, Color::white())),
+            _ => tree.add(parent, Style::new()),
+        };
+        built.made.push(Made { node, kind, scope, line, attrs: all, text, shown: String::new(), on_screen: false, force: true, resolved: Vec::new(), skin: None, image_color: None });
+        let index = built.made.len() - 1;
+        built.apply(tree, index);
+        for c in children.iter() {
+            self.grow(built, tree, root, src, *c, node, scope, &Vec::new(), slot, depth + 1)?;
+        }
+        Ok(())
+    }
+}
+
+const MADE_NODE: u8 = 0;
+const MADE_TEXT: u8 = 1;
+const MADE_IMAGE: u8 = 2;
+const MADE_BUTTON: u8 = 3;
+
+// the children a component's `<slot/>` stands for, in the template and scope they are from
+struct Slot {
+    src: usize,
+    children: Vec<usize>,
+    scope: usize,
+}
+
+// the properties of a built template or component
+struct Scope {
+    parent: usize,
+    root: Option<NodeId>,
+    defaults: Vec<(String, String)>,
+    // the values given, in the parent's terms
+    given: Vec<(String, String)>,
+    values: Vec<(String, String)>,
+}
+
+// a node a template made, and what made it
+struct Made {
+    node: NodeId,
+    kind: u8,
+    scope: usize,
+    line: usize,
+    attrs: Vec<Attr>,
+    text: String,
+    // what it was last built from, to rebuild only what a property changed
+    shown: String,
+    on_screen: bool,
+    force: bool,
+    resolved: Vec<Attr>,
+    skin: Option<Skin>,
+    image_color: Option<Color>,
+}
+
+/// What a template built: its nodes, and what its attributes hand to the game: ids,
+/// `tag:` attributes and actions. Properties changed with [Built::set] rebuild the nodes
+/// whose attributes or text use them, as bevy_hui does.
+///
+/// ```ebe no_run
+/// # use core::fs;
+/// # use ebegine::layout::NodeId;
+/// # fn run(action: &String, node: NodeId) {}
+/// # let mut tree = Tree::new(Vec::new());
+/// let mut templates = Templates::new();
+/// templates.add_text("skill_slot", fs::read_to_string("ui/skill_slot.html")?.as_str())?;
+/// let screen = Template::parse(fs::read_to_string("ui/levelup_screen.html")?.as_str())?;
+/// let mut built = templates.build(&mut tree, tree.screen(), &screen, [("title", "Level up!")].as_slice())?;
+/// for (node, name) in built.spawned().iter() { run(name, *node); }
+/// // each frame, after tree.update:
+/// for (node, name) in built.actions(tree.take_events().as_slice()).iter() { run(name, *node); }
+/// built.set(&mut tree, "gold", "120");
+/// ```
+pub struct Built {
+    /// The nodes at the top of the template.
+    pub roots: Vec<NodeId>,
+    made: Vec<Made>,
+    scopes: Vec<Scope>,
+    fonts: Vec<(String, Family)>,
+    images: Vec<(String, Image)>,
+}
+
+impl Built {
+    /// Every node it made, each before those in it.
+    pub fn nodes(&self) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::new();
+        for m in self.made.iter() {
+            out.push(m.node);
+        }
+        out
+    }
+
+    /// The first node with `id="name"`.
+    pub fn id(&self, name: str) -> Option<NodeId> {
+        for m in self.made.iter() {
+            if attr_of(&m.resolved, "", "id") == Some(name) {
+                return Some(m.node);
+            }
+        }
+        None
+    }
+
+    /// Every node with `id="name"`: one for each component that has it.
+    pub fn ids(&self, name: str) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::new();
+        for m in self.made.iter() {
+            if attr_of(&m.resolved, "", "id") == Some(name) {
+                out.push(m.node);
+            }
+        }
+        out
+    }
+
+    /// The value of `node`'s attribute `prefix:key` (prefix empty for none), properties
+    /// put in.
+    pub fn attr(&self, node: NodeId, prefix: str, key: str) -> Option<str> {
+        match self.find(node) {
+            Some(i) => attr_of(&self.made[i].resolved, prefix, key),
+            None => None,
+        }
+    }
+
+    /// The value of `node`'s `tag:key` attribute.
+    pub fn tag(&self, node: NodeId, key: str) -> Option<str> {
+        self.attr(node, "tag", key)
+    }
+
+    /// Every node with a `tag:key` attribute, and its value.
+    pub fn tagged(&self, key: str) -> Vec<(NodeId, String)> {
+        let mut out: Vec<(NodeId, String)> = Vec::new();
+        for m in self.made.iter() {
+            match attr_of(&m.resolved, "tag", key) {
+                Some(v) => out.push((m.node, String::from(v))),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// The functions `node`'s action `on_<what>` names (`press`, `spawn`, `enter`, `exit`,
+    /// `change`), in order.
+    pub fn action(&self, node: NodeId, what: str) -> Vec<String> {
+        let key = format("on_{}", what);
+        let mut out: Vec<String> = Vec::new();
+        match self.attr(node, "", key.as_str()) {
+            Some(list) => {
+                for name in list.split(",") {
+                    let n = name.trim();
+                    if n.len() > 0 {
+                        out.push(String::from(n));
+                    }
+                }
+            }
+            None => {}
+        }
+        out
+    }
+
+    /// Each node's `on_spawn` functions, in the order the nodes were made: for the game to
+    /// run once the template is built.
+    pub fn spawned(&self) -> Vec<(NodeId, String)> {
+        let mut out: Vec<(NodeId, String)> = Vec::new();
+        for m in self.made.iter() {
+            for name in self.action(m.node, "spawn").iter() {
+                out.push((m.node, String::from(name.as_str())));
+            }
+        }
+        out
+    }
+
+    /// The functions that `events` call on this template's nodes: `on_press` for a click,
+    /// `on_enter` and `on_exit` for the pointer coming and going, `on_change` for a change.
+    pub fn actions(&self, events: [UiEvent]) -> Vec<(NodeId, String)> {
+        let mut out: Vec<(NodeId, String)> = Vec::new();
+        for e in events.iter() {
+            let what = match e.event {
+                Event::Clicked => "press",
+                Event::Hovered => "enter",
+                Event::Unhovered => "exit",
+                Event::Changed => "change",
+                _ => continue,
+            };
+            if self.find(e.node).is_none() {
+                continue;
+            }
+            for name in self.action(e.node, what).iter() {
+                out.push((e.node, String::from(name.as_str())));
+            }
+        }
+        out
+    }
+
+    /// The colour `node`'s `image_color` gives, for a picture the game puts on it.
+    pub fn image_color(&self, node: NodeId) -> Option<Color> {
+        match self.find(node) {
+            Some(i) => self.made[i].image_color,
+            None => None,
+        }
+    }
+
+    /// Draw `node` with the shape program `program` and its `params`, in its
+    /// `image_color` and its `hover:` and `pressed:` ones: a bevy_smud skin named by a
+    /// `tag:smud` attribute. Its shadow, outline and corners stay.
+    pub fn skin(&mut self, tree: &mut Tree, node: NodeId, program: EffectId, params: Vec4, aux: Color) {
+        match self.find(node) {
+            Some(i) => {
+                self.made[i].skin = Some(Skin { program, params, aux });
+                self.made[i].force = true;
+                self.apply(tree, i);
+            }
+            None => {}
+        }
+    }
+
+    /// The value of the property `name` of the template.
+    pub fn get(&self, name: str) -> Option<str> {
+        lookup(&self.scopes[0].values, name)
+    }
+
+    /// Set the property `name` of the template, rebuilding what uses it.
+    pub fn set(&mut self, tree: &mut Tree, name: str, value: str) {
+        self.give(0, name, value);
+        self.refresh(tree);
+    }
+
+    /// Set the property `name` of the component whose top node is `node`.
+    pub fn set_on(&mut self, tree: &mut Tree, node: NodeId, name: str, value: str) -> bool {
+        let mut i = 1;
+        while i < self.scopes.len() {
+            if self.scopes[i].root == Some(node) {
+                self.give(i, name, value);
+                self.refresh(tree);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn give(&mut self, scope: usize, name: str, value: str) {
+        for g in self.scopes[scope].given.iter_mut() {
+            if g.0.as_str() == name {
+                g.1 = String::from(value);
+                return;
+            }
+        }
+        self.scopes[scope].given.push((String::from(name), String::from(value)));
+    }
+
+    fn refresh(&mut self, tree: &mut Tree) {
+        let mut s = 0;
+        while s < self.scopes.len() {
+            self.resolve(s);
+            s += 1;
+        }
+        let mut i = 0;
+        while i < self.made.len() {
+            self.apply(tree, i);
+            i += 1;
+        }
+    }
+
+    fn find(&self, node: NodeId) -> Option<usize> {
+        let mut i = 0;
+        while i < self.made.len() {
+            if self.made[i].node == node {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // a scope's values: its defaults under what it was given, in its parent's terms
+    fn resolve(&mut self, scope: usize) {
+        let mut values: Vec<(String, String)> = Vec::new();
+        for d in self.scopes[scope].defaults.iter() {
+            values.push((String::from(d.0.as_str()), String::from(d.1.as_str())));
+        }
+        let parent = self.scopes[scope].parent;
+        let mut given: Vec<(String, String)> = Vec::new();
+        for g in self.scopes[scope].given.iter() {
+            let v = if parent == NONE { String::from(g.1.as_str()) } else { self.substitute(parent, g.1.as_str()) };
+            given.push((String::from(g.0.as_str()), v));
+        }
+        for g in given.iter() {
+            let mut found = false;
+            for v in values.iter_mut() {
+                if v.0.as_str() == g.0.as_str() {
+                    v.1 = String::from(g.1.as_str());
+                    found = true;
+                }
+            }
+            if !found {
+                values.push((String::from(g.0.as_str()), String::from(g.1.as_str())));
+            }
+        }
+        self.scopes[scope].values = values;
+    }
+
+    // `{name}` replaced by the value of the property in `scope`; unknown names stay
+    fn substitute(&self, scope: usize, text: str) -> String {
+        if !text.contains('{') {
+            return String::from(text);
+        }
+        let mut out = String::new();
+        let mut rest = text;
+        loop {
+            let open = match rest.find('{') {
+                Some(o) => o,
+                None => break,
+            };
+            let close = match rest.slice(open, rest.len()).find('}') {
+                Some(c) => open + c,
+                None => break,
+            };
+            out.push_str(rest.slice(0, open));
+            let name = rest.slice(open + 1, close).trim();
+            match lookup(&self.scopes[scope].values, name) {
+                Some(v) => out.push_str(v),
+                None => out.push_str(rest.slice(open, close + 1)),
+            }
+            rest = rest.slice(close + 1, rest.len());
+        }
+        out.push_str(rest);
+        out
+    }
+
+    // (re)build one node from its attributes with properties put in, if they changed
+    fn apply(&mut self, tree: &mut Tree, i: usize) {
+        let scope = self.made[i].scope;
+        let mut resolved: Vec<Attr> = Vec::new();
+        let mut shown = String::new();
+        for a in self.made[i].attrs.iter() {
+            let value = self.substitute(scope, a.value.as_str());
+            shown.push_str(a.prefix.as_str());
+            shown.push_char(':');
+            shown.push_str(a.key.as_str());
+            shown.push_char('=');
+            shown.push_str(value.as_str());
+            shown.push_char(';');
+            resolved.push(Attr { prefix: String::from(a.prefix.as_str()), key: String::from(a.key.as_str()), value });
+        }
+        let text = self.substitute(scope, self.made[i].text.as_str());
+        shown.push_str(text.as_str());
+        if !self.made[i].force && shown.as_str() == self.made[i].shown.as_str() {
+            return;
+        }
+        let node = self.made[i].node;
+        let kind = self.made[i].kind;
+        let mut style = Style::new();
+        if self.made[i].on_screen {
+            style.position = Position::Absolute;
+        }
+        let mut background: Option<Color> = None;
+        let mut border_color: Option<Color> = None;
+        let mut states: Vec<(str, Option<Color>, Option<Color>)> = Vec::new();
+        let mut radius = 0.0;
+        let mut radius_percent = 0.0;
+        let mut shadow_color: Option<Color> = None;
+        let mut shadow_hover: Option<Color> = None;
+        let mut shadow_offset = Vec2::ZERO;
+        let mut shadow_blur = 0.0;
+        let mut shadow_spread = 0.0;
+        let mut outline: Option<(f32, f32, Color)> = None;
+        let mut image_color: Option<Color> = None;
+        let mut image_hover: Option<Color> = None;
+        let mut image_press: Option<Color> = None;
+        let mut text_style = TextStyle::new(20.0, Color::white());
+        let mut delay: Option<f32> = None;
+        let mut ease: Option<Ease> = None;
+        let mut pickable: Option<bool> = None;
+        let mut has_states = false;
+        let mut acts = false;
+        let mut src: Option<Image> = None;
+        for a in resolved.iter() {
+            let key = a.key.as_str();
+            let value = a.value.as_str();
+            let prefix = a.prefix.as_str();
+            if prefix == "tag" {
+                continue;
+            }
+            if prefix.len() > 0 {
+                // hover:, pressed: and active: styles
+                has_states = true;
+                let c = parse_color(value);
+                match key {
+                    "background" | "border_color" => states.push((if prefix == "hover" { "hover" } else if prefix == "pressed" { "press" } else { "active" }, if key == "background" { c } else { None }, if key == "border_color" { c } else { None })),
+                    "image_color" => {
+                        if prefix == "hover" {
+                            image_hover = c;
+                        } else if prefix == "pressed" {
+                            image_press = c;
+                        }
+                    }
+                    "shadow_color" => {
+                        if prefix == "hover" {
+                            shadow_hover = c;
+                        }
+                    }
+                    "font_color" => {
+                        if prefix == "hover" {
+                            match c {
+                                Some(color) => text_style = text_style.with_hover(color),
+                                None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if is_layout_key(key) {
+                let _ = set_layout(&mut style, key, value);
+                continue;
+            }
+            match key {
+                "background" => background = parse_color(value),
+                "border_color" => border_color = parse_color(value),
+                "border_radius" => {
+                    let first = match value.split("/").next() {
+                        Some(f) => f,
+                        None => value,
+                    };
+                    match first.split_whitespace().next() {
+                        Some(v) => match parse_val(v) {
+                            Some(Val::Percent(p)) => radius_percent = p,
+                            Some(other) => radius = pixels(other),
+                            None => {}
+                        },
+                        None => {}
+                    }
+                }
+                "outline" => {
+                    let parts: Vec<str> = value.split_whitespace().collect();
+                    if parts.len() >= 3 {
+                        match (parse_val(parts[0]), parse_val(parts[1]), parse_color(parts[2])) {
+                            (Some(w), Some(o), Some(c)) => outline = Some((pixels(w), pixels(o), c)),
+                            _ => {}
+                        }
+                    }
+                }
+                "shadow_color" => shadow_color = parse_color(value),
+                "shadow_offset" => {
+                    let parts: Vec<str> = value.split_whitespace().collect();
+                    if parts.len() == 2 {
+                        match (parse_val(parts[0]), parse_val(parts[1])) {
+                            (Some(x), Some(y)) => shadow_offset = Vec2::new(pixels(x), pixels(y)),
+                            _ => {}
+                        }
+                    }
+                    if shadow_color.is_none() {
+                        shadow_color = Some(Color::black());
+                    }
+                }
+                "shadow_blur" => {
+                    match parse_val(value) {
+                        Some(v) => shadow_blur = pixels(v),
+                        None => {}
+                    }
+                    if shadow_color.is_none() {
+                        shadow_color = Some(Color::black());
+                    }
+                }
+                "shadow_spread" => {
+                    match parse_val(value) {
+                        Some(v) => shadow_spread = pixels(v),
+                        None => {}
+                    }
+                    if shadow_color.is_none() {
+                        shadow_color = Some(Color::black());
+                    }
+                }
+                "image_color" => image_color = parse_color(value),
+                "font_size" => match parse_val(value) {
+                    Some(v) => text_style.size = pixels(v),
+                    None => {}
+                },
+                "font_color" => match parse_color(value) {
+                    Some(c) => text_style.color = c,
+                    None => {}
+                },
+                "font" => match lookup_family(&self.fonts, value) {
+                    Some(f) => text_style.family = f,
+                    None => {}
+                },
+                "text_layout" => {
+                    for word in value.split_whitespace() {
+                        match word {
+                            "left" | "justified" => text_style.align = TextAlign::Left,
+                            "center" => text_style.align = TextAlign::Center,
+                            "right" => text_style.align = TextAlign::Right,
+                            "no_wrap" => text_style.wrap = false,
+                            "word_boundary" | "any_character" | "word_or_character" => text_style.wrap = true,
+                            _ => {}
+                        }
+                    }
+                }
+                "text_shadow" => {
+                    // `(x,y) #color`
+                    let (offset, color) = match value.find(')') {
+                        Some(at) => (parse_vec2(value.slice(0, at + 1)), parse_color(value.slice(at + 1, value.len()))),
+                        None => (None, None),
+                    };
+                    match offset {
+                        Some(o) => text_style = text_style.with_shadow(o, 0.0, color.unwrap_or(Color::rgba(0, 0, 0, 191))),
+                        None => {}
+                    }
+                }
+                "delay" => delay = parse_seconds(value),
+                "ease" => ease = Ease::from_name(value),
+                "pickable" => {
+                    let first = value.trim();
+                    if first.starts_with("true") {
+                        pickable = Some(true);
+                    } else if first.starts_with("false") {
+                        pickable = Some(false);
+                    }
+                }
+                "src" => src = lookup_image(&self.images, value),
+                "on_press" | "on_enter" | "on_exit" => acts = true,
+                _ => {}
+            }
+        }
+        // the looks
+        let border_width = pixels(style.border.top).max(pixels(style.border.left));
+        let normal = if background.is_some() || border_color.is_some() {
+            let fill = background.unwrap_or(Color::rgba(0, 0, 0, 0));
+            let mut look = Look::flat(fill);
+            if border_width > 0.0 {
+                look = look.with_border(border_width, border_color.unwrap_or(Color::black()));
+            }
+            Some(look)
+        } else {
+            None
+        };
+        let mut paint = match normal {
+            Some(look) => Paint::of(look),
+            None => Paint::none(),
+        };
+        for s in states.iter() {
+            let base = match normal {
+                Some(look) => look,
+                None => Look::flat(Color::rgba(0, 0, 0, 0)),
+            };
+            let pick = |current: Option<Look>| -> Look {
+                let mut look = match current {
+                    Some(l) => l,
+                    None => base,
+                };
+                match s.1 {
+                    Some(c) => look.color = c,
+                    None => {}
+                }
+                match s.2 {
+                    Some(c) => {
+                        look.border_color = c;
+                        if look.border == 0.0 {
+                            look.border = border_width;
+                        }
+                    }
+                    None => {}
+                }
+                look
+            };
+            match s.0 {
+                "hover" => paint.hover = Some(pick(paint.hover)),
+                "press" => paint.press = Some(pick(paint.press)),
+                _ => paint.selected = Some(pick(paint.selected)),
+            }
+        }
+        if radius_percent > 0.0 {
+            paint = paint.rounded_percent(radius_percent);
+        } else if radius > 0.0 {
+            paint = paint.rounded(radius);
+        }
+        match shadow_color {
+            Some(c) => {
+                let mut shadow = BoxShadow::new(c, shadow_offset, shadow_blur).spread(shadow_spread);
+                match shadow_hover {
+                    Some(h) => shadow = shadow.with_hover(h),
+                    None => {}
+                }
+                paint = paint.with_shadow(shadow);
+            }
+            None => {}
+        }
+        match outline {
+            Some(o) => paint = paint.with_outline(o.0, o.1, o.2),
+            None => {}
+        }
+        match self.made[i].skin {
+            Some(skin) => {
+                // the skin is drawn in the look's colour: image_color and its states
+                let tint = image_color.unwrap_or(Color::white());
+                let mut look = match paint.normal {
+                    Some(l) => l,
+                    None => Look::flat(tint),
+                };
+                look.color = tint;
+                paint.normal = Some(look);
+                match image_hover {
+                    Some(c) => paint.hover = Some(Look { color: c, ..look }),
+                    None => {}
+                }
+                match image_press {
+                    Some(c) => paint.press = Some(Look { color: c, ..look }),
+                    None => {}
+                }
+                paint.skin = Some(skin);
+            }
+            None => {}
+        }
+        // the node
+        tree.layout.set_style(node, style);
+        let blocks = match pickable {
+            Some(b) => b,
+            None => paint.normal.is_some() || kind == MADE_BUTTON || acts || paint.skin.is_some(),
+        };
+        {
+            let item = tree.item_mut(node);
+            item.paint = paint;
+            item.blocks = blocks;
+            if kind == MADE_BUTTON || acts {
+                item.kind = Kind::Button;
+                item.focusable = true;
+            }
+            if kind == MADE_IMAGE {
+                match src {
+                    Some(image) => item.image = Some((image, image.rect(), image_color.unwrap_or(Color::white()))),
+                    None => {}
+                }
+            }
+        }
+        if image_hover.is_some() || image_press.is_some() {
+            tree.set_image_states(node, image_hover, image_press);
+        }
+        if delay.is_some() || ease.is_some() || has_states {
+            tree.set_transition(node, delay.unwrap_or(0.0).max(0.01), ease.unwrap_or(Ease::Linear));
+        }
+        if kind == MADE_TEXT {
+            tree.item_mut(node).text_style = Some(text_style);
+            tree.set_text(node, text.as_str());
+        }
+        self.made[i].image_color = image_color;
+        self.made[i].resolved = resolved;
+        self.made[i].shown = shown;
+        self.made[i].force = false;
+    }
+}
+
+fn attr_of(attrs: &Vec<Attr>, prefix: str, key: str) -> Option<str> {
+    for a in attrs.iter() {
+        if a.prefix.as_str() == prefix && a.key.as_str() == key {
+            return Some(a.value.as_str());
+        }
+    }
+    None
+}
+
+fn lookup(values: &Vec<(String, String)>, name: str) -> Option<str> {
+    for v in values.iter() {
+        if v.0.as_str() == name {
+            return Some(v.1.as_str());
+        }
+    }
+    None
+}
+
+fn lookup_family(fonts: &Vec<(String, Family)>, path: str) -> Option<Family> {
+    for f in fonts.iter() {
+        if f.0.as_str() == path {
+            return Some(f.1);
+        }
+    }
+    None
+}
+
+fn lookup_image(images: &Vec<(String, Image)>, path: str) -> Option<Image> {
+    for i in images.iter() {
+        if i.0.as_str() == path {
+            return Some(i.1);
+        }
+    }
+    None
+}

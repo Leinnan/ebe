@@ -1,0 +1,243 @@
+// Tests of shapes, layers, contacts, events and queries.
+
+use core::math3d::Vec2;
+
+const DEFAULT: u32 = 1;
+const HITTABLE: u32 = 2;
+const ATTACK: u32 = 4;
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+#[test]
+fn sensors_list_what_they_touch_by_layer() {
+    let mut space = Space::new(16.0);
+    let enemy = space.add(BodyDesc::new(Shape::circle(8.0)).at(Vec2::new(40.0, 0.0)).layers(Layers::new(HITTABLE, ATTACK)).user(7));
+    let rock = space.add(BodyDesc::new(Shape::circle(8.0)).at(Vec2::new(30.0, 0.0)).layers(Layers::new(DEFAULT, 4294967295)));
+    let bullet = space.add(BodyDesc::new(Shape::circle(3.0)).at(Vec2::new(30.0, 0.0)).layers(Layers::new(ATTACK, HITTABLE)).sensor());
+    space.step();
+    // the rock is under the bullet too, but not in a layer the bullet meets
+    assert_eq(space.colliding(bullet).len(), 1);
+    assert(space.colliding(bullet)[0] == enemy);
+    assert_eq(space.user(space.colliding(bullet)[0]), 7);
+    assert(space.overlaps(bullet, rock));
+    let events = space.events();
+    assert_eq(events.len(), 1);
+    assert(events[0].started && events[0].a == bullet && events[0].b == enemy);
+    // moved away: the contact ends
+    space.set_position(bullet, Vec2::new(-30.0, 0.0));
+    space.step();
+    assert_eq(space.colliding(bullet).len(), 0);
+    assert_eq(space.events().len(), 1);
+    assert(!space.events()[0].started);
+    space.step();
+    assert_eq(space.events().len(), 0);
+}
+
+#[test]
+fn shapes_meet_as_their_geometry_says() {
+    let mut space = Space::new(10.0);
+    // an upright capsule 15 long, radius 5: from y -12.5 to 12.5
+    let player = space.add(BodyDesc::new(Shape::capsule(5.0, 15.0)).collecting());
+    let above = space.add(BodyDesc::new(Shape::circle(1.0)).at(Vec2::new(0.0, 13.0)));
+    let beside = space.add(BodyDesc::new(Shape::circle(1.0)).at(Vec2::new(6.5, 0.0)));
+    let wall = space.add(BodyDesc::new(Shape::rect(4.0, 40.0)).at(Vec2::new(-6.9, 0.0)));
+    let far = space.add(BodyDesc::new(Shape::rect(4.0, 4.0)).at(Vec2::new(-20.0, 0.0)));
+    space.step();
+    let touching = space.colliding(player);
+    assert(touching.contains(&above));
+    assert(!touching.contains(&beside));
+    assert(touching.contains(&wall));
+    assert(!touching.contains(&far));
+    assert(near(space.distance(player, beside), 0.5));
+    assert(near(space.distance(wall, far), 9.1));
+    // turned a quarter, the capsule lies along x and reaches the circle beside it
+    space.set_transform(player, Vec2::ZERO, 1.5707964);
+    space.step();
+    assert(space.colliding(player).contains(&beside));
+    assert(!space.colliding(player).contains(&above));
+    let tilted = Shape::capsule_endpoints(7.0, Vec2::new(-7.5, 0.0), Vec2::new(7.5, 0.0));
+    let rock = space.add(BodyDesc::new(tilted).at(Vec2::new(100.0, 0.0)));
+    assert(near(space.distance(rock, far), 103.5));
+}
+
+#[test]
+fn two_collecting_bodies_list_each_other_and_report_once() {
+    let mut space = Space::new(8.0);
+    let a = space.add(BodyDesc::new(Shape::circle(4.0)).sensor());
+    let b = space.add(BodyDesc::new(Shape::circle(4.0)).at(Vec2::new(6.0, 0.0)).sensor());
+    space.step();
+    assert(space.colliding(a)[0] == b && space.colliding(b)[0] == a);
+    assert_eq(space.events().len(), 1);
+}
+
+#[test]
+fn removed_and_disabled_bodies_touch_nothing() {
+    let mut space = Space::new(8.0);
+    let sensor = space.add(BodyDesc::new(Shape::circle(4.0)).sensor());
+    let x = space.add(BodyDesc::new(Shape::circle(4.0)).at(Vec2::new(2.0, 0.0)));
+    space.step();
+    assert_eq(space.colliding(sensor).len(), 1);
+    space.set_enabled(x, false);
+    space.step();
+    assert_eq(space.colliding(sensor).len(), 0);
+    space.set_enabled(x, true);
+    space.step();
+    assert_eq(space.colliding(sensor).len(), 1);
+    assert(space.remove(x));
+    assert(!space.contains(x));
+    space.step();
+    assert_eq(space.colliding(sensor).len(), 0);
+    // its slot comes back as another body
+    let y = space.add(BodyDesc::new(Shape::circle(1.0)).at(Vec2::new(50.0, 0.0)));
+    assert(y.index() == x.index() && !(y == x));
+    assert_eq(space.len(), 2);
+}
+
+#[test]
+fn rays_find_the_first_body_on_their_way() {
+    let mut space = Space::new(16.0);
+    let charger = space.add(BodyDesc::new(Shape::circle(5.0)).layers(Layers::new(DEFAULT, 4294967295)));
+    let rock = space.add(BodyDesc::new(Shape::circle(10.0)).at(Vec2::new(100.0, 0.0)).layers(Layers::new(DEFAULT, 4294967295)));
+    let wall = space.add(BodyDesc::new(Shape::rect(10.0, 100.0)).at(Vec2::new(200.0, 0.0)).layers(Layers::new(DEFAULT, 4294967295)));
+    let ghost = space.add(BodyDesc::new(Shape::circle(10.0)).at(Vec2::new(50.0, 0.0)).layers(Layers::new(HITTABLE, 4294967295)));
+    let filter = Filter::mask(DEFAULT).excluding(charger);
+    let hit = space.cast_ray(Vec2::ZERO, Vec2::new(1.0, 0.0), 300.0, &filter).unwrap();
+    assert(hit.body == rock);
+    assert(near(hit.distance, 90.0));
+    assert(near(hit.normal.x, -1.0));
+    // a predicate skips the rock
+    let skip = rock;
+    let past = space.cast_ray_where(Vec2::ZERO, Vec2::new(1.0, 0.0), 300.0, &filter, |b: BodyId| !(b == skip)).unwrap();
+    assert(past.body == wall && near(past.distance, 195.0) && near(past.normal.x, -1.0));
+    // too short
+    assert(space.cast_ray(Vec2::ZERO, Vec2::new(1.0, 0.0), 80.0, &filter).is_none());
+    // every layer: the ghost first
+    let any = space.cast_ray(Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), 300.0, &Filter::new().excluding(charger)).unwrap();
+    assert(any.body == ghost && near(any.distance, 40.0));
+    // starting inside: met at once
+    let inside = space.cast_ray(Vec2::new(100.0, 0.0), Vec2::new(0.0, 1.0), 10.0, &filter).unwrap();
+    assert(inside.body == rock && near(inside.distance, 0.0));
+    // a capsule's side, from above, and diagonal rays through several cells
+    let pill = space.add(BodyDesc::new(Shape::capsule_endpoints(2.0, Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0))).at(Vec2::new(0.0, -100.0)));
+    let down = space.cast_ray(Vec2::new(3.0, -50.0), Vec2::new(0.0, -1.0), 100.0, &Filter::new()).unwrap();
+    assert(down.body == pill && near(down.distance, 48.0) && near(down.normal.y, 1.0));
+    let diagonal = space.cast_ray(Vec2::new(-50.0, -150.0), Vec2::new(1.0, 1.0), 200.0, &Filter::new()).unwrap();
+    assert(diagonal.body == pill);
+}
+
+#[test]
+fn shapes_cast_and_overlap_queries() {
+    let mut space = Space::new(16.0);
+    let wall = space.add(BodyDesc::new(Shape::rect(10.0, 100.0)).at(Vec2::new(100.0, 0.0)));
+    let coin = space.add(BodyDesc::new(Shape::circle(2.0)).at(Vec2::new(0.0, 30.0)).sensor());
+    let hit = space.cast_shape(Shape::circle(5.0), Vec2::ZERO, 0.0, Vec2::new(1.0, 0.0), 200.0, &Filter::new()).unwrap();
+    assert(hit.body == wall);
+    assert((hit.distance - 90.0).abs() < 0.05);
+    assert(near(hit.normal.x, -1.0));
+    assert(space.cast_shape(Shape::circle(5.0), Vec2::ZERO, 0.0, Vec2::new(0.0, -1.0), 200.0, &Filter::new()).is_none());
+    let found = space.intersections(Shape::circle(3.0), Vec2::new(0.0, 28.0), 0.0, &Filter::new());
+    assert(found.len() == 1 && found[0] == coin);
+    assert_eq(space.intersections(Shape::circle(3.0), Vec2::new(0.0, 28.0), 0.0, &Filter::new().without_sensors()).len(), 0);
+    let points = space.point(Vec2::new(98.0, 40.0), &Filter::new());
+    assert(points.len() == 1 && points[0] == wall);
+}
+
+#[test]
+fn many_bodies_find_their_neighbours_through_the_grid() {
+    let mut space = Space::new(20.0);
+    let mut sensors: Vec<BodyId> = Vec::new();
+    let mut i = 0;
+    while i < 2000 {
+        let x = (i % 50) as f32 * 30.0;
+        let y = (i / 50) as f32 * 30.0;
+        space.add(BodyDesc::new(Shape::circle(8.0)).at(Vec2::new(x, y)).layers(Layers::new(HITTABLE, ATTACK)));
+        if i % 10 == 0 {
+            sensors.push(space.add(BodyDesc::new(Shape::circle(10.0)).at(Vec2::new(x + 15.0, y)).layers(Layers::new(ATTACK, HITTABLE)).sensor()));
+        }
+        i += 1;
+    }
+    space.step();
+    // each sensor sits between two bodies 30 apart, 15 from each: touching both but the last in a row
+    for s in sensors.iter() {
+        let n = space.colliding(*s).len();
+        assert(n == 2 || n == 1);
+    }
+    assert_eq(space.events().len(), 400 - 4 * 0);
+}
+
+#[test]
+fn bodies_spread_far_apart_are_found_as_well() {
+    // too far apart for a grid over all of them: the cells are sorted instead
+    let mut space = Space::new(10.0);
+    let a = space.add(BodyDesc::new(Shape::circle(5.0)).sensor());
+    let b = space.add(BodyDesc::new(Shape::circle(5.0)).at(Vec2::new(4.0, -3.0)));
+    let c = space.add(BodyDesc::new(Shape::circle(5.0)).at(Vec2::new(1000000.0, -2000000.0)).sensor());
+    let d = space.add(BodyDesc::new(Shape::circle(5.0)).at(Vec2::new(1000006.0, -2000000.0)));
+    space.step();
+    assert(space.colliding(a).len() == 1 && space.colliding(a)[0] == b);
+    assert(space.colliding(c).len() == 1 && space.colliding(c)[0] == d);
+    let hit = space.cast_ray(Vec2::new(-50.0, -3.0), Vec2::new(1.0, 0.0), 100.0, &Filter::new().without_sensors()).unwrap();
+    assert(hit.body == b);
+    // a huge body goes in the list every query looks at
+    let floor = space.add(BodyDesc::new(Shape::rect(100000.0, 2.0)).at(Vec2::new(0.0, -50.0)));
+    let down = space.cast_ray(Vec2::new(30000.0, 0.0), Vec2::new(0.0, -1.0), 100.0, &Filter::new()).unwrap();
+    assert(down.body == floor && near(down.distance, 49.0));
+}
+
+#[test]
+fn cached_static_cells_match_uncached_contacts_and_queries() {
+    let mut cached = Space::new(10.0);
+    let mut plain = Space::new(10.0);
+    let mut ids: Vec<BodyId> = Vec::new();
+    for desc in [
+        BodyDesc::new(Shape::circle(5.0)).sensor(),
+        BodyDesc::new(Shape::circle(4.0)).at(Vec2::new(2.0, -2.0)),
+        BodyDesc::new(Shape::circle(4.0)).at(Vec2::new(2.0, -2.0)),
+        BodyDesc::new(Shape::circle(4.0)).at(Vec2::new(2.0, -2.0)),
+        BodyDesc::new(Shape::rect(400.0, 1.0)).at(Vec2::new(0.0, -4.0)),
+        BodyDesc::new(Shape::circle(4.0)).at(Vec2::new(10000.0, -10000.0)),
+    ] {
+        let id = cached.add(desc);
+        assert(id == plain.add(desc));
+        ids.push(id);
+    }
+    cached.set_static(ids[1], true);
+    cached.set_static(ids[3], true);
+    cached.set_static(ids[4], true);
+    cached.set_static(ids[5], true);
+
+    for phase in 0..10 {
+        for space in [&mut cached, &mut plain] {
+            match phase {
+                1 => space.set_position(ids[2], Vec2::new(3.0, -2.0)),
+                2 => space.set_transform(ids[1], Vec2::new(200.0, 0.0), 0.25),
+                3 => space.set_shape(ids[1], Shape::rect(250.0, 1.0)),
+                4 => space.set_enabled(ids[3], false),
+                5 => space.set_enabled(ids[3], true),
+                6 => {
+                    assert(space.remove(ids[3]));
+                    let reused = space.add(BodyDesc::new(Shape::circle(4.0)).at(Vec2::new(100.0, 20.0)));
+                    assert(reused.index() == ids[3].index() && reused != ids[3]);
+                }
+                7 => space.set_position(ids[5], Vec2::new(70.0, 30.0)),
+                8 => space.set_position(ids[5], Vec2::new(10000.0, -10000.0)),
+                _ => {}
+            }
+        }
+        if phase == 9 {
+            cached.set_static(ids[1], false);
+        }
+        cached.step();
+        plain.step();
+        assert(cached.dense == (phase == 7) && cached.dense == plain.dense);
+        assert_eq(cached.colliding(ids[0]), plain.colliding(ids[0]), "contacts at phase {}", phase);
+        assert_eq(cached.events(), plain.events(), "events at phase {}", phase);
+        let filter = Filter::new().without_sensors();
+        let origin = Vec2::new(-15.0, -2.0);
+        let direction = Vec2::new(1.0, 0.0);
+        let hit = cached.cast_ray(origin, direction, 30.0, &filter);
+        assert_eq(hit, plain.cast_ray(origin, direction, 30.0, &filter), "ray at phase {}", phase);
+    }
+}

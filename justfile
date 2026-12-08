@@ -19,8 +19,8 @@ llvm_target := "target/llvm-feature"
 # only builds with the llvm feature compile llvm-sys, the one reader of this variable
 export LLVM_SYS_221_PREFIX := llvm_prefix
 
-# packages built with cargo ([native.cargo], vendor/iroh) share one target directory, so that
-# each test project does not build iroh anew
+# packages built with cargo ([native.cargo]: vendor/iroh, vendor/wgpu) share one target
+# directory, so that each test project does not build them anew
 export EBE_CARGO_TARGET_DIR := env("EBE_CARGO_TARGET_DIR", justfile_directory() / "target" / "iroh-cargo")
 
 [private]
@@ -93,17 +93,32 @@ test-llvm *args: llvm
     cargo test --no-fail-fast --features ebe/llvm --target-dir {{llvm_target}} {{args}}
 
 # Some open windows; on Linux they need the development packages listed in .github/workflows/ci.yml.
+# iroh and wgpu are built with cargo (wgpu's build needs libclang), and wgpu's need a graphics adapter.
 # Arguments go to the test harness: `just test-vendor --skip opens_a_window`.
 # Run the tests that build the vendored C libraries from source
 [group('test')]
 test-vendor *args:
-    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test gamekit --test box3d --test iroh -- --ignored {{args}}
+    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test gamekit --test box3d --test iroh --test tracy --test wgpu --test ebegine -- --ignored {{args}}
 
 # Arguments go to the test harness.
 # Run the browser-target tests (needs EMSDK)
 [group('test')]
 test-web *args: llvm emsdk
     cargo test -p ebe --features llvm --target-dir {{llvm_target}} --test web -- --ignored {{args}}
+
+# A plain program, a project's tests and the engine's examples as apps, with what
+# `ebe bundle --export-project` writes built by Xcode. Arguments go to the test harness.
+# Run the iOS tests in the simulator (needs Xcode; `rustup target add aarch64-apple-ios-sim aarch64-apple-ios`)
+[group('test')]
+test-ios *args: llvm
+    cargo test -p ebe --features llvm --target-dir {{llvm_target}} --test mobile -- --ignored --test-threads=1 ios_ {{args}}
+
+# The same on a connected Android device, or on a virtual one, which is started when none
+# is up. EBE_TEST_GRADLE names a `gradle` to build the exported project with as well.
+# Run the Android tests (needs the NDK and SDK; `rustup target add aarch64-linux-android`)
+[group('test')]
+test-android *args: llvm
+    cargo test -p ebe --features llvm --target-dir {{llvm_target}} --test mobile -- --ignored --test-threads=1 android_ {{args}}
 
 # A smoke test, not a measurement: see benchmarks/README.md. Arguments go to ebe-bench:
 # `just bench-quick --filter interp`. What each edit costs in work (files checked, objects
@@ -132,6 +147,25 @@ install profile="release":
 [group('install')]
 install-llvm profile="release": llvm
     cargo install --locked --path crates/ebe --features llvm --profile {{profile}} --target-dir {{llvm_target}}
+
+# `cargo xtask dist`: build a release archive of this machine's target into
+# target/xtask/dist, as the nightly workflow does on each platform. Pass `--no-llvm` for a
+# Cranelift-only archive, or `--llvm <prefix>` / `--llvm-release <tag>` (docs/distribution.md).
+# Build a release archive (compiler, vendor packages, licences)
+[group('dist')]
+dist *args:
+    cargo xtask dist --channel nightly {{args}}
+
+# Into a scratch EBE_HOME, twice: an install, then an update in place.
+# Install the archive of `just dist` with packaging/install.sh and check it
+[group('dist')]
+dist-install:
+    cargo xtask test-install
+
+# Start the nightly workflow on GitHub (`gh` signed in; it builds `main` unless told otherwise)
+[group('dist')]
+nightly ref="main" publish="true":
+    gh workflow run nightly.yml -f ref={{ref}} -f publish={{publish}}
 
 # Remove the `ebe` that `just install` or `just install-llvm` put in place
 [group('install')]
