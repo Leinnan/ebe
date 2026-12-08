@@ -183,8 +183,9 @@ fn llvm_objects_describe_lines_and_locals() {
                 if name == "src/main.ebe" {
                     found = true;
                     // a release build folds the loop, line 9, into a constant once core's
-                    // range is inlined; the call to `println` on line 11 stays
-                    let line = if profile == ebe_engine::BuildProfile::Dev { 9 } else { 11 };
+                    // range is inlined, and inlines `println`, whose call on line 11 is then
+                    // named only as the inlined code's call site; `main` itself, line 6, stays
+                    let line = if profile == ebe_engine::BuildProfile::Dev { 9 } else { 6 };
                     assert!(lines.contains(&line), "{profile:?}: {lines:?}");
                 }
             }
