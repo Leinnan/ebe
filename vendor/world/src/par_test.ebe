@@ -79,6 +79,32 @@ fn parallel_writes_are_seen_as_changes() {
     assert_eq(Query::<Read<Pa>>::new().changed::<Pa>().count(&w), w.count::<Pc>());
 }
 
+#[test]
+fn parallel_query_scratch_can_be_reused_across_worlds_and_empty_runs() {
+    let pool = Pool::new(2);
+    let query = Query::<Write<Pa>>::new();
+    let mut scratch = ParQueryScratch::<Write<Pa>>::new();
+    for rows in [2048, 0, 4, 1024] {
+        let mut world = par_world(rows);
+        let before = sum_a(&mut world);
+        query.par_for_each_with_scratch(&mut world, &pool, &mut scratch, |par, e, a| {
+            a.v += 1;
+            par.defer_insert(e, Pdone {});
+            par.send(Pnote { n: a.v });
+        });
+        world.apply_deferred();
+        assert_eq(sum_a(&mut world), before + rows as i64);
+        assert_eq(world.count::<Pdone>(), rows as usize);
+        let mut cursor = Cursor::new();
+        let mut expected = 1i64;
+        for note in world.read::<Pnote>(&mut cursor) {
+            assert_eq(note.n, expected);
+            expected += 1;
+        }
+        assert_eq(expected, rows as i64 + 1);
+    }
+}
+
 #[test(panics = "without declaring it")]
 fn a_parallel_query_reads_only_what_it_declares() {
     let pool = Pool::new(2);

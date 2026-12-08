@@ -149,6 +149,20 @@ struct ParRun<D> {
     chunks: Vec<Chunk>,
 }
 
+/// Buffers for repeated runs of a parallel query. A completed run keeps capacity only.
+pub struct ParQueryScratch<D> {
+    run: ParRun<D>,
+    reads: Vec<u64>,
+    numbers: Vec<usize>,
+}
+
+impl<D: QueryData> ParQueryScratch<D> {
+    /// Empty buffers, which the first run fills.
+    pub fn new() -> ParQueryScratch<D> {
+        ParQueryScratch { run: ParRun::<D>::new(), reads: Vec::new(), numbers: Vec::new() }
+    }
+}
+
 // The chunks are handed out once each, and the plan is only read while they run.
 unchecked impl<D> Send for ParRun<D> {}
 unchecked impl<D> Sync for ParRun<D> {}
@@ -328,8 +342,17 @@ impl<D: QueryData> Query<D> {
     /// in `reads` (`type_id::<T>()`) through its [ParWorld]. They must not be written by the
     /// query.
     pub fn par_for_each_reading(&self, world: &mut World, pool: &Pool, reads: [u64], visit: sync |&mut ParWorld, Entity, D::Item| -> ()) {
+        self.par_for_each_reusing(world, pool, reads, &mut ParQueryScratch::<D>::new(), visit);
+    }
+
+    /// Like [Query::par_for_each], reusing the buffers from previous runs.
+    pub fn par_for_each_with_scratch(&self, world: &mut World, pool: &Pool, scratch: &mut ParQueryScratch<D>, visit: sync |&mut ParWorld, Entity, D::Item| -> ()) {
+        self.par_for_each_reusing(world, pool, [].as_slice(), scratch, visit);
+    }
+
+    fn par_for_each_reusing(&self, world: &mut World, pool: &Pool, reads: [u64], scratch: &mut ParQueryScratch<D>, visit: sync |&mut ParWorld, Entity, D::Item| -> ()) {
         world.check_structural();
-        let mut allowed: Vec<u64> = Vec::new();
+        scratch.reads.clear();
         let terms = self.terms();
         for id in reads {
             for term in terms.as_slice() {
@@ -337,21 +360,21 @@ impl<D: QueryData> Query<D> {
                     panic("a parallel query cannot read `{}`, which it writes", term.name);
                 }
             }
-            allowed.push(id);
+            scratch.reads.push(id);
         }
-        let mut run = ParRun::<D>::new();
+        let run = &mut scratch.run;
         run.query = self as *Query<D>;
         run.visit = &visit as *sync |&mut ParWorld, Entity, D::Item| -> () as *u8;
-        run.reads = &allowed as *Vec<u64>;
+        run.reads = &scratch.reads as *Vec<u64>;
         let chunks = run.prepare(world, pool.threads() + 1);
         if chunks > 1 {
-            let mut numbers: Vec<usize> = Vec::with_capacity(chunks);
+            scratch.numbers.clear();
             for c in 0..chunks {
-                numbers.push(c);
+                scratch.numbers.push(c);
             }
-            let shared = Shared { ptr: &run as *ParRun<D> };
+            let shared = Shared { ptr: &*run as *ParRun<D> };
             let job = &shared;
-            pool.for_each(numbers.as_slice(), |c: &usize| {
+            pool.for_each(scratch.numbers.as_slice(), |c: &usize| {
                 unchecked {
                     (&*job.ptr).run_chunk(*c);
                 }
@@ -360,6 +383,10 @@ impl<D: QueryData> Query<D> {
             run.run_chunk(0);
         }
         run.finish(world);
+        run.query = null();
+        run.visit = null();
+        run.reads = null();
+        run.world = null();
     }
 }
 

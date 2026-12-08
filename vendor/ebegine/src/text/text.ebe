@@ -628,6 +628,19 @@ impl Font {
         wrap_text(text, width, |line: str| -> f32 { self.measure(line, size, spacing).x })
     }
 
+    /// The width and number of wrapped lines without keeping their text.
+    pub fn wrapped_width_and_count(&self, text: str, size: f32, spacing: f32, width: f32) -> (f32, usize) {
+        let mut widest = 0.0f32;
+        let mut count = 0usize;
+        let widest = &mut widest;
+        let count = &mut count;
+        for_wrapped_line(text, width, |line: str| -> f32 { self.width(line, size, spacing) }, |line: str| {
+            *widest = (*widest).max(self.width(line, size, spacing));
+            *count += 1;
+        });
+        (*widest, *count)
+    }
+
     /// The glyphs of `text` laid out `size` units tall with `spacing` more units between
     /// them, as [Font::draw] lays them out: for each, the page of the atlas it is on
     /// ([Font::page]), the part of the page, and where it goes from the text's top left
@@ -827,36 +840,43 @@ impl Font {
 /// where it can and inside a word too long for a line, keeping the line breaks it has.
 pub fn wrap_text(text: str, width: f32, measure: |str| -> f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
+    let sink = &mut lines;
+    for_wrapped_line(text, width, measure, |line: str| {
+        sink.push(String::from(line));
+    });
+    lines
+}
+
+fn for_wrapped_line(text: str, width: f32, measure: |str| -> f32, emit: |str| -> ()) {
+    let mut line = String::new();
     for paragraph in text.split("\n") {
-        let mut line = String::new();
         for word in paragraph.split(" ") {
-            let mut candidate = line.clone();
-            if !candidate.is_empty() {
-                candidate.push_str(" ");
+            let before = line.len();
+            if before > 0 {
+                line.push_str(" ");
             }
-            candidate.push_str(word);
-            if measure(candidate.as_str()) <= width || line.is_empty() && measure(word) <= width {
-                line = candidate;
+            line.push_str(word);
+            if measure(line.as_str()) <= width || before == 0 && measure(word) <= width {
                 continue;
             }
-            if !line.is_empty() {
-                lines.push(line);
-                line = String::new();
+            line.truncate(before);
+            if before > 0 {
+                emit(line.as_str());
+                line.clear();
             }
             // a word too long for a line is broken where it reaches the edge
             for c in word.chars() {
-                let mut longer = line.clone();
-                longer.push_char(c);
-                if measure(longer.as_str()) > width && !line.is_empty() {
-                    lines.push(line);
-                    line = String::new();
+                let before = line.len();
+                line.push_char(c);
+                if measure(line.as_str()) > width && before > 0 {
+                    line.truncate(before);
+                    emit(line.as_str());
+                    line.clear();
                     line.push_char(c);
-                } else {
-                    line = longer;
                 }
             }
         }
-        lines.push(line);
+        emit(line.as_str());
+        line.clear();
     }
-    lines
 }

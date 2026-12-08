@@ -41,6 +41,11 @@ struct FlexLine {
     offset_cross: f32,
 }
 
+struct FlexScratch {
+    items: Vec<FlexItem>,
+    lines: Vec<FlexLine>,
+}
+
 struct FlexConstants {
     row: bool,
     reverse: bool,
@@ -99,11 +104,24 @@ impl Layout {
     }
 
     fn flex_preliminary(&mut self, node: NodeId, input: Input) -> Size {
+        let depth = self.flex_depth;
+        if self.flex_scratch.len() == depth {
+            self.flex_scratch.push(None);
+        }
+        let mut scratch = self.flex_scratch[depth].take().unwrap_or(FlexScratch { items: Vec::new(), lines: Vec::new() });
+        self.flex_depth += 1;
+        let size = self.flex_with_scratch(node, input, &mut scratch.items, &mut scratch.lines);
+        self.flex_depth = depth;
+        self.flex_scratch[depth] = Some(scratch);
+        size
+    }
+
+    fn flex_with_scratch(&mut self, node: NodeId, input: Input, items: &mut Vec<FlexItem>, lines: &mut Vec<FlexLine>) -> Size {
         let mut c = self.flex_constants(node, input);
-        let mut items = self.flex_items(node, &c);
+        self.flex_items(node, &c, items);
         let available = flex_available_space(input.known, input.available, &c);
-        self.flex_base_sizes(&c, available, &mut items);
-        let mut lines = collect_lines(&c, available, &items);
+        self.flex_base_sizes(&c, available, items);
+        collect_lines(&c, available, items, lines);
         match c.node_inner.main(c.row) {
             Some(inner_main) => {
                 let outer_main = inner_main + c.content_inset.main_sum(c.row);
@@ -111,7 +129,7 @@ impl Layout {
                 c.container.set_main(c.row, outer_main);
             }
             None => {
-                self.flex_container_main_size(available, &lines, &mut items, &mut c);
+                self.flex_container_main_size(available, lines, items, &mut c);
                 c.node_inner.set_main(c.row, Some(c.inner_container.main(c.row)));
                 c.node_outer.set_main(c.row, Some(c.container.main(c.row)));
                 let idx = node.index as usize;
@@ -121,22 +139,22 @@ impl Layout {
             }
         }
         for line in lines.iter() {
-            resolve_flexible_lengths(&mut items, line, &c);
+            resolve_flexible_lengths(items, line, &c);
         }
         for line in lines.iter() {
-            self.flex_hypothetical_cross(&mut items, line, &c, available);
+            self.flex_hypothetical_cross(items, line, &c, available);
         }
-        flex_line_cross_sizes(&mut lines, &items, input.known, &c);
-        flex_align_content_stretch(&mut lines, input.known, &c);
-        self.flex_used_cross(&mut items, &lines, &c);
-        flex_main_free_space(&mut items, &lines, &c);
-        flex_cross_auto_margins(&mut items, &lines, &c);
-        let total_line_cross = flex_container_cross_size(&lines, input.known, &mut c);
+        flex_line_cross_sizes(lines, items, input.known, &c);
+        flex_align_content_stretch(lines, input.known, &c);
+        self.flex_used_cross(items, lines, &c);
+        flex_main_free_space(items, lines, &c);
+        flex_cross_auto_margins(items, lines, &c);
+        let total_line_cross = flex_container_cross_size(lines, input.known, &mut c);
         if input.mode == Mode::Size {
             return c.container;
         }
-        flex_align_lines(&mut lines, &c, total_line_cross);
-        self.flex_final_pass(&mut items, &lines, &c);
+        flex_align_lines(lines, &c, total_line_cross);
+        self.flex_final_pass(items, lines, &c);
         self.flex_absolute_children(node, &c);
         // hidden children
         let count = self.nodes[node.index as usize].children.len();
@@ -223,9 +241,9 @@ impl Layout {
         }
     }
 
-    fn flex_items(&self, node: NodeId, c: &FlexConstants) -> Vec<FlexItem> {
+    fn flex_items(&self, node: NodeId, c: &FlexConstants, items: &mut Vec<FlexItem>) {
         let percent_basis = if c.known_main_definite { c.node_inner } else { c.node_inner.with_main(c.row, None) };
-        let mut items: Vec<FlexItem> = Vec::new();
+        items.clear();
         let children = &self.nodes[node.index as usize].children;
         for order in 0..children.len() {
             let child = children[order];
@@ -278,7 +296,6 @@ impl Layout {
             };
             items.push(item);
         }
-        items
     }
 
     // 9.2.3: the flex base size and hypothetical main size of each item
@@ -719,12 +736,12 @@ fn flex_available_space(known: OSize, outer: SpaceSize, c: &FlexConstants) -> Sp
 }
 
 // 9.3: items into lines
-fn collect_lines(c: &FlexConstants, available: SpaceSize, items: &Vec<FlexItem>) -> Vec<FlexLine> {
-    let mut lines: Vec<FlexLine> = Vec::new();
+fn collect_lines(c: &FlexConstants, available: SpaceSize, items: &Vec<FlexItem>, lines: &mut Vec<FlexLine>) {
+    lines.clear();
     let n = items.len();
     if !c.wrap || !c.known_main_definite {
         lines.push(FlexLine { start: 0, end: n, cross_size: 0.0, offset_cross: 0.0 });
-        return lines;
+        return;
     }
     let main_space = match c.max_size.main(c.row) {
         Some(max) => {
@@ -763,7 +780,6 @@ fn collect_lines(c: &FlexConstants, available: SpaceSize, items: &Vec<FlexItem>)
     if lines.len() == 0 {
         lines.push(FlexLine { start: 0, end: 0, cross_size: 0.0, offset_cross: 0.0 });
     }
-    lines
 }
 
 fn longest_line(items: &Vec<FlexItem>, lines: &Vec<FlexLine>, c: &FlexConstants) -> f32 {
