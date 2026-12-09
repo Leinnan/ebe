@@ -197,7 +197,7 @@ impl SharedStore {
     /// The bytes of `key` in `namespace`, marked used.
     pub fn get(&self, namespace: &str, key: &Hash) -> Option<Vec<u8>> {
         let path = self.path(namespace, key, "");
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = retry_while_replaced(|| std::fs::read(&path)).ok()?;
         self.send(Job::Touch(path));
         Some(bytes)
     }
@@ -503,11 +503,28 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let partial = partial_of(path);
-    let written = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path));
+    let written = std::fs::write(&partial, bytes).and_then(|()| retry_while_replaced(|| std::fs::rename(&partial, path)));
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
     written
+}
+
+/// Runs `op` again, a few times, when it fails for a reason other than the file not being
+/// there. On Windows a file cannot be opened while another process replaces it, nor replaced
+/// while another has it open, and both end in a moment. The wait doubles on each attempt, from
+/// a millisecond to 64, so a short clash costs little and a longer one is given about a second.
+fn retry_while_replaced<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Err(error) if error.kind() != io::ErrorKind::NotFound && attempt < 16 => {
+                std::thread::sleep(Duration::from_millis(1 << attempt.min(6)));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Copy `source` to `dest` whole or not at all: a clone where the file system makes them.
