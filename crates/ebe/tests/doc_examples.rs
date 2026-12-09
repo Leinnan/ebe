@@ -7,7 +7,15 @@ use std::process::{Command, Output};
 const EBE: &str = env!("CARGO_BIN_EXE_ebe");
 
 fn ebe(dir: &Path, args: &[&str]) -> Output {
-    Command::new(EBE).args(args).current_dir(dir).env("EBE_DAEMON_IDLE_SECS", "600").output().unwrap()
+    Command::new(EBE)
+        .args(args)
+        .current_dir(dir)
+        .env("EBE_DAEMON_IDLE_SECS", "600")
+        // the Tracy client refuses to start where the CPU reports no invariant TSC, as in the
+        // virtual machines of CI, and these examples only check that it runs
+        .env("TRACY_NO_INVARIANT_CHECK", "1")
+        .output()
+        .unwrap()
 }
 
 /// Fails with what `ebe` printed when it did not pass, or ran no example at all.

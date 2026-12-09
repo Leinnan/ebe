@@ -210,7 +210,9 @@ fn test_coverage_reports_the_lines_the_tests_ran() {
 /// LLVM code generation reads no memory it has freed. Guard Malloc makes every freed page
 /// unreadable, so a read after a free stops the build at once instead of now and then.
 /// `--no-default-features` uses a configured daemon, where the variable reaches the compiler.
-#[cfg(all(feature = "llvm", target_os = "macos"))]
+/// Guard Malloc spends pages on every allocation, more than the memory of the Intel Macs of CI
+/// has, whose daemon then cannot start; Apple silicon is where it is run.
+#[cfg(all(feature = "llvm", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn llvm_builds_read_no_freed_memory() {
     let guard = "/usr/lib/libgmalloc.dylib";

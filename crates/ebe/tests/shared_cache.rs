@@ -57,6 +57,16 @@ impl Scratch {
     }
 }
 
+impl Scratch {
+    /// Waits until what the project's builds put in the cache is written: the daemon writes in
+    /// the background and finishes when it stops, so a build that starts at once in another
+    /// project, as on a slow machine, would find nothing yet.
+    fn finish_writing(&self, root: &Path) {
+        let out = self.ebe(root, true, &["daemon", "stop", "--all"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         if let Ok(entries) = std::fs::read_dir(&self.base) {
@@ -96,6 +106,7 @@ fn a_second_project_takes_what_the_first_built() {
     let first_objects = objects_compiled(&out);
     let out = s.ebe(&one, true, &["run"]);
     assert_eq!(stdout(&out), "42 0\n", "{}", stderr(&out));
+    s.finish_writing(&one);
 
     // the same packages in another place: no C is compiled, nor the core library's code
     let two = s.project("elsewhere/two");
@@ -115,6 +126,7 @@ fn a_second_project_takes_what_the_first_built() {
     let out = s.ebe(&one, true, &["build", "--release", "--timings"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let first_objects = objects_compiled(&out);
+    s.finish_writing(&one);
     let out = s.ebe(&two, true, &["build", "--release", "--timings"]);
     let second_objects = objects_compiled(&out);
     assert!(second_objects <= 2 && second_objects < first_objects, "release: {first_objects} then {second_objects}:\n{}", stderr(&out));

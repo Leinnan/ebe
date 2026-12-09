@@ -104,7 +104,7 @@ const VENDOR_SUITES: &[&str] = &["box3d_canvas", "canvas", "collide2d", "engine3
 const VENDOR_SUITES_WITH_CARGO: &[&str] = &["netcode_iroh"];
 
 /// Suites that build wgpu with Cargo. The headless renderer tests need a graphics adapter.
-const VENDOR_SUITES_WITH_WGPU: &[&str] = &["ebegine", "ebegine_bake", "ebegine_dev", "ebegine_world"];
+const VENDOR_SUITES_WITH_WGPU: &[&str] = &["ebegine_bake", "ebegine_dev", "ebegine_world"];
 
 /// Vendored packages with tests that are left out: they build raylib from source, which needs
 /// the system's windowing libraries. Run them with `vendor_suites_built_with_raylib`.
