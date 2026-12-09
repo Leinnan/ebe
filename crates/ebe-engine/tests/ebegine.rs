@@ -834,7 +834,11 @@ fn the_showcase_shows_its_panel_and_times_its_passes() {
 #[test]
 #[ignore = "builds wgpu with cargo and SDL and Dear ImGui from source"]
 fn the_showcase_follows_the_light() {
-    let out = common::run_workspace_with(&showcase(), &["--headless", "--still", "--frames", "90", "--follow"], "");
+    let out = common::run_workspace_with(
+        &showcase(),
+        &["--headless", "--still", "--no-panel", "--size", "480x270", "--frames", "24", "--follow"],
+        "",
+    );
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let lines: Vec<&str> = out.stdout.lines().collect();
     assert_eq!(lines.len(), 7, "{}{}", out.stdout, out.stderr);

@@ -260,6 +260,7 @@ pub(crate) fn ensure(
             format!("package `{package}` builds a Rust library, but `{}` could not be run: {e}; {hint}", program.display())
         };
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let started = Instant::now();
         let mut child = command.spawn().map_err(failed)?;
         let mut stderr = String::new();
         if let Some(pipe) = child.stderr.take() {
@@ -274,7 +275,9 @@ pub(crate) fn ensure(
                 stderr.push('\n');
             }
         }
-        let status = child.wait().map_err(failed)?;
+        let status = child.wait();
+        on(Event::CargoFinished { package, elapsed: started.elapsed() });
+        let status = status.map_err(failed)?;
         if !status.success() {
             let lines: Vec<&str> = stderr.lines().collect();
             let tail = lines[lines.len().saturating_sub(40)..].join("\n");
@@ -308,6 +311,7 @@ pub(crate) fn ensure(
         // its libraries again (above), between this one's cargo and here: cargo puts it back
         run()?;
     }
+    let archiving = Instant::now();
     if let Some(stamp) = built_stamp(&built) {
         // whole or not at all, and only when it says something new: builds that share the
         // target directory read it while others write it, and one that read half of it
@@ -349,6 +353,7 @@ pub(crate) fn ensure(
     };
     write_rust_inputs(&rust_dir, &inputs)?;
     add(lib, archive, needs);
+    on(Event::ArchiveFinished { elapsed: archiving.elapsed() });
     lib.rust_built = Some(started.elapsed());
     Ok(())
 }

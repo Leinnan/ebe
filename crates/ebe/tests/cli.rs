@@ -289,13 +289,25 @@ fn dependencies_and_native_code() {
     let main = "use fast;\nuse fast::V2;\n\nfn main() {\n    println(\"{}\", fast::dot(V2 { x: 1.0, y: 2.0 }, V2 { x: 3.0, y: 4.0 }));\n}\n";
     p.write("src/main.ebe", main);
 
-    // the first build compiles the dependency's C code and says so; the next one reuses it
-    let out = p.ebe(&["run"]);
+    // The first build compiles the dependency and reports the native and link details.
+    let out = Command::new(EBE)
+        .args(["run", "--timings"])
+        .current_dir(&p.root)
+        .env("EBE_TIMING_DETAILS", "1")
+        .output()
+        .unwrap();
     assert_eq!(stdout(&out), "11.0\n", "{}", stderr(&out));
-    assert!(stderr(&out).contains("compiled native library `fast` (1 file)"), "{}", stderr(&out));
+    let err = stderr(&out);
+    for label in ["compiled native library `fast` (1 file)", "native compilers", "native archives", "link inputs", "platform linker"] {
+        assert!(err.contains(label), "{err}");
+    }
+
+    // Turning off detail reuses the same daemon and build.
+    let daemon = stdout(&p.ebe(&["daemon", "status"]));
     let out = p.ebe(&["run"]);
     assert_eq!(stdout(&out), "11.0\n");
     assert_eq!(stderr(&out), "");
+    assert_eq!(stdout(&p.ebe(&["daemon", "status"])), daemon);
 
     // formatting leaves the dependency alone
     p.write("deps/fast/src/extra.ebe", "pub fn untidy( ){}\n");

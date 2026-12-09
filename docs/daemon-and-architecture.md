@@ -106,6 +106,17 @@ ebe check --timings
 
 A `queued` row is the time the command waited for a build that was running already; that build's own stages are not in the table.
 
+Set `EBE_TIMING_DETAILS=1` when running `ebe build --timings` to see the C, C++, and
+Objective-C compiler batch, each package's Cargo invocations, and native archive preparation
+inside `native`. The detail also shows development shared-library preparation inside
+`mono`, and link input preparation and the platform linker inside `link`. These rows
+break down the main stages. Native jobs can run concurrently, so their times can overlap.
+
+Local checkouts already share the machine-wide cache. CI jobs can persist its native
+archive directories (`v1/native`, `v1/cargo`, and `v1/native-dylib` under `EBE_CACHE_DIR`)
+between compatible runners. Ebe checks the toolchain and build inputs before reusing
+these entries.
+
 ## What a build shows while it runs
 
 In a terminal, a build that takes longer than a moment (200 ms) shows one line, drawn again in place and taken away before anything else is printed: the stage, how much of its work is done, what is being worked on and the time so far.

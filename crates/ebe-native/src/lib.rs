@@ -370,13 +370,19 @@ pub enum Event<'a> {
     Waiting { package: &'a str },
     /// A line `cargo` wrote while building the package's Rust library.
     Cargo { package: &'a str, line: &'a str },
+    /// One Cargo invocation finished.
+    CargoFinished { package: &'a str, elapsed: Duration },
     /// The C sources of every package that has to be built are about to be compiled.
     Sources { total: usize },
     /// A compiler was started for a source.
     Compiling { package: &'a str, source: &'a str },
     /// The compiler is done with a source.
     Compiled { package: &'a str, source: &'a str },
+    /// The batch of C, C++, and Objective-C compilers finished.
+    SourcesFinished { elapsed: Duration },
     Archiving { package: &'a str },
+    /// The archive and its metadata were prepared.
+    ArchiveFinished { elapsed: Duration },
 }
 
 /// Who is told the events. Compilers run on several threads, which all tell it.
@@ -698,7 +704,12 @@ pub fn ensure_all(
                     first_error.get_or_insert(error);
                 }
             },
-            Step::Build(build) if first_error.is_none() => libs.push(build.finish(started, env, on)?),
+            Step::Build(build) if first_error.is_none() => {
+                let archiving = Instant::now();
+                let lib = build.finish(started, env, on);
+                on(Event::ArchiveFinished { elapsed: archiving.elapsed() });
+                libs.push(lib?);
+            }
             Step::Build(_) => {}
         }
     }
@@ -1382,6 +1393,7 @@ fn compile(builds: &[&Build], env: &NativeEnv, on: Watcher<'_>) -> Result<(), St
     if jobs.is_empty() {
         return Ok(());
     }
+    let started = Instant::now();
     on(Event::Sources { total: jobs.len() });
     let next = AtomicUsize::new(0);
     let failures: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
@@ -1409,6 +1421,7 @@ fn compile(builds: &[&Build], env: &NativeEnv, on: Watcher<'_>) -> Result<(), St
             });
         }
     });
+    on(Event::SourcesFinished { elapsed: started.elapsed() });
     let mut failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
     failures.sort();
     match failures.first() {
@@ -1583,13 +1596,14 @@ mod tests {
         assert_eq!(libs[0].built.map(|(files, _)| files), Some(2));
         let mut events = std::mem::take(&mut *told.lock().unwrap());
         assert_eq!(events.first().map(String::as_str), Some("Sources { total: 2 }"), "{events:?}");
-        assert_eq!(events.last().map(String::as_str), Some("Archiving { package: \"pkg\" }"), "{events:?}");
+        assert!(events.pop().unwrap().starts_with("ArchiveFinished { elapsed: "), "{events:?}");
+        assert_eq!(events.pop().as_deref(), Some("Archiving { package: \"pkg\" }"), "{events:?}");
+        assert!(events.pop().unwrap().starts_with("SourcesFinished { elapsed: "), "{events:?}");
         // the two compilers run side by side, in no order
         events.sort();
         assert_eq!(
             events,
             [
-                "Archiving { package: \"pkg\" }",
                 "Compiled { package: \"pkg\", source: \"one.c\" }",
                 "Compiled { package: \"pkg\", source: \"two.c\" }",
                 "Compiling { package: \"pkg\", source: \"one.c\" }",

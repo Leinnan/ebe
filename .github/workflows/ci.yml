@@ -143,16 +143,24 @@ jobs:
             llvm_bin=$(cygpath -u "$prefix/bin")
             export PATH="$llvm_bin:$PATH"
             cygpath -w "$prefix/bin" >> "$GITHUB_PATH"
-            "$prefix/bin/llvm-config" --system-libs
+            system_libs=$("$prefix/bin/llvm-config" --link-static --system-libs | tr -d '\r')
+            echo "$system_libs"
             lib="$prefix/lib"
-            for pair in z:zlib zstd:zstd.dll xml2:libxml2; do
+            for pair in z:zlib zstd:zstd.dll zstd.dll:zstd xml2:libxml2; do
               expected="${pair%:*}"
               provided="${pair#*:}"
               if [[ ! -f "$lib/$expected.lib" && -f "$lib/$provided.lib" ]]; then
                 cp "$lib/$provided.lib" "$lib/$expected.lib"
               fi
             done
-            test -f "$lib/xml2.lib" || { echo "libxml2-devel did not provide an import library" >&2; exit 1; }
+            read -r -a requested <<< "$system_libs"
+            for library in "${requested[@]}"; do
+              case "$library" in
+                z.lib|zstd.lib|zstd.dll.lib|xml2.lib)
+                  test -f "$lib/$library" || { echo "LLVM requires $library in $lib" >&2; exit 1; }
+                  ;;
+              esac
+            done
           else
             prefix="$CONDA_PREFIX"
             echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib" >> "$GITHUB_ENV"
@@ -274,12 +282,31 @@ jobs:
           vulkan: "true"
       - if: runner.os == 'Windows'
         uses: ./.github/actions/windows-test-deps
+      - uses: dtolnay/rust-toolchain@stable
       - name: Set the runner-local Ebe cache directory
+        id: ebe_cache
         shell: bash
         env:
           CACHE_DIRECTORY: ${{ runner.temp }}/ebe-gpu-cache
-        run: echo "EBE_CACHE_DIR=$CACHE_DIRECTORY" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
+        run: |
+          echo "EBE_CACHE_DIR=$CACHE_DIRECTORY" >> "$GITHUB_ENV"
+          {
+            echo "image=${ImageVersion:-unknown}"
+            echo "rust=$(rustc -vV | sed -n 's/^commit-hash: //p')"
+            echo "vendor=$(git rev-parse HEAD:vendor)"
+            echo "builder=$(git rev-parse HEAD:crates/ebe-native)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore Ebe native archives
+        uses: actions/cache/restore@v4
+        id: native_cache
+        with:
+          path: |
+            ${{ env.EBE_CACHE_DIR }}/v1/native
+            ${{ env.EBE_CACHE_DIR }}/v1/cargo
+            ${{ env.EBE_CACHE_DIR }}/v1/native-dylib
+          key: ebe-gpu-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.suite }}-${{ steps.ebe_cache.outputs.image }}-${{ steps.ebe_cache.outputs.rust }}-${{ steps.ebe_cache.outputs.vendor }}-${{ steps.ebe_cache.outputs.builder }}
+          restore-keys: |
+            ebe-gpu-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.suite }}-
       - uses: Swatinem/rust-cache@v2
         id: rust_cache
         with:
@@ -297,6 +324,15 @@ jobs:
       - name: Test the vendored suites that build wgpu
         if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && matrix.suite != 'showcase' }}
         run: cargo test --locked -p ebe-engine --test ebe_suites vendor_suites_with_wgpu -- --exact --ignored
+      - name: Save Ebe native archives
+        if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.native_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.EBE_CACHE_DIR }}/v1/native
+            ${{ env.EBE_CACHE_DIR }}/v1/cargo
+            ${{ env.EBE_CACHE_DIR }}/v1/native-dylib
+          key: ${{ steps.native_cache.outputs.cache-primary-key }}
 
   vscode:
     name: VS Code extension

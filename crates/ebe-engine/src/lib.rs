@@ -95,7 +95,7 @@ pub struct Counters {
 /// Wall-clock time each stage took while a request was answered, in microseconds. What a
 /// stage spends waiting for another stage counts for that other stage only, so the fields
 /// add up to the time the compiler was busy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Timings {
     /// Waiting for a build that was running already. No stage of that build is counted.
@@ -109,7 +109,7 @@ pub struct Timings {
     pub check: u64,
     /// Lowering to MIR and the move analysis.
     pub mir: u64,
-    /// Compiling the C sources of native libraries.
+    /// Validating, reusing, or building native libraries.
     pub native: u64,
     /// Finding and instantiating what the program needs, and deciding what to compile.
     pub mono: u64,
@@ -122,6 +122,20 @@ pub struct Timings {
     pub cache_write: u64,
     /// The whole request as the daemon saw it.
     pub total: u64,
+    /// Durations inside the main stages. Concurrent activities can overlap.
+    pub details: BuildTimingDetails,
+}
+
+/// Build stage details in microseconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildTimingDetails {
+    pub native_compile: u64,
+    pub cargo: BTreeMap<String, u64>,
+    pub native_archive: u64,
+    pub dev_dylib: u64,
+    pub link_inputs: u64,
+    pub linker: u64,
 }
 
 impl Timings {
@@ -1076,7 +1090,7 @@ impl Engine {
 
     /// Where the time went since the counters were last reset.
     pub fn timings(&self) -> Timings {
-        self.lock().timings
+        self.lock().timings.clone()
     }
 
     pub fn reset_counters(&self) {

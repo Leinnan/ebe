@@ -150,7 +150,7 @@ pub(crate) fn builds_read(name: &str) -> bool {
         "HOST_", "OPENSSL", "SCCACHE", "VULKAN",
     ];
     // what only decides how the compiler talks, or how long its daemon waits
-    if matches!(name, "EBE_DAEMON_IDLE_SECS" | "EBE_PROGRESS" | "EBE_LSP_TIMINGS") {
+    if matches!(name, "EBE_DAEMON_IDLE_SECS" | "EBE_PROGRESS" | "EBE_LSP_TIMINGS" | "EBE_TIMING_DETAILS") {
         return false;
     }
     NAMES.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))

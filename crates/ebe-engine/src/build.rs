@@ -18,7 +18,7 @@ use crate::runner::TestInfo;
 use crate::workspace::{Binary, TestScope};
 use serde::{Deserialize, Serialize};
 use crate::progress::{Progress, Stage as Doing};
-use crate::{Checked, Counters, Engine, FileDiagnostic, Session, Span, Timings, View, Workspace, micros, par, workspace};
+use crate::{BuildTimingDetails, Checked, Counters, Engine, FileDiagnostic, Session, Span, Timings, View, Workspace, micros, par, workspace};
 
 /// Number of object files that generated instances are spread over. An edit that changes
 /// one instance only recompiles its shard, and the shards are compiled side by side.
@@ -628,7 +628,9 @@ fn phone_app(root: &Path, ws: &Workspace) -> Result<Option<crate::bundle::Phone>
     }))
 }
 
-fn ensure_native(root: &Path, ws: &Workspace, progress: &Progress, dev: bool) -> Result<Vec<NativeLib>, String> {
+fn ensure_native(
+    root: &Path, ws: &Workspace, progress: &Progress, dev: bool, details: &mut BuildTimingDetails,
+) -> Result<Vec<NativeLib>, String> {
     progress.begin(Doing::Native, 0);
     let target = ebe_sema::target::current();
     let kit = ebe_codegen::toolchain::kit()?;
@@ -658,6 +660,7 @@ fn ensure_native(root: &Path, ws: &Workspace, progress: &Progress, dev: bool) ->
     // Different feature selections get their own archives: switching back to one reuses
     // what it built before instead of compiling the C sources again.
     let build_dir = workspace::feature_directory(root.join(".ebe").join("build").join("native"));
+    let details = std::sync::Mutex::new(details);
     ebe_native::ensure_all(root, Some(&build_dir), packages, &env, &|event| match event {
         ebe_native::Event::Waiting { package } => {
             progress.detail(&format!("waiting for another build of `{package}`"));
@@ -666,6 +669,9 @@ fn ensure_native(root: &Path, ws: &Workspace, progress: &Progress, dev: bool) ->
             // `Compiling tokio v1.40.0 (/where/it/is)`: the directory is not news
             let said = line.split_once(" (").map_or(line, |(said, _)| said);
             progress.detail(&format!("cargo ({package}): {said}"));
+        }
+        ebe_native::Event::CargoFinished { package, elapsed } => {
+            *details.lock().unwrap_or_else(|e| e.into_inner()).cargo.entry(package.to_string()).or_default() += micros(elapsed);
         }
         ebe_native::Event::Sources { total } => progress.begin(Doing::Native, total),
         ebe_native::Event::Compiling { package, source } => {
@@ -682,7 +688,13 @@ fn ensure_native(root: &Path, ws: &Workspace, progress: &Progress, dev: bool) ->
             drop(compiling);
             progress.tick();
         }
+        ebe_native::Event::SourcesFinished { elapsed } => {
+            details.lock().unwrap_or_else(|e| e.into_inner()).native_compile += micros(elapsed);
+        }
         ebe_native::Event::Archiving { package } => progress.detail(&format!("archiving {package}")),
+        ebe_native::Event::ArchiveFinished { elapsed } => {
+            details.lock().unwrap_or_else(|e| e.into_inner()).native_archive += micros(elapsed);
+        }
     })
 }
 
@@ -713,7 +725,9 @@ impl Engine {
     /// `build_bins`, saying in `progress` how far the build is.
     pub fn build_bins_reporting(&self, options: BuildOptions, bins: &Bins, progress: &Progress) -> BuildResult {
         let dev = bins.are_examples();
-        self.build_preparing_native(Target::Program, options, bins, false, progress, |root, ws| ensure_native(root, ws, progress, dev))
+        self.build_preparing_native(Target::Program, options, bins, false, progress, |root, ws, details| {
+            ensure_native(root, ws, progress, dev, details)
+        })
     }
 
     /// Compile what changed since the last hot build of the program `bins` selects into a
@@ -727,7 +741,9 @@ impl Engine {
     pub fn build_hot_patch_reporting(&self, options: BuildOptions, bins: &Bins, progress: &Progress) -> BuildResult {
         let options = BuildOptions { hot: true, ..options };
         let dev = bins.are_examples();
-        self.build_preparing_native(Target::Program, options, bins, true, progress, |root, ws| ensure_native(root, ws, progress, dev))
+        self.build_preparing_native(Target::Program, options, bins, true, progress, |root, ws, details| {
+            ensure_native(root, ws, progress, dev, details)
+        })
     }
 
     /// Compile what is on disk and link an executable that runs its `#[test]` functions.
@@ -737,7 +753,9 @@ impl Engine {
 
     /// `build_tests`, saying in `progress` how far the build is.
     pub fn build_tests_reporting(&self, options: BuildOptions, progress: &Progress) -> BuildResult {
-        self.build_preparing_native(Target::Tests, options, &Bins::All, false, progress, |root, ws| ensure_native(root, ws, progress, true))
+        self.build_preparing_native(Target::Tests, options, &Bins::All, false, progress, |root, ws, details| {
+            ensure_native(root, ws, progress, true, details)
+        })
     }
 
     /// The programs of the project, the root package's first.
@@ -755,7 +773,7 @@ impl Engine {
         bins: &Bins,
         patch: bool,
         progress: &Progress,
-        mut prepare_native: impl FnMut(&Path, &Workspace) -> Result<Vec<NativeLib>, String>,
+        mut prepare_native: impl FnMut(&Path, &Workspace, &mut BuildTimingDetails) -> Result<Vec<NativeLib>, String>,
     ) -> BuildResult {
         let mut result = BuildResult::default();
         if let Ok(profile) = crate::profile::resolve(&self.workspace().manifest, options.profile_name()) {
@@ -866,22 +884,13 @@ impl Engine {
                 let ws = s.ws.clone();
                 let revision = s.st.disk_revision;
                 drop(s);
-                let (native, native_time) = match carried.take() {
-                    Some((seen, native, time)) if seen == revision => (native, time),
-                    _ => {
-                        let native_start = Instant::now();
-                        let native = prepare_native(&self.root, &ws);
-                        (native, native_start.elapsed())
-                    }
+                let native = match carried.take() {
+                    Some((seen, native)) if seen == revision => native,
+                    _ => self.prepare_native(&ws, &mut prepare_native),
                 };
                 s = self.refreshed_disk_session();
                 s.progress = Some(progress.clone());
                 result.revision = s.st.disk_revision;
-                s.st.timings.native += micros(native_time);
-                if let Ok(native) = &native {
-                    s.st.counters.native += native.iter().filter(|lib| lib.built.is_some()).count() as u32;
-                    s.st.counters.c_files += native.iter().filter_map(|lib| lib.built).map(|(files, _)| files as u32).sum::<u32>();
-                }
                 if s.st.disk_revision != revision {
                     result.diagnostics.clear();
                     continue;
@@ -961,7 +970,13 @@ impl Engine {
         };
         for mut plan in plans {
             result.notes.append(&mut plan.notes);
-            match plan.run(progress) {
+            let linked = plan.run(progress);
+            let mut s = self.session(View::Disk);
+            s.st.timings.codegen += micros(plan.codegen_time);
+            s.st.timings.link += micros(plan.link_time);
+            s.st.timings.details.link_inputs += micros(plan.link_inputs_time);
+            s.st.timings.details.linker += micros(plan.linker_time);
+            match linked {
                 Ok(output) if plan.patch.is_some() => {
                     let made = plan.patch.as_ref().expect("a patch plan");
                     result.patch = Some(HotPatch {
@@ -981,7 +996,6 @@ impl Engine {
                     return result;
                 }
             }
-            let mut s = self.session(View::Disk);
             s.record_link(plan);
             s.flush();
         }
@@ -993,6 +1007,29 @@ impl Engine {
         result
     }
 
+    fn prepare_native(
+        &self,
+        ws: &Workspace,
+        prepare: &mut impl FnMut(&Path, &Workspace, &mut BuildTimingDetails) -> Result<Vec<NativeLib>, String>,
+    ) -> Result<Vec<NativeLib>, String> {
+        let started = Instant::now();
+        let mut details = BuildTimingDetails::default();
+        let native = prepare(&self.root, ws, &mut details);
+        let elapsed = started.elapsed();
+        let mut st = self.lock();
+        st.timings.native += micros(elapsed);
+        st.timings.details.native_compile += details.native_compile;
+        st.timings.details.native_archive += details.native_archive;
+        for (package, elapsed) in details.cargo {
+            *st.timings.details.cargo.entry(package).or_default() += elapsed;
+        }
+        if let Ok(native) = &native {
+            st.counters.native += native.iter().filter(|lib| lib.built.is_some()).count() as u32;
+            st.counters.c_files += native.iter().filter_map(|lib| lib.built).map(|(files, _)| files as u32).sum::<u32>();
+        }
+        native
+    }
+
     /// The result of the last successful build of `bins`, when nothing it was made from has
     /// changed since: the sources, the manifests, the native libraries, the files the program
     /// includes, the environment, and the programs it made. Checking that takes a scan, not
@@ -1002,7 +1039,7 @@ impl Engine {
         &self,
         options: BuildOptions,
         bins: &Bins,
-        prepare_native: &mut impl FnMut(&Path, &Workspace) -> Result<Vec<NativeLib>, String>,
+        prepare_native: &mut impl FnMut(&Path, &Workspace, &mut BuildTimingDetails) -> Result<Vec<NativeLib>, String>,
         scanned: &mut bool,
         attempts: &mut usize,
     ) -> Result<BuildResult, Option<Carried>> {
@@ -1026,20 +1063,18 @@ impl Engine {
         let ws = s.ws.clone();
         let (s, native) = if native_configured(&ws) {
             drop(s);
-            let started = Instant::now();
             *attempts = 1;
-            let native = prepare_native(&self.root, &ws);
-            let elapsed = started.elapsed();
+            let native = self.prepare_native(&ws, prepare_native);
             let native = match native {
                 Ok(libs) if !libs.iter().any(|lib| lib.built.is_some() || lib.rust_built.is_some()) => libs,
                 // what was compiled, or the error, is the build's to report
-                other => return Err(Some((revision, other, elapsed))),
+                other => return Err(Some((revision, other))),
             };
             (self.refreshed_disk_session(), native)
         } else {
             (s, Vec::new())
         };
-        let carried = || if native.is_empty() { None } else { Some((revision, Ok(native.clone()), Duration::ZERO)) };
+        let carried = || if native.is_empty() { None } else { Some((revision, Ok(native.clone()))) };
         if s.st.disk_revision != revision || s.memo_inputs(options, bins, &native) != memo.inputs {
             return Err(carried());
         }
@@ -1062,9 +1097,8 @@ impl Engine {
     }
 }
 
-/// What the native step answered while a build memo was checked, at this disk revision,
-/// and how long it took: the build uses it while the revision is the same.
-type Carried = (u64, Result<Vec<NativeLib>, String>, Duration);
+/// What the native step answered while a build memo was checked, at this disk revision.
+type Carried = (u64, Result<Vec<NativeLib>, String>);
 
 /// What a build of programs made, and what it was made from, for `Engine::memoized_build`.
 #[derive(Serialize, Deserialize)]
@@ -1113,7 +1147,7 @@ impl Session<'_> {
         }
         let mut vars: Vec<(String, String)> = std::env::vars()
             .filter(|(key, _)| {
-                (key.starts_with("EBE_") && key != "EBE_DAEMON_IDLE_SECS")
+                (key.starts_with("EBE_") && !matches!(key.as_str(), "EBE_DAEMON_IDLE_SECS" | "EBE_TIMING_DETAILS"))
                     || matches!(
                         key.as_str(),
                         "CC" | "PATH" | "SDKROOT" | "MACOSX_DEPLOYMENT_TARGET" | "EMSDK" | "EMCC" | "EMAR" | "PKG_CONFIG_PATH"
@@ -1566,7 +1600,8 @@ impl Session<'_> {
         // A package can refer to symbols supplied by another package or by the program.
         // If any package cannot link on its own, use the normal archive link for all of them.
         let shared_libraries = if dev_shared_native(options, target) {
-            native
+            let started = Instant::now();
+            let libraries = native
                 .iter()
                 .map(|lib| match (&lib.archive, &lib.rust_archive) {
                     (Some(archive), None) => {
@@ -1578,7 +1613,9 @@ impl Session<'_> {
                     _ => Ok(None),
                 })
                 .collect::<Result<Vec<_>, _>>()
-                .ok()
+                .ok();
+            self.st.timings.details.dev_dylib += micros(started.elapsed());
+            libraries
         } else {
             None
         };
@@ -1799,6 +1836,8 @@ impl Session<'_> {
                 linked: false,
                 codegen_time: Duration::ZERO,
                 link_time: Duration::ZERO,
+                link_inputs_time: Duration::ZERO,
+                linker_time: Duration::ZERO,
                 tests: tests.into_iter().map(|t| t.0).collect(),
                 directory,
                 objects,
@@ -2302,6 +2341,8 @@ impl Session<'_> {
             linked: false,
             codegen_time: Duration::ZERO,
             link_time: Duration::ZERO,
+            link_inputs_time: Duration::ZERO,
+            linker_time: Duration::ZERO,
             tests: tests.into_iter().map(|t| t.0).collect(),
             directory,
             objects,
@@ -2378,8 +2419,6 @@ impl Session<'_> {
 
     /// Remember what a link compiled and that it happened.
     fn record_link(&mut self, mut plan: LinkPlan) {
-        self.st.timings.codegen += micros(plan.codegen_time);
-        self.st.timings.link += micros(plan.link_time);
         if plan.up_to_date {
             return;
         }
@@ -2790,6 +2829,8 @@ struct LinkPlan {
     codegen_time: Duration,
     /// How long `run` spent writing objects and linking.
     link_time: Duration,
+    link_inputs_time: Duration,
+    linker_time: Duration,
     tests: Vec<TestInfo>,
     /// Where the executable goes.
     directory: PathBuf,
@@ -2862,7 +2903,8 @@ impl LinkPlan {
     /// Link a hot build's patch from the objects in hand, and write beside it which
     /// functions it replaces. Its objects have a directory of their own: the program's
     /// debug information names the program's.
-    fn link_patch(&mut self, patch: &PatchPlan, link_start: Instant) -> Result<PathBuf, String> {
+    fn link_patch(&mut self, patch: &PatchPlan) -> Result<PathBuf, String> {
+        let started = Instant::now();
         let dir = patch.library.parent().map(Path::to_path_buf).unwrap_or_default();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let mut object_paths = Vec::new();
@@ -2875,7 +2917,8 @@ impl LinkPlan {
         if object_paths.is_empty() {
             return Err("a patch with nothing in it".to_string());
         }
-        ebe_codegen::link_with(self.options.backend, &object_paths, &self.inputs, &patch.library)?;
+        self.link_inputs_time += started.elapsed();
+        timed_linker(&mut self.linker_time, self.options.backend, &object_paths, &self.inputs, &patch.library)?;
         let list = patch.library.with_extension(format!(
             "{}.symbols",
             patch.library.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
@@ -2884,7 +2927,6 @@ impl LinkPlan {
         text.push('\n');
         std::fs::write(&list, text).map_err(|e| format!("cannot write {}: {e}", list.display()))?;
         self.linked = true;
-        self.link_time = link_start.elapsed();
         Ok(patch.library.clone())
     }
 
@@ -2948,6 +2990,13 @@ impl LinkPlan {
 
         self.codegen_time = codegen_start.elapsed();
         let link_start = Instant::now();
+        let linked = self.link(progress);
+        self.link_time = link_start.elapsed();
+        linked
+    }
+
+    fn link(&mut self, progress: &Progress) -> Result<PathBuf, String> {
+        let options = self.options;
         progress.begin(Doing::Link, 0);
         progress.detail(&self.name);
 
@@ -2964,7 +3013,7 @@ impl LinkPlan {
         self.link_fp = fp.finish();
 
         if let Some(patch) = self.patch.take() {
-            let linked = self.link_patch(&patch, link_start);
+            let linked = self.link_patch(&patch);
             self.patch = Some(patch);
             return linked;
         }
@@ -2979,11 +3028,11 @@ impl LinkPlan {
             && output_stamp(&output) == Some(previous.output)
         {
             self.output_stamp = Some(previous.output);
-            self.link_time = link_start.elapsed();
             return Ok(output);
         }
 
         // materialise objects for the linker
+        let materializing = Instant::now();
         let obj_dir = self.objects.clone();
         std::fs::create_dir_all(&obj_dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&build_dir).map_err(|e| e.to_string())?;
@@ -3094,13 +3143,14 @@ impl LinkPlan {
                 }
             }
         }
+        self.link_inputs_time += materializing.elapsed();
         if ebe_sema::target::current().is_wasm() {
             // Emscripten writes the page, its script and the module (and the preloaded files)
             // next to each other, named after the page: link in the object directory, then
             // move them all into place
             let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let page = obj_dir.join(format!("{stem}.html"));
-            ebe_codegen::link_with(options.backend, &object_paths, &self.inputs, &page)?;
+            timed_linker(&mut self.linker_time, options.backend, &object_paths, &self.inputs, &page)?;
             for ext in ["js", "wasm", "data", "html"] {
                 let made = obj_dir.join(format!("{stem}.{ext}"));
                 let target = output.with_extension(ext);
@@ -3115,16 +3165,15 @@ impl LinkPlan {
             }
             self.output_stamp = output_stamp(&output);
             self.linked = true;
-            self.link_time = link_start.elapsed();
             return Ok(output);
         }
         let temporary = obj_dir.join("link.tmp");
-        let mut linked = ebe_codegen::link_with(options.backend, &object_paths, &self.inputs, &temporary);
+        let mut linked = timed_linker(&mut self.linker_time, options.backend, &object_paths, &self.inputs, &temporary);
         if linked.is_err() && !self.retry_frameworks.is_empty() {
             // the program's own code calls the frameworks the C packages' libraries carry
             let mut inputs = self.inputs.clone();
             inputs.frameworks.append(&mut self.retry_frameworks);
-            linked = ebe_codegen::link_with(options.backend, &object_paths, &inputs, &temporary);
+            linked = timed_linker(&mut self.linker_time, options.backend, &object_paths, &inputs, &temporary);
             self.needs_frameworks = linked.is_ok();
         }
         if let Err(error) = linked {
@@ -3142,9 +3191,21 @@ impl LinkPlan {
             })
         });
         self.linked = true;
-        self.link_time = link_start.elapsed();
         Ok(output)
     }
+}
+
+fn timed_linker(
+    total: &mut Duration,
+    backend: ebe_codegen::Backend,
+    objects: &[PathBuf],
+    inputs: &ebe_codegen::LinkInputs,
+    output: &Path,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let result = ebe_codegen::link_with(backend, objects, inputs, output);
+    *total += started.elapsed();
+    result
 }
 
 /// The file name of what a link makes: the program called `name`, or the library.
@@ -3278,8 +3339,8 @@ mod tests {
             let (engine, first, second) = (&engine, &first, &second);
             let running = scope.spawn(move || {
                 let mut held = false;
-                engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, first, |root, ws| {
-                    let native = ensure_native(root, ws, first, false);
+                engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, first, |root, ws, details| {
+                    let native = ensure_native(root, ws, first, false, details);
                     if !held {
                         held = true;
                         first.begin(Doing::Native, 7);
@@ -3353,7 +3414,7 @@ mod tests {
                 fs::write(source, "fn main() { missing(); }").unwrap();
                 edited.send(()).unwrap();
             });
-            engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |_, _| {
+            engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |_, _, _| {
                 paused.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(10)).unwrap();
                 Err("obsolete native failure".into())
@@ -3365,12 +3426,12 @@ mod tests {
 
         fs::write(&source, valid).unwrap();
         let mut attempts = 0;
-        let result = engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |root, ws| {
+        let result = engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |root, ws, details| {
             attempts += 1;
             if attempts == 1 {
                 fs::write(&manifest, native_manifest(2)).unwrap();
             }
-            ensure_native(root, ws, &Progress::new(), false)
+            ensure_native(root, ws, &Progress::new(), false, details)
         });
         assert_eq!(attempts, 2);
         assert!(!result.has_errors(), "{result:?}");
@@ -3379,7 +3440,7 @@ mod tests {
         assert_eq!(output.stdout, b"2\n");
 
         let mut attempts = 0;
-        let result = engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |_, _| {
+        let result = engine.build_preparing_native(Target::Program, BuildOptions::default(), &Bins::All, false, &Progress::new(), |_, _, _| {
             attempts += 1;
             fs::write(&manifest, native_manifest(attempts + 2)).unwrap();
             Ok(Vec::new())

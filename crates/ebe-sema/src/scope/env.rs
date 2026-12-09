@@ -604,43 +604,43 @@ impl Env {
         }
     }
 
-    pub(crate) fn hash_read(&self, key: &Read, hash: &mut blake3::Hasher) {
-        fn add<T: Serialize>(hash: &mut blake3::Hasher, value: T) {
-            postcard::to_io(&value, hash).expect("environment read serializes");
+    pub(crate) fn write_read(&self, key: &Read, out: &mut impl std::io::Write) {
+        fn add<T: Serialize>(out: &mut impl std::io::Write, value: T) {
+            postcard::to_io(&value, out).expect("environment read serializes");
         }
-        add(hash, key);
+        add(out, key);
         match key {
-            Read::FilePackage(file) => add(hash, self.file_scope(*file).map(|s| &s.path)),
+            Read::FilePackage(file) => add(out, self.file_scope(*file).map(|s| &s.path)),
             Read::Definitions(file) => {
                 for entry in self.file_definitions(*file) {
-                    add(hash, Some(entry));
+                    add(out, Some(entry));
                 }
-                add(hash, None::<()>);
+                add(out, None::<()>);
             }
-            Read::Import(file, name) => add(hash, self.import(*file, name)),
-            Read::Type(pkg, name) => add(hash, self.named(pkg, name, true)),
-            Read::Value(pkg, name) => add(hash, self.named(pkg, name, false)),
-            Read::PackageExists(pkg) => add(hash, self.has_package(pkg)),
-            Read::SelfName => add(hash, self.self_name.as_deref()),
-            Read::ScopeExists(pkg) => add(hash, self.has_scope(pkg)),
-            Read::Scope(pkg) => add(hash, self.scopes.get(pkg).map(Arc::as_ref)),
-            Read::Scopes => add(hash, self.scopes.iter().map(|(k, v)| (k, v.as_ref())).collect::<BTreeMap<_, _>>()),
-            Read::Interface(pkg) => add(hash, self.scopes.get(pkg).map(|s| s.interface_hash)),
-            Read::Adt(id) => add(hash, self.adt(*id)),
-            Read::Function(id) => add(hash, self.fn_sig(*id)),
-            Read::Constant(id) => add(hash, self.const_sig(*id)),
-            Read::Static(id) => add(hash, self.static_sig(*id)),
-            Read::Method(id, name) => add(hash, self.method(*id, name)),
+            Read::Import(file, name) => add(out, self.import(*file, name)),
+            Read::Type(pkg, name) => add(out, self.named(pkg, name, true)),
+            Read::Value(pkg, name) => add(out, self.named(pkg, name, false)),
+            Read::PackageExists(pkg) => add(out, self.has_package(pkg)),
+            Read::SelfName => add(out, self.self_name.as_deref()),
+            Read::ScopeExists(pkg) => add(out, self.has_scope(pkg)),
+            Read::Scope(pkg) => add(out, self.scopes.get(pkg).map(Arc::as_ref)),
+            Read::Scopes => add(out, self.scopes.iter().map(|(k, v)| (k, v.as_ref())).collect::<BTreeMap<_, _>>()),
+            Read::Interface(pkg) => add(out, self.scopes.get(pkg).map(|s| s.interface_hash)),
+            Read::Adt(id) => add(out, self.adt(*id)),
+            Read::Function(id) => add(out, self.fn_sig(*id)),
+            Read::Constant(id) => add(out, self.const_sig(*id)),
+            Read::Static(id) => add(out, self.static_sig(*id)),
+            Read::Method(id, name) => add(out, self.method(*id, name)),
             Read::PrimitiveMethod(key, name) => {
-                add(hash, self.scopes.get(CORE).and_then(|s| s.prim_methods.get(key)).and_then(|m| m.get(name)));
+                add(out, self.scopes.get(CORE).and_then(|s| s.prim_methods.get(key)).and_then(|m| m.get(name)));
             }
-            Read::Trait(id) => add(hash, self.trait_def(*id)),
-            Read::Impl(id) => add(hash, self.impl_def(*id)),
-            Read::Impls(trait_id, head, viewer) => add(hash, self.visible_impls(*trait_id, head, viewer)),
-            Read::FileImpls(file) => add(hash, self.impls_in(*file)),
-            Read::MethodTraits(file, name) => add(hash, self.traits_with_method(*file, name)),
-            Read::Alias(id) => add(hash, self.alias(*id)),
-            Read::Deprecated(id) => add(hash, self.deprecated(*id)),
+            Read::Trait(id) => add(out, self.trait_def(*id)),
+            Read::Impl(id) => add(out, self.impl_def(*id)),
+            Read::Impls(trait_id, head, viewer) => add(out, self.visible_impls(*trait_id, head, viewer)),
+            Read::FileImpls(file) => add(out, self.impls_in(*file)),
+            Read::MethodTraits(file, name) => add(out, self.traits_with_method(*file, name)),
+            Read::Alias(id) => add(out, self.alias(*id)),
+            Read::Deprecated(id) => add(out, self.deprecated(*id)),
         }
     }
 

@@ -87,6 +87,7 @@ impl Read {
 
 thread_local! {
     static READS: RefCell<Option<HashSet<Read>>> = const { RefCell::new(None) };
+    static READ_BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn read(key: impl FnOnce() -> Read) {
@@ -125,9 +126,27 @@ impl Group {
 
     fn evaluate(reads: &[Read], env: &Env) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
-        for read in reads {
-            env.hash_read(read, &mut hash);
-        }
+        READ_BYTES.with_borrow_mut(|bytes| {
+            bytes.clear();
+            for read in reads {
+                if matches!(read, Read::Scope(_) | Read::Scopes) {
+                    // A whole scope can be large. Stream it instead of retaining a copy.
+                    hash.update(bytes);
+                    bytes.clear();
+                    env.write_read(read, &mut hash);
+                } else {
+                    env.write_read(read, bytes);
+                    if bytes.len() >= 16 * 1024 {
+                        hash.update(bytes);
+                        bytes.clear();
+                    }
+                }
+            }
+            hash.update(bytes);
+            if bytes.capacity() > 64 * 1024 {
+                *bytes = Vec::new();
+            }
+        });
         *hash.finalize().as_bytes()
     }
 }
@@ -194,5 +213,26 @@ impl Dependencies {
 
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffering_keeps_the_dependency_digest() {
+        let env = Env::new(["present".to_string()].into());
+        let reads = [
+            Read::PackageExists("present".into()),
+            Read::PackageExists("absent".into()),
+            Read::Scopes,
+            Read::Type("present".into(), "Missing".into()),
+        ];
+        let mut streamed = blake3::Hasher::new();
+        for read in &reads {
+            env.write_read(read, &mut streamed);
+        }
+        assert_eq!(Group::evaluate(&reads, &env), *streamed.finalize().as_bytes());
     }
 }

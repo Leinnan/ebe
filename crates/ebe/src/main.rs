@@ -1242,6 +1242,20 @@ fn report_timings(response: &Response, started: Instant) {
                 eprintln!("{name:>14} {}", ms(micros));
             }
         }
+        if std::env::var("EBE_TIMING_DETAILS").as_deref() == Ok("1") {
+            let details = &timings.details;
+            let mut rows = vec![("native compilers".to_string(), details.native_compile)];
+            rows.extend(details.cargo.iter().map(|(package, elapsed)| (format!("cargo ({package})"), *elapsed)));
+            rows.extend([
+                ("native archives".to_string(), details.native_archive),
+                ("dev shared libraries".to_string(), details.dev_dylib),
+                ("link inputs".to_string(), details.link_inputs),
+                ("platform linker".to_string(), details.linker),
+            ]);
+            for (name, elapsed) in rows.into_iter().filter(|(_, elapsed)| *elapsed > 0) {
+                eprintln!("  {name:>22} {}", ms(elapsed));
+            }
+        }
         eprintln!("{:>14} {}", "daemon total", ms(timings.total));
     }
     if let Some(counters) = &response.counters {
