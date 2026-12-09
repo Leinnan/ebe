@@ -15,26 +15,29 @@ fn a_browser_finds_the_games_on_this_machine() {
     let reply = info.to_json();
     let mut browser = Browser::new(port, "GAME?").unwrap();
     assert(browser.ping() >= 2);
-    let mut found: Vec<Found> = Vec::new();
+    // Which of two sockets on one port gets a query sent to this machine alone depends on the
+    // system, and a broadcast may not come back on a machine with no network of its own: the
+    // browser asks again until a game's answer has arrived, and both answer with the game's.
+    let mut north = 0;
     let started = Instant::now();
-    while found.is_empty() && started.elapsed() < Duration::from_secs(2) {
+    let mut asked = Instant::now();
+    while north == 0 && started.elapsed() < Duration::from_secs(5) {
+        if asked.elapsed() >= Duration::from_millis(200) {
+            browser.ping();
+            asked = Instant::now();
+        }
         first.answer(reply.as_str().bytes());
-        second.answer("other".bytes());
+        second.answer(reply.as_str().bytes());
         for f in browser.poll().into_iter() {
-            found.push(f);
+            if f.reply.as_slice() == reply.as_str().bytes() {
+                let back = LobbyInfo::from_json(f.reply.as_slice()).unwrap();
+                assert(back.name.as_str() == "north");
+                assert(back.session_id() == id);
+                assert(back.away.len() == 1 && back.away[0].as_str() == "bolek");
+                north += 1;
+            }
         }
         core::time::sleep(Duration::from_millis(5));
-    }
-    assert(!found.is_empty());
-    let mut north = 0;
-    for f in found.iter() {
-        if f.reply.as_slice() == reply.as_str().bytes() {
-            let back = LobbyInfo::from_json(f.reply.as_slice()).unwrap();
-            assert(back.name.as_str() == "north");
-            assert(back.session_id() == id);
-            assert(back.away.len() == 1 && back.away[0].as_str() == "bolek");
-            north += 1;
-        }
     }
     assert(north >= 1);
     // a query that is not the game's is not answered
