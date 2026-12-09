@@ -5,7 +5,7 @@
 # they look where Homebrew and apt.llvm.org put it. They build into target/llvm-feature, so
 # switching between them and the Cranelift-only recipes does not rebuild everything. An LLVM
 # linked dynamically (conda's, for one) also needs an rpath in RUSTFLAGS, as in
-# .github/workflows/compiler.yml.
+# .github/workflows/ci.yml.
 
 set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 

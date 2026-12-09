@@ -3,137 +3,316 @@ name: CI
 on:
   push:
     branches: [main, master]
-    paths-ignore:
-      - "site/**"
-      - "assets/**"
   pull_request:
-    paths-ignore:
-      - "site/**"
-      - "assets/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# PRs are checked against the entire base-to-merge diff. Push jobs use their own
+# concurrency groups so an unrelated follow-up push cannot cancel selected work.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # Some sixty test binaries link the whole compiler; with full debug info they fill the
-  # runner's disk. Line tables keep backtraces readable.
+  # The test binaries link the whole compiler. Line tables keep backtraces readable
+  # without filling the runner's disk.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    name: Detect affected suites
+    runs-on: ubuntu-latest
+    outputs:
+      workspace: ${{ steps.select.outputs.workspace }}
+      cranelift_matrix: ${{ steps.select.outputs.cranelift_matrix }}
+      llvm_matrix: ${{ steps.select.outputs.llvm_matrix }}
+      native: ${{ steps.select.outputs.native }}
+      native_selection: ${{ steps.select.outputs.native_selection }}
+      native_runners: ${{ steps.select.outputs.native_runners }}
+      libui: ${{ steps.select.outputs.libui }}
+      imgui: ${{ steps.select.outputs.imgui }}
+      sdl3: ${{ steps.select.outputs.sdl3 }}
+      box3d: ${{ steps.select.outputs.box3d }}
+      tracy: ${{ steps.select.outputs.tracy }}
+      iroh: ${{ steps.select.outputs.iroh }}
+      gpu: ${{ steps.select.outputs.gpu }}
+      vscode: ${{ steps.select.outputs.vscode }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test change detection
+        run: python3 -B .github/scripts/test_ci_changes.py
+      - name: Select tests
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FORCED_PUSH: ${{ github.event.forced }}
+        run: python3 .github/scripts/ci_changes.py
+
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Cranelift / ${{ matrix.suite }} (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.workspace == 'true'
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: ci-cranelift-${{ github.event_name == 'push' && github.ref || github.run_id }}-${{ matrix.runner }}-${{ matrix.suite }}-${{ matrix.vendor_docs }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include: ${{ fromJSON(needs.changes.outputs.cranelift_matrix) }}
     steps:
-      - name: Free disk space
-        if: runner.os == 'Linux'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-test-deps
+        with:
+          free-disk: "true"
+          sdl: "true"
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-test-deps
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-cranelift
+          save-if: ${{ matrix.suite == 'workspace' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
+      - name: Clippy
+        if: matrix.suite == 'workspace'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        if: matrix.suite == 'workspace' && matrix.vendor_docs
+        run: cargo test --locked --workspace --no-fail-fast
+      - name: Workspace tests excluding vendored documentation examples
+        if: matrix.suite == 'workspace' && !matrix.vendor_docs
+        run: cargo test --locked --workspace --no-fail-fast -- --exact --skip the_examples_in_vendored_packages_docs_pass
+      - name: Vendored documentation examples
+        if: matrix.suite == 'vendor-docs'
+        run: cargo test --locked -p ebe --test doc_examples the_examples_in_vendored_packages_docs_pass -- --exact
+
+  llvm:
+    name: LLVM / ${{ matrix.suite }} (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.workspace == 'true'
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: ci-llvm-${{ github.event_name == 'push' && github.ref || github.run_id }}-${{ matrix.runner }}-${{ matrix.suite }}-${{ matrix.vendor_docs }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.llvm_matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-test-deps
+        with:
+          free-disk: "true"
+          sdl: "true"
       - if: runner.os == 'Windows'
         uses: ./.github/actions/windows-test-deps
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      # Builds and runs Ebe programs, so it needs the runner's C compiler driver: `cc`, or on
-      # Windows `clang` with the Microsoft linker and libraries, which the runner has.
-      # On Linux SDL loads X11, Wayland, ALSA, PulseAudio and udev while the program runs;
-      # building needs only their headers. The workspace's tests build sdl3 too: its doc
-      # examples and its own tests.
-      - name: Install SDL's build headers
-        if: runner.os == 'Linux'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          miniforge-version: latest
+          activate-environment: ebe-llvm
+          conda-remove-defaults: "true"
+      - name: Install LLVM
+        id: toolchain
+        shell: bash -el {0}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl-dev libasound2-dev libpulse-dev libudev-dev
-      - name: Test
-        run: cargo test --workspace --no-fail-fast
-      # The libui package finds GTK with pkg-config, and one of its tests opens a window.
-      - name: Test the libui package against GTK
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev xvfb
-          xvfb-run -a cargo test -p ebe-engine --test libui -- --ignored
-      # On Windows libui needs nothing beyond the SDK the runner has.
-      - name: Test the libui package against Win32
-        if: runner.os == 'Windows'
-        run: cargo test -p ebe-engine --test libui -- --ignored
-      # Dear ImGui is C++, built from source. These build it, check the bindings' struct layouts
-      # against C, drive ImGui without a window, and build both backends.
-      - name: Test the imgui packages
-        if: runner.os != 'Linux'
-        run: cargo test -p ebe-engine --test imgui -- --ignored --skip opens_a_window
-      # On Linux GLFW needs the X11 headers, and the window tests run under xvfb with Mesa's
-      # OpenGL. (Windows runners have no OpenGL 3 to open a window with.)
-      - name: Test the imgui packages against X11
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev xvfb
-          xvfb-run -a cargo test -p ebe-engine --test imgui -- --ignored
-      # SDL and SDL_image, SDL_ttf and SDL_mixer, built from source: the bindings' struct
-      # layouts against C, and a program on all of them with SDL's dummy video and audio.
-      - name: Test the SDL packages
-        if: runner.os != 'Linux'
-        run: cargo test -p ebe-engine --test sdl3 -- --ignored
-      # SDL's headers were installed before the workspace's tests
-      - name: Test the SDL packages on Linux
-        if: runner.os == 'Linux'
-        run: cargo test -p ebe-engine --test sdl3 -- --ignored
-      # Box3D, built from source: the bindings' struct layouts against C, and a program on the
-      # safe API that steps worlds on one and on four threads.
-      - name: Test the box3d package
-        run: cargo test -p ebe-engine --test box3d -- --ignored
-      # Tracy's client, built from source: programs that profile run without a GUI connected.
-      - name: Test the tracy package
-        run: cargo test -p ebe-engine --test tracy -- --ignored
-      # iroh, built from its Rust sources with cargo into a target directory under target/,
-      # which the cache keeps: the bindings' struct layouts against C, and endpoints talking
-      # over loopback with and without a router.
-      - name: Test the iroh package
-        run: cargo test -p ebe-engine --test iroh -- --ignored
+          set -euo pipefail
+          packages=('llvmdev=22.1.*')
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # llvm-config asks for these import libraries when linking statically.
+            packages+=(zlib zstd libxml2-devel)
+          fi
+          conda install --yes --override-channels --channel conda-forge "${packages[@]}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            prefix="$CONDA_PREFIX/Library"
+            llvm_bin=$(cygpath -u "$prefix/bin")
+            export PATH="$llvm_bin:$PATH"
+            cygpath -w "$prefix/bin" >> "$GITHUB_PATH"
+            "$prefix/bin/llvm-config" --system-libs
+            lib="$prefix/lib"
+            for pair in z:zlib zstd:zstd.dll xml2:libxml2; do
+              expected="${pair%:*}"
+              provided="${pair#*:}"
+              if [[ ! -f "$lib/$expected.lib" && -f "$lib/$provided.lib" ]]; then
+                cp "$lib/$provided.lib" "$lib/$expected.lib"
+              fi
+            done
+            test -f "$lib/xml2.lib" || { echo "libxml2-devel did not provide an import library" >&2; exit 1; }
+          else
+            prefix="$CONDA_PREFIX"
+            echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib" >> "$GITHUB_ENV"
+          fi
+          "$prefix/bin/llvm-config" --version
+          echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+          packages_hash=$(conda list --explicit | git hash-object --stdin)
+          echo "packages_hash=$packages_hash" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-llvm-${{ matrix.runner }}-${{ steps.toolchain.outputs.packages_hash }}
+          env-vars: LLVM_SYS_221_PREFIX
+          save-if: ${{ matrix.suite == 'workspace' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
+      - name: Workspace tests with the default backend and both LLVM profiles
+        if: matrix.suite == 'workspace' && matrix.vendor_docs
+        shell: bash -el {0}
+        run: cargo test --locked --workspace --no-fail-fast --features ebe/llvm
+      - name: Workspace tests excluding vendored documentation examples
+        if: matrix.suite == 'workspace' && !matrix.vendor_docs
+        shell: bash -el {0}
+        run: cargo test --locked --workspace --no-fail-fast --features ebe/llvm -- --exact --skip the_examples_in_vendored_packages_docs_pass
+      - name: Vendored documentation examples
+        if: matrix.suite == 'vendor-docs'
+        shell: bash -el {0}
+        run: cargo test --locked -p ebe --features llvm --test doc_examples the_examples_in_vendored_packages_docs_pass -- --exact
+      - name: Test in the iOS simulator
+        if: matrix.runner == 'macos-15' && matrix.suite == 'workspace'
+        shell: bash -el {0}
+        run: cargo test --locked -p ebe --features llvm --test mobile -- --ignored --test-threads=1 ios_a_plain ios_tests
+
+  native:
+    name: Native packages (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: ci-native-${{ github.event_name == 'push' && github.ref || github.run_id }}-${{ matrix.runner }}-${{ needs.changes.outputs.native_selection }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.changes.outputs.native_runners) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-test-deps
+        with:
+          sdl: ${{ needs.changes.outputs.sdl3 }}
+          imgui: ${{ needs.changes.outputs.imgui }}
+          libui: ${{ needs.changes.outputs.libui }}
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-test-deps
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        id: rust_cache
+        with:
+          shared-key: ci-cranelift
+          save-if: "false"
+      - name: Test libui against GTK
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.libui == 'true' && runner.os == 'Linux' }}
+        run: xvfb-run -a cargo test --locked -p ebe-engine --test libui -- --ignored
+      - name: Test libui against Win32
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.libui == 'true' && runner.os == 'Windows' }}
+        run: cargo test --locked -p ebe-engine --test libui -- --ignored
+      - name: Test ImGui with X11
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.imgui == 'true' && runner.os == 'Linux' }}
+        run: xvfb-run -a cargo test --locked -p ebe-engine --test imgui -- --ignored
+      - name: Test ImGui without a window
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.imgui == 'true' && runner.os != 'Linux' }}
+        run: cargo test --locked -p ebe-engine --test imgui -- --ignored --skip opens_a_window
+      - name: Test SDL and its add-ons
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.sdl3 == 'true' }}
+        run: cargo test --locked -p ebe-engine --test sdl3 -- --ignored
+      - name: Test Box3D
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.box3d == 'true' }}
+        run: cargo test --locked -p ebe-engine --test box3d -- --ignored
+      - name: Test Tracy
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.tracy == 'true' }}
+        run: cargo test --locked -p ebe-engine --test tracy -- --ignored
+      - name: Test iroh
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && needs.changes.outputs.iroh == 'true' }}
         env:
           EBE_CARGO_TARGET_DIR: ${{ github.workspace }}/target/iroh-cargo
-      # wgpu, built from its Rust sources into the same target directory (its build script
-      # needs libclang, which the runners have): a program draws into textures and reads
-      # them back, on whatever adapter the runner has. A software one will do: WARP on
-      # Windows, and on Linux Mesa's lavapipe, installed here. The test that opens a window
-      # is left to a machine with a screen.
-      - name: Install a Vulkan driver for the wgpu package
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
-      - name: Test the wgpu package and the engine on it
-        run: cargo test -p ebe-engine --test wgpu --test ebegine -- --ignored --skip opens_a_window
+        run: cargo test --locked -p ebe-engine --test iroh -- --ignored
+
+  gpu:
+    name: GPU / ${{ matrix.suite }} (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.gpu == 'true'
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: ci-gpu-${{ github.event_name == 'push' && github.ref || github.run_id }}-${{ matrix.runner }}-${{ matrix.suite }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, suite: all}
+          - {runner: macos-latest, suite: all}
+          - {runner: windows-latest, suite: engine}
+          - {runner: windows-latest, suite: showcase}
+    env:
+      EBE_CARGO_TARGET_DIR: ${{ github.workspace }}/target/iroh-cargo
+      # These tests check rendered output and functionality. Reuse native libraries
+      # across their temporary projects on this runner.
+      EBE_SHARED_CACHE: "1"
+      EBE_CACHE_SIZE: "2G"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-test-deps
+        with:
+          free-disk: "true"
+          sdl: "true"
+          vulkan: "true"
+      - if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-test-deps
+      - name: Set the runner-local Ebe cache directory
+        shell: bash
         env:
-          EBE_CARGO_TARGET_DIR: ${{ github.workspace }}/target/iroh-cargo
+          CACHE_DIRECTORY: ${{ runner.temp }}/ebe-gpu-cache
+        run: echo "EBE_CACHE_DIR=$CACHE_DIRECTORY" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        id: rust_cache
+        with:
+          shared-key: ci-cranelift
+          save-if: "false"
+      - name: Test wgpu and the headless engine
+        if: matrix.suite == 'all'
+        run: cargo test --locked --no-fail-fast -p ebe-engine --test wgpu --test ebegine -- --ignored --skip opens_a_window
+      - name: Test wgpu and the headless engine apart from the showcase
+        if: matrix.suite == 'engine'
+        run: cargo test --locked --no-fail-fast -p ebe-engine --test wgpu --test ebegine -- --ignored --skip opens_a_window --skip the_showcase_
+      - name: Test the headless showcase
+        if: matrix.suite == 'showcase'
+        run: cargo test --locked -p ebe-engine --test ebegine the_showcase_ -- --ignored --skip opens_a_window
       - name: Test the vendored suites that build wgpu
-        run: cargo test -p ebe-engine --test ebe_suites vendor_suites_with_wgpu -- --exact --ignored
-        env:
-          EBE_CARGO_TARGET_DIR: ${{ github.workspace }}/target/iroh-cargo
+        if: ${{ !cancelled() && steps.rust_cache.outcome == 'success' && matrix.suite != 'showcase' }}
+        run: cargo test --locked -p ebe-engine --test ebe_suites vendor_suites_with_wgpu -- --exact --ignored
 
   vscode:
     name: VS Code extension
+    needs: changes
+    if: needs.changes.outputs.vscode == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-vscode-${{ github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: true
     defaults:
       run:
         working-directory: editors/vscode
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -142,15 +321,17 @@ jobs:
       - run: npm ci
       - name: Type-check
         run: npm run check
-      # The grammar must know every keyword and primitive of the compiler.
       - name: Grammar and sync tests
         run: npm run test:unit
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-cranelift
+          save-if: "false"
       - name: Build ebe
         working-directory: .
         run: |
-          cargo build -p ebe
+          cargo build --locked -p ebe
           echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
       - name: End-to-end test in VS Code 1.101.0
         env:
@@ -164,3 +345,22 @@ jobs:
         with:
           name: ebe-vscode
           path: editors/vscode/*.vsix
+
+  result:
+    name: CI result
+    needs: [changes, test, llvm, native, gpu, vscode]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check selected jobs
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            def wanted($suite):
+              if .changes.outputs[$suite] == "true" then "success" else "skipped" end;
+            .changes.result == "success" and
+            .test.result == wanted("workspace") and .llvm.result == wanted("workspace") and
+            .native.result == wanted("native") and .gpu.result == wanted("gpu") and
+            .vscode.result == wanted("vscode")
+          ' <<< "$JOB_RESULTS"

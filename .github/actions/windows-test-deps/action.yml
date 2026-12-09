@@ -3,17 +3,52 @@ description: Install OpenSSL, pkgconf, and a Clang compatible with MSVC STL for 
 runs:
   using: composite
   steps:
-    - shell: pwsh
+    - name: Locate vcpkg and its cache
+      id: vcpkg
+      shell: pwsh
       run: |
         $root = $env:VCPKG_INSTALLATION_ROOT
         if (-not $root) { $root = 'C:\vcpkg' }
+        $revision = (Get-FileHash "$root\vcpkg.exe" -Algorithm SHA256).Hash
+        if (Test-Path "$root\.git") {
+          $portsRevision = git -C $root rev-parse HEAD
+          if ($LASTEXITCODE -eq 0) { $revision = $portsRevision }
+        }
+        $archives = Join-Path $env:RUNNER_TEMP 'ebe-vcpkg-archives'
+        New-Item -ItemType Directory -Force $archives | Out-Null
+        "root=$root" >> $env:GITHUB_OUTPUT
+        "revision=$revision" >> $env:GITHUB_OUTPUT
+        "image=$env:ImageVersion" >> $env:GITHUB_OUTPUT
+        "archives=$archives" >> $env:GITHUB_OUTPUT
+        exit 0
+    - name: Restore vcpkg binary packages
+      id: vcpkg-cache
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ steps.vcpkg.outputs.archives }}
+        key: vcpkg-${{ runner.os }}-${{ runner.arch }}-x64-windows-${{ steps.vcpkg.outputs.image }}-${{ steps.vcpkg.outputs.revision }}-${{ hashFiles('.github/actions/windows-test-deps/action.yml') }}
+    - name: Install OpenSSL and pkgconf
+      shell: pwsh
+      env:
+        VCPKG_ROOT: ${{ steps.vcpkg.outputs.root }}
+        VCPKG_BINARY_SOURCES: clear;files,${{ steps.vcpkg.outputs.archives }},readwrite
+      run: |
+        $root = $env:VCPKG_ROOT
         & "$root\vcpkg.exe" install openssl:x64-windows pkgconf:x64-windows
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $installed = "$root\installed\x64-windows"
         "PKG_CONFIG=$installed\tools\pkgconf\pkgconf.exe" >> $env:GITHUB_ENV
         "PKG_CONFIG_PATH=$installed\lib\pkgconfig" >> $env:GITHUB_ENV
         "$installed\bin" >> $env:GITHUB_PATH
-
+    - name: Save vcpkg binary packages
+      if: steps.vcpkg-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ steps.vcpkg.outputs.archives }}
+        key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+    - name: Select a compatible Clang
+      shell: pwsh
+      run: |
         # Visual Studio 18 (MSVC 14.52) STL headers reject Clang older than 22 (STL1000).
         function Get-ClangMajor([string]$Exe) {
           if (-not $Exe) { return 0 }

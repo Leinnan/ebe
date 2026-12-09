@@ -107,6 +107,23 @@ struct Stored {
     morphs: Buffer,
     morphs_used: u64,
     morph_places: Map<u64, u32>,
+    scratch: StoredScratch,
+}
+
+struct StoredScratch {
+    moved: Vec<u32>,
+    moved_at: Vec<u32>,
+    morphs: Vec<u32>,
+    skins: Vec<u32>,
+    counts: Vec<u32>,
+    materials: Vec<u32>,
+    words: Vec<u32>,
+}
+
+impl StoredScratch {
+    fn new() -> StoredScratch {
+        StoredScratch { moved: Vec::new(), moved_at: Vec::new(), morphs: Vec::new(), skins: Vec::new(), counts: Vec::new(), materials: Vec::new(), words: Vec::new() }
+    }
 }
 
 impl Stored {
@@ -127,7 +144,7 @@ impl Stored {
         sides.push(side(gpu));
         let mut visible: Vec<Buffer> = Vec::new();
         visible.push(gpu.buffer("visible instances", BufferKind::Storage, 1024 * 4));
-        Stored { layout, sides, now: 0, records_used: 0, bones_used: 0, visible, visible_used: 0, lists: Map::new(), kept_now: Map::new(), kept_before: Map::new(), groups: Vec::new(), group_places: Map::new(), morphs: gpu.buffer_of(&BufferDesc::storage("morph targets", 16 * MORPH_VECTOR)), morphs_used: 0, morph_places: Map::new() }
+        Stored { layout, sides, now: 0, records_used: 0, bones_used: 0, visible, visible_used: 0, lists: Map::new(), kept_now: Map::new(), kept_before: Map::new(), groups: Vec::new(), group_places: Map::new(), morphs: gpu.buffer_of(&BufferDesc::storage("morph targets", 16 * MORPH_VECTOR)), morphs_used: 0, morph_places: Map::new(), scratch: StoredScratch::new() }
     }
 
     // a new frame: what the one before wrote is where things were
@@ -136,8 +153,11 @@ impl Stored {
         // say which buffer
         let before = self.now;
         let whole = self.sides[before].records.len() == 1 && self.sides[before].bones.len() == 1;
-        let kept = replace(&mut self.kept_now, Map::new());
-        self.kept_before = if whole { kept } else { Map::new() };
+        core::swap(&mut self.kept_now, &mut self.kept_before);
+        self.kept_now.clear();
+        if !whole {
+            self.kept_before.clear();
+        }
         self.now = 1 - before;
         let now = self.now;
         let grown = [one_of(gpu, "instances", &mut self.sides[now].records), one_of(gpu, "bones", &mut self.sides[now].bones), one_of(gpu, "visible instances", &mut self.visible)];
@@ -170,9 +190,9 @@ impl Stored {
         // and after them what moves each morphed draw: a matrix's room that says where its
         // mesh's targets are among `morphs`, how many it has and of how many vertices, then
         // its weights, sixteen to a matrix's room
-        let mut moved: Vec<u32> = Vec::new();
-        let mut moved_at: Vec<u32> = Vec::new();
-        moved_at.resize(list.morphs.len(), NO_PLACE);
+        self.scratch.moved.clear();
+        self.scratch.moved_at.clear();
+        self.scratch.moved_at.resize(list.morphs.len(), NO_PLACE);
         for item in list.items.iter() {
             if item.morph < 0 {
                 continue;
@@ -183,13 +203,14 @@ impl Stored {
                 None => continue,
             };
             let run = list.morphs[item.morph as usize];
-            moved_at[item.morph as usize] = (moved.len() / 16) as u32;
+            self.scratch.moved_at[item.morph as usize] = (self.scratch.moved.len() / 16) as u32;
             let targets = mesh.morph_targets;
-            moved.extend_from_slice([first, targets, mesh.vertex_count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_slice());
+            self.scratch.moved.extend_from_slice([first, targets, mesh.vertex_count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_slice());
             for t in 0..((targets as usize + 15) / 16 * 16) {
-                moved.push(if t < run.count { list.morph_weights[run.first + t].to_bits() } else { 0 });
+                self.scratch.moved.push(if t < run.count { list.morph_weights[run.first + t].to_bits() } else { 0 });
             }
         }
+        let StoredScratch { moved, moved_at, morphs, skins, counts, materials, words } = &mut self.scratch;
         let mut bones = self.sides[now].bones.len() - 1;
         let mut first_bone = 0u64;
         let rooms = list.bones.len() + moved.len() / 16;
@@ -205,7 +226,7 @@ impl Stored {
             first_bone = first;
         }
         // the place among the bones of what moves each instance
-        let mut morphs: Vec<u32> = Vec::new();
+        morphs.clear();
         morphs.resize(list.instances.len(), NO_PLACE);
         for item in list.items.iter() {
             if item.morph >= 0 && moved_at[item.morph as usize] != NO_PLACE {
@@ -215,8 +236,8 @@ impl Stored {
             }
         }
         // the first bone of each instance's skin, and how many it has
-        let mut skins: Vec<u32> = Vec::new();
-        let mut counts: Vec<u32> = Vec::new();
+        skins.clear();
+        counts.clear();
         skins.resize(list.instances.len(), NO_PLACE);
         counts.resize(list.instances.len(), 0);
         for item in list.items.iter() {
@@ -229,7 +250,7 @@ impl Stored {
             }
         }
         // the place of each instance's material in the table of them
-        let mut materials: Vec<u32> = Vec::new();
+        materials.clear();
         materials.resize(list.instances.len(), 0);
         if tables.len() == list.items.len() {
             for i in 0..list.items.len() {
@@ -246,7 +267,8 @@ impl Stored {
             records = buffer;
             first = start;
         }
-        let mut words: Vec<u32> = Vec::with_capacity(list.instances.len() * 28);
+        words.clear();
+        words.reserve(list.instances.len() * 28);
         for index in 0..list.instances.len() {
             let instance = list.instances[index];
             let (m, tint, custom) = (instance.world, instance.tint, instance.custom);
