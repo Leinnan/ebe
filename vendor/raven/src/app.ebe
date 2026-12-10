@@ -1,0 +1,216 @@
+//! Starting and stopping Raven, the loop of the program, and the values the library keeps of
+//! it: the time between frames, the exit code, the last error and the callbacks of a frame
+//! and of an error.
+//!
+//! A program calls [init], builds its windows and widgets, and hands over to [run], which
+//! draws a frame whenever there is something to draw and returns once [quit] was called or
+//! the last window was closed. Raven has no loop of its own: [run] is the one every desktop
+//! program wants, and [step] and [draw] are there for a loop of the program's own.
+//!
+//! On iOS the system owns the loop: [run] returns at once, and the package's own entry
+//! drives the frames from a display link. On Android the program's `main` runs on the
+//! activity's own thread, so [run] is the desktop loop there. In the browser it hands the
+//! page to Raven's animation-frame loop and never returns.
+
+use core::sync::Atomic;
+use core::thread;
+
+use raven::sys;
+
+/// The thread Raven was started on.
+static UI_THREAD: Atomic<u64> = Atomic::new(0);
+static ERROR_HANDLER: Atomic<usize> = Atomic::new(0);
+
+/// Raven's last error, as the message a person reads.
+fn last_error() -> String {
+    let mut detail: *u8 = null::<u8>();
+    let mut severity: i32 = 0;
+    let code = unchecked { sys::Rerror_get_last(&mut detail as **u8, &mut severity as *i32) };
+    if code == NO_ERROR {
+        return String::from("Raven failed");
+    }
+    let message = copy_text(unchecked { sys::Rerror_to_string(code) });
+    let detail = copy_text(detail);
+    if detail.is_empty() {
+        message
+    } else {
+        format("{}: {}", message, detail)
+    }
+}
+
+/// Start Raven with the settings of the platform. Call this from the thread running `main`,
+/// before creating any windows or widgets.
+pub fn init() -> Result<(), String> {
+    init_with(BACKEND_DEFAULT, "Ebe application")
+}
+
+/// Start Raven with a chosen renderer ([BACKEND_DEFAULT], [BACKEND_VULKAN], [BACKEND_METAL],
+/// [BACKEND_WEBGL], [BACKEND_NULL] or [BACKEND_CUSTOM]) and the application name shown by
+/// the graphics driver.
+pub fn init_with(backend: i32, app_name: str) -> Result<(), String> {
+    start(backend, app_name, false)
+}
+
+/// Start Raven with no window system and the renderer that draws nothing: for tests and for
+/// work that needs no screen. Windows made then are Raven's alone and are never shown.
+pub fn init_headless() -> Result<(), String> {
+    start(BACKEND_NULL, "Ebe application", true)
+}
+
+fn start(backend: i32, app_name: str, headless: bool) -> Result<(), String> {
+    let app_name = c_string(app_name);
+    let desc = sys::RInitDesc {
+        backend,
+        app_name: app_name.as_str().ptr(),
+        worker_threads: 0,
+        disable_render_thread: 0,
+        disable_vsync: 0,
+        enable_validation: 0,
+        headless: c_bool(headless),
+        ui_scale: 0.0,
+    };
+    let started = unchecked { sys::Rinit_ex(&desc as *sys::RInitDesc) } != 0;
+    if !started {
+        return Err(last_error());
+    }
+    UI_THREAD.store(thread::current_id());
+    Ok(())
+}
+
+/// Stop Raven: every window, widget and texture it holds is destroyed, and its threads stop.
+/// A program that is about to exit can leave this out.
+pub fn shutdown() {
+    unchecked {
+        sys::Rshutdown();
+    }
+    if on_ui_thread() {
+        UI_THREAD.store(0);
+    }
+}
+
+/// Whether [init] was called and [shutdown] not yet.
+pub fn is_initialized() -> bool {
+    unchecked { sys::Ris_initialized() != 0 }
+}
+
+/// Whether the program is still running: false once [quit] was called or every window was
+/// closed.
+pub fn is_running() -> bool {
+    unchecked { sys::Ris_running() != 0 }
+}
+
+/// The version of the library, such as `"0.3.1"`.
+pub fn version() -> String {
+    copy_text(unchecked { sys::Rget_version() })
+}
+
+/// Draw frames until the program quits. A frame is drawn when something changed, and the
+/// call sleeps in between, so an idle program costs nothing.
+#[cfg(all(not(os = "ios"), not(arch = "wasm32")))]
+pub fn run() {
+    while step(-1.0) {}
+}
+
+/// In the browser, hand the page to Raven's animation-frame loop and never return: the
+/// browser calls a frame when something changed. Do not call [shutdown] after this: Raven
+/// shuts down when its loop ends.
+#[cfg(arch = "wasm32")]
+pub fn run() {
+    unchecked {
+        sys::Rweb_start();
+        // the page's runtime stays alive after this stack ends, so the frames go on
+        sys::emscripten_exit_with_live_runtime();
+    }
+}
+
+/// On iOS the system owns the loop: this returns at once, and the package's entry drives
+/// the frames from a display link. Do not call [shutdown] after it: the app ends when Raven
+/// says its last window closed.
+#[cfg(os = "ios")]
+pub fn run() {}
+
+/// Wait up to `timeout` seconds for something to do, then draw a frame. A negative timeout
+/// waits without a limit, 0 does not wait. False once the program quits.
+pub fn step(timeout: f64) -> bool {
+    unchecked { sys::Rwait_frame(timeout) != 0 }
+}
+
+/// Process the pending events and draw a frame, without waiting. False once the program
+/// quits.
+pub fn draw() -> bool {
+    unchecked { sys::Rdraw_frame() != 0 }
+}
+
+/// Process the pending events without drawing a frame: for a long operation that must keep
+/// the windows answerable.
+pub fn poll_events() {
+    unchecked {
+        sys::Rpoll_events();
+    }
+}
+
+/// Make [run], [step] and [draw] stop. Read the supplied code with [exit_code].
+pub fn quit(code: i32) {
+    unchecked {
+        sys::Rquit(code);
+    }
+}
+
+/// The code given to [quit], 0 when the last window was closed.
+pub fn exit_code() -> i32 {
+    unchecked { sys::Rget_exit_code() }
+}
+
+/// Seconds between the last two frames.
+pub fn delta_time() -> f64 {
+    unchecked { sys::Rget_delta_time() }
+}
+
+/// Seconds since [init].
+pub fn time() -> f64 {
+    unchecked { sys::Rget_time() }
+}
+
+/// The thread [init] was called on, which is the one the windows belong to.
+pub fn on_ui_thread() -> bool {
+    let owner = UI_THREAD.load();
+    owner != 0 && thread::current_id() == owner
+}
+
+/// Call `f` once per frame, before the layout, with the seconds since the last frame. It is
+/// called while the frames are drawn, including while a desktop system holds the thread in a
+/// loop of its own (when the user moves a window). The last one set stays for the rest of
+/// the program.
+pub fn on_frame(f: |f64|) {
+    unchecked {
+        sys::Rset_frame_callback(call_frame, box_closure(f));
+    }
+}
+
+fn call_frame(delta: f64, data: *u8) {
+    unchecked {
+        (*(data as *|f64|))(delta);
+    }
+}
+
+/// Call `f` whenever Raven raises an error, with its code, its severity ([SEVERITY_WARNING],
+/// [SEVERITY_ERROR], [SEVERITY_FATAL], ...) and its detail. The last one set stays for the
+/// rest of the program. Raven may call it concurrently from the UI, render or worker threads.
+pub fn on_error(f: send |i32, i32, String|) {
+    let boxed = box_closure(f);
+    ERROR_HANDLER.store(boxed as usize);
+    unchecked {
+        sys::Rerror_set_callback(call_error);
+    }
+}
+
+fn call_error(code: i32, severity: i32, detail: *u8) {
+    let held = ERROR_HANDLER.load();
+    if held == 0 {
+        return;
+    }
+    let detail = copy_text(detail);
+    unchecked {
+        (*(held as *u8 as *send |i32, i32, String|))(code, severity, detail);
+    }
+}

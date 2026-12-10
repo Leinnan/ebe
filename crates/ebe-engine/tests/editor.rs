@@ -522,7 +522,11 @@ const NAV: &str = "use core::Cell;\nuse core::swap;\n\n// a shape\n// with an ar
 #[test]
 fn navigation_across_a_project() {
     use ebe_ide::FoldKind;
-    let ws = common::Workspace::new(&[("src/main.ebe", NAV), ("src/shapes/shapes.ebe", "pub struct Circle { pub radius: f64 }\n\npub fn unit_circle() -> Circle { Circle { radius: 1.0 } }\n")]);
+    let ws = common::Workspace::new(&[
+        ("src/main.ebe", NAV),
+        ("src/shapes/round/mod.ebe", "// Group marker.\n"),
+        ("src/shapes/round/shapes.ebe", "pub struct Circle { pub radius: f64 }\n\npub fn unit_circle() -> Circle { Circle { radius: 1.0 } }\n"),
+    ]);
     let engine = ws.engine();
     let main = ws.path("src/main.ebe");
     let at = |needle: &str, skip: usize| (NAV.find(needle).unwrap() + skip) as u32;

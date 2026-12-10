@@ -277,7 +277,9 @@ code of the package it documents and sees what that package sees:
   write them (`use core::json;`), and each is built in a package of its own beside the
   library's.
 * An error in an example is reported at its line in the doc comment. The tests are named
-  after where they are written: `doc_geo_line_12` is the example at line 12 of `geo.ebe`.
+  after their source path and fence line. For example, `geo::doc_geo__shapes_line_12`
+  comes from line 12 of `src/geo/shapes.ebe`. Use `ebe test --doc --list` to see the names
+  accepted by `--exact`.
 
 | Command | What it does |
 |---|---|

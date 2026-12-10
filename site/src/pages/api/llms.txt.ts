@@ -13,7 +13,7 @@ export const GET: APIRoute = () => {
   const lines = [
     '# Ebe API reference',
     '',
-    `> The packages of Ebe's core library and of the libraries vendored with the compiler (raylib, SDL 3, Dear ImGui, libui, ...), as markdown: one file per package and one per type, trait or primitive type. Documented for ${data.manifest.target}.`,
+    `> The packages of Ebe's core library and of the libraries vendored with the compiler (raylib, SDL 3, Dear ImGui, libui, Raven, ...), as markdown: one file per package and one per type, trait or primitive type. Documented for ${data.manifest.target}.`,
     '',
     `A package's file lists its types and documents its functions and constants; a type's file has its fields, variants, methods and trait implementations. In a project, \`ebe doc show <name>\` prints the same for the installed compiler and dependencies (\`ebe doc show core::Vec::push\`), and \`ebe doc --format markdown\` writes all of it to .ebe/doc-md/.`,
     '',

@@ -413,10 +413,7 @@ impl Ide<'_, '_> {
         let mut out = Vec::new();
         for logical in self.paths().into_iter().filter(|p| p.starts_with("src/")) {
             let abs = self.absolute(&logical);
-            let container = logical
-                .rsplit_once('/')
-                .map(|(dir, _)| dir.strip_prefix("src").unwrap_or(dir).trim_start_matches('/').replace('/', "::"))
-                .unwrap_or_default();
+            let container = self.package_of(&logical).replace('/', "::");
             let mut stack = self.document_symbols(&abs);
             while let Some(symbol) = stack.pop() {
                 if matches_query(query, &symbol.name) {

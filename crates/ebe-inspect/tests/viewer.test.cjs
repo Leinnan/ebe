@@ -42,7 +42,8 @@ function viewer(fetch) {
   });
   const hooks = 'globalThis.viewer = { state, loadDiff, renderCallGraph, renderSource, renderTrace, '
     + 'buildSymbolIndex, rankSymbols, defaultCallSymbol, selectCallSymbol, renderOutline, trace, structure, '
-    + 'initTraceStructure, changeStructurePage, selectTraceRegion, selectTraceFrame, fetchTimeline };';
+    + 'initTraceStructure, changeStructurePage, selectTraceRegion, selectTraceFrame, fetchTimeline, '
+    + 'refreshTraces, requestTrace, zoomFlame };';
   vm.runInContext(script.replace('  init();', hooks), context);
   return { ...context.viewer, element };
 }
@@ -203,6 +204,57 @@ test('flamegraph starts a child under its own parent', () => {
   ui.renderTrace();
   const child = ui.trace.flameBars.find((b) => b.node.name === 'b');
   assert.deepEqual([child.depth, child.x0, child.x1], [1, 0.6, 0.8]);
+});
+
+test('switching recordings clears the viewer and discards late flame responses', async () => {
+  const first = { generation: 1, name: 'first.ebetrace' };
+  const second = { generation: 2, name: 'archive/second & third.ebetrace' };
+  const node = { node: 1, name: 'old call', inclusive_ns: 30, exclusive_ns: 30, calls: 1 };
+  const report = (total_ns, flame) => ({ total_ns, flame, threads: [1], sequence: [], dynamic_edges: [] });
+  const ok = (body) => ({ ok: true, json: async () => body });
+  let resolveZoom;
+  let resolveReport;
+  const ui = viewer(async (url, options) => {
+    if (url === '/api/traces') return ok({ files: [first.name, second.name], active: first });
+    if (url === '/api/trace?generation=1') return ok(report(30, [node]));
+    if (url === '/api/trace/flame?node=1&budget=3000&generation=1') {
+      return new Promise((resolve) => { resolveZoom = resolve; });
+    }
+    if (url === '/api/trace/load?file=archive%2Fsecond%20%26%20third.ebetrace') {
+      assert.equal(options.method, 'POST');
+      assert.equal(options.headers['X-Ebe-Inspect'], '1');
+      return ok(second);
+    }
+    if (url === '/api/trace?generation=2') {
+      return new Promise((resolve) => { resolveReport = resolve; });
+    }
+    assert.fail(`unexpected request ${url}`);
+  });
+
+  await ui.refreshTraces();
+  assert.match(ui.element('trace-file').innerHTML, /second &amp; third\.ebetrace/);
+  assert.equal(ui.state.trace.total_ns, 30);
+  const zoom = ui.zoomFlame({ node, depth: 1 });
+  ui.element('trace-file').value = second.name;
+  ui.element('trace-detail').innerHTML = 'old call';
+  ui.trace.lanes.set(1, {});
+  ui.structure.frames = { items: [{}] };
+  const loading = ui.requestTrace();
+  await new Promise(setImmediate);
+  assert.equal(ui.state.trace, null);
+  assert.equal(ui.trace.view, null);
+  assert.equal(ui.trace.lanes.size, 0);
+  assert.equal(ui.structure.frames, null);
+  assert.equal(ui.element('trace-detail').innerHTML, '');
+
+  resolveReport(ok(report(60, [])));
+  await loading;
+  resolveZoom(ok([node]));
+  await zoom;
+  assert.equal(ui.state.trace.total_ns, 60);
+  assert.equal(ui.trace.flameRoots.length, 0);
+  assert.equal(ui.trace.flameStack.length, 0);
+  assert.match(ui.element('trace-active').textContent, /second & third\.ebetrace/);
 });
 
 test('selecting regions filters frames and selecting a frame zooms its timeline', async () => {

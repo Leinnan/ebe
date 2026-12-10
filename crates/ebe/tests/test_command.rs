@@ -232,7 +232,7 @@ fn doc_examples_run_as_tests() {
     let out = p.ebe(&["test", "--doc"]);
     assert!(out.status.success(), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
     let text = stdout(&out);
-    assert!(text.contains("test geo::doc_geo_line_3 ... ok") && text.contains("test doc_main_line_1 ... ok"), "{text}");
+    assert!(text.contains("test geo::doc_geo__geo_line_3 ... ok") && text.contains("test doc_main_line_1 ... ok"), "{text}");
 
     // `// =>` checks a value as `{:?}` shows it, and `// Output:` what the example prints
     std::fs::remove_dir_all(p.root.join("src/geo")).unwrap();
@@ -327,4 +327,43 @@ fn examples_run_build_and_are_tested() {
     std::fs::write(p.root.join("examples/hello.ebe"), "fn main()   {\n}\n").unwrap();
     let out = p.ebe(&["fmt", "--check"]);
     assert!(stdout(&out).replace('\\', "/").contains("would reformat examples/hello.ebe"), "{}", stdout(&out));
+}
+
+#[test]
+fn grouped_example_output_is_checked_after_reusing_a_build() {
+    let p = Project::new("grouped-example");
+    let group = p.root.join("examples/sample/entry");
+    std::fs::create_dir_all(&group).unwrap();
+    std::fs::write(group.join("mod.ebe"), "// Example group.\n").unwrap();
+    std::fs::write(
+        group.join("main.ebe"),
+        "fn main() { println(\"actual\"); }\n\n// Output:\n// expected\n",
+    )
+    .unwrap();
+
+    let build = p.ebe(&["build", "--examples"]);
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    assert!(p.ebe(&["daemon", "stop"]).status.success());
+    let out = p.ebe(&["test", "--exact", "examples::sample"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).contains("test examples::sample ... FAILED"), "{}", stdout(&out));
+}
+
+#[test]
+fn doc_examples_on_group_markers_keep_distinct_names_and_expectations() {
+    let p = Project::new("grouped-doctests");
+    for (group, output) in [("alpha", "one"), ("beta", "two")] {
+        let dir = p.root.join("src/game").join(group);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mod.ebe"),
+            format!("/// Example.\n/// ```\n/// println(\"{output}\");\n/// // Output:\n/// // {output}\n/// ```\npub fn {group}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let out = p.ebe(&["test", "--doc"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    for name in ["game::doc_game__alpha__mod_line_2", "game::doc_game__beta__mod_line_2"] {
+        assert!(stdout(&out).contains(&format!("test {name} ... ok")), "{}", stdout(&out));
+    }
 }

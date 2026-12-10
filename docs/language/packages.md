@@ -8,10 +8,28 @@ hello/
     geometry/
       point.ebe       package `geometry`
       shapes.ebe      same package: shares one namespace with point.ebe
+    game/
+      plugin.ebe      package `game`
+      rules/
+        mod.ebe       a group: the files below are `game`'s too
+        damage.ebe    package `game`, not `game/rules`
+        weapons/
+          mod.ebe     groups nest
+          dagger.ebe  package `game`
 ```
 
-* Every directory under `src/` is a **package**. All files in a directory see each other's
-  items without imports.
+* Each unmarked source directory is a **package**. All files in the package share a
+  namespace and see each other's items without imports.
+* Below a first-level package, a directory containing `mod.ebe` is a **group** and belongs to
+  the package above it. For example, `src/game/rules/mod.ebe` makes every Ebe file directly
+  in `src/game/rules/` part of `game`. Mark a subdirectory such as `rules/weapons/` to
+  join it to the same package. An unmarked subdirectory starts its own package and can
+  have groups of its own.
+* A `mod.ebe` in `src/`, in a first-level directory such as `src/game/`, or in an
+  example root such as `examples/demo/` is an ordinary source file. The same source tree
+  keeps its package boundaries when another project uses it as a dependency.
+* For a binary or example with an explicit `package` setting, use the enclosing package
+  path if its `main` is in a group.
 * Items and struct fields are private to their package unless marked `pub`.
 * Other packages are imported per file: `use geometry::Point;`, `use geometry::{Point, origin};`,
   `use geometry;` (then `geometry::origin()`), `use geometry::Point as P;`.
@@ -49,8 +67,9 @@ Ebe repository keeps in `vendor/` (see
 [Vendor packages](../packages-and-native.md#vendor-packages)):
 `vendor/raylib` and `vendor/sdl3` (with `sdl3_image`, `sdl3_ttf` and `sdl3_mixer`) for games
 and media, `vendor/gamekit` and `vendor/engine3d` for games on raylib, `vendor/box3d` (with
-`box3d_raylib`) for 3D physics, `vendor/libui` for native windows and controls, `vendor/imgui`
-for tools, `vendor/tls` for encrypted connections over OpenSSL, `vendor/iroh` for peer-to-peer
+`box3d_raylib`) for 3D physics, `vendor/libui` and `vendor/raven` for native windows and
+controls, `vendor/imgui` for tools, `vendor/tls` for encrypted connections over OpenSSL,
+`vendor/iroh` for peer-to-peer
 QUIC connections dialled by public key, `vendor/zstd` for Zstandard compression, `vendor/lua`
 for sandboxed Lua 5.4 scripts that call the program, `vendor/yarn` for Yarn Spinner dialogues,
 `vendor/world` for an entity store with queries and systems (with `world_imgui`, an

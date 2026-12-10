@@ -373,6 +373,44 @@ fn a_dev_build_links_c_through_a_shared_library_and_keeps_what_ebe_calls() {
 }
 
 #[test]
+fn source_cflags_apply_to_the_named_source_only() {
+    let manifest = "[package]\nname = \"app\"\n\n[native]\nsources = [\"native/a.c\", \"native/b.c\"]\n\n\
+                    [native.source_cflags]\n\"native/a.c\" = [\"-DWITH_FLAG=1\"]\n";
+    let ws = Workspace::with_manifest(
+        manifest,
+        &[
+            (
+                "native/a.c",
+                "#ifdef WITH_FLAG\nint a(void) { return 1; }\n#else\nint a(void) { return 10; }\n#endif\n",
+            ),
+            (
+                "native/b.c",
+                "#ifdef WITH_FLAG\nint b(void) { return 2; }\n#else\nint b(void) { return 20; }\n#endif\n",
+            ),
+            (
+                "src/main.ebe",
+                "extern \"C\" {\n    fn a() -> i32;\n    fn b() -> i32;\n}\nfn main() { println(\"{} {}\", unchecked { a() }, unchecked { b() }); }\n",
+            ),
+        ],
+    );
+    assert_eq!(run_workspace(&ws).stdout, "1 20\n");
+    ws.write("ebe.toml", &manifest.replace("\"native/a.c\" =", "\"native/b.c\" ="));
+    assert_eq!(run_workspace(&ws).stdout, "10 2\n");
+}
+
+#[test]
+fn source_cflags_names_a_listed_source() {
+    let ws = workspace();
+    ws.write(
+        "ebe.toml",
+        "[package]\nname = \"app\"\n\n[native]\nsources = [\"native/calc.c\"]\n\n\
+         [native.source_cflags]\n\"native/other.c\" = [\"-DX=1\"]\n",
+    );
+    let text = render(&ws.root, &ws.engine().build());
+    assert!(text.contains("names `native/other.c`, which is not one of its `sources`"), "{text}");
+}
+
+#[test]
 fn root_c_source_does_not_rebuild_on_ebe_edit() {
     let ws = Workspace::with_manifest(
         "[package]\nname = \"app\"\n\n[native]\nsources = [\"value.c\"]\n",

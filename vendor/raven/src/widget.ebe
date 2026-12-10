@@ -1,0 +1,348 @@
+//! The widget tree: what every widget can do, the slot that tells its parent how to place
+//! it, and the look every widget shares.
+//!
+//! A widget belongs to at most one parent, and a parent owns what is in it: destroying a
+//! window destroys everything under it. [Widget::raw] gives the id that `raven::sys` and the
+//! typed controls take; the safe types of the package wrap one of those.
+
+use raven::sys;
+
+/// Any widget: a panel, a control, or one the program draws itself.
+#[copy]
+pub struct Widget {
+    raw: u32,
+}
+
+impl Widget {
+    /// A widget of `kind`: one of [WIDGET_VBOX], [WIDGET_LABEL], [WIDGET_SLIDER], ... Most
+    /// programs use the typed constructors ([Label::new], [Button::new], ...) instead.
+    pub fn new(kind: i32) -> Widget {
+        Widget { raw: unchecked { sys::Rwidget_create(kind) } }
+    }
+
+    /// The widget of an id Raven gave, such as the one `raw` returns or `Rwidget_find`.
+    pub fn from_raw(raw: u32) -> Widget {
+        Widget { raw }
+    }
+
+    /// The id Raven uses for this widget.
+    pub fn raw(self) -> u32 {
+        self.raw
+    }
+
+    /// Whether Raven still knows the widget: false once it was destroyed.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::Rwidget_is_valid(self.raw) != 0 }
+    }
+
+    /// The kind of the widget, one of [WIDGET_VBOX], [WIDGET_LABEL], ...
+    pub fn kind(self) -> i32 {
+        unchecked { sys::Rwidget_get_type(self.raw) }
+    }
+
+    /// Put `child` at the end of what this widget holds, and give it back. Panels lay their
+    /// children out; a control that holds one replaces it.
+    pub fn add_child(self, child: Widget) -> Widget {
+        Widget { raw: unchecked { sys::Rwidget_add_child(self.raw, child.raw) } }
+    }
+
+    /// Put `child` at `index` among what this widget holds.
+    pub fn insert_child(self, child: Widget, index: i32) -> Widget {
+        Widget { raw: unchecked { sys::Rwidget_insert_child(self.raw, child.raw, index) } }
+    }
+
+    /// Take `child` out without destroying it.
+    pub fn remove_child(self, child: Widget) {
+        unchecked {
+            sys::Rwidget_remove_child(self.raw, child.raw);
+        }
+    }
+
+    /// Take everything out without destroying it.
+    pub fn clear_children(self) {
+        unchecked {
+            sys::Rwidget_clear_children(self.raw);
+        }
+    }
+
+    /// How many widgets this one holds.
+    pub fn child_count(self) -> i32 {
+        unchecked { sys::Rwidget_get_child_count(self.raw) }
+    }
+
+    /// The child at `index`.
+    pub fn child(self, index: i32) -> Widget {
+        Widget { raw: unchecked { sys::Rwidget_get_child(self.raw, index) } }
+    }
+
+    /// The widget this one is in, or [Widget::invalid] for one that is in nothing.
+    pub fn parent(self) -> Widget {
+        Widget { raw: unchecked { sys::Rwidget_get_parent(self.raw) } }
+    }
+
+    /// The window the widget is in, as an id for [Window::from_raw].
+    pub fn window(self) -> u32 {
+        unchecked { sys::Rwidget_get_window(self.raw) }
+    }
+
+    /// The name `find` looks for, which XML writes with `Name="..."`.
+    pub fn set_name(self, name: str) {
+        let name = c_string(name);
+        unchecked {
+            sys::Rwidget_set_name(self.raw, name.as_str().ptr());
+        }
+    }
+
+    /// The name `find` looks for.
+    pub fn name(self) -> String {
+        copy_text(unchecked { sys::Rwidget_get_name(self.raw) })
+    }
+
+    /// The widget called `name` at or under this one, or [Widget::invalid].
+    pub fn find(self, name: str) -> Widget {
+        let name = c_string(name);
+        Widget { raw: unchecked { sys::Rwidget_find(self.raw, name.as_str().ptr()) } }
+    }
+
+    /// A widget that stands for no id: what `find` and a failed creation give.
+    pub fn invalid() -> Widget {
+        Widget { raw: INVALID_ID }
+    }
+
+    /// Take the widget and everything in it out of Raven. A child is usually left to its
+    /// parent.
+    pub fn destroy(self) {
+        unchecked {
+            sys::Rwidget_destroy(self.raw);
+        }
+    }
+
+    // -- the slot: how the parent places this widget -------------------------------------
+
+    /// Space around the widget, inside the room its parent gives it.
+    pub fn set_padding(self, left: f32, top: f32, right: f32, bottom: f32) {
+        unchecked {
+            sys::Rslot_set_padding(self.raw, left, top, right, bottom);
+        }
+    }
+
+    /// Where the widget sits across its parent: [HALIGN_LEFT], [HALIGN_CENTER],
+    /// [HALIGN_RIGHT] or [HALIGN_FILL].
+    pub fn set_halign(self, align: i32) {
+        unchecked {
+            sys::Rslot_set_halign(self.raw, align);
+        }
+    }
+
+    /// Where the widget sits down its parent: [VALIGN_TOP], [VALIGN_CENTER],
+    /// [VALIGN_BOTTOM] or [VALIGN_FILL].
+    pub fn set_valign(self, align: i32) {
+        unchecked {
+            sys::Rslot_set_valign(self.raw, align);
+        }
+    }
+
+    /// Size the widget to its content instead of filling the room its parent gives it.
+    pub fn set_auto(self) {
+        unchecked {
+            sys::Rslot_set_auto(self.raw);
+        }
+    }
+
+    /// Share the room the parent gives among the children with a coefficient: 0 keeps the
+    /// widget at its desired size, 1 gives it one share.
+    pub fn set_fill(self, coefficient: f32) {
+        unchecked {
+            sys::Rslot_set_fill(self.raw, coefficient);
+        }
+    }
+
+    /// The largest size the parent gives the widget along the axis where it fills.
+    pub fn set_slot_max_size(self, max_size: f32) {
+        unchecked {
+            sys::Rslot_set_max_size(self.raw, max_size);
+        }
+    }
+
+    /// The cell of a [grid] the widget goes in.
+    pub fn set_grid(self, column: i32, row: i32) {
+        unchecked {
+            sys::Rslot_set_grid(self.raw, column, row);
+        }
+    }
+
+    /// How many cells of a [grid] the widget spans.
+    pub fn set_grid_span(self, column_span: i32, row_span: i32) {
+        unchecked {
+            sys::Rslot_set_grid_span(self.raw, column_span, row_span);
+        }
+    }
+
+    /// Where the widget is and how big on a [Canvas], by anchors (0 to 1 of the canvas).
+    pub fn set_anchors(self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) {
+        unchecked {
+            sys::Rslot_set_anchors(self.raw, min_x, min_y, max_x, max_y);
+        }
+    }
+
+    /// Where the widget is on a [Canvas], in logical units.
+    pub fn set_slot_position(self, x: f32, y: f32) {
+        unchecked {
+            sys::Rslot_set_position(self.raw, x, y);
+        }
+    }
+
+    /// How big the widget is on a [Canvas], in logical units.
+    pub fn set_slot_size(self, width: f32, height: f32) {
+        unchecked {
+            sys::Rslot_set_size(self.raw, width, height);
+        }
+    }
+
+    /// Where inside its slot the widget sits, both axes as 0 to 1.
+    pub fn set_alignment(self, x: f32, y: f32) {
+        unchecked {
+            sys::Rslot_set_alignment(self.raw, x, y);
+        }
+    }
+
+    /// The title a [tab_view], an [expander] or another panel shows for this child.
+    pub fn set_slot_title(self, title: str) {
+        let title = c_string(title);
+        unchecked {
+            sys::Rslot_set_title(self.raw, title.as_str().ptr());
+        }
+    }
+
+    // -- what every widget shows ---------------------------------------------------------
+
+    /// [VISIBLE], [HIDDEN] (out of the layout) or [COLLAPSED] (taking no room).
+    pub fn set_visibility(self, visibility: i32) {
+        unchecked {
+            sys::Rwidget_set_visibility(self.raw, visibility);
+        }
+    }
+
+    /// [VISIBLE], [HIDDEN] or [COLLAPSED].
+    pub fn visibility(self) -> i32 {
+        unchecked { sys::Rwidget_get_visibility(self.raw) }
+    }
+
+    /// Show the widget, or take it out of the layout.
+    pub fn set_visible(self, visible: bool) {
+        self.set_visibility(if visible { VISIBLE } else { HIDDEN });
+    }
+
+    /// Grey the widget out, or let the user use it again.
+    pub fn set_enabled(self, enabled: bool) {
+        unchecked {
+            sys::Rwidget_set_enabled(self.raw, c_bool(enabled));
+        }
+    }
+
+    /// Whether the widget responds to the user.
+    pub fn enabled(self) -> bool {
+        unchecked { sys::Rwidget_is_enabled(self.raw) != 0 }
+    }
+
+    /// The text of the tooltip the system shows over the widget, `""` for none.
+    pub fn set_tooltip(self, text: str) {
+        let text = c_string(text);
+        unchecked {
+            sys::Rwidget_set_tooltip(self.raw, text.as_str().ptr());
+        }
+    }
+
+    /// How solid the widget is, 1 for opaque.
+    pub fn set_opacity(self, opacity: f32) {
+        unchecked {
+            sys::Rwidget_set_opacity(self.raw, opacity);
+        }
+    }
+
+    /// The size the widget asks for, in logical units.
+    pub fn set_size(self, width: f32, height: f32) {
+        unchecked {
+            sys::Rwidget_set_size(self.raw, width, height);
+        }
+    }
+
+    /// The smallest size the widget takes.
+    pub fn set_min_size(self, width: f32, height: f32) {
+        unchecked {
+            sys::Rwidget_set_min_size(self.raw, width, height);
+        }
+    }
+
+    /// The largest size the widget takes.
+    pub fn set_max_size(self, width: f32, height: f32) {
+        unchecked {
+            sys::Rwidget_set_max_size(self.raw, width, height);
+        }
+    }
+
+    /// Where the widget is and how big, in its window's logical units: `(x, y, width, height)`.
+    pub fn rect(self) -> (f32, f32, f32, f32) {
+        let mut x: f32 = 0.0;
+        let mut y: f32 = 0.0;
+        let mut width: f32 = 0.0;
+        let mut height: f32 = 0.0;
+        unchecked {
+            sys::Rwidget_get_rect(self.raw, &mut x as *f32, &mut y as *f32, &mut width as *f32, &mut height as *f32);
+        }
+        (x, y, width, height)
+    }
+
+    /// Whether the pointer is over the widget.
+    pub fn hovered(self) -> bool {
+        unchecked { sys::Rwidget_is_hovered(self.raw) != 0 }
+    }
+
+    /// Whether the widget takes the keyboard's focus.
+    pub fn set_focusable(self, focusable: bool) {
+        unchecked {
+            sys::Rwidget_set_focusable(self.raw, c_bool(focusable));
+        }
+    }
+
+    /// Give the widget the keyboard's focus.
+    pub fn focus(self) {
+        unchecked {
+            sys::Rwidget_focus(self.raw);
+        }
+    }
+
+    /// Whether the widget has the keyboard's focus.
+    pub fn focused(self) -> bool {
+        unchecked { sys::Rwidget_is_focused(self.raw) != 0 }
+    }
+
+    /// The action name XML writes with `OnClicked="..."`, fired when the user acts on the
+    /// widget. [on_action] binds what runs.
+    pub fn set_action(self, action: str) {
+        let action = c_string(action);
+        unchecked {
+            sys::Rwidget_set_action(self.raw, action.as_str().ptr());
+        }
+    }
+
+    /// The action name the widget fires.
+    pub fn action(self) -> String {
+        copy_text(unchecked { sys::Rwidget_get_action(self.raw) })
+    }
+
+    /// Let the window follow the pointer when the user drags this widget, as a title bar
+    /// does.
+    pub fn set_window_drag(self, enabled: bool) {
+        unchecked {
+            sys::Rwidget_set_window_drag(self.raw, c_bool(enabled));
+        }
+    }
+
+    /// Mark the widget for the next frame: it changes away from what the user does.
+    pub fn invalidate(self) {
+        unchecked {
+            sys::Rwidget_invalidate(self.raw);
+        }
+    }
+}

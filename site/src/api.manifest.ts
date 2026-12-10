@@ -101,6 +101,8 @@ export const PACKAGE_CATEGORIES: Record<string, ApiCategory> = {
   imgui_sdl3_gl: 'GUI',
   phosphor: 'GUI',
   libui: 'GUI',
+  raven: 'GUI',
+  'raven/sys': 'GUI',
   gamekit: 'Games',
   gamekit_sdl: 'Games',
   engine3d: 'Games',

@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Package groups let a package span directories. Add `mod.ebe` below a first-level
+  package to join that directory to its parent package. Groups can nest, and projects
+  keep the same package boundaries when used as dependencies. Doctest names include
+  the source path so examples in group files with the same basename can run together.
+  See `docs/language/packages.md`.
+
+- `raven`: native windows, widgets, dialogs, drawing and XML through Raven 0.3.1, a
+  lightweight multithreaded GUI library in C, compiled from its sources with the package:
+  AppKit and Metal on macOS, X11 and Wayland with Vulkan on Linux, Win32 with Vulkan on
+  Windows, UIKit on iOS, NativeActivity on Android and WebGL in the browser. The safe API
+  wraps the widget tree, the panels and controls, the per-frame loop, callbacks and the
+  document format. `raven::sys` declares `Raven.h` and the Android and Emscripten APIs.
+  The package includes iOS and Android entry points, the NDK's NativeActivity glue and
+  the Vulkan headers. See `vendor/raven/native/README.md` for source provenance.
+
+- `[native.source_cflags]` appends compiler flags to individual entries in `sources`.
+  Target sections can add flags for the same file. Raven uses this to compile its Metal
+  and WebKit sources with automatic reference counting alongside its Cocoa sources.
+
 - Runtime traces (`ebe run --trace`, `ebe test --trace`) work for long, multi-threaded runs.
   Before, every event stayed in the traced program's memory under one global lock and was
   written as text at exit. A run of half a minute could leave a multi-gigabyte file that

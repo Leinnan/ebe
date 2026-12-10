@@ -597,32 +597,18 @@ fn run_examples(root: &Path, test: &TestArgs, options: BuildOptions, config: &Co
     if report(root, &response) > 0 {
         return Ok(false);
     }
-    let manifest = ebe_engine::read_manifest(root)?;
-    let examples = root.join(ebe_sema::scope::EXAMPLES);
     let mut programs = Vec::new();
     for (name, program) in &response.outputs {
-        let Some(name) = name.strip_prefix("examples/") else { continue };
-        // the file with its `main`: the example's file, or the main package's in its directory
-        let package = manifest.example.get(name).map(|e| e.package_path()).filter(|p| !p.is_empty()).unwrap_or_else(|| name.to_string());
-        let single = examples.join(format!("{package}.ebe"));
-        let (text, dir) = if single.is_file() {
-            (std::fs::read_to_string(&single).unwrap_or_default(), root.to_path_buf())
-        } else {
-            let dir = examples.join(&package);
-            let text = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|e| e == "ebe"))
-                .filter_map(|path| std::fs::read_to_string(path).ok())
-                .find(|text| text.contains("fn main("))
-                .unwrap_or_default();
-            let top = package.split('/').next().unwrap_or(&package);
-            (text, examples.join(top))
+        let Some(example) = name.strip_prefix("examples/") else { continue };
+        let main = response.example_mains.get(name).ok_or_else(|| format!("no entry source reported for example `{example}`"))?;
+        let text = std::fs::read_to_string(root.join(main))
+            .map_err(|error| format!("cannot read example entry source `{main}`: {error}"))?;
+        let dir = match main.strip_prefix("examples/").and_then(|path| path.split_once('/')) {
+            Some((top, _)) => root.join("examples").join(top),
+            None => root.to_path_buf(),
         };
         if let (_, Some(expected)) = ebe_doc_model::examples::split_output(&text) {
-            programs.push(runner::ProgramRun { name: format!("examples::{name}"), program: program.clone(), dir, expected_output: expected });
+            programs.push(runner::ProgramRun { name: format!("examples::{example}"), program: program.clone(), dir, expected_output: expected });
         }
     }
     if programs.is_empty() {
@@ -1689,31 +1675,23 @@ fn run() -> Result<ExitCode, String> {
                         .into_iter()
                         .filter_map(|d| doctest::map_back(&originals, &dir, &mapping, d))
                         .collect();
-                    // only the examples run, not a test a copied file holds; it keeps its place,
-                    // which is how the test program knows each test
-                    let panicking: Vec<String> =
-                        examples.iter().filter(|e| e.should_panic && !e.ignore).map(doctest::test_function).collect();
-                    // what an example says it prints, by its test's place: names repeat across packages
-                    let printing: Vec<(String, String)> = examples
-                        .iter()
-                        .filter(|e| !e.ignore && !e.no_run)
-                        .filter_map(|e| e.output.clone().map(|o| (doctest::test_function(e), o)))
+                    let staged: std::collections::BTreeMap<_, _> = mapping.iter()
+                        .zip(examples.iter().filter(|example| !example.ignore))
+                        .map(|((path, _), example)| (path.as_str(), (doctest::test_function(example), example)))
                         .collect();
                     for t in &mut response.tests {
-                        let function = t.name.rsplit("::").next().unwrap_or_default().to_string();
-                        if !function.starts_with("doc_") {
+                        let example = t.location.rsplit_once(':')
+                            .and_then(|(file, _)| staged.get(file))
+                            .filter(|(function, _)| t.name.rsplit("::").next() == Some(function.as_str()));
+                        if let Some((_, example)) = example {
+                            if example.should_panic {
+                                t.panics = Some(String::new());
+                            }
+                            if !example.no_run {
+                                t.expected_output.clone_from(&example.output);
+                            }
+                        } else {
                             t.left_out = true;
-                            continue;
-                        }
-                        if panicking.contains(&function) {
-                            // any panic will do
-                            t.panics = Some(String::new());
-                        }
-                        let generated = format!("__{function}_test.ebe");
-                        if t.location.contains(&generated)
-                            && let Some((_, output)) = printing.iter().find(|(f, _)| *f == function)
-                        {
-                            t.expected_output = Some(output.clone());
                         }
                     }
                     if !test.core {

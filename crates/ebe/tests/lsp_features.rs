@@ -866,5 +866,5 @@ fn examples_and_doc_examples_get_lenses_to_run_them() {
     assert_eq!(lenses(&hello, hello_text), [("$(play) Run example".into(), "ebe.runExample".into(), "hello".into(), 2)]);
     // the doc example at its opening fence, as `ebe test --doc --exact` names it; not the
     // `ignore` one
-    assert_eq!(lenses(&geo, geo_text), [("$(play) Run doc test".into(), "ebe.runDocTest".into(), "geo::doc_geo_line_3".into(), 2)]);
+    assert_eq!(lenses(&geo, geo_text), [("$(play) Run doc test".into(), "ebe.runDocTest".into(), "geo::doc_geo__geo_line_3".into(), 2)]);
 }

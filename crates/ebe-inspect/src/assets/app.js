@@ -89,7 +89,11 @@
       if (id) selectCallSymbol(id, { push: false });
     }
     if (name === 'types') renderTypes();
-    if (name === 'trace') { drawTrace(); scheduleTimelineFetch(0); }
+    if (name === 'trace') {
+      refreshTraces();
+      drawTrace();
+      scheduleTimelineFetch(0);
+    }
   }
 
   // --- 1. Architecture Map ------------------------------------------------------------------
@@ -1264,8 +1268,6 @@
   }
 
   // --- 6. Runtime Trace & Coverage ----------------------------------------------------------
-  // The trace does not change while the inspector runs, so it is loaded once and drawn on
-  // canvases; live reloads only redraw the coverage summary.
   const SMALLER = 4294967295; // FlameNode.node of the "(N smaller)" node
   const FLAME_ROW = 18;
   const LANE_ROW = 14;
@@ -1274,6 +1276,9 @@
   const MAX_LANE_ROWS = 40;
   const STRUCTURE_PAGE_SIZE = 25;
   const trace = {
+    active: null,
+    files: [],
+    pickerBusy: false,
     fnByIndex: new Map(),
     flameRoots: [],
     flameStack: [],
@@ -1324,29 +1329,124 @@
   }
   const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
-  async function loadTrace() {
+  function traceUrl(url) {
+    if (!trace.active) return url;
+    return url + (url.includes('?') ? '&' : '?') + `generation=${trace.active.generation}`;
+  }
+
+  function updateTracePicker() {
+    const select = $('trace-file');
+    select.disabled = trace.pickerBusy || !trace.files.length;
+    $('trace-load').disabled = select.disabled || !select.value || !!state.traceLoading;
+    $('trace-refresh').disabled = trace.pickerBusy;
+    $('trace-active').textContent = trace.active ? `Active recording: ${trace.active.name}` : '';
+  }
+
+  function tracePickerStatus(message) {
+    const status = $('trace-picker-status');
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
+  async function refreshTraces() {
+    if (trace.pickerBusy) return;
+    trace.pickerBusy = true;
+    updateTracePicker();
     try {
-      const res = await fetch('/api/trace');
+      const { files, active } = await api('/api/traces');
+      trace.files = files;
+      const select = $('trace-file');
+      const chosen = select.value || active?.name;
+      select.innerHTML = '<option value="">Select a recording</option>' +
+        files.map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join('');
+      select.value = files.includes(chosen) ? chosen : '';
+      tracePickerStatus(files.length ? '' : 'No recordings in .ebe/traces/. Record one with ebe run --trace or ebe test --trace, then refresh.');
+      return showTrace(active);
+    } catch (err) {
+      tracePickerStatus(err.message);
+    } finally {
+      trace.pickerBusy = false;
+      updateTracePicker();
+    }
+  }
+
+  async function requestTrace() {
+    const file = $('trace-file').value;
+    if (!file || trace.pickerBusy || state.traceLoading) return;
+    trace.pickerBusy = true;
+    tracePickerStatus('');
+    updateTracePicker();
+    try {
+      const res = await fetch(`/api/trace/load?file=${encodeURIComponent(file)}`, {
+        method: 'POST',
+        headers: { 'X-Ebe-Inspect': '1' },
+      });
+      if (!res.ok) throw new Error(await res.text());
+      return showTrace(await res.json());
+    } catch (err) {
+      tracePickerStatus(err.message);
+    } finally {
+      trace.pickerBusy = false;
+      updateTracePicker();
+    }
+  }
+
+  function showTrace(active) {
+    if (active?.generation === trace.active?.generation) return;
+    trace.active = active;
+    state.traceError = null;
+    state.traceLoading = active ? { read: 0, total: 0 } : null;
+    setTraceReport(null);
+    updateTracePicker();
+    if (active) return pollTrace(active);
+  }
+
+  async function pollTrace(active) {
+    if (trace.active !== active) return;
+    try {
+      const res = await fetch(traceUrl('/api/trace'));
       if (res.status === 202) {
         const p = await res.json();
+        if (trace.active !== active) return;
         state.traceLoading = p;
         renderTraceSummary();
-        setTimeout(loadTrace, 400);
+        setTimeout(() => pollTrace(active), 400);
         return;
       }
       if (!res.ok) throw new Error(await res.text());
-      state.trace = await res.json();
+      const report = await res.json();
+      if (trace.active !== active) return;
       state.traceLoading = null;
+      setTraceReport(report);
     } catch (err) {
+      if (trace.active !== active) return;
       state.traceLoading = null;
       state.traceError = err.message;
+      renderTrace();
     }
-    const t = state.trace;
+    updateTracePicker();
+  }
+
+  function setTraceReport(t) {
+    state.trace = t;
+    trace.fetchGen++;
+    clearTimeout(trace.fetchTimer);
     trace.fnByIndex = new Map((t?.functions || []).map((f) => [f.index, f]));
     trace.flameRoots = t?.flame || [];
     trace.flameStack = [];
+    trace.flameBars = [];
     trace.view = t ? { start: 0, end: Math.max(1, t.total_ns) } : null;
     trace.lanes.clear();
+    trace.laneLayout = [];
+    trace.selected = null;
+    trace.drag = null;
+    structure.frames = null;
+    structure.regions = null;
+    structure.timelineHits = [];
+    $('timeline-canvas').classList.toggle('dragging', false);
+    $('timeline-status').textContent = '';
+    $('trace-detail').innerHTML = t ? '<p class="muted">Click a call in the timeline, the flame graph or the table.</p>' : '';
+    hideTip();
     initTraceStructure();
     renderTrace();
     scheduleTimelineFetch(0);
@@ -1395,7 +1495,7 @@
   }
 
   function structureUrl(kind) {
-    const base = `/api/trace/${kind}?segment=${structure.segment.segment}`;
+    const base = traceUrl(`/api/trace/${kind}?segment=${structure.segment.segment}`);
     return kind === 'frames' ? `${base}&stream=${structure.stream.id}` : base;
   }
 
@@ -1669,7 +1769,7 @@
     trace.flameBars = [];
     if (!roots.length) {
       $('flame-status').textContent = '';
-      drawEmpty(canvas, state.traceLoading ? 'Loading…' : state.trace ? 'The trace recorded no calls.' : 'Run with `ebe run --trace`, then pass --trace .ebe/traces/… to `ebe inspect --serve`.');
+      drawEmpty(canvas, state.traceLoading ? 'Loading…' : state.trace ? 'The trace recorded no calls.' : 'Select a recording to see its calls.');
       return;
     }
     const total = Math.max(1, roots.reduce((acc, n) => acc + n.inclusive_ns, 0));
@@ -1728,14 +1828,15 @@
     const n = bar.node;
     if (n.node === SMALLER) return;
     if (trace.flameStack.length === 0 && bar.depth === 0 && trace.flameRoots.length === 1) return;
+    const recording = state.trace;
     try {
-      const sub = await api(`/api/trace/flame?node=${n.node}&budget=3000`);
-      if (!sub.length) return;
+      const sub = await api(traceUrl(`/api/trace/flame?node=${n.node}&budget=3000`));
+      if (state.trace !== recording || !sub.length) return;
       trace.flameStack.push({ roots: trace.flameRoots, name: trace.flameRoots.length === 1 ? trace.flameRoots[0].name : null });
       trace.flameRoots = sub;
       drawFlame();
     } catch (err) {
-      $('flame-status').textContent = `Could not zoom: ${err.message}`;
+      if (state.trace === recording) $('flame-status').textContent = `Could not zoom: ${err.message}`;
     }
   }
 
@@ -1909,14 +2010,14 @@
       }
       return regions.items.length < regions.total || frames.items.length < frames.total;
     };
-    let markerError;
-    const [markersTruncated] = await Promise.all([markers().catch((err) => { markerError = err.message; }), ...threads.map(async (th) => {
+    let timelineError;
+    const [markersTruncated] = await Promise.all([markers().catch((err) => { timelineError = err.message; }), ...threads.map(async (th) => {
       if (th.end_ns < s || th.start_ns > e) {
         trace.lanes.set(th.index, { calls: [], maxDepth: trace.lanes.get(th.index)?.maxDepth ?? 0 });
         return;
       }
       try {
-        const r = await api(`/api/trace/timeline?thread=${th.index}&start=${s}&end=${e}&px=${px}`);
+        const r = await api(traceUrl(`/api/trace/timeline?thread=${th.index}&start=${s}&end=${e}&px=${px}`));
         if (gen !== trace.fetchGen) return;
         // lanes only grow, so zooming does not make the layout jump
         let maxDepth = trace.lanes.get(th.index)?.maxDepth ?? 0;
@@ -1925,11 +2026,11 @@
         truncated = truncated || r.truncated;
         minNs = Math.max(minNs, r.min_ns);
       } catch (err) {
-        if (gen === trace.fetchGen) $('timeline-status').textContent = err.message;
+        timelineError = err.message;
       }
     })]);
     if (gen !== trace.fetchGen) return;
-    $('timeline-status').textContent = markerError ||
+    $('timeline-status').textContent = timelineError ||
       `${fmtNs(start)} – ${fmtNs(end)}${threads.length ? ` · calls shorter than ${fmtNs(minNs)} hidden${truncated ? ', some left out' : ''}` : ''}${markersTruncated ? ' · zoom to see more markers' : ''} · scroll to zoom, drag to pan`;
     drawTimeline();
   }
@@ -2183,6 +2284,7 @@
       const meta = await api('/api/meta');
       state.root = meta.root || '';
       state.hasCoverage = meta.has_coverage;
+      if (!trace.active && meta.active_trace) showTrace(meta.active_trace);
       if (meta.scope) { state.scope = meta.scope; $('scope-select').value = meta.scope; }
       if (meta.diff_ref) $('diff-ref-input').value = meta.diff_ref;
       try { state.callView = globalThis.localStorage?.getItem('ebe-inspect:call-view') === 'outline' ? 'outline' : 'graph'; } catch { /* storage unavailable */ }
@@ -2193,8 +2295,7 @@
         switchTab('calls');
       }
       setCallView(state.callView);
-      if (meta.has_trace) loadTrace();
-      else renderTrace();
+      renderTrace();
       if (meta.diff_ref && state.graph) loadDiff(meta.diff_ref);
     } catch (err) {
       $('project-name').textContent = err.message;
@@ -2246,6 +2347,9 @@
   $('diff-show-cosmetic').addEventListener('change', renderDiff);
   $('flow-load-btn').addEventListener('click', () => loadFlow($('flow-symbol-input').dataset.id || $('flow-symbol-input').value.trim()));
   $('slice-clear-btn').addEventListener('click', () => { ticket('slice'); state.slice = null; $('slice-status').textContent = 'Slice cleared'; renderFlow(); });
+  $('trace-file').addEventListener('change', updateTracePicker);
+  $('trace-load').addEventListener('click', requestTrace);
+  $('trace-refresh').addEventListener('click', refreshTraces);
   wireTraceCanvases();
 
   document.querySelectorAll('.seg-btn').forEach((btn) => {

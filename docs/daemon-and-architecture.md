@@ -230,11 +230,16 @@ error. You can also load coverage from an Ebe project that has tests.
 ```sh
 ebe run --trace
 ebe inspect trace .ebe/traces/inventory.ebetrace
-ebe inspect --serve --trace .ebe/traces/inventory.ebetrace
+ebe inspect --serve --open
 # In an Ebe project with tests:
 ebe test --coverage
 ebe inspect --serve --coverage .ebe/coverage/lcov.info
 ```
+
+In **Trace & Coverage**, select a recording from `.ebe/traces/` and click **Load**. The
+picker includes subdirectories. Click **Refresh** to find recordings created while the
+inspector is open, or pass `--trace .ebe/traces/inventory.ebetrace` to preload a recording
+at startup.
 
 The coverage input can also be `.ebe/coverage/counted`. Use a recording from the source
 revision you are reviewing. Trace files can be opened outside an Ebe workspace. Keep each
@@ -269,7 +274,7 @@ ebe run --trace --trace-paused                   # record only between trace_res
 be written, its threads wait for the writer instead of losing events. So a traced program
 runs slower than usual; each call costs a few tens of nanoseconds more.
 
-`ebe inspect --serve --trace` loads the file in the background and shows the progress. The
+The inspector loads the selected recording in the background and shows its progress. The
 **Trace & Coverage** tab shows:
 
 - a timeline with one lane per thread. Scroll to zoom, drag to pan, and double-click a call

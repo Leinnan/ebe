@@ -49,9 +49,12 @@ guide, a tick calls systems in order with the parts of the game struct they need
 
 ## Crates become packages
 
-Every directory under `src/` is a package, so a crate with modules becomes a directory of
-packages: `vehicle_physics/src/handling/drift.rs` becomes `src/physics/handling/drift.ebe`, in
-the package `physics::handling`. Three things differ from Rust modules:
+Each unmarked directory under `src/` forms a package, so
+`vehicle_physics/src/handling/drift.rs` can become `src/physics/handling/drift.ebe` in
+`physics::handling`. If its modules need to call one another in both directions, give
+`src/physics/` the package and put a `mod.ebe` in each nested directory that should join
+it. For example, `src/physics/handling/mod.ebe` makes `drift.ebe` part of `physics`.
+Three things differ from Rust modules.
 
 - **All files of a package share one namespace.** Two files cannot both have a private
   `fn clamp_speed`, and a function's name clashes with a type or a local of the same name in

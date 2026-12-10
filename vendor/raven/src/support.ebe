@@ -1,0 +1,110 @@
+//! What the safe API of the package shares: the text and boolean conversions of Raven's C
+//! functions, and the callbacks, which C calls back into a closure kept on the heap.
+
+use core::{alloc, keep_reachable};
+
+extern "C" {
+    fn strlen(s: *u8) -> usize;
+}
+
+/// A NUL-terminated copy of `text`, which is what C expects. Raven copies the text it keeps,
+/// so the copy only has to live until the call returns.
+fn c_string(text: str) -> String {
+    let mut out = String::from(text);
+    out.push_byte(0);
+    out
+}
+
+/// A copy of the NUL-terminated text at `text`, which stays C's.
+fn copy_text(text: *u8) -> String {
+    unchecked {
+        if text.is_null() {
+            return String::new();
+        }
+        String::from_utf8_lossy(slice_from_raw(text, strlen(text)))
+    }
+}
+
+fn c_bool(value: bool) -> i32 {
+    if value { 1 } else { 0 }
+}
+
+// Raven calls a C function and hands it back the `void *user_data` given when the callback
+// was set. That data is a closure moved to the heap, and the function one of the trampolines
+// below, which calls the closure where it is.
+//
+// Raven never says when it is done with a callback, so a closure set on a widget or a window
+// lives for the rest of the program. Only Raven's memory refers to it, where the check for
+// leaks cannot look, so the closure is marked reachable.
+
+/// Move a closure to the heap, where Raven can keep a pointer to it.
+fn box_closure<F>(f: F) -> *u8 {
+    unchecked {
+        let boxed = alloc::<F>(1);
+        boxed.write(f);
+        keep_reachable(boxed as *u8);
+        boxed as *u8
+    }
+}
+
+/// `void (*)(Rid sender, void *data)` for a `||`.
+fn call_event(_sender: u32, data: *u8) {
+    unchecked {
+        (*(data as *||))();
+    }
+}
+
+/// `int (*)(Rid window, void *data)` for a `|| -> bool`.
+fn call_closing(_window: u32, data: *u8) -> i32 {
+    c_bool(unchecked { (*(data as *|| -> bool))() })
+}
+
+/// `void (*)(Rid sender, int checked, void *data)` for a `|bool|`.
+fn call_checked(_sender: u32, checked: i32, data: *u8) {
+    unchecked {
+        (*(data as *|bool|))(checked != 0);
+    }
+}
+
+/// `void (*)(Rid sender, float value, void *data)` for a `|f32|`.
+fn call_slider(_sender: u32, value: f32, data: *u8) {
+    unchecked {
+        (*(data as *|f32|))(value);
+    }
+}
+
+/// `void (*)(Rid sender, double value, void *data)` for a `|f64|`.
+fn call_spin(_sender: u32, value: f64, data: *u8) {
+    unchecked {
+        (*(data as *|f64|))(value);
+    }
+}
+
+/// `void (*)(Rid sender, int index, void *data)` for a `|i32|`.
+fn call_index(_sender: u32, index: i32, data: *u8) {
+    unchecked {
+        (*(data as *|i32|))(index);
+    }
+}
+
+/// `void (*)(Rid sender, const char *text, void *data)` for a `|String|`.
+fn call_text(_sender: u32, text: *u8, data: *u8) {
+    let text = copy_text(text);
+    unchecked {
+        (*(data as *|String|))(text);
+    }
+}
+
+/// `void (*)(Rid window, int width, int height, void *data)` for a `|i32, i32|`.
+fn call_resize(_window: u32, width: i32, height: i32, data: *u8) {
+    unchecked {
+        (*(data as *|i32, i32|))(width, height);
+    }
+}
+
+/// `void (*)(Rid sender, const char *action, void *data)` for a `|Widget|`.
+fn call_action(sender: u32, _action: *u8, data: *u8) {
+    unchecked {
+        (*(data as *|Widget|))(Widget { raw: sender });
+    }
+}

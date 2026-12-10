@@ -237,9 +237,13 @@ impl InspectServer {
     }
 
     fn get(&self, path: &str) -> (u16, String) {
+        self.request("GET", path, "")
+    }
+
+    fn request(&self, method: &str, path: &str, headers: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(&self.address).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", self.address).unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {}\r\n{headers}Connection: close\r\n\r\n", self.address).unwrap();
         let mut buf = String::new();
         stream.read_to_string(&mut buf).unwrap();
         let (head, body) = buf.split_once("\r\n\r\n").unwrap_or((&buf, ""));
@@ -253,6 +257,96 @@ impl Drop for InspectServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn inspect_serve_discovers_and_switches_recordings() {
+    use ebe_engine::trace::format::{Event, SegmentHeader, Writer};
+
+    let project = Project::new("trace-picker");
+    let server = InspectServer::start(&project);
+    let catalog = || {
+        let (status, body) = server.get("/api/traces");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    assert_eq!(catalog(), json!({ "files": [], "active": null }));
+    assert_eq!(server.get("/api/trace").0, 404);
+
+    let record = |name, duration| {
+        let path = project.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut writer = Writer::new(std::fs::File::create(path).unwrap());
+        writer.segment(&SegmentHeader::default()).unwrap();
+        writer.events(1, &[(0, Event::Enter(1)), (duration, Event::Exit)]).unwrap();
+    };
+    record(".ebe/traces/first.ebetrace", 30);
+    record(".ebe/traces/archive/second & third.ebetrace", 60);
+    project.write(".ebe/traces/first.map.json", r#"{"functions":[]}"#);
+    project.write(".ebe/traces/broken.ebetrace", "invalid trace");
+    record(".ebe/other/outside.ebetrace", 90);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("../other/outside.ebetrace", project.root.join(".ebe/traces/link.ebetrace")).unwrap();
+        symlink("../other", project.root.join(".ebe/traces/linked-dir")).unwrap();
+    }
+    let files = catalog();
+    assert_eq!(files["files"], json!(["archive/second & third.ebetrace", "broken.ebetrace", "first.ebetrace"]));
+    assert_eq!(files["active"], Value::Null);
+
+    let post = |file: &str, headers| server.request("POST", &format!("/api/trace/load?file={file}"), headers);
+    let load = |file| post(file, "X-Ebe-Inspect: 1\r\n");
+    assert_eq!(post("first.ebetrace", "").0, 403);
+    assert_eq!(load("%2E%2E%2Fother%2Foutside.ebetrace").0, 404);
+    assert_eq!(load("link.ebetrace").0, 404);
+    assert_eq!(load("linked-dir%2Foutside.ebetrace").0, 404);
+
+    let select = |name| {
+        let (status, body) = load(name);
+        assert_eq!(status, 202, "{body}");
+        let active: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(catalog()["active"], active);
+        active["generation"].as_u64().unwrap()
+    };
+    let ready = |generation| {
+        let endpoint = format!("/api/trace?generation={generation}");
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let result = server.get(&endpoint);
+            if result.0 != 202 {
+                return result;
+            }
+            assert!(std::time::Instant::now() < until, "recording stayed in loading state");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let first = select("first.ebetrace");
+    let (status, body) = ready(first);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["total_ns"], 30);
+    let broken = select("broken.ebetrace");
+    assert_eq!(ready(broken).0, 500);
+
+    #[cfg(unix)]
+    {
+        let outside_map = ".ebe/other/outside.map.json";
+        project.write(outside_map, "{}");
+        let map_link = project.root.join(".ebe/traces/archive/second & third.map.json");
+        std::os::unix::fs::symlink(project.root.join(outside_map), &map_link).unwrap();
+        let (status, body) = ready(select("archive%2Fsecond%20%26%20third.ebetrace"));
+        assert_eq!(status, 500);
+        assert!(body.contains("regular files"), "{body}");
+        std::fs::remove_file(map_link).unwrap();
+    }
+
+    let second = select("archive%2Fsecond%20%26%20third.ebetrace");
+    let (status, body) = ready(second);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["total_ns"], 60);
+    assert_eq!(server.get(&format!("/api/trace/flame?generation={first}")).0, 409);
+    assert_eq!(server.get("/api/trace/flame").0, 200);
 }
 
 #[test]

@@ -369,8 +369,10 @@ impl FixCx<'_, '_> {
     /// directory under `src` (the root package is ``), the others by their logical directory
     /// (`core/sync`, `geo`).
     fn package_of(&mut self, path: &Path) -> String {
-        let dir = self.logical(path).and_then(|l| l.rsplit_once('/').map(|(dir, _)| dir.to_string())).unwrap_or_default();
-        if dir == "src" { String::new() } else { dir.strip_prefix("src/").map(str::to_string).unwrap_or(dir) }
+        match self.logical(path) {
+            Some(logical) => self.0.package_of(&logical),
+            None => String::new(),
+        }
     }
 }
 

@@ -403,11 +403,22 @@ fn comment_examples(rel: &str, run: &[(usize, usize, &str)], out: &mut Vec<Examp
     }
 }
 
-/// The name of an example's test: `doc_geo_line_12`.
+/// The test name encodes the source path and fence line, so equal basenames can share a package.
 pub fn test_function(example: &Example) -> String {
-    let stem = std::path::Path::new(&example.rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let clean: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    format!("doc_{clean}_line_{}", example.line)
+    use std::fmt::Write as _;
+
+    let path = example.rel.strip_prefix("src/").or_else(|| example.rel.strip_prefix("core/")).unwrap_or(&example.rel);
+    let path = path.strip_suffix(".ebe").unwrap_or(path);
+    let mut name = String::from("doc_");
+    for byte in path.bytes() {
+        match byte {
+            b'/' => name.push_str("__"),
+            byte if byte.is_ascii_alphanumeric() => name.push(char::from(byte)),
+            byte => write!(name, "_{byte:02x}").expect("writing to a string"),
+        }
+    }
+    write!(name, "_line_{}", example.line).expect("writing to a string");
+    name
 }
 
 

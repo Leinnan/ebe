@@ -587,6 +587,8 @@ type MemValue = Arc<dyn Any + Send + Sync>;
 pub(crate) struct State {
     /// Source files by logical path (`src/...`, `core/...` or `<dependency>/...`).
     pub files: BTreeMap<String, FileEntry>,
+    /// The directories that are groups of their package (`GROUP_FILE`), from the last scan.
+    pub(crate) groups: Groups,
     scan_errors: BTreeMap<PathBuf, String>,
     /// A scan filled `files` from the disk and the cache's file table.
     pub(crate) files_scanned: bool,
@@ -671,7 +673,7 @@ impl State {
 
     /// Drop what is remembered about files and packages that no longer exist.
     pub(crate) fn forget_files(&mut self, present: &std::collections::BTreeSet<String>) {
-        let packages: std::collections::BTreeSet<String> = present.iter().map(|p| package_of(p)).collect();
+        let packages: std::collections::BTreeSet<String> = present.iter().map(|p| self.groups.package_of(p)).collect();
         self.mem[Stage::Objects.index()]
             .retain(|key, _| present.contains(key.split_once('\0').map_or(key.as_str(), |(path, _)| path)));
         for stage in [Stage::Syntax, Stage::Items, Stage::Checked] {
@@ -975,6 +977,7 @@ impl Engine {
             scope,
             state: Mutex::new(State {
                 files: BTreeMap::new(),
+                groups: Groups::default(),
                 scan_errors: BTreeMap::new(),
                 files_scanned: false,
                 core_scanned: false,
@@ -1273,6 +1276,68 @@ pub fn package_of(logical: &str) -> String {
     dir.strip_prefix("src/").unwrap_or(dir).to_string()
 }
 
+/// A source file that makes an eligible directory part of its enclosing package.
+pub const GROUP_FILE: &str = "mod.ebe";
+
+/// The group directories of a workspace, as logical paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Groups {
+    dirs: BTreeSet<String>,
+}
+
+impl Groups {
+    /// Collect the markers below package roots.
+    pub fn of<'a>(paths: impl IntoIterator<Item = &'a str>) -> Groups {
+        let dirs = paths
+            .into_iter()
+            .filter_map(|path| path.rsplit_once('/'))
+            .filter(|(dir, name)| *name == GROUP_FILE && can_group(dir))
+            .map(|(dir, _)| dir.to_string())
+            .collect();
+        Groups { dirs }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dirs.is_empty()
+    }
+
+    pub fn dirs(&self) -> impl Iterator<Item = &str> {
+        self.dirs.iter().map(String::as_str)
+    }
+
+    /// The package of a file, following consecutive marked directories up to their owner.
+    pub fn package_of(&self, logical: &str) -> String {
+        if let Some((dir, _)) = logical.rsplit_once('/')
+            && let Some(owner) = self.owner_directory(dir)
+        {
+            return owner.strip_prefix("src/").unwrap_or(owner).to_string();
+        }
+        package_of(logical)
+    }
+
+    /// The enclosing package directory, if `dir` is a group.
+    pub(crate) fn owner_directory<'a>(&self, dir: &'a str) -> Option<&'a str> {
+        if !self.dirs.contains(dir) {
+            return None;
+        }
+        let mut owner = dir;
+        while self.dirs.contains(owner) {
+            owner = owner.rsplit_once('/')?.0;
+        }
+        Some(owner)
+    }
+}
+
+/// Project and dependency sources keep their first-level packages in either view.
+/// The standard library has a named, importable root. Each example has its own root.
+fn can_group(dir: &str) -> bool {
+    match dir.split_once('/') {
+        Some(("core", _)) => true,
+        Some((_, rest)) => rest.contains('/'),
+        None => false,
+    }
+}
+
 fn always_active_package(pkg: &str) -> bool {
     !ebe_sema::scope::is_core_package(pkg)
         || matches!(pkg, ebe_sema::scope::CORE | ebe_sema::scope::REFLECT)
@@ -1353,6 +1418,12 @@ impl Session<'_> {
 
     pub fn paths(&self) -> Vec<String> {
         self.st.files.keys().cloned().collect()
+    }
+
+    /// The package a logical path belongs to, with the workspace's groups applied: a file
+    /// under a directory with a `mod.ebe` belongs to the package above it.
+    pub fn package_of(&self, logical: &str) -> String {
+        self.st.groups.package_of(logical)
     }
 
     pub fn logical(&self, abs: &Path) -> Option<String> {
@@ -1634,7 +1705,7 @@ impl Session<'_> {
                 .files
                 .keys()
                 .filter(|path| {
-                    let pkg = package_of(path);
+                    let pkg = self.st.groups.package_of(path);
                     always_active_package(&pkg) || self.st.required_core.contains(&pkg)
                 })
                 .cloned()
@@ -1997,7 +2068,7 @@ impl Session<'_> {
         }
         let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in self.paths() {
-            members.entry(package_of(&path)).or_default().push(path);
+            members.entry(self.st.groups.package_of(&path)).or_default().push(path);
         }
         let names: BTreeSet<String> = members.keys().cloned().collect();
         // Which import roots each package may name: its own, `core`, and what the manifest
@@ -2473,7 +2544,7 @@ impl Session<'_> {
     /// while the file and its semantic dependencies match.
     pub fn ide_info(&mut self, logical: &str) -> Option<Arc<IdeInfo>> {
         if logical.starts_with("core/") {
-            self.require_core(&package_of(logical));
+            self.require_core(&self.st.groups.package_of(logical));
         }
         let packages = self.packages();
         let (id, _, base) = self.checked_inputs(logical)?;
@@ -2508,7 +2579,7 @@ impl Session<'_> {
     /// All diagnostics of one file: syntax, declarations and bodies.
     pub fn file_diagnostics(&mut self, logical: &str) -> Vec<FileDiagnostic> {
         if logical.starts_with("core/") {
-            self.require_core(&package_of(logical));
+            self.require_core(&self.package_of(logical));
         }
         let mut out: Vec<FileDiagnostic> = Vec::new();
         if let Some(parsed) = self.parse(logical) {

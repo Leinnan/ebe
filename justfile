@@ -98,7 +98,7 @@ test-llvm *args: llvm
 # Run the tests that build the vendored C libraries from source
 [group('test')]
 test-vendor *args:
-    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test gamekit --test box3d --test iroh --test tracy --test wgpu --test ebegine -- --ignored {{args}}
+    cargo test --no-fail-fast -p ebe-engine --test raylib --test imgui --test sdl3 --test libui --test raven --test gamekit --test box3d --test iroh --test tracy --test wgpu --test ebegine -- --ignored {{args}}
 
 # Arguments go to the test harness.
 # Run the browser-target tests (needs EMSDK)

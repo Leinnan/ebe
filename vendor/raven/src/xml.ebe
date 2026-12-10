@@ -1,0 +1,277 @@
+//! Documents: a window and its widgets written as XML, and the actions their attributes name.
+//!
+//! ```xml
+//! <Window Title="Notes" Width="640" Height="480">
+//!     <VBox Spacing="8" Slot.Padding="12">
+//!         <Label Text="A note" TextSize="20"/>
+//!         <TextInput Name="note" OnChanged="note.changed"/>
+//!         <Button Text="Save" OnClicked="note.save"/>
+//!     </VBox>
+//! </Window>
+//! ```
+//!
+//! [Window::from_xml] and [Window::from_xml_file] build the window; [Widget::find] gets a
+//! widget by the `Name` the document gives it. `OnClicked`, `OnChanged` and the like name
+//! actions, and [on_action] says what runs: a function of the widget that sent it.
+//!
+//! A document can also be built from code ([XmlDocument::create]) and turned into widgets
+//! or a window, which is how a program adds a piece of interface it did not write as text.
+
+use raven::sys;
+
+/// Call `f` when the action called `name` is fired, by a widget or by [fire]. The last one
+/// bound to a name stays for the rest of the program.
+pub fn on_action(name: str, f: |Widget|) {
+    let name = c_string(name);
+    unchecked {
+        sys::Raction_bind(name.as_str().ptr(), call_action, box_closure(f));
+    }
+}
+
+/// Remove what [on_action] bound to `name`.
+pub fn remove_action(name: str) {
+    let name = c_string(name);
+    unchecked {
+        sys::Raction_unbind(name.as_str().ptr());
+    }
+}
+
+/// Fire the action called `name`, as a widget does. `sender` is the widget the action is
+/// about, [Widget::invalid] when there is none.
+pub fn fire(name: str, sender: Widget) {
+    let name = c_string(name);
+    unchecked {
+        sys::Raction_fire(name.as_str().ptr(), sender.raw());
+    }
+}
+
+/// Tell Raven where the files a document names, such as its `Include`s and images, are
+/// looked for. Without it, they are looked for beside the document.
+pub fn set_base_path(path: str) {
+    let path = c_string(path);
+    unchecked {
+        sys::Rxml_set_base_path(path.as_str().ptr());
+    }
+}
+
+/// Watch the files of the documents and load them again when they change, for the time a
+/// program is being made.
+pub fn set_live_reload(enabled: bool) {
+    unchecked {
+        sys::Rxml_set_live_reload(if enabled { 1 } else { 0 });
+    }
+}
+
+/// Load the documents again if a file they came from changed. True when one did.
+pub fn check_files() -> bool {
+    unchecked { sys::Rxml_check_files() != 0 }
+}
+
+/// Declare the tags and components of a document, so that other documents can use them.
+/// `document` is the text; true when it was read.
+pub fn register_widgets(document: str) -> bool {
+    unchecked { sys::Rxml_register_widgets(document.ptr(), document.len()) != 0 }
+}
+
+/// Declare the tags and components of an XML file.
+pub fn register_widgets_file(path: str) -> bool {
+    let path = c_string(path);
+    unchecked { sys::Rxml_register_widgets_from_file(path.as_str().ptr()) != 0 }
+}
+
+/// A document of XML: a tree of elements that can become widgets, a window, or text again.
+#[copy]
+pub struct XmlDocument {
+    raw: u32,
+}
+
+impl XmlDocument {
+    /// A document whose root is a new element called `root_tag`.
+    pub fn create(root_tag: str) -> XmlDocument {
+        let root_tag = c_string(root_tag);
+        XmlDocument { raw: unchecked { sys::Rxml_document_create(root_tag.as_str().ptr()) } }
+    }
+
+    /// A document read from `text`, or [XmlDocument::invalid] when it is not XML.
+    pub fn parse(text: str) -> XmlDocument {
+        XmlDocument { raw: unchecked { sys::Rxml_document_parse(text.ptr(), text.len(), null::<sys::RXmlError>()) } }
+    }
+
+    /// A document read from a file, or [XmlDocument::invalid] when it is not there or not
+    /// XML.
+    pub fn load(path: str) -> XmlDocument {
+        let path = c_string(path);
+        XmlDocument { raw: unchecked { sys::Rxml_document_load(path.as_str().ptr()) } }
+    }
+
+    /// The document of an id Raven gave.
+    pub fn from_raw(raw: u32) -> XmlDocument {
+        XmlDocument { raw }
+    }
+
+    /// The id Raven uses for the document.
+    pub fn raw(self) -> u32 {
+        self.raw
+    }
+
+    /// A document that stands for none: what a failed [XmlDocument::parse] gives.
+    pub fn invalid() -> XmlDocument {
+        XmlDocument { raw: INVALID_ID }
+    }
+
+    /// Whether the document was read.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::Rxml_document_is_valid(self.raw) != 0 }
+    }
+
+    /// The root element.
+    pub fn root(self) -> XmlNode {
+        XmlNode::from_raw(unchecked { sys::Rxml_document_get_root(self.raw) })
+    }
+
+    /// The document as XML text.
+    pub fn to_string(self) -> String {
+        copy_text(unchecked { sys::Rxml_document_to_string(self.raw) })
+    }
+
+    /// Write the document to a file.
+    pub fn save(self, path: str) -> bool {
+        let path = c_string(path);
+        unchecked { sys::Rxml_document_save(self.raw, path.as_str().ptr()) != 0 }
+    }
+
+    /// Build the widgets of the document and give back the root widget, or
+    /// [Widget::invalid].
+    pub fn create_widget(self) -> Widget {
+        Widget::from_raw(unchecked { sys::Rxml_document_create_widget(self.raw) })
+    }
+
+    /// Build the window of the document.
+    pub fn create_window(self) -> Window {
+        Window::from_raw(unchecked { sys::Rxml_document_create_window(self.raw) })
+    }
+
+    /// Destroy the document and its tree.
+    pub fn destroy(self) {
+        unchecked {
+            sys::Rxml_document_destroy(self.raw);
+        }
+    }
+}
+
+/// An element of a document: a tag, its attributes, its text and its children.
+#[copy]
+pub struct XmlNode {
+    raw: u32,
+}
+
+impl XmlNode {
+    /// The element of an id Raven gave.
+    pub fn from_raw(raw: u32) -> XmlNode {
+        XmlNode { raw }
+    }
+
+    /// The id Raven uses for the element.
+    pub fn raw(self) -> u32 {
+        self.raw
+    }
+
+    /// Whether the element stands for something.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::Rxml_node_is_valid(self.raw) != 0 }
+    }
+
+    /// The tag of the element.
+    pub fn tag(self) -> String {
+        copy_text(unchecked { sys::Rxml_node_get_tag(self.raw) })
+    }
+
+    /// Rename the element.
+    pub fn set_tag(self, tag: str) {
+        let tag = c_string(tag);
+        unchecked {
+            sys::Rxml_node_set_tag(self.raw, tag.as_str().ptr());
+        }
+    }
+
+    /// The text of the element.
+    pub fn text(self) -> String {
+        copy_text(unchecked { sys::Rxml_node_get_text(self.raw) })
+    }
+
+    /// Set the text of the element.
+    pub fn set_text(self, text: str) {
+        let text = c_string(text);
+        unchecked {
+            sys::Rxml_node_set_text(self.raw, text.as_str().ptr());
+        }
+    }
+
+    /// The element this one is in.
+    pub fn parent(self) -> XmlNode {
+        XmlNode::from_raw(unchecked { sys::Rxml_node_get_parent(self.raw) })
+    }
+
+    /// How many elements are in this one.
+    pub fn child_count(self) -> i32 {
+        unchecked { sys::Rxml_node_get_child_count(self.raw) }
+    }
+
+    /// The child at `index`.
+    pub fn child(self, index: i32) -> XmlNode {
+        XmlNode::from_raw(unchecked { sys::Rxml_node_get_child(self.raw, index) })
+    }
+
+    /// Where this element is among the children of its parent.
+    pub fn index(self) -> i32 {
+        unchecked { sys::Rxml_node_get_index(self.raw) }
+    }
+
+    /// Add a new element called `tag` at `index` (-1 for the end).
+    pub fn add_child(self, tag: str, index: i32) -> XmlNode {
+        let tag = c_string(tag);
+        XmlNode::from_raw(unchecked { sys::Rxml_node_add_child(self.raw, tag.as_str().ptr(), index) })
+    }
+
+    /// Remove the element from its parent.
+    pub fn remove(self) {
+        unchecked {
+            sys::Rxml_node_remove(self.raw);
+        }
+    }
+
+    /// The value of the attribute called `name`, `""` when the element has none.
+    pub fn attribute(self, name: str) -> String {
+        let name = c_string(name);
+        copy_text(unchecked { sys::Rxml_node_get_attribute(self.raw, name.as_str().ptr()) })
+    }
+
+    /// Set the attribute called `name`.
+    pub fn set_attribute(self, name: str, value: str) {
+        let name = c_string(name);
+        let value = c_string(value);
+        unchecked {
+            sys::Rxml_node_set_attribute(self.raw, name.as_str().ptr(), value.as_str().ptr());
+        }
+    }
+
+    /// How many attributes the element has.
+    pub fn attribute_count(self) -> i32 {
+        unchecked { sys::Rxml_node_get_attribute_count(self.raw) }
+    }
+
+    /// The name of the attribute at `index`.
+    pub fn attribute_name(self, index: i32) -> String {
+        copy_text(unchecked { sys::Rxml_node_get_attribute_name(self.raw, index) })
+    }
+
+    /// The value of the attribute at `index`.
+    pub fn attribute_value(self, index: i32) -> String {
+        copy_text(unchecked { sys::Rxml_node_get_attribute_value(self.raw, index) })
+    }
+
+    /// The element as XML text.
+    pub fn to_string(self) -> String {
+        copy_text(unchecked { sys::Rxml_node_to_string(self.raw) })
+    }
+}

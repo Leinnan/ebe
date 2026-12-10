@@ -1,0 +1,306 @@
+//! Windows: the top-level widgets that hold a content widget, usually a panel, and the
+//! desktops that show them.
+
+use raven::sys;
+
+/// What the system keeps clear at the edges of a window: the notch, the home indicator, the
+/// on-screen keyboard.
+#[copy]
+pub struct Insets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+/// A window. It holds one content widget, usually a panel, and starts hidden until
+/// [Window::show].
+#[copy]
+pub struct Window {
+    raw: u32,
+}
+
+impl Window {
+    /// A window of `width` by `height` logical units, with the system's own frame.
+    pub fn new(title: str, width: i32, height: i32) -> Window {
+        Window::with_flags(title, width, height, WINDOW_DEFAULT)
+    }
+
+    /// A window with `flags`: [WINDOW_NO_RESIZE], [WINDOW_BORDERLESS], [WINDOW_HIDDEN],
+    /// [WINDOW_MAXIMIZED], [WINDOW_CUSTOM_HEADER], [WINDOW_TRANSPARENT] or
+    /// [WINDOW_SPLASH_SCREEN], combined with `|`.
+    pub fn with_flags(title: str, width: i32, height: i32, flags: i32) -> Window {
+        let title = c_string(title);
+        Window { raw: unchecked { sys::Rwindow_create(title.as_str().ptr(), width, height, flags as u32) } }
+    }
+
+    /// The window of an id Raven gave.
+    pub fn from_raw(raw: u32) -> Window {
+        Window { raw }
+    }
+
+    /// The id Raven uses for this window.
+    pub fn raw(self) -> u32 {
+        self.raw
+    }
+
+    /// Whether Raven still knows the window.
+    pub fn is_valid(self) -> bool {
+        unchecked { sys::Rwindow_is_valid(self.raw) != 0 }
+    }
+
+    /// A window built from a document (see the package's XML support), or the error the
+    /// parser gave.
+    pub fn from_xml(xml: str) -> Result<Window, String> {
+        let raw = unchecked { sys::Rwindow_create_from_xml(xml.ptr(), xml.len()) };
+        if raw == INVALID_ID {
+            return Err(last_error());
+        }
+        Ok(Window { raw })
+    }
+
+    /// A window built from an XML file, which also sets where the files the document names
+    /// are looked for.
+    pub fn from_xml_file(path: str) -> Result<Window, String> {
+        let path = c_string(path);
+        let raw = unchecked { sys::Rwindow_create_from_xml_file(path.as_str().ptr()) };
+        if raw == INVALID_ID {
+            return Err(last_error());
+        }
+        Ok(Window { raw })
+    }
+
+    /// Put `content` in the window, which then owns it. A window holds one widget.
+    pub fn set_content(self, content: Widget) {
+        unchecked {
+            sys::Rwindow_set_content(self.raw, content.raw());
+        }
+    }
+
+    /// What the window shows.
+    pub fn content(self) -> Widget {
+        Widget::from_raw(unchecked { sys::Rwindow_get_content(self.raw) })
+    }
+
+    /// The text in the title bar.
+    pub fn set_title(self, title: str) {
+        let title = c_string(title);
+        unchecked {
+            sys::Rwindow_set_title(self.raw, title.as_str().ptr());
+        }
+    }
+
+    /// The text in the title bar.
+    pub fn title(self) -> String {
+        copy_text(unchecked { sys::Rwindow_get_title(self.raw) })
+    }
+
+    /// The size of the window's content, in logical units.
+    pub fn size(self) -> (i32, i32) {
+        let mut width: i32 = 0;
+        let mut height: i32 = 0;
+        unchecked {
+            sys::Rwindow_get_size(self.raw, &mut width as *i32, &mut height as *i32);
+        }
+        (width, height)
+    }
+
+    /// Resize the window so that its content is `width` by `height`.
+    pub fn set_size(self, width: i32, height: i32) {
+        unchecked {
+            sys::Rwindow_set_size(self.raw, width, height);
+        }
+    }
+
+    /// The smallest the user can make the window.
+    pub fn set_min_size(self, width: i32, height: i32) {
+        unchecked {
+            sys::Rwindow_set_min_size(self.raw, width, height);
+        }
+    }
+
+    /// Where the window is on the desktop.
+    pub fn position(self) -> (i32, i32) {
+        let mut x: i32 = 0;
+        let mut y: i32 = 0;
+        unchecked {
+            sys::Rwindow_get_position(self.raw, &mut x as *i32, &mut y as *i32);
+        }
+        (x, y)
+    }
+
+    /// Move the window to `(x, y)` on the desktop.
+    pub fn set_position(self, x: i32, y: i32) {
+        unchecked {
+            sys::Rwindow_set_position(self.raw, x, y);
+        }
+    }
+
+    /// The size of what is drawn, in physical pixels.
+    pub fn framebuffer_size(self) -> (i32, i32) {
+        let mut width: i32 = 0;
+        let mut height: i32 = 0;
+        unchecked {
+            sys::Rwindow_get_framebuffer_size(self.raw, &mut width as *i32, &mut height as *i32);
+        }
+        (width, height)
+    }
+
+    /// How many physical pixels a logical unit is on the screen the window is on.
+    pub fn scale(self) -> f32 {
+        unchecked { sys::Rwindow_get_scale(self.raw) }
+    }
+
+    /// What the system keeps clear at the edges of the content.
+    pub fn safe_area(self) -> Insets {
+        let mut insets = sys::RInsets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 };
+        unchecked {
+            sys::Rwindow_get_safe_area(self.raw, &mut insets as *sys::RInsets);
+        }
+        Insets { top: insets.top, right: insets.right, bottom: insets.bottom, left: insets.left }
+    }
+
+    /// What the on-screen keyboard covers.
+    pub fn keyboard_area(self) -> Insets {
+        let mut insets = sys::RInsets { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 };
+        unchecked {
+            sys::Rwindow_get_keyboard_area(self.raw, &mut insets as *sys::RInsets);
+        }
+        Insets { top: insets.top, right: insets.right, bottom: insets.bottom, left: insets.left }
+    }
+
+    /// Show the window. A new window starts hidden.
+    pub fn show(self) {
+        unchecked {
+            sys::Rwindow_show(self.raw);
+        }
+    }
+
+    /// Hide the window without destroying it.
+    pub fn hide(self) {
+        unchecked {
+            sys::Rwindow_hide(self.raw);
+        }
+    }
+
+    /// Bring the window in front of the others.
+    pub fn focus(self) {
+        unchecked {
+            sys::Rwindow_focus(self.raw);
+        }
+    }
+
+    /// Maximize the window.
+    pub fn maximize(self) {
+        unchecked {
+            sys::Rwindow_maximize(self.raw);
+        }
+    }
+
+    /// Minimize the window.
+    pub fn minimize(self) {
+        unchecked {
+            sys::Rwindow_minimize(self.raw);
+        }
+    }
+
+    /// Return the window to its size and place.
+    pub fn restore(self) {
+        unchecked {
+            sys::Rwindow_restore(self.raw);
+        }
+    }
+
+    /// Whether the window is maximized.
+    pub fn is_maximized(self) -> bool {
+        unchecked { sys::Rwindow_is_maximized(self.raw) != 0 }
+    }
+
+    /// Whether the window is minimized.
+    pub fn is_minimized(self) -> bool {
+        unchecked { sys::Rwindow_is_minimized(self.raw) != 0 }
+    }
+
+    /// Whether the window is the one the user works in.
+    pub fn is_active(self) -> bool {
+        unchecked { sys::Rwindow_is_active(self.raw) != 0 }
+    }
+
+    /// Put the window in the middle of the screen.
+    pub fn center(self) {
+        unchecked {
+            sys::Rwindow_center(self.raw);
+        }
+    }
+
+    /// Ask the window to close, as the close button does: [Window::on_close] decides whether
+    /// it does.
+    pub fn close(self) {
+        unchecked {
+            sys::Rwindow_close(self.raw);
+        }
+    }
+
+    /// Destroy the window and everything in it.
+    pub fn destroy(self) {
+        unchecked {
+            sys::Rwindow_destroy(self.raw);
+        }
+    }
+
+    /// Mark what the window shows as out of date, for a frame that can change it.
+    pub fn request_redraw(self) {
+        unchecked {
+            sys::Rwindow_request_redraw(self.raw);
+        }
+    }
+
+    /// Draw a frame every frame, even when nothing changed: for a game or a live view.
+    pub fn set_continuous_redraw(self, enabled: bool) {
+        unchecked {
+            sys::Rwindow_set_continuous_redraw(self.raw, c_bool(enabled));
+        }
+    }
+
+    /// The color Raven clears the window to.
+    pub fn set_clear_color(self, r: f32, g: f32, b: f32, a: f32) {
+        unchecked {
+            sys::Rwindow_set_clear_color(self.raw, r, g, b, a);
+        }
+    }
+
+    /// The name of the theme of the window, `""` for the system's.
+    pub fn set_theme(self, name: str) {
+        let name = c_string(name);
+        unchecked {
+            sys::Rwindow_set_theme(self.raw, name.as_str().ptr());
+        }
+    }
+
+    /// The name of the theme of the window, `""` for the system's.
+    pub fn theme(self) -> String {
+        copy_text(unchecked { sys::Rwindow_get_theme(self.raw) })
+    }
+
+    /// Call `f` when the user asks to close the window. Returning true lets it close;
+    /// returning false keeps it open. Raven stops when its last window closes, so call
+    /// [quit] for a program that keeps another window open.
+    pub fn on_close(self, f: || -> bool) {
+        unchecked {
+            sys::Rwindow_set_close_callback(self.raw, call_closing, box_closure(f));
+        }
+    }
+
+    /// Call `f` with the new size after the user resized the window.
+    pub fn on_resize(self, f: |i32, i32|) {
+        unchecked {
+            sys::Rwindow_set_resize_callback(self.raw, call_resize, box_closure(f));
+        }
+    }
+
+    /// The widget called `name` in the window, or [Widget::invalid].
+    pub fn find(self, name: str) -> Widget {
+        let name = c_string(name);
+        Widget::from_raw(unchecked { sys::Rwidget_find(self.raw, name.as_str().ptr()) })
+    }
+}

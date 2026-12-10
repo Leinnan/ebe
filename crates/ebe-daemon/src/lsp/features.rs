@@ -143,7 +143,7 @@ pub(super) async fn code_lens(inner: &Arc<Inner>, params: CodeLensParams) -> Opt
             // "Run doc test" at the opening fence of each example in a doc comment, as
             // `ebe test --doc --exact` names it
             if let Some(logical) = session.logical(&path).filter(|l| l.starts_with("src/")) {
-                let package = ebe_engine::package_of(&logical);
+                let package = session.package_of(&logical);
                 let mut line_starts = vec![0usize];
                 line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
                 for example in ebe_doc_model::examples::extract(&logical, &text).into_iter().filter(|e| !e.ignore) {

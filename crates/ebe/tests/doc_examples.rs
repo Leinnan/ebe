@@ -60,9 +60,10 @@ fn vendor_docs(names: &[&str]) {
 const WITH_CARGO: &[&str] =
     &["ebegine", "ebegine_box3d", "ebegine_cloth", "ebegine_imgui", "iroh", "netcode_iroh", "wgpu", "wgpu_sdl3"];
 
-/// The vendored packages that build raylib, GLFW or libui, which need the system's windowing
-/// libraries: run them with `vendor_docs_with_windowing_libraries`.
-const WITH_WINDOWING: &[&str] = &["box3d_ragdoll", "box3d_raylib", "engine3d", "gamekit", "imgui_glfw", "imgui_raylib", "libui", "raylib"];
+/// The vendored packages that build raylib, GLFW, libui or Raven, which need the system's
+/// windowing libraries: run them with `vendor_docs_with_windowing_libraries`.
+const WITH_WINDOWING: &[&str] =
+    &["box3d_ragdoll", "box3d_raylib", "engine3d", "gamekit", "imgui_glfw", "imgui_raylib", "libui", "raven", "raylib"];
 
 #[test]
 fn the_examples_in_vendored_packages_docs_pass() {
@@ -86,7 +87,7 @@ fn vendor_docs_built_with_cargo() {
 
 /// `cargo test -p ebe --test doc_examples -- --ignored vendor_docs_with_windowing_libraries`
 #[test]
-#[ignore = "builds raylib, GLFW and libui from source; needs the system's windowing libraries"]
+#[ignore = "builds raylib, GLFW, libui and Raven from source; needs the system's windowing libraries"]
 fn vendor_docs_with_windowing_libraries() {
     vendor_docs(WITH_WINDOWING);
 }

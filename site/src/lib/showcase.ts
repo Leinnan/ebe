@@ -218,6 +218,17 @@ export const EXAMPLE_SHOWCASE: ExampleShowcaseItem[] = [
     targets: ['macOS', 'Linux', 'Windows'],
   },
   {
+    id: 'raven-hello',
+    name: 'raven-hello',
+    category: 'GUI & Tools',
+    summary:
+      'Native window, panels and controls through vendor/raven — AppKit and Metal on macOS, X11/Wayland and Vulkan on Linux, Win32 on Windows, UIKit on iOS, NativeActivity on Android, and WebGL 2 in the browser.',
+    command: 'cd vendor/raven && ebe run --example hello',
+    examplePath: 'vendor/raven/examples/hello',
+    packages: ['raven'],
+    targets: ['macOS', 'Linux', 'Windows', 'iOS', 'Android', 'Browser'],
+  },
+  {
     id: 'sketch',
     name: 'sketch',
     category: 'GUI & Tools',

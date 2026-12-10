@@ -118,6 +118,9 @@ pub struct Response {
     /// Every program built, by name.
     #[serde(default)]
     pub outputs: Vec<(String, PathBuf)>,
+    /// Each built example's logical entry source, by executable name.
+    #[serde(default)]
+    pub example_mains: std::collections::BTreeMap<String, String>,
     /// The shared library of `[lib]`, when it was built.
     #[serde(default)]
     pub libraries: Vec<PathBuf>,

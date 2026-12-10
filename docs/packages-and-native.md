@@ -741,7 +741,7 @@ A change to either file links the program anew.
 `.ebe/web/`, native archives included, and does not use the daemon. Threads, processes,
 sockets, signals, terminals and `io::Poller` are not available in the browser;
 `vendor/raylib`, `vendor/sdl3` and the packages built on them are (both draw with WebGL),
-and so is `vendor/wgpu` (WebGPU).
+as are `vendor/raven` (WebGL 2) and `vendor/wgpu` (WebGPU).
 
 ### Supported `[native]` fields
 
@@ -754,6 +754,7 @@ and so is `vendor/wgpu` (WebGPU).
 | `feature_defines_off` | The same, for definitions passed when the feature is **off** (for macros whose presence disables something). May also be written in a target section. |
 | `feature_frameworks` | A table from feature names to macOS/iOS frameworks passed as `-framework` when that feature is on. May also be written in a target section. |
 | `cflags` | Extra flags forwarded to `cc` (`clang` on Windows). A `-std=` flag is given only to sources of its language: `-std=c99` to C, `-std=c++17` to C++. |
+| `source_cflags` | A table keyed by exact entries in the effective `sources` list. Flags for the same source accumulate from the common section through the target sections, in the same order as `cflags`. They follow `cflags` on that source's compile command. Unknown source keys are errors. |
 | `link_args` | Extra arguments for the linker driver, such as `-Wl,..` options. |
 | `js_libraries` | JavaScript libraries of a browser build (`emcc --js-library`), relative to the package directory. Other builds ignore them. |
 | `pre_js` | JavaScript put before the program's own in a browser build (`emcc --pre-js`), relative to the package directory. Other builds ignore it. |
@@ -764,8 +765,8 @@ and so is `vendor/wgpu` (WebGPU).
 | `pkg_config_hint` | What the error says when `pkg-config` cannot find the libraries: how to install them. |
 | `cargo` | A table, `[native.cargo]` (or `[native.desktop.cargo]` and so on): a Rust crate built with `cargo` as a static library and linked with the package. See below. |
 | `java` | Java sources of an Android app, relative to the package directory: files, and directories taken whole. For `[native.android]`. |
-| `activity` | The Java class Android starts the app with, by its full name. For `[native.android]`. |
-| `entry` | The C function an iOS app starts in, in place of `main`: it starts the application, which calls `main` once it is up. A program with a package that names one is an app (`ebe bundle`, and `ebe run` installs it); without, it is a program for the shell. For `[native.ios]`; `vendor/sdl3` names one. |
+| `activity` | The Java class Android starts the app with, by its full name. For `[native.android]`; `vendor/sdl3` and `vendor/raven` name one. |
+| `entry` | The C function an iOS app starts in, in place of `main`: it starts the application, which calls `main` once it is up. A program with a package that names one is an app (`ebe bundle`, and `ebe run` installs it); without, it is a program for the shell. For `[native.ios]`; `vendor/sdl3` and `vendor/raven` name one. |
 | `plist` | A property list whose entries go into the `Info.plist` of an iOS app, relative to the package directory. For `[native.ios]`. |
 | `xcframeworks` | Apple xcframeworks to link, relative to the package directory, for `[native.ios]`: the slice for the device or the simulator is picked, its headers are on the compiler's search path (`#import <Name/Name.h>`) and the framework is linked, with the Swift runtime's directories for frameworks that carry Swift. A static framework's resource bundles go into the app; a dynamic one goes into `Frameworks/` and is signed with it. |
 | `xcframeworks_hint` | What the error says when an xcframework is not there: how to get it (large SDKs are often fetched rather than kept in the repository). |

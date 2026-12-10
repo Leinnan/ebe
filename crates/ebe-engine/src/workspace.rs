@@ -1163,7 +1163,7 @@ impl TestScope {
 
 /// The source files under `dir`. Directories named `testdata` hold what tests read, not
 /// code, and are passed over.
-fn collect(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut BTreeMap<PathBuf, String>) {
+pub(crate) fn collect(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut BTreeMap<PathBuf, String>) {
     collect_in(dir, out, errors, true);
 }
 
@@ -1300,12 +1300,17 @@ pub(crate) fn scan(
     if skip_core {
         present.extend(st.files.keys().filter(|path| path.starts_with("core/")).cloned());
     }
+    // Which directories hold the files of the package around them (`mod.ebe`) is part of
+    // the file set: adding or removing a marker can move files between packages.
+    let groups = crate::Groups::of(present.iter().map(String::as_str));
+    let groups_changed = groups != st.groups;
+    st.groups = groups;
     let before = st.files.len();
     st.files.retain(|path, _| present.contains(path));
     let removed = st.files.len() != before;
     let errors_changed = st.scan_errors != errors;
-    let mut changed = removed || errors_changed;
-    let mut structure_changed = removed || errors_changed;
+    let mut changed = removed || errors_changed || groups_changed;
+    let mut structure_changed = removed || errors_changed || groups_changed;
     let mut changed_files = Vec::new();
     st.scan_errors = errors;
     // What the cache records about files: after this daemon's first scan the file table
@@ -1329,7 +1334,7 @@ pub(crate) fn scan(
         if let Err(e) = cache.retain_files(&|path| present.contains(path)) {
             eprintln!("ebe: {e}");
         }
-        let packages: BTreeSet<String> = present.iter().map(|p| crate::package_of(p)).collect();
+        let packages: BTreeSet<String> = present.iter().map(|p| st.groups.package_of(p)).collect();
         if let Err(e) = cache.retain(ebe_cache::Stage::Packages, &|pkg| packages.contains(pkg)) {
             eprintln!("ebe: {e}");
         }

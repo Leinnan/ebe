@@ -557,22 +557,60 @@ fn export_trace(file: &Path, map: Option<&Path>, format: TraceFormat, out: Optio
     Ok(())
 }
 
-/// The trace `ebe inspect --serve --trace` shows, read in the background while the
-/// inspector already serves everything else.
+/// The current recording, read in the background while the inspector serves everything else.
 enum TraceState {
     Loading { read: u64, total: u64 },
     Ready { trace: Arc<Trace>, report: Arc<Vec<u8>> },
     Failed(String),
 }
 
-fn load_in_background(path: PathBuf, state: Arc<Mutex<TraceState>>) {
-    std::thread::spawn(move || {
+#[derive(Clone, serde::Serialize)]
+struct TraceSelection {
+    generation: u64,
+    name: String,
+}
+
+#[derive(Default)]
+struct TraceSession {
+    active: Option<(TraceSelection, TraceState)>,
+}
+
+fn load_in_background(
+    state: &Arc<Mutex<TraceSession>>,
+    path: PathBuf,
+    name: String,
+    catalog_root: Option<PathBuf>,
+) -> Result<TraceSelection, String> {
+    let mut session = state.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(session.active, Some((_, TraceState::Loading { .. }))) {
+        return Err("A recording is already loading.".into());
+    }
+    let selection = TraceSelection {
+        generation: session.active.as_ref().map_or(1, |(selection, _)| selection.generation + 1),
+        name,
+    };
+    session.active = Some((selection.clone(), TraceState::Loading { read: 0, total: 0 }));
+    let state = state.clone();
+    let worker = std::thread::Builder::new().spawn(move || {
         let progress_state = state.clone();
-        let loaded = Trace::open(&path, None, |read, total| {
-            if let Ok(mut s) = progress_state.lock() {
-                *s = TraceState::Loading { read, total };
+        let loaded = (|| {
+            let map = ebe_engine::trace::find_map(&path, None);
+            if let Some(root) = &catalog_root {
+                for file in std::iter::once(&path).chain(map.iter()) {
+                    if !file.symlink_metadata().is_ok_and(|m| m.is_file())
+                        || !file.canonicalize().is_ok_and(|p| p.starts_with(root))
+                    {
+                        return Err("The trace and its map must be regular files inside .ebe/traces/.".into());
+                    }
+                }
             }
-        });
+            Trace::open(&path, map.as_deref(), |read, total| {
+                let mut session = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, status)) = &mut session.active {
+                    *status = TraceState::Loading { read, total };
+                }
+            })
+        })();
         let next = match loaded {
             Ok(trace) => {
                 let report = serde_json::to_vec(&trace.report(3000)).unwrap_or_default();
@@ -586,21 +624,106 @@ fn load_in_background(path: PathBuf, state: Arc<Mutex<TraceState>>) {
                 TraceState::Failed(e)
             }
         };
-        if let Ok(mut s) = state.lock() {
-            *s = next;
+        let mut session = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, status)) = &mut session.active {
+            *status = next;
         }
     });
+    if let Err(e) = worker {
+        let error = format!("Could not start loading the trace: {e}");
+        session.active = Some((selection.clone(), TraceState::Failed(error)));
+    }
+    Ok(selection)
 }
 
-fn trace_endpoint(path: &str, params: &[(String, String)], state: Option<&Mutex<TraceState>>) -> Response<Cursor<Vec<u8>>> {
-    let Some(state) = state else { return reply_bytes(404, "text/plain", b"no trace loaded".to_vec()) };
-    let (trace, report) = match &*state.lock().unwrap_or_else(|e| e.into_inner()) {
-        TraceState::Loading { read, total } => {
-            let body = serde_json::json!({ "loading": true, "read": read, "total": total });
-            return reply_bytes(202, "application/json; charset=utf-8", body.to_string().into_bytes());
+fn trace_selection(state: &Mutex<TraceSession>) -> Option<TraceSelection> {
+    state.lock().unwrap_or_else(|e| e.into_inner()).active.as_ref().map(|(selection, _)| selection.clone())
+}
+
+/// Catalog IDs are slash-separated relative filenames, independent of the host path syntax.
+fn trace_catalog(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let build = root.join(".ebe");
+    let traces = build.join("traces");
+    for path in [&build, &traces] {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         }
-        TraceState::Failed(e) => return reply_bytes(500, "text/plain", e.clone().into_bytes()),
-        TraceState::Ready { trace, report } => (trace.clone(), report.clone()),
+    }
+    let mut dirs = vec![(String::new(), traces)];
+    let mut files = Vec::new();
+    while let Some((prefix, dir)) = dirs.pop() {
+        let entries = match dir.read_dir() {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if kind.is_dir() {
+                dirs.push((format!("{prefix}{name}/"), entry.path()));
+            } else if kind.is_file() && Path::new(name).extension() == Some("ebetrace".as_ref()) {
+                files.push((format!("{prefix}{name}"), entry.path()));
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn trace_catalog_error(error: std::io::Error) -> Response<Cursor<Vec<u8>>> {
+    reply_bytes(500, "text/plain", format!("Could not list .ebe/traces/: {error}").into_bytes())
+}
+
+fn load_trace_endpoint(root: &Path, params: &[(String, String)], state: &Arc<Mutex<TraceSession>>) -> Response<Cursor<Vec<u8>>> {
+    let Some(name) = query_param(params, "file").filter(|name| !name.is_empty()) else {
+        return reply_bytes(400, "text/plain", b"a recording is required".to_vec());
+    };
+    let files = match trace_catalog(root) {
+        Ok(files) => files,
+        Err(e) => return trace_catalog_error(e),
+    };
+    let Some((name, path)) = files.into_iter().find(|(file, _)| file == name) else {
+        return reply_bytes(404, "text/plain", b"Recording unavailable. Refresh the trace list.".to_vec());
+    };
+    let dir = match root.join(".ebe/traces").canonicalize() {
+        Ok(dir) => dir,
+        Err(e) => return trace_catalog_error(e),
+    };
+    match load_in_background(state, path, name, Some(dir)) {
+        Ok(selection) => reply_json(&selection).with_status_code(202),
+        Err(e) => reply_bytes(409, "text/plain", e.into_bytes()),
+    }
+}
+
+fn trace_endpoint(path: &str, params: &[(String, String)], state: &Mutex<TraceSession>) -> Response<Cursor<Vec<u8>>> {
+    let (trace, report) = {
+        let session = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((selection, status)) = &session.active else {
+            return reply_bytes(404, "text/plain", b"no trace loaded".to_vec());
+        };
+        if let Some(expected) = query_param(params, "generation")
+            && expected.parse::<u64>() != Ok(selection.generation)
+        {
+            return reply_bytes(409, "text/plain", b"The active recording changed. Refresh the trace list.".to_vec());
+        }
+        match status {
+            TraceState::Loading { read, total } => {
+                let body = serde_json::json!({ "loading": true, "read": read, "total": total });
+                return reply_json(&body).with_status_code(202);
+            }
+            TraceState::Failed(e) => return reply_bytes(500, "text/plain", e.clone().into_bytes()),
+            TraceState::Ready { trace, report } => (trace.clone(), report.clone()),
+        }
     };
     let number = |key: &str| query_param(params, key).and_then(|v| v.parse::<u64>().ok());
     match path {
@@ -720,16 +843,16 @@ pub fn serve(root: &Path, args: &InspectArgs) -> Result<(), String> {
         open_browser(&url);
     }
 
-    let trace = args.trace.as_ref().map(|p| {
-        let state = Arc::new(Mutex::new(TraceState::Loading { read: 0, total: 0 }));
-        load_in_background(p.clone(), state.clone());
-        state
-    });
+    let trace = Arc::new(Mutex::new(TraceSession::default()));
+    if let Some(path) = &args.trace {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        load_in_background(&trace, path.clone(), name, None)?;
+    }
 
     std::thread::scope(|workers| {
         for _ in 0..4 {
             let server = &server;
-            let trace = trace.as_deref();
+            let trace = &trace;
             workers.spawn(move || {
                 for request in server.incoming_requests() {
                     serve_request(request, root, args, trace);
@@ -744,14 +867,23 @@ fn serve_request(
     request: tiny_http::Request,
     root: &Path,
     args: &InspectArgs,
-    trace: Option<&Mutex<TraceState>>,
+    trace: &Arc<Mutex<TraceSession>>,
 ) {
+    let full_url = request.url().to_string();
+    let (path, qs) = full_url.split_once('?').unwrap_or((&full_url, ""));
+    if request.method() == &Method::Post && path == "/api/trace/load" {
+        let response = if request.headers().iter().any(|h| h.field.equiv("X-Ebe-Inspect") && h.value.as_str() == "1") {
+            load_trace_endpoint(root, &parse_query(qs), trace)
+        } else {
+            reply_bytes(403, "text/plain", b"missing inspector request header".to_vec())
+        };
+        let _ = request.respond(response);
+        return;
+    }
     if request.method() != &Method::Get {
         let _ = request.respond(reply_bytes(405, "text/plain", b"method not allowed".to_vec()));
         return;
     }
-    let full_url = request.url().to_string();
-    let (path, qs) = full_url.split_once('?').unwrap_or((&full_url, ""));
     let params = parse_query(qs);
     let scope = match query_param(&params, "scope") {
         None => args.scope.into(),
@@ -768,13 +900,17 @@ fn serve_request(
         reply_bytes(200, mime, body.as_bytes().to_vec())
     } else {
         match path {
-            "/api/meta" => reply_json(&serde_json::json!({
-                "root": root.display().to_string(),
-                "scope": args.scope.as_str(),
-                "diff_ref": args.diff,
-                "has_trace": trace.is_some(),
-                "has_coverage": args.coverage.is_some(),
-            })),
+            "/api/meta" => {
+                let active = trace_selection(trace);
+                reply_json(&serde_json::json!({
+                    "root": root.display().to_string(),
+                    "scope": args.scope.as_str(),
+                    "diff_ref": args.diff,
+                    "has_trace": active.is_some(),
+                    "active_trace": active,
+                    "has_coverage": args.coverage.is_some(),
+                }))
+            }
             "/api/revision" => match daemon_inspect(root, InspectRequest::Revision) {
                 Ok(InspectResponse::Revision { revision, process_id }) => reply_json(&serde_json::json!({ "revision": revision, "process_id": process_id })),
                 Ok(_) => reply_bytes(500, "text/plain", b"unexpected inspect response".to_vec()),
@@ -849,6 +985,13 @@ fn serve_request(
             "/api/trace" | "/api/trace/flame" | "/api/trace/timeline" | "/api/trace/frames" | "/api/trace/regions" => {
                 trace_endpoint(path, &params, trace)
             }
+            "/api/traces" => match trace_catalog(root) {
+                Ok(files) => reply_json(&serde_json::json!({
+                    "files": files.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                    "active": trace_selection(trace),
+                })),
+                Err(e) => trace_catalog_error(e),
+            },
             "/api/coverage" => match &args.coverage {
                 Some(cov_path) => match fetch_graph(root, scope, false)
                     .and_then(|g| ebe_engine::trace::load_coverage_overlay(cov_path, &g))

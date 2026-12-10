@@ -213,4 +213,4 @@ warning. Code blocks in them are Ebe and run with `ebe test --doc`; lines starti
 | Threads, locks, channels, atomics | `core::thread`, `core::sync` |
 | Terminals | `core::term` |
 | Games and graphics | the `raylib`, `sdl3` and `gamekit` packages |
-| GUIs | the `imgui` and `libui` packages |
+| GUIs | the `imgui`, `libui` and `raven` packages |

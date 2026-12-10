@@ -877,6 +877,7 @@ fn handle(engine: &Engine, version: &str, config: &Configuration, request: Reque
                 diagnostics: wire(result.diagnostics),
                 output: result.output,
                 outputs: result.outputs,
+                example_mains: result.example_mains,
                 libraries: result.libraries,
                 phone,
                 error: result.error.or(phone_error),

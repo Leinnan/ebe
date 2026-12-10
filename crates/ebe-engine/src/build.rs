@@ -257,6 +257,8 @@ pub struct BuildResult {
     pub output: Option<PathBuf>,
     /// Every program built, by name, the root package's first.
     pub outputs: Vec<(String, PathBuf)>,
+    /// The logical entry source of each built example, by executable name.
+    pub example_mains: BTreeMap<String, String>,
     /// A failure that is not tied to a source location (for example a linker error).
     pub error: Option<String>,
     /// Things worth telling the user about a successful step, such as a native library that
@@ -989,6 +991,9 @@ impl Engine {
                 Ok(output) => {
                     result.output.get_or_insert_with(|| output.clone());
                     result.outputs.push((plan.name.clone(), output));
+                    if let Some(main) = plan.example_main.take() {
+                        result.example_mains.insert(plan.name.clone(), main);
+                    }
                     result.tests = std::mem::take(&mut plan.tests);
                 }
                 Err(message) => {
@@ -1090,6 +1095,7 @@ impl Engine {
             diagnostics: memo.diagnostics.clone(),
             output: memo.outputs.first().map(|(_, path, _)| path.clone()),
             outputs: memo.outputs.iter().map(|(name, path, _)| (name.clone(), path.clone())).collect(),
+            example_mains: memo.example_mains.clone(),
             libraries: memo.libraries.iter().map(|(path, _)| path.clone()).collect(),
             revision,
             ..BuildResult::default()
@@ -1110,6 +1116,7 @@ pub(crate) struct BuildMemo {
     outputs: Vec<(String, PathBuf, FileStamp)>,
     libraries: Vec<(PathBuf, Option<FileStamp>)>,
     diagnostics: BTreeMap<PathBuf, Vec<FileDiagnostic>>,
+    example_mains: BTreeMap<String, String>,
 }
 
 /// Where the memo of a build of `bins` with `options` is kept, among the links.
@@ -1198,6 +1205,7 @@ impl Session<'_> {
             outputs,
             libraries: result.libraries.iter().map(|path| (path.clone(), stamp(path))).collect(),
             diagnostics: result.diagnostics.clone(),
+            example_mains: result.example_mains.clone(),
         };
         if let Ok(payload) = postcard::to_stdvec(&memo) {
             self.st.pending.push(ebe_cache::Entry {
@@ -1247,7 +1255,7 @@ impl Session<'_> {
     /// function's name is: what `ebe run --example` takes.
     pub fn example_in(&mut self, path: &Path) -> Option<(String, Span)> {
         let logical = self.logical(path)?;
-        let package = crate::package_of(&logical);
+        let package = self.package_of(&logical);
         let root = ebe_sema::scope::example_root(&package)?;
         let name = if root == package {
             root[ebe_sema::scope::EXAMPLES.len() + 1..].to_string()
@@ -1309,7 +1317,7 @@ impl Session<'_> {
         let env = self.packages().env.clone();
         let mut found: BTreeMap<String, String> = BTreeMap::new();
         for path in self.paths() {
-            if let Some(root) = ebe_sema::scope::example_root(&crate::package_of(&path)) {
+            if let Some(root) = ebe_sema::scope::example_root(&self.package_of(&path)) {
                 let name = &root[ebe_sema::scope::EXAMPLES.len() + 1..];
                 found.insert(name.to_string(), root.to_string());
             }
@@ -1321,6 +1329,12 @@ impl Session<'_> {
             }
             let package = format!("{}/{package}", ebe_sema::scope::EXAMPLES);
             if env.package_scope(&package).is_none() {
+                if let Some(owner) = self.st.groups.owner_directory(&package) {
+                    return Err(format!(
+                        "`[example.{name}]` names group `{package}`. Its `mod.ebe` joins it to package `{owner}`. Set `package = \"{}\"` or remove the marker",
+                        &owner[ebe_sema::scope::EXAMPLES.len() + 1..],
+                    ));
+                }
                 return Err(format!(
                     "`[example.{name}]` in ebe.toml names package `{}`, which is not a directory of `examples/`",
                     &package[ebe_sema::scope::EXAMPLES.len() + 1..]
@@ -1369,6 +1383,14 @@ impl Session<'_> {
                 ));
             }
             if !b.package.is_empty() && env.package_scope(&b.package).is_none() {
+                let dir = format!("src/{}", b.package);
+                if let Some(owner) = self.st.groups.owner_directory(&dir) {
+                    let owner = owner.strip_prefix("src/").unwrap_or(owner);
+                    return Err(format!(
+                        "`[bin.{}]` names group `{dir}`. Its `mod.ebe` joins it to package `{owner}`. Set `package = \"{owner}\"` or remove the marker",
+                        b.name,
+                    ));
+                }
                 return Err(format!(
                     "`[bin.{}]` in ebe.toml names package `{}`, which is not a directory of `src/`",
                     b.name, b.package
@@ -1811,6 +1833,15 @@ impl Session<'_> {
             },
             false => None,
         };
+        let user_main = match target {
+            Target::Program => Some(self.find_main(&env, bin.map_or("", |b| &b.package))?),
+            Target::Tests | Target::Library => None,
+        };
+        let example_main = if name.starts_with("examples/") {
+            user_main.and_then(|id| self.logical_of(id.file))
+        } else {
+            None
+        };
         // a hot build plans to learn what its patches will be measured against
         let up_to_date = !patch
             && last_link.is_some_and(|record| record.plan == plan_fp)
@@ -1823,6 +1854,7 @@ impl Session<'_> {
                 compiled: Vec::new(),
                 inputs,
                 name,
+                example_main,
                 target,
                 options,
                 link_key,
@@ -1858,7 +1890,7 @@ impl Session<'_> {
 
         self.st.counters.plans += 1;
         let main_body = match target {
-            Target::Program => Some(glue::build_main_with(self.find_main(&env, bin.map_or("", |b| &b.package))?, &env, &lang, options.hot)),
+            Target::Program => user_main.map(|id| glue::build_main_with(id, &env, &lang, options.hot)),
             Target::Library => None,
             Target::Tests => Some({
                 let named: Vec<(DefId, String)> = tests.iter().map(|t| (t.1, t.0.name.clone())).collect();
@@ -1940,10 +1972,6 @@ impl Session<'_> {
             packages.global,
         )?;
         let (mut items, mut statics, live) = (collected.fns, collected.statics, collected.live);
-        let user_main = match target {
-            Target::Program => Some(self.find_main(&env, bin.map_or("", |b| &b.package))?),
-            Target::Tests | Target::Library => None,
-        };
         if let Some(main_body) = main_body {
             items.insert(
                 "main".to_string(),
@@ -2328,6 +2356,7 @@ impl Session<'_> {
             compiled: Vec::new(),
             inputs,
             name,
+            example_main,
             target,
             options,
             link_key,
@@ -2809,6 +2838,7 @@ struct LinkPlan {
     inputs: ebe_codegen::LinkInputs,
     /// Name of the executable.
     name: String,
+    example_main: Option<String>,
     target: Target,
     options: BuildOptions,
     link_key: String,

@@ -523,3 +523,23 @@ fn the_websites_api_reference_covers_every_package() {
     assert!(undocumented.is_empty(), "these public items have no doc comment: {undocumented:#?}");
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn grouped_sources_keep_the_package_overview_and_the_example_entry() {
+    let p = Project::new("grouped-docs");
+    p.write("src/game/game.ebe", "//! Package overview.\npub fn outer() {}\n");
+    p.write("src/game/alpha/mod.ebe", "// Group marker.\n");
+    p.write("src/game/alpha/game.ebe", "//! Group file overview.\npub fn inner() {}\n");
+    p.write("examples/sample/alpha/main.ebe", "//! Other package entry.\nfn main() {}\n");
+    p.write("examples/sample/beta/mod.ebe", "// Group marker.\n");
+    p.write("examples/sample/beta/main.ebe", "//! Actual example entry.\nfn main() {}\n");
+
+    let out = p.ebe(&["doc", "show", "game"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Package overview."), "{}", stdout(&out));
+    let out = p.ebe(&["doc", "show", "examples::sample"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Actual example entry."), "{text}");
+    assert!(text.find("examples/sample/beta/main.ebe").unwrap() < text.find("examples/sample/alpha/main.ebe").unwrap(), "{text}");
+}

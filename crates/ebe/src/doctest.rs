@@ -2,7 +2,7 @@
 //!
 //! Each fenced code block in a `///` or `//!` comment of the project that holds Ebe (no
 //! language, or `ebe`) becomes a test in a copy of the project under `.ebe/doctest`: a file
-//! `__doc_<file>_<line>_test.ebe` next to the documented file, so the example sees what its
+//! beside the documented source, so the example sees what its
 //! package sees. The block's statements are the test's body; a block with a `fn main` keeps
 //! its items and the test calls `main`. An `ignore` example is left out, a `no_run` one is
 //! only built, a `should_panic` one has to panic, and a line starting with `# ` is built but
@@ -68,17 +68,11 @@ pub fn prepare_core(root: &Path) -> Result<(Vec<Example>, PathBuf, PathBuf, Mapp
     let _ = std::fs::remove_dir_all(&copy);
     copy_tree(&pristine.join("core"), &copy)?;
     let _ = std::fs::remove_file(copy.join(".ready"));
-    // the core library's examples are written as its users write them (`use core::json;`), so
-    // each is tested from a package of its own beside the library's, where its items clash
-    // with no other example's: `core/doctest_json_line_12`
+    // Each core example gets its own package because it imports the library as a user would.
     let mut mapping = Vec::new();
     for example in examples.iter().filter(|e| !e.ignore) {
-        let package = Path::new(&example.rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        let package = package.strip_prefix("core").unwrap_or(&package).trim_matches('/').replace('/', "_");
-        let package = if package.is_empty() { "core".to_string() } else { package };
-        let function = test_function(example);
-        let stem = function.strip_prefix("doc_").unwrap_or(&function);
-        let folder = format!("core/doctest_{package}_{stem}");
+        let key = test_file_key(example);
+        let folder = format!("core/doctest_{key}");
         std::fs::create_dir_all(dir.join(&folder)).map_err(|e| format!("cannot create {folder}: {e}"))?;
         mapping.push(write_test(&dir, &folder, example, &[])?);
     }
@@ -104,9 +98,14 @@ fn write_test(
     packages: &[String],
 ) -> Result<(String, Vec<Option<Origin>>), String> {
     let (text, origins) = generate(example, packages);
-    let rel = format!("{folder}/__{}_test.ebe", test_function(example));
+    let rel = format!("{folder}/__doc_{}_test.ebe", test_file_key(example));
     std::fs::write(dir.join(&rel), text).map_err(|e| format!("cannot write {rel}: {e}"))?;
     Ok((rel, origins))
+}
+
+/// Keep staged paths short even when a test's full source-relative name is long.
+fn test_file_key(example: &Example) -> String {
+    ebe_cache::hex(&ebe_cache::hash(test_function(example).as_bytes()))
 }
 
 /// Where a line of a generated file came from.
@@ -443,15 +442,32 @@ fn rewrite_relative_paths(doc: &mut toml_edit::DocumentMut, root: &Path) {
             }
         }
     }
-    fn rewrite_native(table: &mut dyn toml_edit::TableLike, abs: &dyn Fn(&str) -> String) {
+    fn rewrite_source_cflags(table: &mut dyn toml_edit::TableLike, abs: &dyn Fn(&str) -> String) {
+        // the keys name sources, as `sources` does, so they are rewritten with them
+        let Some(cflags) = table.get_mut("source_cflags").and_then(|v| v.as_table_like_mut()) else {
+            return;
+        };
+        let keys: Vec<String> = cflags.iter().map(|(key, _)| key.to_string()).collect();
+        for key in keys {
+            let absolute = abs(&key);
+            if absolute != key
+                && let Some(value) = cflags.remove(&key)
+            {
+                cflags.insert(&absolute, value);
+            }
+        }
+    }
+    fn rewrite_native_section(table: &mut dyn toml_edit::TableLike, abs: &dyn Fn(&str) -> String) {
         for key in ["sources", "include", "pkg_config_path"] {
             rewrite_array(table, key, abs);
         }
-        for sub in ["desktop", "macos", "linux", "windows", "emscripten"] {
+        rewrite_source_cflags(table, abs);
+    }
+    fn rewrite_native(table: &mut dyn toml_edit::TableLike, abs: &dyn Fn(&str) -> String) {
+        rewrite_native_section(table, abs);
+        for sub in ["desktop", "apple", "macos", "linux", "windows", "emscripten", "ios", "android"] {
             if let Some(t) = table.get_mut(sub).and_then(|v| v.as_table_like_mut()) {
-                for key in ["sources", "include", "pkg_config_path"] {
-                    rewrite_array(t, key, abs);
-                }
+                rewrite_native_section(t, abs);
             }
         }
     }
@@ -666,5 +682,18 @@ mod tests {
         let with_args = Example { code: vec![(2, 4, "fn main(args: Vec<String>) {}".into())], ..example };
         let (text, _) = generate(&with_args, &[]);
         assert_eq!(text, "fn main(args: Vec<String>) {}\n#[test]\nfn doc_a_line_1() {\n    main(Vec::new());\n}\n");
+    }
+
+    #[test]
+    fn native_paths_and_source_cflags_are_made_absolute() {
+        let text = "[package]\nname = \"p\"\n\n[native.macos]\nsources = [\"native/a.m\"]\n\
+                    [native.macos.source_cflags]\n\"native/a.m\" = [\"-fobjc-arc\"]\n";
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        rewrite_relative_paths(&mut doc, Path::new("/repo/pkg"));
+        let macos = doc["native"]["macos"].as_table_like().unwrap();
+        assert_eq!(macos.get("sources").unwrap()[0].as_str(), Some("/repo/pkg/native/a.m"));
+        let flags = macos.get("source_cflags").unwrap().as_table_like().unwrap();
+        let keys: Vec<String> = flags.iter().map(|(key, _)| key.to_string()).collect();
+        assert_eq!(keys, ["/repo/pkg/native/a.m"]);
     }
 }

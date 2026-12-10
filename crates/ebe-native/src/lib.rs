@@ -51,6 +51,10 @@ pub struct Native {
     /// Extra arguments for the C compiler.
     #[serde(default)]
     pub cflags: Vec<String>,
+    /// Extra C compiler arguments keyed by the exact entries in [`Native::sources`].
+    /// Each list follows [`Native::cflags`] on that source's compile command.
+    #[serde(default)]
+    pub source_cflags: BTreeMap<String, Vec<String>>,
     /// System libraries to link (`-l`).
     #[serde(default)]
     pub libs: Vec<String>,
@@ -173,6 +177,9 @@ impl Native {
                 out.feature_defines_off.entry(feature.clone()).or_default().extend(defines.iter().cloned());
             }
             out.cflags.extend(extra.cflags.iter().cloned());
+            for (source, flags) in &extra.source_cflags {
+                out.source_cflags.entry(source.clone()).or_default().extend(flags.iter().cloned());
+            }
             out.libs.extend(extra.libs.iter().cloned());
             out.frameworks.extend(extra.frameworks.iter().cloned());
             for (feature, frameworks) in &extra.feature_frameworks {
@@ -1095,6 +1102,13 @@ fn web_file(package: &str, dir: &Path, family: &Path, file: &str) -> Result<Path
 
 /// Check the package's archive and, when it cannot be reused, get ready to build it.
 fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &NativeEnv, on: Watcher<'_>) -> Result<Step, String> {
+    for source in cfg.source_cflags.keys() {
+        if !cfg.sources.contains(source) {
+            return Err(format!(
+                "`source_cflags` of package `{package}` names `{source}`, which is not one of its `sources`"
+            ));
+        }
+    }
     // the frameworks that do not come with the system: where the package's own sources find
     // their headers, and what the linker is told
     let mut framework_flags = Vec::new();
@@ -1232,6 +1246,15 @@ fn prepare(package: &str, dir: &Path, mut cfg: Native, family: PathBuf, env: &Na
         fp.bytes(&(list.len() as u64).to_le_bytes());
         for item in list {
             fp.str(item);
+        }
+    }
+    if !cfg.source_cflags.is_empty() {
+        fp.str("source_cflags").bytes(&(cfg.source_cflags.len() as u64).to_le_bytes());
+        for (source, flags) in &cfg.source_cflags {
+            fp.str(source).bytes(&(flags.len() as u64).to_le_bytes());
+            for flag in flags {
+                fp.str(flag);
+            }
         }
     }
     if !cfg.pkg_config.is_empty() {
@@ -1465,6 +1488,9 @@ impl Build {
         }
         cmd.args(&self.pkg_cflags);
         cmd.args(self.cfg.cflags.iter().filter(|flag| !foreign_flag(flag, cxx)));
+        if let Some(flags) = self.cfg.source_cflags.get(&self.cfg.sources[i]) {
+            cmd.args(flags.iter().filter(|flag| !foreign_flag(flag, cxx)));
+        }
         cmd.args(["-MD", "-MT", "ebe-native", "-MF"]).arg(&self.depfiles[i]);
         cmd.arg(&self.sources[i]).arg("-o").arg(&self.objects[i]);
         cmd

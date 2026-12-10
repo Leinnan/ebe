@@ -42,8 +42,8 @@ sign an iPhone app.
 A phone starts apps: on iOS a bundle whose program begins in UIKit, on Android a package
 whose Java activity loads the program as a library. A project builds an app when one of its
 packages says how an app starts, as `sdl3` does (`entry` in its `[native.ios]`, `activity`
-and `java` in its `[native.android]`), so a program on SDL, on `wgpu_sdl3` or on `ebegine`
-is an app, with the `fn main` and the loop it has on a desktop.
+and `java` in its `[native.android]`), so a program on SDL, on `wgpu_sdl3`, on `raven` or on
+`ebegine` is an app, with the `fn main` and the loop it has on a desktop.
 
 A program with no such package is a plain one: a command-line tool, or a project's tests.
 `ebe run` and `ebe test` start it as it is, with its arguments and its output in the
@@ -150,8 +150,9 @@ has an on-screen stick and buttons that hold keys.
 
 `core`, and of the vendored packages: `sdl3` with `sdl3_image`, `sdl3_ttf` and
 `sdl3_mixer`; `imgui` on `imgui_sdl3`; `wgpu` and `wgpu_sdl3` (Metal on iOS, Vulkan on
-Android); `ebegine` and the packages it draws on; `lua`, `zstd`, `box3d`, `meshopt`,
-`ufbx`, `basisu` and `texenc`; `tracy` as calls that do nothing.
+Android); `raven` (Metal on iOS, Vulkan on Android); `ebegine` and the packages it draws
+on; `lua`, `zstd`, `box3d`, `meshopt`, `ufbx`, `basisu` and `texenc`; `tracy` as calls that
+do nothing.
 
 Not yet:
 
