@@ -382,7 +382,7 @@ impl DrawList {
         self.push_item(mesh, material, 1, -1);
         let last = self.items.len() - 1;
         self.items[last].decal = true;
-        self.decals.push(Laid { decal: decal.id, group: decal.group.clone(), values: decal.values, place });
+        self.decals.push(Laid { decal: decal.id, group: decal.group.clone(), values: decal.values, place, inverse: place.inverse() });
     }
 
     /// Returns the number of decals in the list.
@@ -401,6 +401,26 @@ impl DrawList {
         self.skins.push(SkinRun { first: self.bones.len(), count });
         self.bones.extend_from_slice(bones[0..count]);
         Skin { index: self.skins.len() - 1, stamp: self.stamp }
+    }
+
+    /// Reserves `count` bone matrices, at most [MAX_BONES], and returns the skin that refers to
+    /// them. Fill them with [DrawList::skin_matrices] through [Pose::write_matrices] or
+    /// [Pose::write_matrices_for], avoiding a temporary vector for the whole skeleton.
+    pub fn reserve_skin(&mut self, count: usize) -> Skin {
+        let count = count.min(65536);
+        let first = self.bones.len();
+        self.skins.push(SkinRun { first, count });
+        self.bones.resize(first + count, Mat4::IDENTITY);
+        Skin { index: self.skins.len() - 1, stamp: self.stamp }
+    }
+
+    /// The bone matrices reserved by [DrawList::reserve_skin] for `skin`.
+    ///
+    /// `skin` must have been made by this list and be from its current filling.
+    pub fn skin_matrices(&mut self, skin: Skin) -> [mut Mat4] {
+        assert(skin.stamp == self.stamp && skin.index < self.skins.len());
+        let run = self.skins[skin.index];
+        self.bones.as_mut_slice()[run.first..run.first + run.count]
     }
 
     /// Returns the number of skins in the list.

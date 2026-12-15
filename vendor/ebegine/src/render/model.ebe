@@ -1,6 +1,6 @@
 //! Models from glTF files: meshes with their materials and a skeleton.
 
-use core::math3d::{Aabb3, Mat4, Transform, Vec2, Vec3, Vec4};
+use core::math3d::{Aabb3, Affine3A, Mat3A, Mat4, Transform, Vec2, Vec3, Vec4};
 use ebegine::anim::BoneAliasMap;
 use ebegine::assets::{Source, image_from_ktx2, is_ktx2, texture_from_ktx2};
 use ebegine::gpu;
@@ -180,8 +180,8 @@ impl Model {
             if m >= document.meshes.len() {
                 continue;
             }
-            let world = document.world(n);
-            let normal_matrix = world.inverse().transpose();
+            let affine = Affine3A::from_mat4(document.world(n));
+            let normal_matrix = affine.normal_matrix();
             for prim in document.meshes[m].primitives.iter() {
                 if prim.mode != 4 || prim.positions.is_empty() {
                     continue;
@@ -190,7 +190,7 @@ impl Model {
                     Some(i) if i + 1 < materials.len() => i + 1,
                     _ => 0,
                 };
-                let mut b = primitive_builder(prim, world, normal_matrix);
+                let mut b = primitive_builder(prim, affine, normal_matrix);
                 // a normal map needs tangents
                 if bumped[material] && b.tangents.is_empty() {
                     b.use_tangents = true;
@@ -295,7 +295,9 @@ impl Model {
     /// Adds `pose`, a pose of the model's skeleton, to `list` as a skin for [Model::draw_skinned]
     /// and [Model::draw_parts]. On the Baseline tier only the first [MAX_BONES] bones are used.
     pub fn skin(&self, pose: &Pose, list: &mut DrawList) -> Skin {
-        list.skin(pose.matrices(&self.skeleton).as_slice())
+        let skin = list.reserve_skin(pose.len().min(self.skeleton.len()));
+        pose.write_matrices(&self.skeleton, list.skin_matrices(skin));
+        skin
     }
 
     /// Returns the binding of the model's skin to the bones of `skeleton` with the same names. Use
@@ -307,7 +309,9 @@ impl Model {
     /// Adds `pose` to `list` as a skin for this model. `pose` belongs to another skeleton, to which
     /// `binding` ([Model::binding]) binds this model's skin.
     pub fn skin_bound(&self, pose: &Pose, binding: &SkinBinding, list: &mut DrawList) -> Skin {
-        list.skin(pose.matrices_for(binding).as_slice())
+        let skin = list.reserve_skin(binding.len());
+        pose.write_matrices_for(binding, list.skin_matrices(skin));
+        skin
     }
 
     /// Draws every mesh with its own material, skinned to `pose` of another skeleton through
@@ -534,16 +538,20 @@ impl Model {
 }
 
 /// Returns the vertices of a primitive, transformed by `world`.
-fn primitive_builder(prim: &gltf::Primitive, world: Mat4, normal_matrix: Mat4) -> MeshBuilder {
+fn primitive_builder(prim: &gltf::Primitive, affine: Affine3A, normal_matrix: Mat3A) -> MeshBuilder {
     let n = prim.positions.len();
     let mut b = MeshBuilder::new();
     let colored = prim.colors.len() == n;
+    b.positions.resize(n, Vec3::ZERO);
+    affine.transform_points3(prim.positions.as_slice(), b.positions.as_mut_slice());
+    b.normals.resize(n, Vec3::Y);
+    let with_normals = prim.normals.len().min(n);
+    normal_matrix.transform_vectors3(prim.normals[0..with_normals], b.normals.as_mut_slice());
+    for i in 0..with_normals {
+        b.normals[i] = b.normals[i].normalize_or_zero();
+    }
     for i in 0..n {
-        let p = world.transform_point3(prim.positions[i]);
-        let nm = if i < prim.normals.len() { normal_matrix.transform_vector3(prim.normals[i]).normalize_or_zero() } else { Vec3::Y };
         let uv = if i < prim.uvs.len() { prim.uvs[i] } else { Vec2::ZERO };
-        b.positions.push(p);
-        b.normals.push(nm);
         b.uvs.push(uv);
         // the file's colours are light; a vertex keeps the bytes of a picture
         b.colors.push(if colored { Color::from_linear(Vec3::new(prim.colors[i].x, prim.colors[i].y, prim.colors[i].z), prim.colors[i].w) } else { Color::white() });
@@ -553,7 +561,7 @@ fn primitive_builder(prim: &gltf::Primitive, world: Mat4, normal_matrix: Mat4) -
     }
     if prim.tangents.len() == n {
         for t in prim.tangents.iter() {
-            let d = world.transform_vector3(Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
+            let d = affine.transform_vector3(Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
             b.tangents.push(Vec4::new(d.x, d.y, d.z, t.w));
         }
     }
@@ -575,11 +583,11 @@ fn primitive_builder(prim: &gltf::Primitive, world: Mat4, normal_matrix: Mat4) -
     for target in prim.targets.iter() {
         let mut positions: Vec<Vec3> = Vec::with_capacity(target.positions.len());
         for p in target.positions.iter() {
-            positions.push(world.transform_vector3(*p));
+            positions.push(affine.transform_vector3(*p));
         }
         let mut normals: Vec<Vec3> = Vec::with_capacity(target.normals.len());
         for q in target.normals.iter() {
-            normals.push(normal_matrix.transform_vector3(*q));
+            normals.push(normal_matrix.mul_vec3(*q));
         }
         b.morph_target(positions.as_slice(), normals.as_slice());
     }

@@ -351,22 +351,43 @@ impl Pose {
     pub fn matrices(&self, skeleton: &Skeleton) -> Vec<Mat4> {
         let count = self.bones.len().min(skeleton.len());
         let mut out: Vec<Mat4> = Vec::with_capacity(count);
-        for b in 0..count {
-            out.push(self.bones[b].to_matrix() * skeleton.inverse_bind(b));
-        }
+        out.resize(count, Mat4::IDENTITY);
+        self.write_matrices(skeleton, out.as_mut_slice());
         out
+    }
+
+    /// Writes the skinning matrices of each bone of `skeleton` into `out`, as [Pose::matrices]
+    /// makes them.
+    ///
+    /// Writes the shorter of the two bone counts and the room in `out`. Use this with an existing
+    /// buffer, such as [DrawList::skin_matrices], to avoid allocating a vector for every pose.
+    pub fn write_matrices(&self, skeleton: &Skeleton, out: [mut Mat4]) {
+        let count = self.bones.len().min(skeleton.len()).min(out.len());
+        for b in 0..count {
+            out[b] = self.bones[b].to_matrix() * skeleton.inverse_bind(b);
+        }
     }
 
     /// Returns the skinning matrices of a mesh that `binding` binds to this pose's skeleton, one
     /// per joint of the mesh, in the mesh's joint order.
     pub fn matrices_for(&self, binding: &SkinBinding) -> Vec<Mat4> {
         let mut out: Vec<Mat4> = Vec::with_capacity(binding.len());
-        for j in 0..binding.len() {
+        out.resize(binding.len(), Mat4::IDENTITY);
+        self.write_matrices_for(binding, out.as_mut_slice());
+        out
+    }
+
+    /// Writes the skinning matrices of a mesh that `binding` binds to this pose's skeleton into
+    /// `out`, as [Pose::matrices_for] makes them.
+    ///
+    /// Writes at most the room in `out` and one matrix for each joint of `binding`.
+    pub fn write_matrices_for(&self, binding: &SkinBinding, out: [mut Mat4]) {
+        let count = binding.len().min(out.len());
+        for j in 0..count {
             let bone = binding.bone(j);
             let at = if bone < self.bones.len() { self.bones[bone].to_matrix() } else { Mat4::IDENTITY };
-            out.push(at * binding.inverse_bind(j));
+            out[j] = at * binding.inverse_bind(j);
         }
-        out
     }
 
     /// Returns the model-space transform that bone `b`'s offset is relative to: its parent's

@@ -326,3 +326,58 @@ fn an_aabb2_meets_points_circles_and_other_boxes() {
     assert(v2_near(turned.half_size(), Vec2::new(1.0, 2.0)));
     assert(v2_near(a.expand(1.0).size(), Vec2::new(6.0, 6.0)));
 }
+
+#[test]
+fn batch_transforms_match_the_single_operations_and_leave_the_tail() {
+    let affine = Affine3A::from_scale_rotation_translation(
+        Vec3::new(2.0, 3.0, 4.0),
+        Quat::from_rotation_z(0.7),
+        Vec3::new(5.0, -2.0, 1.0),
+    );
+    let points = [Vec3::new(1.0, 2.0, 3.0), Vec3::new(-2.0, 0.5, 4.0), Vec3::new(0.0, -1.0, 2.0)];
+    let directions = [Vec3::X, Vec3::new(1.0, -2.0, 0.5)];
+    let untouched = Vec3::new(9.0, 8.0, 7.0);
+    let mut places = [untouched; 5];
+    let mut vectors = [untouched; 4];
+
+    affine.transform_points3(points.as_slice(), places.as_mut_slice());
+    affine.transform_vectors3(directions.as_slice(), vectors.as_mut_slice());
+    for i in 0..points.len() {
+        assert_eq(places[i], affine.transform_point3(points[i]));
+    }
+    for i in 0..directions.len() {
+        assert_eq(vectors[i], affine.transform_vector3(directions[i]));
+    }
+    assert_eq((places[3], places[4], vectors[2], vectors[3]), (untouched, untouched, untouched, untouched));
+
+    let projection = Mat4::perspective_rh(1.0, 1.5, 0.1, 100.0) * affine.to_mat4();
+    let mut projected = [untouched; 4];
+    projection.transform_points3(points.as_slice(), projected.as_mut_slice());
+    for i in 0..points.len() {
+        assert_eq(projected[i], projection.transform_point3(points[i]));
+    }
+    projection.project_points3(points.as_slice(), projected.as_mut_slice());
+    for i in 0..points.len() {
+        assert_eq(projected[i], projection.project_point3(points[i]));
+    }
+    assert_eq(projected[3], untouched);
+}
+
+#[test]
+fn a_normal_matrix_keeps_normals_square_to_a_transformed_surface() {
+    let affine = Affine3A::from_scale_rotation_translation(
+        Vec3::new(1.0, 4.0, 2.0),
+        Quat::from_rotation_x(0.4),
+        Vec3::new(0.0, 3.0, -1.0),
+    );
+    let normals = affine.normal_matrix();
+    let tangent = Vec3::new(1.0, 0.0, 0.0);
+    let normal = Vec3::new(0.0, 1.0, 0.0);
+    let moved_tangent = affine.transform_vector3(tangent);
+    let moved_normal = normals.mul_vec3(normal);
+    assert(near(moved_tangent.dot(moved_normal), 0.0));
+    let mut all = [Vec3::ZERO; 2];
+    normals.transform_vectors3([normal, Vec3::Z].as_slice(), all.as_mut_slice());
+    assert_eq(all[0], moved_normal);
+    assert_eq(all[1], normals.mul_vec3(Vec3::Z));
+}

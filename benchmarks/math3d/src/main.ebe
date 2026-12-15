@@ -1,0 +1,103 @@
+//! Runtime benchmarks for the operations that dominate mesh and scene math.
+//!
+//! Every workload keeps the result and prints a checksum, so that release builds cannot remove
+//! the work that the timer measured.
+
+use core::math3d::{Affine3A, Mat4, Quat, Transform, Vec3};
+use core::time::Instant;
+
+const POINTS: usize = 64;
+
+fn affine() -> Affine3A {
+    Affine3A::from_scale_rotation_translation(
+        Vec3::new(1.0, 2.0, 0.5),
+        Quat::from_rotation_y(0.37),
+        Vec3::new(3.0, -1.0, 8.0),
+    )
+}
+
+fn chain(iterations: u32) -> f32 {
+    let matrix = Mat4::from_rotation_y(0.37) * Mat4::from_translation(Vec3::new(0.0001, -0.0002, 0.0003));
+    let mut point = Vec3::new(0.5, -1.0, 2.0);
+    let mut sum = 0.0;
+    for _ in 0..iterations {
+        point = matrix.transform_point3(point);
+        sum += point.x;
+    }
+    sum
+}
+
+fn batch(iterations: u32) -> f32 {
+    let matrix = affine();
+    let mut points = [Vec3::ZERO; POINTS];
+    let mut out = [Vec3::ZERO; POINTS];
+    for i in 0..POINTS {
+        points[i] = Vec3::new(i as f32 * 0.25, i as f32 * -0.125, i as f32 * 0.5);
+    }
+    let mut sum = 0.0;
+    for _ in 0..iterations {
+        matrix.transform_points3(points.as_slice(), out.as_mut_slice());
+        sum += out[POINTS - 1].x;
+    }
+    sum
+}
+
+fn matrix_multiply(iterations: u32) -> f32 {
+    let a = Mat4::from_rotation_x(0.19) * Mat4::from_rotation_z(0.23);
+    let b = Mat4::from_rotation_y(0.37) * Mat4::from_translation(Vec3::new(0.001, -0.002, 0.003));
+    let mut product = a;
+    for _ in 0..iterations {
+        product = product * b;
+    }
+    product.w_axis.x
+}
+
+fn placed(iterations: u32) -> f32 {
+    let transform = Transform::from_rotation(Quat::from_rotation_y(0.37));
+    let mut point = Vec3::new(0.5, -1.0, 2.0);
+    let mut sum = 0.0;
+    for _ in 0..iterations {
+        point = transform.transform_point(point);
+        sum += point.x;
+    }
+    sum
+}
+
+fn rotate(iterations: u32) -> f32 {
+    let rotation = Quat::from_rotation_y(0.013);
+    let mut vector = Vec3::new(1.0, 2.0, 3.0);
+    let mut sum = 0.0;
+    for _ in 0..iterations {
+        vector = rotation * vector;
+        sum += vector.x;
+    }
+    sum
+}
+
+fn report(name: str, operations: u64, seconds: f64, checksum: f32) {
+    println("{}: {:.2} ns/op (checksum {})", name, seconds * 1_000_000_000.0 / operations as f64, checksum);
+}
+
+fn main() {
+    let iterations: u32 = 2_000_000;
+
+    let started = Instant::now();
+    let checksum = chain(iterations);
+    report("Vec3 through Mat4", iterations as u64, started.elapsed().as_secs_f64(), checksum);
+
+    let started = Instant::now();
+    let checksum = batch(iterations / 8);
+    report("Affine3A batch", (iterations / 8) as u64 * POINTS as u64, started.elapsed().as_secs_f64(), checksum);
+
+    let started = Instant::now();
+    let checksum = matrix_multiply(iterations);
+    report("Mat4 * Mat4", iterations as u64, started.elapsed().as_secs_f64(), checksum);
+
+    let started = Instant::now();
+    let checksum = placed(iterations);
+    report("Transform point", iterations as u64, started.elapsed().as_secs_f64(), checksum);
+
+    let started = Instant::now();
+    let checksum = rotate(iterations);
+    report("Quat * Vec3", iterations as u64, started.elapsed().as_secs_f64(), checksum);
+}
