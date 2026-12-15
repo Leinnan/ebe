@@ -67,6 +67,7 @@ export const PACKAGE_CATEGORIES: Record<string, ApiCategory> = {
   'core/url': 'Networking',
   'core/http': 'Networking',
   'core/http/ws': 'Networking',
+  'core/schema/http': 'Networking',
   'core/thread': 'Concurrency',
   'core/sync': 'Concurrency',
   'core/cli': 'Tooling & testing',
