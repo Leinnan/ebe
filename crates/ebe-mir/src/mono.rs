@@ -1228,6 +1228,17 @@ fn describe(inst: &Instance, env: &Env) -> String {
     }
 }
 
+/// Names of the instances a non-generic body asks for: what instantiating its generic code
+/// depends on. Arithmetic and literals between those calls do not appear, so a cache of
+/// instantiation errors can keep them across edits that change only those.
+pub fn instantiation_symbols(body: &Body, env: &Env) -> Vec<String> {
+    let refs = references(body, env);
+    let mut names: Vec<String> = refs.iter().map(|inst| inst.symbol(env)).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Collect everything a program consists of: what `roots` reach, and what the bodies in
 /// `whole` reach, which belong to the program whether anything refers to them or not.
 ///
@@ -1243,17 +1254,6 @@ fn describe(inst: &Instance, env: &Env) -> String {
 /// not `#[reflect]`) does not stop the collection: every such instance is reported, each
 /// with the uses that lead to it.
 #[allow(clippy::too_many_arguments)]
-/// Names of the instances a non-generic body asks for: what instantiating its generic code
-/// depends on. Arithmetic and literals between those calls do not appear, so a cache of
-/// instantiation errors can keep them across edits that change only those.
-pub fn instantiation_symbols(body: &Body, env: &Env) -> Vec<String> {
-    let refs = references(body, env);
-    let mut names: Vec<String> = refs.iter().map(|inst| inst.symbol(env)).collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
 pub fn collect<'b>(
     roots: &[Instance],
     whole: &[&'b Body],

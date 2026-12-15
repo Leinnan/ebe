@@ -101,7 +101,7 @@ fn main() {
     ws.write("src/main.ebe", &bad.replace("// edit:body", "// edit:body\n    let other = 1;"));
     assert_contains(&check(&ws, &engine), "cannot clone a value of type `Handle`");
     // Removing the call clears it.
-    ws.write("src/main.ebe", &base);
+    ws.write("src/main.ebe", base);
     assert_eq!(check(&ws, &engine), "");
 }
 

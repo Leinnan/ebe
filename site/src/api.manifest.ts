@@ -41,6 +41,7 @@ export const PACKAGE_CATEGORIES: Record<string, ApiCategory> = {
   'core/reflect': 'Language & collections',
   'core/encoding': 'Text & data',
   'core/json': 'Text & data',
+  'core/schema': 'Text & data',
   'core/csv': 'Text & data',
   'core/msgpack': 'Text & data',
   'core/ron': 'Text & data',
