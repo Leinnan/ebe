@@ -124,6 +124,7 @@ fn base_state() -> &'static BaseState {
                     features: Features::default(),
                     dev_roots: BTreeSet::new(),
                     names_project: false,
+                    openapi_imports: BTreeMap::new(),
                 };
                 let scope = build_package(&input, &env);
                 env.insert(Arc::new(scope));
@@ -298,6 +299,7 @@ pub fn check_source(source: &str) -> String {
         features: Features::default(),
         dev_roots: BTreeSet::new(),
         names_project: false,
+        openapi_imports: BTreeMap::new(),
     };
     let scope = build_package(&input, &env);
     for (_, d) in &scope.diagnostics {

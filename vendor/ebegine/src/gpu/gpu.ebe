@@ -322,7 +322,7 @@ fn tier_of_environment() -> Option<Tier> {
 
 /// Storage buffers per shader stage the High-tier layouts need: the draw group uses six in
 /// the vertex stage and the clustered scene group uses five in the fragment stage. WebGPU's
-/// default is eight; devices that can only offer four (some mobile Metal adapters) use the
+/// default is eight. Devices that can only offer four (some mobile Metal adapters) use the
 /// Baseline tier instead of creating invalid bind group layouts.
 const HIGH_STORAGE_BUFFERS: u32 = 8;
 /// Storage textures per shader stage the High tier needs.
@@ -450,6 +450,23 @@ fn instance_for(_backend: GpuBackend, attempt: u32) -> Option<wgpu::Instance> {
     if attempt == 0 { Some(wgpu::Instance::new()) } else { None }
 }
 
+/// Requests the WebGPU core features and limits when the adapter has them, and returns whether the
+/// device has core limits. Native wgpu always uses core limits. The feature only marks them in
+/// browsers.
+#[cfg(arch = "wasm32")]
+fn request_core_features(adapter: &wgpu::Adapter, features: &mut Vec<wgpu::FeatureName>) -> bool {
+    let there = adapter.has_feature(wgpu::FeatureName::CoreFeaturesAndLimits);
+    if there {
+        features.push(wgpu::FeatureName::CoreFeaturesAndLimits);
+    }
+    there
+}
+
+#[cfg(not(arch = "wasm32"))]
+fn request_core_features(_adapter: &wgpu::Adapter, _features: &mut Vec<wgpu::FeatureName>) -> bool {
+    true
+}
+
 /// Opens a device on an adapter, with the optional features that the adapter supports and [Caps]
 /// reports.
 fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<Gpu, Error> {
@@ -476,10 +493,7 @@ fn open(inst: wgpu::Instance, adapter: wgpu::Adapter, desc: &GpuDesc) -> Result<
     // High-tier layouts use storage buffers beyond the reduced defaults and cube-array
     // probes. Ask for the core feature set and those limits where the adapter has them;
     // otherwise keep the portable limits and pick Baseline after opening the device.
-    let core_features = adapter.has_feature(wgpu::FeatureName::CoreFeaturesAndLimits);
-    if core_features {
-        features.push(wgpu::FeatureName::CoreFeaturesAndLimits);
-    }
+    let core_features = request_core_features(&adapter, &mut features);
     let wanted_limits = request_limits_for_high(&adapter);
     let native = native_wanted(&adapter, desc.max_tier.at_least(Tier::Ultra));
     let device = match request(&adapter, features.as_slice(), &native, wanted_limits) {

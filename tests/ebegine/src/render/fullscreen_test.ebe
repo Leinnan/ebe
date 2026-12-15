@@ -3,7 +3,7 @@
 
 use core::math3d::{Mat4, Vec3, Vec4};
 use ebegine::gpu;
-use ebegine::gpu::{Format, Texture, TextureDesc};
+use ebegine::gpu::{Format, GpuDesc, Texture, TextureDesc, Tier};
 use ebegine::post::{Backdrop, BackdropSettings, FullscreenPass, GodRays, GodRaySettings, Input, Laid, light_on_screen};
 use ebegine::render::{Camera, DrawList, FrameGraph, Lighting, SceneSettings, SceneTargets, ViewId, Viewport};
 
@@ -94,13 +94,11 @@ fn the_light_is_found_on_the_screen_ahead_and_not_behind() {
     assert_eq(s, 0.0);
 }
 
-#[test]
-fn god_rays_shine_into_what_stands_against_a_bright_sky() {
-    let mut stage = stage(Format::Rgba16Float);
+fn god_rays_shine(stage: &mut Stage) {
     let mut rays = GodRays::new(&stage.gpu, &mut stage.library).unwrap();
     let view = Camera::perspective(1.0).looking_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y).seen_in(Viewport::new(64, 64));
-    let plate = plate(&stage, 1.5);
-    let black = stage.renderer.material(&stage.gpu, &plain(&stage, Vec4::new(0.0, 0.0, 0.0, 1.0)));
+    let plate = plate(stage, 1.5);
+    let black = stage.renderer.material(&stage.gpu, &plain(stage, Vec4::new(0.0, 0.0, 0.0, 1.0)));
     let mut list = DrawList::new();
     list.draw(&plate, &black, Mat4::IDENTITY);
     let mut graph = FrameGraph::new();
@@ -116,20 +114,32 @@ fn god_rays_shine_into_what_stands_against_a_bright_sky() {
         (scene, added)
     };
     // the light behind the camera: none, and the plate stays black
-    let (scene, added) = draw(&mut stage, &mut graph, &mut rays, Vec3::new(0.0, 0.0, 1.0));
+    let (scene, added) = draw(stage, &mut graph, &mut rays, Vec3::new(0.0, 0.0, 1.0));
     assert(!added);
-    assert(light_at(&stage, &scene.color, 32, 32).length() < 0.001);
+    assert(light_at(stage, &scene.color, 32, 32).length() < 0.001);
     // the light just above the plate: the sky past its edge smeared into it
-    let (scene, added) = draw(&mut stage, &mut graph, &mut rays, Vec3::new(0.0, 0.05, -1.0));
+    let (scene, added) = draw(stage, &mut graph, &mut rays, Vec3::new(0.0, 0.05, -1.0));
     assert(added);
     let n = graph.passes().len();
     assert_eq((graph.passes()[n - 3].as_str(), graph.passes()[n - 2].as_str(), graph.passes()[n - 1].as_str()), ("god rays mask", "god rays", "god rays add"));
-    let inside = light_at(&stage, &scene.color, 32, 40);
+    let inside = light_at(stage, &scene.color, 32, 40);
     assert(inside.x > 0.02);
     // more near the light than far below it, and the sky brighter for it too
-    assert(light_at(&stage, &scene.color, 32, 22).x > light_at(&stage, &scene.color, 32, 44).x);
-    assert(light_at(&stage, &scene.color, 4, 4).x >= 2.999);
-    assert(clean(&mut stage));
+    assert(light_at(stage, &scene.color, 32, 22).x > light_at(stage, &scene.color, 32, 44).x);
+    assert(light_at(stage, &scene.color, 4, 4).x >= 2.999);
+    assert(clean(stage));
+}
+
+#[test]
+fn god_rays_shine_into_what_stands_against_a_bright_sky() {
+    let mut stage = stage(Format::Rgba16Float);
+    god_rays_shine(&mut stage);
+}
+
+#[test]
+fn god_rays_shine_on_a_baseline_device() {
+    let mut stage = stage_on(Format::Rgba16Float, &GpuDesc::at_most(Tier::Baseline));
+    god_rays_shine(&mut stage);
 }
 
 #[test]
