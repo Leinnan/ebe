@@ -338,6 +338,9 @@ pub struct FnDecl {
     pub link_lib: Option<String>,
     /// Symbol to link against when it differs from the function name: `#[link_name("sqrt")]`.
     pub link_name: Option<String>,
+    /// An extern function whose operation the compiler understands: `#[builtin("sqrt")]`.
+    #[serde(default)]
+    pub builtin: Option<String>,
     /// Marked `#[test]`: run by `ebe test`.
     pub test: Option<TestAttr>,
     /// Marked `#[track_caller]`: panics inside, and `caller_location()`, report where the
@@ -844,6 +847,7 @@ const ATTRIBUTES: &[(&str, &str)] = &[
     ("inline", "functions outside `extern` blocks"),
     ("keep_order", "structs"),
     ("link_name", "functions in `extern` blocks"),
+    ("builtin", "functions in `extern` blocks"),
     ("must_use", "functions, structs and enums"),
     ("optimize", "functions outside `extern` blocks"),
     ("reflect", "structs and enums"),
@@ -1068,7 +1072,7 @@ impl Ctx<'_> {
         let is_method = parent_impl.is_some() || parent_trait.is_some();
         let inherent = parent_impl.is_some_and(|i| self.tree.impls[i as usize].trait_ref.is_none());
         let allowed: &[&str] = match (&extern_abi, is_method) {
-            (Some(_), _) => &["deprecated", "link_name", "must_use"],
+            (Some(_), _) => &["builtin", "deprecated", "link_name", "must_use"],
             (None, false) => &["cold", "deprecated", "export", "inline", "must_use", "optimize", "test", "track_caller"],
             (None, true) if inherent => &["cold", "deprecated", "inline", "must_use", "optimize", "track_caller"],
             (None, true) => &["cold", "deprecated", "inline", "must_use", "optimize"],
@@ -1145,6 +1149,9 @@ impl Ctx<'_> {
                 link_lib,
                 link_name: ast::attrs(f.syntax())
                     .find(|a| a.name().as_deref() == Some("link_name"))
+                    .and_then(|a| a.first_string()),
+                builtin: ast::attrs(f.syntax())
+                    .find(|a| a.name().as_deref() == Some("builtin"))
                     .and_then(|a| a.first_string()),
                 test,
                 track_caller: allowed.contains(&"track_caller") && ast::has_attr(f.syntax(), "track_caller"),

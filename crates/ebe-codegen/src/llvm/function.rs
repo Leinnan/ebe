@@ -1253,9 +1253,8 @@ impl<'cx> Lower<'_, 'cx, '_> {
         self.copy(dst, scratch, piece.bytes)
     }
 
-    /// Lower direct calls to pure C math library functions (`sqrtf`, `sinf`, `cosf`,
-    /// `floorf`, ...) to their LLVM intrinsics so LLVM avoids `errno` fallback branches and
-    /// can emit single hardware instructions or fused `sincos`.
+    /// Lower calls to compiler-known math operations to their LLVM intrinsics. LLVM can
+    /// emit single instructions, drop `errno` fallback branches and vectorize these calls.
     fn try_math_intrinsic(
         &mut self,
         callee: &Callee,
@@ -1264,40 +1263,41 @@ impl<'cx> Lower<'_, 'cx, '_> {
         dest_align: u32,
     ) -> Result<bool, LowerError> {
         let Callee::Fn(id, targs) = callee else { return Ok(false) };
-        if !targs.is_empty() || args.len() != 1 {
+        if !targs.is_empty() {
             return Ok(false);
         }
         let Some(sig) = self.unit.env.fn_sig(*id) else { return Ok(false) };
-        if !sig.is_extern {
-            return Ok(false);
-        }
-        let link = sig.link_name.as_deref().unwrap_or(sig.name.as_str());
-        let (intrinsic, expected) = match link {
-            "sqrtf" => ("llvm.sqrt", Ty::Float(FloatTy::F32)),
-            "sqrt" => ("llvm.sqrt", Ty::Float(FloatTy::F64)),
-            "floorf" => ("llvm.floor", Ty::Float(FloatTy::F32)),
-            "floor" => ("llvm.floor", Ty::Float(FloatTy::F64)),
-            "ceilf" => ("llvm.ceil", Ty::Float(FloatTy::F32)),
-            "ceil" => ("llvm.ceil", Ty::Float(FloatTy::F64)),
-            "truncf" => ("llvm.trunc", Ty::Float(FloatTy::F32)),
-            "trunc" => ("llvm.trunc", Ty::Float(FloatTy::F64)),
-            "roundf" => ("llvm.round", Ty::Float(FloatTy::F32)),
-            "round" => ("llvm.round", Ty::Float(FloatTy::F64)),
-            "fabsf" => ("llvm.fabs", Ty::Float(FloatTy::F32)),
-            "fabs" => ("llvm.fabs", Ty::Float(FloatTy::F64)),
-            "sinf" => ("llvm.sin", Ty::Float(FloatTy::F32)),
-            "sin" => ("llvm.sin", Ty::Float(FloatTy::F64)),
-            "cosf" => ("llvm.cos", Ty::Float(FloatTy::F32)),
-            "cos" => ("llvm.cos", Ty::Float(FloatTy::F64)),
+        let Some(builtin) = sig.builtin.as_deref() else { return Ok(false) };
+        let (intrinsic, arity) = match builtin {
+            "sqrt" => ("llvm.sqrt", 1),
+            "floor" => ("llvm.floor", 1),
+            "ceil" => ("llvm.ceil", 1),
+            "trunc" => ("llvm.trunc", 1),
+            "round" => ("llvm.round", 1),
+            "fabs" => ("llvm.fabs", 1),
+            "sin" => ("llvm.sin", 1),
+            "cos" => ("llvm.cos", 1),
+            "exp" => ("llvm.exp", 1),
+            "log" => ("llvm.log", 1),
+            "log10" => ("llvm.log10", 1),
+            "log2" => ("llvm.log2", 1),
+            "pow" => ("llvm.pow", 2),
+            "fma" => ("llvm.fma", 3),
             _ => return Ok(false),
         };
-        if !matches!(sig.params.as_slice(), [(_, p)] if *p == expected) || sig.ret != expected {
+        let Some(expected) = sig.params.first().map(|(_, ty)| ty.clone()) else { return Ok(false) };
+        if args.len() != arity
+            || !matches!(&expected, Ty::Float(FloatTy::F32 | FloatTy::F64))
+            || sig.params.iter().any(|(_, ty)| *ty != expected)
+            || sig.ret != expected
+        {
             return Ok(false);
         }
-        let val = self.scalar(&args[0])?;
-        let ty = val.get_type();
+        let vals = args.iter().map(|a| self.scalar(a)).collect::<Result<Vec<_>, _>>()?;
+        let llvm_ty = vals[0].get_type();
+        let refs = vals.iter().map(|v| (*v).into()).collect::<Vec<_>>();
         let res = self
-            .intrinsic(intrinsic, &[ty], &[val.into()])?
+            .intrinsic(intrinsic, &[llvm_ty], &refs)?
             .try_as_basic_value()
             .unwrap_basic();
         self.store_aligned(dest, res, dest_align)?;

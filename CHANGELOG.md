@@ -110,6 +110,9 @@ vendored packages, by month, newest first.
 
 ### Added
 
+- Core: the float methods, `core::math` and the angle-based constructors of
+  `core::math3d` can run in `const fn` and constant initializers. Common math operations
+  lower to hardware instructions or LLVM intrinsics at run time. See [`core::math`](docs/language/core-library.md#numbers).
 - Language: `#[cfg(..)]` can go on a statement, a match arm and a field of a struct literal.
   See [`#[cfg]` inside a function
   body](docs/language/calling-c.md#cfg-inside-a-function-body).

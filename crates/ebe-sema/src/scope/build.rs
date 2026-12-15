@@ -925,6 +925,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                 variadic: false,
                 link_lib: None,
                 link_name: None,
+                builtin: None,
                 export: None,
                 has_body: true,
                 is_pub: sig.is_pub,
@@ -1406,6 +1407,12 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                             || b.trait_ref.args.iter().any(Ty::has_proj)
                             || !b.assoc_eq.is_empty()
                     });
+                if f.builtin.is_some() && !is_core_package(&input.path) {
+                    local.push(Diagnostic::error(
+                        def.name_span,
+                        "`#[builtin]` is for the math declarations of the core library",
+                    ));
+                }
                 let sig = FnSig {
                     id,
                     name: def.name.clone(),
@@ -1420,6 +1427,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     variadic: f.variadic,
                     link_lib: f.link_lib.clone(),
                     link_name: f.link_name.clone(),
+                    builtin: f.builtin.clone(),
                     export: f.export.clone(),
                     has_body: f.has_body,
                     is_pub: def.is_pub,
@@ -1577,6 +1585,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     variadic: false,
                     link_lib: None,
                     link_name: None,
+                    builtin: None,
                     export: None,
                     has_body: true,
                     is_pub: def.is_pub,
@@ -1617,6 +1626,7 @@ pub fn build_package(input: &PackageInput, env: &Env) -> PackageScope {
                     variadic: false,
                     link_lib: None,
                     link_name: None,
+                    builtin: None,
                     export: None,
                     has_body: true,
                     is_pub: def.is_pub,

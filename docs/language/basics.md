@@ -192,7 +192,11 @@ yet.
 A function marked `const fn` can run during compilation (compile-time function evaluation).
 It may use local variables, mutation, loops, `if`, `match`, structs, enums and arrays, and
 it may call other `const fn` functions. It cannot call non-const functions or read `static`
-items.
+items. The float methods and the functions of `core::math` are `const fn`, so constants can
+use `sqrt`, `sin` and the other math functions; `core::math3d` rotations and transforms can
+be constants too. The compiler evaluates these calls itself rather than calling the build
+machine's math library, so their values do not depend on that machine. See the rounding
+rules under [the core library](core-library.md#numbers).
 
 A `const { ... }` block evaluates its body during compilation and embeds the result as
 read-only data. A `const` block cannot read runtime variables from the enclosing function,

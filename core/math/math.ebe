@@ -6,6 +6,7 @@
 //! * [sqrt], [pow], [exp], [ln] and [log10].
 //! * [sin], [cos], [tan] and [atan2], with angles in radians, and the constant [PI].
 //! * [floor], [ceil], [round] and [trunc] for rounding.
+//! * [fma] to multiply and add with one rounding.
 //! * [abs], [min], [max] and [clamp].
 //!
 //! ```
@@ -17,40 +18,64 @@
 //! math::round(math::PI * 100.0)     // => 314.0
 //! ```
 //!
-//! The functions call the C math library, except [abs], [min], [max] and [clamp].
+//! Every function can run during compilation, in a `const fn` or a constant initializer.
+//! At run time the compiler uses a hardware instruction or LLVM intrinsic where it has one
+//! that preserves the function's result, and the platform's C math library otherwise.
+//! Compile-time values use the compiler's software implementations, so they do not depend
+//! on the build machine. [sqrt], [floor], [ceil], [round], [trunc] and [abs] give the same
+//! bits at compile time and run time. The other functions round to within a few units in
+//! the last place, and their values may differ between platforms and between compile time
+//! and run time by that much.
 //!
 //! The same operations, and more (`cbrt`, `log2`, `hypot`, `lerp`, `to_radians`), are
 //! methods of `f64` and `f32`: `x.sqrt()`, `angle.sin()`. On an `f32` the methods compute in
-//! `f32` precision. [core::min], [core::max] and [core::clamp] work for any type that can be
-//! compared with `<`.
+//! `f32` precision. Those methods and the constructors of `core::math3d` that only use them
+//! also run during compilation. [core::min], [core::max] and [core::clamp] work for any
+//! type that can be compared with `<`.
 
 extern "C" {
     #[link_name("sqrt")]
+    #[builtin("sqrt")]
     fn c_sqrt(x: f64) -> f64;
     #[link_name("pow")]
+    #[builtin("pow")]
     fn c_pow(x: f64, y: f64) -> f64;
     #[link_name("sin")]
+    #[builtin("sin")]
     fn c_sin(x: f64) -> f64;
     #[link_name("cos")]
+    #[builtin("cos")]
     fn c_cos(x: f64) -> f64;
     #[link_name("floor")]
+    #[builtin("floor")]
     fn c_floor(x: f64) -> f64;
     #[link_name("ceil")]
+    #[builtin("ceil")]
     fn c_ceil(x: f64) -> f64;
     #[link_name("round")]
+    #[builtin("round")]
     fn c_round(x: f64) -> f64;
     #[link_name("trunc")]
+    #[builtin("trunc")]
     fn c_trunc(x: f64) -> f64;
     #[link_name("tan")]
+    #[builtin("tan")]
     fn c_tan(x: f64) -> f64;
     #[link_name("atan2")]
+    #[builtin("atan2")]
     fn c_atan2(y: f64, x: f64) -> f64;
     #[link_name("exp")]
+    #[builtin("exp")]
     fn c_exp(x: f64) -> f64;
     #[link_name("log")]
+    #[builtin("log")]
     fn c_log(x: f64) -> f64;
     #[link_name("log10")]
+    #[builtin("log10")]
     fn c_log10(x: f64) -> f64;
+    #[link_name("fma")]
+    #[builtin("fma")]
+    fn c_fma(x: f64, y: f64, z: f64) -> f64;
 }
 
 // Linux keeps these in a library of their own; Windows' C library has them itself.
@@ -65,89 +90,107 @@ extern "C" {
 /// same number as `f64::PI`.
 pub const PI: f64 = 3.141592653589793;
 
+/// Twice [PI], one full turn in radians.
+pub const TAU: f64 = 6.283185307179586;
+
+/// The base of natural logarithms.
+pub const E: f64 = 2.718281828459045;
+
+/// Half of [PI], a right angle in radians.
+pub const FRAC_PI_2: f64 = 1.5707963267948966;
+
+/// The natural logarithm of 2.
+pub const LN_2: f64 = 0.6931471805599453;
+
 /// The square root of `x`; NaN for a negative number.
-pub fn sqrt(x: f64) -> f64 {
+pub const fn sqrt(x: f64) -> f64 {
     unchecked { c_sqrt(x) }
 }
 
 /// `x` raised to the power `y`.
-pub fn pow(x: f64, y: f64) -> f64 {
+pub const fn pow(x: f64, y: f64) -> f64 {
     unchecked { c_pow(x, y) }
 }
 
 /// The sine of `x`, an angle in radians.
-pub fn sin(x: f64) -> f64 {
+pub const fn sin(x: f64) -> f64 {
     unchecked { c_sin(x) }
 }
 
 /// The cosine of `x`, an angle in radians.
-pub fn cos(x: f64) -> f64 {
+pub const fn cos(x: f64) -> f64 {
     unchecked { c_cos(x) }
 }
 
+/// `x * y + z`, rounded once from the exact result. It is more accurate than separate
+/// multiplication and addition.
+pub const fn fma(x: f64, y: f64, z: f64) -> f64 {
+    unchecked { c_fma(x, y, z) }
+}
+
 /// The largest whole number not above `x`.
-pub fn floor(x: f64) -> f64 {
+pub const fn floor(x: f64) -> f64 {
     unchecked { c_floor(x) }
 }
 
 /// The smallest whole number not below `x`.
-pub fn ceil(x: f64) -> f64 {
+pub const fn ceil(x: f64) -> f64 {
     unchecked { c_ceil(x) }
 }
 
 /// `x` without its sign.
-pub fn abs(x: f64) -> f64 {
+pub const fn abs(x: f64) -> f64 {
     if x < 0.0 { 0.0 - x } else { x }
 }
 
 /// The nearest whole number, halfway cases away from zero.
-pub fn round(x: f64) -> f64 {
+pub const fn round(x: f64) -> f64 {
     unchecked { c_round(x) }
 }
 
 /// The whole part of `x`.
-pub fn trunc(x: f64) -> f64 {
+pub const fn trunc(x: f64) -> f64 {
     unchecked { c_trunc(x) }
 }
 
 /// The tangent of `x`, an angle in radians.
-pub fn tan(x: f64) -> f64 {
+pub const fn tan(x: f64) -> f64 {
     unchecked { c_tan(x) }
 }
 
 /// The angle of the point `(x, y)`, in radians.
-pub fn atan2(y: f64, x: f64) -> f64 {
+pub const fn atan2(y: f64, x: f64) -> f64 {
     unchecked { c_atan2(y, x) }
 }
 
 /// `e` raised to the power `x`.
-pub fn exp(x: f64) -> f64 {
+pub const fn exp(x: f64) -> f64 {
     unchecked { c_exp(x) }
 }
 
 /// The natural logarithm.
-pub fn ln(x: f64) -> f64 {
+pub const fn ln(x: f64) -> f64 {
     unchecked { c_log(x) }
 }
 
 /// The logarithm of `x` in base 10.
-pub fn log10(x: f64) -> f64 {
+pub const fn log10(x: f64) -> f64 {
     unchecked { c_log10(x) }
 }
 
 /// Returns the smaller of `a` and `b`, as `a.min(b)` does. When one is NaN, it returns the
 /// other.
-pub fn min(a: f64, b: f64) -> f64 {
+pub const fn min(a: f64, b: f64) -> f64 {
     a.min(b)
 }
 
 /// Returns the larger of `a` and `b`, as `a.max(b)` does. When one is NaN, it returns the
 /// other.
-pub fn max(a: f64, b: f64) -> f64 {
+pub const fn max(a: f64, b: f64) -> f64 {
     a.max(b)
 }
 
 /// `x` limited to the range `low..=high`.
-pub fn clamp(x: f64, low: f64, high: f64) -> f64 {
+pub const fn clamp(x: f64, low: f64, high: f64) -> f64 {
     min(max(x, low), high)
 }

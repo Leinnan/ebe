@@ -362,6 +362,9 @@ impl EvalCx<'_, '_> {
             Callee::Fn(id, targs) => {
                 // Detect panic / assert / bounds-panic calls and surface their message cleanly.
                 if let Some(sig) = self.env.fn_sig(*id) {
+                    if let Some(name) = &sig.builtin {
+                        return eval_builtin(name, &args);
+                    }
                     if sig.name.starts_with("panic") || sig.name == "assert_failed" || sig.name == "const_assert_failed" {
                         let msg = args
                             .iter()
@@ -891,5 +894,80 @@ fn vals_eq(a: &Val, b: &Val) -> bool {
             vx == vy && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| vals_eq(x, y))
         }
         _ => false,
+    }
+}
+
+/// A compiler-known floating-point operation, evaluated in software so the same source
+/// produces the same constant on every build machine.
+fn eval_builtin(name: &str, args: &[Val]) -> Result<Val, String> {
+    fn number(name: &str, v: &Val) -> Result<(f64, FloatTy), String> {
+        match v {
+            Val::Float(bits, f) => Ok((f64::from_bits(*bits), *f)),
+            _ => Err(format!("builtin `{name}` expects a floating-point argument")),
+        }
+    }
+    fn unary(name: &str, args: &[Val], f: impl Fn(f64) -> f64, ff: impl Fn(f32) -> f32) -> Result<Val, String> {
+        let (x, ty) = number(name, args.first().ok_or_else(|| format!("builtin `{name}` needs an argument"))?)?;
+        if args.len() != 1 {
+            return Err(format!("builtin `{name}` takes one argument"));
+        }
+        Ok(match ty {
+            FloatTy::F64 => Val::Float(f(x).to_bits(), ty),
+            FloatTy::F32 => Val::Float((ff(x as f32) as f64).to_bits(), ty),
+        })
+    }
+    fn binary(name: &str, args: &[Val], f: impl Fn(f64, f64) -> f64, ff: impl Fn(f32, f32) -> f32) -> Result<Val, String> {
+        if args.len() != 2 {
+            return Err(format!("builtin `{name}` takes two arguments"));
+        }
+        let (x, ty) = number(name, &args[0])?;
+        let (y, ty2) = number(name, &args[1])?;
+        if ty != ty2 {
+            return Err(format!("builtin `{name}` arguments have different types"));
+        }
+        Ok(match ty {
+            FloatTy::F64 => Val::Float(f(x, y).to_bits(), ty),
+            FloatTy::F32 => Val::Float((ff(x as f32, y as f32) as f64).to_bits(), ty),
+        })
+    }
+    fn ternary(name: &str, args: &[Val], f: impl Fn(f64, f64, f64) -> f64, ff: impl Fn(f32, f32, f32) -> f32) -> Result<Val, String> {
+        if args.len() != 3 {
+            return Err(format!("builtin `{name}` takes three arguments"));
+        }
+        let (x, ty) = number(name, &args[0])?;
+        let (y, ty2) = number(name, &args[1])?;
+        let (z, ty3) = number(name, &args[2])?;
+        if ty != ty2 || ty != ty3 {
+            return Err(format!("builtin `{name}` arguments have different types"));
+        }
+        Ok(match ty {
+            FloatTy::F64 => Val::Float(f(x, y, z).to_bits(), ty),
+            FloatTy::F32 => Val::Float((ff(x as f32, y as f32, z as f32) as f64).to_bits(), ty),
+        })
+    }
+    match name {
+        "sqrt" => unary(name, args, libm::sqrt, libm::sqrtf),
+        "cbrt" => unary(name, args, libm::cbrt, libm::cbrtf),
+        "exp" => unary(name, args, libm::exp, libm::expf),
+        "log" => unary(name, args, libm::log, libm::logf),
+        "log10" => unary(name, args, libm::log10, libm::log10f),
+        "log2" => unary(name, args, libm::log2, libm::log2f),
+        "sin" => unary(name, args, libm::sin, libm::sinf),
+        "cos" => unary(name, args, libm::cos, libm::cosf),
+        "tan" => unary(name, args, libm::tan, libm::tanf),
+        "asin" => unary(name, args, libm::asin, libm::asinf),
+        "acos" => unary(name, args, libm::acos, libm::acosf),
+        "atan" => unary(name, args, libm::atan, libm::atanf),
+        "floor" => unary(name, args, libm::floor, libm::floorf),
+        "ceil" => unary(name, args, libm::ceil, libm::ceilf),
+        "round" => unary(name, args, libm::round, libm::roundf),
+        "trunc" => unary(name, args, libm::trunc, libm::truncf),
+        "fabs" => unary(name, args, libm::fabs, libm::fabsf),
+        "pow" => binary(name, args, libm::pow, libm::powf),
+        "fma" => ternary(name, args, libm::fma, libm::fmaf),
+        "atan2" => binary(name, args, libm::atan2, libm::atan2f),
+        "hypot" => binary(name, args, libm::hypot, libm::hypotf),
+        "fmod" => binary(name, args, libm::fmod, libm::fmodf),
+        _ => Err(format!("builtin `{name}` is not supported in constant evaluation")),
     }
 }

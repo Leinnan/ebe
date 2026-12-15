@@ -243,8 +243,17 @@ Methods of the integer types:
 | Unsigned integers | `is_power_of_two`, `next_power_of_two`, `widening_mul` (the whole product as low and high halves) |
 
 `core::math` has the same operations as free functions on `f64`, for code that reads better
-with the function form: `sqrt`, `pow`, `exp`, `ln`, `log10`, `sin`, `cos`, `tan`, `atan2`,
-`floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `clamp` and the constant `PI`.
+with the function form. These are `sqrt`, `pow`, `exp`, `ln`, `log10`, `sin`, `cos`, `tan`,
+`atan2`, `fma`, `floor`, `ceil`, `round`, `trunc`, `abs`, `min`, `max`, `clamp`, and the constants
+`PI`, `TAU`, `E`, `FRAC_PI_2` and `LN_2`.
+
+The float methods and these functions can run during compilation, so a constant angle,
+rotation or transform needs no calculation when the program starts. `sqrt`, `floor`, `ceil`,
+`round`, `trunc` and `abs` have the same bits at compile time and run time. A function whose
+result comes from a mathematical approximation, such as `sin` or `exp`, is within a few
+units in the last place of the exact result. It may differ by that much between platforms
+or between a compile-time and a run-time call. At run time, common operations use hardware
+instructions or LLVM intrinsics where the target has an equivalent.
 
 ### SIMD vectors
 

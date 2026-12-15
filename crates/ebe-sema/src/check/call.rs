@@ -23,7 +23,7 @@ impl<'a> Checker<'a> {
             let what = format!("calling unchecked function `{}`", sig.name);
             self.require_unchecked(span, &what);
         }
-        if self.in_const > 0 && !sig.is_const {
+        if self.in_const > 0 && !sig.is_const && sig.builtin.is_none() {
             self.error(span, format!("cannot call non-const function `{}` in a constant context", sig.name));
         }
         self.reject_destructor(id, span);

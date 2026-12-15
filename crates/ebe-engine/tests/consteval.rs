@@ -223,3 +223,26 @@ fn main() {
     );
     assert_eq!(out, "1 8 16 4\n");
 }
+
+#[test]
+fn math_functions_run_during_constant_evaluation() {
+    let out = run_single(
+        r#"
+use core::math;
+
+const ROOT: f64 = math::sqrt(2.0);
+const ANGLE: f64 = math::sin(math::FRAC_PI_2);
+const fn length(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+
+fn main() {
+    assert((ROOT * ROOT - 2.0).abs() < 1e-15);
+    assert((ANGLE - 1.0).abs() < 1e-15);
+    assert_eq(length(3.0, 4.0), 5.0);
+    println("ok");
+}
+"#,
+    );
+    assert_eq!(out, "ok\n");
+}

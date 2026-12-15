@@ -423,6 +423,9 @@ pub struct FnSig {
     pub link_lib: Option<String>,
     /// Linker symbol of an extern function when it differs from its name.
     pub link_name: Option<String>,
+    /// The compiler's name for the operation of an extern function such as `sqrt`.
+    #[serde(default)]
+    pub builtin: Option<String>,
     /// The name an `#[export]` function has for C, which is its symbol.
     pub export: Option<String>,
     pub has_body: bool,
