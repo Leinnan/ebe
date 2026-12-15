@@ -7,8 +7,11 @@ separately, in [Running speed](#running-speed).
 - The projects, the method and what the numbers do not show:
   [benchmarks/README.md](../benchmarks/README.md).
 - Every table and every single timing of the latest run:
-  [the full report](../benchmarks/results/2026-12-04-apple-m5-max.md) and its
-  [JSON](../benchmarks/results/2026-12-04-apple-m5-max.json).
+  [the full report](../benchmarks/results/2026-12-15b-apple-m5-max.md) and its
+  [JSON](../benchmarks/results/2026-12-15b-apple-m5-max.json).
+- The earlier run of 2026-12-15, before the latest rebuild-path changes:
+  [report](../benchmarks/results/2026-12-15-apple-m5-max.md) and
+  [JSON](../benchmarks/results/2026-12-15-apple-m5-max.json).
 - The runs of 2026-11-28, the source of [Optimized builds](#optimized-builds) and of
   [What changed since the first run](benchmarks/history.md#what-changed-since-the-first-run):
   [report](../benchmarks/results/2026-11-28b-apple-m5-max.md) and
@@ -17,15 +20,15 @@ separately, in [Running speed](#running-speed).
   [JSON](../benchmarks/results/2026-11-28-apple-m5-max.json).
 - Earlier measurements, each with its date: [History](benchmarks/history.md).
 
-Unless a section states another date, the numbers below are from 2026-12-04, on an Apple
-M5 Max (18 cores, Darwin 25.5.0 arm64). Ebe was a release build at commit `9aee692`,
-without the LLVM backend, as the installer ships it. Rust was rustc 1.100.0 (0ef1bc386
-2026-11-09).
+Unless a section states another date, the numbers below are from 2026-12-15, on an Apple
+M5 Max (18 cores, Darwin 25.6.0 arm64). Ebe was a release build at commit `78c96bd6`,
+without the LLVM backend, as the installer ships it. Rust was rustc 1.100.1 (20ddd0171
+2026-11-25).
 
-Each number is the median of five runs of the command, timed from start to exit. A
-measurement stopped repeating once it had three runs and had taken 30 seconds, so the
-slowest Cargo builds have three or four runs. `hello`, `wordfreq`,
-`workspace` and `interp` are written by hand. The `gen-…` projects are generated.
+Each number is the median of up to seven runs of the command, timed from start to exit. A
+measurement stopped repeating once it had three runs and had taken 60 seconds, so the
+slowest Cargo builds have fewer than seven runs. `hello`, `wordfreq`, `workspace` and
+`interp` are written by hand. The `gen-…` projects are generated.
 
 ## Building while developing
 
@@ -34,56 +37,49 @@ by default. "After an edit" is a rebuild after changing a number inside one func
 
 | Project | Lines | From nothing: Ebe | cargo | cargo ÷ Ebe | After an edit: Ebe | cargo | cargo ÷ Ebe |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `hello` | 5 | 166 ms | 188 ms | 1.13× | 31.2 ms | 183 ms | 5.86× |
-| `wordfreq` | 180 | 164 ms | 293 ms | 1.78× | 33.9 ms | 267 ms | 7.89× |
-| `workspace` | 553 | 180 ms | 313 ms | 1.74× | 33.3 ms | 246 ms | 7.40× |
-| `interp` | 1,687 | 186 ms | 374 ms | 2.01× | 37.1 ms | 269 ms | 7.23× |
-| `gen-deps` | 5,269 | 190 ms | 353 ms | 1.86× | 37.1 ms | 255 ms | 6.88× |
-| `gen-wide-s` | 5,874 | 185 ms | 365 ms | 1.97× | 36.3 ms | 242 ms | 6.67× |
-| `gen-generic` | 9,665 | 316 ms | 3.96 s | 12.5× | 60.1 ms | 619 ms | 10.3× |
-| `gen-wide-m` | 58,389 | 267 ms | 1.91 s | 7.15× | 47.2 ms | 737 ms | 15.6× |
-| `gen-game` | 168,189 | 758 ms | 9.95 s | 13.1× | 81.1 ms | 2.37 s | 29.2× |
-| `gen-wide-l` | 233,589 | 569 ms | 7.31 s | 12.9× | 78.4 ms | 2.29 s | 29.2× |
+| `hello` | 5 | 211 ms | 193 ms | 0.92× | 33.8 ms | 187 ms | 5.53× |
+| `wordfreq` | 180 | 245 ms | 300 ms | 1.23× | 40.1 ms | 265 ms | 6.60× |
+| `workspace` | 553 | 247 ms | 313 ms | 1.27× | 36.3 ms | 246 ms | 6.77× |
+| `interp` | 1,687 | 252 ms | 377 ms | 1.49× | 42.9 ms | 265 ms | 6.17× |
+| `gen-deps` | 5,269 | 253 ms | 349 ms | 1.38× | 41.5 ms | 259 ms | 6.25× |
+| `gen-wide-s` | 5,874 | 255 ms | 384 ms | 1.51× | 40.9 ms | 251 ms | 6.13× |
+| `gen-generic` | 9,665 | 335 ms | 3.82 s | 11.4× | 64.3 ms | 604 ms | 9.38× |
+| `gen-wide-m` | 58,389 | 320 ms | 1.92 s | 5.99× | 51.2 ms | 803 ms | 15.7× |
+| `gen-game` | 168,189 | 1.01 s | 9.29 s | 9.16× | 89.0 ms | 2.14 s | 24.0× |
+| `gen-wide-l` | 233,589 | 629 ms | 6.84 s | 10.9× | 87.1 ms | 2.18 s | 25.0× |
 
 ## What the numbers say
 
 ### Rebuilding after an edit
 
 Rebuilding after an edit is where Ebe is furthest ahead, and the gap grows with the
-project. A rebuild after a change inside a function takes Ebe 30 to 80 ms at every size
-measured, because one file is checked again, one object is generated again and the
-program is linked again. Cargo recompiles the crate the function is in. That takes 0.2 to
-0.3 s for the hand-written projects and 2.3 s for the 234,000-line project. `ebe check`
-after an edit stays under 15 ms on every project.
+project. A rebuild after a change inside a function takes Ebe 34 to 89 ms across the
+projects. One file is checked again, one object is generated again, and the program is
+linked again. Cargo recompiles the crate the function is in. That takes 0.2 to 0.3 s for
+the hand-written projects and 2.2 s for the 234,000-line project. `ebe check` after an edit
+takes 5.5 to 16.5 ms.
 
 ### Building from nothing
 
-From nothing, Ebe is ahead at every size, by more the larger the project. A cold
-`ebe build` of `hello` takes 166 ms against 188 ms for Cargo. Ebe starts a daemon and checks
-its core library from source, while Cargo has a standard library that is already
-compiled. From a few hundred to a few thousand lines, Ebe needs about half of Cargo's time.
-From 58,000 lines on, it needs a seventh to a thirteenth. `ebe check` reads, parses and
-checks the 234,000 lines in about a quarter of a second.
+From nothing, Ebe is faster on most projects and much faster on large ones. A cold
+`ebe build` of `hello` takes 211 ms against 193 ms for Cargo. Ebe starts a daemon and
+checks its core library from source. Cargo has a standard library that is already
+compiled. From a few hundred to a few thousand lines, Ebe takes 75 to 85% of Cargo's time.
+From 58,000 lines on, it needs one sixth to one eleventh. `ebe check` reads, parses and
+checks 234,000 lines in about 0.38 s.
 
-Small projects take longer from nothing than they did on 2026-11-28, while large projects
-got faster. [History](benchmarks/history.md#2026-11-28-to-2026-12-04-small-projects-slower-from-nothing)
-compares the two runs.
-
-### Optimized builds
-
-Optimized builds follow the same pattern in the 2026-11-28 run. From nothing they take Ebe
-about half of Cargo's time on most of the projects. Cargo's `release` profile does not
-compile incrementally, so every edit costs a full build there. Ebe's LLVM builds still
-generate code again only for what changed.
+The small projects are slower from nothing than they were on 2026-12-04, and large
+projects take longer too. The core library and language grew between the runs. The latest
+changes recovered the unchanged-build path and part of the edit path, but a cold build
+still parses and checks more library code. [History](benchmarks/history.md#2026-12-04-to-2026-12-15-more-language-and-recovery)
+compares the runs.
 
 ### Programs heavy in generic instances
 
 `gen-generic` puts 200 struct types through the collections and the derived operations.
-It is where the two compilers differ most in an optimized build: 9.52 times from nothing in
-the 2026-11-28 run, against at most 2.86 times for the other projects. In a development
-build from nothing it is 12.5 times, close to the two largest projects (13.1 times for
-`gen-game` and 12.9 times for `gen-wide-l`), with 9,665 lines against their 168,189 and
-233,589.
+In a development build from nothing it is 11.4 times faster than Cargo, close to the two
+largest projects (9.16 times for `gen-game` and 10.9 times for `gen-wide-l`), with 9,665
+lines against their 168,189 and 233,589.
 
 The likely reason, which these measurements do not prove, is that Rust compiles the derived
 `Clone`, `PartialEq`, `Hash`, `Ord` and `Debug` code of every type through LLVM. Ebe
@@ -95,44 +91,43 @@ Running the command again with nothing changed:
 
 | Project | Lines | Nothing changed: Ebe | cargo | cargo ÷ Ebe |
 |---|---:|---:|---:|---:|
-| `hello` | 5 | 6.39 ms | 102 ms | 16.0× |
-| `wordfreq` | 180 | 5.52 ms | 97.1 ms | 17.6× |
-| `workspace` | 553 | 7.59 ms | 96.4 ms | 12.7× |
-| `interp` | 1,687 | 7.36 ms | 98.2 ms | 13.3× |
-| `gen-deps` | 5,269 | 8.49 ms | 99.9 ms | 11.8× |
-| `gen-wide-s` | 5,874 | 6.44 ms | 102 ms | 15.8× |
-| `gen-generic` | 9,665 | 7.37 ms | 98.1 ms | 13.3× |
-| `gen-wide-m` | 58,389 | 9.86 ms | 99.9 ms | 10.1× |
-| `gen-game` | 168,189 | 7.51 ms | 104 ms | 13.8× |
-| `gen-wide-l` | 233,589 | 12.9 ms | 112 ms | 8.65× |
+| `hello` | 5 | 5.58 ms | 95.6 ms | 17.1× |
+| `wordfreq` | 180 | 6.03 ms | 101 ms | 16.7× |
+| `workspace` | 553 | 7.48 ms | 96.9 ms | 13.0× |
+| `interp` | 1,687 | 5.47 ms | 95.4 ms | 17.4× |
+| `gen-deps` | 5,269 | 6.81 ms | 100 ms | 14.7× |
+| `gen-wide-s` | 5,874 | 6.20 ms | 103 ms | 16.6× |
+| `gen-generic` | 9,665 | 7.58 ms | 97.0 ms | 12.8× |
+| `gen-wide-m` | 58,389 | 6.04 ms | 110 ms | 18.2× |
+| `gen-game` | 168,189 | 6.59 ms | 96.8 ms | 14.7× |
+| `gen-wide-l` | 233,589 | 8.71 ms | 107 ms | 12.3× |
 
-Since this run, a daemon that has the project in memory answers an unchanged build from the
-memo of the last build, as a restarted daemon already did. It no longer plans the link
-again. `benchmarks/results` has no full run with this change yet.
-[History](benchmarks/history.md#after-2026-12-04-unchanged-builds-answered-from-the-memo)
-has the spot measurements.
+The daemon answers an unchanged build from the memo of the last build. It checks the
+revision and the filesystem, then reports the executable already built. The latest changes
+avoid rewriting the editor configuration file on every build, which had added several
+milliseconds to the command.
 
 ## Debug information
 
 Ebe writes DWARF debug information by default, and `EBE_DEBUG_INFO=0` leaves it out. Debug
-information costs little time and adds about a fifth to the program's size:
+information changes build time little and adds about a fifth to the program's size:
 
 | Project | Cold, with | without | After an edit, with | without | Program, with | without |
 |---|---:|---:|---:|---:|---:|---:|
-| `hello` | 166 ms | 167 ms | 31.2 ms | 32.2 ms | 83 KiB | 74 KiB |
-| `wordfreq` | 164 ms | 164 ms | 33.9 ms | 34.1 ms | 118 KiB | 100 KiB |
-| `workspace` | 180 ms | 183 ms | 33.3 ms | 33.2 ms | 146 KiB | 121 KiB |
-| `interp` | 186 ms | 181 ms | 37.1 ms | 37.6 ms | 262 KiB | 221 KiB |
-| `gen-deps` | 190 ms | 186 ms | 37.1 ms | 35.3 ms | 377 KiB | 310 KiB |
-| `gen-wide-s` | 185 ms | 186 ms | 36.3 ms | 36.2 ms | 421 KiB | 348 KiB |
-| `gen-generic` | 316 ms | 308 ms | 60.1 ms | 58.5 ms | 4607 KiB | 3817 KiB |
-| `gen-wide-m` | 267 ms | 252 ms | 47.2 ms | 47.4 ms | 3392 KiB | 2763 KiB |
-| `gen-game` | 758 ms | 684 ms | 81.1 ms | 78.8 ms | 18803 KiB | 15477 KiB |
-| `gen-wide-l` | 569 ms | 504 ms | 78.4 ms | 75.7 ms | 13383 KiB | 10895 KiB |
+| `hello` | 211 ms | 210 ms | 33.8 ms | 60.4 ms | 142 KiB | 121 KiB |
+| `wordfreq` | 245 ms | 256 ms | 40.1 ms | 38.6 ms | 179 KiB | 148 KiB |
+| `workspace` | 247 ms | 246 ms | 36.3 ms | 36.0 ms | 208 KiB | 170 KiB |
+| `interp` | 252 ms | 252 ms | 42.9 ms | 42.5 ms | 326 KiB | 271 KiB |
+| `gen-deps` | 253 ms | 255 ms | 41.5 ms | 40.7 ms | 441 KiB | 362 KiB |
+| `gen-wide-s` | 255 ms | 255 ms | 40.9 ms | 40.5 ms | 487 KiB | 401 KiB |
+| `gen-generic` | 335 ms | 330 ms | 64.3 ms | 62.9 ms | 4733 KiB | 3919 KiB |
+| `gen-wide-m` | 320 ms | 320 ms | 51.2 ms | 50.4 ms | 3500 KiB | 2858 KiB |
+| `gen-game` | 1.01 s | 773 ms | 89.0 ms | 84.8 ms | 19080 KiB | 15622 KiB |
+| `gen-wide-l` | 629 ms | 615 ms | 87.1 ms | 83.5 ms | 13640 KiB | 11139 KiB |
 
-Cargo without debug information (`CARGO_PROFILE_DEV_DEBUG=0`) is in the full report. The
-comparisons barely move. Runs before 2026-12-04 compared Ebe, which already wrote debug
-information, with Cargo without debug information.
+Cargo without debug information (`CARGO_PROFILE_DEV_DEBUG=0`) is in the full report. Runs
+before 2026-12-04 compared Ebe, which already wrote debug information, with Cargo without
+debug information.
 
 ## Checking
 
@@ -140,16 +135,16 @@ information, with Cargo without debug information.
 
 | Project | Lines | From nothing: Ebe | cargo | cargo ÷ Ebe | After an edit: Ebe | cargo | cargo ÷ Ebe |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `hello` | 5 | 111 ms | 126 ms | 1.13× | 4.82 ms | 124 ms | 25.7× |
-| `wordfreq` | 180 | 114 ms | 143 ms | 1.25× | 6.24 ms | 133 ms | 21.3× |
-| `workspace` | 553 | 129 ms | 216 ms | 1.67× | 5.91 ms | 165 ms | 27.9× |
-| `interp` | 1,687 | 127 ms | 194 ms | 1.53× | 7.66 ms | 137 ms | 17.9× |
-| `gen-deps` | 5,269 | 131 ms | 276 ms | 2.12× | 7.54 ms | 197 ms | 26.2× |
-| `gen-wide-s` | 5,874 | 128 ms | 245 ms | 1.92× | 6.56 ms | 153 ms | 23.4× |
-| `gen-generic` | 9,665 | 130 ms | 839 ms | 6.46× | 10.1 ms | 282 ms | 28.1× |
-| `gen-wide-m` | 58,389 | 156 ms | 1.30 s | 8.33× | 8.41 ms | 440 ms | 52.4× |
-| `gen-game` | 168,189 | 221 ms | 5.01 s | 22.7× | 12.6 ms | 1.53 s | 122× |
-| `gen-wide-l` | 233,589 | 268 ms | 5.08 s | 19.0× | 13.3 ms | 1.63 s | 123× |
+| `hello` | 5 | 148 ms | 132 ms | 0.89× | 5.54 ms | 126 ms | 22.8× |
+| `wordfreq` | 180 | 210 ms | 158 ms | 0.75× | 9.10 ms | 145 ms | 16.0× |
+| `workspace` | 553 | 152 ms | 222 ms | 1.46× | 6.11 ms | 184 ms | 30.2× |
+| `interp` | 1,687 | 188 ms | 195 ms | 1.04× | 8.08 ms | 138 ms | 17.1× |
+| `gen-deps` | 5,269 | 189 ms | 280 ms | 1.49× | 8.08 ms | 196 ms | 24.3× |
+| `gen-wide-s` | 5,874 | 190 ms | 272 ms | 1.43× | 8.13 ms | 169 ms | 20.7× |
+| `gen-generic` | 9,665 | 220 ms | 847 ms | 3.85× | 12.8 ms | 273 ms | 21.4× |
+| `gen-wide-m` | 58,389 | 227 ms | 1.27 s | 5.58× | 9.72 ms | 427 ms | 44.0× |
+| `gen-game` | 168,189 | 443 ms | 5.17 s | 11.7× | 14.0 ms | 1.54 s | 110× |
+| `gen-wide-l` | 233,589 | 379 ms | 4.89 s | 12.9× | 16.5 ms | 1.51 s | 91.8× |
 
 ## Optimized builds
 
@@ -178,16 +173,16 @@ report.
 
 | Project | Lines | Development: Ebe | cargo | cargo ÷ Ebe |
 |---|---:|---:|---:|---:|
-| `hello` | 5 | 31.2 ms | 179 ms | 5.73× |
-| `wordfreq` | 180 | 34.6 ms | 250 ms | 7.21× |
-| `workspace` | 553 | 7.45 ms | 273 ms | 36.6× |
-| `interp` | 1,687 | 32.3 ms | 264 ms | 8.19× |
-| `gen-deps` | 5,269 | 9.90 ms | 292 ms | 29.5× |
-| `gen-wide-s` | 5,874 | 36.4 ms | 239 ms | 6.57× |
-| `gen-generic` | 9,665 | 78.5 ms | 616 ms | 7.85× |
-| `gen-wide-m` | 58,389 | 51.7 ms | 785 ms | 15.2× |
-| `gen-game` | 168,189 | 148 ms | 2.45 s | 16.5× |
-| `gen-wide-l` | 233,589 | 95.9 ms | 2.55 s | 26.6× |
+| `hello` | 5 | 35.5 ms | 181 ms | 5.09× |
+| `wordfreq` | 180 | 55.9 ms | 254 ms | 4.54× |
+| `workspace` | 553 | 7.51 ms | 273 ms | 36.4× |
+| `interp` | 1,687 | 36.6 ms | 265 ms | 7.25× |
+| `gen-deps` | 5,269 | 11.0 ms | 297 ms | 26.9× |
+| `gen-wide-s` | 5,874 | 41.6 ms | 242 ms | 5.82× |
+| `gen-generic` | 9,665 | 83.7 ms | 604 ms | 7.21× |
+| `gen-wide-m` | 58,389 | 57.6 ms | 840 ms | 14.6× |
+| `gen-game` | 168,189 | 162 ms | 2.31 s | 14.3× |
+| `gen-wide-l` | 233,589 | 105 ms | 2.34 s | 22.2× |
 
 ## A project the size of a ported game
 

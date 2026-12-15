@@ -29,7 +29,7 @@ test('duration and speedup formatters produce readable tabular strings', () => {
 
 test('loadBenchmarks loads real measurement JSONs with expected scenarios and projects', () => {
   const bundle = loadBenchmarks();
-  assert.equal(bundle.meta.date, '2026-12-04');
+  assert.equal(bundle.meta.date, '2026-12-15');
   assert.equal(bundle.heroMetrics.length, 4);
   assert.equal(bundle.runtime.length, 6);
 
@@ -45,7 +45,7 @@ test('loadBenchmarks loads real measurement JSONs with expected scenarios and pr
 
   const check = bundle.scenarios.find((s) => s.id === 'check-edit');
   const wideCheck = check?.rows.find((r) => r.project === 'gen-wide-l');
-  assert.ok(wideCheck && wideCheck.speedup > 100, 'expected >100x incremental check speedup on gen-wide-l');
+  assert.ok(wideCheck && wideCheck.speedup > 80, 'expected >80x incremental check speedup on gen-wide-l');
 
   const releaseRebuild = bundle.scenarios.find((s) => s.id === 'release-rebuild');
   assert.ok(releaseRebuild && releaseRebuild.rows.length === 9, 'LLVM release scenario loaded');

@@ -229,7 +229,7 @@ let cached: BenchmarkBundle | undefined;
 export function loadBenchmarks(): BenchmarkBundle {
   if (cached) return cached;
 
-  const latest = readJson('2026-12-04-apple-m5-max.json');
+  const latest = readJson('2026-12-15b-apple-m5-max.json');
   const llvmRun = readJson('2026-11-28b-apple-m5-max.json');
 
   const rebuildDev = buildRows(latest, 'ebe-cranelift', 'cargo-dev', 'body');
@@ -319,8 +319,8 @@ export function loadBenchmarks(): BenchmarkBundle {
   const wideLines = wideCheck ? wideCheck.lines : 234_000;
   const linesShort = `${Math.round(wideLines / 1000)},000`;
   const headline: Headline = {
-    checkMs: wideCheck ? formatDurationMs(wideCheck.ebeMs) : '13.3 ms',
-    rebuildMs: wideRebuild ? formatDurationMs(wideRebuild.ebeMs) : '78.4 ms',
+    checkMs: wideCheck ? formatDurationMs(wideCheck.ebeMs) : '16.5 ms',
+    rebuildMs: wideRebuild ? formatDurationMs(wideRebuild.ebeMs) : '87.1 ms',
     lines: linesShort,
   };
   const runtimeRatios = RUNTIME_BENCHMARKS.map((row) => row.ratio);

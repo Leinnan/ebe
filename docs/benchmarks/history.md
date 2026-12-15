@@ -5,6 +5,35 @@ It is for readers who want to see how the numbers on [Benchmarks](../benchmarks.
 developed. The current numbers are on that page. All measurements here were made on the
 same Apple M5 Max (18 cores, Darwin 25.5.0 arm64).
 
+## 2026-12-04 to 2026-12-15: more language and recovery
+
+The language and core library grew between the 2026-12-04 run and the 2026-12-15 run.
+Checks began validating generic instantiation, the checker covered more declarations and
+const expressions, and the core library gained tracing, schemas, memory debugging and
+more. The first 2026-12-15 run
+([report](../../benchmarks/results/2026-12-15-apple-m5-max.md),
+[JSON](../../benchmarks/results/2026-12-15-apple-m5-max.json)) showed the cost: on
+`gen-wide-l`, a rebuild after an edit took 100.9 ms, a check after an edit 17.2 ms, an
+unchanged build 13.1 ms, and a cold build 606 ms.
+
+The latest run
+([report](../../benchmarks/results/2026-12-15b-apple-m5-max.md),
+[JSON](../../benchmarks/results/2026-12-15b-apple-m5-max.json)) followed changes to the
+common rebuild path. Checks reuse instantiation results when an edit does not change the
+generic calls it makes. Builds no longer rewrite the editor configuration file when the
+selection has not changed. Link planning caches symbols and per-function settings instead
+of recomputing them for every function. On `gen-wide-l`, the same edit now takes 87.1 ms
+to build and 16.5 ms to check, an unchanged build takes 8.71 ms, and a cold build takes
+629 ms. The remaining difference from 2026-12-04 is the larger language and core library,
+not the fixed command overhead that the first run exposed.
+
+| `gen-wide-l`, 233,589 lines | 2026-12-04 | 2026-12-15 | 2026-12-15, latest |
+|---|---:|---:|---:|
+| Cold build | 569 ms | 606 ms | 629 ms |
+| Rebuild after an edit | 78.4 ms | 101 ms | 87.1 ms |
+| Check after an edit | 13.3 ms | 17.2 ms | 16.5 ms |
+| Unchanged build | 12.9 ms | 13.1 ms | 8.71 ms |
+
 ## After 2026-12-04: unchanged builds answered from the memo
 
 These are spot measurements made after the 2026-12-04 run and before 2026-12-08. They are
